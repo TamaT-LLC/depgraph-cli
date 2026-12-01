@@ -714,13 +714,15 @@ impl DepgraphService {
             .count();
         let from_preflight =
             (public_api_rule_count > 0).then_some((from.as_ref(), public_api_rule_count));
-        preflight_policy_work_with_limit(
-            from_preflight,
-            &to,
-            policy.rules.len(),
-            MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
-            cancellation,
-        )?;
+        if !policy.rules.is_empty() {
+            preflight_policy_work_with_limit(
+                from_preflight,
+                &to,
+                policy.rules.len(),
+                MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
+                cancellation,
+            )?;
+        }
         check_cancelled(cancellation)?;
         let evaluated = evaluate_policy_diff_cancellable(
             &from_id,

@@ -2406,6 +2406,9 @@ fn make_public_api_violation_bounded(
             is_cancelled,
         )? {
             work.step(is_cancelled)?;
+            if !path_edges.is_empty() && key == "environment" {
+                continue;
+            }
             work.steps(key.len().saturating_add(1), is_cancelled)?;
             charge_ordered_collection_work(context.len(), key.len(), work, is_cancelled)?;
             context.entry(key).or_insert(value);
@@ -4212,17 +4215,6 @@ fn resolve_threshold_overflow_bounded<'a>(
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<(&'a ThresholdOverflow<'a>, Option<AppliedPolicySuppression>)> {
-    let combined_environment = if overflows.len() > 1 {
-        let mut envs = Vec::with_capacity(overflows.len());
-        for overflow in overflows {
-            work.step(is_cancelled)?;
-            envs.push(overflow.env);
-        }
-        Some(envs.join(","))
-    } else {
-        None
-    };
-
     let mut unsuppressed: Vec<&'a ThresholdOverflow<'a>> = Vec::new();
     let mut first_covering: Option<AppliedPolicySuppression> = None;
 
@@ -4241,9 +4233,33 @@ fn resolve_threshold_overflow_bounded<'a>(
             unsuppressed.push(overflow);
             continue;
         }
+        if let Some(unconditional) = candidates
+            .first()
+            .filter(|candidate| candidate.suppression.scope.condition.is_none())
+        {
+            work.steps(
+                unconditional
+                    .suppression
+                    .id
+                    .len()
+                    .saturating_add(unconditional.suppression.reason.len()),
+                is_cancelled,
+            )?;
+            if first_covering.is_none() {
+                first_covering = Some(AppliedPolicySuppression {
+                    id: unconditional.suppression.id.clone(),
+                    reason: unconditional.suppression.reason.clone(),
+                });
+            }
+            continue;
+        }
         let env_slice = [overflow.env];
         let context =
             combined_context_bounded(&[overflow.witness], &env_slice, work, is_cancelled)?;
+        // Only allow comma-joined environment compatibility when the witness edge
+        // itself actually spans multiple environments, preserving its original order.
+        let combined_environment = (overflow.witness.environments.len() > 1)
+            .then(|| overflow.witness.environments.join(","));
         let applied = applied_suppression_for_candidates_bounded(
             &candidates,
             &context,
@@ -10739,6 +10755,167 @@ mod tests {
             &mut || false,
         )?;
         assert!(violation.suppression.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fan_out_does_not_synthesize_combined_environment_from_disjoint_single_env_overflows()
+    -> Result<()> {
+        // Two browser-only targets (b, c) and two server-only targets (d, e):
+        // no edge has "browser,server", so a combined-string suppression must NOT match.
+        let mut e_b1 = edge("e1", "a", "b", "profile:production");
+        e_b1.environment = "browser".to_owned();
+        let mut e_b2 = edge("e2", "a", "c", "profile:production");
+        e_b2.environment = "browser".to_owned();
+        let mut e_s1 = edge("e3", "a", "d", "profile:production");
+        e_s1.environment = "server".to_owned();
+        let mut e_s2 = edge("e4", "a", "e", "profile:production");
+        e_s2.environment = "server".to_owned();
+        let mut graph = snapshot(vec![e_b1, e_b2, e_s1, e_s2]);
+        graph.nodes.push(node("e", "src/data/e.ts"));
+
+        let mut fan_out = rule(PolicyRuleKind::FanOut);
+        fan_out.source = selector("src/ui/a.ts");
+        fan_out.target = selector("src/data/**");
+        fan_out.condition = PolicyCondition::Eq {
+            key: "phase".to_owned(),
+            value: json!("source"),
+        };
+        fan_out.threshold = Some(PolicyThreshold { max: 1 });
+        let rule_id = fan_out.id.clone();
+
+        let mut combined_policy = config(fan_out.clone());
+        combined_policy.suppressions.push(PolicySuppression {
+            id: "suppress-combined".to_owned(),
+            rule_id: rule_id.clone(),
+            reason: "combined string only".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser,server"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let result = evaluate_policy("snapshot:disjoint-fan-out", &graph, &combined_policy)?;
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.violations.len(), 1);
+        assert!(result.violations[0].suppression.is_none());
+
+        // When edges genuinely carry "server,browser", preserve that original order.
+        let mut m1 = edge("m1", "a", "b", "profile:production");
+        m1.environment = "server,browser".to_owned();
+        let mut m2 = edge("m2", "a", "c", "profile:production");
+        m2.environment = "server,browser".to_owned();
+        let ordered_graph = snapshot(vec![m1, m2]);
+        let mut ordered_policy = config(fan_out);
+        ordered_policy.suppressions.push(PolicySuppression {
+            id: "suppress-server-browser".to_owned(),
+            rule_id,
+            reason: "preserve original combined order".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("server,browser"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let ordered_result = evaluate_policy(
+            "snapshot:ordered-combined-fan-out",
+            &ordered_graph,
+            &ordered_policy,
+        )?;
+        assert_eq!(ordered_result.exit_code, 0);
+        assert!(ordered_result.violations[0].suppression.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn public_api_impact_path_with_empty_common_environments_ignores_node_environment() -> Result<()>
+    {
+        let consumer = semantic_node(
+            "consumer",
+            "symbol",
+            "src/consumer.ts",
+            json!({"signature":"consumer-v1"}),
+        );
+        let middle = semantic_node(
+            "middle",
+            "symbol",
+            "src/middle.ts",
+            json!({"signature":"middle-v1"}),
+        );
+        let api_v1 = semantic_node(
+            "public-api",
+            "symbol",
+            "src/public.ts",
+            json!({"signature":"v1","environment":"browser"}),
+        );
+        let api_v2 = semantic_node(
+            "public-api",
+            "symbol",
+            "src/public.ts",
+            json!({"signature":"v2","environment":"browser"}),
+        );
+        let mut hop1 = edge("hop1", "consumer", "middle", "profile:production");
+        hop1.environment = "browser".to_owned();
+        let mut hop2 = edge("hop2", "middle", "public-api", "profile:production");
+        hop2.environment = "server".to_owned();
+
+        let mut baseline = snapshot(vec![hop1.clone(), hop2.clone()]);
+        baseline.nodes = vec![api_v1, middle.clone(), consumer.clone()];
+        let mut changed = snapshot(vec![hop1, hop2]);
+        changed.nodes = vec![api_v2, middle, consumer];
+
+        let mut public_rule = rule(PolicyRuleKind::PublicApiChange);
+        public_rule.id = "stable-public-api".to_owned();
+        public_rule.source = PolicySelector {
+            kind: PolicySelectorKind::Symbol,
+            field: PolicySelectorField::Id,
+            match_kind: PolicyMatchKind::Exact,
+            value: "consumer".to_owned(),
+            cardinality: PolicySelectorCardinality::One,
+            exclude: Vec::new(),
+            scope: PolicySelectorScope::default(),
+        };
+        public_rule.target = PolicySelector {
+            kind: PolicySelectorKind::Symbol,
+            field: PolicySelectorField::Id,
+            match_kind: PolicyMatchKind::Exact,
+            value: "public-api".to_owned(),
+            cardinality: PolicySelectorCardinality::One,
+            exclude: Vec::new(),
+            scope: PolicySelectorScope::default(),
+        };
+        public_rule.profiles = PolicyProfileFilter::default();
+        public_rule.condition = PolicyCondition::default();
+
+        let mut policy = config(public_rule);
+        policy.suppressions.push(PolicySuppression {
+            id: "suppress-browser-only".to_owned(),
+            rule_id: "stable-public-api".to_owned(),
+            reason: "browser only".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+
+        let result = evaluate_policy_diff(
+            "snapshot:baseline",
+            &baseline,
+            "snapshot:changed",
+            &changed,
+            &policy,
+        )?;
+        assert_eq!(result.api_changes.len(), 1);
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.violations.len(), 1);
+        assert!(result.violations[0].suppression.is_none());
         Ok(())
     }
 }
