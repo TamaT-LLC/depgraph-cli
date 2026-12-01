@@ -27,7 +27,8 @@ jobs:
        github.event.workflow_run.head_branch == 'v0.7.2' ||
        github.event.workflow_run.head_branch == 'v0.7.3' ||
        github.event.workflow_run.head_branch == 'v0.7.4' ||
-       github.event.workflow_run.head_branch == 'v0.7.5')
+       github.event.workflow_run.head_branch == 'v0.7.5' ||
+       github.event.workflow_run.head_branch == 'v0.7.6')
     runs-on: ubuntu-24.04
     permissions:
       actions: write
@@ -73,7 +74,9 @@ jobs:
           V0_7_3_RELEASE_SOURCE_SHA: 2ade14f20bde57b02c4bbfbe51560961dd26d223
           V0_7_4_RELEASE_TAG: v0.7.4
           V0_7_4_RELEASE_SOURCE_SHA: 20723681e1a84ad16f28446764b9c08c57183ea2
-          STABLE_RELEASE_TAG: v0.7.5
+          V0_7_5_RELEASE_TAG: v0.7.5
+          V0_7_5_RELEASE_SOURCE_SHA: 9dd03ba868c5280ec62c43feb10a469d69675f6f
+          STABLE_RELEASE_TAG: v0.7.6
           STABLE_MAINTENANCE_REF: heads/release/0.7
           STABLE_MAIN_REF: heads/main
           STABLE_BASELINE_STATUS: maintenance-ref-pinned
@@ -160,6 +163,8 @@ jobs:
             historical_source_sha="$V0_7_3_RELEASE_SOURCE_SHA"
           elif [[ "$RELEASE_TAG" == "$V0_7_4_RELEASE_TAG" ]]; then
             historical_source_sha="$V0_7_4_RELEASE_SOURCE_SHA"
+          elif [[ "$RELEASE_TAG" == "$V0_7_5_RELEASE_TAG" ]]; then
+            historical_source_sha="$V0_7_5_RELEASE_SOURCE_SHA"
           fi
           if [[ -n "$historical_source_sha" &&
                 "$RELEASE_SOURCE_SHA" == "$historical_source_sha" ]]; then
