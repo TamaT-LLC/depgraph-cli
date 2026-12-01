@@ -47,14 +47,14 @@ use crate::{
         DepgraphService, DepgraphServiceError, DepgraphServiceResult, RepositoryRelativePath,
         ResolvedSnapshotId, SnapshotLocator, SnapshotReadRequest,
     },
-    service_artifacts::preflight_graph_work,
+    service_artifacts::preflight_policy_work_with_limit,
     service_graph::load_pinned_snapshot,
     service_limits::{
-        MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS, MAX_HEALTH_BLOCKERS_PER_FINDING,
-        MAX_HEALTH_CHURN_COMMITS, MAX_HEALTH_EVIDENCE_PER_FINDING, MAX_HEALTH_FILTER_ITEMS,
-        MAX_HEALTH_FINDINGS, MAX_HEALTH_MANIFEST_BYTES, MAX_HEALTH_MANIFESTS,
-        MAX_HEALTH_PLANNER_ROWS, MAX_HEALTH_RANGE_CHECKPOINT_BYTES, MAX_HEALTH_RANGE_RESPLIT_DEPTH,
-        MAX_HEALTH_RANGES, MAX_HEALTH_REMEDIATIONS_PER_FINDING,
+        MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS, MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
+        MAX_HEALTH_BLOCKERS_PER_FINDING, MAX_HEALTH_CHURN_COMMITS, MAX_HEALTH_EVIDENCE_PER_FINDING,
+        MAX_HEALTH_FILTER_ITEMS, MAX_HEALTH_FINDINGS, MAX_HEALTH_MANIFEST_BYTES,
+        MAX_HEALTH_MANIFESTS, MAX_HEALTH_PLANNER_ROWS, MAX_HEALTH_RANGE_CHECKPOINT_BYTES,
+        MAX_HEALTH_RANGE_RESPLIT_DEPTH, MAX_HEALTH_RANGES, MAX_HEALTH_REMEDIATIONS_PER_FINDING,
         MAX_HEALTH_SUPPRESSIONS_PER_FINDING, MAX_HEALTH_TOTAL_MANIFEST_BYTES,
         MAX_HOTSPOT_PATH_BYTES, MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS, MAX_HOTSPOT_SUBJECTS,
     },
@@ -1121,7 +1121,7 @@ fn evaluate_audit_boundary_ids(
         before,
         after,
         cancellation,
-        MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
+        MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
     )
 }
 
@@ -1132,15 +1132,19 @@ fn evaluate_audit_boundary_ids_with_limit(
     cancellation: &CancellationToken,
     maximum_work: usize,
 ) -> DepgraphServiceResult<BTreeSet<String>> {
-    let has_boundary_rule = policy.rules.iter().any(|rule| {
-        matches!(
-            rule.kind,
-            crate::policy::PolicyRuleKind::LayerBoundary
-                | crate::policy::PolicyRuleKind::ForbiddenDependency
-                | crate::policy::PolicyRuleKind::RuntimeBoundary
-        )
-    });
-    if !has_boundary_rule {
+    let boundary_rule_count = policy
+        .rules
+        .iter()
+        .filter(|rule| {
+            matches!(
+                rule.kind,
+                crate::policy::PolicyRuleKind::LayerBoundary
+                    | crate::policy::PolicyRuleKind::ForbiddenDependency
+                    | crate::policy::PolicyRuleKind::RuntimeBoundary
+            )
+        })
+        .count();
+    if boundary_rule_count == 0 {
         return Ok(BTreeSet::new());
     }
     let Some(before) = before else {
@@ -1149,10 +1153,11 @@ fn evaluate_audit_boundary_ids_with_limit(
     if cancellation.is_cancelled() {
         return Err(DepgraphServiceError::Cancelled);
     }
-    preflight_graph_work(
-        before.snapshot(),
+    preflight_policy_work_with_limit(
+        Some((before.snapshot(), boundary_rule_count)),
         after.snapshot(),
-        policy.rules.len().saturating_add(1),
+        boundary_rule_count,
+        maximum_work,
         cancellation,
     )?;
     evaluate_boundary_violation_ids_cancellable(

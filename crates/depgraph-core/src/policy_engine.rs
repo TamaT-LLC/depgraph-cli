@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    rc::Rc,
+};
 
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::EvidenceKind;
@@ -476,12 +479,7 @@ fn evaluate_policy_with_work(
     // when the policy has no PublicApiChange rule (the diff path performs the
     // corresponding `from`-side preflight before cloning).
     validate_snapshot_values_bounded(snapshot, "snapshot", work, is_cancelled)?;
-    let mut nodes = BTreeMap::new();
-    for node in &snapshot.nodes {
-        work.step(is_cancelled)?;
-        charge_ordered_collection_work(nodes.len(), node.id.len(), work, is_cancelled)?;
-        nodes.insert(node.id.as_str(), node);
-    }
+    let index = SnapshotPolicyIndex::new_bounded(snapshot, work, is_cancelled)?;
     let mut violations = BTreeMap::new();
 
     for rule in &config.rules {
@@ -492,17 +490,22 @@ fn evaluate_policy_with_work(
         if rule.kind == PolicyRuleKind::PublicApiChange {
             continue;
         }
-        let suppressions =
-            resolve_suppressions_bounded(snapshot, config, Some(&rule.id), work, is_cancelled)?;
-        let sources = resolve_selector_bounded(
-            snapshot,
+        let suppressions = resolve_suppressions_with_index_bounded(
+            &index,
+            config,
+            Some(&rule.id),
+            work,
+            is_cancelled,
+        )?;
+        let sources = resolve_selector_with_index_bounded(
+            &index,
             &rule.source,
             &format!("rule {:?} source", rule.id),
             work,
             is_cancelled,
         )?;
-        let targets = resolve_selector_bounded(
-            snapshot,
+        let targets = resolve_selector_with_index_bounded(
+            &index,
             &rule.target,
             &format!("rule {:?} target", rule.id),
             work,
@@ -513,7 +516,32 @@ fn evaluate_policy_with_work(
         let admitted = if rule.kind == PolicyRuleKind::RuntimeBoundary {
             Vec::new()
         } else {
-            admitted_edges_with_options_bounded(snapshot, rule, true, true, work, is_cancelled)?
+            let endpoint_filter = match rule.kind {
+                PolicyRuleKind::LayerBoundary
+                | PolicyRuleKind::ForbiddenDependency
+                | PolicyRuleKind::FanIn
+                | PolicyRuleKind::FanOut => Some(EdgeEndpointFilter::Direct {
+                    source_ids: &source_ids,
+                    target_ids: &target_ids,
+                }),
+                PolicyRuleKind::Cycle => Some(EdgeEndpointFilter::Cycle {
+                    source_ids: &source_ids,
+                    target_ids: &target_ids,
+                }),
+                PolicyRuleKind::DependencyDepth
+                | PolicyRuleKind::RuntimeBoundary
+                | PolicyRuleKind::PublicApiChange => None,
+            };
+            admitted_edges_with_index_bounded(
+                snapshot,
+                &index,
+                rule,
+                endpoint_filter,
+                true,
+                true,
+                work,
+                is_cancelled,
+            )?
         };
 
         let evaluated = match rule.kind {
@@ -523,7 +551,7 @@ fn evaluate_policy_with_work(
                     &admitted,
                     &source_ids,
                     &target_ids,
-                    &nodes,
+                    &index.nodes,
                     &suppressions,
                     work,
                     is_cancelled,
@@ -534,7 +562,7 @@ fn evaluate_policy_with_work(
                 &admitted,
                 &source_ids,
                 &target_ids,
-                &nodes,
+                &index.nodes,
                 &suppressions,
                 work,
                 is_cancelled,
@@ -544,7 +572,7 @@ fn evaluate_policy_with_work(
                 &admitted,
                 &sources,
                 &targets,
-                &nodes,
+                &index.nodes,
                 &suppressions,
                 work,
                 is_cancelled,
@@ -554,7 +582,7 @@ fn evaluate_policy_with_work(
                 &admitted,
                 &source_ids,
                 &targets,
-                &nodes,
+                &index.nodes,
                 &suppressions,
                 work,
                 is_cancelled,
@@ -564,7 +592,7 @@ fn evaluate_policy_with_work(
                 &admitted,
                 &sources,
                 &target_ids,
-                &nodes,
+                &index.nodes,
                 &suppressions,
                 work,
                 is_cancelled,
@@ -572,9 +600,9 @@ fn evaluate_policy_with_work(
             PolicyRuleKind::RuntimeBoundary => evaluate_runtime_boundary(
                 rule,
                 snapshot,
+                &index,
                 &sources,
                 &target_ids,
-                &nodes,
                 &suppressions,
                 work,
                 is_cancelled,
@@ -881,11 +909,11 @@ fn validate_json_value_bounded_at_depth(
             }
             Value::Object(values) => {
                 for (key, value) in values {
-                    work.steps(key.len().saturating_add(1), is_cancelled)?;
+                    work.steps(key.len().div_ceil(64).max(1), is_cancelled)?;
                     pending.push((value, depth.saturating_add(1)));
                 }
             }
-            Value::String(value) => work.steps(value.len(), is_cancelled)?,
+            Value::String(value) => work.steps(value.len() / 64, is_cancelled)?,
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
     }
@@ -1190,6 +1218,7 @@ fn evaluate_policy_diff_with_work(
         violations.insert(violation.id.clone(), violation);
     }
     let mut api_changes = Vec::new();
+    let from_index = SnapshotPolicyIndex::new_bounded(from, work, is_cancelled)?;
     let from_node_evidence = NodeEvidenceIndex::new_bounded(from, work, is_cancelled)?;
     let to_node_evidence = NodeEvidenceIndex::new_bounded(to, work, is_cancelled)?;
 
@@ -1208,8 +1237,16 @@ fn evaluate_policy_diff_with_work(
             work,
             is_cancelled,
         )?;
-        let admitted =
-            admitted_edges_with_options_bounded(from, rule, false, false, work, is_cancelled)?;
+        let admitted = admitted_edges_with_index_bounded(
+            from,
+            &from_index,
+            rule,
+            None,
+            false,
+            false,
+            work,
+            is_cancelled,
+        )?;
         let mut rule_changes = Vec::new();
 
         for node in &diff.nodes.added {
@@ -1296,8 +1333,8 @@ fn evaluate_policy_diff_with_work(
         }
         let sources = needs_impact
             .then(|| {
-                resolve_selector_bounded(
-                    from,
+                resolve_selector_with_index_bounded(
+                    &from_index,
                     &rule.source,
                     &format!("public API rule {:?} source", rule.id),
                     work,
@@ -1306,13 +1343,6 @@ fn evaluate_policy_diff_with_work(
             })
             .transpose()?
             .unwrap_or_default();
-        let mut nodes = BTreeMap::new();
-        for node in &from.nodes {
-            work.step(is_cancelled)?;
-            work.steps(node.id.len().saturating_add(1), is_cancelled)?;
-            charge_ordered_collection_work(nodes.len(), node.id.len(), work, is_cancelled)?;
-            nodes.insert(node.id.as_str(), node);
-        }
 
         for (change, before) in rule_changes {
             work.step(is_cancelled)?;
@@ -1323,7 +1353,7 @@ fn evaluate_policy_diff_with_work(
                     before,
                     &sources,
                     &admitted,
-                    &nodes,
+                    &from_index.nodes,
                     &suppressions,
                     from,
                     to,
@@ -2101,7 +2131,7 @@ fn evaluate_public_api_impact_bounded(
     before: &NodeRecord,
     sources: &[&NodeRecord],
     admitted: &[AdmittedEdge<'_>],
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     suppressions: &[ResolvedSuppression<'_>],
     from: &GraphSnapshot,
     to: &GraphSnapshot,
@@ -2242,7 +2272,7 @@ fn make_public_api_violation_bounded(
     target: &NodeRecord,
     profile_id: Option<&str>,
     path_edges: Vec<&AdmittedEdge<'_>>,
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     suppressions: &[ResolvedSuppression<'_>],
     from: &GraphSnapshot,
     to: &GraphSnapshot,
@@ -2258,7 +2288,8 @@ fn make_public_api_violation_bounded(
             .saturating_add(1),
         is_cancelled,
     )?;
-    if !nodes.contains_key(source.id.as_str()) || !nodes.contains_key(target.id.as_str()) {
+    if nodes.get_node(source.id.as_str()).is_none() || nodes.get_node(target.id.as_str()).is_none()
+    {
         bail!("public API impact path references a node missing from the baseline snapshot");
     }
     let mut dependency_path = Vec::new();
@@ -2317,63 +2348,83 @@ fn make_public_api_violation_bounded(
     let condition =
         canonical_condition_bounded(&PolicyCondition::All { conditions }, work, is_cancelled)?;
 
-    let mut context = combined_context_bounded(&path_edges, work, is_cancelled)?;
-    let profiles = if change.after.is_some() {
-        &to.profiles
-    } else {
-        &from.profiles
-    };
-    let node_profile = if let Some(profile_id) = change.profile_id.as_deref() {
-        let mut found = None;
-        for profile in profiles {
-            work.step(is_cancelled)?;
-            if profile.id == profile_id {
-                found = Some(profile);
-                break;
-            }
-        }
-        found
-    } else {
-        None
-    };
-    let after_node = if let Some(after) = change.after.as_ref() {
-        let mut found = None;
-        for node in &to.nodes {
-            work.step(is_cancelled)?;
-            work.steps(after.id.len().saturating_add(node.id.len()), is_cancelled)?;
-            if node.id == after.id {
-                found = Some(node);
-                break;
-            }
-        }
-        found
-    } else {
-        None
-    };
-    for (key, value) in public_api_change_context_bounded(
-        Some(target),
-        after_node,
-        node_profile,
-        change.kind,
-        &change.changed_fields,
-        work,
-        is_cancelled,
-    )? {
-        work.step(is_cancelled)?;
-        work.steps(key.len().saturating_add(1), is_cancelled)?;
-        charge_ordered_collection_work(context.len(), key.len(), work, is_cancelled)?;
-        context.entry(key).or_insert(value);
-    }
-    let suppression = applied_suppression_bounded(
+    let suppression_candidates = matching_suppression_candidates_bounded(
         suppressions,
         &rule.id,
         &source.id,
         &target.id,
         profile_id,
-        &context,
         work,
         is_cancelled,
     )?;
+    let suppression = if suppression_candidates.is_empty() {
+        None
+    } else {
+        let common_environments =
+            common_admitted_environments_bounded(&path_edges, work, is_cancelled)?;
+        let mut context =
+            combined_context_bounded(&path_edges, &common_environments, work, is_cancelled)?;
+        let profiles = if change.after.is_some() {
+            &to.profiles
+        } else {
+            &from.profiles
+        };
+        let node_profile = if let Some(profile_id) = change.profile_id.as_deref() {
+            let mut found = None;
+            for profile in profiles {
+                work.step(is_cancelled)?;
+                if profile.id == profile_id {
+                    found = Some(profile);
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+        let after_node = if let Some(after) = change.after.as_ref() {
+            let mut found = None;
+            for node in &to.nodes {
+                work.step(is_cancelled)?;
+                work.steps(after.id.len().saturating_add(node.id.len()), is_cancelled)?;
+                if node.id == after.id {
+                    found = Some(node);
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+        for (key, value) in public_api_change_context_bounded(
+            Some(target),
+            after_node,
+            node_profile,
+            change.kind,
+            &change.changed_fields,
+            work,
+            is_cancelled,
+        )? {
+            work.step(is_cancelled)?;
+            if !path_edges.is_empty() && key == "environment" {
+                continue;
+            }
+            work.steps(key.len().saturating_add(1), is_cancelled)?;
+            charge_ordered_collection_work(context.len(), key.len(), work, is_cancelled)?;
+            context.entry(key).or_insert(value);
+        }
+        let combined_environment =
+            (common_environments.len() > 1).then(|| common_environments.join(","));
+        applied_suppression_for_candidates_bounded(
+            &suppression_candidates,
+            &context,
+            &common_environments,
+            !path_edges.is_empty(),
+            combined_environment.as_deref(),
+            work,
+            is_cancelled,
+        )?
+    };
     charge_violation_stable_id_work(
         &rule.id,
         &source.id,
@@ -2698,12 +2749,222 @@ fn make_public_api_violation(
     })
 }
 
-#[derive(Debug)]
+trait NodeLookup {
+    fn get_node(&self, id: &str) -> Option<&NodeRecord>;
+}
+
+impl NodeLookup for BTreeMap<&str, &NodeRecord> {
+    fn get_node(&self, id: &str) -> Option<&NodeRecord> {
+        self.get(id).copied()
+    }
+}
+
+impl NodeLookup for HashMap<&str, &NodeRecord> {
+    fn get_node(&self, id: &str) -> Option<&NodeRecord> {
+        self.get(id).copied()
+    }
+}
+
+struct SnapshotPolicyIndex<'a> {
+    nodes: HashMap<&'a str, &'a NodeRecord>,
+    nodes_by_kind: HashMap<&'a str, Vec<&'a NodeRecord>>,
+    profile_base_contexts: HashMap<&'a str, Rc<BTreeMap<String, Value>>>,
+    evidence_by_owner: HashMap<(&'a str, &'a str), Vec<&'a EvidenceRecord>>,
+}
+
+impl<'a> SnapshotPolicyIndex<'a> {
+    fn new_bounded(
+        snapshot: &'a GraphSnapshot,
+        work: &mut PolicyEvaluationWork,
+        is_cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<Self> {
+        let mut nodes = HashMap::with_capacity(snapshot.nodes.len());
+        let mut nodes_by_kind: HashMap<&'a str, Vec<&'a NodeRecord>> = HashMap::new();
+        for node in &snapshot.nodes {
+            work.steps(
+                node.id
+                    .len()
+                    .div_ceil(64)
+                    .max(1)
+                    .saturating_add(node.kind.len().div_ceil(64).max(1)),
+                is_cancelled,
+            )?;
+            nodes.insert(node.id.as_str(), node);
+            nodes_by_kind
+                .entry(node.kind.as_str())
+                .or_default()
+                .push(node);
+        }
+        let mut profile_base_contexts = HashMap::with_capacity(snapshot.profiles.len());
+        for profile in &snapshot.profiles {
+            work.steps(profile.id.len().div_ceil(64).max(1), is_cancelled)?;
+            let base = profile_base_context_bounded(profile, work, is_cancelled)?;
+            profile_base_contexts.insert(profile.id.as_str(), Rc::new(base));
+        }
+        let mut evidence_by_owner: HashMap<(&'a str, &'a str), Vec<&'a EvidenceRecord>> =
+            HashMap::new();
+        for item in &snapshot.evidence {
+            work.steps(
+                item.owner_type
+                    .len()
+                    .saturating_add(item.owner_id.len())
+                    .div_ceil(64)
+                    .max(1),
+                is_cancelled,
+            )?;
+            evidence_by_owner
+                .entry((item.owner_type.as_str(), item.owner_id.as_str()))
+                .or_default()
+                .push(item);
+        }
+        Ok(Self {
+            nodes,
+            nodes_by_kind,
+            profile_base_contexts,
+            evidence_by_owner,
+        })
+    }
+
+    fn nodes_for_selector_kind(
+        &self,
+        kind: PolicySelectorKind,
+    ) -> (&[&'a NodeRecord], &[&'a NodeRecord]) {
+        let slice = |name: &str| {
+            self.nodes_by_kind
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        match kind {
+            PolicySelectorKind::Package => (slice("package_instance"), slice("package")),
+            PolicySelectorKind::File => (slice("file"), &[]),
+            PolicySelectorKind::Symbol => (slice("symbol"), &[]),
+            PolicySelectorKind::Type => (slice("type"), &[]),
+            PolicySelectorKind::Route => (slice("route"), &[]),
+            PolicySelectorKind::Component => (slice("component"), &[]),
+        }
+    }
+}
+
+enum EdgeEndpointFilter<'a> {
+    Direct {
+        source_ids: &'a BTreeSet<&'a str>,
+        target_ids: &'a BTreeSet<&'a str>,
+    },
+    Cycle {
+        source_ids: &'a BTreeSet<&'a str>,
+        target_ids: &'a BTreeSet<&'a str>,
+    },
+}
+
+impl EdgeEndpointFilter<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Direct {
+                source_ids,
+                target_ids,
+            }
+            | Self::Cycle {
+                source_ids,
+                target_ids,
+            } => source_ids.is_empty() || target_ids.is_empty(),
+        }
+    }
+
+    fn matches(&self, edge: &EdgeRecord) -> bool {
+        let source = edge.source.as_str();
+        let target = edge.target.as_str();
+        match self {
+            Self::Direct {
+                source_ids,
+                target_ids,
+            } => source_ids.contains(source) && target_ids.contains(target),
+            Self::Cycle {
+                source_ids,
+                target_ids,
+            } => {
+                (source_ids.contains(source) || target_ids.contains(source))
+                    && (source_ids.contains(target) || target_ids.contains(target))
+            }
+        }
+    }
+}
+
+fn edge_environments_bounded<'a>(
+    edge: &'a EdgeRecord,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<&'a str>> {
+    work.steps(edge.environment.len().div_ceil(64).max(1), is_cancelled)?;
+    if !edge.environment.contains(',') {
+        let trimmed = edge.environment.trim();
+        return Ok(vec![if trimmed.is_empty() {
+            edge.environment.as_str()
+        } else {
+            trimmed
+        }]);
+    }
+    let mut seen = HashSet::new();
+    let mut environments = Vec::new();
+    for token in edge.environment.split(',') {
+        work.step(is_cancelled)?;
+        let trimmed = token.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            environments.push(trimmed);
+        }
+    }
+    if environments.is_empty() {
+        Ok(vec![edge.environment.as_str()])
+    } else {
+        Ok(environments)
+    }
+}
+
+#[derive(Clone, Debug)]
 struct AdmittedEdge<'a> {
     edge: &'a EdgeRecord,
     condition: PolicyCondition,
     evidence: Vec<PolicyEvidenceSpan>,
-    context: BTreeMap<String, Value>,
+    context_base: Option<Rc<BTreeMap<String, Value>>>,
+    facts: BTreeMap<String, Value>,
+    environments: Vec<&'a str>,
+}
+
+impl<'a> AdmittedEdge<'a> {
+    fn matched_rule_environments_bounded(
+        &self,
+        condition: &PolicyCondition,
+        work: &mut PolicyEvaluationWork,
+        is_cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<Vec<&'a str>> {
+        let mut matched = Vec::with_capacity(self.environments.len());
+        for &env in &self.environments {
+            work.step(is_cancelled)?;
+            let context = EdgeContext {
+                base: self.context_base.as_deref(),
+                edge: self.edge,
+                environment: env,
+                facts: &self.facts,
+            };
+            if evaluate_condition_bounded_inner(condition, &context, false, work, is_cancelled)?
+                == Some(true)
+            {
+                matched.push(env);
+            }
+        }
+        Ok(matched)
+    }
+
+    fn with_environments(&self, environments: Vec<&'a str>) -> Self {
+        Self {
+            edge: self.edge,
+            condition: self.condition.clone(),
+            evidence: self.evidence.clone(),
+            context_base: self.context_base.clone(),
+            facts: self.facts.clone(),
+            environments,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2909,6 +3170,75 @@ struct ResolvedSuppression<'a> {
     target_ids: Option<BTreeSet<String>>,
 }
 
+fn resolve_suppressions_with_index_bounded<'a>(
+    index: &SnapshotPolicyIndex<'_>,
+    config: &'a PolicyConfig,
+    rule_id: Option<&str>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<ResolvedSuppression<'a>>> {
+    let mut resolved = Vec::new();
+    for suppression in &config.suppressions {
+        work.step(is_cancelled)?;
+        if rule_id.is_some_and(|rule_id| suppression.rule_id != rule_id) {
+            continue;
+        }
+        work.steps(
+            suppression
+                .id
+                .len()
+                .saturating_add(suppression.rule_id.len())
+                .saturating_add(suppression.reason.len()),
+            is_cancelled,
+        )?;
+        let source_ids = suppression
+            .scope
+            .source
+            .as_ref()
+            .map(|selector| {
+                resolve_selector_with_index_bounded(
+                    index,
+                    selector,
+                    &format!("suppression {:?} source", suppression.id),
+                    work,
+                    is_cancelled,
+                )
+                .and_then(|nodes| owned_node_id_set_bounded(&nodes, work, is_cancelled))
+            })
+            .transpose()?;
+        let target_ids = suppression
+            .scope
+            .target
+            .as_ref()
+            .map(|selector| {
+                resolve_selector_with_index_bounded(
+                    index,
+                    selector,
+                    &format!("suppression {:?} target", suppression.id),
+                    work,
+                    is_cancelled,
+                )
+                .and_then(|nodes| owned_node_id_set_bounded(&nodes, work, is_cancelled))
+            })
+            .transpose()?;
+        work.step(is_cancelled)?;
+        resolved.push(ResolvedSuppression {
+            suppression,
+            source_ids,
+            target_ids,
+        });
+    }
+    charge_sort_key_bytes_work(
+        resolved.len(),
+        resolved.iter().map(|item| item.suppression.id.len()),
+        work,
+        is_cancelled,
+    )?;
+    resolved.sort_by(|left, right| left.suppression.id.cmp(&right.suppression.id));
+    Ok(resolved)
+}
+
+#[allow(dead_code)]
 fn resolve_suppressions_bounded<'a>(
     snapshot: &GraphSnapshot,
     config: &'a PolicyConfig,
@@ -3003,35 +3333,49 @@ fn admitted_edges_with_options_bounded<'a>(
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<AdmittedEdge<'a>>> {
-    let mut profiles = BTreeMap::new();
-    for profile in &snapshot.profiles {
-        work.step(is_cancelled)?;
-        charge_ordered_collection_work(profiles.len(), profile.id.len(), work, is_cancelled)?;
-        profiles.insert(profile.id.as_str(), profile);
+    let index = SnapshotPolicyIndex::new_bounded(snapshot, work, is_cancelled)?;
+    admitted_edges_with_index_bounded(
+        snapshot,
+        &index,
+        rule,
+        None,
+        apply_rule_condition,
+        require_evidence,
+        work,
+        is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admitted_edges_with_index_bounded<'a>(
+    snapshot: &'a GraphSnapshot,
+    index: &SnapshotPolicyIndex<'a>,
+    rule: &PolicyRule,
+    endpoint_filter: Option<EdgeEndpointFilter<'_>>,
+    apply_rule_condition: bool,
+    require_evidence: bool,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<AdmittedEdge<'a>>> {
+    if endpoint_filter
+        .as_ref()
+        .is_some_and(EdgeEndpointFilter::is_empty)
+    {
+        return Ok(Vec::new());
     }
-    let evidence: BTreeMap<_, Vec<_>> = {
-        let mut by_owner: BTreeMap<(&str, &str), Vec<&EvidenceRecord>> = BTreeMap::new();
-        for item in &snapshot.evidence {
-            work.step(is_cancelled)?;
-            charge_ordered_collection_work(
-                by_owner.len(),
-                item.owner_type.len().saturating_add(item.owner_id.len()),
-                work,
-                is_cancelled,
-            )?;
-            by_owner
-                .entry((item.owner_type.as_str(), item.owner_id.as_str()))
-                .or_default()
-                .push(item);
-        }
-        by_owner
-    };
     let allowed_precisions = serialized_names_bounded(&rule.precisions, work, is_cancelled)?;
     let allowed_statuses = serialized_names_bounded(&rule.resolution_statuses, work, is_cancelled)?;
+    let empty_facts = BTreeMap::new();
     let mut admitted = Vec::new();
 
     for edge in &snapshot.edges {
         work.step(is_cancelled)?;
+        if endpoint_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.matches(edge))
+        {
+            continue;
+        }
         if !profile_matches_bounded(&rule.profiles, &edge.profile_id, work, is_cancelled)?
             || !allowed_precisions.contains(edge.precision.as_str())
             || !allowed_statuses.contains(edge.resolution_status.as_str())
@@ -3040,30 +3384,68 @@ fn admitted_edges_with_options_bounded<'a>(
         }
 
         let condition = parse_condition_bounded(&edge.condition, &edge.id, work, is_cancelled)?;
-        let mut context = edge_context_bounded(
-            edge,
-            profiles.get(edge.profile_id.as_str()).copied(),
+        let base = index.profile_base_contexts.get(edge.profile_id.as_str());
+        let envs = edge_environments_bounded(edge, work, is_cancelled)?;
+        let mut active_envs = Vec::with_capacity(envs.len());
+        for env in envs {
+            work.step(is_cancelled)?;
+            let context = EdgeContext {
+                base: base.map(Rc::as_ref),
+                edge,
+                environment: env,
+                facts: &empty_facts,
+            };
+            if evaluate_edge_condition_bounded(&condition, &context, work, is_cancelled)?
+                != Some(false)
+            {
+                active_envs.push(env);
+            }
+        }
+        if active_envs.is_empty() {
+            continue;
+        }
+        let mut facts = BTreeMap::new();
+        add_condition_facts_bounded(
+            &condition,
+            base.map(Rc::as_ref),
+            &mut facts,
             work,
             is_cancelled,
         )?;
-        if evaluate_edge_condition_bounded(&condition, &context, work, is_cancelled)? == Some(false)
-        {
-            continue;
-        }
-        add_condition_facts_bounded(&condition, &mut context, work, is_cancelled)?;
-        if apply_rule_condition
-            && evaluate_condition_bounded_inner(
-                &rule.condition,
-                &context,
-                false,
-                work,
-                is_cancelled,
-            )? != Some(true)
-        {
-            continue;
+        if apply_rule_condition {
+            let mut matched_envs = Vec::with_capacity(active_envs.len());
+            for env in active_envs {
+                work.step(is_cancelled)?;
+                let context = EdgeContext {
+                    base: base.map(Rc::as_ref),
+                    edge,
+                    environment: env,
+                    facts: &facts,
+                };
+                if evaluate_condition_bounded_inner(
+                    &rule.condition,
+                    &context,
+                    false,
+                    work,
+                    is_cancelled,
+                )? == Some(true)
+                {
+                    matched_envs.push(env);
+                }
+            }
+            if matched_envs.is_empty() {
+                continue;
+            }
+            active_envs = matched_envs;
         }
 
-        let spans = select_evidence_bounded(edge, &rule.evidence, &evidence, work, is_cancelled)?;
+        let spans = select_evidence_from_index_bounded(
+            edge,
+            &rule.evidence,
+            &index.evidence_by_owner,
+            work,
+            is_cancelled,
+        )?;
         if require_evidence && spans.len() < usize::try_from(rule.evidence.minimum_spans)? {
             continue;
         }
@@ -3072,7 +3454,9 @@ fn admitted_edges_with_options_bounded<'a>(
             edge,
             condition: canonical_condition_bounded(&condition, work, is_cancelled)?,
             evidence: spans,
-            context,
+            context_base: base.cloned(),
+            facts,
+            environments: active_envs,
         });
     }
     charge_sort_key_bytes_work(
@@ -3106,18 +3490,26 @@ fn admitted_edges_with_options_bounded<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_runtime_boundary(
+fn evaluate_runtime_boundary<'a>(
     rule: &PolicyRule,
-    snapshot: &GraphSnapshot,
+    snapshot: &'a GraphSnapshot,
+    index: &SnapshotPolicyIndex<'a>,
     sources: &[&NodeRecord],
     target_ids: &BTreeSet<&str>,
-    nodes: &BTreeMap<&str, &NodeRecord>,
     suppressions: &[ResolvedSuppression<'_>],
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<PolicyViolation>> {
-    let admitted =
-        admitted_edges_with_options_bounded(snapshot, rule, false, true, work, is_cancelled)?;
+    let admitted = admitted_edges_with_index_bounded(
+        snapshot,
+        index,
+        rule,
+        None,
+        false,
+        true,
+        work,
+        is_cancelled,
+    )?;
     let mut by_profile: BTreeMap<&str, Vec<&AdmittedEdge<'_>>> = BTreeMap::new();
     for item in &admitted {
         work.step(is_cancelled)?;
@@ -3137,22 +3529,19 @@ fn evaluate_runtime_boundary(
     for (profile_id, edges) in by_profile {
         work.step(is_cancelled)?;
         let adjacency = adjacency_bounded(&edges, work, is_cancelled)?;
-        let mut boundaries = Vec::new();
+        let mut boundaries: Vec<AdmittedEdge<'_>> = Vec::new();
         for item in &edges {
             work.step(is_cancelled)?;
             if matches!(
                 item.edge.kind.as_str(),
                 "client_boundary" | "server_boundary"
             ) && target_ids.contains(item.edge.target.as_str())
-                && evaluate_condition_bounded_inner(
-                    &rule.condition,
-                    &item.context,
-                    false,
-                    work,
-                    is_cancelled,
-                )? == Some(true)
             {
-                boundaries.push(*item);
+                let matched_envs =
+                    item.matched_rule_environments_bounded(&rule.condition, work, is_cancelled)?;
+                if !matched_envs.is_empty() {
+                    boundaries.push(item.with_environments(matched_envs));
+                }
             }
         }
 
@@ -3218,7 +3607,7 @@ fn evaluate_runtime_boundary(
                 work.step(is_cancelled)?;
                 let violation = make_violation_bounded(
                     rule,
-                    nodes,
+                    &index.nodes,
                     &source.id,
                     &boundary.edge.target,
                     Some(profile_id),
@@ -3261,7 +3650,7 @@ fn evaluate_direct_bounded(
     admitted: &[AdmittedEdge<'_>],
     source_ids: &BTreeSet<&str>,
     target_ids: &BTreeSet<&str>,
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     suppressions: &[ResolvedSuppression<'_>],
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
@@ -3301,7 +3690,7 @@ fn evaluate_direct_bounded(
 }
 
 fn cycle_rings_bounded(
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     edges: &[&AdmittedEdge<'_>],
     level: CycleLevel,
     work: &mut PolicyEvaluationWork,
@@ -3312,7 +3701,7 @@ fn cycle_rings_bounded(
         for node_id in [item.edge.source.as_str(), item.edge.target.as_str()] {
             work.step(is_cancelled)?;
             if nodes
-                .get(node_id)
+                .get_node(node_id)
                 .is_some_and(|node| node.kind == level.node_kind())
             {
                 charge_ordered_collection_work(allowed.len(), node_id.len(), work, is_cancelled)?;
@@ -3559,7 +3948,7 @@ fn evaluate_cycles_bounded(
     admitted: &[AdmittedEdge<'_>],
     source_ids: &BTreeSet<&str>,
     target_ids: &BTreeSet<&str>,
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     suppressions: &[ResolvedSuppression<'_>],
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
@@ -3688,7 +4077,7 @@ fn evaluate_depth_bounded(
     admitted: &[AdmittedEdge<'_>],
     sources: &[&NodeRecord],
     targets: &[&NodeRecord],
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     suppressions: &[ResolvedSuppression<'_>],
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
@@ -3799,13 +4188,111 @@ fn evaluate_depth_bounded(
     Ok(output)
 }
 
+struct ThresholdOverflow<'a> {
+    env: &'a str,
+    count: u64,
+    witness: &'a AdmittedEdge<'a>,
+}
+
+fn pick_primary_threshold_overflow<'a>(
+    overflows: &[&'a ThresholdOverflow<'a>],
+) -> &'a ThresholdOverflow<'a> {
+    let mut best = overflows[0];
+    for &candidate in &overflows[1..] {
+        if candidate.count > best.count {
+            best = candidate;
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_threshold_overflow_bounded<'a>(
+    rule: &PolicyRule,
+    profile_id: &str,
+    overflows: &'a [ThresholdOverflow<'a>],
+    suppressions: &[ResolvedSuppression<'_>],
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<(&'a ThresholdOverflow<'a>, Option<AppliedPolicySuppression>)> {
+    let mut unsuppressed: Vec<&'a ThresholdOverflow<'a>> = Vec::new();
+    let mut first_covering: Option<AppliedPolicySuppression> = None;
+
+    for overflow in overflows {
+        work.step(is_cancelled)?;
+        let candidates = matching_suppression_candidates_bounded(
+            suppressions,
+            &rule.id,
+            &overflow.witness.edge.source,
+            &overflow.witness.edge.target,
+            Some(profile_id),
+            work,
+            is_cancelled,
+        )?;
+        if candidates.is_empty() {
+            unsuppressed.push(overflow);
+            continue;
+        }
+        if let Some(unconditional) = candidates
+            .first()
+            .filter(|candidate| candidate.suppression.scope.condition.is_none())
+        {
+            work.steps(
+                unconditional
+                    .suppression
+                    .id
+                    .len()
+                    .saturating_add(unconditional.suppression.reason.len()),
+                is_cancelled,
+            )?;
+            if first_covering.is_none() {
+                first_covering = Some(AppliedPolicySuppression {
+                    id: unconditional.suppression.id.clone(),
+                    reason: unconditional.suppression.reason.clone(),
+                });
+            }
+            continue;
+        }
+        let env_slice = [overflow.env];
+        let context =
+            combined_context_bounded(&[overflow.witness], &env_slice, work, is_cancelled)?;
+        // Only allow comma-joined environment compatibility when the witness edge
+        // itself actually spans multiple environments, preserving its original order.
+        let combined_environment = (overflow.witness.environments.len() > 1)
+            .then(|| overflow.witness.environments.join(","));
+        let applied = applied_suppression_for_candidates_bounded(
+            &candidates,
+            &context,
+            &env_slice,
+            true,
+            combined_environment.as_deref(),
+            work,
+            is_cancelled,
+        )?;
+        if let Some(applied) = applied {
+            if first_covering.is_none() {
+                first_covering = Some(applied);
+            }
+        } else {
+            unsuppressed.push(overflow);
+        }
+    }
+
+    if !unsuppressed.is_empty() {
+        Ok((pick_primary_threshold_overflow(&unsuppressed), None))
+    } else {
+        let all: Vec<&'a ThresholdOverflow<'a>> = overflows.iter().collect();
+        Ok((pick_primary_threshold_overflow(&all), first_covering))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_fan_out_bounded(
     rule: &PolicyRule,
     admitted: &[AdmittedEdge<'_>],
     sources: &[&NodeRecord],
     target_ids: &BTreeSet<&str>,
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     suppressions: &[ResolvedSuppression<'_>],
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
@@ -3814,7 +4301,8 @@ fn evaluate_fan_out_bounded(
     let mut output = Vec::new();
     for source in sources {
         work.step(is_cancelled)?;
-        let mut groups: BTreeMap<&str, BTreeMap<&str, &AdmittedEdge<'_>>> = BTreeMap::new();
+        let mut groups: BTreeMap<&str, BTreeMap<&str, BTreeMap<&str, &AdmittedEdge<'_>>>> =
+            BTreeMap::new();
         for item in admitted {
             work.step(is_cancelled)?;
             if item.edge.source != source.id || !target_ids.contains(item.edge.target.as_str()) {
@@ -3826,39 +4314,67 @@ fn evaluate_fan_out_bounded(
                 work,
                 is_cancelled,
             )?;
-            let targets = groups.entry(item.edge.profile_id.as_str()).or_default();
-            charge_ordered_collection_work(
-                targets.len(),
-                item.edge.target.len(),
+            let by_env = groups.entry(item.edge.profile_id.as_str()).or_default();
+            for &env in &item.environments {
+                work.step(is_cancelled)?;
+                charge_ordered_collection_work(by_env.len(), env.len(), work, is_cancelled)?;
+                let targets = by_env.entry(env).or_default();
+                charge_ordered_collection_work(
+                    targets.len(),
+                    item.edge.target.len(),
+                    work,
+                    is_cancelled,
+                )?;
+                targets
+                    .entry(item.edge.target.as_str())
+                    .and_modify(|current| {
+                        if item.edge.id < current.edge.id {
+                            *current = item;
+                        }
+                    })
+                    .or_insert(item);
+            }
+        }
+        for (profile_id, by_env) in groups {
+            work.step(is_cancelled)?;
+            let mut overflows = Vec::new();
+            for (env, targets) in &by_env {
+                work.step(is_cancelled)?;
+                let count = u64::try_from(targets.len())?;
+                if count <= max {
+                    continue;
+                }
+                let witness = overflow_witness_bounded(targets, max, work, is_cancelled)?;
+                overflows.push(ThresholdOverflow {
+                    env,
+                    count,
+                    witness,
+                });
+            }
+            if overflows.is_empty() {
+                continue;
+            }
+            let (chosen, suppression) = resolve_threshold_overflow_bounded(
+                rule,
+                profile_id,
+                &overflows,
+                suppressions,
                 work,
                 is_cancelled,
             )?;
-            targets
-                .entry(item.edge.target.as_str())
-                .and_modify(|current| {
-                    if item.edge.id < current.edge.id {
-                        *current = item;
-                    }
-                })
-                .or_insert(item);
-        }
-        for (profile_id, targets) in groups {
-            work.step(is_cancelled)?;
-            let count = u64::try_from(targets.len())?;
-            if count <= max {
-                continue;
-            }
-            let witness = overflow_witness_bounded(&targets, max, work, is_cancelled)?;
-            let violation = make_violation_bounded(
+            let violation = build_violation_bounded(
                 rule,
                 nodes,
                 &source.id,
-                &witness.edge.target,
+                &chosen.witness.edge.target,
                 Some(profile_id),
-                vec![path_step_bounded(witness.edge, work, is_cancelled)?],
-                vec![witness],
-                format!("fan-out for {} is {count}, exceeding {max}", source.id),
-                suppressions,
+                vec![path_step_bounded(chosen.witness.edge, work, is_cancelled)?],
+                vec![chosen.witness],
+                format!(
+                    "fan-out for {} is {}, exceeding {max}",
+                    source.id, chosen.count
+                ),
+                suppression,
                 work,
                 is_cancelled,
             )?;
@@ -3875,7 +4391,7 @@ fn evaluate_fan_in_bounded(
     admitted: &[AdmittedEdge<'_>],
     source_ids: &BTreeSet<&str>,
     targets: &[&NodeRecord],
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     suppressions: &[ResolvedSuppression<'_>],
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
@@ -3884,7 +4400,8 @@ fn evaluate_fan_in_bounded(
     let mut output = Vec::new();
     for target in targets {
         work.step(is_cancelled)?;
-        let mut groups: BTreeMap<&str, BTreeMap<&str, &AdmittedEdge<'_>>> = BTreeMap::new();
+        let mut groups: BTreeMap<&str, BTreeMap<&str, BTreeMap<&str, &AdmittedEdge<'_>>>> =
+            BTreeMap::new();
         for item in admitted {
             work.step(is_cancelled)?;
             if item.edge.target != target.id || !source_ids.contains(item.edge.source.as_str()) {
@@ -3896,39 +4413,67 @@ fn evaluate_fan_in_bounded(
                 work,
                 is_cancelled,
             )?;
-            let sources = groups.entry(item.edge.profile_id.as_str()).or_default();
-            charge_ordered_collection_work(
-                sources.len(),
-                item.edge.source.len(),
+            let by_env = groups.entry(item.edge.profile_id.as_str()).or_default();
+            for &env in &item.environments {
+                work.step(is_cancelled)?;
+                charge_ordered_collection_work(by_env.len(), env.len(), work, is_cancelled)?;
+                let sources = by_env.entry(env).or_default();
+                charge_ordered_collection_work(
+                    sources.len(),
+                    item.edge.source.len(),
+                    work,
+                    is_cancelled,
+                )?;
+                sources
+                    .entry(item.edge.source.as_str())
+                    .and_modify(|current| {
+                        if item.edge.id < current.edge.id {
+                            *current = item;
+                        }
+                    })
+                    .or_insert(item);
+            }
+        }
+        for (profile_id, by_env) in groups {
+            work.step(is_cancelled)?;
+            let mut overflows = Vec::new();
+            for (env, sources) in &by_env {
+                work.step(is_cancelled)?;
+                let count = u64::try_from(sources.len())?;
+                if count <= max {
+                    continue;
+                }
+                let witness = overflow_witness_bounded(sources, max, work, is_cancelled)?;
+                overflows.push(ThresholdOverflow {
+                    env,
+                    count,
+                    witness,
+                });
+            }
+            if overflows.is_empty() {
+                continue;
+            }
+            let (chosen, suppression) = resolve_threshold_overflow_bounded(
+                rule,
+                profile_id,
+                &overflows,
+                suppressions,
                 work,
                 is_cancelled,
             )?;
-            sources
-                .entry(item.edge.source.as_str())
-                .and_modify(|current| {
-                    if item.edge.id < current.edge.id {
-                        *current = item;
-                    }
-                })
-                .or_insert(item);
-        }
-        for (profile_id, sources) in groups {
-            work.step(is_cancelled)?;
-            let count = u64::try_from(sources.len())?;
-            if count <= max {
-                continue;
-            }
-            let witness = overflow_witness_bounded(&sources, max, work, is_cancelled)?;
-            let violation = make_violation_bounded(
+            let violation = build_violation_bounded(
                 rule,
                 nodes,
-                &witness.edge.source,
+                &chosen.witness.edge.source,
                 &target.id,
                 Some(profile_id),
-                vec![path_step_bounded(witness.edge, work, is_cancelled)?],
-                vec![witness],
-                format!("fan-in for {} is {count}, exceeding {max}", target.id),
-                suppressions,
+                vec![path_step_bounded(chosen.witness.edge, work, is_cancelled)?],
+                vec![chosen.witness],
+                format!(
+                    "fan-in for {} is {}, exceeding {max}",
+                    target.id, chosen.count
+                ),
+                suppression,
                 work,
                 is_cancelled,
             )?;
@@ -3940,7 +4485,7 @@ fn evaluate_fan_in_bounded(
 }
 
 fn overflow_witness_bounded<'a>(
-    entries: &'a BTreeMap<&str, &'a AdmittedEdge<'a>>,
+    entries: &BTreeMap<&str, &'a AdmittedEdge<'a>>,
     max: u64,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
@@ -4033,7 +4578,7 @@ fn reconstruct_path_bounded<'a>(
 #[allow(clippy::too_many_arguments)]
 fn make_violation_bounded(
     rule: &PolicyRule,
-    nodes: &BTreeMap<&str, &NodeRecord>,
+    nodes: &impl NodeLookup,
     source_id: &str,
     target_id: &str,
     profile_id: Option<&str>,
@@ -4044,17 +4589,72 @@ fn make_violation_bounded(
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<PolicyViolation> {
+    let candidates = matching_suppression_candidates_bounded(
+        suppressions,
+        &rule.id,
+        source_id,
+        target_id,
+        profile_id,
+        work,
+        is_cancelled,
+    )?;
+    let suppression = if candidates.is_empty() {
+        None
+    } else {
+        let common_environments =
+            common_admitted_environments_bounded(&path_edges, work, is_cancelled)?;
+        let context =
+            combined_context_bounded(&path_edges, &common_environments, work, is_cancelled)?;
+        let combined_environment =
+            (common_environments.len() > 1).then(|| common_environments.join(","));
+        applied_suppression_for_candidates_bounded(
+            &candidates,
+            &context,
+            &common_environments,
+            !path_edges.is_empty(),
+            combined_environment.as_deref(),
+            work,
+            is_cancelled,
+        )?
+    };
+    build_violation_bounded(
+        rule,
+        nodes,
+        source_id,
+        target_id,
+        profile_id,
+        dependency_path,
+        path_edges,
+        message,
+        suppression,
+        work,
+        is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_violation_bounded(
+    rule: &PolicyRule,
+    nodes: &impl NodeLookup,
+    source_id: &str,
+    target_id: &str,
+    profile_id: Option<&str>,
+    dependency_path: Vec<PolicyPathStep>,
+    path_edges: Vec<&AdmittedEdge<'_>>,
+    message: String,
+    suppression: Option<AppliedPolicySuppression>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<PolicyViolation> {
     work.step(is_cancelled)?;
     work.steps(source_id.len().saturating_add(1), is_cancelled)?;
     let source_node = nodes
-        .get(source_id)
-        .copied()
+        .get_node(source_id)
         .with_context(|| format!("policy source node {source_id:?} is missing"))?;
     work.step(is_cancelled)?;
     work.steps(target_id.len().saturating_add(1), is_cancelled)?;
     let target_node = nodes
-        .get(target_id)
-        .copied()
+        .get_node(target_id)
         .with_context(|| format!("policy target node {target_id:?} is missing"))?;
     let mut evidence = Vec::new();
     for item in &path_edges {
@@ -4067,17 +4667,6 @@ fn make_violation_bounded(
     }
     canonicalize_evidence_bounded(&mut evidence, work, is_cancelled)?;
     let condition = combined_condition_bounded(&path_edges, work, is_cancelled)?;
-    let context = combined_context_bounded(&path_edges, work, is_cancelled)?;
-    let suppression = applied_suppression_bounded(
-        suppressions,
-        &rule.id,
-        source_id,
-        target_id,
-        profile_id,
-        &context,
-        work,
-        is_cancelled,
-    )?;
     work.steps(
         source_node
             .locator
@@ -4157,17 +4746,16 @@ fn applied_suppression(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn applied_suppression_bounded(
-    suppressions: &[ResolvedSuppression<'_>],
+fn matching_suppression_candidates_bounded<'a, 'b>(
+    suppressions: &'a [ResolvedSuppression<'b>],
     rule_id: &str,
     source_id: &str,
     target_id: &str,
     profile_id: Option<&str>,
-    context: &BTreeMap<String, Value>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<Option<AppliedPolicySuppression>> {
+) -> Result<Vec<&'a ResolvedSuppression<'b>>> {
+    let mut candidates = Vec::new();
     for resolved in suppressions {
         work.step(is_cancelled)?;
         if resolved.suppression.rule_id != rule_id {
@@ -4192,68 +4780,275 @@ fn applied_suppression_bounded(
         } else if scope.profiles != PolicyProfileFilter::default() {
             continue;
         }
-        if let Some(condition) = &scope.condition
-            && evaluate_condition_bounded_inner(condition, context, false, work, is_cancelled)?
-                != Some(true)
-        {
+        candidates.push(resolved);
+    }
+    Ok(candidates)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn applied_suppression_for_candidates_bounded(
+    candidates: &[&ResolvedSuppression<'_>],
+    context: &BTreeMap<String, Value>,
+    common_environments: &[&str],
+    has_path_edges: bool,
+    combined_environment: Option<&str>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Option<AppliedPolicySuppression>> {
+    let mut uncovered: Vec<&str> = common_environments.to_vec();
+    let mut first_covering: Option<&PolicySuppression> = None;
+
+    for resolved in candidates {
+        work.step(is_cancelled)?;
+        let Some(condition) = &resolved.suppression.scope.condition else {
+            work.steps(
+                resolved
+                    .suppression
+                    .id
+                    .len()
+                    .saturating_add(resolved.suppression.reason.len()),
+                is_cancelled,
+            )?;
+            return Ok(Some(AppliedPolicySuppression {
+                id: resolved.suppression.id.clone(),
+                reason: resolved.suppression.reason.clone(),
+            }));
+        };
+        if common_environments.is_empty() {
+            let options = ConditionEvalOptions {
+                edge_semantics: false,
+                // Edge-backed paths with no common environment do not have an
+                // undefined environment; treat `defined(environment)` as unknown
+                // so environment-dependent suppressions require environment backing.
+                environment_unknown: has_path_edges,
+                combined_environment: None,
+            };
+            if evaluate_condition_bounded_with_options(
+                condition,
+                context,
+                options,
+                work,
+                is_cancelled,
+            )? == Some(true)
+            {
+                work.steps(
+                    resolved
+                        .suppression
+                        .id
+                        .len()
+                        .saturating_add(resolved.suppression.reason.len()),
+                    is_cancelled,
+                )?;
+                return Ok(Some(AppliedPolicySuppression {
+                    id: resolved.suppression.id.clone(),
+                    reason: resolved.suppression.reason.clone(),
+                }));
+            }
             continue;
         }
-        work.steps(
-            resolved
-                .suppression
-                .id
-                .len()
-                .saturating_add(resolved.suppression.reason.len()),
-            is_cancelled,
-        )?;
-        return Ok(Some(AppliedPolicySuppression {
-            id: resolved.suppression.id.clone(),
-            reason: resolved.suppression.reason.clone(),
-        }));
+        let options = ConditionEvalOptions {
+            edge_semantics: false,
+            environment_unknown: false,
+            combined_environment,
+        };
+        if common_environments.len() == 1 {
+            if evaluate_condition_bounded_with_options(
+                condition,
+                context,
+                options,
+                work,
+                is_cancelled,
+            )? == Some(true)
+            {
+                work.steps(
+                    resolved
+                        .suppression
+                        .id
+                        .len()
+                        .saturating_add(resolved.suppression.reason.len()),
+                    is_cancelled,
+                )?;
+                return Ok(Some(AppliedPolicySuppression {
+                    id: resolved.suppression.id.clone(),
+                    reason: resolved.suppression.reason.clone(),
+                }));
+            }
+            continue;
+        }
+        // Fail-closed multi-environment suppression: track which uncovered
+        // environments this suppression matches, and suppress only once every
+        // environment in `common_environments` is covered. Positive `Eq` / `In`
+        // comparisons against comma-joined literals may match `combined_environment`
+        // for backward compatibility, while negated predicates evaluate strictly
+        // against each individual environment token.
+        let mut remaining = Vec::with_capacity(uncovered.len());
+        let mut covered_any = false;
+        for env in uncovered {
+            work.step(is_cancelled)?;
+            let override_ctx = EnvOverrideContext {
+                inner: context,
+                environment: env,
+            };
+            if evaluate_condition_bounded_with_options(
+                condition,
+                &override_ctx,
+                options,
+                work,
+                is_cancelled,
+            )? == Some(true)
+            {
+                covered_any = true;
+            } else {
+                remaining.push(env);
+            }
+        }
+        uncovered = remaining;
+        if covered_any && first_covering.is_none() {
+            first_covering = Some(resolved.suppression);
+        }
+        if uncovered.is_empty() {
+            let applied = first_covering.unwrap_or(resolved.suppression);
+            work.steps(
+                applied.id.len().saturating_add(applied.reason.len()),
+                is_cancelled,
+            )?;
+            return Ok(Some(AppliedPolicySuppression {
+                id: applied.id.clone(),
+                reason: applied.reason.clone(),
+            }));
+        }
     }
     Ok(None)
+}
+
+fn common_admitted_environments_bounded<'a>(
+    edges: &[&AdmittedEdge<'a>],
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<&'a str>> {
+    work.step(is_cancelled)?;
+    let Some((first, rest)) = edges.split_first() else {
+        return Ok(Vec::new());
+    };
+    let mut common = Vec::with_capacity(first.environments.len());
+    for &env in &first.environments {
+        work.step(is_cancelled)?;
+        common.push(env);
+    }
+    for edge in rest {
+        work.step(is_cancelled)?;
+        let mut edge_envs = HashSet::with_capacity(edge.environments.len());
+        for &env in &edge.environments {
+            work.step(is_cancelled)?;
+            edge_envs.insert(env);
+        }
+        let mut next = Vec::with_capacity(common.len());
+        for env in common {
+            work.step(is_cancelled)?;
+            if edge_envs.contains(env) {
+                next.push(env);
+            }
+        }
+        common = next;
+        if common.is_empty() {
+            break;
+        }
+    }
+    Ok(common)
+}
+
+#[allow(dead_code)]
+fn common_admitted_environments<'a>(edges: &[&AdmittedEdge<'a>]) -> Vec<&'a str> {
+    let Some((first, rest)) = edges.split_first() else {
+        return Vec::new();
+    };
+    let mut common = first.environments.clone();
+    for edge in rest {
+        common.retain(|env| edge.environments.contains(env));
+        if common.is_empty() {
+            break;
+        }
+    }
+    common
+}
+
+fn materialize_admitted_edge_context_non_env(edge: &AdmittedEdge<'_>) -> BTreeMap<String, Value> {
+    let mut context = edge.context_base.as_deref().cloned().unwrap_or_default();
+    context.insert(
+        "profile".to_owned(),
+        Value::String(edge.edge.profile_id.clone()),
+    );
+    context.insert(
+        "profile_id".to_owned(),
+        Value::String(edge.edge.profile_id.clone()),
+    );
+    context.insert("phase".to_owned(), Value::String(edge.edge.phase.clone()));
+    context.insert(
+        "precision".to_owned(),
+        Value::String(edge.edge.precision.clone()),
+    );
+    context.insert(
+        "resolution_status".to_owned(),
+        Value::String(edge.edge.resolution_status.clone()),
+    );
+    context.insert("generated".to_owned(), Value::Bool(edge.edge.generated));
+    for (key, value) in &edge.facts {
+        context.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    context.remove("environment");
+    context
 }
 
 #[allow(dead_code)]
 fn combined_context(edges: &[&AdmittedEdge<'_>]) -> BTreeMap<String, Value> {
     let mut combined: BTreeMap<String, Option<Value>> = BTreeMap::new();
     for edge in edges {
-        for (key, value) in &edge.context {
+        for (key, value) in materialize_admitted_edge_context_non_env(edge) {
             combined
-                .entry(key.clone())
+                .entry(key)
                 .and_modify(|current| {
-                    if current.as_ref().is_some_and(|existing| existing != value) {
+                    if current.as_ref().is_some_and(|existing| existing != &value) {
                         *current = None;
                     }
                 })
-                .or_insert_with(|| Some(value.clone()));
+                .or_insert_with(|| Some(value));
         }
     }
-    combined
+    let mut output: BTreeMap<String, Value> = combined
         .into_iter()
         .filter_map(|(key, value)| value.map(|value| (key, value)))
-        .collect()
+        .collect();
+    let common_envs = common_admitted_environments(edges);
+    if !common_envs.is_empty() {
+        output.insert(
+            "environment".to_owned(),
+            Value::String(common_envs.join(",")),
+        );
+    }
+    output
 }
 
 fn combined_context_bounded(
     edges: &[&AdmittedEdge<'_>],
+    common_environments: &[&str],
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<BTreeMap<String, Value>> {
     let mut combined: BTreeMap<String, Option<Value>> = BTreeMap::new();
     for edge in edges {
         work.step(is_cancelled)?;
-        for (key, value) in &edge.context {
+        let materialized = materialize_admitted_edge_context_non_env(edge);
+        for (key, value) in materialized {
             work.step(is_cancelled)?;
-            charge_json_value_work(value, work, is_cancelled)?;
+            charge_json_value_work(&value, work, is_cancelled)?;
             combined
-                .entry(key.clone())
+                .entry(key)
                 .and_modify(|current| {
-                    if current.as_ref().is_some_and(|existing| existing != value) {
+                    if current.as_ref().is_some_and(|existing| existing != &value) {
                         *current = None;
                     }
                 })
-                .or_insert_with(|| Some(value.clone()));
+                .or_insert_with(|| Some(value));
         }
     }
     let mut output = BTreeMap::new();
@@ -4262,6 +5057,13 @@ fn combined_context_bounded(
         if let Some(value) = value {
             output.insert(key, value);
         }
+    }
+    if !common_environments.is_empty() {
+        work.step(is_cancelled)?;
+        output.insert(
+            "environment".to_owned(),
+            Value::String(common_environments.join(",")),
+        );
     }
     Ok(output)
 }
@@ -4276,6 +5078,39 @@ fn resolve_selector<'a>(
     resolve_selector_bounded(snapshot, selector, description, &mut work, &mut || false)
 }
 
+fn resolve_selector_with_index_bounded<'a>(
+    index: &SnapshotPolicyIndex<'a>,
+    selector: &PolicySelector,
+    description: &str,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<&'a NodeRecord>> {
+    let (primary, secondary) = index.nodes_for_selector_kind(selector.kind);
+    let mut matches = Vec::new();
+    for node in primary.iter().chain(secondary.iter()).copied() {
+        work.step(is_cancelled)?;
+        if selector_matches_node_bounded(node, selector, work, is_cancelled)? {
+            work.step(is_cancelled)?;
+            matches.push(node);
+        }
+    }
+    charge_sort_key_bytes_work(
+        matches.len(),
+        matches.iter().map(|node| node.id.len()),
+        work,
+        is_cancelled,
+    )?;
+    matches.sort_by(|left, right| left.id.cmp(&right.id));
+    if selector.cardinality == PolicySelectorCardinality::One && matches.len() != 1 {
+        bail!(
+            "policy selector {description} must resolve to exactly one node, but matched {}",
+            matches.len()
+        );
+    }
+    Ok(matches)
+}
+
+#[allow(dead_code)]
 fn resolve_selector_bounded<'a>(
     snapshot: &'a GraphSnapshot,
     selector: &PolicySelector,
@@ -4752,9 +5587,113 @@ fn glob_matches_bounded(
     Ok(false)
 }
 
-fn edge_context_bounded(
-    edge: &EdgeRecord,
-    profile: Option<&ProfileRecord>,
+fn is_edge_intrinsic_context_key(key: &str) -> bool {
+    matches!(
+        key,
+        "profile"
+            | "profile_id"
+            | "phase"
+            | "environment"
+            | "precision"
+            | "resolution_status"
+            | "generated"
+    )
+}
+
+enum ContextValue<'a> {
+    Json(&'a Value),
+    Str(&'a str),
+    Bool(bool),
+}
+
+impl<'a> ContextValue<'a> {
+    fn is_null(&self) -> bool {
+        matches!(self, Self::Json(Value::Null))
+    }
+
+    fn get(&self, segment: &str) -> Option<Self> {
+        match self {
+            Self::Json(value) => value.get(segment).map(Self::Json),
+            Self::Str(_) | Self::Bool(_) => None,
+        }
+    }
+
+    fn charge_work(
+        &self,
+        work: &mut PolicyEvaluationWork,
+        is_cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<()> {
+        match self {
+            Self::Json(value) => charge_condition_value_work(value, work, is_cancelled),
+            Self::Str(value) => {
+                work.step(is_cancelled)?;
+                work.steps(value.len(), is_cancelled)
+            }
+            Self::Bool(_) => work.step(is_cancelled),
+        }
+    }
+
+    fn equals_value(&self, right: &Value) -> bool {
+        match self {
+            Self::Json(left) => condition_values_equal(left, right),
+            Self::Str(left) => right.as_str() == Some(*left),
+            Self::Bool(left) => right.as_bool() == Some(*left),
+        }
+    }
+}
+
+trait ConditionContext {
+    fn lookup_top(&self, key: &str) -> Option<ContextValue<'_>>;
+}
+
+impl ConditionContext for BTreeMap<String, Value> {
+    fn lookup_top(&self, key: &str) -> Option<ContextValue<'_>> {
+        self.get(key).map(ContextValue::Json)
+    }
+}
+
+struct EdgeContext<'a> {
+    base: Option<&'a BTreeMap<String, Value>>,
+    edge: &'a EdgeRecord,
+    environment: &'a str,
+    facts: &'a BTreeMap<String, Value>,
+}
+
+impl ConditionContext for EdgeContext<'_> {
+    fn lookup_top(&self, key: &str) -> Option<ContextValue<'_>> {
+        match key {
+            "profile" | "profile_id" => Some(ContextValue::Str(&self.edge.profile_id)),
+            "phase" => Some(ContextValue::Str(&self.edge.phase)),
+            "environment" => Some(ContextValue::Str(self.environment)),
+            "precision" => Some(ContextValue::Str(&self.edge.precision)),
+            "resolution_status" => Some(ContextValue::Str(&self.edge.resolution_status)),
+            "generated" => Some(ContextValue::Bool(self.edge.generated)),
+            _ => self
+                .base
+                .and_then(|base| base.get(key))
+                .or_else(|| self.facts.get(key))
+                .map(ContextValue::Json),
+        }
+    }
+}
+
+struct EnvOverrideContext<'a> {
+    inner: &'a BTreeMap<String, Value>,
+    environment: &'a str,
+}
+
+impl ConditionContext for EnvOverrideContext<'_> {
+    fn lookup_top(&self, key: &str) -> Option<ContextValue<'_>> {
+        if key == "environment" {
+            Some(ContextValue::Str(self.environment))
+        } else {
+            self.inner.get(key).map(ContextValue::Json)
+        }
+    }
+}
+
+fn profile_base_context_bounded(
+    profile: &ProfileRecord,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<BTreeMap<String, Value>> {
@@ -4773,88 +5712,31 @@ fn edge_context_bounded(
         context.insert(key.to_owned(), Value::String(value.to_owned()));
         Ok(())
     }
-    fn insert_bool(
-        context: &mut BTreeMap<String, Value>,
-        key: &str,
-        value: bool,
-        work: &mut PolicyEvaluationWork,
-        is_cancelled: &mut impl FnMut() -> bool,
-    ) -> Result<()> {
-        work.steps(key.len().saturating_add(1), is_cancelled)?;
-        charge_ordered_collection_work(context.len(), key.len(), work, is_cancelled)?;
-        context.insert(key.to_owned(), Value::Bool(value));
-        Ok(())
-    }
 
     let mut context = BTreeMap::new();
-    if let Some(profile) = profile {
-        merge_object_bounded(&mut context, &profile.environment, work, is_cancelled)?;
-        merge_object_bounded(&mut context, &profile.properties, work, is_cancelled)?;
-        insert_string(
-            &mut context,
-            "language",
-            &profile.language,
-            work,
-            is_cancelled,
-        )?;
-        if let Some(target) = &profile.target {
-            insert_string(&mut context, "target", target, work, is_cancelled)?;
-        }
-        if let Some(command) = &profile.command {
-            insert_string(&mut context, "command", command, work, is_cancelled)?;
-        }
-        let mut features = Vec::new();
-        for feature in &profile.features {
-            work.steps(feature.len().saturating_add(1), is_cancelled)?;
-            features.push(Value::String(feature.clone()));
-        }
-        work.steps("features".len().saturating_add(1), is_cancelled)?;
-        charge_ordered_collection_work(context.len(), "features".len(), work, is_cancelled)?;
-        context.insert("features".to_owned(), Value::Array(features));
+    merge_object_bounded(&mut context, &profile.environment, work, is_cancelled)?;
+    merge_object_bounded(&mut context, &profile.properties, work, is_cancelled)?;
+    insert_string(
+        &mut context,
+        "language",
+        &profile.language,
+        work,
+        is_cancelled,
+    )?;
+    if let Some(target) = &profile.target {
+        insert_string(&mut context, "target", target, work, is_cancelled)?;
     }
-    insert_string(
-        &mut context,
-        "profile",
-        &edge.profile_id,
-        work,
-        is_cancelled,
-    )?;
-    insert_string(
-        &mut context,
-        "profile_id",
-        &edge.profile_id,
-        work,
-        is_cancelled,
-    )?;
-    insert_string(&mut context, "phase", &edge.phase, work, is_cancelled)?;
-    insert_string(
-        &mut context,
-        "environment",
-        &edge.environment,
-        work,
-        is_cancelled,
-    )?;
-    insert_string(
-        &mut context,
-        "precision",
-        &edge.precision,
-        work,
-        is_cancelled,
-    )?;
-    insert_string(
-        &mut context,
-        "resolution_status",
-        &edge.resolution_status,
-        work,
-        is_cancelled,
-    )?;
-    insert_bool(
-        &mut context,
-        "generated",
-        edge.generated,
-        work,
-        is_cancelled,
-    )?;
+    if let Some(command) = &profile.command {
+        insert_string(&mut context, "command", command, work, is_cancelled)?;
+    }
+    let mut features = Vec::new();
+    for feature in &profile.features {
+        work.steps(feature.len().saturating_add(1), is_cancelled)?;
+        features.push(Value::String(feature.clone()));
+    }
+    work.steps("features".len().saturating_add(1), is_cancelled)?;
+    charge_ordered_collection_work(context.len(), "features".len(), work, is_cancelled)?;
+    context.insert("features".to_owned(), Value::Array(features));
     Ok(context)
 }
 
@@ -5311,10 +6193,21 @@ fn condition_string_serialized_work(value: &str) -> usize {
     value.len().saturating_mul(6).saturating_add(2)
 }
 
+#[derive(Clone, Copy, Default)]
+struct ConditionEvalOptions<'a> {
+    edge_semantics: bool,
+    environment_unknown: bool,
+    combined_environment: Option<&'a str>,
+}
+
 enum ConditionEvalFrame<'a> {
-    Visit(&'a PolicyCondition),
+    Visit {
+        condition: &'a PolicyCondition,
+        negated: bool,
+    },
     Aggregate {
         any: bool,
+        negated: bool,
         conditions: &'a [PolicyCondition],
         next: usize,
         awaiting_child: bool,
@@ -5327,7 +6220,7 @@ enum ConditionEvalFrame<'a> {
 
 fn evaluate_edge_condition_bounded(
     condition: &PolicyCondition,
-    context: &BTreeMap<String, Value>,
+    context: &impl ConditionContext,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Option<bool>> {
@@ -5336,21 +6229,72 @@ fn evaluate_edge_condition_bounded(
 
 fn evaluate_condition_bounded_inner(
     condition: &PolicyCondition,
-    context: &BTreeMap<String, Value>,
+    context: &impl ConditionContext,
     edge_semantics: bool,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Option<bool>> {
-    let mut frames = vec![ConditionEvalFrame::Visit(condition)];
+    evaluate_condition_bounded_with_options(
+        condition,
+        context,
+        ConditionEvalOptions {
+            edge_semantics,
+            environment_unknown: false,
+            combined_environment: None,
+        },
+        work,
+        is_cancelled,
+    )
+}
+
+fn matches_combined_environment_literal_bounded(
+    key: &str,
+    expected: &Value,
+    negated: bool,
+    combined_environment: Option<&str>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<bool> {
+    if negated || key != "environment" {
+        return Ok(false);
+    }
+    let Some(combined) = combined_environment else {
+        return Ok(false);
+    };
+    let Some(expected_text) = expected.as_str() else {
+        return Ok(false);
+    };
+    if !expected_text.contains(',') {
+        return Ok(false);
+    }
+    work.steps(
+        combined.len().min(expected_text.len()).div_ceil(64).max(1),
+        is_cancelled,
+    )?;
+    Ok(combined == expected_text)
+}
+
+fn evaluate_condition_bounded_with_options(
+    condition: &PolicyCondition,
+    context: &impl ConditionContext,
+    options: ConditionEvalOptions<'_>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Option<bool>> {
+    let mut frames = vec![ConditionEvalFrame::Visit {
+        condition,
+        negated: false,
+    }];
     let mut values = Vec::new();
     while let Some(frame) = frames.pop() {
         match frame {
-            ConditionEvalFrame::Visit(condition) => {
+            ConditionEvalFrame::Visit { condition, negated } => {
                 work.step(is_cancelled)?;
                 match condition {
                     PolicyCondition::All { conditions } | PolicyCondition::Any { conditions } => {
                         frames.push(ConditionEvalFrame::Aggregate {
                             any: matches!(condition, PolicyCondition::Any { .. }),
+                            negated,
                             conditions,
                             next: 0,
                             awaiting_child: false,
@@ -5361,19 +6305,30 @@ fn evaluate_condition_bounded_inner(
                     }
                     PolicyCondition::Not { condition } => {
                         frames.push(ConditionEvalFrame::Not);
-                        frames.push(ConditionEvalFrame::Visit(condition));
+                        frames.push(ConditionEvalFrame::Visit {
+                            condition,
+                            negated: !negated,
+                        });
                     }
                     PolicyCondition::Eq { key, value } => {
                         values.push(
                             if let Some(actual) =
                                 lookup_context_bounded(context, key, work, is_cancelled)?
                             {
-                                Some(condition_values_equal_bounded(
-                                    actual,
+                                let matched = context_value_equals_bounded(
+                                    &actual,
                                     value,
                                     work,
                                     is_cancelled,
-                                )?)
+                                )? || matches_combined_environment_literal_bounded(
+                                    key,
+                                    value,
+                                    negated,
+                                    options.combined_environment,
+                                    work,
+                                    is_cancelled,
+                                )?;
+                                Some(matched)
                             } else {
                                 None
                             },
@@ -5391,7 +6346,16 @@ fn evaluate_condition_bounded_inner(
                         };
                         let mut matched = false;
                         for value in expected {
-                            if condition_values_equal_bounded(actual, value, work, is_cancelled)? {
+                            if context_value_equals_bounded(&actual, value, work, is_cancelled)?
+                                || matches_combined_environment_literal_bounded(
+                                    key,
+                                    value,
+                                    negated,
+                                    options.combined_environment,
+                                    work,
+                                    is_cancelled,
+                                )?
+                            {
                                 matched = true;
                                 break;
                             }
@@ -5399,8 +6363,12 @@ fn evaluate_condition_bounded_inner(
                         values.push(Some(matched));
                     }
                     PolicyCondition::Defined { key } => {
+                        if options.environment_unknown && key == "environment" {
+                            values.push(None);
+                            continue;
+                        }
                         let value = lookup_context_bounded(context, key, work, is_cancelled)?;
-                        values.push(if edge_semantics {
+                        values.push(if options.edge_semantics {
                             value.map(|value| !value.is_null())
                         } else {
                             Some(value.is_some_and(|value| !value.is_null()))
@@ -5410,6 +6378,7 @@ fn evaluate_condition_bounded_inner(
             }
             ConditionEvalFrame::Aggregate {
                 any,
+                negated,
                 conditions,
                 mut next,
                 awaiting_child,
@@ -5432,6 +6401,7 @@ fn evaluate_condition_bounded_inner(
                     next += 1;
                     frames.push(ConditionEvalFrame::Aggregate {
                         any,
+                        negated,
                         conditions,
                         next,
                         awaiting_child: true,
@@ -5439,7 +6409,10 @@ fn evaluate_condition_bounded_inner(
                         saw_false,
                         saw_unknown,
                     });
-                    frames.push(ConditionEvalFrame::Visit(child));
+                    frames.push(ConditionEvalFrame::Visit {
+                        condition: child,
+                        negated,
+                    });
                 } else {
                     values.push(if any {
                         if saw_true {
@@ -5473,20 +6446,20 @@ fn evaluate_condition_bounded_inner(
 }
 
 fn lookup_context_bounded<'a>(
-    context: &'a BTreeMap<String, Value>,
+    context: &'a impl ConditionContext,
     key: &str,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<Option<&'a Value>> {
+) -> Result<Option<ContextValue<'a>>> {
     work.steps(key.len().saturating_add(1), is_cancelled)?;
-    if let Some(value) = context.get(key) {
+    if let Some(value) = context.lookup_top(key) {
         return Ok(Some(value));
     }
     let mut segments = key.split('.');
     let Some(first) = segments.next() else {
         return Ok(None);
     };
-    let mut value = context.get(first);
+    let mut value = context.lookup_top(first);
     for segment in segments {
         work.steps(segment.len().saturating_add(1), is_cancelled)?;
         value = value.and_then(|value| value.get(segment));
@@ -5504,10 +6477,16 @@ enum ConditionFactsFrame<'a> {
 
 fn add_condition_facts_bounded(
     condition: &PolicyCondition,
-    context: &mut BTreeMap<String, Value>,
+    base: Option<&BTreeMap<String, Value>>,
+    facts: &mut BTreeMap<String, Value>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<()> {
+    let key_already_bound = |key: &str, facts: &BTreeMap<String, Value>| {
+        is_edge_intrinsic_context_key(key)
+            || base.is_some_and(|base| base.contains_key(key))
+            || facts.contains_key(key)
+    };
     let mut frames = vec![ConditionFactsFrame::Visit(condition)];
     while let Some(frame) = frames.pop() {
         match frame {
@@ -5523,36 +6502,40 @@ fn add_condition_facts_bounded(
                     PolicyCondition::Eq { key, value } => {
                         work.steps(key.len().saturating_add(1), is_cancelled)?;
                         charge_condition_value_work(value, work, is_cancelled)?;
-                        charge_ordered_collection_work(
-                            context.len(),
-                            key.len(),
-                            work,
-                            is_cancelled,
-                        )?;
-                        context.entry(key.clone()).or_insert_with(|| value.clone());
+                        if !key_already_bound(key, facts) {
+                            charge_ordered_collection_work(
+                                facts.len(),
+                                key.len(),
+                                work,
+                                is_cancelled,
+                            )?;
+                            facts.insert(key.clone(), value.clone());
+                        }
                     }
                     PolicyCondition::In { key, values } if values.len() == 1 => {
                         work.steps(key.len().saturating_add(1), is_cancelled)?;
                         charge_condition_value_work(&values[0], work, is_cancelled)?;
-                        charge_ordered_collection_work(
-                            context.len(),
-                            key.len(),
-                            work,
-                            is_cancelled,
-                        )?;
-                        context
-                            .entry(key.clone())
-                            .or_insert_with(|| values[0].clone());
+                        if !key_already_bound(key, facts) {
+                            charge_ordered_collection_work(
+                                facts.len(),
+                                key.len(),
+                                work,
+                                is_cancelled,
+                            )?;
+                            facts.insert(key.clone(), values[0].clone());
+                        }
                     }
                     PolicyCondition::Defined { key } => {
                         work.steps(key.len().saturating_add(1), is_cancelled)?;
-                        charge_ordered_collection_work(
-                            context.len(),
-                            key.len(),
-                            work,
-                            is_cancelled,
-                        )?;
-                        context.entry(key.clone()).or_insert(Value::Bool(true));
+                        if !key_already_bound(key, facts) {
+                            charge_ordered_collection_work(
+                                facts.len(),
+                                key.len(),
+                                work,
+                                is_cancelled,
+                            )?;
+                            facts.insert(key.clone(), Value::Bool(true));
+                        }
                     }
                     PolicyCondition::Any { .. }
                     | PolicyCondition::Not { .. }
@@ -6021,15 +7004,15 @@ fn condition_values_equal(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn condition_values_equal_bounded(
-    left: &Value,
+fn context_value_equals_bounded(
+    left: &ContextValue<'_>,
     right: &Value,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<bool> {
-    charge_condition_value_work(left, work, is_cancelled)?;
+    left.charge_work(work, is_cancelled)?;
     charge_condition_value_work(right, work, is_cancelled)?;
-    Ok(condition_values_equal(left, right))
+    Ok(left.equals_value(right))
 }
 
 #[allow(dead_code)]
@@ -6055,6 +7038,7 @@ fn add_condition_facts(condition: &PolicyCondition, context: &mut BTreeMap<Strin
     }
 }
 
+#[allow(dead_code)]
 fn select_evidence_bounded(
     edge: &EdgeRecord,
     requirement: &PolicyEvidenceRequirement,
@@ -6077,6 +7061,41 @@ fn select_evidence_bounded(
     } else {
         edge_records
     };
+    select_evidence_from_slice_bounded(edge, requirement, records, work, is_cancelled)
+}
+
+fn select_evidence_from_index_bounded(
+    edge: &EdgeRecord,
+    requirement: &PolicyEvidenceRequirement,
+    evidence: &HashMap<(&str, &str), Vec<&EvidenceRecord>>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<PolicyEvidenceSpan>> {
+    work.step(is_cancelled)?;
+    let edge_records = evidence
+        .get(&("edge", edge.id.as_str()))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let records = if edge_records.is_empty() {
+        edge.site_id.as_deref().map_or(&[][..], |site_id| {
+            evidence
+                .get(&("site", site_id))
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        })
+    } else {
+        edge_records
+    };
+    select_evidence_from_slice_bounded(edge, requirement, records, work, is_cancelled)
+}
+
+fn select_evidence_from_slice_bounded(
+    edge: &EdgeRecord,
+    requirement: &PolicyEvidenceRequirement,
+    records: &[&EvidenceRecord],
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<PolicyEvidenceSpan>> {
     let mut records_by_priority = Vec::new();
     for record in records {
         work.step(is_cancelled)?;
@@ -7800,13 +8819,17 @@ mod tests {
                 edge: &edge_a,
                 condition: nested_condition(16, "a"),
                 evidence: Vec::new(),
-                context: BTreeMap::new(),
+                context_base: None,
+                facts: BTreeMap::new(),
+                environments: vec!["server"],
             },
             AdmittedEdge {
                 edge: &edge_b,
                 condition: nested_condition(16, "b"),
                 evidence: Vec::new(),
-                context: BTreeMap::new(),
+                context_base: None,
+                facts: BTreeMap::new(),
+                environments: vec!["server"],
             },
         ];
         let depth16_refs = depth16.iter().collect::<Vec<_>>();
@@ -7825,13 +8848,17 @@ mod tests {
                 edge: &edge_a,
                 condition: nested_condition(15, "a"),
                 evidence: Vec::new(),
-                context: BTreeMap::new(),
+                context_base: None,
+                facts: BTreeMap::new(),
+                environments: vec!["server"],
             },
             AdmittedEdge {
                 edge: &edge_b,
                 condition: nested_condition(15, "b"),
                 evidence: Vec::new(),
-                context: BTreeMap::new(),
+                context_base: None,
+                facts: BTreeMap::new(),
+                environments: vec!["server"],
             },
         ];
         let depth15_refs = depth15.iter().collect::<Vec<_>>();
@@ -7849,7 +8876,9 @@ mod tests {
                     value: json!(true),
                 },
                 evidence: Vec::new(),
-                context: BTreeMap::new(),
+                context_base: None,
+                facts: BTreeMap::new(),
+                environments: vec!["server"],
             },
             AdmittedEdge {
                 edge: &edge_b,
@@ -7858,7 +8887,9 @@ mod tests {
                     value: json!(false),
                 },
                 evidence: Vec::new(),
-                context: BTreeMap::new(),
+                context_base: None,
+                facts: BTreeMap::new(),
+                environments: vec!["server"],
             },
         ];
         let flat_refs = flat.iter().collect::<Vec<_>>();
@@ -8756,6 +9787,1135 @@ mod tests {
         let exhausted =
             condition_sort_key_bounded(&large_atom, &mut work, &mut || false).unwrap_err();
         assert!(is_policy_evaluation_resource_exhausted(&exhausted));
+        Ok(())
+    }
+
+    #[test]
+    fn multi_environment_edge_detects_forbidden_dependency_violation() -> Result<()> {
+        let mut multi_env_edge = edge("e-multi-env", "a", "b", "profile:production");
+        multi_env_edge.environment = "browser,server".to_owned();
+        multi_env_edge.condition = json!({
+            "op": "all",
+            "conditions": [
+                {"op": "eq", "key": "mode", "value": "production"},
+                {"op": "in", "key": "environment", "values": ["browser", "server"]}
+            ]
+        });
+        let graph = snapshot(vec![multi_env_edge]);
+
+        let mut forbidden = rule(PolicyRuleKind::ForbiddenDependency);
+        forbidden.condition = PolicyCondition::Eq {
+            key: "phase".to_owned(),
+            value: json!("source"),
+        };
+        let result = evaluate_policy("snapshot:multi-env", &graph, &config(forbidden))?;
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.violations.len(), 1);
+        assert_eq!(result.violations[0].source.id, "a");
+        assert_eq!(result.violations[0].target.id, "b");
+        Ok(())
+    }
+
+    #[test]
+    fn multi_environment_edge_evaluates_rule_and_suppression_conditions_per_environment()
+    -> Result<()> {
+        let mut multi_env_edge = edge("e-multi-env-rule", "a", "b", "profile:production");
+        multi_env_edge.environment = "browser,server".to_owned();
+        multi_env_edge.condition = json!({
+            "op": "all",
+            "conditions": [
+                {"op": "eq", "key": "mode", "value": "production"},
+                {"op": "in", "key": "environment", "values": ["browser", "server"]}
+            ]
+        });
+        let graph = snapshot(vec![multi_env_edge]);
+
+        // 1. environment == "browser" -> matches "browser"
+        let mut browser_rule = rule(PolicyRuleKind::ForbiddenDependency);
+        browser_rule.condition = PolicyCondition::Eq {
+            key: "environment".to_owned(),
+            value: json!("browser"),
+        };
+        let browser_result = evaluate_policy("snapshot:browser", &graph, &config(browser_rule))?;
+        assert_eq!(browser_result.exit_code, 1);
+        assert_eq!(browser_result.violations.len(), 1);
+
+        // 2. environment == "worker" -> matches neither "browser" nor "server"
+        let mut worker_rule = rule(PolicyRuleKind::ForbiddenDependency);
+        worker_rule.condition = PolicyCondition::Eq {
+            key: "environment".to_owned(),
+            value: json!("worker"),
+        };
+        let worker_result = evaluate_policy("snapshot:worker", &graph, &config(worker_rule))?;
+        assert_eq!(worker_result.exit_code, 0);
+        assert!(worker_result.violations.is_empty());
+
+        // 3. not (environment == "server") -> holds for "browser"
+        let mut not_server_rule = rule(PolicyRuleKind::ForbiddenDependency);
+        not_server_rule.condition = PolicyCondition::Not {
+            condition: Box::new(PolicyCondition::Eq {
+                key: "environment".to_owned(),
+                value: json!("server"),
+            }),
+        };
+        let not_server_result =
+            evaluate_policy("snapshot:not-server", &graph, &config(not_server_rule))?;
+        assert_eq!(not_server_result.exit_code, 1);
+        assert_eq!(not_server_result.violations.len(), 1);
+
+        // 4. Multi-environment suppression is fail-closed:
+        //    4a. A browser-only suppression alone must NOT suppress a "browser,server" violation
+        let mut suppressed_rule = rule(PolicyRuleKind::ForbiddenDependency);
+        suppressed_rule.condition = PolicyCondition::Eq {
+            key: "phase".to_owned(),
+            value: json!("source"),
+        };
+        let suppressed_rule_id = suppressed_rule.id.clone();
+        let mut partial_policy = config(suppressed_rule.clone());
+        partial_policy.suppressions.push(PolicySuppression {
+            id: "suppress-browser".to_owned(),
+            rule_id: suppressed_rule_id.clone(),
+            reason: "browser exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let partial_result =
+            evaluate_policy("snapshot:partial-suppression", &graph, &partial_policy)?;
+        assert_eq!(partial_result.exit_code, 1);
+        assert_eq!(partial_result.violations.len(), 1);
+        assert!(partial_result.violations[0].suppression.is_none());
+
+        //    4b. Covering both "browser" and "server" suppresses the violation
+        let mut full_policy = partial_policy;
+        full_policy.suppressions.push(PolicySuppression {
+            id: "suppress-server".to_owned(),
+            rule_id: suppressed_rule_id.clone(),
+            reason: "server exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("server"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let full_result = evaluate_policy("snapshot:full-suppression", &graph, &full_policy)?;
+        assert_eq!(full_result.exit_code, 0);
+        assert_eq!(full_result.violations.len(), 1);
+        assert_eq!(
+            full_result.violations[0]
+                .suppression
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            Some("suppress-browser")
+        );
+
+        //    4c. Suppression without a condition (scoped by source) covers all environments
+        let mut unconditional_policy = config(suppressed_rule.clone());
+        unconditional_policy.suppressions.push(PolicySuppression {
+            id: "suppress-all".to_owned(),
+            rule_id: suppressed_rule_id.clone(),
+            reason: "unconditional exception".to_owned(),
+            scope: PolicySuppressionScope {
+                source: Some(suppressed_rule.source.clone()),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let unconditional_result = evaluate_policy(
+            "snapshot:unconditional-suppression",
+            &graph,
+            &unconditional_policy,
+        )?;
+        assert_eq!(unconditional_result.exit_code, 0);
+        assert_eq!(
+            unconditional_result.violations[0]
+                .suppression
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            Some("suppress-all")
+        );
+
+        //    4d. Backward-compatible combined-string suppression ("browser,server") still works
+        let mut combined_policy = config(suppressed_rule.clone());
+        combined_policy.suppressions.push(PolicySuppression {
+            id: "suppress-combined".to_owned(),
+            rule_id: suppressed_rule_id.clone(),
+            reason: "legacy combined-environment exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser,server"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let combined_result =
+            evaluate_policy("snapshot:combined-suppression", &graph, &combined_policy)?;
+        assert_eq!(combined_result.exit_code, 0);
+        assert_eq!(
+            combined_result.violations[0]
+                .suppression
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            Some("suppress-combined")
+        );
+
+        //    4e. Negated single-environment suppression (`not (environment == "browser")`)
+        //        must NOT bypass fail-closed evaluation via combined-string matching
+        let mut negated_policy = config(suppressed_rule);
+        negated_policy.suppressions.push(PolicySuppression {
+            id: "suppress-not-browser".to_owned(),
+            rule_id: suppressed_rule_id,
+            reason: "non-browser exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Not {
+                    condition: Box::new(PolicyCondition::Eq {
+                        key: "environment".to_owned(),
+                        value: json!("browser"),
+                    }),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let negated_result =
+            evaluate_policy("snapshot:negated-suppression", &graph, &negated_policy)?;
+        assert_eq!(negated_result.exit_code, 1);
+        assert_eq!(negated_result.violations.len(), 1);
+        assert!(negated_result.violations[0].suppression.is_none());
+
+        // 5. RuntimeBoundary evaluates multi-env rule.condition and narrows matched environments
+        let mut boundary_edge = edge("e-runtime-multi", "a", "b", "profile:production");
+        boundary_edge.kind = "server_boundary".to_owned();
+        boundary_edge.environment = "browser,server".to_owned();
+        boundary_edge.condition = json!({
+            "op": "all",
+            "conditions": [
+                {"op": "eq", "key": "mode", "value": "production"},
+                {"op": "in", "key": "environment", "values": ["browser", "server"]}
+            ]
+        });
+        let mut runtime_graph = snapshot(vec![boundary_edge]);
+        for node in &mut runtime_graph.nodes {
+            node.kind = "component".to_owned();
+        }
+        let mut runtime_browser = rule(PolicyRuleKind::RuntimeBoundary);
+        runtime_browser.source.kind = PolicySelectorKind::Component;
+        runtime_browser.source.field = PolicySelectorField::Id;
+        runtime_browser.source.match_kind = PolicyMatchKind::Exact;
+        runtime_browser.source.cardinality = PolicySelectorCardinality::One;
+        runtime_browser.source.value = "a".to_owned();
+        runtime_browser.target.kind = PolicySelectorKind::Component;
+        runtime_browser.target.field = PolicySelectorField::Id;
+        runtime_browser.target.match_kind = PolicyMatchKind::Exact;
+        runtime_browser.target.cardinality = PolicySelectorCardinality::One;
+        runtime_browser.target.value = "b".to_owned();
+        runtime_browser.condition = PolicyCondition::Eq {
+            key: "environment".to_owned(),
+            value: json!("browser"),
+        };
+        let runtime_hit = evaluate_policy(
+            "snapshot:runtime-browser",
+            &runtime_graph,
+            &config(runtime_browser.clone()),
+        )?;
+        assert_eq!(runtime_hit.exit_code, 1);
+        assert_eq!(runtime_hit.violations.len(), 1);
+
+        // A server-only suppression must NOT suppress a runtime boundary rule that matched only "browser"
+        let runtime_rule_id = runtime_browser.id.clone();
+        let mut runtime_server_suppressed = config(runtime_browser.clone());
+        runtime_server_suppressed
+            .suppressions
+            .push(PolicySuppression {
+                id: "suppress-runtime-server".to_owned(),
+                rule_id: runtime_rule_id.clone(),
+                reason: "server-only runtime exception".to_owned(),
+                scope: PolicySuppressionScope {
+                    condition: Some(PolicyCondition::Eq {
+                        key: "environment".to_owned(),
+                        value: json!("server"),
+                    }),
+                    ..PolicySuppressionScope::default()
+                },
+            });
+        let runtime_not_suppressed = evaluate_policy(
+            "snapshot:runtime-server-suppression-miss",
+            &runtime_graph,
+            &runtime_server_suppressed,
+        )?;
+        assert_eq!(runtime_not_suppressed.exit_code, 1);
+        assert_eq!(runtime_not_suppressed.violations.len(), 1);
+        assert!(runtime_not_suppressed.violations[0].suppression.is_none());
+
+        // A browser-only suppression DOES suppress it because the matched environment was narrowed to ["browser"]
+        let mut runtime_browser_suppressed = config(runtime_browser.clone());
+        runtime_browser_suppressed
+            .suppressions
+            .push(PolicySuppression {
+                id: "suppress-runtime-browser".to_owned(),
+                rule_id: runtime_rule_id,
+                reason: "browser runtime exception".to_owned(),
+                scope: PolicySuppressionScope {
+                    condition: Some(PolicyCondition::Eq {
+                        key: "environment".to_owned(),
+                        value: json!("browser"),
+                    }),
+                    ..PolicySuppressionScope::default()
+                },
+            });
+        let runtime_suppressed = evaluate_policy(
+            "snapshot:runtime-browser-suppression-hit",
+            &runtime_graph,
+            &runtime_browser_suppressed,
+        )?;
+        assert_eq!(runtime_suppressed.exit_code, 0);
+        assert_eq!(
+            runtime_suppressed.violations[0]
+                .suppression
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            Some("suppress-runtime-browser")
+        );
+
+        let mut runtime_worker = runtime_browser;
+        runtime_worker.condition = PolicyCondition::Eq {
+            key: "environment".to_owned(),
+            value: json!("worker"),
+        };
+        let runtime_miss = evaluate_policy(
+            "snapshot:runtime-worker",
+            &runtime_graph,
+            &config(runtime_worker),
+        )?;
+        assert_eq!(runtime_miss.exit_code, 0);
+        assert!(runtime_miss.violations.is_empty());
+
+        // 6. edge_environments_bounded trims, deduplicates, and preserves single/empty values
+        let mut work = PolicyEvaluationWork::new(1_000);
+        let single_env_edge = edge("e-single-env", "a", "b", "profile:production");
+        assert_eq!(
+            edge_environments_bounded(&single_env_edge, &mut work, &mut || false)?,
+            vec!["server"]
+        );
+        let mut padded_single = single_env_edge.clone();
+        padded_single.environment = " server ".to_owned();
+        assert_eq!(
+            edge_environments_bounded(&padded_single, &mut work, &mut || false)?,
+            vec!["server"]
+        );
+        let mut duplicate_multi = single_env_edge.clone();
+        duplicate_multi.environment = " browser , server , browser , ".to_owned();
+        assert_eq!(
+            edge_environments_bounded(&duplicate_multi, &mut work, &mut || false)?,
+            vec!["browser", "server"]
+        );
+        let mut empty_env = single_env_edge.clone();
+        empty_env.environment = String::new();
+        assert_eq!(
+            edge_environments_bounded(&empty_env, &mut work, &mut || false)?,
+            vec![""]
+        );
+        let single_graph = snapshot(vec![single_env_edge]);
+        let mut server_rule = rule(PolicyRuleKind::ForbiddenDependency);
+        server_rule.condition = PolicyCondition::Eq {
+            key: "environment".to_owned(),
+            value: json!("server"),
+        };
+        assert_eq!(
+            evaluate_policy("snapshot:single-hit", &single_graph, &config(server_rule))?
+                .violations
+                .len(),
+            1
+        );
+        let mut single_browser_rule = rule(PolicyRuleKind::ForbiddenDependency);
+        single_browser_rule.condition = PolicyCondition::Eq {
+            key: "environment".to_owned(),
+            value: json!("browser"),
+        };
+        assert!(
+            evaluate_policy(
+                "snapshot:single-miss",
+                &single_graph,
+                &config(single_browser_rule)
+            )?
+            .violations
+            .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn large_monorepo_policy_evaluation_stays_within_snapshot_scan_budget() -> Result<()> {
+        let mut graph = snapshot(Vec::new());
+        graph.nodes.clear();
+        graph.edges.clear();
+        graph.evidence.clear();
+
+        // 350 files across 5 layers (apps/web, apps/api, apps/runner, packages/shared, packages/db)
+        let layers = [
+            "apps/web",
+            "apps/api",
+            "apps/runner",
+            "packages/shared",
+            "packages/db",
+        ];
+        for layer in layers {
+            for index in 0..70 {
+                let path = format!("{layer}/src/file-{index:03}.ts");
+                graph.nodes.push(node(&format!("file:{path}"), &path));
+            }
+        }
+        // 7 workspace packages
+        for index in 0..7 {
+            graph.nodes.push(NodeRecord {
+                id: format!("pkg:ws-{index}"),
+                kind: "package_instance".to_owned(),
+                locator: format!("pkg:ws-{index}"),
+                display_name: format!("@monorepo/pkg-{index}"),
+                properties: json!({"path": format!("packages/pkg-{index}/package.json")}),
+            });
+        }
+        // 1,000 symbol nodes to mirror real snapshots where most nodes are symbols
+        for index in 0..1_000 {
+            graph.nodes.push(NodeRecord {
+                id: format!("sym:{index:04}"),
+                kind: "symbol".to_owned(),
+                locator: format!("symbol:{index:04}"),
+                display_name: format!("sym_{index}"),
+                properties: json!({"path": format!("apps/web/src/file-{:03}.ts", index % 70)}),
+            });
+        }
+
+        let multi_env_condition = json!({
+            "op": "all",
+            "conditions": [
+                {"op": "eq", "key": "mode", "value": "production"},
+                {"op": "in", "key": "environment", "values": ["browser", "server"]}
+            ]
+        });
+
+        // 28,000 intra-layer / symbol edges + evidence
+        for index in 0..28_000 {
+            let edge_id = format!("e:scale-{index:05}");
+            let (src, tgt) = if index < 20_000 {
+                (
+                    format!("sym:{:04}", index % 1_000),
+                    format!("sym:{:04}", (index + 1) % 1_000),
+                )
+            } else {
+                let layer = layers[index % layers.len()];
+                (
+                    format!("file:{layer}/src/file-{:03}.ts", index % 70),
+                    format!("file:{layer}/src/file-{:03}.ts", (index + 1) % 70),
+                )
+            };
+            let mut record = edge(&edge_id, &src, &tgt, "profile:production");
+            record.environment = "browser,server".to_owned();
+            record.condition = multi_env_condition.clone();
+            graph.edges.push(record);
+            graph.evidence.push(evidence(&edge_id, 0));
+        }
+
+        // 1 intentional boundary violation: apps/web -> packages/db
+        let mut violation_edge = edge(
+            "e:web-to-db-violation",
+            "file:apps/web/src/file-000.ts",
+            "file:packages/db/src/file-000.ts",
+            "profile:production",
+        );
+        violation_edge.environment = "browser,server".to_owned();
+        violation_edge.condition = multi_env_condition;
+        graph.edges.push(violation_edge);
+        graph.evidence.push(evidence("e:web-to-db-violation", 0));
+
+        // 20 layer_boundary rules + 1 package cycle rule (21 rules total)
+        let mut rules = Vec::new();
+        for (rule_index, &(src_layer, tgt_layer)) in [
+            ("apps/web", "packages/db"),
+            ("apps/web", "apps/api"),
+            ("apps/web", "apps/runner"),
+            ("apps/api", "apps/web"),
+            ("apps/api", "apps/runner"),
+            ("apps/runner", "packages/db"),
+            ("apps/runner", "apps/web"),
+            ("apps/runner", "apps/api"),
+            ("packages/shared", "packages/db"),
+            ("packages/shared", "apps/web"),
+            ("packages/shared", "apps/api"),
+            ("packages/shared", "apps/runner"),
+            ("packages/db", "apps/web"),
+            ("packages/db", "apps/api"),
+            ("packages/db", "apps/runner"),
+            ("packages/db", "packages/shared"),
+            ("apps/web", "packages/db"),
+            ("apps/api", "apps/web"),
+            ("apps/runner", "packages/db"),
+            ("packages/shared", "apps/web"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut layer_rule = rule(PolicyRuleKind::LayerBoundary);
+            layer_rule.id = format!("boundary-{rule_index:02}");
+            layer_rule.condition = PolicyCondition::Eq {
+                key: "phase".to_owned(),
+                value: json!("source"),
+            };
+            layer_rule.source = PolicySelector {
+                kind: PolicySelectorKind::File,
+                field: PolicySelectorField::Path,
+                match_kind: PolicyMatchKind::Glob,
+                value: format!("{src_layer}/**"),
+                cardinality: PolicySelectorCardinality::Many,
+                exclude: Vec::new(),
+                scope: PolicySelectorScope::default(),
+            };
+            layer_rule.target = PolicySelector {
+                kind: PolicySelectorKind::File,
+                field: PolicySelectorField::Path,
+                match_kind: PolicyMatchKind::Glob,
+                value: format!("{tgt_layer}/**"),
+                cardinality: PolicySelectorCardinality::Many,
+                exclude: Vec::new(),
+                scope: PolicySelectorScope::default(),
+            };
+            rules.push(layer_rule);
+        }
+        let mut cycle_rule = rule(PolicyRuleKind::Cycle);
+        cycle_rule.id = "no-workspace-package-cycles".to_owned();
+        cycle_rule.condition = PolicyCondition::Eq {
+            key: "phase".to_owned(),
+            value: json!("source"),
+        };
+        cycle_rule.source = PolicySelector {
+            kind: PolicySelectorKind::Package,
+            field: PolicySelectorField::DisplayName,
+            match_kind: PolicyMatchKind::Prefix,
+            value: "@monorepo/".to_owned(),
+            cardinality: PolicySelectorCardinality::Many,
+            exclude: Vec::new(),
+            scope: PolicySelectorScope::default(),
+        };
+        cycle_rule.target = cycle_rule.source.clone();
+        rules.push(cycle_rule);
+
+        let policy = PolicyConfig {
+            schema_version: "1.0".to_owned(),
+            rules,
+            suppressions: Vec::new(),
+        };
+
+        let result = evaluate_policy_cancellable(
+            "snapshot:large-monorepo",
+            &graph,
+            &policy,
+            crate::service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
+            || false,
+        )?;
+        assert_eq!(result.exit_code, 1);
+        // boundary-00 and boundary-16 both forbid apps/web -> packages/db
+        assert_eq!(result.violations.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn combined_environment_compat_does_not_leak_into_negated_predicates() -> Result<()> {
+        let mut multi_env_edge = edge("e-multi", "a", "b", "profile:production");
+        multi_env_edge.environment = "browser,server".to_owned();
+        let graph = snapshot(vec![multi_env_edge]);
+
+        let mut base_rule = rule(PolicyRuleKind::ForbiddenDependency);
+        base_rule.condition = PolicyCondition::Eq {
+            key: "phase".to_owned(),
+            value: json!("source"),
+        };
+        let rule_id = base_rule.id.clone();
+
+        // `any(environment == "worker,server", not(environment == "browser"))` must
+        // evaluate the negated branch per token so only `server` is covered, leaving
+        // `browser` uncovered and the violation unsuppressed.
+        let mut any_policy = config(base_rule.clone());
+        any_policy.suppressions.push(PolicySuppression {
+            id: "suppress-any-mixed".to_owned(),
+            rule_id: rule_id.clone(),
+            reason: "mixed combined literal and negation".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Any {
+                    conditions: vec![
+                        PolicyCondition::Eq {
+                            key: "environment".to_owned(),
+                            value: json!("worker,server"),
+                        },
+                        PolicyCondition::Not {
+                            condition: Box::new(PolicyCondition::Eq {
+                                key: "environment".to_owned(),
+                                value: json!("browser"),
+                            }),
+                        },
+                    ],
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let any_result = evaluate_policy("snapshot:any-mixed", &graph, &any_policy)?;
+        assert_eq!(any_result.exit_code, 1);
+        assert_eq!(any_result.violations.len(), 1);
+        assert!(any_result.violations[0].suppression.is_none());
+
+        // Adding a browser-specific suppression covers the remaining `browser` token.
+        let mut covered_policy = any_policy;
+        covered_policy.suppressions.push(PolicySuppression {
+            id: "suppress-browser".to_owned(),
+            rule_id: rule_id.clone(),
+            reason: "cover browser".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let covered_result =
+            evaluate_policy("snapshot:any-mixed-covered", &graph, &covered_policy)?;
+        assert_eq!(covered_result.exit_code, 0);
+        assert_eq!(
+            covered_result.violations[0]
+                .suppression
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            Some("suppress-any-mixed")
+        );
+
+        // `all(environment == "browser,server", not(environment == "browser"))` also
+        // leaves `browser` uncovered.
+        let mut all_policy = config(base_rule.clone());
+        all_policy.suppressions.push(PolicySuppression {
+            id: "suppress-all-mixed".to_owned(),
+            rule_id: rule_id.clone(),
+            reason: "combined match with negation".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::All {
+                    conditions: vec![
+                        PolicyCondition::Eq {
+                            key: "environment".to_owned(),
+                            value: json!("browser,server"),
+                        },
+                        PolicyCondition::Not {
+                            condition: Box::new(PolicyCondition::Eq {
+                                key: "environment".to_owned(),
+                                value: json!("browser"),
+                            }),
+                        },
+                    ],
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let all_result = evaluate_policy("snapshot:all-mixed", &graph, &all_policy)?;
+        assert_eq!(all_result.exit_code, 1);
+        assert!(all_result.violations[0].suppression.is_none());
+
+        // Positive `In` with a matching combined literal still suppresses both environments.
+        let mut in_policy = config(base_rule);
+        in_policy.suppressions.push(PolicySuppression {
+            id: "suppress-in-combined".to_owned(),
+            rule_id,
+            reason: "legacy combined list".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::In {
+                    key: "environment".to_owned(),
+                    values: vec![json!("worker"), json!("browser,server")],
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let in_result = evaluate_policy("snapshot:in-combined", &graph, &in_policy)?;
+        assert_eq!(in_result.exit_code, 0);
+        assert_eq!(
+            in_result.violations[0]
+                .suppression
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            Some("suppress-in-combined")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_common_environments_on_edge_path_rejects_not_defined_environment_suppression()
+    -> Result<()> {
+        let mut prefix_edge = edge("e-prefix", "a", "b", "profile:production");
+        prefix_edge.environment = "browser,server".to_owned();
+        prefix_edge.condition = json!({
+            "op": "eq",
+            "key": "environment",
+            "value": "browser"
+        });
+        let mut boundary_edge = edge("e-boundary", "b", "c", "profile:production");
+        boundary_edge.kind = "server_boundary".to_owned();
+        boundary_edge.environment = "browser,server".to_owned();
+        let mut graph = snapshot(vec![prefix_edge, boundary_edge]);
+        for node in &mut graph.nodes {
+            node.kind = "component".to_owned();
+        }
+
+        let mut runtime_rule = rule(PolicyRuleKind::RuntimeBoundary);
+        runtime_rule.source.kind = PolicySelectorKind::Component;
+        runtime_rule.source.field = PolicySelectorField::Id;
+        runtime_rule.source.match_kind = PolicyMatchKind::Exact;
+        runtime_rule.source.cardinality = PolicySelectorCardinality::One;
+        runtime_rule.source.value = "a".to_owned();
+        runtime_rule.target.kind = PolicySelectorKind::Component;
+        runtime_rule.target.field = PolicySelectorField::Id;
+        runtime_rule.target.match_kind = PolicyMatchKind::Exact;
+        runtime_rule.target.cardinality = PolicySelectorCardinality::One;
+        runtime_rule.target.value = "c".to_owned();
+        runtime_rule.condition = PolicyCondition::Eq {
+            key: "environment".to_owned(),
+            value: json!("server"),
+        };
+        let rule_id = runtime_rule.id.clone();
+
+        // Prefix edge is restricted to `browser`, boundary edge to `server`, so
+        // `common_environments` is empty. `not(defined(environment))` must NOT suppress it.
+        let mut not_defined_policy = config(runtime_rule.clone());
+        not_defined_policy.suppressions.push(PolicySuppression {
+            id: "suppress-missing-env".to_owned(),
+            rule_id: rule_id.clone(),
+            reason: "only for env-less violations".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Not {
+                    condition: Box::new(PolicyCondition::Defined {
+                        key: "environment".to_owned(),
+                    }),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let not_defined_result =
+            evaluate_policy("snapshot:empty-common-env", &graph, &not_defined_policy)?;
+        assert_eq!(not_defined_result.exit_code, 1);
+        assert_eq!(not_defined_result.violations.len(), 1);
+        assert!(not_defined_result.violations[0].suppression.is_none());
+
+        // Environment-independent suppression still applies.
+        let mut profile_policy = config(runtime_rule.clone());
+        profile_policy.suppressions.push(PolicySuppression {
+            id: "suppress-profile".to_owned(),
+            rule_id: rule_id.clone(),
+            reason: "profile-wide exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "profile".to_owned(),
+                    value: json!("profile:production"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let profile_result =
+            evaluate_policy("snapshot:empty-common-profile", &graph, &profile_policy)?;
+        assert_eq!(profile_result.exit_code, 0);
+        assert_eq!(
+            profile_result.violations[0]
+                .suppression
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            Some("suppress-profile")
+        );
+
+        // Unconditional suppression (scoped by source) still applies.
+        let mut unconditional_policy = config(runtime_rule.clone());
+        unconditional_policy.suppressions.push(PolicySuppression {
+            id: "suppress-unconditional".to_owned(),
+            rule_id,
+            reason: "unconditional exception".to_owned(),
+            scope: PolicySuppressionScope {
+                source: Some(runtime_rule.source.clone()),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let unconditional_result = evaluate_policy(
+            "snapshot:empty-common-unconditional",
+            &graph,
+            &unconditional_policy,
+        )?;
+        assert_eq!(unconditional_result.exit_code, 0);
+        assert_eq!(
+            unconditional_result.violations[0]
+                .suppression
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            Some("suppress-unconditional")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fan_out_and_fan_in_evaluate_thresholds_and_suppressions_per_environment() -> Result<()> {
+        // 1. FanOut max=1 with one browser-only edge and one server-only edge is within limit.
+        let mut e_browser = edge("e1", "a", "b", "profile:production");
+        e_browser.environment = "browser".to_owned();
+        let mut e_server = edge("e2", "a", "c", "profile:production");
+        e_server.environment = "server".to_owned();
+        let split_fan_out_graph = snapshot(vec![e_browser, e_server]);
+
+        let mut fan_out = rule(PolicyRuleKind::FanOut);
+        fan_out.source = selector("src/ui/a.ts");
+        fan_out.target = selector("src/data/**");
+        fan_out.condition = PolicyCondition::Eq {
+            key: "phase".to_owned(),
+            value: json!("source"),
+        };
+        fan_out.threshold = Some(PolicyThreshold { max: 1 });
+        let split_out_result = evaluate_policy(
+            "snapshot:fan-out-split",
+            &split_fan_out_graph,
+            &config(fan_out.clone()),
+        )?;
+        assert_eq!(split_out_result.exit_code, 0);
+        assert!(split_out_result.violations.is_empty());
+
+        // 2. FanOut max=1 with b(browser,server), c(browser), d(server):
+        //    both browser ({b, c}) and server ({b, d}) exceed max=1.
+        //    A browser-only suppression must NOT hide the server overflow.
+        let mut e_both = edge("e1", "a", "b", "profile:production");
+        e_both.environment = "browser,server".to_owned();
+        let mut e_browser_only = edge("e2", "a", "c", "profile:production");
+        e_browser_only.environment = "browser".to_owned();
+        let mut e_server_only = edge("e3", "a", "d", "profile:production");
+        e_server_only.environment = "server".to_owned();
+        let multi_fan_out_graph = snapshot(vec![e_both, e_browser_only, e_server_only]);
+
+        let fan_out_rule_id = fan_out.id.clone();
+        let mut partial_fan_out_policy = config(fan_out.clone());
+        partial_fan_out_policy.suppressions.push(PolicySuppression {
+            id: "suppress-browser".to_owned(),
+            rule_id: fan_out_rule_id.clone(),
+            reason: "browser fan-out exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let partial_out_result = evaluate_policy(
+            "snapshot:fan-out-partial",
+            &multi_fan_out_graph,
+            &partial_fan_out_policy,
+        )?;
+        assert_eq!(partial_out_result.exit_code, 1);
+        assert_eq!(partial_out_result.violations.len(), 1);
+        assert!(partial_out_result.violations[0].suppression.is_none());
+        assert_eq!(partial_out_result.violations[0].target.id, "d");
+
+        // Covering both exceeding environments suppresses the FanOut violation.
+        let mut full_fan_out_policy = partial_fan_out_policy;
+        full_fan_out_policy.suppressions.push(PolicySuppression {
+            id: "suppress-server".to_owned(),
+            rule_id: fan_out_rule_id,
+            reason: "server fan-out exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("server"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let full_out_result = evaluate_policy(
+            "snapshot:fan-out-full",
+            &multi_fan_out_graph,
+            &full_fan_out_policy,
+        )?;
+        assert_eq!(full_out_result.exit_code, 0);
+        assert_eq!(full_out_result.violations.len(), 1);
+        assert!(full_out_result.violations[0].suppression.is_some());
+
+        // 3. FanIn max=1: browser-only + server-only is within limit.
+        let mut in_browser = edge("e1", "b", "a", "profile:production");
+        in_browser.environment = "browser".to_owned();
+        let mut in_server = edge("e2", "c", "a", "profile:production");
+        in_server.environment = "server".to_owned();
+        let split_fan_in_graph = snapshot(vec![in_browser, in_server]);
+
+        let mut fan_in = rule(PolicyRuleKind::FanIn);
+        fan_in.source = selector("src/data/**");
+        fan_in.target = selector("src/ui/a.ts");
+        fan_in.condition = PolicyCondition::Eq {
+            key: "phase".to_owned(),
+            value: json!("source"),
+        };
+        fan_in.threshold = Some(PolicyThreshold { max: 1 });
+        let split_in_result = evaluate_policy(
+            "snapshot:fan-in-split",
+            &split_fan_in_graph,
+            &config(fan_in.clone()),
+        )?;
+        assert_eq!(split_in_result.exit_code, 0);
+        assert!(split_in_result.violations.is_empty());
+
+        // 4. FanIn max=1 with b(browser,server), c(browser), d(server):
+        //    browser-only suppression leaves server overflow unsuppressed;
+        //    covering both suppresses it.
+        let mut in_both = edge("e1", "b", "a", "profile:production");
+        in_both.environment = "browser,server".to_owned();
+        let mut in_browser_only = edge("e2", "c", "a", "profile:production");
+        in_browser_only.environment = "browser".to_owned();
+        let mut in_server_only = edge("e3", "d", "a", "profile:production");
+        in_server_only.environment = "server".to_owned();
+        let multi_fan_in_graph = snapshot(vec![in_both, in_browser_only, in_server_only]);
+
+        let fan_in_rule_id = fan_in.id.clone();
+        let mut partial_fan_in_policy = config(fan_in);
+        partial_fan_in_policy.suppressions.push(PolicySuppression {
+            id: "suppress-in-browser".to_owned(),
+            rule_id: fan_in_rule_id.clone(),
+            reason: "browser fan-in exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let partial_in_result = evaluate_policy(
+            "snapshot:fan-in-partial",
+            &multi_fan_in_graph,
+            &partial_fan_in_policy,
+        )?;
+        assert_eq!(partial_in_result.exit_code, 1);
+        assert_eq!(partial_in_result.violations.len(), 1);
+        assert!(partial_in_result.violations[0].suppression.is_none());
+        assert_eq!(partial_in_result.violations[0].source.id, "d");
+
+        let mut full_fan_in_policy = partial_fan_in_policy;
+        full_fan_in_policy.suppressions.push(PolicySuppression {
+            id: "suppress-in-server".to_owned(),
+            rule_id: fan_in_rule_id,
+            reason: "server fan-in exception".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("server"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let full_in_result = evaluate_policy(
+            "snapshot:fan-in-full",
+            &multi_fan_in_graph,
+            &full_fan_in_policy,
+        )?;
+        assert_eq!(full_in_result.exit_code, 0);
+        assert_eq!(full_in_result.violations.len(), 1);
+        assert!(full_in_result.violations[0].suppression.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn make_violation_skips_context_materialization_without_suppression_candidates() -> Result<()> {
+        let mut graph = snapshot(vec![edge("e1", "a", "b", "profile:production")]);
+        // Attach a 512 KiB JSON payload to the profile so combined_context_bounded
+        // would charge > 8,000 work units if executed.
+        graph.profiles[0].environment = json!({
+            "mode": "production",
+            "large_blob": "x".repeat(512 * 1024)
+        });
+        let forbidden = rule(PolicyRuleKind::ForbiddenDependency);
+        let admitted = admitted_edges_with_options(&graph, &forbidden, true, true)?;
+        let nodes = graph
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect::<BTreeMap<_, _>>();
+
+        // With no suppression candidates, make_violation_bounded skips context
+        // materialization and succeeds well below the 8,000-unit context cost.
+        let mut work = PolicyEvaluationWork::new(4_000);
+        let violation = make_violation_bounded(
+            &forbidden,
+            &nodes,
+            "a",
+            "b",
+            Some("profile:production"),
+            vec![path_step(admitted[0].edge)],
+            vec![&admitted[0]],
+            "no-suppression-candidates".to_owned(),
+            &[],
+            &mut work,
+            &mut || false,
+        )?;
+        assert!(violation.suppression.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fan_out_does_not_synthesize_combined_environment_from_disjoint_single_env_overflows()
+    -> Result<()> {
+        // Two browser-only targets (b, c) and two server-only targets (d, e):
+        // no edge has "browser,server", so a combined-string suppression must NOT match.
+        let mut e_b1 = edge("e1", "a", "b", "profile:production");
+        e_b1.environment = "browser".to_owned();
+        let mut e_b2 = edge("e2", "a", "c", "profile:production");
+        e_b2.environment = "browser".to_owned();
+        let mut e_s1 = edge("e3", "a", "d", "profile:production");
+        e_s1.environment = "server".to_owned();
+        let mut e_s2 = edge("e4", "a", "e", "profile:production");
+        e_s2.environment = "server".to_owned();
+        let mut graph = snapshot(vec![e_b1, e_b2, e_s1, e_s2]);
+        graph.nodes.push(node("e", "src/data/e.ts"));
+
+        let mut fan_out = rule(PolicyRuleKind::FanOut);
+        fan_out.source = selector("src/ui/a.ts");
+        fan_out.target = selector("src/data/**");
+        fan_out.condition = PolicyCondition::Eq {
+            key: "phase".to_owned(),
+            value: json!("source"),
+        };
+        fan_out.threshold = Some(PolicyThreshold { max: 1 });
+        let rule_id = fan_out.id.clone();
+
+        let mut combined_policy = config(fan_out.clone());
+        combined_policy.suppressions.push(PolicySuppression {
+            id: "suppress-combined".to_owned(),
+            rule_id: rule_id.clone(),
+            reason: "combined string only".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser,server"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let result = evaluate_policy("snapshot:disjoint-fan-out", &graph, &combined_policy)?;
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.violations.len(), 1);
+        assert!(result.violations[0].suppression.is_none());
+
+        // When edges genuinely carry "server,browser", preserve that original order.
+        let mut m1 = edge("m1", "a", "b", "profile:production");
+        m1.environment = "server,browser".to_owned();
+        let mut m2 = edge("m2", "a", "c", "profile:production");
+        m2.environment = "server,browser".to_owned();
+        let ordered_graph = snapshot(vec![m1, m2]);
+        let mut ordered_policy = config(fan_out);
+        ordered_policy.suppressions.push(PolicySuppression {
+            id: "suppress-server-browser".to_owned(),
+            rule_id,
+            reason: "preserve original combined order".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("server,browser"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+        let ordered_result = evaluate_policy(
+            "snapshot:ordered-combined-fan-out",
+            &ordered_graph,
+            &ordered_policy,
+        )?;
+        assert_eq!(ordered_result.exit_code, 0);
+        assert!(ordered_result.violations[0].suppression.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn public_api_impact_path_with_empty_common_environments_ignores_node_environment() -> Result<()>
+    {
+        let consumer = semantic_node(
+            "consumer",
+            "symbol",
+            "src/consumer.ts",
+            json!({"signature":"consumer-v1"}),
+        );
+        let middle = semantic_node(
+            "middle",
+            "symbol",
+            "src/middle.ts",
+            json!({"signature":"middle-v1"}),
+        );
+        let api_v1 = semantic_node(
+            "public-api",
+            "symbol",
+            "src/public.ts",
+            json!({"signature":"v1","environment":"browser"}),
+        );
+        let api_v2 = semantic_node(
+            "public-api",
+            "symbol",
+            "src/public.ts",
+            json!({"signature":"v2","environment":"browser"}),
+        );
+        let mut hop1 = edge("hop1", "consumer", "middle", "profile:production");
+        hop1.environment = "browser".to_owned();
+        let mut hop2 = edge("hop2", "middle", "public-api", "profile:production");
+        hop2.environment = "server".to_owned();
+
+        let mut baseline = snapshot(vec![hop1.clone(), hop2.clone()]);
+        baseline.nodes = vec![api_v1, middle.clone(), consumer.clone()];
+        let mut changed = snapshot(vec![hop1, hop2]);
+        changed.nodes = vec![api_v2, middle, consumer];
+
+        let mut public_rule = rule(PolicyRuleKind::PublicApiChange);
+        public_rule.id = "stable-public-api".to_owned();
+        public_rule.source = PolicySelector {
+            kind: PolicySelectorKind::Symbol,
+            field: PolicySelectorField::Id,
+            match_kind: PolicyMatchKind::Exact,
+            value: "consumer".to_owned(),
+            cardinality: PolicySelectorCardinality::One,
+            exclude: Vec::new(),
+            scope: PolicySelectorScope::default(),
+        };
+        public_rule.target = PolicySelector {
+            kind: PolicySelectorKind::Symbol,
+            field: PolicySelectorField::Id,
+            match_kind: PolicyMatchKind::Exact,
+            value: "public-api".to_owned(),
+            cardinality: PolicySelectorCardinality::One,
+            exclude: Vec::new(),
+            scope: PolicySelectorScope::default(),
+        };
+        public_rule.profiles = PolicyProfileFilter::default();
+        public_rule.condition = PolicyCondition::default();
+
+        let mut policy = config(public_rule);
+        policy.suppressions.push(PolicySuppression {
+            id: "suppress-browser-only".to_owned(),
+            rule_id: "stable-public-api".to_owned(),
+            reason: "browser only".to_owned(),
+            scope: PolicySuppressionScope {
+                condition: Some(PolicyCondition::Eq {
+                    key: "environment".to_owned(),
+                    value: json!("browser"),
+                }),
+                ..PolicySuppressionScope::default()
+            },
+        });
+
+        let result = evaluate_policy_diff(
+            "snapshot:baseline",
+            &baseline,
+            "snapshot:changed",
+            &changed,
+            &policy,
+        )?;
+        assert_eq!(result.api_changes.len(), 1);
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.violations.len(), 1);
+        assert!(result.violations[0].suppression.is_none());
         Ok(())
     }
 }
