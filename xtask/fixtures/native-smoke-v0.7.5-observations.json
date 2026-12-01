@@ -1,0 +1,46 @@
+{
+  "version": "0.7.5",
+  "purpose": "Native output pins collected after semantic and cross-checkout determinism checks, before comparison with stale v0.7.4 hashes. This observation run is not release approval evidence. Temporary observation CI matrix changes are excluded from the release source.",
+  "targets": [
+    {
+      "target": "aarch64-apple-darwin",
+      "query_plan_digest": "bounded-query-plan:sha256:6f2aec9b8e3604f8cf5c9ef5293ec01a915c9d8fcabd52caef0be31ca31c2012",
+      "query_result_digest": "bounded-query-result:sha256:0d187fd1819ea009890a0de2d738b32e6efede9045f8f1818016b7cec1a4bec8",
+      "query_output_sha256": "6fc1ab9e8d71eb0c1b93325120d52b51bde9db0ae638b97c3ac8a8cc1e57ffe5",
+      "profile_plan_digest": "profile-selection-plan:sha256:b793b55ba145b6cd776928434026e4f5c396443de3e815b162b6e7ecfffb0a21",
+      "profile_plan_output_sha256": "3906b05e4ad5596f857163e0e7c04409cbe6c71cc2ff0aa0169af85c83a1a343",
+      "source_commit": "8accec2ea93417937b41be8f2dce8208c5d066f0",
+      "job_url": "https://github.com/TamaT-LLC/depgraph-cli/actions/runs/46611602359/job/142517981799"
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "query_plan_digest": "bounded-query-plan:sha256:f1d2c38a9d3f5d00f702dfaba06906502d17cdd81ed582deb2d27425c9d13ffe",
+      "query_result_digest": "bounded-query-result:sha256:8b9d63d1668183524a3469d41fe90259b28376df5a6502258c9f5e4761a356ed",
+      "query_output_sha256": "665c0e12bee610805e578799da9661e0db5eebb2eea8e7053fa7b18532b3b00c",
+      "profile_plan_digest": "profile-selection-plan:sha256:5b9d308d61b200b507974ad0899f82b1fa68e8209b7a498c913fb2b0bbac3d6f",
+      "profile_plan_output_sha256": "4f275ca539b98b749b4620f003191b708ccf09596c529babfe0326b79584be29",
+      "source_commit": "8accec2ea93417937b41be8f2dce8208c5d066f0",
+      "job_url": "https://github.com/TamaT-LLC/depgraph-cli/actions/runs/46611602359/job/142517981545"
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "query_plan_digest": "bounded-query-plan:sha256:6096f3b1b4cde92abfdd986e2cd5716ed41b44d9c60c41f1767ad504ccd2cce2",
+      "query_result_digest": "bounded-query-result:sha256:425f2a8e33cb846d194566e8f085a392632ac821873df7f02263db53b9fedbd6",
+      "query_output_sha256": "c0cf9d25e215f71936cbdc87442e346d4e2822bbc6cbb57f1a5662e3c75d7f1c",
+      "profile_plan_digest": "profile-selection-plan:sha256:22cad52ef5a209e8d880141db983f9897511dcbcf82598342ae0942f2c757724",
+      "profile_plan_output_sha256": "40b8c7a4642d2be607798b73b0bcac1aca4c9be19f597b65032fc6f670bbf1e3",
+      "source_commit": "8accec2ea93417937b41be8f2dce8208c5d066f0",
+      "job_url": "https://github.com/TamaT-LLC/depgraph-cli/actions/runs/46611602359/job/142517981813"
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "query_plan_digest": "bounded-query-plan:sha256:0a701c93f21a49e958120abb270fddedb388b876e267006cae0f33cfb75a2c1f",
+      "query_result_digest": "bounded-query-result:sha256:9a65735ae135fdac6c266667c7cd88dd617eb476bcdc710bfcc0ea3e8d3b800b",
+      "query_output_sha256": "aa158f7f1a0cfa19e7743b34075609901340869d63cd08e59c08816cbf860dac",
+      "profile_plan_digest": "profile-selection-plan:sha256:c724f41020bc127771bd223bf4971e8def32231c266f38f625b117b10d178f7f",
+      "profile_plan_output_sha256": "b2e4f2d00914918c4a683420d79b68e12166b71b7032805717c0cc439c8243e5",
+      "source_commit": "8accec2ea93417937b41be8f2dce8208c5d066f0",
+      "job_url": "https://github.com/TamaT-LLC/depgraph-cli/actions/runs/46611602359/job/142517981618"
+    }
+  ]
+}
