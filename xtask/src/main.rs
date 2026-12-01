@@ -40,7 +40,7 @@ use sbom::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STABLE_RELEASE_GATE_SCHEMA_VERSION: &str = "stable-release-gate-v2";
 const RELEASE_POST_PUBLISH_EVIDENCE_SCHEMA_VERSION: &str = "release-post-publish-evidence-v1";
-const STABLE_RELEASE_VERSION: &str = "0.7.5";
+const STABLE_RELEASE_VERSION: &str = "0.7.6";
 const STABLE_RELEASE_BASELINE_STATUS: &str = "maintenance-ref-pinned";
 const STABLE_RELEASE_MAINTENANCE_BRANCH: &str = "refs/heads/release/0.7";
 const AGENT_DOGFOOD_REPORT_SCHEMA_VERSION: &str = "agent-dogfood-report-v1";
@@ -721,6 +721,9 @@ fn verify_stable_release_source_guard(root: &Path) -> Result<()> {
         "github.event.workflow_run.head_branch == 'v0.7.4'",
         "V0_7_4_RELEASE_SOURCE_SHA: 20723681e1a84ad16f28446764b9c08c57183ea2",
         "historical_source_sha=\"$V0_7_4_RELEASE_SOURCE_SHA\"",
+        "github.event.workflow_run.head_branch == 'v0.7.5'",
+        "V0_7_5_RELEASE_SOURCE_SHA: 9dd03ba868c5280ec62c43feb10a469d69675f6f",
+        "historical_source_sha=\"$V0_7_5_RELEASE_SOURCE_SHA\"",
         "STABLE_MAINTENANCE_REF: heads/release/0.7",
         "STABLE_MAIN_REF: heads/main",
         "STABLE_BASELINE_STATUS: maintenance-ref-pinned",
