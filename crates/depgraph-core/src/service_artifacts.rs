@@ -18,14 +18,14 @@ use crate::{
     export::{export_filtered_with_partial_metadata, filter_snapshot, partial_export_metadata},
     policy::{
         PolicyAnnotation, PolicyAnnotationLevel, PolicyEntity, PolicyEvidenceSpan, PolicyPathStep,
-        PolicyResultSummary, PolicySelectorKind, PolicySeverity, PublicApiChangeKind,
-        policy_annotations,
+        PolicyResultSummary, PolicyRuleKind, PolicySelectorKind, PolicySeverity,
+        PublicApiChangeKind, policy_annotations,
     },
     policy_engine::{
         evaluate_policy_diff_cancellable, is_policy_evaluation_cancelled,
         is_policy_evaluation_resource_exhausted,
     },
-    service_limits::MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
+    service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
 };
 
 use crate::service::{
@@ -707,8 +707,20 @@ impl DepgraphService {
             .normalized_identity()
             .map_err(|_| DepgraphServiceError::Internal)?;
         let policy_config_digest = stable_id_from_value("policy-config", &policy_value);
-        let rule_factor = policy.rules.len().saturating_add(1);
-        preflight_graph_work(&from, &to, rule_factor, cancellation)?;
+        let public_api_rule_count = policy
+            .rules
+            .iter()
+            .filter(|rule| rule.kind == PolicyRuleKind::PublicApiChange)
+            .count();
+        let from_preflight =
+            (public_api_rule_count > 0).then_some((from.as_ref(), public_api_rule_count));
+        preflight_policy_work_with_limit(
+            from_preflight,
+            &to,
+            policy.rules.len(),
+            MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
+            cancellation,
+        )?;
         check_cancelled(cancellation)?;
         let evaluated = evaluate_policy_diff_cancellable(
             &from_id,
@@ -716,7 +728,7 @@ impl DepgraphService {
             &to_id,
             &to,
             &policy,
-            MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
+            MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
             || cancellation.is_cancelled(),
         )
         .map_err(|source| cancelled_or_policy(source, cancellation))?;
@@ -1373,6 +1385,42 @@ pub(crate) fn preflight_graph_work(
     Ok(())
 }
 
+pub(crate) fn preflight_policy_work_with_limit(
+    from_and_rules: Option<(&GraphSnapshot, usize)>,
+    to: &GraphSnapshot,
+    to_rule_count: usize,
+    maximum_work: usize,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<()> {
+    check_cancelled(cancellation)?;
+    let from_base = from_and_rules.map_or(0, |(snapshot, _)| graph_record_count(snapshot));
+    let from_per_rule = match from_and_rules {
+        Some((snapshot, rule_count)) => snapshot
+            .nodes
+            .len()
+            .checked_add(snapshot.edges.len())
+            .and_then(|count| count.checked_mul(rule_count))
+            .ok_or_else(|| policy_work_limit_error(maximum_work, None))?,
+        None => 0,
+    };
+    let to_base = graph_record_count(to);
+    let to_per_rule = to
+        .nodes
+        .len()
+        .checked_add(to.edges.len())
+        .and_then(|count| count.checked_mul(to_rule_count))
+        .ok_or_else(|| policy_work_limit_error(maximum_work, None))?;
+    let count = from_base
+        .checked_add(from_per_rule)
+        .and_then(|count| count.checked_add(to_base))
+        .and_then(|count| count.checked_add(to_per_rule))
+        .ok_or_else(|| policy_work_limit_error(maximum_work, None))?;
+    if count > maximum_work {
+        return Err(policy_work_limit_error(maximum_work, Some(count)));
+    }
+    Ok(())
+}
+
 fn graph_record_count(snapshot: &GraphSnapshot) -> usize {
     snapshot
         .nodes
@@ -1957,11 +2005,20 @@ fn artifact_items_error(items: usize) -> DepgraphServiceError {
     )
 }
 
-/// Diff, policy, or export selection work beyond the shared artifact budget.
+/// Diff or export selection work beyond the shared artifact budget.
 fn artifact_work_error(observed: Option<usize>) -> DepgraphServiceError {
     DepgraphServiceError::resource_limit(
         DepgraphResourceLimit::ArtifactWorkItems,
         saturating_u64(MAX_SHARED_ARTIFACT_WORK_ITEMS),
+        observed.map(saturating_u64),
+    )
+}
+
+/// Policy evaluation preflight work beyond its bounded preprocessing budget.
+fn policy_work_limit_error(maximum_work: usize, observed: Option<usize>) -> DepgraphServiceError {
+    DepgraphServiceError::resource_limit(
+        DepgraphResourceLimit::PreprocessingWorkItems,
+        saturating_u64(maximum_work),
         observed.map(saturating_u64),
     )
 }
@@ -2004,7 +2061,7 @@ fn cancelled_or_policy(
         cancelled_or(
             DepgraphServiceError::resource_limit(
                 DepgraphResourceLimit::PreprocessingWorkItems,
-                saturating_u64(MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS),
+                saturating_u64(MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS),
                 None,
             ),
             cancellation,

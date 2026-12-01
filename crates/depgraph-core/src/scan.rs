@@ -50,7 +50,7 @@ use crate::{
     },
     profile_selection_preview::plan_repository_profiles,
     profile_selection_rank::profile_selection_doctor_status,
-    service_limits::MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
+    service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
     worker::{
         AdapterKind, EncodedEvent, WorkerEvents, WorkerFailureKind, WorkerOutput, WorkerSpec,
         detect_adapters, is_security_error, locate_worker, probe_worker_version_with_cancellation,
@@ -2047,7 +2047,7 @@ fn complete_scan_with_mode(
             snapshot_id,
             &snapshot,
             &config.policy,
-            MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
+            MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
             || cancellation.is_cancelled(),
         ) {
             Ok(result) => Some(result),

@@ -41,7 +41,9 @@ pub const MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS: usize =
 /// correlation, and profile entry against it too (Issue #620). So do the
 /// snapshot-wide steps of impact: its preflight over every node, site, edge,
 /// and evidence record, the edge adjacency of each direction, and the runtime
-/// context index.
+/// context index. Snapshot-wide architecture policy evaluation (`scan`,
+/// `policy_evaluate`, and health boundary audits) also uses this ceiling
+/// (Issue #663).
 ///
 /// Each snapshot record is visited a bounded number of times, so this work
 /// grows with the snapshot rather than with the request, and the ceiling is
