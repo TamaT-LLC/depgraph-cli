@@ -1393,30 +1393,19 @@ pub(crate) fn preflight_policy_work_with_limit(
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<()> {
     check_cancelled(cancellation)?;
+    // Count only guaranteed upfront work: one-time graph indexing per snapshot
+    // plus one fixed step per rule. Selector candidate filtering and actual
+    // edge/path traversal are enforced by the evaluator's shared work budget.
     let from_base = from_and_rules.map_or(0, |(snapshot, _)| graph_record_count(snapshot));
-    let from_per_rule = match from_and_rules {
-        Some((snapshot, rule_count)) => snapshot
-            .nodes
-            .len()
-            .checked_add(snapshot.edges.len())
-            .and_then(|count| count.checked_mul(rule_count))
-            .ok_or_else(|| policy_work_limit_error(maximum_work, None))?,
-        None => 0,
-    };
+    let from_rules = from_and_rules.map_or(0, |(_, rule_count)| rule_count);
     let to_base = graph_record_count(to);
-    let to_per_rule = to
-        .nodes
-        .len()
-        .checked_add(to.edges.len())
-        .and_then(|count| count.checked_mul(to_rule_count))
-        .ok_or_else(|| policy_work_limit_error(maximum_work, None))?;
     let count = from_base
-        .checked_add(from_per_rule)
+        .checked_add(from_rules)
         .and_then(|count| count.checked_add(to_base))
-        .and_then(|count| count.checked_add(to_per_rule))
-        .ok_or_else(|| policy_work_limit_error(maximum_work, None))?;
+        .and_then(|count| count.checked_add(to_rule_count))
+        .ok_or_else(|| policy_work_limit_error(maximum_work))?;
     if count > maximum_work {
-        return Err(policy_work_limit_error(maximum_work, Some(count)));
+        return Err(policy_work_limit_error(maximum_work));
     }
     Ok(())
 }
@@ -2015,11 +2004,11 @@ fn artifact_work_error(observed: Option<usize>) -> DepgraphServiceError {
 }
 
 /// Policy evaluation preflight work beyond its bounded preprocessing budget.
-fn policy_work_limit_error(maximum_work: usize, observed: Option<usize>) -> DepgraphServiceError {
+fn policy_work_limit_error(maximum_work: usize) -> DepgraphServiceError {
     DepgraphServiceError::resource_limit(
         DepgraphResourceLimit::PreprocessingWorkItems,
         saturating_u64(maximum_work),
-        observed.map(saturating_u64),
+        None,
     )
 }
 
@@ -2075,3 +2064,82 @@ fn cancelled_or_policy(
 
 #[allow(dead_code)]
 fn _closed_policy_kinds(_: PolicySelectorKind, _: EvidenceKind) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use depgraph_store::{
+        CoverageRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord, ScanRecord,
+    };
+    use serde_json::json;
+
+    fn snapshot_with_symbol_nodes(node_count: usize) -> GraphSnapshot {
+        GraphSnapshot {
+            scan: ScanRecord {
+                id: "scan:preflight".to_owned(),
+                root: "/fixture".to_owned(),
+                status: "completed".to_owned(),
+                strict: false,
+                started_at: String::new(),
+                completed_at: None,
+                project_code_executed: false,
+                error: None,
+                parent_snapshot_id: None,
+                source_revision: None,
+                health_policy_config_digest: None,
+                health_analyzer_version: None,
+                health_finding_contract_version: None,
+            },
+            profiles: Vec::new(),
+            nodes: (0..node_count)
+                .map(|index| NodeRecord {
+                    id: format!("sym:{index}"),
+                    kind: "symbol".to_owned(),
+                    locator: format!("src/mod_{index}.ts#sym_{index}"),
+                    display_name: format!("sym_{index}"),
+                    properties: json!({}),
+                })
+                .collect(),
+            sites: Vec::new(),
+            edges: Vec::new(),
+            evidence: Vec::new(),
+            diagnostics: Vec::new(),
+            file_coverage: Vec::new(),
+            adapter_logs: Vec::new(),
+            coverage: CoverageRecord::default(),
+            profile_matrix: ProfileMatrixRecord::default(),
+            analysis_dependency_coverage: None,
+        }
+    }
+
+    #[test]
+    fn preflight_policy_work_does_not_multiply_filtered_nodes_by_rule_count() {
+        let from = snapshot_with_symbol_nodes(100_000);
+        let to = snapshot_with_symbol_nodes(100_000);
+        let cancellation = CancellationToken::new();
+
+        // 100,000 symbol nodes per snapshot + 100 boundary rules would exceed
+        // 16,000,000 if all nodes were multiplied by rule count, even though
+        // file selectors skip symbol nodes via the one-time snapshot index.
+        let ok = preflight_policy_work_with_limit(
+            Some((&from, 100)),
+            &to,
+            100,
+            MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
+            &cancellation,
+        );
+        assert!(ok.is_ok());
+
+        // Still fails fast when upfront indexing + fixed rule work exceeds the limit.
+        let err =
+            preflight_policy_work_with_limit(Some((&from, 100)), &to, 100, 200_199, &cancellation)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            DepgraphServiceError::ResourceLimitExceeded {
+                limit: DepgraphResourceLimit::PreprocessingWorkItems,
+                ..
+            }
+        ));
+    }
+}
