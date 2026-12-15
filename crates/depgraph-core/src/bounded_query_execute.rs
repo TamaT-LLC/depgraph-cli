@@ -162,63 +162,75 @@ fn canonical_json_value_string(value: &Value) -> String {
 }
 
 pub fn bounded_query_result_digest(result: &BoundedQueryResult) -> String {
+    // Exhaustively destructure `BoundedQueryResult` and `BoundedQueryExecutionMetrics`
+    // so adding a field fails to compile until it is included in the digest.
+    let BoundedQueryResult {
+        schema_version,
+        contract_version,
+        plan_digest,
+        snapshot_id,
+        graph_digest,
+        complete,
+        rows,
+        metrics:
+            BoundedQueryExecutionMetrics {
+                source_node_tests,
+                traversal_states,
+                edge_tests,
+                site_tests,
+                evidence_tests,
+                result_rows,
+                serialized_output_bytes,
+                working_memory_bytes,
+            },
+        result_digest: _,
+    } = result;
     // Keys match `canonical_json(&serde_json::to_value(result))` with
     // `result_digest` cleared, emitted in sorted key order without cloning rows.
     let mut hasher = Sha256::new();
     let mut writer = Sha256Writer(&mut hasher);
     io::Write::write_all(&mut writer, b"{\"complete\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.complete).expect("bool serialization cannot fail");
+    serde_json::to_writer(&mut writer, complete).expect("bool serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"contract_version\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.contract_version)
-        .expect("string serialization cannot fail");
+    serde_json::to_writer(&mut writer, contract_version).expect("string serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"graph_digest\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.graph_digest)
-        .expect("string serialization cannot fail");
+    serde_json::to_writer(&mut writer, graph_digest).expect("string serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"metrics\":{\"edge_tests\":")
         .expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.metrics.edge_tests)
-        .expect("u64 serialization cannot fail");
+    serde_json::to_writer(&mut writer, edge_tests).expect("u64 serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"evidence_tests\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.metrics.evidence_tests)
-        .expect("u64 serialization cannot fail");
+    serde_json::to_writer(&mut writer, evidence_tests).expect("u64 serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"result_rows\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.metrics.result_rows)
-        .expect("u64 serialization cannot fail");
+    serde_json::to_writer(&mut writer, result_rows).expect("u64 serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"serialized_output_bytes\":")
         .expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.metrics.serialized_output_bytes)
+    serde_json::to_writer(&mut writer, serialized_output_bytes)
         .expect("u64 serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"site_tests\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.metrics.site_tests)
-        .expect("u64 serialization cannot fail");
+    serde_json::to_writer(&mut writer, site_tests).expect("u64 serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"source_node_tests\":")
         .expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.metrics.source_node_tests)
-        .expect("u64 serialization cannot fail");
+    serde_json::to_writer(&mut writer, source_node_tests).expect("u64 serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"traversal_states\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.metrics.traversal_states)
-        .expect("u64 serialization cannot fail");
+    serde_json::to_writer(&mut writer, traversal_states).expect("u64 serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"working_memory_bytes\":")
         .expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.metrics.working_memory_bytes)
+    serde_json::to_writer(&mut writer, working_memory_bytes)
         .expect("u64 serialization cannot fail");
     io::Write::write_all(&mut writer, b"},\"plan_digest\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.plan_digest)
-        .expect("string serialization cannot fail");
+    serde_json::to_writer(&mut writer, plan_digest).expect("string serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"result_digest\":\"\",\"rows\":[")
         .expect("hasher write cannot fail");
-    for (index, row) in result.rows.iter().enumerate() {
+    for (index, row) in rows.iter().enumerate() {
         if index > 0 {
             io::Write::write_all(&mut writer, b",").expect("hasher write cannot fail");
         }
         write_canonical_json_slice(row, &mut writer).expect("row serialization cannot fail");
     }
     io::Write::write_all(&mut writer, b"],\"schema_version\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.schema_version)
-        .expect("string serialization cannot fail");
+    serde_json::to_writer(&mut writer, schema_version).expect("string serialization cannot fail");
     io::Write::write_all(&mut writer, b",\"snapshot_id\":").expect("hasher write cannot fail");
-    serde_json::to_writer(&mut writer, &result.snapshot_id)
-        .expect("string serialization cannot fail");
+    serde_json::to_writer(&mut writer, snapshot_id).expect("string serialization cannot fail");
     io::Write::write_all(&mut writer, b"}").expect("hasher write cannot fail");
     format!(
         "bounded-query-result:sha256:{}",
@@ -2191,6 +2203,15 @@ mod tests {
         assert_eq!(first.plan_digest, second.plan_digest);
         assert_eq!(first.result_digest, second.result_digest);
         assert_eq!(first.result_digest, bounded_query_result_digest(&first));
+        let mut cleared = first.clone();
+        cleared.result_digest.clear();
+        assert_eq!(
+            first.result_digest,
+            depgraph_protocol::stable_id_from_value(
+                "bounded-query-result",
+                &serde_json::to_value(&cleared).expect("result serializes to Value"),
+            )
+        );
         assert_eq!(first.rows[0][0]["id"], second.rows[0][0]["id"]);
     }
 

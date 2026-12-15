@@ -2995,8 +2995,9 @@ mod tests {
                 "owner mismatch for {probe:?}"
             );
         }
-        // `path == unit_root` (without trailing `/`) must fall back to the root
-        // unit `.`, matching `auxiliary_owner`'s `starts_with("{unit_root}/")`.
+        // A unit owns only paths strictly below its root (`"{unit_root}/..."`),
+        // so `path == unit_root` (without trailing `/`) must fall back to the
+        // root unit `.`.
         assert_eq!(
             index.owner("apps/web").map(|u| u.unit_root.as_str()),
             Some(".")

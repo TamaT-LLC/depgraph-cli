@@ -27,6 +27,7 @@ type goSemanticReferenceContext struct {
 	packageLocator string
 	moduleDir      string
 	structOwners   map[*types.Struct]*types.TypeName
+	allLocations   map[string]goSemanticSourceSpanKey
 	declared       bool
 }
 
@@ -328,14 +329,36 @@ func (c *goSemanticReferenceContext) addReferenceNode(nodeValue Node, locationKe
 	return true
 }
 
-func (c *goSemanticReferenceContext) applySingleLocation(properties map[string]any, key string) {
+func (c *goSemanticReferenceContext) declarationLocations() map[string]goSemanticSourceSpanKey {
+	if c.allLocations != nil {
+		return c.allLocations
+	}
+	cacheKey := strings.Join(c.reference.CompiledGoFiles, "\x00")
+	if c.extractor.referenceLocationCache != nil {
+		if cached, ok := c.extractor.referenceLocationCache[cacheKey]; ok {
+			c.allLocations = cached
+			return cached
+		}
+	}
 	locations := goReferenceDeclarationLocationsForKeys(
 		c.extractor.state.root,
 		c.reference.CompiledGoFiles,
-		map[string]struct{}{key: {}},
+		nil,
 		c.extractor.state.confinedFiles,
 	)
-	applyGoReferenceLocation(properties, locations, key)
+	if locations == nil {
+		locations = map[string]goSemanticSourceSpanKey{}
+	}
+	c.allLocations = locations
+	if c.extractor.referenceLocationCache == nil {
+		c.extractor.referenceLocationCache = map[string]map[string]goSemanticSourceSpanKey{}
+	}
+	c.extractor.referenceLocationCache[cacheKey] = locations
+	return locations
+}
+
+func (c *goSemanticReferenceContext) applySingleLocation(properties map[string]any, key string) {
+	applyGoReferenceLocation(properties, c.declarationLocations(), key)
 }
 
 func sameStringSlice(left, right []string) bool {
@@ -373,14 +396,19 @@ func (e *goSemanticExtractor) pruneReferenceNodes() {
 		}
 	}
 	for ctx, nodeIDs := range survivingByCtx {
-		neededKeys := make(map[string]struct{}, len(nodeIDs))
-		for _, nodeID := range nodeIDs {
-			ref := e.referenceNodeLocs[nodeID]
-			neededKeys[ref.key] = struct{}{}
+		var locations map[string]goSemanticSourceSpanKey
+		if ctx.allLocations != nil {
+			locations = ctx.allLocations
+		} else {
+			neededKeys := make(map[string]struct{}, len(nodeIDs))
+			for _, nodeID := range nodeIDs {
+				ref := e.referenceNodeLocs[nodeID]
+				neededKeys[ref.key] = struct{}{}
+			}
+			locations = goReferenceDeclarationLocationsForKeys(
+				e.state.root, ctx.reference.CompiledGoFiles, neededKeys, e.state.confinedFiles,
+			)
 		}
-		locations := goReferenceDeclarationLocationsForKeys(
-			e.state.root, ctx.reference.CompiledGoFiles, neededKeys, e.state.confinedFiles,
-		)
 		for _, nodeID := range nodeIDs {
 			ref := e.referenceNodeLocs[nodeID]
 			delete(e.referenceNodeLocs, nodeID)
@@ -404,11 +432,7 @@ func (e *goSemanticExtractor) ensureSingleReferenceNodeLocation(nodeID string) {
 	if !exists {
 		return
 	}
-	needed := map[string]struct{}{ref.key: {}}
-	locations := goReferenceDeclarationLocationsForKeys(
-		e.state.root, ref.ctx.reference.CompiledGoFiles, needed, e.state.confinedFiles,
-	)
-	applyGoReferenceLocation(node.Properties, locations, ref.key)
+	applyGoReferenceLocation(node.Properties, ref.ctx.declarationLocations(), ref.key)
 }
 
 // referencedNodeIDs is the set of node IDs that a retained site or edge of

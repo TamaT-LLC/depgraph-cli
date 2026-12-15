@@ -2230,10 +2230,14 @@ impl State {
         let mut worklist = VecDeque::new();
         for ((package_index, rel_path), contexts) in &self.source_module_contexts {
             for context in contexts {
-                worklist.push_back(((*package_index, rel_path.clone()), context.clone()));
+                worklist.push_back((
+                    (*package_index, rel_path.clone()),
+                    context.clone(),
+                    vec![rel_path.clone()],
+                ));
             }
         }
-        while let Some(((package_index, rel_path), context)) = worklist.pop_front() {
+        while let Some(((package_index, rel_path), context, ancestry)) = worklist.pop_front() {
             let Some(&source_index) = sources_by_key.get(&(package_index, rel_path.as_str()))
             else {
                 continue;
@@ -2268,6 +2272,9 @@ impl State {
                 edges
             });
             for (candidate, inline_ancestors, name) in edges.iter() {
+                if *candidate == rel_path || ancestry.iter().any(|visited| visited == candidate) {
+                    continue;
+                }
                 let mut path = context.path.clone();
                 path.extend(inline_ancestors.iter().cloned());
                 path.push(name.clone());
@@ -2281,7 +2288,10 @@ impl State {
                     .or_default()
                     .insert(child.clone())
                 {
-                    worklist.push_back(((package_index, candidate.clone()), child));
+                    let mut child_ancestry = Vec::with_capacity(ancestry.len() + 1);
+                    child_ancestry.extend(ancestry.iter().cloned());
+                    child_ancestry.push(candidate.clone());
+                    worklist.push_back(((package_index, candidate.clone()), child, child_ancestry));
                 }
             }
         }

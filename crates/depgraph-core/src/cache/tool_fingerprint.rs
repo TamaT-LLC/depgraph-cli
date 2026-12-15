@@ -111,15 +111,6 @@ impl RuntimeVersionCache {
             entries.insert(canonical, (before, version.to_owned()));
         }
     }
-
-    fn insert_verified(&self, canonical: PathBuf, stamp: FileStamp, version: String) {
-        if !self.enabled {
-            return;
-        }
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(canonical, (stamp, version));
-        }
-    }
 }
 
 /// A full read of one canonical artifact. `stamp` is `None` when the stamp
@@ -268,17 +259,6 @@ impl ToolFingerprintMemo {
     }
 
     pub(super) fn remember_tool_probe(&self, key: ToolKey, probe: ToolProbe) {
-        if key.name == "node"
-            && key.arguments.len() == 1
-            && key.arguments[0] == "--version"
-            && let Ok(version) = std::str::from_utf8(&probe.stdout)
-        {
-            self.runtime_versions.insert_verified(
-                key.artifact.clone(),
-                probe.stamp,
-                version.to_owned(),
-            );
-        }
         if let Ok(mut tools) = self.tools.lock() {
             tools.insert(key, probe);
         }
@@ -344,4 +324,44 @@ fn file_stamp(path: &Path, racy_window: Duration) -> Option<FileStamp> {
 #[cfg(not(unix))]
 fn file_stamp(_path: &Path, _racy_window: Duration) -> Option<FileStamp> {
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remember_tool_probe_does_not_overwrite_neutral_runtime_version_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shim = dir.path().join("node");
+        fs::write(&shim, "#!/bin/sh\necho v24.0.0\n").expect("write shim");
+        let canonical = shim.canonicalize().expect("canonicalize shim");
+
+        let memo = ToolFingerprintMemo::without_racy_window();
+        let runtime_cache = memo.runtime_version_cache();
+        let before = runtime_cache.trusted_stamp(&shim);
+        assert!(before.is_some(), "trusted_stamp must succeed on unix");
+        runtime_cache.remember_if_unchanged(&shim, before, "v24.0.0\n");
+        assert_eq!(runtime_cache.get(&shim).as_deref(), Some("v24.0.0\n"));
+
+        // A cwd-dependent fingerprint probe (e.g. a mise/Volta shim picking Node 20
+        // in the repo directory) must NOT overwrite the neutral-directory probe cached
+        // for web worker validation.
+        let stamp = before.expect("checked above");
+        memo.remember_tool_probe(
+            ToolKey {
+                artifact: canonical,
+                program: shim.clone(),
+                name: "node".to_owned(),
+                arguments: vec!["--version".to_owned()],
+            },
+            ToolProbe {
+                stamp,
+                identity: "node-v20".to_owned(),
+                stdout: b"v20.11.0\n".to_vec(),
+            },
+        );
+
+        assert_eq!(runtime_cache.get(&shim).as_deref(), Some("v24.0.0\n"));
+    }
 }

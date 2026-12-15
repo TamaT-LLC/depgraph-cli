@@ -326,4 +326,18 @@ func TestGoReferenceNodeCollisionBetweenVariantsAndTargetOwnership(t *testing.T)
 	if _, survives := extB2.state.nodes[sharedID]; !survives {
 		t.Fatalf("case (b2) target-owned Shared node %s was wrongly pruned", sharedID)
 	}
+
+	// Verify collision resolution populates and reuses the cached declaration
+	// location table per CompiledGoFiles set rather than reparsing per symbol.
+	if len(extB1.referenceLocationCache) != 1 {
+		t.Fatalf("case (b1) referenceLocationCache entries = %d, want 1", len(extB1.referenceLocationCache))
+	}
+	for _, ctx := range extB1.referencePackagesByPath[pkgPath] {
+		if ctx.allLocations == nil {
+			t.Fatalf("case (b1) expected ctx.allLocations to be populated and cached")
+		}
+		if _, ok := ctx.allLocations["Shared"]; !ok {
+			t.Fatalf("case (b1) cached allLocations missing Shared: %+v", ctx.allLocations)
+		}
+	}
 }

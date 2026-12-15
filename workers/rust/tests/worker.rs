@@ -4147,3 +4147,121 @@ pub fn helper(x: u32) -> u32 {
         ResolutionStatus::Unresolved
     );
 }
+
+#[test]
+fn circular_mod_declarations_terminate_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("circular-mod");
+    write_minimal_crate(
+        &root,
+        "circular-mod",
+        concat!(
+            "#[cfg(any())]\n",
+            "mod lib;\n",
+            "mod a;\n",
+            "pub fn root() {}\n",
+        ),
+    );
+    fs::write(
+        root.join("src/a.rs"),
+        "#[path = \"b.rs\"]\nmod b;\npub fn a() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/b.rs"),
+        "#[path = \"a.rs\"]\nmod a;\npub fn b() {}\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_depgraph-rust-worker"))
+        .arg("--root")
+        .arg(&root)
+        .arg("--scan-id")
+        .arg("circular-mod")
+        .env_remove("DEPGRAPH_PROFILE_CONFIG")
+        .env("DEPGRAPH_RUST_SYNTAX_ONLY", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "circular mod worker failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let validated = validate_safe_semantic_ndjson(Cursor::new(output.stdout)).unwrap();
+    let file_paths: BTreeSet<&str> = validated
+        .nodes
+        .values()
+        .filter(|node| node.kind == "file")
+        .filter_map(|node| node.properties["path"].as_str())
+        .collect();
+    assert!(file_paths.contains("src/lib.rs"));
+    assert!(file_paths.contains("src/a.rs"));
+    assert!(file_paths.contains("src/b.rs"));
+}
+
+#[test]
+fn repeated_sysroot_generic_function_calls_keep_identical_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("sysroot-generic-repeat");
+    write_minimal_crate(
+        &root,
+        "sysroot-generic-repeat",
+        concat!(
+            "use std::mem::drop;\n",
+            "pub fn first(x: u8) { drop(x); }\n",
+            "pub fn second(y: u8) { drop(y); }\n",
+        ),
+    );
+    let sysroot = temp.path().join("rust-sysroot");
+    write_attested_sysroot(&sysroot, |crate_name| {
+        if crate_name == "std" {
+            "pub mod mem { pub fn drop<T>(_value: T) {} }\n".to_owned()
+        } else {
+            format!("pub struct {crate_name};\n")
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_depgraph-rust-worker"))
+        .arg("--root")
+        .arg(&root)
+        .arg("--scan-id")
+        .arg("sysroot-generic-repeat")
+        .env_remove("DEPGRAPH_PROFILE_CONFIG")
+        .env("DEPGRAPH_RUST_RELEASE_GATE", "release-gate-verified")
+        .env("DEPGRAPH_RUST_SYSROOT_ROOT", &sysroot)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "worker failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let validated = validate_safe_semantic_ndjson(Cursor::new(output.stdout)).unwrap();
+    let profile = validated.profiles.values().next().unwrap();
+    if profile.properties["rust_hir_toolchain_status"] != "compatible" {
+        return;
+    }
+    assert_eq!(profile.properties["rust_hir_sysroot_status"], "attested");
+    assert_eq!(
+        profile.properties["rust_hir_status"],
+        "import-type-call-graph-emitted"
+    );
+
+    let drop_calls: Vec<_> = validated
+        .sites
+        .values()
+        .filter(|site| site.kind == "call" && site.specifier == "drop")
+        .collect();
+    assert_eq!(
+        drop_calls.len(),
+        2,
+        "expected both calls to std::mem::drop to be recorded"
+    );
+    assert_eq!(drop_calls[0].resolution_status, ResolutionStatus::Resolved);
+    assert_eq!(
+        drop_calls[0].resolution_status,
+        drop_calls[1].resolution_status
+    );
+    assert_eq!(drop_calls[0].target_ids.len(), 1);
+    assert_eq!(drop_calls[0].target_ids, drop_calls[1].target_ids);
+}

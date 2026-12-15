@@ -819,7 +819,7 @@ function collectSources(
       );
       break;
     }
-    if (!seenPaths.add(source.relativePath)) {
+    if (seenPaths.has(source.relativePath)) {
       collection.limitIssue = issue(
         "typescript_semantic_duplicate_source_path",
         `TypeScript semantic source path was provided more than once: ${source.relativePath}`,
@@ -828,6 +828,7 @@ function collectSources(
       );
       break;
     }
+    seenPaths.add(source.relativePath);
     if (!sourceMatchesInventory(source)) {
       collection.limitIssue = issue(
         "typescript_semantic_source_identity_mismatch",
@@ -2057,7 +2058,8 @@ export function validateTypeScriptRawDefinitionDelta(
     let current = definition;
     let depth = 0;
     for (;;) {
-      if (!seenOwners.add(current.key)) throw new DeltaValidationError(`definition ownership cycle at ${current.key}`);
+      if (seenOwners.has(current.key)) throw new DeltaValidationError(`definition ownership cycle at ${current.key}`);
+      seenOwners.add(current.key);
       if (current.owner.kind === "file") break;
       depth += 1;
       if (depth > MAX_AST_DEPTH) throw new DeltaValidationError(`definition ownership exceeds depth ${MAX_AST_DEPTH}`);

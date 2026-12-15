@@ -239,9 +239,10 @@ class GraphBuilder {
       seen = new Set<string>(),
       depth = 0,
     ): PackageRecord => {
-      if (depth > MAX_SEMANTIC_OWNERSHIP_DEPTH || !seen.add(definition.key)) {
+      if (depth > MAX_SEMANTIC_OWNERSHIP_DEPTH || seen.has(definition.key)) {
         throw new Error("TypeScript generic origin cycle or depth limit exceeded");
       }
+      seen.add(definition.key);
       if (definition.genericOrigin !== undefined) {
         const origin = definitions.get(definition.genericOrigin);
         if (!origin) throw new Error(`generic TypeScript definition ${definition.key} has no origin`);

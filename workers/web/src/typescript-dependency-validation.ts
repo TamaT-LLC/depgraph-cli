@@ -3060,9 +3060,10 @@ function validateTypeScriptDependencyClosure(
   for (const site of delta.sites) {
     if (site.kind === "web_import" && site.evidence.occurrenceKind === "import_type") {
       const evidenceKey = `${site.evidence.relativePath}\0${site.evidence.startOffset}\0${site.evidence.endOffset}`;
-      if (!inlineImportEvidence.add(evidenceKey)) {
+      if (inlineImportEvidence.has(evidenceKey)) {
         throw new DependencyContractError("raw inline import evidence is duplicated");
       }
+      inlineImportEvidence.add(evidenceKey);
     }
     if (previousSiteKey !== "" && compareStrings(previousSiteKey, site.key) >= 0) {
       throw new DependencyContractError("raw dependency sites are not strictly sorted");
@@ -3106,9 +3107,11 @@ function validateTypeScriptDependencyClosure(
       throw new DependencyContractError("raw call site key is not canonical");
     }
     const validationKey = `${call.evidence.startOffset}\0${call.evidence.endOffset}\0${call.evidence.occurrenceKind}`;
-    if (!seenCallSpans.add(`${call.evidence.relativePath}\0${validationKey}`)) {
+    const callSpanKey = `${call.evidence.relativePath}\0${validationKey}`;
+    if (seenCallSpans.has(callSpanKey)) {
       throw new DependencyContractError("raw call occurrence is duplicated");
     }
+    seenCallSpans.add(callSpanKey);
     const targetKeys = call.targets.map(targetSortKey);
     if (targetKeys.some((key, index) => index > 0 && targetKeys[index - 1]! >= key)) {
       throw new DependencyContractError("raw call targets are not unique and canonical-sorted");

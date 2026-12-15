@@ -313,8 +313,12 @@ export async function inventoryFiles(root: string): Promise<FileInventory> {
     const files: string[] = [];
     const issues: FileInventoryIssue[] = [];
     for (const part of orderedParts) {
-      files.push(...part.files);
-      issues.push(...part.issues);
+      for (const file of part.files) {
+        files.push(file);
+      }
+      for (const issue of part.issues) {
+        issues.push(issue);
+      }
     }
     return { files, issues };
   }

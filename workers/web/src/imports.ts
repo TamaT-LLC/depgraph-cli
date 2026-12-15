@@ -479,13 +479,14 @@ export interface ScannedTypeScriptFile {
   readonly codeTokens: readonly TypeScriptSyntaxToken[];
 }
 
+// NonTextFileMarkerTrivia is returned by TypeScript's scanner even when
+// skipTrivia=true, so it must stay out of TRIVIA_SYNTAX_KINDS for token parity.
 const TRIVIA_SYNTAX_KINDS: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.WhitespaceTrivia,
   SyntaxKind.NewLineTrivia,
   SyntaxKind.SingleLineCommentTrivia,
   SyntaxKind.MultiLineCommentTrivia,
   SyntaxKind.ConflictMarkerTrivia,
-  SyntaxKind.NonTextFileMarkerTrivia,
 ]);
 
 function isLeadingShebangToken(token: Token): boolean {

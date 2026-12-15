@@ -2710,10 +2710,10 @@ impl Extractor<'_> {
             });
         }
         let definition = Definition::Function(function);
-        if (self.node_ids.contains_key(&definition)
-            || self.sysroot_node_ids.contains_key(&definition))
-            && self.function_requires_instance(function)
-        {
+        // Only local definitions (`self.node_ids`) participate in generic
+        // function instantiation; sysroot definitions are resolved lazily to
+        // their canonical origin node and must not depend on encounter order.
+        if self.node_ids.contains_key(&definition) && self.function_requires_instance(function) {
             return self.unresolved_resolution(
                 crate_key,
                 "call",

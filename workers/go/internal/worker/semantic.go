@@ -46,6 +46,7 @@ type goSemanticExtractor struct {
 	referencePackagesByPath map[string][]*goSemanticReferenceContext
 	declaredReferencePaths  map[string]bool
 	referenceNodeLocs       map[string]goReferenceNodeLocationRef
+	referenceLocationCache  map[string]map[string]goSemanticSourceSpanKey
 	namedTypeRecords        map[string]goSemanticNamedTypeEntry
 	externalTypeIDs         map[goExternalTypeKey]string
 	externalSymbolIDs       map[goExternalSymbolKey]string
@@ -142,6 +143,7 @@ func (s *scannerState) extractGoSemanticGraph(sources []*sourceFile) {
 		referencePackagesByPath: map[string][]*goSemanticReferenceContext{},
 		declaredReferencePaths:  map[string]bool{},
 		referenceNodeLocs:       map[string]goReferenceNodeLocationRef{},
+		referenceLocationCache:  map[string]map[string]goSemanticSourceSpanKey{},
 		namedTypeRecords:        map[string]goSemanticNamedTypeEntry{},
 		externalTypeIDs:         map[goExternalTypeKey]string{},
 		externalSymbolIDs:       map[goExternalSymbolKey]string{},

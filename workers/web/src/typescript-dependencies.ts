@@ -755,11 +755,17 @@ function createPrewarmBuckets(): PrewarmTargetBuckets {
   return { symbolNodes: [], typeNodes: [], callNodes: [], exportSpecifiers: [] };
 }
 
+function appendAll<T>(target: T[], source: readonly T[]): void {
+  for (const item of source) {
+    target.push(item);
+  }
+}
+
 function mergePrewarmBuckets(target: PrewarmTargetBuckets, source: PrewarmTargetBuckets): void {
-  target.symbolNodes.push(...source.symbolNodes);
-  target.typeNodes.push(...source.typeNodes);
-  target.callNodes.push(...source.callNodes);
-  target.exportSpecifiers.push(...source.exportSpecifiers);
+  appendAll(target.symbolNodes, source.symbolNodes);
+  appendAll(target.typeNodes, source.typeNodes);
+  appendAll(target.callNodes, source.callNodes);
+  appendAll(target.exportSpecifiers, source.exportSpecifiers);
 }
 
 function collectPrewarmTargetsForSource(

@@ -512,6 +512,22 @@ pub(crate) fn read_git_churn_cancellable(
     root: &Path,
     maximum_commits: u32,
     path_filters: &[String],
+    is_cancelled: impl FnMut() -> bool,
+) -> Result<GitChurn> {
+    read_git_churn_with_output_limit_cancellable(
+        root,
+        maximum_commits,
+        path_filters,
+        MAX_GIT_OUTPUT_BYTES,
+        is_cancelled,
+    )
+}
+
+fn read_git_churn_with_output_limit_cancellable(
+    root: &Path,
+    maximum_commits: u32,
+    path_filters: &[String],
+    maximum_output_bytes: usize,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<GitChurn> {
     if maximum_commits == 0 {
@@ -560,62 +576,129 @@ pub(crate) fn read_git_churn_cancellable(
         ],
         &mut is_cancelled,
     )?;
-    let mut commit_stdin = Vec::with_capacity(commit_bytes.len());
+    let mut commits = Vec::new();
     for field in nul_fields(&commit_bytes) {
         check_cancelled(&mut is_cancelled)?;
         let oid = parse_utf8_field(field, "Git commit ID")?;
         validate_object_id("Git commit", &oid)?;
-        commit_stdin.extend_from_slice(oid.as_bytes());
-        commit_stdin.push(b'\n');
+        commits.push(oid);
     }
 
     let mut counts_by_path = BTreeMap::<String, u64>::new();
     let mut path_occurrences = 0_usize;
-    if !commit_stdin.is_empty() {
-        check_cancelled(&mut is_cancelled)?;
-        let paths = git_bytes_with_stdin_cancellable(
+    if !commits.is_empty() {
+        read_git_churn_diff_tree_chunk(
             &git,
             &repository_root,
-            [
-                "diff-tree",
-                "--stdin",
-                "--root",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "-z",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--ignore-submodules=none",
-            ],
-            Some(commit_stdin),
+            &prefix,
+            &commits,
+            maximum_output_bytes,
             &mut is_cancelled,
-        )?;
-        parse_nul_paths(&paths, &prefix, &mut is_cancelled, |path| {
-            if path_occurrences >= MAX_CHANGED_PATHS {
-                return Err(ImpactChangedSetPreprocessingExhausted {
-                    limit: crate::DepgraphResourceLimit::ChangedPaths,
-                    maximum: MAX_CHANGED_PATHS,
+            &mut |path| {
+                if path_occurrences >= MAX_CHANGED_PATHS {
+                    return Err(ImpactChangedSetPreprocessingExhausted {
+                        limit: crate::DepgraphResourceLimit::ChangedPaths,
+                        maximum: MAX_CHANGED_PATHS,
+                    }
+                    .into());
                 }
-                .into());
-            }
-            path_occurrences += 1;
-            if normalized_filters.is_empty()
-                || normalized_filters
-                    .iter()
-                    .any(|filter| path_matches_filter(&path, filter))
-            {
-                let count = counts_by_path.entry(path).or_insert(0);
-                *count = count.saturating_add(1);
-            }
-            Ok(())
-        })?;
+                path_occurrences += 1;
+                if normalized_filters.is_empty()
+                    || normalized_filters
+                        .iter()
+                        .any(|filter| path_matches_filter(&path, filter))
+                {
+                    let count = counts_by_path.entry(path).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                Ok(())
+            },
+        )?;
     }
     Ok(GitChurn {
         head,
         counts_by_path,
     })
+}
+
+fn is_input_bytes_exhausted(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ImpactChangedSetPreprocessingExhausted>()
+        .is_some_and(|exhausted| exhausted.limit == crate::DepgraphResourceLimit::InputBytes)
+}
+
+fn read_git_churn_diff_tree_chunk(
+    git: &Path,
+    repository_root: &Path,
+    prefix: &str,
+    commits: &[String],
+    maximum_output_bytes: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+    visit: &mut impl FnMut(String) -> Result<()>,
+) -> Result<()> {
+    if commits.is_empty() {
+        return Ok(());
+    }
+    check_cancelled(is_cancelled)?;
+    let stdin_len = commits.iter().map(|oid| oid.len() + 1).sum();
+    let mut commit_stdin = Vec::with_capacity(stdin_len);
+    for oid in commits {
+        commit_stdin.extend_from_slice(oid.as_bytes());
+        commit_stdin.push(b'\n');
+    }
+    let pathspec = (!prefix.is_empty()).then(|| format!(":(top,literal){prefix}"));
+    let mut args = vec![
+        "diff-tree",
+        "--stdin",
+        "--root",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+    ];
+    if let Some(pathspec) = pathspec.as_deref() {
+        args.push("--");
+        args.push(pathspec);
+    }
+    match git_bytes_with_stdin_and_limit_cancellable(
+        git,
+        repository_root,
+        args,
+        Some(commit_stdin),
+        maximum_output_bytes,
+        is_cancelled,
+    ) {
+        Ok(paths) => parse_nul_paths(&paths, prefix, is_cancelled, visit),
+        Err(error) if is_input_bytes_exhausted(&error) && commits.len() > 1 => {
+            // Preserve the per-commit output byte bound: if a batched invocation
+            // exceeds the byte cap across multiple commits, bisect until each
+            // chunk fits or a single commit genuinely exceeds the cap.
+            let mid = commits.len() / 2;
+            read_git_churn_diff_tree_chunk(
+                git,
+                repository_root,
+                prefix,
+                &commits[..mid],
+                maximum_output_bytes,
+                is_cancelled,
+                visit,
+            )?;
+            read_git_churn_diff_tree_chunk(
+                git,
+                repository_root,
+                prefix,
+                &commits[mid..],
+                maximum_output_bytes,
+                is_cancelled,
+                visit,
+            )
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn path_matches_filter(path: &str, filter: &str) -> bool {
@@ -690,6 +773,24 @@ fn git_bytes_with_stdin_cancellable<'a>(
     stdin_input: Option<Vec<u8>>,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<u8>> {
+    git_bytes_with_stdin_and_limit_cancellable(
+        git,
+        root,
+        args,
+        stdin_input,
+        MAX_GIT_OUTPUT_BYTES,
+        is_cancelled,
+    )
+}
+
+fn git_bytes_with_stdin_and_limit_cancellable<'a>(
+    git: &Path,
+    root: &Path,
+    args: impl IntoIterator<Item = &'a str>,
+    stdin_input: Option<Vec<u8>>,
+    maximum_output_bytes: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<u8>> {
     check_cancelled(is_cancelled)?;
     let mut command = Command::new(git);
     command
@@ -726,7 +827,7 @@ fn git_bytes_with_stdin_cancellable<'a>(
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "cat");
-    run_bounded_child_cancellable(command, stdin_input, MAX_GIT_OUTPUT_BYTES, is_cancelled)
+    run_bounded_child_cancellable(command, stdin_input, maximum_output_bytes, is_cancelled)
 }
 
 fn run_bounded_child_cancellable(
@@ -4279,6 +4380,59 @@ mod tests {
         let cancelled = read_git_churn_cancellable(root, 20, &[], || true)
             .expect_err("cancelled churn query must fail");
         assert!(cancelled.to_string().contains("cancel"), "{cancelled:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_git_churn_bisects_when_combined_output_exceeds_per_commit_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        run_git(root, &["init", "-b", "main"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test User"]);
+
+        fs::create_dir_all(root.join("pkg/src"))?;
+        fs::create_dir_all(root.join("other"))?;
+        for idx in 0..4 {
+            fs::write(
+                root.join(format!("pkg/src/file_{idx}.rs")),
+                format!("// {idx}\n"),
+            )?;
+            fs::write(
+                root.join(format!(
+                    "other/very_long_outside_file_name_{idx:02}_padding.txt"
+                )),
+                format!("{idx}\n"),
+            )?;
+            run_git(root, &["add", "."]);
+            run_git(root, &["commit", "-m", &format!("commit {idx}")]);
+        }
+
+        // Each commit under `pkg/` emits `"pkg/src/file_X.rs\0"` (18 bytes), so 4 commits
+        // combined emit 72 bytes (> 32), while each single commit fits under 32 bytes.
+        // Without the `:(top,literal)pkg/` pathspec, each commit would also emit the 51-byte
+        // `other/...` path and fail even after bisecting to a single commit.
+        let subdir =
+            read_git_churn_with_output_limit_cancellable(&root.join("pkg"), 20, &[], 32, || false)?;
+        assert_eq!(
+            subdir.counts_by_path,
+            BTreeMap::from([
+                ("src/file_0.rs".to_owned(), 1),
+                ("src/file_1.rs".to_owned(), 1),
+                ("src/file_2.rs".to_owned(), 1),
+                ("src/file_3.rs".to_owned(), 1),
+            ])
+        );
+
+        // When a single commit genuinely exceeds the per-commit byte cap, it must fail
+        // with `InputBytes` resource exhaustion rather than looping forever.
+        let single_overflow =
+            read_git_churn_with_output_limit_cancellable(&root.join("pkg"), 20, &[], 10, || false)
+                .expect_err("single commit exceeding output cap must fail");
+        assert!(
+            is_input_bytes_exhausted(&single_overflow),
+            "{single_overflow:#}"
+        );
         Ok(())
     }
 }

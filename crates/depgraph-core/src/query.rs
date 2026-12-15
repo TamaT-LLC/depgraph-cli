@@ -1285,7 +1285,7 @@ pub(crate) fn traverse_bounded_filtered_cancellable_with_adjacency_limit(
     let mut visited = BTreeSet::from([root.id.as_str()]);
     let mut selected_edges = BTreeMap::<&str, &EdgeRecord>::new();
     let mut traversed_edges = 0_usize;
-    let (adjacency_complete, mut complete) = if !transitive {
+    let (adjacency_complete, complete) = if !transitive {
         let mut direct_edges = BTreeMap::<(&str, &str), &EdgeRecord>::new();
         let mut adj_complete = true;
         for (inspected_edges, edge) in snapshot.edges.iter().enumerate() {
@@ -1370,7 +1370,6 @@ pub(crate) fn traverse_bounded_filtered_cancellable_with_adjacency_limit(
         }
         (adj_complete, comp)
     };
-    let _ = &mut complete;
 
     let mut node_work = SelectorWork::new(MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS);
     let mut selected_nodes = BTreeMap::new();
