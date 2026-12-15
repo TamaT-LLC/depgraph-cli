@@ -15,9 +15,10 @@
 use std::{
     collections::HashMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -27,7 +28,7 @@ use sha2::{Digest, Sha256};
 
 /// How long a file's last change must lie in the past before its stamp
 /// stands in for its content (covers 2 s FAT timestamps).
-const RACY_STAMP_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const RACY_STAMP_WINDOW: Duration = Duration::from_secs(2);
 
 /// Whether a toolchain identity may come from the memo or must re-run the
 /// version probe.
@@ -42,12 +43,83 @@ pub(crate) enum ToolOutputCheck {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(super) struct FileStamp {
+pub(crate) struct FileStamp {
     device: u64,
     inode: u64,
     length: u64,
     modified: (i64, i64),
     changed: (i64, i64),
+}
+
+/// Scan-scoped cache of verified runtime `--version` outputs (such as `node --version`),
+/// keyed by canonical executable path and validated against its [`FileStamp`].
+#[derive(Debug)]
+pub(crate) struct RuntimeVersionCache {
+    enabled: bool,
+    racy_window: Duration,
+    entries: Mutex<HashMap<PathBuf, (FileStamp, String)>>,
+}
+
+impl RuntimeVersionCache {
+    fn new(enabled: bool, racy_window: Duration) -> Self {
+        Self {
+            enabled,
+            racy_window,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn trusted_stamp(&self, path: &Path) -> Option<FileStamp> {
+        if !self.enabled {
+            return None;
+        }
+        let canonical = path.canonicalize().ok()?;
+        file_stamp(&canonical, self.racy_window)
+    }
+
+    pub(crate) fn get(&self, program: &Path) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let canonical = program.canonicalize().ok()?;
+        let stamp = file_stamp(&canonical, self.racy_window)?;
+        let entries = self.entries.lock().ok()?;
+        entries
+            .get(&canonical)
+            .filter(|(cached, _)| *cached == stamp)
+            .map(|(_, version)| version.clone())
+    }
+
+    pub(crate) fn remember_if_unchanged(
+        &self,
+        program: &Path,
+        before: Option<FileStamp>,
+        version: &str,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let Some(before) = before else {
+            return;
+        };
+        let Ok(canonical) = program.canonicalize() else {
+            return;
+        };
+        if file_stamp(&canonical, self.racy_window) == Some(before)
+            && let Ok(mut entries) = self.entries.lock()
+        {
+            entries.insert(canonical, (before, version.to_owned()));
+        }
+    }
+
+    fn insert_verified(&self, canonical: PathBuf, stamp: FileStamp, version: String) {
+        if !self.enabled {
+            return;
+        }
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(canonical, (stamp, version));
+        }
+    }
 }
 
 /// A full read of one canonical artifact. `stamp` is `None` when the stamp
@@ -80,6 +152,7 @@ pub(crate) struct ToolFingerprintMemo {
     racy_window: Duration,
     artifacts: Mutex<HashMap<PathBuf, (FileStamp, [u8; 32])>>,
     tools: Mutex<HashMap<ToolKey, ToolProbe>>,
+    runtime_versions: Arc<RuntimeVersionCache>,
     full_reads: AtomicU64,
     tool_runs: AtomicU64,
 }
@@ -93,6 +166,7 @@ impl Default for ToolFingerprintMemo {
 impl ToolFingerprintMemo {
     /// A memo that never records an observation: every call reads every
     /// artifact and runs every probe, exactly as without a memo.
+    #[cfg(test)]
     pub(crate) fn disabled() -> Self {
         Self::with_racy_window(false, RACY_STAMP_WINDOW)
     }
@@ -103,9 +177,14 @@ impl ToolFingerprintMemo {
             racy_window,
             artifacts: Mutex::new(HashMap::new()),
             tools: Mutex::new(HashMap::new()),
+            runtime_versions: Arc::new(RuntimeVersionCache::new(enabled, racy_window)),
             full_reads: AtomicU64::new(0),
             tool_runs: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn runtime_version_cache(&self) -> Arc<RuntimeVersionCache> {
+        Arc::clone(&self.runtime_versions)
     }
 
     #[cfg(test)]
@@ -148,9 +227,8 @@ impl ToolFingerprintMemo {
                 stamp: Some(stamp),
             });
         }
-        let bytes = fs::read(artifact).map_err(|_| ())?;
+        let digest = hash_file_streaming(artifact)?;
         self.full_reads.fetch_add(1, Ordering::Relaxed);
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
         // A stamp observed on both sides of the read binds it to the content.
         let stamp = before.filter(|stamp| self.trusted_stamp(artifact) == Some(*stamp));
         if let Some(stamp) = stamp
@@ -171,9 +249,7 @@ impl ToolFingerprintMemo {
             Some(stamp) => self.trusted_stamp(artifact) == Some(stamp),
             None => {
                 self.full_reads.fetch_add(1, Ordering::Relaxed);
-                fs::read(artifact).is_ok_and(|bytes| {
-                    <[u8; 32]>::from(Sha256::digest(&bytes)) == observation.digest
-                })
+                hash_file_streaming(artifact).is_ok_and(|digest| digest == observation.digest)
             }
         }
     }
@@ -192,17 +268,44 @@ impl ToolFingerprintMemo {
     }
 
     pub(super) fn remember_tool_probe(&self, key: ToolKey, probe: ToolProbe) {
+        if key.name == "node"
+            && key.arguments.len() == 1
+            && key.arguments[0] == "--version"
+            && let Ok(version) = std::str::from_utf8(&probe.stdout)
+        {
+            self.runtime_versions.insert_verified(
+                key.artifact.clone(),
+                probe.stamp,
+                version.to_owned(),
+            );
+        }
         if let Ok(mut tools) = self.tools.lock() {
             tools.insert(key, probe);
         }
     }
 }
 
+fn hash_file_streaming(path: &Path) -> Result<[u8; 32], ()> {
+    let mut file = fs::File::open(path).map_err(|_| ())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|_| ())?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 #[cfg(unix)]
-fn file_stamp(path: &Path, racy_window: Duration) -> Option<FileStamp> {
+pub(crate) fn file_stamp_from_metadata(
+    metadata: &fs::Metadata,
+    racy_window: Duration,
+) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt;
 
-    let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() {
         return None;
     }
@@ -222,6 +325,20 @@ fn file_stamp(path: &Path, racy_window: Duration) -> Option<FileStamp> {
     // A change in the same timestamp tick as this observation, or a clock
     // that runs behind the file system, would leave the stamp unchanged.
     (latest + racy_window < now).then_some(stamp)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn file_stamp_from_metadata(
+    _metadata: &fs::Metadata,
+    _racy_window: Duration,
+) -> Option<FileStamp> {
+    None
+}
+
+#[cfg(unix)]
+fn file_stamp(path: &Path, racy_window: Duration) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    file_stamp_from_metadata(&metadata, racy_window)
 }
 
 #[cfg(not(unix))]

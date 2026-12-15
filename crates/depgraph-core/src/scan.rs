@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -8,7 +8,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use depgraph_protocol::canonical_json;
 use depgraph_store::{
     AnalysisCoverageSummary, AnalysisUnitLedgerRecord, CacheEventRecord, CacheLayer,
     CompletedScanSnapshot, CoverageRecord, DiagnosticRecord, ScanHealthProvenance,
@@ -35,8 +34,9 @@ use crate::{
         resplit_execution_unit,
     },
     cache::{
-        CacheRejection, ScanCachePlan, ScanCachePreparation, ToolFingerprintMemo,
-        prepare_scan_cache, validate_scan_cache_hit_inputs,
+        CacheRejection, ScanCachePlan, ScanCachePreparation, ToolFingerprintMemo, ToolOutputCheck,
+        fingerprint_inventory_fresh, prepare_scan_cache_from_inventory, prepare_scan_cache_with,
+        validate_scan_cache_hit_inputs,
     },
     cancellation::CancellationToken,
     config::{Config, StoreConfig},
@@ -50,11 +50,13 @@ use crate::{
     },
     profile_selection_preview::plan_repository_profiles,
     profile_selection_rank::profile_selection_doctor_status,
+    repository_inventory::build_repository_file_inventory,
     service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
     worker::{
         AdapterKind, EncodedEvent, WorkerEvents, WorkerFailureKind, WorkerOutput, WorkerSpec,
-        detect_adapters, is_security_error, locate_worker, probe_worker_version_with_cancellation,
-        resolve_safe_executable, worker_capabilities,
+        detect_adapters_from_paths, is_security_error, locate_workers,
+        probe_worker_version_with_cancellation_and_memo, resolve_safe_executable,
+        worker_capabilities,
     },
 };
 
@@ -696,8 +698,8 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         return cancel_scan(store, &scan_id);
     }
 
-    let adapters = match detect_adapters(&root, config.scan.follow_symlinks) {
-        Ok(adapters) => adapters,
+    let initial_inventory = match build_repository_file_inventory(&root) {
+        Ok(inventory) => inventory,
         Err(error) => {
             record_cache_rejection(store, &scan_id, "workspace-detection-failed")?;
             add_core_diagnostic(
@@ -718,15 +720,28 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             );
         }
     };
+    let adapters = detect_adapters_from_paths(&initial_inventory.paths);
     if cancellation.is_cancelled() {
         return cancel_scan(store, &scan_id);
     }
 
+    let mut located = locate_workers(adapters)
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    let located_adapters = located.keys().copied().collect::<Vec<_>>();
     let WorkerPreflight {
         workers_to_run,
         mut failures,
-    } = preflight_workers(adapters, locate_worker);
+    } = preflight_workers(located_adapters, |adapter| {
+        located
+            .remove(&adapter)
+            .expect("located map contains every requested adapter")
+    });
+    // Scoped to this scan: shared across preflight cache setup, worker probes,
+    // analysis scheduling, unit validations, and postflight verification.
+    let tool_fingerprints = ToolFingerprintMemo::default();
     let mut cache_plan = None;
+    let mut preflight_inventory = None;
     let mut probed_capabilities = BTreeMap::new();
     // V2 must replay its unit checkpoints so this attempt has a verified unit
     // ledger and observable reuse. Preserve the whole-snapshot shortcut for
@@ -737,7 +752,14 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             if !matches!(adapter, AdapterKind::Go | AdapterKind::Web) {
                 continue;
             }
-            match probe_worker_version_with_cancellation(spec, &root, &cancellation).await {
+            match probe_worker_version_with_cancellation_and_memo(
+                spec,
+                &root,
+                &cancellation,
+                Some(&tool_fingerprints),
+            )
+            .await
+            {
                 Ok(version) => {
                     let capabilities = worker_capabilities(&version);
                     let supports_batches = capabilities
@@ -761,13 +783,19 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     } else if !failures.is_empty() {
         record_cache_rejection(store, &scan_id, "worker-preflight-failed")?;
     } else {
-        match prepare_scan_cache(
+        let (preparation, captured_inventory) = prepare_scan_cache_with(
+            &tool_fingerprints,
+            ToolOutputCheck::Memoized,
             &root,
             config,
             &workers_to_run,
             store.database_path().as_deref(),
             &profile_plan.plan_id,
-        ) {
+            Some(&initial_inventory.paths),
+            true,
+        );
+        preflight_inventory = captured_inventory;
+        match preparation {
             ScanCachePreparation::Rejected(rejection) => {
                 record_cache_preparation_rejection(store, &scan_id, &rejection)?;
             }
@@ -946,8 +974,6 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         .as_ref()
         .and_then(|plan| plan.syntax.dimensions.get("file_content").cloned());
     let checkpoint_store_path = store.database_path();
-    // Scoped to this scan: a later scan in the same process starts empty.
-    let tool_fingerprints = ToolFingerprintMemo::default();
     let execution_context = AnalysisExecutionContext {
         root: &root,
         scan_id: &scan_id,
@@ -962,10 +988,12 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         checkpoint_store_path.as_deref(),
         &profile_plan.plan_id,
         initial_content_digest,
+        preflight_inventory,
         &probed_capabilities,
     )
     .await?;
     let analysis_plan = schedule.plan;
+    let plan_matches_preflight_inventory = schedule.plan_matches_preflight_inventory;
     let mut split_plan = schedule.split_plan;
     let resplit_context = schedule.resplit;
     let mut execution_unit_ids = schedule.execution_unit_ids;
@@ -1638,22 +1666,45 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         return Ok(outcome);
     }
 
-    if let Some(proof) = analysis_input_proof.as_ref()
-        && !proof.matches_postflight(&root, checkpoint_store_path.as_deref())
-    {
-        let mut outcome = finish_changed_input_scan(store, &scan_id, &cancellation)?;
-        outcome.analysis = Some(analysis);
-        outcome.analysis_coverage = Some(analysis_coverage);
-        return Ok(outcome);
+    let postflight_inventory = if cache_plan.is_some() && cache_workers.is_some() {
+        Some(fingerprint_inventory_fresh(
+            &root,
+            checkpoint_store_path.as_deref(),
+        ))
+    } else {
+        None
+    };
+    if let Some(proof) = analysis_input_proof.as_ref() {
+        let proof_unchanged = match postflight_inventory.as_ref() {
+            Some(Ok(inventory)) => inventory.all == proof.expected_content_digest(),
+            _ => proof.matches_postflight(&root, checkpoint_store_path.as_deref()),
+        };
+        if !proof_unchanged {
+            let mut outcome = finish_changed_input_scan(store, &scan_id, &cancellation)?;
+            outcome.analysis = Some(analysis);
+            outcome.analysis_coverage = Some(analysis_coverage);
+            return Ok(outcome);
+        }
     }
-    if let Some(expected) = analysis_plan.as_ref()
-        && !plan_analysis_units(&root, config, checkpoint_store_path.as_deref())
-            .is_ok_and(|observed| observed.input_digest == expected.input_digest)
-    {
-        let mut outcome = finish_changed_input_scan(store, &scan_id, &cancellation)?;
-        outcome.analysis = Some(analysis);
-        outcome.analysis_coverage = Some(analysis_coverage);
-        return Ok(outcome);
+    if let Some(expected) = analysis_plan.as_ref() {
+        let plan_already_verified = plan_matches_preflight_inventory
+            && cache_plan.as_ref().is_some_and(|expected_cache| {
+                postflight_inventory.as_ref().is_some_and(|observed| {
+                    observed.as_ref().is_ok_and(|inventory| {
+                        expected_cache.syntax.dimensions.get("file_content") == Some(&inventory.all)
+                            && expected_cache.manifests_digest == inventory.manifests
+                    })
+                })
+            });
+        if !plan_already_verified
+            && !plan_analysis_units(&root, config, checkpoint_store_path.as_deref())
+                .is_ok_and(|observed| observed.input_digest == expected.input_digest)
+        {
+            let mut outcome = finish_changed_input_scan(store, &scan_id, &cancellation)?;
+            outcome.analysis = Some(analysis);
+            outcome.analysis_coverage = Some(analysis_coverage);
+            return Ok(outcome);
+        }
     }
     let observed_profile_plan = match plan_repository_profiles(&root, config, None) {
         Ok(preview) if preview.plan.plan_id == profile_plan.plan_id => preview.plan,
@@ -1687,13 +1738,33 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         }
     };
     if let (Some(expected), Some(workers)) = (cache_plan.take(), cache_workers.as_deref()) {
-        match prepare_scan_cache(
-            &root,
-            config,
-            workers,
-            store.database_path().as_deref(),
-            &observed_profile_plan.plan_id,
-        ) {
+        let preparation = match postflight_inventory {
+            Some(Ok(inventory)) => prepare_scan_cache_from_inventory(
+                &tool_fingerprints,
+                ToolOutputCheck::Rerun,
+                &root,
+                config,
+                workers,
+                &observed_profile_plan.plan_id,
+                inventory,
+            ),
+            Some(Err(rejection)) => ScanCachePreparation::Rejected(rejection),
+            None => {
+                prepare_scan_cache_with(
+                    &tool_fingerprints,
+                    ToolOutputCheck::Rerun,
+                    &root,
+                    config,
+                    workers,
+                    store.database_path().as_deref(),
+                    &observed_profile_plan.plan_id,
+                    None,
+                    false,
+                )
+                .0
+            }
+        };
+        match preparation {
             ScanCachePreparation::Ready(observed)
                 if observed.syntax == expected.syntax
                     && observed.semantic == expected.semantic
@@ -2652,10 +2723,143 @@ const INGEST_ORDER: [&str; 9] = [
     "profile_completed",
     "scan_completed",
 ];
-/// `INGEST_ORDER[..INGEST_GRAPH_START]` precede the graph events and
-/// `INGEST_ORDER[INGEST_GRAPH_END..]` follow them.
-const INGEST_GRAPH_START: usize = 2;
-const INGEST_GRAPH_END: usize = 6;
+
+#[derive(Deserialize)]
+struct SiteIdOnly<'a> {
+    #[serde(default, borrow)]
+    site: Option<IdFieldOnly<'a>>,
+}
+
+#[derive(Deserialize)]
+struct EdgeSiteIdOnly<'a> {
+    #[serde(default, borrow)]
+    edge: Option<SiteIdFieldOnly<'a>>,
+}
+
+#[derive(Deserialize)]
+struct NodeIdKindProbe<'a> {
+    #[serde(default, borrow)]
+    node: Option<NodeIdKindFields<'a>>,
+}
+
+#[derive(Deserialize)]
+struct IdFieldOnly<'a> {
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SiteIdFieldOnly<'a> {
+    #[serde(default, borrow)]
+    site_id: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct NodeIdKindFields<'a> {
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    kind: Option<Cow<'a, str>>,
+}
+
+#[derive(Debug)]
+struct Sha256Writer {
+    hasher: Sha256,
+}
+
+impl Sha256Writer {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.hasher.finalize().into()
+    }
+}
+
+impl Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_canonical_json_stream(value: &Value, writer: &mut impl Write) -> std::io::Result<()> {
+    match value {
+        Value::Object(object) => {
+            let mut entries: Vec<(&str, &Value)> = object
+                .iter()
+                .map(|(key, value)| (key.as_str(), value))
+                .collect();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            writer.write_all(b"{")?;
+            for (index, (key, value)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *writer, key).map_err(std::io::Error::other)?;
+                writer.write_all(b":")?;
+                write_canonical_json_stream(value, writer)?;
+            }
+            writer.write_all(b"}")
+        }
+        Value::Array(items) => {
+            writer.write_all(b"[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                write_canonical_json_stream(item, writer)?;
+            }
+            writer.write_all(b"]")
+        }
+        scalar => serde_json::to_writer(&mut *writer, scalar).map_err(std::io::Error::other),
+    }
+}
+
+/// Computes `Sha256::digest(canonical_json(value).as_bytes())` directly without
+/// deep-cloning the JSON value tree or allocating a serialized `String`.
+fn canonical_sha256_value(value: &Value) -> [u8; 32] {
+    let mut writer = BufWriter::with_capacity(4096, Sha256Writer::new());
+    write_canonical_json_stream(value, &mut writer)
+        .expect("writing canonical JSON into Sha256 cannot fail");
+    writer
+        .into_inner()
+        .expect("flushing canonical JSON into Sha256 cannot fail")
+        .finish()
+}
+
+fn check_global_upsert(
+    event: &Value,
+    existing: &BTreeMap<(String, String), [u8; 32]>,
+    delta: &mut BTreeMap<(String, String), [u8; 32]>,
+    merged_profiles: &BTreeSet<String>,
+    merged_nodes: &BTreeSet<String>,
+) -> Result<()> {
+    if let Some((kind, object)) = upsert_object(event) {
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .context("upsert object is missing id")?;
+        let key = (kind.to_owned(), id.to_owned());
+        let serialized = canonical_sha256_value(object);
+        if let Some(previous) = existing.get(&key).or_else(|| delta.get(&key))
+            && previous != &serialized
+            && !((kind == "profile" && merged_profiles.contains(id))
+                || (kind == "node" && merged_nodes.contains(id)))
+        {
+            anyhow::bail!("conflicting cross-worker {kind} upsert for {id}");
+        }
+        delta.insert(key, serialized);
+    }
+    Ok(())
+}
 
 fn ingest_worker_output(
     store: &mut Store,
@@ -2672,14 +2876,12 @@ fn ingest_worker_output(
         &output.stderr,
         output.stderr_truncated,
     )?;
-    let ledger_identity =
-        analysis_unit_ledger_identity(&output.events.named("profile_declared").collect::<Vec<_>>());
     let worker_error = output.error.clone();
     let adapter = output.adapter;
-    // Node, site, edge, and diagnostic events stay compact and are parsed one
-    // at a time by each pass below; a large stream held as JSON values
-    // dominated the core's memory (#598). The few events before and after
-    // them are parsed once. Each pass still visits the events in ingest order.
+    // Node, site, edge, and diagnostic events stay compact and are parsed once
+    // on the fly inside the Store transaction stream; a large stream held as
+    // JSON values dominated the core's memory (#598). The few events before and
+    // after them are parsed once.
     let mut buckets: [Vec<EncodedEvent>; INGEST_ORDER.len()] = Default::default();
     for event in output.events.into_encoded() {
         if let Some(rank) = event
@@ -2689,54 +2891,61 @@ fn ingest_worker_output(
             buckets[rank].push(event);
         }
     }
-    let mut head = Vec::new();
-    let mut graph = Vec::new();
-    let mut tail = Vec::new();
-    for (rank, bucket) in buckets.into_iter().enumerate() {
-        if (INGEST_GRAPH_START..INGEST_GRAPH_END).contains(&rank) {
-            graph.extend(bucket);
-        } else {
-            let values = bucket
-                .iter()
-                .map(EncodedEvent::value)
-                .collect::<Result<Vec<_>>>()?;
-            if rank < INGEST_GRAPH_START {
-                head.extend(values);
-            } else {
-                tail.extend(values);
-            }
+    let [
+        scan_started_bucket,
+        profile_declared_bucket,
+        nodes_bucket,
+        sites_bucket,
+        mut edges_bucket,
+        diagnostics_bucket,
+        file_completed_bucket,
+        profile_completed_bucket,
+        scan_completed_bucket,
+    ] = buckets;
+    let mut head = Vec::with_capacity(scan_started_bucket.len() + profile_declared_bucket.len());
+    for bucket in [scan_started_bucket, profile_declared_bucket] {
+        for event in &bucket {
+            head.push(event.value()?);
         }
     }
-    if worker_error.is_some() {
-        let mut available_sites = BTreeSet::new();
-        for event in &graph {
-            if event.name() == Some("dependency_site")
-                && let Some(site_id) = event.value()?.get("site").and_then(|site| {
-                    site.get("id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-            {
-                available_sites.insert(site_id);
+    let ledger_identity = analysis_unit_ledger_identity(&head);
+    let mut tail = Vec::with_capacity(
+        file_completed_bucket.len() + profile_completed_bucket.len() + scan_completed_bucket.len(),
+    );
+    for bucket in [
+        file_completed_bucket,
+        profile_completed_bucket,
+        scan_completed_bucket,
+    ] {
+        for event in &bucket {
+            tail.push(event.value()?);
+        }
+    }
+    if worker_error.is_some() && !edges_bucket.is_empty() {
+        let mut available_sites = std::collections::HashSet::with_capacity(sites_bucket.len());
+        for event in &sites_bucket {
+            let parsed: SiteIdOnly<'_> = serde_json::from_str(event.as_json())
+                .context("retained worker event is not valid JSON")?;
+            if let Some(site_id) = parsed.site.and_then(|site| site.id) {
+                available_sites.insert(site_id.into_owned());
             }
         }
         // A truncated but otherwise valid protocol prefix can contain an edge
         // before its dependency_site. Do not let that edge's store FK roll
         // back independent nodes, diagnostics, and coverage from the prefix.
-        let mut retained = Vec::with_capacity(graph.len());
-        for event in graph {
-            let keep = event.name() != Some("edge_upsert")
-                || event
-                    .value()?
-                    .get("edge")
-                    .and_then(|edge| edge.get("site_id"))
-                    .and_then(Value::as_str)
-                    .is_none_or(|site_id| available_sites.contains(site_id));
+        let mut retained = Vec::with_capacity(edges_bucket.len());
+        for event in edges_bucket {
+            let parsed: EdgeSiteIdOnly<'_> = serde_json::from_str(event.as_json())
+                .context("retained worker event is not valid JSON")?;
+            let keep = parsed
+                .edge
+                .and_then(|edge| edge.site_id)
+                .is_none_or(|site_id| available_sites.contains(site_id.as_ref()));
             if keep {
                 retained.push(event);
             }
         }
-        graph = retained;
+        edges_bucket = retained;
     }
     let mut file_coverage_delta: BTreeMap<(String, String), FileCoverageLedger> = BTreeMap::new();
     let mut unit_file_path_delta = AnalysisUnitFilePaths::new();
@@ -2751,14 +2960,10 @@ fn ingest_worker_output(
         tail = control.split_off(head_len);
         head = control;
     }
-    if let Some(aliases) = crate::analysis_canonical::SourceBatchAliases::collect(&head)? {
+    let aliases = crate::analysis_canonical::SourceBatchAliases::collect(&head)?;
+    if let Some(aliases) = aliases.as_ref() {
         for event in &mut head {
             aliases.normalize(event)?;
-        }
-        for event in &mut graph {
-            let mut value = event.value()?;
-            aliases.normalize(&mut value)?;
-            *event = EncodedEvent::from_value(&value);
         }
         for event in &mut tail {
             aliases.normalize(event)?;
@@ -2788,28 +2993,48 @@ fn ingest_worker_output(
             merged_profiles.insert(id);
         }
     }
-    if merge_web_memberships {
-        for event in &mut graph {
-            if event.name() != Some("node_upsert") {
-                continue;
-            }
-            let mut value = event.value()?;
-            if !(value["node"]["properties"]["profile_ids"].is_array()
-                && matches!(
-                    value["node"]["kind"].as_str(),
+    let mut previous_web_nodes = HashMap::<String, Value>::new();
+    if merge_web_memberships && !nodes_bucket.is_empty() {
+        let should_probe = match global_upserts.as_deref() {
+            None => true,
+            Some(existing) => existing
+                .range(("node".to_owned(), String::new())..)
+                .next()
+                .is_some_and(|((kind, _), _)| kind == "node"),
+        };
+        if should_probe {
+            let mut key_buf = ("node".to_owned(), String::new());
+            for event in &nodes_bucket {
+                let probe: NodeIdKindProbe<'_> = serde_json::from_str(event.as_json())
+                    .context("retained worker event is not valid JSON")?;
+                let Some(node) = probe.node else {
+                    continue;
+                };
+                if !matches!(
+                    node.kind.as_deref(),
                     Some("file" | "symbol" | "type" | "external_system")
-                ))
-            {
-                continue;
-            }
-            let id = value["node"]["id"]
-                .as_str()
-                .context("semantic node has no ID")?
-                .to_owned();
-            if let Some(previous) = store.load_scan_node_payload(scan_id, &id)? {
-                crate::analysis_canonical::merge_shared_web_node(&previous, &mut value["node"])?;
-                *event = EncodedEvent::from_value(&value);
-                merged_nodes.insert(id);
+                ) {
+                    continue;
+                }
+                let Some(id) = node.id else {
+                    continue;
+                };
+                if previous_web_nodes.contains_key(id.as_ref()) {
+                    continue;
+                }
+                let may_exist = match global_upserts.as_deref() {
+                    None => true,
+                    Some(existing) => {
+                        key_buf.1.clear();
+                        key_buf.1.push_str(id.as_ref());
+                        existing.contains_key(&key_buf)
+                    }
+                };
+                if may_exist
+                    && let Some(previous) = store.load_scan_node_payload(scan_id, id.as_ref())?
+                {
+                    previous_web_nodes.insert(id.into_owned(), previous);
+                }
             }
         }
     }
@@ -2833,42 +3058,93 @@ fn ingest_worker_output(
     }
     let mut global_upsert_delta = BTreeMap::new();
     if let Some(existing) = global_upserts.as_deref() {
-        let mut check = |event: &Value| -> Result<()> {
-            if let Some((kind, object)) = upsert_object(event) {
-                let id = object
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .context("upsert object is missing id")?;
-                let key = (kind.to_owned(), id.to_owned());
-                let serialized: [u8; 32] = Sha256::digest(canonical_json(object).as_bytes()).into();
-                if let Some(previous) = existing.get(&key).or_else(|| global_upsert_delta.get(&key))
-                    && previous != &serialized
-                    && !((kind == "profile" && merged_profiles.contains(id))
-                        || (kind == "node" && merged_nodes.contains(id)))
-                {
-                    anyhow::bail!("conflicting cross-worker {kind} upsert for {id}");
-                }
-                global_upsert_delta.insert(key, serialized);
-            }
-            Ok(())
-        };
         for event in &head {
-            check(event)?;
-        }
-        for event in &graph {
-            check(&event.value()?)?;
+            check_global_upsert(
+                event,
+                existing,
+                &mut global_upsert_delta,
+                &merged_profiles,
+                &merged_nodes,
+            )?;
         }
         for event in &tail {
-            check(event)?;
+            check_global_upsert(
+                event,
+                existing,
+                &mut global_upsert_delta,
+                &merged_profiles,
+                &merged_nodes,
+            )?;
         }
     }
-    let ordered = head
-        .iter()
-        .map(|event| Ok(Cow::Borrowed(event)))
-        .chain(graph.iter().map(|event| event.value().map(Cow::Owned)))
-        .chain(tail.iter().map(|event| Ok(Cow::Borrowed(event))));
-    if let Some((unit_id, unit_root, stage, chunk_id)) = ledger_identity {
-        if store.analysis_unit_ledger_contains(scan_id, &unit_id, &unit_root, &stage, &chunk_id)? {
+    let in_ledger = match ledger_identity.as_ref() {
+        Some((unit_id, unit_root, stage, chunk_id)) => {
+            store.analysis_unit_ledger_contains(scan_id, unit_id, unit_root, stage, chunk_id)?
+        }
+        None => false,
+    };
+    {
+        let existing_upserts = global_upserts.as_deref();
+        let aliases_ref = aliases.as_ref();
+        let previous_web_nodes_ref = &previous_web_nodes;
+        let merged_profiles_ref = &merged_profiles;
+        let global_upsert_delta_ref = &mut global_upsert_delta;
+        let merged_nodes_ref = &mut merged_nodes;
+        let graph_stream = nodes_bucket
+            .into_iter()
+            .map(|event| (true, event))
+            .chain(
+                sites_bucket
+                    .into_iter()
+                    .chain(edges_bucket)
+                    .chain(diagnostics_bucket)
+                    .map(|event| (false, event)),
+            )
+            .map(move |(is_node, event)| -> Result<Cow<'_, Value>> {
+                let mut value = event.value()?;
+                if let Some(aliases) = aliases_ref {
+                    aliases.normalize(&mut value)?;
+                }
+                if is_node
+                    && merge_web_memberships
+                    && !previous_web_nodes_ref.is_empty()
+                    && value["node"]["properties"]["profile_ids"].is_array()
+                    && matches!(
+                        value["node"]["kind"].as_str(),
+                        Some("file" | "symbol" | "type" | "external_system")
+                    )
+                {
+                    let id = value["node"]["id"]
+                        .as_str()
+                        .context("semantic node has no ID")?
+                        .to_owned();
+                    if let Some(previous) = previous_web_nodes_ref.get(&id) {
+                        crate::analysis_canonical::merge_shared_web_node(
+                            previous,
+                            &mut value["node"],
+                        )?;
+                        merged_nodes_ref.insert(id);
+                    }
+                }
+                if let Some(existing) = existing_upserts {
+                    check_global_upsert(
+                        &value,
+                        existing,
+                        global_upsert_delta_ref,
+                        merged_profiles_ref,
+                        merged_nodes_ref,
+                    )?;
+                }
+                Ok(Cow::Owned(value))
+            });
+        let ordered = head
+            .iter()
+            .map(|event| Ok(Cow::Borrowed(event)))
+            .chain(graph_stream)
+            .chain(tail.iter().map(|event| Ok(Cow::Borrowed(event))));
+        if let Some((unit_id, unit_root, stage, chunk_id)) = ledger_identity
+            && in_ledger
+        {
             store.ingest_event_stream_with_analysis_unit(
                 scan_id,
                 ordered,
@@ -2891,8 +3167,6 @@ fn ingest_worker_output(
             // fallback cannot make an unplanned unit complete an attempt.
             store.ingest_event_stream(ordered)?;
         }
-    } else {
-        store.ingest_event_stream(ordered)?;
     }
 
     // The Store transaction is the commit point for the in-memory indexes as
@@ -3418,6 +3692,7 @@ fn analysis_contract_version(records: &[AnalysisUnitLedgerRecord]) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::prepare_scan_cache;
     use depgraph_store::{CACHE_CONTRACT_VERSION, CacheKey};
 
     #[test]
@@ -3688,6 +3963,7 @@ mod tests {
                 &[],
             ),
             symlink_proofs: Vec::new(),
+            manifests_digest: String::new(),
         };
 
         let outcome = complete_scan(
@@ -5242,6 +5518,125 @@ mod tests {
             failures[0]
                 .detail
                 .contains("reserved profile-selection metadata")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_sha256_value_matches_canonical_json_across_shapes() {
+        let cases = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-42),
+            json!(3.5),
+            json!("plain \"escaped\" \\ \n \t 日本語"),
+            json!([]),
+            json!([1, "two", {"b": 2, "a": 1}, null]),
+            json!({
+                "z": [true, {"nested_z": "x", "nested_a": [3, 2, 1]}],
+                "a": {"\"quote\"": 1, "α": 2, "A": 3},
+                "m": {}
+            }),
+        ];
+        assert_eq!(cases.len(), 10);
+        for case in &cases {
+            let expected: [u8; 32] =
+                Sha256::digest(depgraph_protocol::canonical_json(case).as_bytes()).into();
+            assert_eq!(canonical_sha256_value(case), expected);
+        }
+    }
+
+    #[test]
+    fn ingest_worker_output_rolls_back_atomically_on_mid_stream_cross_worker_conflict() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open_in_memory()?;
+        let scan_id = "atomic-conflict-scan";
+        store.start_scan(scan_id, root.path(), false)?;
+
+        let common = |event: &str, seq: u64| {
+            json!({
+                "event": event,
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "web",
+                "adapter_version": "0.1.0",
+                "seq": seq
+            })
+        };
+        let node_event = |seq: u64, id: &str, name: &str| {
+            let mut event = common("node_upsert", seq);
+            event["node"] = json!({
+                "id": id,
+                "kind": "file",
+                "locator": format!("file://src/{id}.ts"),
+                "display_name": name,
+                "properties": {"path": format!("src/{id}.ts")}
+            });
+            event
+        };
+        let mut global_upserts = BTreeMap::new();
+        let first = WorkerOutput {
+            adapter: AdapterKind::Web,
+            events: vec![node_event(1, "shared", "first.ts")].into(),
+            stderr: String::new(),
+            stderr_truncated: false,
+            error: None,
+            failure_kind: None,
+            security_violation: false,
+            peak_memory_bytes: None,
+        };
+        ingest_worker_output(
+            &mut store,
+            scan_id,
+            first,
+            Some(&mut global_upserts),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(global_upserts.len(), 1);
+        assert!(store.load_scan_node_payload(scan_id, "shared")?.is_some());
+
+        // Second stream has one clean new node followed by a conflicting upsert
+        // for `shared`. The Store transaction and `global_upserts` must both
+        // roll back so `uncommitted` never leaks into either.
+        let second = WorkerOutput {
+            adapter: AdapterKind::Web,
+            events: vec![
+                node_event(1, "uncommitted", "new.ts"),
+                node_event(2, "shared", "conflicting.ts"),
+            ]
+            .into(),
+            stderr: String::new(),
+            stderr_truncated: false,
+            error: None,
+            failure_kind: None,
+            security_violation: false,
+            peak_memory_bytes: None,
+        };
+        let err = ingest_worker_output(
+            &mut store,
+            scan_id,
+            second,
+            Some(&mut global_upserts),
+            None,
+            None,
+            None,
+        )
+        .expect_err("conflicting mid-stream upsert must fail");
+        assert!(
+            err.to_string()
+                .contains("conflicting cross-worker node upsert for shared")
+        );
+        assert_eq!(global_upserts.len(), 1);
+        assert!(!global_upserts.contains_key(&("node".to_owned(), "uncommitted".to_owned())));
+        assert!(
+            store
+                .load_scan_node_payload(scan_id, "uncommitted")?
+                .is_none()
         );
         Ok(())
     }

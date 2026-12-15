@@ -245,16 +245,21 @@ fn excluded_relative_path(relative: &str) -> Result<bool> {
     }))
 }
 
+pub(crate) fn serialize_repository_inventory(root: &Path) -> Result<Vec<u8>> {
+    let inventory = build_repository_file_inventory(root)?;
+    serde_json::to_vec(&inventory).context("failed to serialize repository inventory")
+}
+
 pub(crate) fn write_repository_inventory_file(root: &Path) -> Result<tempfile::NamedTempFile> {
     use std::io::Write as _;
 
-    let inventory = build_repository_file_inventory(root)?;
+    let bytes = serialize_repository_inventory(root)?;
     let mut file = tempfile::Builder::new()
         .prefix("depgraph-repository-inventory-")
         .tempfile()
         .context("failed to create repository inventory file")?;
-    serde_json::to_writer(file.as_file_mut(), &inventory)
-        .context("failed to serialize repository inventory")?;
+    file.write_all(&bytes)
+        .context("failed to write repository inventory")?;
     file.as_file_mut()
         .flush()
         .context("failed to flush repository inventory")?;

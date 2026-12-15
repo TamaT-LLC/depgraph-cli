@@ -4,8 +4,10 @@
 //! operation lease. Every read must pass the worker protocol validator again.
 
 use std::{
+    borrow::Cow,
     fs,
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -13,6 +15,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::worker::{EncodedEvent, WorkerEvents};
 
 const CONTRACT: &str = "depgraph-analysis-checkpoint-v1";
 const MAX_ENTRIES: usize = 4_096;
@@ -49,12 +53,114 @@ struct Checkpoint {
     events: Vec<Value>,
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct CheckpointRef<'a> {
     contract: &'static str,
     key: &'a UnitCheckpointKey,
     payload_digest: String,
     events: &'a [Value],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointHeader {
+    contract: String,
+    key: UnitCheckpointKey,
+    payload_digest: String,
+    #[allow(dead_code)]
+    events: [serde::de::IgnoredAny; 0],
+}
+
+#[derive(Deserialize)]
+struct EventKindOnly<'a> {
+    #[serde(default, borrow)]
+    event: Option<Cow<'a, str>>,
+}
+
+/// Verified events read from a checkpoint file.
+pub(crate) enum RawCheckpointEvents {
+    /// Compact JSON byte buffer whose `events_range` slice is the verified
+    /// `[event0,event1,...]` array matching `payload_digest`.
+    RawArray {
+        bytes: Vec<u8>,
+        events_range: Range<usize>,
+    },
+    /// Fallback materialized events (e.g. non-compact formatted JSON).
+    Values(Vec<Value>),
+}
+
+impl RawCheckpointEvents {
+    pub(crate) fn raw_elements(&self) -> Option<JsonArrayElementIter<'_>> {
+        match self {
+            Self::RawArray {
+                bytes,
+                events_range,
+            } => JsonArrayElementIter::new(&bytes[events_range.clone()]),
+            Self::Values(_) => None,
+        }
+    }
+}
+
+pub(crate) struct JsonArrayElementIter<'a> {
+    inner: &'a [u8],
+    pos: usize,
+    done: bool,
+}
+
+impl<'a> JsonArrayElementIter<'a> {
+    fn new(array_bytes: &'a [u8]) -> Option<Self> {
+        if array_bytes.len() < 2
+            || array_bytes.first() != Some(&b'[')
+            || array_bytes.last() != Some(&b']')
+        {
+            return None;
+        }
+        Some(Self {
+            inner: &array_bytes[1..array_bytes.len() - 1],
+            pos: 0,
+            done: false,
+        })
+    }
+}
+
+impl<'a> Iterator for JsonArrayElementIter<'a> {
+    type Item = Result<&'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let start = skip_ws(self.inner, self.pos);
+        if start >= self.inner.len() {
+            self.done = true;
+            return None;
+        }
+        let Some(end) = skip_json_value(self.inner, start) else {
+            self.done = true;
+            return Some(Err(anyhow::anyhow!("malformed checkpoint JSON element")));
+        };
+        let after = skip_ws(self.inner, end);
+        if after >= self.inner.len() {
+            self.pos = self.inner.len();
+            self.done = true;
+        } else if self.inner[after] == b',' {
+            let next_start = skip_ws(self.inner, after + 1);
+            if next_start >= self.inner.len() {
+                self.done = true;
+                return Some(Err(anyhow::anyhow!(
+                    "trailing comma in checkpoint JSON events array"
+                )));
+            }
+            self.pos = next_start;
+        } else {
+            self.done = true;
+            return Some(Err(anyhow::anyhow!(
+                "unexpected token in checkpoint JSON events array"
+            )));
+        }
+        Some(Ok(&self.inner[start..end]))
+    }
 }
 
 pub(crate) struct UnitCheckpointStore {
@@ -157,7 +263,21 @@ impl UnitCheckpointStore {
 
     /// A missing, truncated, mismatched, or modified checkpoint is a cache miss.
     /// Callers additionally validate semantic/protocol contracts before reuse.
+    #[cfg(test)]
     pub fn read(&self, key: &UnitCheckpointKey) -> Result<Option<Vec<Value>>> {
+        match self.read_raw(key)? {
+            None => Ok(None),
+            Some(RawCheckpointEvents::Values(events)) => Ok(Some(events)),
+            Some(RawCheckpointEvents::RawArray {
+                bytes,
+                events_range,
+            }) => Ok(serde_json::from_slice(&bytes[events_range]).ok()),
+        }
+    }
+
+    /// Reads and authenticates a checkpoint without materializing `Vec<Value>`
+    /// when the file uses compact JSON formatting (the default writer format).
+    pub(crate) fn read_raw(&self, key: &UnitCheckpointKey) -> Result<Option<RawCheckpointEvents>> {
         let path = self.directory.join(format!("{}.json", key.digest()?));
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -171,11 +291,32 @@ impl UnitCheckpointStore {
             return Ok(None);
         }
         let file = open_checkpoint(&path)?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.take(self.max_bytes as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > self.max_bytes {
             return Ok(None);
+        }
+        if let Some(events_range) = find_top_level_events_range(&bytes) {
+            let mut header_bytes = Vec::with_capacity(bytes.len() - events_range.len() + 2);
+            header_bytes.extend_from_slice(&bytes[..events_range.start]);
+            header_bytes.extend_from_slice(b"[]");
+            header_bytes.extend_from_slice(&bytes[events_range.end..]);
+            if let Ok(header) = serde_json::from_slice::<CheckpointHeader>(&header_bytes) {
+                if header.contract != CONTRACT || header.key != *key {
+                    return Ok(None);
+                }
+                let raw_digest = format!("{:x}", Sha256::digest(&bytes[events_range.clone()]));
+                if raw_digest == header.payload_digest {
+                    if !complete_raw_stream(&bytes[events_range.clone()]) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(RawCheckpointEvents::RawArray {
+                        bytes,
+                        events_range,
+                    }));
+                }
+            }
         }
         let Ok(checkpoint) = serde_json::from_slice::<Checkpoint>(&bytes) else {
             return Ok(None);
@@ -187,10 +328,58 @@ impl UnitCheckpointStore {
         {
             return Ok(None);
         }
-        Ok(Some(checkpoint.events))
+        Ok(Some(RawCheckpointEvents::Values(checkpoint.events)))
+    }
+
+    /// Stage a supervisor-validated stream directly from compact [`WorkerEvents`]
+    /// without materializing `Vec<Value>` or double-serializing for `payload_digest`.
+    pub(crate) fn stage_encoded(
+        &self,
+        key: &UnitCheckpointKey,
+        events: &WorkerEvents,
+    ) -> Result<Option<StagedUnitCheckpoint>> {
+        let encoded = events.as_encoded();
+        if !complete_stream_encoded(encoded) {
+            bail!("cannot checkpoint an incomplete analysis unit");
+        }
+        let digest = payload_digest_encoded(encoded);
+        let mut prefix = Vec::with_capacity(512);
+        prefix.extend_from_slice(br#"{"contract":"#);
+        serde_json::to_writer(&mut prefix, CONTRACT)?;
+        prefix.extend_from_slice(br#","key":"#);
+        serde_json::to_writer(&mut prefix, key)?;
+        prefix.extend_from_slice(br#","payload_digest":"#);
+        serde_json::to_writer(&mut prefix, &digest)?;
+        prefix.extend_from_slice(br#","events":["#);
+        let events_bytes = encoded
+            .iter()
+            .fold(encoded.len().saturating_sub(1), |total, event| {
+                total.saturating_add(event.as_json().len())
+            });
+        let total_bytes = prefix.len().saturating_add(events_bytes).saturating_add(2);
+        if total_bytes > self.max_bytes {
+            return Ok(None);
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, file.as_file_mut());
+            writer.write_all(&prefix)?;
+            for (index, event) in encoded.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                writer.write_all(event.as_json().as_bytes())?;
+            }
+            writer.write_all(b"]}")?;
+            writer.flush()?;
+        }
+        file.as_file().sync_all()?;
+        let target = self.directory.join(format!("{}.json", key.digest()?));
+        Ok(Some(StagedUnitCheckpoint { file, target }))
     }
 
     /// Stage a supervisor-validated stream without making it reusable yet.
+    #[cfg(test)]
     pub fn stage(
         &self,
         key: &UnitCheckpointKey,
@@ -219,12 +408,20 @@ impl UnitCheckpointStore {
     }
 
     /// Publish only after Store has accepted the complete unit atomically.
+    #[cfg(test)]
     pub fn commit(&self, staged: StagedUnitCheckpoint) -> Result<()> {
+        self.commit_without_prune(staged)?;
+        self.prune()?;
+        Ok(())
+    }
+
+    /// Publish atomically while allowing multi-unit callers to batch directory
+    /// pruning once at the end of a scan.
+    pub(crate) fn commit_without_prune(&self, staged: StagedUnitCheckpoint) -> Result<()> {
         staged
             .file
             .persist(staged.target)
             .map_err(|error| error.error)?;
-        self.prune()?;
         Ok(())
     }
 
@@ -237,7 +434,7 @@ impl UnitCheckpointStore {
         Ok(true)
     }
 
-    fn prune(&self) -> Result<()> {
+    pub(crate) fn prune(&self) -> Result<()> {
         let mut entries = Vec::new();
         let mut total = 0_u64;
         for entry in fs::read_dir(&self.directory)? {
@@ -367,9 +564,163 @@ fn payload_digest(events: &[Value]) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(events)?)))
 }
 
+fn payload_digest_encoded(events: &[EncodedEvent]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"[");
+    for (index, event) in events.iter().enumerate() {
+        if index > 0 {
+            hasher.update(b",");
+        }
+        hasher.update(event.as_json().as_bytes());
+    }
+    hasher.update(b"]");
+    format!("{:x}", hasher.finalize())
+}
+
 fn complete_stream(events: &[Value]) -> bool {
     events.first().and_then(|event| event["event"].as_str()) == Some("scan_started")
         && events.last().and_then(|event| event["event"].as_str()) == Some("scan_completed")
+}
+
+fn complete_stream_encoded(events: &[EncodedEvent]) -> bool {
+    events.first().and_then(EncodedEvent::name) == Some("scan_started")
+        && events.last().and_then(EncodedEvent::name) == Some("scan_completed")
+}
+
+fn complete_raw_stream(array_bytes: &[u8]) -> bool {
+    let Some(iter) = JsonArrayElementIter::new(array_bytes) else {
+        return false;
+    };
+    let mut first = None;
+    let mut last = None;
+    for item in iter {
+        let Ok(elem) = item else {
+            return false;
+        };
+        if first.is_none() {
+            first = Some(elem);
+        }
+        last = Some(elem);
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return false;
+    };
+    let first_ok = serde_json::from_slice::<EventKindOnly<'_>>(first)
+        .is_ok_and(|value| value.event.as_deref() == Some("scan_started"));
+    let last_ok = serde_json::from_slice::<EventKindOnly<'_>>(last)
+        .is_ok_and(|value| value.event.as_deref() == Some("scan_completed"));
+    first_ok && last_ok
+}
+
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_json_string(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    let mut index = pos + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return Some(index + 1),
+            b'\\' => {
+                index += 2;
+                if index > bytes.len() {
+                    return None;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
+    let pos = skip_ws(bytes, pos);
+    match *bytes.get(pos)? {
+        b'"' => skip_json_string(bytes, pos),
+        b'{' | b'[' => {
+            let mut depth = 1_usize;
+            let mut index = pos + 1;
+            while index < bytes.len() {
+                match bytes[index] {
+                    b'"' => index = skip_json_string(bytes, index)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        index += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        index += 1;
+                        if depth == 0 {
+                            return Some(index);
+                        }
+                    }
+                    _ => index += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut index = pos;
+            while index < bytes.len()
+                && !matches!(
+                    bytes[index],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                index += 1;
+            }
+            (index > pos).then_some(index)
+        }
+    }
+}
+
+fn find_top_level_events_range(bytes: &[u8]) -> Option<Range<usize>> {
+    let mut pos = skip_ws(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut events_range = None;
+    loop {
+        pos = skip_ws(bytes, pos);
+        if bytes.get(pos) == Some(&b'}') {
+            pos += 1;
+            break;
+        }
+        let key_start = pos;
+        let key_end = skip_json_string(bytes, key_start)?;
+        pos = skip_ws(bytes, key_end);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        let value_start = skip_ws(bytes, pos + 1);
+        let value_end = skip_json_value(bytes, value_start)?;
+        if &bytes[key_start..key_end] == br#""events""# {
+            if events_range.is_some() || bytes.get(value_start) != Some(&b'[') {
+                return None;
+            }
+            events_range = Some(value_start..value_end);
+        }
+        pos = skip_ws(bytes, value_end);
+        match bytes.get(pos) {
+            Some(&b',') => pos += 1,
+            Some(&b'}') => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if skip_ws(bytes, pos) != bytes.len() {
+        return None;
+    }
+    events_range
 }
 
 #[cfg(test)]
@@ -532,6 +883,90 @@ mod tests {
                 .starts_with(std::env::temp_dir().canonicalize()?)
         );
         assert!(ScanBuildCache::open(None, root.path()).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn stage_encoded_matches_stage_byte_for_byte_and_roundtrips_read_raw() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store_values =
+            UnitCheckpointStore::open(&temp.path().join("values.sqlite"), 64 * 1024)?;
+        let store_encoded =
+            UnitCheckpointStore::open(&temp.path().join("encoded.sqlite"), 64 * 1024)?;
+        let sample = vec![
+            json!({"event":"scan_started","scan_id":"s1","note":"quote \" and \\ slash"}),
+            json!({
+                "event":"node_upsert",
+                "node":{"id":"file:a","nested":{"b":[1,2,{"events":"ignored"}]},"ok":true}
+            }),
+            json!({"event":"scan_completed","scan_id":"s1"}),
+        ];
+        let mut worker_events = WorkerEvents::default();
+        for event in &sample {
+            worker_events.push_value(event);
+        }
+
+        let staged_values = store_values
+            .stage(&key(), &sample)?
+            .expect("value stage must fit");
+        store_values.commit(staged_values)?;
+        let staged_encoded = store_encoded
+            .stage_encoded(&key(), &worker_events)?
+            .expect("encoded stage must fit");
+        store_encoded.commit(staged_encoded)?;
+
+        let filename = format!("{}.json", key().digest()?);
+        let bytes_values = fs::read(store_values.directory.join(&filename))?;
+        let bytes_encoded = fs::read(store_encoded.directory.join(&filename))?;
+        assert_eq!(bytes_encoded, bytes_values);
+
+        let raw = store_encoded
+            .read_raw(&key())?
+            .expect("compact checkpoint must read");
+        let RawCheckpointEvents::RawArray { .. } = &raw else {
+            panic!("compact checkpoint must take RawArray fast path");
+        };
+        let elements = raw
+            .raw_elements()
+            .expect("RawArray must yield element iterator")
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(elements.len(), sample.len());
+        for (index, element) in elements.iter().enumerate() {
+            let parsed: Value = serde_json::from_slice(element)?;
+            assert_eq!(parsed, sample[index]);
+        }
+
+        // Non-compact pretty JSON still validates via the fallback path.
+        let pretty = serde_json::to_vec_pretty(&serde_json::from_slice::<Value>(&bytes_encoded)?)?;
+        fs::write(store_encoded.directory.join(&filename), pretty)?;
+        let fallback = store_encoded
+            .read_raw(&key())?
+            .expect("pretty checkpoint must still validate");
+        let RawCheckpointEvents::Values(fallback_events) = fallback else {
+            panic!("pretty checkpoint must use Values fallback");
+        };
+        assert_eq!(fallback_events, sample);
+
+        // Unknown header fields and malformed events with matching digest fail closed.
+        let mut with_extra: Value = serde_json::from_slice(&bytes_encoded)?;
+        with_extra["unexpected"] = json!(1);
+        fs::write(
+            store_encoded.directory.join(&filename),
+            serde_json::to_vec(&with_extra)?,
+        )?;
+        assert!(store_encoded.read_raw(&key())?.is_none());
+
+        let forged_events = br#"[{"event":"scan_started"},{invalid},{"event":"scan_completed"}]"#;
+        let forged_digest = format!("{:x}", Sha256::digest(forged_events));
+        let forged = format!(
+            r#"{{"contract":{:?},"key":{},"payload_digest":{:?},"events":{}}}"#,
+            CONTRACT,
+            serde_json::to_string(&key())?,
+            forged_digest,
+            std::str::from_utf8(forged_events)?,
+        );
+        fs::write(store_encoded.directory.join(&filename), forged)?;
+        assert_eq!(store_encoded.read(&key())?, None);
         Ok(())
     }
 }

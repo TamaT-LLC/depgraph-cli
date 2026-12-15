@@ -63,6 +63,11 @@ impl EncodedEvent {
         self.name
     }
 
+    /// The compact JSON text of this event.
+    pub(crate) fn as_json(&self) -> &str {
+        &self.json
+    }
+
     /// Parses the event into a JSON value.
     pub(crate) fn value(&self) -> Result<Value> {
         serde_json::from_str(&self.json).context("retained worker event is not valid JSON")
@@ -147,6 +152,10 @@ impl WorkerEvents {
 
     pub(crate) fn push_protocol(&mut self, event: &ProtocolEvent) {
         self.events.push(EncodedEvent::from_protocol(event));
+    }
+
+    pub(crate) fn as_encoded(&self) -> &[EncodedEvent] {
+        &self.events
     }
 
     pub(crate) fn into_encoded(self) -> Vec<EncodedEvent> {
