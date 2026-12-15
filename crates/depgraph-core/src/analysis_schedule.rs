@@ -1064,11 +1064,6 @@ impl<'a> UnitOwnerIndex<'a> {
     }
 
     fn owner(&self, path: &str) -> Option<&'a AnalysisUnit> {
-        if path.len() >= 2
-            && let Some(&(_, unit)) = self.by_root.get(path)
-        {
-            return Some(unit);
-        }
         for (slash, _) in path.rmatch_indices('/') {
             let prefix = &path[..slash];
             if prefix.len() >= 2
@@ -1077,15 +1072,10 @@ impl<'a> UnitOwnerIndex<'a> {
                 return Some(unit);
             }
         }
-        let len1 = if path.len() == 1 {
-            Some(path)
-        } else if path.as_bytes().get(1) == Some(&b'/') {
-            Some(&path[..1])
-        } else {
-            None
-        }
-        .filter(|prefix| *prefix != ".")
-        .and_then(|prefix| self.by_root.get(prefix).copied());
+        let len1 = (path.as_bytes().get(1) == Some(&b'/'))
+            .then(|| &path[..1])
+            .filter(|prefix| *prefix != ".")
+            .and_then(|prefix| self.by_root.get(prefix).copied());
         let root = self.by_root.get(".").copied();
         match (len1, root) {
             (Some((left_idx, left)), Some((right_idx, right))) => {
@@ -1159,8 +1149,20 @@ impl BatchFileDigestCache {
         let mut digests = HashMap::new();
         if let Some(witness) = preflight {
             digests.reserve(witness.files.len());
+            let mut confined_parents = HashMap::<&str, bool>::new();
+            confined_parents.insert("", true);
             for (path, file) in &witness.files {
-                if !file.is_symlink {
+                if file.is_symlink || path == ".." || path.starts_with('/') {
+                    continue;
+                }
+                let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let parent_confined = *confined_parents.entry(parent).or_insert_with(|| {
+                    canonical_root
+                        .join(parent)
+                        .canonicalize()
+                        .is_ok_and(|dir| dir.starts_with(&canonical_root))
+                });
+                if parent_confined {
                     digests.insert(path.clone(), Some(file.sha256));
                 }
             }
@@ -2965,7 +2967,6 @@ mod tests {
                 .filter(|unit| {
                     unit.adapter == AnalysisAdapter::Web
                         && (unit.unit_root == "."
-                            || path == unit.unit_root
                             || path.starts_with(&format!("{}/", unit.unit_root)))
                 })
                 .max_by_key(|unit| unit.unit_root.len())
@@ -2994,6 +2995,13 @@ mod tests {
                 "owner mismatch for {probe:?}"
             );
         }
+        // `path == unit_root` (without trailing `/`) must fall back to the root
+        // unit `.`, matching `auxiliary_owner`'s `starts_with("{unit_root}/")`.
+        assert_eq!(
+            index.owner("apps/web").map(|u| u.unit_root.as_str()),
+            Some(".")
+        );
+        assert_eq!(index.owner("a").map(|u| u.unit_root.as_str()), Some("."));
         let executable = plan.executable_units();
         assert_eq!(executable.len(), 4);
         for unit in executable {
@@ -3008,6 +3016,67 @@ mod tests {
                 unit.unit_root
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_file_digest_cache_rejects_seeded_file_under_escaping_parent_symlink() -> Result<()> {
+        use crate::cache::PreflightFileWitness;
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("escape.ts"), "export const x = 1;\n")?;
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked_dir"))?;
+        fs::create_dir_all(root.path().join("src"))?;
+        fs::write(root.path().join("src/inside.ts"), "export const y = 2;\n")?;
+
+        let mut files = HashMap::new();
+        // Leaf `linked_dir/escape.ts` is a regular file (`is_symlink: false`),
+        // but its parent directory `linked_dir` escapes `root`.
+        files.insert(
+            "linked_dir/escape.ts".to_owned(),
+            PreflightFileWitness {
+                sha256: [1_u8; 32],
+                length: 20,
+                stamp: None,
+                is_symlink: false,
+            },
+        );
+        files.insert(
+            "src/inside.ts".to_owned(),
+            PreflightFileWitness {
+                sha256: [2_u8; 32],
+                length: 20,
+                stamp: None,
+                is_symlink: false,
+            },
+        );
+        let witness = PreflightInventorySnapshot {
+            paths: vec![
+                "linked_dir/escape.ts".to_owned(),
+                "src/inside.ts".to_owned(),
+            ],
+            non_store_paths: vec![
+                "linked_dir/escape.ts".to_owned(),
+                "src/inside.ts".to_owned(),
+            ],
+            files,
+            declarations: String::new(),
+            has_symlinks: false,
+            all_digest: String::new(),
+        };
+
+        let mut cache = BatchFileDigestCache::new(root.path(), None, Some(&witness))?;
+        assert_eq!(cache.digest_for("src/inside.ts")?, Some([2_u8; 32]));
+        let err = cache
+            .digest_for("linked_dir/escape.ts")
+            .expect_err("file under escaping parent symlink must fail closed");
+        assert!(
+            err.to_string()
+                .contains("analysis context escapes repository root")
+        );
         Ok(())
     }
 }

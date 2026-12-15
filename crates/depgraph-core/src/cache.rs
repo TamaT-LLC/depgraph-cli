@@ -2617,9 +2617,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("src");
         fs::create_dir_all(&src).unwrap();
-        // Exceed PARALLEL_HASH_MIN_FILES (32) so parallel chunking runs in both
-        // `fingerprint_inventory_inner` and `fingerprint_scan_inputs`.
-        for index in 0..40 {
+        // Exceed PARALLEL_HASH_MIN_FILES (64) so parallel chunking runs in
+        // `fingerprint_inventory_inner`, `fingerprint_scan_inputs`, and
+        // `verify_inputs_against_preflight_witness`.
+        let file_count = PARALLEL_HASH_MIN_FILES + 16;
+        for index in 0..file_count {
             fs::write(
                 src.join(format!("mod_{index:02}.ts")),
                 format!("export const v{index:02} = {index:02};\n"),
@@ -2648,6 +2650,7 @@ mod tests {
             panic!("cache plan must be ready");
         };
         let witness = witness.expect("capture_witness=true must return preflight witness");
+        assert!(witness.non_store_paths.len() >= PARALLEL_HASH_MIN_FILES);
         let scan_inputs = fingerprint_scan_inputs(root.path(), None).unwrap();
         assert_eq!(witness.all_digest, scan_inputs);
         assert_eq!(
