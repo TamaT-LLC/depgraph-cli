@@ -346,6 +346,7 @@ function scanTokens(
   source: string,
   languageVariant: LanguageVariant,
   skipTrivia = true,
+  codeTokensOut?: Token[],
 ): Token[] {
   const scanner = createScanner(skipTrivia, languageVariant, source);
   const tokens: Token[] = [];
@@ -395,6 +396,7 @@ function scanTokens(
         scannerError: `TypeScript scanner made no progress at offset ${recoveryStart}; skipped one code point`,
       };
       tokens.push(recoveryToken);
+      codeTokensOut?.push(recoveryToken);
       previousSignificantToken = recoveryToken;
       scanner.resetTokenState(recoveryEnd);
       consumedOffset = recoveryEnd;
@@ -411,12 +413,8 @@ function scanTokens(
     const previousToken = previousSignificantToken;
     const previousTokenIsPropertyName = previousSignificantTokenIsPropertyName;
     tokens.push(token);
-    if (
-      kind !== SyntaxKind.WhitespaceTrivia
-      && kind !== SyntaxKind.NewLineTrivia
-      && kind !== SyntaxKind.SingleLineCommentTrivia
-      && kind !== SyntaxKind.MultiLineCommentTrivia
-    ) {
+    if (isSignificantTokenInMode(modeAtScan, token)) {
+      codeTokensOut?.push(token);
       previousSignificantTokenIsPropertyName = followsPropertyAccess(previousSignificantToken);
       previousSignificantToken = token;
     }
@@ -481,20 +479,31 @@ export interface ScannedTypeScriptFile {
   readonly codeTokens: readonly TypeScriptSyntaxToken[];
 }
 
-function isTriviaSyntaxKind(kind: SyntaxKind): boolean {
-  return kind === SyntaxKind.WhitespaceTrivia
-    || kind === SyntaxKind.NewLineTrivia
-    || kind === SyntaxKind.SingleLineCommentTrivia
-    || kind === SyntaxKind.MultiLineCommentTrivia;
+const TRIVIA_SYNTAX_KINDS: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.WhitespaceTrivia,
+  SyntaxKind.NewLineTrivia,
+  SyntaxKind.SingleLineCommentTrivia,
+  SyntaxKind.MultiLineCommentTrivia,
+  SyntaxKind.ConflictMarkerTrivia,
+  SyntaxKind.NonTextFileMarkerTrivia,
+]);
+
+function isLeadingShebangToken(token: Token): boolean {
+  return token.kind === SyntaxKind.Unknown && token.start === 0 && token.text.startsWith("#!");
+}
+
+function isSkippedTriviaToken(token: Token): boolean {
+  return TRIVIA_SYNTAX_KINDS.has(token.kind) || isLeadingShebangToken(token);
+}
+
+function isSignificantTokenInMode(modeAtScan: "code" | "tag" | "text", token: Token): boolean {
+  return modeAtScan === "text" || !isSkippedTriviaToken(token);
 }
 
 /** Single-pass scan producing both full trivia tokens and non-trivia code tokens. */
 export function scanTypeScriptFileOnce(source: string, jsx = false): ScannedTypeScriptFile {
-  const withTrivia = scanTokens(source, jsx ? LanguageVariant.JSX : LanguageVariant.Standard, false);
   const codeTokens: TypeScriptSyntaxToken[] = [];
-  for (const token of withTrivia) {
-    if (!isTriviaSyntaxKind(token.kind)) codeTokens.push(token);
-  }
+  const withTrivia = scanTokens(source, jsx ? LanguageVariant.JSX : LanguageVariant.Standard, false, codeTokens);
   return { withTrivia, codeTokens };
 }
 

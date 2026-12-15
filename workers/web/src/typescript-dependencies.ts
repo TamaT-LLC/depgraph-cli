@@ -1463,7 +1463,7 @@ async function collectModuleExportProofs(
         if (!Array.isArray(raw) || raw.length > MAX_EXPORTS_PER_MODULE) {
           throw new DependencyContractError("module export response exceeds its bounded cardinality");
         }
-        const sorted = canonicalizeSymbolList(raw, "module export response contains duplicate symbols");
+        const sorted = canonicalizeSymbolList(raw, "module export response");
         cache.exportsByModuleId.set(batch[indexValue]!.id, sorted);
         allExportedSymbols.push(...sorted);
       }
