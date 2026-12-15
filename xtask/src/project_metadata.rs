@@ -649,6 +649,24 @@ pub(crate) fn verify_workflow_policy_text(
                 bail!("{name} must match the reviewed Dependabot auto-merge workflow bytes");
             }
         }
+        "ai-review.yml" => {
+            let review = workflow_job_block(workflow, "review")?;
+            if top_level_trigger_keys(workflow)? != ["issue_comment", "pull_request"]
+                || !top_permissions.is_empty()
+                || contains_expression_context(workflow, "secrets")
+                || job_permissions(review)?
+                    != ["contents: read", "id-token: write", "pull-requests: write"]
+                || write_permissions != ["id-token", "pull-requests"]
+                || workflow.matches("actions/checkout@").count() != 1
+                || workflow.matches("persist-credentials: false").count() != 1
+                || !workflow
+                    .contains("github.event.pull_request.head.repo.full_name == github.repository")
+            {
+                bail!(
+                    "AI review workflow must remain secret-free (keyless OIDC), fork-guarded, and job-scoped"
+                );
+            }
+        }
         _ => {
             if workflow.lines().any(has_write_permission) {
                 bail!("{name} grants an unreviewed write permission");
