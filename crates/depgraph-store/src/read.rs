@@ -9,9 +9,11 @@
 //! `pub(crate)`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Value, json};
 
 use crate::{
@@ -487,31 +489,22 @@ pub(crate) fn visit_nodes(
     scan_id: &str,
     mut visit: impl FnMut(NodeRecord) -> Result<()>,
 ) -> Result<()> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT id, kind, locator, display_name, properties_json FROM nodes
          WHERE scan_id=?1 ORDER BY id",
     )?;
-    let rows = statement.query_map([scan_id], |row| {
-        let properties: String = row.get(4)?;
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
+    let mut rows = statement.query([scan_id])?;
+    while let Some(row) = rows.next()? {
+        let properties = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
+        visit(NodeRecord {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            locator: row.get(2)?,
+            display_name: row.get(3)?,
             properties,
-        ))
-    })?;
-    rows.map(|row| {
-        let (id, kind, locator, display_name, properties) = row?;
-        Ok(NodeRecord {
-            id,
-            kind,
-            locator,
-            display_name,
-            properties: serde_json::from_str(&properties)?,
-        })
-    })
-    .try_for_each(|record: Result<_>| visit(record?))
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn load_scan_topology(connection: &Connection, scan_id: &str) -> Result<GraphTopology> {
@@ -573,52 +566,29 @@ pub(crate) fn visit_sites(
     scan_id: &str,
     mut visit: impl FnMut(SiteRecord) -> Result<()>,
 ) -> Result<()> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT id, source, kind, specifier, profile_id, resolution_status, precision,
                 condition_json, target_ids_json, reason
          FROM sites WHERE scan_id=?1 ORDER BY id",
     )?;
-    let rows = statement.query_map([scan_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, Option<String>>(9)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (
-            id,
-            source,
-            kind,
-            specifier,
-            profile_id,
-            status,
-            precision,
+    let mut rows = statement.query([scan_id])?;
+    while let Some(row) = rows.next()? {
+        let condition = serde_json::from_str(row.get_ref(7)?.as_str()?)?;
+        let target_ids = serde_json::from_str(row.get_ref(8)?.as_str()?)?;
+        visit(SiteRecord {
+            id: row.get(0)?,
+            source: row.get(1)?,
+            kind: row.get(2)?,
+            specifier: row.get(3)?,
+            profile_id: row.get(4)?,
+            resolution_status: row.get(5)?,
+            precision: row.get(6)?,
             condition,
-            targets,
-            reason,
-        ) = row?;
-        Ok(SiteRecord {
-            id,
-            source,
-            kind,
-            specifier,
-            profile_id,
-            resolution_status: status,
-            precision,
-            condition: serde_json::from_str(&condition)?,
-            target_ids: serde_json::from_str(&targets)?,
-            reason,
-        })
-    })
-    .try_for_each(|record: Result<_>| visit(record?))
+            target_ids,
+            reason: row.get(9)?,
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) struct SiteValidationRecord {
@@ -678,13 +648,13 @@ pub(crate) fn visit_site_validation_groups(
     }
     drop(sentinels);
     drop(sentinel_statement);
-    let mut site_statement = connection.prepare(
+    let mut site_statement = connection.prepare_cached(
         "SELECT id, source, profile_id, resolution_status, precision, target_ids_json
          FROM sites WHERE scan_id=?1 ORDER BY id",
     )?;
-    let mut edge_statement = connection.prepare(
+    let mut edge_statement = connection.prepare_cached(
         "SELECT id, site_id, source, target, profile_id, resolution_status, precision
-         FROM edges WHERE scan_id=?1 ORDER BY site_id, id",
+         FROM edges WHERE scan_id=?1 ORDER BY site_id",
     )?;
     let mut edges = edge_statement.query_map([scan_id], |row| {
         let target: String = row.get(3)?;
@@ -702,14 +672,14 @@ pub(crate) fn visit_site_validation_groups(
     let mut next_edge = edges.next().transpose()?;
     let mut sites = site_statement.query([scan_id])?;
     while let Some(row) = sites.next()? {
-        let target_ids: String = row.get(5)?;
+        let target_ids = serde_json::from_str(row.get_ref(5)?.as_str()?)?;
         let site = SiteValidationRecord {
             id: row.get(0)?,
             source: row.get(1)?,
             profile_id: row.get(2)?,
             resolution_status: row.get(3)?,
             precision: row.get(4)?,
-            target_ids: serde_json::from_str(&target_ids)?,
+            target_ids,
         };
         let mut site_edges = Vec::new();
         while next_edge
@@ -721,6 +691,9 @@ pub(crate) fn visit_site_validation_groups(
                 site_edges.push(edge);
             }
             next_edge = edges.next().transpose()?;
+        }
+        if site_edges.len() > 1 {
+            site_edges.sort_by(|left, right| left.id.cmp(&right.id));
         }
         visit(site, &site_edges)?;
     }
@@ -746,58 +719,424 @@ pub(crate) fn visit_edges(
     scan_id: &str,
     mut visit: impl FnMut(EdgeRecord) -> Result<()>,
 ) -> Result<()> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT id, site_id, source, target, kind, phase, environment, profile_id,
                 resolution_status, precision, condition_json, generated
          FROM edges WHERE scan_id=?1 ORDER BY id",
     )?;
-    let rows = statement.query_map([scan_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, String>(9)?,
-            row.get::<_, String>(10)?,
-            row.get::<_, bool>(11)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (
-            id,
-            site_id,
-            source,
-            target,
-            kind,
-            phase,
-            environment,
-            profile_id,
-            status,
-            precision,
+    let mut rows = statement.query([scan_id])?;
+    while let Some(row) = rows.next()? {
+        let condition = serde_json::from_str(row.get_ref(10)?.as_str()?)?;
+        visit(EdgeRecord {
+            id: row.get(0)?,
+            site_id: row.get(1)?,
+            source: row.get(2)?,
+            target: row.get(3)?,
+            kind: row.get(4)?,
+            phase: row.get(5)?,
+            environment: row.get(6)?,
+            profile_id: row.get(7)?,
+            resolution_status: row.get(8)?,
+            precision: row.get(9)?,
             condition,
-            generated,
-        ) = row?;
-        Ok(EdgeRecord {
-            id,
-            site_id,
-            source,
-            target,
-            kind,
-            phase,
-            environment,
-            profile_id,
-            resolution_status: status,
-            precision,
-            condition: serde_json::from_str(&condition)?,
-            generated,
-        })
-    })
-    .try_for_each(|record: Result<_>| visit(record?))
+            generated: row.get(11)?,
+        })?;
+    }
+    Ok(())
+}
+
+struct BorrowedJsonKey<'de>(std::borrow::Cow<'de, str>);
+
+impl<'de> de::Deserialize<'de> for BorrowedJsonKey<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = BorrowedJsonKey<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(
+                self,
+                value: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedJsonKey(std::borrow::Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedJsonKey(std::borrow::Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedJsonKey(std::borrow::Cow::Owned(value)))
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+/// Extract only `detail` (if JSON string) and `properties` from an evidence
+/// `raw_json` object, ignoring all other fields without allocating them while
+/// still validating that the entire JSON payload is syntactically valid.
+struct EvidenceExtraFields {
+    detail: Option<String>,
+    properties: Option<Value>,
+}
+
+struct OptionalJsonString(Option<String>);
+
+impl<'de> de::Deserialize<'de> for OptionalJsonString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct OptStrVisitor;
+
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = OptionalJsonString;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonString(Some(value.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonString(Some(value)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalJsonString(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalJsonString(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptStrVisitor)
+    }
+}
+
+struct OptionalJsonU64(Option<u64>);
+
+impl<'de> de::Deserialize<'de> for OptionalJsonU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct OptU64Visitor;
+
+        impl<'de> Visitor<'de> for OptU64Visitor {
+            type Value = OptionalJsonU64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonU64(Some(value)))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonU64(u64::try_from(value).ok()))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonU64(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonU64(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonU64(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonU64(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalJsonU64(None))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalJsonU64(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalJsonU64(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptU64Visitor)
+    }
+}
+
+impl<'de> de::Deserialize<'de> for EvidenceExtraFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct EvidenceExtraVisitor;
+
+        impl<'de> Visitor<'de> for EvidenceExtraVisitor {
+            type Value = EvidenceExtraFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut detail = None;
+                let mut properties = None;
+                while let Some(key) = map.next_key::<BorrowedJsonKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "detail" => {
+                            detail = map.next_value::<OptionalJsonString>()?.0;
+                        }
+                        "properties" => {
+                            properties = Some(map.next_value::<Value>()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(EvidenceExtraFields { detail, properties })
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(EvidenceExtraFields {
+                    detail: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(EvidenceExtraFields {
+                    detail: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(EvidenceExtraFields {
+                    detail: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(EvidenceExtraFields {
+                    detail: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(EvidenceExtraFields {
+                    detail: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(EvidenceExtraFields {
+                    detail: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(EvidenceExtraFields {
+                    detail: None,
+                    properties: None,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(EvidenceExtraVisitor)
+    }
+}
+
+struct DiagnosticExtraFields {
+    start_line: Option<u64>,
+    start_column: Option<u64>,
+    end_line: Option<u64>,
+    end_column: Option<u64>,
+    properties: Option<Value>,
+}
+
+impl<'de> de::Deserialize<'de> for DiagnosticExtraFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct DiagnosticExtraVisitor;
+
+        impl<'de> Visitor<'de> for DiagnosticExtraVisitor {
+            type Value = DiagnosticExtraFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut start_line = None;
+                let mut start_column = None;
+                let mut end_line = None;
+                let mut end_column = None;
+                let mut properties = None;
+                while let Some(key) = map.next_key::<BorrowedJsonKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "start_line" => start_line = map.next_value::<OptionalJsonU64>()?.0,
+                        "start_column" => start_column = map.next_value::<OptionalJsonU64>()?.0,
+                        "end_line" => end_line = map.next_value::<OptionalJsonU64>()?.0,
+                        "end_column" => end_column = map.next_value::<OptionalJsonU64>()?.0,
+                        "properties" => properties = Some(map.next_value::<Value>()?),
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(DiagnosticExtraFields {
+                    start_line,
+                    start_column,
+                    end_line,
+                    end_column,
+                    properties,
+                })
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(DiagnosticExtraFields {
+                    start_line: None,
+                    start_column: None,
+                    end_line: None,
+                    end_column: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(DiagnosticExtraFields {
+                    start_line: None,
+                    start_column: None,
+                    end_line: None,
+                    end_column: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(DiagnosticExtraFields {
+                    start_line: None,
+                    start_column: None,
+                    end_line: None,
+                    end_column: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(DiagnosticExtraFields {
+                    start_line: None,
+                    start_column: None,
+                    end_line: None,
+                    end_column: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(DiagnosticExtraFields {
+                    start_line: None,
+                    start_column: None,
+                    end_line: None,
+                    end_column: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(DiagnosticExtraFields {
+                    start_line: None,
+                    start_column: None,
+                    end_line: None,
+                    end_column: None,
+                    properties: None,
+                })
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(DiagnosticExtraFields {
+                    start_line: None,
+                    start_column: None,
+                    end_line: None,
+                    end_column: None,
+                    properties: None,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(DiagnosticExtraVisitor)
+    }
 }
 
 pub(crate) fn load_evidence(connection: &Connection, scan_id: &str) -> Result<Vec<EvidenceRecord>> {
@@ -814,110 +1153,61 @@ pub(crate) fn visit_evidence(
     scan_id: &str,
     mut visit: impl FnMut(EvidenceRecord) -> Result<()>,
 ) -> Result<()> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT owner_type, owner_id, ordinal, kind, extractor, extractor_version, path,
                 start_line, start_column, end_line, end_column, raw_json
          FROM evidence WHERE scan_id=?1 ORDER BY owner_type, owner_id, ordinal",
     )?;
-    let rows = statement.query_map([scan_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, u64>(7)?,
-            row.get::<_, u64>(8)?,
-            row.get::<_, u64>(9)?,
-            row.get::<_, u64>(10)?,
-            row.get::<_, String>(11)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (
-            owner_type,
-            owner_id,
-            ordinal,
-            kind,
-            extractor,
-            extractor_version,
-            path,
-            start_line,
-            start_column,
-            end_line,
-            end_column,
-            raw,
-        ) = row?;
-        let value: Value = serde_json::from_str(&raw)?;
-        Ok(EvidenceRecord {
-            owner_type,
-            owner_id,
-            ordinal,
-            kind,
-            extractor,
-            extractor_version,
-            path,
-            start_line,
-            start_column,
-            end_line,
-            end_column,
-            detail: value
-                .get("detail")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            properties: value
-                .get("properties")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        })
-    })
-    .try_for_each(|record: Result<_>| visit(record?))
+    let mut rows = statement.query([scan_id])?;
+    while let Some(row) = rows.next()? {
+        let extra: EvidenceExtraFields = serde_json::from_str(row.get_ref(11)?.as_str()?)?;
+        visit(EvidenceRecord {
+            owner_type: row.get(0)?,
+            owner_id: row.get(1)?,
+            ordinal: row.get(2)?,
+            kind: row.get(3)?,
+            extractor: row.get(4)?,
+            extractor_version: row.get(5)?,
+            path: row.get(6)?,
+            start_line: row.get(7)?,
+            start_column: row.get(8)?,
+            end_line: row.get(9)?,
+            end_column: row.get(10)?,
+            detail: extra.detail,
+            properties: extra.properties.unwrap_or_else(|| json!({})),
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn load_diagnostics(
     connection: &Connection,
     scan_id: &str,
 ) -> Result<Vec<DiagnosticRecord>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT ordinal, id, severity, code, message, path, adapter, raw_json
          FROM diagnostics WHERE scan_id=?1 ORDER BY ordinal",
     )?;
-    let rows = statement.query_map([scan_id], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, String>(7)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (ordinal, id, severity, code, message, path, adapter, raw) = row?;
-        let value: Value = serde_json::from_str(&raw)?;
-        Ok(DiagnosticRecord {
-            ordinal,
-            id,
-            severity,
-            code,
-            message,
-            path,
-            adapter,
-            start_line: value.get("start_line").and_then(Value::as_u64),
-            start_column: value.get("start_column").and_then(Value::as_u64),
-            end_line: value.get("end_line").and_then(Value::as_u64),
-            end_column: value.get("end_column").and_then(Value::as_u64),
-            properties: value
-                .get("properties")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        })
-    })
-    .collect()
+    let mut rows = statement.query([scan_id])?;
+    let mut diagnostics = Vec::new();
+    while let Some(row) = rows.next()? {
+        let extra: DiagnosticExtraFields = serde_json::from_str(row.get_ref(7)?.as_str()?)?;
+        diagnostics.push(DiagnosticRecord {
+            ordinal: row.get(0)?,
+            id: row.get(1)?,
+            severity: row.get(2)?,
+            code: row.get(3)?,
+            message: row.get(4)?,
+            path: row.get(5)?,
+            adapter: row.get(6)?,
+            start_line: extra.start_line,
+            start_column: extra.start_column,
+            end_line: extra.end_line,
+            end_column: extra.end_column,
+            properties: extra.properties.unwrap_or_else(|| json!({})),
+        });
+    }
+    Ok(diagnostics)
 }
 
 pub(crate) fn load_file_coverage(

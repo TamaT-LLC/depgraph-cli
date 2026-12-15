@@ -3,16 +3,17 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use depgraph_protocol::stable_id_from_value;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
     BuildAttemptRecord, BuildGraphDelta, CompletedScanSnapshot, CoverageRecord, DiagnosticRecord,
-    SnapshotSource, Store, create_completed_snapshot, ensure_scan_staging,
-    incremental::scan_is_semantic_noop_overlay, is_sha256_hex, load_diagnostics,
-    promote_completed_snapshot, required_str, validate_build_union,
-    validate_delta_attempt_metadata,
+    SnapshotSource, Store, completed_snapshot_seal_table_exists, create_completed_snapshot,
+    ensure_scan_staging, incremental::scan_is_semantic_noop_overlay, is_sha256_hex,
+    load_diagnostics, promote_completed_snapshot, promote_completed_snapshot_with_seal_state,
+    required_str, validate_build_union, validate_delta_attempt_metadata,
+    verify_completed_snapshot_seal,
 };
 
 pub const CACHE_CONTRACT_VERSION: u32 = 2;
@@ -138,6 +139,8 @@ pub struct CacheEntryCounts {
 pub struct ValidatedScanCacheHit {
     snapshot_id: String,
     data_version: i64,
+    total_changes: u64,
+    seal_verified: bool,
     coverage: CoverageRecord,
     diagnostics: Vec<DiagnosticRecord>,
 }
@@ -277,36 +280,15 @@ impl Store {
         outcome: &str,
         reason: &str,
     ) -> Result<()> {
-        if !matches!(outcome, "hit" | "miss" | "reject" | "stored") {
-            bail!("invalid cache event outcome {outcome}");
-        }
-        if reason.trim().is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {
-            bail!("cache event reason must be a bounded printable value");
-        }
-        match (scan_id, build_attempt_id) {
-            (Some(_), None) if matches!(layer, CacheLayer::Syntax | CacheLayer::Semantic) => {}
-            (None, Some(_)) if matches!(layer, CacheLayer::Build | CacheLayer::CompilerPrecise) => {
-            }
-            _ => bail!(
-                "cache event context does not match layer {}",
-                layer.as_str()
-            ),
-        }
-        self.connection.execute(
-            "INSERT INTO cache_events(
-                scan_id, build_attempt_id, layer, cache_key, outcome, reason, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                scan_id,
-                build_attempt_id,
-                layer.as_str(),
-                cache_key,
-                outcome,
-                reason,
-                now(),
-            ],
-        )?;
-        Ok(())
+        record_cache_event_on(
+            &self.connection,
+            scan_id,
+            build_attempt_id,
+            layer,
+            cache_key,
+            outcome,
+            reason,
+        )
     }
 
     pub fn lookup_snapshot_cache(
@@ -888,21 +870,55 @@ impl Store {
             )?;
             return Ok(None);
         }
-        if self
-            .validate_snapshot_for_layer(CacheLayer::Semantic, &semantic_entry.snapshot_id)
-            .is_err()
-        {
-            let _ = self.lookup_snapshot_cache(syntax, Some(scan_id), None)?;
-            self.record_cache_event(
-                Some(scan_id),
-                None,
-                CacheLayer::Semantic,
-                Some(&semantic.key),
-                "reject",
-                "snapshot-integrity-failed",
-            )?;
-            return Ok(None);
-        }
+        let snapshot = match self.completed_snapshot(&semantic_entry.snapshot_id)? {
+            Some(snapshot) if snapshot.source_kind == "scan" => snapshot,
+            _ => {
+                let _ = self.lookup_snapshot_cache(syntax, Some(scan_id), None)?;
+                self.record_cache_event(
+                    Some(scan_id),
+                    None,
+                    CacheLayer::Semantic,
+                    Some(&semantic.key),
+                    "reject",
+                    "snapshot-integrity-failed",
+                )?;
+                return Ok(None);
+            }
+        };
+        let seal_verified = if completed_snapshot_seal_table_exists(&self.connection)? {
+            if verify_completed_snapshot_seal(&self.connection, &semantic_entry.snapshot_id)
+                .is_err()
+            {
+                let _ = self.lookup_snapshot_cache(syntax, Some(scan_id), None)?;
+                self.record_cache_event(
+                    Some(scan_id),
+                    None,
+                    CacheLayer::Semantic,
+                    Some(&semantic.key),
+                    "reject",
+                    "snapshot-integrity-failed",
+                )?;
+                return Ok(None);
+            }
+            true
+        } else {
+            if self
+                .validate_snapshot_for_layer(CacheLayer::Semantic, &semantic_entry.snapshot_id)
+                .is_err()
+            {
+                let _ = self.lookup_snapshot_cache(syntax, Some(scan_id), None)?;
+                self.record_cache_event(
+                    Some(scan_id),
+                    None,
+                    CacheLayer::Semantic,
+                    Some(&semantic.key),
+                    "reject",
+                    "snapshot-integrity-failed",
+                )?;
+                return Ok(None);
+            }
+            false
+        };
         let semantic_payload_digest =
             self.cache_payload_digest(CacheLayer::Semantic, &semantic_entry.snapshot_id)?;
         if semantic_payload_digest != semantic_entry.payload_digest {
@@ -917,9 +933,6 @@ impl Store {
             )?;
             return Ok(None);
         }
-        let snapshot = self
-            .completed_snapshot(&semantic_entry.snapshot_id)?
-            .context("validated cache snapshot disappeared while loading its outcome")?;
         let (coverage, diagnostics) =
             if scan_is_semantic_noop_overlay(&self.connection, &snapshot.scan_id)? {
                 let graph = self.load_completed_snapshot(&semantic_entry.snapshot_id)?;
@@ -937,69 +950,72 @@ impl Store {
                 )
             };
 
-        match load_cache_entry(&self.connection, CacheLayer::Syntax, &syntax.key)? {
-            None => self.record_cache_event(
+        let syntax_event: Option<(bool, &'static str, String)> =
+            match load_cache_entry(&self.connection, CacheLayer::Syntax, &syntax.key)? {
+                None => Some((false, "miss", "not-found".to_owned())),
+                Some(syntax_entry) => {
+                    let rejection = self
+                        .cache_entry_metadata_rejection(syntax, &syntax_entry)?
+                        .or_else(|| {
+                            (syntax_entry.snapshot_id != semantic_entry.snapshot_id)
+                                .then(|| "snapshot-mismatch".to_owned())
+                        })
+                        .or_else(|| {
+                            self.cache_payload_digest(CacheLayer::Syntax, &syntax_entry.snapshot_id)
+                                .map_or_else(
+                                    |_| Some("snapshot-integrity-failed".to_owned()),
+                                    |digest| {
+                                        (digest != syntax_entry.payload_digest)
+                                            .then(|| "payload-integrity-failed".to_owned())
+                                    },
+                                )
+                        });
+                    if let Some(reason) = rejection {
+                        Some((false, "reject", reason))
+                    } else {
+                        Some((true, "hit", "validated-by-semantic-cache".to_owned()))
+                    }
+                }
+            };
+
+        // Batch all cache touch and event writes into one WAL transaction.
+        {
+            let tx = self.connection.transaction()?;
+            if let Some((touch_syntax, outcome, reason)) = syntax_event {
+                if touch_syntax {
+                    touch_cache_entry_on(&tx, CacheLayer::Syntax, &syntax.key)?;
+                }
+                record_cache_event_on(
+                    &tx,
+                    Some(scan_id),
+                    None,
+                    CacheLayer::Syntax,
+                    Some(&syntax.key),
+                    outcome,
+                    &reason,
+                )?;
+            }
+            touch_cache_entry_on(&tx, CacheLayer::Semantic, &semantic.key)?;
+            record_cache_event_on(
+                &tx,
                 Some(scan_id),
                 None,
-                CacheLayer::Syntax,
-                Some(&syntax.key),
-                "miss",
-                "not-found",
-            )?,
-            Some(syntax_entry) => {
-                let rejection = self
-                    .cache_entry_metadata_rejection(syntax, &syntax_entry)?
-                    .or_else(|| {
-                        (syntax_entry.snapshot_id != semantic_entry.snapshot_id)
-                            .then(|| "snapshot-mismatch".to_owned())
-                    })
-                    .or_else(|| {
-                        self.cache_payload_digest(CacheLayer::Syntax, &syntax_entry.snapshot_id)
-                            .map_or_else(
-                                |_| Some("snapshot-integrity-failed".to_owned()),
-                                |digest| {
-                                    (digest != syntax_entry.payload_digest)
-                                        .then(|| "payload-integrity-failed".to_owned())
-                                },
-                            )
-                    });
-                if let Some(reason) = rejection {
-                    self.record_cache_event(
-                        Some(scan_id),
-                        None,
-                        CacheLayer::Syntax,
-                        Some(&syntax.key),
-                        "reject",
-                        &reason,
-                    )?;
-                } else {
-                    self.touch_cache_entry(CacheLayer::Syntax, &syntax.key)?;
-                    self.record_cache_event(
-                        Some(scan_id),
-                        None,
-                        CacheLayer::Syntax,
-                        Some(&syntax.key),
-                        "hit",
-                        "validated-by-semantic-cache",
-                    )?;
-                }
-            }
+                CacheLayer::Semantic,
+                Some(&semantic.key),
+                "hit",
+                "validated",
+            )?;
+            tx.commit()?;
         }
-        self.touch_cache_entry(CacheLayer::Semantic, &semantic.key)?;
-        self.record_cache_event(
-            Some(scan_id),
-            None,
-            CacheLayer::Semantic,
-            Some(&semantic.key),
-            "hit",
-            "validated",
-        )?;
         let data_version = self
             .connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let total_changes = self.connection.total_changes();
         Ok(Some(ValidatedScanCacheHit {
             snapshot_id: semantic_entry.snapshot_id,
             data_version,
+            total_changes,
+            seal_verified,
             coverage,
             diagnostics,
         }))
@@ -1024,20 +1040,25 @@ impl Store {
         hit: &ValidatedScanCacheHit,
         validate_before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let observed_data_version: i64 =
-            self.connection
-                .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+            tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
         if observed_data_version != hit.data_version {
             bail!("cache store changed after validation");
         }
-        let source = self
-            .completed_snapshot(&hit.snapshot_id)?
+        // The verified seal from `lookup_scan_cache` remains valid only when
+        // neither another connection (`data_version`) nor this connection
+        // (`total_changes`) modified the store in between.
+        let changes_at_tx_start = tx.total_changes();
+        let mut seal_still_verified = hit.seal_verified && changes_at_tx_start == hit.total_changes;
+        let source = super::load_completed_snapshot_record(&tx, &hit.snapshot_id)?
             .context("validated cache snapshot disappeared before promotion")?;
         if source.source_kind != "scan" || source.status != "completed" {
             bail!("validated cache snapshot is not a completed scan");
         }
 
-        let tx = self.connection.transaction()?;
         ensure_scan_staging(&tx, scan_id)?;
         let (mutation_count, populated_tables): (i64, i64) = tx.query_row(
             "SELECT s.mutation_count,
@@ -1067,25 +1088,31 @@ impl Store {
             bail!("a scan that executed project code cannot be promoted in safe mode");
         }
         let completed_at = now();
-        tx.execute(
+        let updated_scan = tx.execute(
             "UPDATE scans
                 SET status='completed', completed_at=?2,
                     project_code_executed=?3
               WHERE id=?1",
             params![scan_id, completed_at, source_project_code_executed],
         )?;
-        tx.execute(
+        let inserted_source = tx.execute(
             "INSERT INTO snapshot_sources(
                 source_kind, source_attempt_id, snapshot_id, promoted_at
              ) VALUES ('scan', ?1, ?2, ?3)",
             params![scan_id, hit.snapshot_id, completed_at],
         )?;
-        tx.execute(
+        let upserted_current = tx.execute(
             "INSERT INTO current_successful(singleton, scan_id) VALUES (1, ?1)
              ON CONFLICT(singleton) DO UPDATE SET scan_id=excluded.scan_id",
             [scan_id],
         )?;
-        promote_completed_snapshot(&tx, &hit.snapshot_id)?;
+        // Verify no trigger fired additional writes during the three metadata
+        // statements before skipping redundant storage-seal re-hashing.
+        let expected_writes = (updated_scan + inserted_source + upserted_current) as u64;
+        if changes_at_tx_start.checked_add(expected_writes) != Some(tx.total_changes()) {
+            seal_still_verified = false;
+        }
+        promote_completed_snapshot_with_seal_state(&tx, &hit.snapshot_id, seal_still_verified)?;
         validate_before_commit().context("cache hit pre-commit validation failed")?;
         tx.commit()?;
         Ok(())
@@ -1101,7 +1128,11 @@ impl Store {
         key.validate()?;
         validate_context(key.layer, scan_id, build_attempt_id)?;
         self.validate_snapshot_for_layer(key.layer, snapshot_id)?;
-        self.store_validated_snapshot_cache(key, snapshot_id, scan_id, build_attempt_id)
+        let tx = self.connection.transaction()?;
+        let result =
+            store_validated_snapshot_cache_on(&tx, key, snapshot_id, scan_id, build_attempt_id)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     pub fn store_completed_scan_snapshot_caches(
@@ -1126,85 +1157,25 @@ impl Store {
         // content-addressed snapshot creation in the immediately preceding
         // promotion. Cache reads independently verify snapshot integrity, so
         // the optional cache write need not hash the same large graph again.
-        let mut results = vec![self.store_validated_snapshot_cache(
+        let tx = self.connection.transaction()?;
+        let mut results = vec![store_validated_snapshot_cache_on(
+            &tx,
             syntax,
             &completed.snapshot_id,
             Some(&completed.scan_id),
             None,
         )?];
         if let Some(semantic) = semantic {
-            results.push(self.store_validated_snapshot_cache(
+            results.push(store_validated_snapshot_cache_on(
+                &tx,
                 semantic,
                 &completed.snapshot_id,
                 Some(&completed.scan_id),
                 None,
             )?);
         }
+        tx.commit()?;
         Ok(results)
-    }
-
-    fn store_validated_snapshot_cache(
-        &mut self,
-        key: &CacheKey,
-        snapshot_id: &str,
-        scan_id: Option<&str>,
-        build_attempt_id: Option<&str>,
-    ) -> Result<CacheLookupResult> {
-        let payload_digest = self.cache_payload_digest(key.layer, snapshot_id)?;
-        if let Some(existing) = load_cache_entry(&self.connection, key.layer, &key.key)?
-            && self.cache_entry_rejection(key, &existing)?.is_none()
-            && existing.payload_digest != payload_digest
-        {
-            self.record_cache_event(
-                scan_id,
-                build_attempt_id,
-                key.layer,
-                Some(&key.key),
-                "reject",
-                "payload-conflict",
-            )?;
-            return Ok(cache_result(key, "reject", "payload-conflict", None));
-        }
-
-        let timestamp = now();
-        let dimensions_json = serde_json::to_string(&key.dimensions)?;
-        let table = key.layer.table();
-        self.connection.execute(
-            &format!(
-                "INSERT INTO {table}(
-                    key, contract_version, dimensions_json, snapshot_id, payload_digest,
-                    created_at, last_used_at, hit_count
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)
-                 ON CONFLICT(key) DO UPDATE SET
-                    contract_version=excluded.contract_version,
-                    dimensions_json=excluded.dimensions_json,
-                    snapshot_id=excluded.snapshot_id,
-                    payload_digest=excluded.payload_digest,
-                    last_used_at=excluded.last_used_at"
-            ),
-            params![
-                key.key,
-                key.contract_version,
-                dimensions_json,
-                snapshot_id,
-                payload_digest,
-                timestamp,
-            ],
-        )?;
-        self.record_cache_event(
-            scan_id,
-            build_attempt_id,
-            key.layer,
-            Some(&key.key),
-            "stored",
-            "validated",
-        )?;
-        Ok(cache_result(
-            key,
-            "stored",
-            "validated",
-            Some(snapshot_id.to_owned()),
-        ))
     }
 
     pub fn clone_completed_scan_into_staging(
@@ -1351,20 +1322,7 @@ impl Store {
         expected: &CacheKey,
         entry: &StoredCacheEntry,
     ) -> Result<Option<String>> {
-        if let Some(reason) = self.cache_entry_metadata_rejection(expected, entry)? {
-            return Ok(Some(reason));
-        }
-        if self
-            .validate_snapshot_for_layer(expected.layer, &entry.snapshot_id)
-            .is_err()
-        {
-            return Ok(Some("snapshot-integrity-failed".to_owned()));
-        }
-        let digest = self.cache_payload_digest(expected.layer, &entry.snapshot_id)?;
-        if digest != entry.payload_digest {
-            return Ok(Some("payload-integrity-failed".to_owned()));
-        }
-        Ok(None)
+        cache_entry_rejection_on(&self.connection, expected, entry)
     }
 
     fn compiler_precise_cache_payload_rejection(
@@ -1464,68 +1422,212 @@ impl Store {
         expected: &CacheKey,
         entry: &StoredCacheEntry,
     ) -> Result<Option<String>> {
-        if entry.contract_version != CACHE_CONTRACT_VERSION {
-            return Ok(Some("unsupported-contract-version".to_owned()));
-        }
-        let dimensions: BTreeMap<String, String> =
-            match serde_json::from_str(&entry.dimensions_json) {
-                Ok(value) => value,
-                Err(_) => return Ok(Some("invalid-dimensions".to_owned())),
-            };
-        let observed = CacheKey::new(expected.layer, dimensions);
-        if observed.key != expected.key || observed.dimensions != expected.dimensions {
-            return Ok(Some("identity-mismatch".to_owned()));
-        }
-        Ok(None)
-    }
-
-    fn touch_cache_entry(&self, layer: CacheLayer, key: &str) -> Result<()> {
-        let table = layer.table();
-        self.connection.execute(
-            &format!("UPDATE {table} SET last_used_at=?2, hit_count=hit_count+1 WHERE key=?1"),
-            params![key, now()],
-        )?;
-        Ok(())
+        cache_entry_metadata_rejection_check(expected, entry)
     }
 
     fn validate_snapshot_for_layer(&self, layer: CacheLayer, snapshot_id: &str) -> Result<()> {
-        let snapshot = self
-            .completed_snapshot(snapshot_id)?
-            .with_context(|| format!("cache snapshot {snapshot_id} was not found"))?;
-        let expected_source = if matches!(layer, CacheLayer::Build | CacheLayer::CompilerPrecise) {
-            "build"
-        } else {
-            "scan"
-        };
-        if snapshot.source_kind != expected_source {
-            bail!(
-                "cache snapshot source does not match layer {}",
-                layer.as_str()
-            );
-        }
-        let integrity = self.verify_snapshot_integrity(snapshot_id)?;
-        if !integrity.valid {
-            bail!("cache snapshot integrity failed");
-        }
-        Ok(())
+        validate_snapshot_for_layer_on(&self.connection, layer, snapshot_id)
     }
 
     fn cache_payload_digest(&self, layer: CacheLayer, snapshot_id: &str) -> Result<String> {
-        let snapshot = self
-            .completed_snapshot(snapshot_id)?
-            .context("cache snapshot was not found")?;
-        Ok(stable_id_from_value(
-            "cache-payload-reference",
-            &json!({
-                "schema": "cache-payload-reference-v2",
-                "contract_version": CACHE_CONTRACT_VERSION,
-                "layer": layer.as_str(),
-                "snapshot_id": snapshot.id,
-                "source_kind": snapshot.source_kind,
-                "status": snapshot.status,
-            }),
-        ))
+        cache_payload_digest_on(&self.connection, layer, snapshot_id)
     }
+}
+
+fn cache_entry_metadata_rejection_check(
+    expected: &CacheKey,
+    entry: &StoredCacheEntry,
+) -> Result<Option<String>> {
+    if entry.contract_version != CACHE_CONTRACT_VERSION {
+        return Ok(Some("unsupported-contract-version".to_owned()));
+    }
+    let dimensions: BTreeMap<String, String> = match serde_json::from_str(&entry.dimensions_json) {
+        Ok(value) => value,
+        Err(_) => return Ok(Some("invalid-dimensions".to_owned())),
+    };
+    let observed = CacheKey::new(expected.layer, dimensions);
+    if observed.key != expected.key || observed.dimensions != expected.dimensions {
+        return Ok(Some("identity-mismatch".to_owned()));
+    }
+    Ok(None)
+}
+
+fn validate_snapshot_for_layer_on(
+    connection: &Connection,
+    layer: CacheLayer,
+    snapshot_id: &str,
+) -> Result<()> {
+    let snapshot = super::load_completed_snapshot_record(connection, snapshot_id)?
+        .with_context(|| format!("cache snapshot {snapshot_id} was not found"))?;
+    let expected_source = if matches!(layer, CacheLayer::Build | CacheLayer::CompilerPrecise) {
+        "build"
+    } else {
+        "scan"
+    };
+    if snapshot.source_kind != expected_source {
+        bail!(
+            "cache snapshot source does not match layer {}",
+            layer.as_str()
+        );
+    }
+    let integrity = super::verify_snapshot_integrity_on(connection, snapshot_id)?;
+    if !integrity.valid {
+        bail!("cache snapshot integrity failed");
+    }
+    Ok(())
+}
+
+fn cache_entry_rejection_on(
+    connection: &Connection,
+    expected: &CacheKey,
+    entry: &StoredCacheEntry,
+) -> Result<Option<String>> {
+    if let Some(reason) = cache_entry_metadata_rejection_check(expected, entry)? {
+        return Ok(Some(reason));
+    }
+    if validate_snapshot_for_layer_on(connection, expected.layer, &entry.snapshot_id).is_err() {
+        return Ok(Some("snapshot-integrity-failed".to_owned()));
+    }
+    let digest = cache_payload_digest_on(connection, expected.layer, &entry.snapshot_id)?;
+    if digest != entry.payload_digest {
+        return Ok(Some("payload-integrity-failed".to_owned()));
+    }
+    Ok(None)
+}
+
+fn store_validated_snapshot_cache_on(
+    connection: &Connection,
+    key: &CacheKey,
+    snapshot_id: &str,
+    scan_id: Option<&str>,
+    build_attempt_id: Option<&str>,
+) -> Result<CacheLookupResult> {
+    let payload_digest = cache_payload_digest_on(connection, key.layer, snapshot_id)?;
+    if let Some(existing) = load_cache_entry(connection, key.layer, &key.key)?
+        && cache_entry_rejection_on(connection, key, &existing)?.is_none()
+        && existing.payload_digest != payload_digest
+    {
+        record_cache_event_on(
+            connection,
+            scan_id,
+            build_attempt_id,
+            key.layer,
+            Some(&key.key),
+            "reject",
+            "payload-conflict",
+        )?;
+        return Ok(cache_result(key, "reject", "payload-conflict", None));
+    }
+
+    let timestamp = now();
+    let dimensions_json = serde_json::to_string(&key.dimensions)?;
+    let table = key.layer.table();
+    connection.execute(
+        &format!(
+            "INSERT INTO {table}(
+                key, contract_version, dimensions_json, snapshot_id, payload_digest,
+                created_at, last_used_at, hit_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)
+             ON CONFLICT(key) DO UPDATE SET
+                contract_version=excluded.contract_version,
+                dimensions_json=excluded.dimensions_json,
+                snapshot_id=excluded.snapshot_id,
+                payload_digest=excluded.payload_digest,
+                last_used_at=excluded.last_used_at"
+        ),
+        params![
+            key.key,
+            key.contract_version,
+            dimensions_json,
+            snapshot_id,
+            payload_digest,
+            timestamp,
+        ],
+    )?;
+    record_cache_event_on(
+        connection,
+        scan_id,
+        build_attempt_id,
+        key.layer,
+        Some(&key.key),
+        "stored",
+        "validated",
+    )?;
+    Ok(cache_result(
+        key,
+        "stored",
+        "validated",
+        Some(snapshot_id.to_owned()),
+    ))
+}
+
+fn cache_payload_digest_on(
+    connection: &Connection,
+    layer: CacheLayer,
+    snapshot_id: &str,
+) -> Result<String> {
+    let snapshot = super::load_completed_snapshot_record(connection, snapshot_id)?
+        .context("cache snapshot was not found")?;
+    Ok(stable_id_from_value(
+        "cache-payload-reference",
+        &json!({
+            "schema": "cache-payload-reference-v2",
+            "contract_version": CACHE_CONTRACT_VERSION,
+            "layer": layer.as_str(),
+            "snapshot_id": snapshot.id,
+            "source_kind": snapshot.source_kind,
+            "status": snapshot.status,
+        }),
+    ))
+}
+
+fn touch_cache_entry_on(connection: &Connection, layer: CacheLayer, key: &str) -> Result<()> {
+    let table = layer.table();
+    connection.execute(
+        &format!("UPDATE {table} SET last_used_at=?2, hit_count=hit_count+1 WHERE key=?1"),
+        params![key, now()],
+    )?;
+    Ok(())
+}
+
+fn record_cache_event_on(
+    connection: &Connection,
+    scan_id: Option<&str>,
+    build_attempt_id: Option<&str>,
+    layer: CacheLayer,
+    cache_key: Option<&str>,
+    outcome: &str,
+    reason: &str,
+) -> Result<()> {
+    if !matches!(outcome, "hit" | "miss" | "reject" | "stored") {
+        bail!("invalid cache event outcome {outcome}");
+    }
+    if reason.trim().is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {
+        bail!("cache event reason must be a bounded printable value");
+    }
+    match (scan_id, build_attempt_id) {
+        (Some(_), None) if matches!(layer, CacheLayer::Syntax | CacheLayer::Semantic) => {}
+        (None, Some(_)) if matches!(layer, CacheLayer::Build | CacheLayer::CompilerPrecise) => {}
+        _ => bail!(
+            "cache event context does not match layer {}",
+            layer.as_str()
+        ),
+    }
+    connection.execute(
+        "INSERT INTO cache_events(
+            scan_id, build_attempt_id, layer, cache_key, outcome, reason, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            scan_id,
+            build_attempt_id,
+            layer.as_str(),
+            cache_key,
+            outcome,
+            reason,
+            now(),
+        ],
+    )?;
+    Ok(())
 }
 
 fn validate_context(
@@ -2242,5 +2344,48 @@ mod tests {
             .unwrap();
         assert_eq!(miss.outcome, "miss");
         assert_eq!(miss.reason, "not-found");
+    }
+
+    #[test]
+    fn same_connection_tampering_between_lookup_and_promote_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let snapshot_id = complete_fixture_scan(&mut store, "source", root.path());
+        let (syntax, semantic) = scan_cache_keys();
+        store
+            .store_snapshot_cache(&syntax, &snapshot_id, Some("source"), None)
+            .unwrap();
+        store
+            .store_snapshot_cache(&semantic, &snapshot_id, Some("source"), None)
+            .unwrap();
+
+        store.start_scan("target", root.path(), false).unwrap();
+        let hit = store
+            .lookup_scan_cache(&syntax, &semantic, "target")
+            .unwrap()
+            .expect("scan cache hit");
+
+        // Mutate a graph row directly on the same connection (where SQLite's
+        // PRAGMA data_version does not advance, only total_changes advances).
+        store
+            .connection
+            .execute(
+                "UPDATE nodes SET display_name='tampered' WHERE scan_id='source'",
+                [],
+            )
+            .unwrap();
+
+        let error = store
+            .promote_validated_scan_cache_hit("target", &hit)
+            .expect_err("same-connection tampering between lookup and promote must fail closed");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("storage seal") || message.contains("integrity"),
+            "unexpected tampering error: {message}"
+        );
+        assert_eq!(
+            store.snapshot_id_for_source("scan", "target").unwrap(),
+            None
+        );
     }
 }

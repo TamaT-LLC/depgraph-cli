@@ -51,6 +51,7 @@ pub type ScanAttemptRecord = ScanRecord;
 pub struct ValidatedScan {
     pub(crate) scan_id: String,
     pub(crate) mutation_count: i64,
+    pub(crate) cached_identity: Option<(String, Vec<String>)>,
 }
 
 pub(crate) struct FinishedScan {

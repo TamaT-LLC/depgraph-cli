@@ -14,7 +14,7 @@
 //! (`cache.rs`), `load_snapshot` (`lib.rs`), and validation reads
 //! (`read.rs`), so they are `pub(crate)`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
@@ -1002,12 +1002,37 @@ pub(crate) fn merge_build_delta(
             snapshot.profiles.push(profile);
         }
     }
-    for node in delta.nodes {
-        if !snapshot.nodes.iter().any(|item| item.id == node.id) {
-            snapshot.nodes.push(node);
+    if !delta.nodes.is_empty() {
+        if snapshot
+            .nodes
+            .is_sorted_by(|left, right| left.id <= right.id)
+        {
+            let base_len = snapshot.nodes.len();
+            let mut seen_delta = HashSet::with_capacity(delta.nodes.len());
+            snapshot.nodes.reserve(delta.nodes.len());
+            for node in delta.nodes {
+                if snapshot.nodes[..base_len]
+                    .binary_search_by(|item| item.id.as_str().cmp(node.id.as_str()))
+                    .is_err()
+                    && seen_delta.insert(node.id.clone())
+                {
+                    snapshot.nodes.push(node);
+                }
+            }
+        } else {
+            let mut existing_ids = HashSet::with_capacity(snapshot.nodes.len() + delta.nodes.len());
+            for node in &snapshot.nodes {
+                existing_ids.insert(node.id.clone());
+            }
+            snapshot.nodes.reserve(delta.nodes.len());
+            for node in delta.nodes {
+                if existing_ids.insert(node.id.clone()) {
+                    snapshot.nodes.push(node);
+                }
+            }
         }
     }
-    snapshot.sites.extend(delta.sites.iter().cloned());
+    snapshot.sites.extend(delta.sites);
     snapshot.edges.extend(delta.edges);
     snapshot.evidence.extend(delta.evidence);
     snapshot.diagnostics.extend(delta.diagnostics);

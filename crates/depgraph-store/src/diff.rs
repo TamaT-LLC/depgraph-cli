@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Range,
 };
 
 use anyhow::{Context, Result};
@@ -150,9 +151,9 @@ impl Store {
         if from_snapshot_id == to_snapshot_id {
             return Ok(GraphSnapshotDiff::empty(from_snapshot_id, to_snapshot_id));
         }
-        let from = self.load_completed_snapshot(from_snapshot_id)?;
-        let to = self.load_completed_snapshot(to_snapshot_id)?;
-        diff_graph_snapshots(from_snapshot_id, to_snapshot_id, from, to)
+        let from = self.load_completed_snapshot_shared(from_snapshot_id)?;
+        let to = self.load_completed_snapshot_shared(to_snapshot_id)?;
+        diff_graph_snapshots_ref(from_snapshot_id, to_snapshot_id, &from, &to)
     }
 }
 
@@ -162,30 +163,58 @@ pub fn diff_graph_snapshots(
     from: GraphSnapshot,
     to: GraphSnapshot,
 ) -> Result<GraphSnapshotDiff> {
-    let from_node_evidence = node_source_evidence(&from);
-    let to_node_evidence = node_source_evidence(&to);
-    let from_source_hashes = source_file_content_hashes(&from);
-    let to_source_hashes = source_file_content_hashes(&to);
-    let mut nodes = diff_records(from.nodes, to.nodes, |record| record.id.clone())?;
-    let (renames, rename_candidates) = detect_node_renames(
-        &mut nodes,
-        &from_node_evidence,
-        &to_node_evidence,
-        &from_source_hashes,
-        &to_source_hashes,
+    diff_graph_snapshots_ref(from_snapshot_id, to_snapshot_id, &from, &to)
+}
+
+fn diff_graph_snapshots_ref(
+    from_snapshot_id: &str,
+    to_snapshot_id: &str,
+    from: &GraphSnapshot,
+    to: &GraphSnapshot,
+) -> Result<GraphSnapshotDiff> {
+    let mut nodes = diff_records_by_str(&from.nodes, &to.nodes, |record| record.id.as_str())?;
+    let (renames, rename_candidates) = if nodes.removed.is_empty() || nodes.added.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let removed_ids = nodes
+            .removed
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect::<HashSet<_>>();
+        let added_ids = nodes
+            .added
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect::<HashSet<_>>();
+        let from_node_evidence = node_source_evidence(from, &removed_ids);
+        let to_node_evidence = node_source_evidence(to, &added_ids);
+        let from_source_hashes = source_file_content_hashes(from);
+        let to_source_hashes = source_file_content_hashes(to);
+        detect_node_renames(
+            &mut nodes,
+            &from_node_evidence,
+            &to_node_evidence,
+            &from_source_hashes,
+            &to_source_hashes,
+        )?
+    };
+    let sites = diff_records_by_str(&from.sites, &to.sites, |record| record.id.as_str())?;
+    let edges = diff_records_by_str(&from.edges, &to.edges, |record| record.id.as_str())?;
+    let evidence = diff_records_ref(
+        &from.evidence,
+        &to.evidence,
+        cmp_evidence_identity,
+        evidence_identity,
     )?;
-    let sites = diff_records(from.sites, to.sites, |record| record.id.clone())?;
-    let edges = diff_records(from.edges, to.edges, |record| record.id.clone())?;
-    let evidence = diff_records(from.evidence, to.evidence, evidence_identity)?;
-    let profiles = diff_records(from.profiles, to.profiles, |record| record.id.clone())?;
+    let profiles = diff_records_by_str(&from.profiles, &to.profiles, |record| record.id.as_str())?;
     let coverage = if from.coverage == to.coverage {
         None
     } else {
         Some(ChangedRecord {
             id: "coverage".to_owned(),
-            changed_fields: changed_fields(&from.coverage, &to.coverage)?,
-            before: from.coverage,
-            after: to.coverage,
+            changed_fields: from.coverage.changed_fields_against(&to.coverage),
+            before: from.coverage.clone(),
+            after: to.coverage.clone(),
         })
     };
     Ok(GraphSnapshotDiff {
@@ -351,7 +380,7 @@ fn detect_node_renames(
             new_id: after.id.clone(),
             confidence,
             reasons: reasons.into_iter().collect(),
-            changed_fields: changed_fields(before, after)?,
+            changed_fields: before.changed_fields_against(after),
             before: before.clone(),
             after: after.clone(),
             old_evidence: removed_evidence[removed_index].clone(),
@@ -507,14 +536,22 @@ fn semantic_identity_shape(identity: &Value) -> Option<Value> {
     Some(Value::Object(shape))
 }
 
-fn node_source_evidence(snapshot: &GraphSnapshot) -> BTreeMap<String, Vec<EvidenceRecord>> {
-    let mut owner_targets = BTreeMap::<(&str, &str), &str>::new();
+fn node_source_evidence(
+    snapshot: &GraphSnapshot,
+    wanted_node_ids: &HashSet<&str>,
+) -> BTreeMap<String, Vec<EvidenceRecord>> {
+    let mut owner_targets = HashMap::<(&str, &str), &str>::new();
     for edge in &snapshot.edges {
-        if matches!(edge.kind.as_str(), "declares" | "contains") {
+        if matches!(edge.kind.as_str(), "declares" | "contains")
+            && wanted_node_ids.contains(edge.target.as_str())
+        {
             owner_targets.insert(("edge", edge.id.as_str()), edge.target.as_str());
         }
     }
     let mut output = BTreeMap::<String, Vec<EvidenceRecord>>::new();
+    if owner_targets.is_empty() {
+        return output;
+    }
     for record in &snapshot.evidence {
         if let Some(target) =
             owner_targets.get(&(record.owner_type.as_str(), record.owner_id.as_str()))
@@ -526,7 +563,7 @@ fn node_source_evidence(snapshot: &GraphSnapshot) -> BTreeMap<String, Vec<Eviden
         }
     }
     for records in output.values_mut() {
-        records.sort_by_key(evidence_identity);
+        records.sort_by(cmp_evidence_identity);
     }
     output
 }
@@ -651,51 +688,111 @@ fn string_property(value: &Value, fields: &[&str]) -> Option<String> {
     })
 }
 
-fn diff_records<T, F>(from: Vec<T>, to: Vec<T>, identity: F) -> Result<RecordDiff<T>>
-where
-    T: PartialEq + Serialize,
-    F: Fn(&T) -> String,
-{
-    let mut from = keyed_records(from, &identity);
-    let mut to = keyed_records(to, &identity);
-    from.sort_by(|left, right| left.0.cmp(&right.0));
-    to.sort_by(|left, right| left.0.cmp(&right.0));
-    ensure_unique_keys(&from)?;
-    ensure_unique_keys(&to)?;
+enum SliceOrder {
+    Direct(Range<usize>),
+    Indexed(std::vec::IntoIter<usize>),
+}
 
-    let mut from = from.into_iter().peekable();
-    let mut to = to.into_iter().peekable();
+impl Iterator for SliceOrder {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Direct(range) => range.next(),
+            Self::Indexed(iter) => iter.next(),
+        }
+    }
+}
+
+fn sorted_unique_order<T, Cmp, IdFn>(
+    records: &[T],
+    cmp: &Cmp,
+    identity: &IdFn,
+) -> Result<SliceOrder>
+where
+    Cmp: Fn(&T, &T) -> Ordering,
+    IdFn: Fn(&T) -> String,
+{
+    if records
+        .windows(2)
+        .all(|pair| cmp(&pair[0], &pair[1]) == Ordering::Less)
+    {
+        return Ok(SliceOrder::Direct(0..records.len()));
+    }
+    let mut indices = (0..records.len()).collect::<Vec<_>>();
+    indices.sort_by(|&left, &right| cmp(&records[left], &records[right]));
+    for pair in indices.windows(2) {
+        if cmp(&records[pair[0]], &records[pair[1]]) == Ordering::Equal {
+            anyhow::bail!(
+                "snapshot diff input contains duplicate identity {:?}",
+                identity(&records[pair[0]])
+            );
+        }
+    }
+    Ok(SliceOrder::Indexed(indices.into_iter()))
+}
+
+fn diff_records_by_str<T, F>(from: &[T], to: &[T], identity: F) -> Result<RecordDiff<T>>
+where
+    T: Clone + PartialEq + DiffFields,
+    F: Fn(&T) -> &str,
+{
+    diff_records_ref(
+        from,
+        to,
+        |left, right| identity(left).cmp(identity(right)),
+        |record| identity(record).to_owned(),
+    )
+}
+
+fn diff_records_ref<T, Cmp, IdFn>(
+    from: &[T],
+    to: &[T],
+    cmp: Cmp,
+    identity: IdFn,
+) -> Result<RecordDiff<T>>
+where
+    T: Clone + PartialEq + DiffFields,
+    Cmp: Fn(&T, &T) -> Ordering,
+    IdFn: Fn(&T) -> String,
+{
+    let mut from_order = sorted_unique_order(from, &cmp, &identity)?.peekable();
+    let mut to_order = sorted_unique_order(to, &cmp, &identity)?.peekable();
     let mut output = RecordDiff::default();
     loop {
-        match (from.peek(), to.peek()) {
-            (Some((from_id, _)), Some((to_id, _))) => match from_id.cmp(to_id) {
+        match (from_order.peek().copied(), to_order.peek().copied()) {
+            (Some(from_idx), Some(to_idx)) => match cmp(&from[from_idx], &to[to_idx]) {
                 Ordering::Less => {
-                    let (_, record) = from.next().expect("peeked source record");
-                    output.removed.push(record);
+                    let _ = from_order.next();
+                    output.removed.push(from[from_idx].clone());
                 }
                 Ordering::Greater => {
-                    let (_, record) = to.next().expect("peeked target record");
-                    output.added.push(record);
+                    let _ = to_order.next();
+                    output.added.push(to[to_idx].clone());
                 }
                 Ordering::Equal => {
-                    let (id, before) = from.next().expect("peeked source record");
-                    let (_, after) = to.next().expect("peeked target record");
+                    let _ = from_order.next();
+                    let _ = to_order.next();
+                    let before = &from[from_idx];
+                    let after = &to[to_idx];
                     if before != after {
                         output.changed.push(ChangedRecord {
-                            id,
-                            changed_fields: changed_fields(&before, &after)?,
-                            before,
-                            after,
+                            id: identity(before),
+                            changed_fields: before.changed_fields_against(after),
+                            before: before.clone(),
+                            after: after.clone(),
                         });
                     }
                 }
             },
             (Some(_), None) => {
-                output.removed.extend(from.map(|(_, record)| record));
+                output
+                    .removed
+                    .extend(from_order.map(|index| from[index].clone()));
                 break;
             }
             (None, Some(_)) => {
-                output.added.extend(to.map(|(_, record)| record));
+                output.added.extend(to_order.map(|index| to[index].clone()));
                 break;
             }
             (None, None) => break,
@@ -704,26 +801,64 @@ where
     Ok(output)
 }
 
-fn keyed_records<T, F>(records: Vec<T>, identity: &F) -> Vec<(String, T)>
-where
-    F: Fn(&T) -> String,
-{
-    records
-        .into_iter()
-        .map(|record| (identity(&record), record))
-        .collect()
+fn format_i64_stack(value: i64, buf: &mut [u8; 24]) -> &[u8] {
+    use std::io::Write as _;
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    write!(&mut cursor, "{value}").expect("i64 decimal representation fits in 24 bytes");
+    let len = cursor.position() as usize;
+    &buf[..len]
 }
 
-fn ensure_unique_keys<T>(records: &[(String, T)]) -> Result<()> {
-    for pair in records.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            anyhow::bail!(
-                "snapshot diff input contains duplicate identity {:?}",
-                pair[0].0
-            );
+fn cmp_byte_chunks(left: &[&[u8]], right: &[&[u8]]) -> Ordering {
+    let (mut li, mut lo) = (0usize, 0usize);
+    let (mut ri, mut ro) = (0usize, 0usize);
+    loop {
+        while li < left.len() && lo == left[li].len() {
+            li += 1;
+            lo = 0;
+        }
+        while ri < right.len() && ro == right[ri].len() {
+            ri += 1;
+            ro = 0;
+        }
+        match (li < left.len(), ri < right.len()) {
+            (false, false) => return Ordering::Equal,
+            (false, true) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            (true, true) => {
+                let l_slice = &left[li][lo..];
+                let r_slice = &right[ri][ro..];
+                let n = l_slice.len().min(r_slice.len());
+                match l_slice[..n].cmp(&r_slice[..n]) {
+                    Ordering::Equal => {
+                        lo += n;
+                        ro += n;
+                    }
+                    ordering => return ordering,
+                }
+            }
         }
     }
-    Ok(())
+}
+
+fn cmp_evidence_identity(left: &EvidenceRecord, right: &EvidenceRecord) -> Ordering {
+    let mut left_ord = [0u8; 24];
+    let mut right_ord = [0u8; 24];
+    let left_chunks = [
+        left.owner_type.as_bytes(),
+        b":",
+        left.owner_id.as_bytes(),
+        b":",
+        format_i64_stack(left.ordinal, &mut left_ord),
+    ];
+    let right_chunks = [
+        right.owner_type.as_bytes(),
+        b":",
+        right.owner_id.as_bytes(),
+        b":",
+        format_i64_stack(right.ordinal, &mut right_ord),
+    ];
+    cmp_byte_chunks(&left_chunks, &right_chunks)
 }
 
 fn evidence_identity(record: &EvidenceRecord) -> String {
@@ -733,24 +868,314 @@ fn evidence_identity(record: &EvidenceRecord) -> String {
     )
 }
 
-fn changed_fields<T: Serialize>(before: &T, after: &T) -> Result<Vec<String>> {
-    let before = serde_json::to_value(before)?;
-    let after = serde_json::to_value(after)?;
-    let before = before
-        .as_object()
-        .context("snapshot diff record must serialize as an object")?;
-    let after = after
-        .as_object()
-        .context("snapshot diff record must serialize as an object")?;
-    let fields = before
-        .keys()
-        .chain(after.keys())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|field| before.get(*field) != after.get(*field))
-        .cloned()
-        .collect();
-    Ok(fields)
+trait DiffFields {
+    fn changed_fields_against(&self, other: &Self) -> Vec<String>;
+}
+
+impl DiffFields for NodeRecord {
+    fn changed_fields_against(&self, other: &Self) -> Vec<String> {
+        let Self {
+            id,
+            kind,
+            locator,
+            display_name,
+            properties,
+        } = self;
+        let mut fields = Vec::new();
+        if display_name != &other.display_name {
+            fields.push("display_name".to_owned());
+        }
+        if id != &other.id {
+            fields.push("id".to_owned());
+        }
+        if kind != &other.kind {
+            fields.push("kind".to_owned());
+        }
+        if locator != &other.locator {
+            fields.push("locator".to_owned());
+        }
+        if properties != &other.properties {
+            fields.push("properties".to_owned());
+        }
+        fields
+    }
+}
+
+impl DiffFields for SiteRecord {
+    fn changed_fields_against(&self, other: &Self) -> Vec<String> {
+        let Self {
+            id,
+            source,
+            kind,
+            specifier,
+            profile_id,
+            resolution_status,
+            precision,
+            condition,
+            target_ids,
+            reason,
+        } = self;
+        let mut fields = Vec::new();
+        if condition != &other.condition {
+            fields.push("condition".to_owned());
+        }
+        if id != &other.id {
+            fields.push("id".to_owned());
+        }
+        if kind != &other.kind {
+            fields.push("kind".to_owned());
+        }
+        if precision != &other.precision {
+            fields.push("precision".to_owned());
+        }
+        if profile_id != &other.profile_id {
+            fields.push("profile_id".to_owned());
+        }
+        if reason != &other.reason {
+            fields.push("reason".to_owned());
+        }
+        if resolution_status != &other.resolution_status {
+            fields.push("resolution_status".to_owned());
+        }
+        if source != &other.source {
+            fields.push("source".to_owned());
+        }
+        if specifier != &other.specifier {
+            fields.push("specifier".to_owned());
+        }
+        if target_ids != &other.target_ids {
+            fields.push("target_ids".to_owned());
+        }
+        fields
+    }
+}
+
+impl DiffFields for EdgeRecord {
+    fn changed_fields_against(&self, other: &Self) -> Vec<String> {
+        let Self {
+            id,
+            site_id,
+            source,
+            target,
+            kind,
+            phase,
+            environment,
+            profile_id,
+            resolution_status,
+            precision,
+            condition,
+            generated,
+        } = self;
+        let mut fields = Vec::new();
+        if condition != &other.condition {
+            fields.push("condition".to_owned());
+        }
+        if environment != &other.environment {
+            fields.push("environment".to_owned());
+        }
+        if generated != &other.generated {
+            fields.push("generated".to_owned());
+        }
+        if id != &other.id {
+            fields.push("id".to_owned());
+        }
+        if kind != &other.kind {
+            fields.push("kind".to_owned());
+        }
+        if phase != &other.phase {
+            fields.push("phase".to_owned());
+        }
+        if precision != &other.precision {
+            fields.push("precision".to_owned());
+        }
+        if profile_id != &other.profile_id {
+            fields.push("profile_id".to_owned());
+        }
+        if resolution_status != &other.resolution_status {
+            fields.push("resolution_status".to_owned());
+        }
+        if site_id != &other.site_id {
+            fields.push("site_id".to_owned());
+        }
+        if source != &other.source {
+            fields.push("source".to_owned());
+        }
+        if target != &other.target {
+            fields.push("target".to_owned());
+        }
+        fields
+    }
+}
+
+impl DiffFields for EvidenceRecord {
+    fn changed_fields_against(&self, other: &Self) -> Vec<String> {
+        let Self {
+            owner_type,
+            owner_id,
+            ordinal,
+            kind,
+            extractor,
+            extractor_version,
+            path,
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+            detail,
+            properties,
+        } = self;
+        let mut fields = Vec::new();
+        if detail != &other.detail {
+            fields.push("detail".to_owned());
+        }
+        if end_column != &other.end_column {
+            fields.push("end_column".to_owned());
+        }
+        if end_line != &other.end_line {
+            fields.push("end_line".to_owned());
+        }
+        if extractor != &other.extractor {
+            fields.push("extractor".to_owned());
+        }
+        if extractor_version != &other.extractor_version {
+            fields.push("extractor_version".to_owned());
+        }
+        if kind != &other.kind {
+            fields.push("kind".to_owned());
+        }
+        if ordinal != &other.ordinal {
+            fields.push("ordinal".to_owned());
+        }
+        if owner_id != &other.owner_id {
+            fields.push("owner_id".to_owned());
+        }
+        if owner_type != &other.owner_type {
+            fields.push("owner_type".to_owned());
+        }
+        if path != &other.path {
+            fields.push("path".to_owned());
+        }
+        if properties != &other.properties {
+            fields.push("properties".to_owned());
+        }
+        if start_column != &other.start_column {
+            fields.push("start_column".to_owned());
+        }
+        if start_line != &other.start_line {
+            fields.push("start_line".to_owned());
+        }
+        fields
+    }
+}
+
+impl DiffFields for ProfileRecord {
+    fn changed_fields_against(&self, other: &Self) -> Vec<String> {
+        let Self {
+            id,
+            language,
+            toolchain,
+            command,
+            target,
+            features,
+            environment,
+            source_revision,
+            properties,
+            coverage,
+        } = self;
+        let mut fields = Vec::new();
+        if command != &other.command {
+            fields.push("command".to_owned());
+        }
+        if coverage != &other.coverage {
+            fields.push("coverage".to_owned());
+        }
+        if environment != &other.environment {
+            fields.push("environment".to_owned());
+        }
+        if features != &other.features {
+            fields.push("features".to_owned());
+        }
+        if id != &other.id {
+            fields.push("id".to_owned());
+        }
+        if language != &other.language {
+            fields.push("language".to_owned());
+        }
+        if properties != &other.properties {
+            fields.push("properties".to_owned());
+        }
+        if source_revision != &other.source_revision {
+            fields.push("source_revision".to_owned());
+        }
+        if target != &other.target {
+            fields.push("target".to_owned());
+        }
+        if toolchain != &other.toolchain {
+            fields.push("toolchain".to_owned());
+        }
+        fields
+    }
+}
+
+impl DiffFields for CoverageRecord {
+    fn changed_fields_against(&self, other: &Self) -> Vec<String> {
+        let Self {
+            profiles,
+            files_discovered,
+            files_analyzed,
+            files_skipped,
+            dependency_sites,
+            resolved,
+            candidates,
+            external,
+            unresolved,
+            unsupported_syntax,
+            project_code_executed,
+            completeness,
+            reasons,
+        } = self;
+        let mut fields = Vec::new();
+        if candidates != &other.candidates {
+            fields.push("candidates".to_owned());
+        }
+        if completeness != &other.completeness {
+            fields.push("completeness".to_owned());
+        }
+        if dependency_sites != &other.dependency_sites {
+            fields.push("dependency_sites".to_owned());
+        }
+        if external != &other.external {
+            fields.push("external".to_owned());
+        }
+        if files_analyzed != &other.files_analyzed {
+            fields.push("files_analyzed".to_owned());
+        }
+        if files_discovered != &other.files_discovered {
+            fields.push("files_discovered".to_owned());
+        }
+        if files_skipped != &other.files_skipped {
+            fields.push("files_skipped".to_owned());
+        }
+        if profiles != &other.profiles {
+            fields.push("profiles".to_owned());
+        }
+        if project_code_executed != &other.project_code_executed {
+            fields.push("project_code_executed".to_owned());
+        }
+        if reasons != &other.reasons {
+            fields.push("reasons".to_owned());
+        }
+        if resolved != &other.resolved {
+            fields.push("resolved".to_owned());
+        }
+        if unresolved != &other.unresolved {
+            fields.push("unresolved".to_owned());
+        }
+        if unsupported_syntax != &other.unsupported_syntax {
+            fields.push("unsupported_syntax".to_owned());
+        }
+        fields
+    }
 }
 
 #[cfg(test)]
@@ -1457,6 +1882,161 @@ mod tests {
             .map(|index| node(&format!("node:{index:05}"), 1))
             .collect();
         assert!(diff_graph_snapshots("snapshot:from", "snapshot:to", from, to)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_diff_fields_and_evidence_ordering_match_serde_value_reference() -> Result<()> {
+        fn reference_changed_fields<T: Serialize>(before: &T, after: &T) -> Result<Vec<String>> {
+            let before = serde_json::to_value(before)?;
+            let after = serde_json::to_value(after)?;
+            let before = before.as_object().context("before object")?;
+            let after = after.as_object().context("after object")?;
+            Ok(before
+                .keys()
+                .chain(after.keys())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|field| before.get(*field) != after.get(*field))
+                .cloned()
+                .collect())
+        }
+
+        let node_a = node("node:1", 1);
+        let mut node_b = node_a.clone();
+        node_b.display_name = "renamed".to_owned();
+        node_b.properties = json!({"version": 2});
+        assert_eq!(
+            node_a.changed_fields_against(&node_b),
+            reference_changed_fields(&node_a, &node_b)?
+        );
+
+        let site_a = SiteRecord {
+            id: "site:1".to_owned(),
+            source: "node:1".to_owned(),
+            kind: "imports".to_owned(),
+            specifier: Some("./a".to_owned()),
+            profile_id: "p1".to_owned(),
+            resolution_status: "resolved".to_owned(),
+            precision: "exact".to_owned(),
+            condition: json!({"op": "all", "conditions": []}),
+            target_ids: vec!["node:2".to_owned()],
+            reason: None,
+        };
+        let mut site_b = site_a.clone();
+        site_b.specifier = None;
+        site_b.target_ids = vec!["node:3".to_owned()];
+        site_b.reason = Some("changed".to_owned());
+        assert_eq!(
+            site_a.changed_fields_against(&site_b),
+            reference_changed_fields(&site_a, &site_b)?
+        );
+
+        let edge_a = EdgeRecord {
+            id: "edge:1".to_owned(),
+            site_id: Some("site:1".to_owned()),
+            source: "node:1".to_owned(),
+            target: "node:2".to_owned(),
+            kind: "imports".to_owned(),
+            phase: "source".to_owned(),
+            environment: "any".to_owned(),
+            profile_id: "p1".to_owned(),
+            resolution_status: "resolved".to_owned(),
+            precision: "exact".to_owned(),
+            condition: json!({"op": "all", "conditions": []}),
+            generated: false,
+        };
+        let mut edge_b = edge_a.clone();
+        edge_b.site_id = None;
+        edge_b.generated = true;
+        edge_b.phase = "build".to_owned();
+        assert_eq!(
+            edge_a.changed_fields_against(&edge_b),
+            reference_changed_fields(&edge_a, &edge_b)?
+        );
+
+        let ev_a = EvidenceRecord {
+            owner_type: "edge".to_owned(),
+            owner_id: "edge:1".to_owned(),
+            ordinal: 0,
+            kind: "source".to_owned(),
+            extractor: "web".to_owned(),
+            extractor_version: "1.0.0".to_owned(),
+            path: "src/a.ts".to_owned(),
+            start_line: 1,
+            start_column: 1,
+            end_line: 1,
+            end_column: 10,
+            detail: None,
+            properties: json!({}),
+        };
+        let mut ev_b = ev_a.clone();
+        ev_b.detail = Some("updated".to_owned());
+        ev_b.end_line = 2;
+        ev_b.properties = json!({"k": "v"});
+        assert_eq!(
+            ev_a.changed_fields_against(&ev_b),
+            reference_changed_fields(&ev_a, &ev_b)?
+        );
+
+        let prof_a = profile("p1", "dev");
+        let mut prof_b = prof_a.clone();
+        prof_b.source_revision = Some("rev-2".to_owned());
+        prof_b.features = vec!["f1".to_owned()];
+        prof_b.coverage = Some(CoverageRecord {
+            profiles: 1,
+            ..CoverageRecord::default()
+        });
+        assert_eq!(
+            prof_a.changed_fields_against(&prof_b),
+            reference_changed_fields(&prof_a, &prof_b)?
+        );
+
+        let cov_a = CoverageRecord::default();
+        let cov_b = CoverageRecord {
+            profiles: 2,
+            resolved: 3,
+            project_code_executed: true,
+            completeness: vec!["syntax-complete".to_owned()],
+            ..CoverageRecord::default()
+        };
+        assert_eq!(
+            cov_a.changed_fields_against(&cov_b),
+            reference_changed_fields(&cov_a, &cov_b)?
+        );
+
+        let mut samples = Vec::new();
+        for (owner_type, owner_id, ordinal) in [
+            ("edge", "a", -10),
+            ("edge", "a", -1),
+            ("edge", "a", 0),
+            ("edge", "a", 2),
+            ("edge", "a", 10),
+            ("edge", "a:0", 0),
+            ("edge", "a:b", 0),
+            ("edge:x", "b", 0),
+            ("site", "雪", 1),
+        ] {
+            let mut rec = ev_a.clone();
+            rec.owner_type = owner_type.to_owned();
+            rec.owner_id = owner_id.to_owned();
+            rec.ordinal = ordinal;
+            samples.push(rec);
+        }
+        let mut pairs_checked = 0_usize;
+        for left in &samples {
+            for right in &samples {
+                assert_eq!(
+                    cmp_evidence_identity(left, right),
+                    evidence_identity(left).cmp(&evidence_identity(right)),
+                    "evidence comparator mismatch for ({}, {})",
+                    evidence_identity(left),
+                    evidence_identity(right)
+                );
+                pairs_checked += 1;
+            }
+        }
+        assert_eq!(pairs_checked, samples.len() * samples.len());
         Ok(())
     }
 }

@@ -1,8 +1,9 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashSet},
+    cell::RefCell,
+    collections::BTreeSet,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result, bail};
@@ -85,10 +86,12 @@ use snapshot::{
     SnapshotSource, backfill_completed_snapshot_seals, backfill_completed_snapshot_seals_v1,
     backfill_completed_snapshot_seals_v2, backfill_completed_snapshots,
     completed_snapshot_identity, completed_snapshot_identity_allowing_pruned_parent,
-    create_and_maybe_promote_scan_snapshot, create_completed_snapshot,
-    load_base_snapshot_from_connection, load_completed_snapshot_from_connection,
+    completed_snapshot_seal_table_exists, create_and_maybe_promote_scan_snapshot,
+    create_completed_snapshot, load_base_snapshot_from_connection,
+    load_completed_snapshot_coverage, load_completed_snapshot_from_connection,
     load_completed_snapshot_profiles_from_connection, load_completed_snapshot_record,
-    persist_completed_snapshot_seal, promote_completed_snapshot, verify_completed_snapshot_seal,
+    persist_completed_snapshot_seal, promote_completed_snapshot,
+    promote_completed_snapshot_with_seal_state, verify_completed_snapshot_seal,
     verify_completed_snapshot_seal_v1, verify_completed_snapshot_seal_v2,
 };
 
@@ -110,6 +113,8 @@ const LEGACY_SCAN_OPERATION_CANDIDATE_PREFIX: &str =
 // from forcing one B-tree page per row. Existing stores retain their page size.
 const STORE_PAGE_SIZE_BYTES: i64 = 16 * 1024;
 const STORE_CACHE_SIZE_KIB: i64 = 64 * 1024;
+const STORE_READ_ONLY_CACHE_SIZE_KIB: i64 = 32 * 1024;
+const STORE_STATEMENT_CACHE_CAPACITY: usize = 64;
 const DOCTOR_SUMMARY_MAX_DIAGNOSTIC_GROUPS: usize = 64;
 const DOCTOR_SUMMARY_MAX_DIAGNOSTIC_SAMPLES: usize = 5;
 const DOCTOR_SUMMARY_MAX_KEY_BYTES: usize = 128;
@@ -284,8 +289,117 @@ runtime_layer_sessions(layer_depth, session_id, session_ordinal) AS (
     };
 }
 
+pub(crate) fn verify_snapshot_integrity_on(
+    connection: &Connection,
+    snapshot_id: &str,
+) -> Result<SnapshotIntegrityRecord> {
+    let record = load_completed_snapshot_record(connection, snapshot_id)?
+        .with_context(|| format!("completed snapshot {snapshot_id} was not found"))?;
+    let (observed_id, observed_profiles) = completed_snapshot_identity_allowing_pruned_parent(
+        connection,
+        &record.scan_id,
+        record.build_attempt_id.as_deref(),
+        &record.runtime_session_ids,
+        record.parent_snapshot_id.as_deref(),
+        record.source_revision.as_deref(),
+    )?;
+    let mut reasons = Vec::new();
+    if observed_id != record.id {
+        reasons.push("content_digest_mismatch".to_owned());
+    }
+    if observed_profiles != record.profile_ids {
+        reasons.push("profile_set_mismatch".to_owned());
+    }
+    if record.status != "completed" {
+        reasons.push("snapshot_not_completed".to_owned());
+    }
+    if record.build_attempt_id.is_none()
+        && record.runtime_session_ids.is_empty()
+        && incremental::scan_is_semantic_noop_overlay(connection, &record.scan_id)?
+    {
+        let mut parent_id = record
+            .parent_snapshot_id
+            .clone()
+            .context("semantic no-op overlay integrity has no parent")?;
+        let mut visited = BTreeSet::from([record.id.clone()]);
+        let mut parent_invalid = false;
+        loop {
+            if !visited.insert(parent_id.clone()) {
+                parent_invalid = true;
+                break;
+            }
+            let parent = load_completed_snapshot_record(connection, &parent_id)?
+                .with_context(|| format!("completed snapshot {parent_id} was not found"))?;
+            let (parent_observed_id, parent_observed_profiles) =
+                completed_snapshot_identity_allowing_pruned_parent(
+                    connection,
+                    &parent.scan_id,
+                    parent.build_attempt_id.as_deref(),
+                    &parent.runtime_session_ids,
+                    parent.parent_snapshot_id.as_deref(),
+                    parent.source_revision.as_deref(),
+                )?;
+            if parent_observed_id != parent.id
+                || parent_observed_profiles != parent.profile_ids
+                || parent.status != "completed"
+            {
+                parent_invalid = true;
+                break;
+            }
+            if parent.build_attempt_id.is_some()
+                || !parent.runtime_session_ids.is_empty()
+                || !incremental::scan_is_semantic_noop_overlay(connection, &parent.scan_id)?
+            {
+                break;
+            }
+            parent_id = parent
+                .parent_snapshot_id
+                .context("semantic no-op overlay integrity has no parent")?;
+        }
+        if parent_invalid {
+            reasons.push("parent_integrity_mismatch".to_owned());
+        }
+    }
+    Ok(SnapshotIntegrityRecord {
+        snapshot_id: record.id.clone(),
+        valid: reasons.is_empty(),
+        expected_id: record.id,
+        observed_id,
+        reasons,
+    })
+}
+
+fn default_condition_json() -> &'static str {
+    static DEFAULT: OnceLock<String> = OnceLock::new();
+    DEFAULT
+        .get_or_init(|| {
+            serde_json::to_string(&json!({"op":"all","conditions":[]}))
+                .expect("default condition JSON is always serializable")
+        })
+        .as_str()
+}
+
+pub(crate) fn configure_read_only_connection(connection: &Connection) -> Result<()> {
+    connection.execute_batch("PRAGMA temp_store = MEMORY;")?;
+    connection.pragma_update(None, "cache_size", -STORE_READ_ONLY_CACHE_SIZE_KIB)?;
+    connection.set_prepared_statement_cache_capacity(STORE_STATEMENT_CACHE_CAPACITY);
+    Ok(())
+}
+
+struct CachedProspectiveIdentity {
+    scan_id: String,
+    mutation_count: i64,
+    parent_snapshot_id: Option<String>,
+    source_revision: Option<String>,
+    data_version: i64,
+    expected_total_changes: u64,
+    snapshot_id: String,
+    profile_ids: Vec<String>,
+}
+
 pub struct Store {
     connection: Connection,
+    prospective_identity_cache: RefCell<Option<CachedProspectiveIdentity>>,
 }
 
 impl Store {
@@ -297,7 +411,10 @@ impl Store {
         }
         let connection = Connection::open(path.as_ref())
             .with_context(|| format!("failed to open SQLite store {}", path.as_ref().display()))?;
-        let mut store = Self { connection };
+        let mut store = Self {
+            connection,
+            prospective_identity_cache: RefCell::new(None),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -329,7 +446,11 @@ impl Store {
                 path.as_ref().display()
             )
         })?;
-        let store = Self { connection };
+        configure_read_only_connection(&connection)?;
+        let store = Self {
+            connection,
+            prospective_identity_cache: RefCell::new(None),
+        };
         let current = store.schema_version()?;
         if !(minimum_schema..=maximum_schema).contains(&current) {
             bail!(
@@ -342,7 +463,10 @@ impl Store {
 
     pub fn open_in_memory() -> Result<Self> {
         let connection = Connection::open_in_memory()?;
-        let mut store = Self { connection };
+        let mut store = Self {
+            connection,
+            prospective_identity_cache: RefCell::new(None),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -647,18 +771,38 @@ impl Store {
         }
         let offset = i64::try_from(offset).context("node page offset is too large")?;
         let limit = i64::try_from(limit).context("node page limit is too large")?;
-        let kinds = serde_json::to_string(kinds)?;
+        let kinds_owned = kinds.to_vec();
         self.interruptible_read(cancelled, |store| {
             verify_completed_snapshot_seal(&store.connection, snapshot_id)?;
-            completed_snapshot_nodes_page(
-                &store.connection,
-                snapshot_id,
-                query,
-                match_mode,
-                &kinds,
-                offset,
-                limit,
-            )
+            match classify_completed_snapshot_layers(&store.connection, snapshot_id)? {
+                CompletedSnapshotLayerShape::NotFound => {
+                    bail!("completed snapshot {snapshot_id} was not found")
+                }
+                CompletedSnapshotLayerShape::Invalid => bail!(
+                    "completed snapshot {snapshot_id} node projection failed integrity validation"
+                ),
+                CompletedSnapshotLayerShape::PlainScan(scan_id) => plain_scan_nodes_page(
+                    &store.connection,
+                    &scan_id,
+                    query,
+                    match_mode,
+                    &kinds_owned,
+                    offset,
+                    limit,
+                ),
+                CompletedSnapshotLayerShape::Layered => {
+                    let kinds_json = serde_json::to_string(&kinds_owned)?;
+                    completed_snapshot_nodes_page(
+                        &store.connection,
+                        snapshot_id,
+                        query,
+                        match_mode,
+                        &kinds_json,
+                        offset,
+                        limit,
+                    )
+                }
+            }
         })
     }
 
@@ -685,34 +829,79 @@ impl Store {
     {
         self.interruptible_read(cancelled, |store| {
             verify_completed_snapshot_seal(&store.connection, snapshot_id)?;
-            let page = completed_snapshot_nodes_page(
-                &store.connection,
-                snapshot_id,
-                node_id,
-                NodeTextMatch::Exact,
-                "[]",
-                0,
-                i64::MAX,
-            )?;
-            let mut matches = page.items.into_iter().filter(|node| node.id == node_id);
-            let Some(node) = matches.next() else {
-                return Ok(None);
-            };
-            if matches.next().is_some() {
-                bail!("completed snapshot {snapshot_id} projects node {node_id} more than once");
+            if let Some(kept) = read_cache::peek_completed_snapshot(&store.connection, snapshot_id)
+            {
+                return Ok(kept
+                    .nodes
+                    .binary_search_by(|node| node.id.as_str().cmp(node_id))
+                    .ok()
+                    .map(|index| kept.nodes[index].clone()));
             }
-            let properties =
-                completed_snapshot_node_properties(&store.connection, snapshot_id, node_id)?
+            match classify_completed_snapshot_layers(&store.connection, snapshot_id)? {
+                CompletedSnapshotLayerShape::NotFound => {
+                    bail!("completed snapshot {snapshot_id} was not found")
+                }
+                CompletedSnapshotLayerShape::Invalid => bail!(
+                    "completed snapshot {snapshot_id} node projection failed integrity validation"
+                ),
+                CompletedSnapshotLayerShape::PlainScan(scan_id) => {
+                    let row = store
+                        .connection
+                        .prepare_cached(
+                            "SELECT id, kind, locator, display_name, properties_json
+                               FROM nodes
+                              WHERE scan_id=?1 AND id=?2",
+                        )?
+                        .query_row(params![scan_id, node_id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
+                            ))
+                        })
+                        .optional()?;
+                    let Some((id, kind, locator, display_name, raw_properties)) = row else {
+                        return Ok(None);
+                    };
+                    let properties = serde_json::from_str(&raw_properties).with_context(|| {
+                        format!("completed snapshot node {node_id} has invalid properties")
+                    })?;
+                    Ok(Some(NodeRecord {
+                        id,
+                        kind,
+                        locator,
+                        display_name,
+                        properties,
+                    }))
+                }
+                CompletedSnapshotLayerShape::Layered => {
+                    let Some(node) = completed_snapshot_single_node_layered(
+                        &store.connection,
+                        snapshot_id,
+                        node_id,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let properties = completed_snapshot_node_properties(
+                        &store.connection,
+                        snapshot_id,
+                        node_id,
+                    )?
                     .with_context(|| {
                         format!("completed snapshot {snapshot_id} node {node_id} has no properties")
                     })?;
-            Ok(Some(NodeRecord {
-                id: node.id,
-                kind: node.kind,
-                locator: node.locator,
-                display_name: node.display_name,
-                properties,
-            }))
+                    Ok(Some(NodeRecord {
+                        id: node.id,
+                        kind: node.kind,
+                        locator: node.locator,
+                        display_name: node.display_name,
+                        properties,
+                    }))
+                }
+            }
         })
     }
 
@@ -774,17 +963,21 @@ impl Store {
         names.sort();
         // Only the current snapshot may take the one reconstruction the read
         // cache keeps. Listing other snapshots reuses it when it matches but
-        // never evicts it just to read their coverage (Issue #599).
-        let mut coverage = if self.current_snapshot_id()?.as_deref() == Some(snapshot_id) {
-            self.load_completed_snapshot_shared(snapshot_id)?
-                .coverage
-                .clone()
-        } else if let Some(kept) =
+        // never evicts it just to read their coverage (Issue #599). When the
+        // read cache is inactive or this is not the current snapshot, compute
+        // coverage directly from SQL/layer metadata without loading the graph.
+        let mut coverage = if let Some(kept) =
             read_cache::peek_completed_snapshot(&self.connection, snapshot_id)
         {
             kept.coverage.clone()
+        } else if read_cache::is_cacheable(&self.connection)
+            && self.current_snapshot_id()?.as_deref() == Some(snapshot_id)
+        {
+            self.load_completed_snapshot_shared(snapshot_id)?
+                .coverage
+                .clone()
         } else {
-            load_completed_snapshot_from_connection(&self.connection, snapshot_id)?.coverage
+            load_completed_snapshot_coverage(&self.connection, snapshot_id)?
         };
         coverage.completeness.sort();
         coverage.completeness.dedup();
@@ -798,85 +991,7 @@ impl Store {
     }
 
     pub fn verify_snapshot_integrity(&self, snapshot_id: &str) -> Result<SnapshotIntegrityRecord> {
-        let record = self
-            .completed_snapshot(snapshot_id)?
-            .with_context(|| format!("completed snapshot {snapshot_id} was not found"))?;
-        let (observed_id, observed_profiles) = completed_snapshot_identity_allowing_pruned_parent(
-            &self.connection,
-            &record.scan_id,
-            record.build_attempt_id.as_deref(),
-            &record.runtime_session_ids,
-            record.parent_snapshot_id.as_deref(),
-            record.source_revision.as_deref(),
-        )?;
-        let mut reasons = Vec::new();
-        if observed_id != record.id {
-            reasons.push("content_digest_mismatch".to_owned());
-        }
-        if observed_profiles != record.profile_ids {
-            reasons.push("profile_set_mismatch".to_owned());
-        }
-        if record.status != "completed" {
-            reasons.push("snapshot_not_completed".to_owned());
-        }
-        if record.build_attempt_id.is_none()
-            && record.runtime_session_ids.is_empty()
-            && incremental::scan_is_semantic_noop_overlay(&self.connection, &record.scan_id)?
-        {
-            let mut parent_id = record
-                .parent_snapshot_id
-                .clone()
-                .context("semantic no-op overlay integrity has no parent")?;
-            let mut visited = BTreeSet::from([record.id.clone()]);
-            let mut parent_invalid = false;
-            loop {
-                if !visited.insert(parent_id.clone()) {
-                    parent_invalid = true;
-                    break;
-                }
-                let parent = self
-                    .completed_snapshot(&parent_id)?
-                    .with_context(|| format!("completed snapshot {parent_id} was not found"))?;
-                let (parent_observed_id, parent_observed_profiles) =
-                    completed_snapshot_identity_allowing_pruned_parent(
-                        &self.connection,
-                        &parent.scan_id,
-                        parent.build_attempt_id.as_deref(),
-                        &parent.runtime_session_ids,
-                        parent.parent_snapshot_id.as_deref(),
-                        parent.source_revision.as_deref(),
-                    )?;
-                if parent_observed_id != parent.id
-                    || parent_observed_profiles != parent.profile_ids
-                    || parent.status != "completed"
-                {
-                    parent_invalid = true;
-                    break;
-                }
-                if parent.build_attempt_id.is_some()
-                    || !parent.runtime_session_ids.is_empty()
-                    || !incremental::scan_is_semantic_noop_overlay(
-                        &self.connection,
-                        &parent.scan_id,
-                    )?
-                {
-                    break;
-                }
-                parent_id = parent
-                    .parent_snapshot_id
-                    .context("semantic no-op overlay integrity has no parent")?;
-            }
-            if parent_invalid {
-                reasons.push("parent_integrity_mismatch".to_owned());
-            }
-        }
-        Ok(SnapshotIntegrityRecord {
-            snapshot_id: record.id.clone(),
-            valid: reasons.is_empty(),
-            expected_id: record.id,
-            observed_id,
-            reasons,
-        })
+        verify_snapshot_integrity_on(&self.connection, snapshot_id)
     }
 
     /// Explicitly removes terminal attempts that never produced a completed
@@ -1196,22 +1311,21 @@ impl Store {
         let tx = self.connection.transaction()?;
         ensure_scan_staging(&tx, scan_id)?;
         ingest_events_in_transaction(&tx, events, scan_id)?;
-        let updated = tx.execute(
+        let mut update_ledger = tx.prepare_cached(
             "UPDATE analysis_unit_ledger
                 SET status=?1, reused=?2, error=?3
               WHERE scan_id=?4 AND unit_id=?5 AND unit_root=?6
                 AND stage=?7 AND chunk_id=?8",
-            params![
-                status, reused, error, scan_id, unit_id, unit_root, stage, chunk_id
-            ],
         )?;
+        let updated = update_ledger.execute(params![
+            status, reused, error, scan_id, unit_id, unit_root, stage, chunk_id
+        ])?;
+        drop(update_ledger);
         if updated != 1 {
             bail!("analysis unit ledger update addressed an unknown unit stage/chunk");
         }
-        tx.execute(
-            "UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1",
-            [scan_id],
-        )?;
+        tx.prepare_cached("UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1")?
+            .execute([scan_id])?;
         tx.commit()?;
         Ok(())
     }
@@ -1460,6 +1574,7 @@ impl Store {
         Ok(ValidatedScan {
             scan_id: scan_id.to_owned(),
             mutation_count,
+            cached_identity: None,
         })
     }
 
@@ -1474,6 +1589,8 @@ impl Store {
             None,
             promote,
             Some(validation.mutation_count),
+            validation.cached_identity,
+            true,
         )?;
         let snapshot_id = finished
             .completed_snapshot_id
@@ -1566,6 +1683,8 @@ impl Store {
             bail!("operation-owned scan staging seal is invalid");
         }
         let tx = self.connection.transaction()?;
+        let data_version_before: i64 = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let changes_before = tx.total_changes();
         let updated = tx.execute(
             "UPDATE scan_operation_staging
                 SET validated_mutation_count=?1, prospective_snapshot_id=?2
@@ -1589,7 +1708,20 @@ impl Store {
         if updated != 1 {
             bail!("operation-owned scan staging seal does not match durable staging");
         }
+        let changes_after = tx.total_changes();
         tx.commit()?;
+        // Updating scan_operation_staging alone does not touch any graph or scan
+        // identity table. Keep a matching prospective identity cache entry valid
+        // only when no other connection or trigger modified the store.
+        if changes_before.checked_add(1) == Some(changes_after)
+            && let Some(cached) = self.prospective_identity_cache.borrow_mut().as_mut()
+            && cached.scan_id == validation.scan_id
+            && cached.mutation_count == validation.mutation_count
+            && cached.data_version == data_version_before
+            && cached.expected_total_changes == changes_before
+        {
+            cached.expected_total_changes = changes_after;
+        }
         Ok(())
     }
 
@@ -1629,6 +1761,8 @@ impl Store {
             result_digest,
         );
         let tx = self.connection.transaction()?;
+        let data_version_before: i64 = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let changes_before = tx.total_changes();
         let updated = tx.execute(
             "UPDATE scan_operation_staging
                 SET result_digest=?1, decision_authorization_digest=?2
@@ -1654,7 +1788,17 @@ impl Store {
         if updated != 1 {
             bail!("operation-owned scan result does not match sealed staging");
         }
+        let changes_after = tx.total_changes();
         tx.commit()?;
+        if changes_before.checked_add(1) == Some(changes_after)
+            && let Some(cached) = self.prospective_identity_cache.borrow_mut().as_mut()
+            && cached.scan_id == binding.scan_id
+            && cached.mutation_count == validated_mutation_count
+            && cached.data_version == data_version_before
+            && cached.expected_total_changes == changes_before
+        {
+            cached.expected_total_changes = changes_after;
+        }
         Ok(())
     }
 
@@ -1694,6 +1838,8 @@ impl Store {
                     None,
                     true,
                     Some(validation.mutation_count),
+                    validation.cached_identity,
+                    true,
                 )?;
                 if finished.completed_snapshot_id.as_deref() != Some(identity.snapshot_id) {
                     bail!("recovered scan created an unexpected completed snapshot");
@@ -2029,10 +2175,19 @@ impl Store {
         } else {
             None
         };
-        self.finish_scan_inner(scan_id, status, error, promote, validated_mutation_count)
-            .map(|_| ())
+        self.finish_scan_inner(
+            scan_id,
+            status,
+            error,
+            promote,
+            validated_mutation_count,
+            None,
+            false,
+        )
+        .map(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_scan_inner(
         &mut self,
         scan_id: &str,
@@ -2040,8 +2195,13 @@ impl Store {
         error: Option<&str>,
         promote: bool,
         validated_mutation_count: Option<i64>,
+        validation_cached_identity: Option<(String, Vec<String>)>,
+        allow_store_identity_cache: bool,
     ) -> Result<FinishedScan> {
+        let store_cached_identity = self.prospective_identity_cache.borrow_mut().take();
         let tx = self.connection.transaction()?;
+        let data_version_in_tx: i64 = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let changes_before_tx = tx.total_changes();
         ensure_scan_staging(&tx, scan_id)?;
         if status == "completed" {
             let non_applied_delta_count: i64 = tx.query_row(
@@ -2073,16 +2233,20 @@ impl Store {
                 ],
             )?;
         }
-        if let Some(validated_mutation_count) = validated_mutation_count {
-            let observed_mutation_count: i64 = tx.query_row(
-                "SELECT mutation_count FROM scans WHERE id=?1",
-                [scan_id],
-                |row| row.get(0),
-            )?;
-            if observed_mutation_count != validated_mutation_count {
-                bail!("scan {scan_id} changed concurrently after validation; retry promotion");
-            }
-        }
+        let observed_mutation_count =
+            if let Some(validated_mutation_count) = validated_mutation_count {
+                let observed: i64 = tx.query_row(
+                    "SELECT mutation_count FROM scans WHERE id=?1",
+                    [scan_id],
+                    |row| row.get(0),
+                )?;
+                if observed != validated_mutation_count {
+                    bail!("scan {scan_id} changed concurrently after validation; retry promotion");
+                }
+                Some(observed)
+            } else {
+                None
+            };
         if promote {
             let project_code_executed: bool = tx.query_row(
                 "SELECT project_code_executed FROM scans WHERE id=?1",
@@ -2094,10 +2258,13 @@ impl Store {
             }
         }
         let completed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let changes_before_scan_update = tx.total_changes();
         tx.execute(
             "UPDATE scans SET status = ?2, completed_at = ?3, error = ?4 WHERE id = ?1",
             params![scan_id, status, completed_at, error],
         )?;
+        let scan_update_clean =
+            changes_before_scan_update.checked_add(1) == Some(tx.total_changes());
         let (completed_snapshot_id, promoted) = if status == "completed" {
             let (parent_snapshot_id, source_revision): (Option<String>, Option<String>) = tx
                 .query_row(
@@ -2105,6 +2272,23 @@ impl Store {
                     [scan_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
+            let cached_identity = if scan_update_clean {
+                validation_cached_identity.or_else(|| {
+                    if !allow_store_identity_cache {
+                        return None;
+                    }
+                    let cached = store_cached_identity?;
+                    (cached.scan_id == scan_id
+                        && Some(cached.mutation_count) == observed_mutation_count
+                        && cached.parent_snapshot_id == parent_snapshot_id
+                        && cached.source_revision == source_revision
+                        && cached.data_version == data_version_in_tx
+                        && cached.expected_total_changes == changes_before_tx)
+                        .then_some((cached.snapshot_id, cached.profile_ids))
+                })
+            } else {
+                None
+            };
             let (snapshot_id, promoted) = create_and_maybe_promote_scan_snapshot(
                 &tx,
                 SnapshotSource {
@@ -2119,6 +2303,7 @@ impl Store {
                     created_at: &completed_at,
                 },
                 promote,
+                cached_identity,
             )?;
             (Some(snapshot_id), promoted)
         } else {
@@ -2242,17 +2427,68 @@ impl Store {
     /// receive if it were promoted, without creating a completed snapshot or
     /// changing the current pointer.
     pub fn prospective_scan_snapshot_id(&self, scan_id: &str) -> Result<String> {
-        let scan = self
-            .scan(scan_id)?
+        let (status, mutation_count, parent_snapshot_id, source_revision): (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = self
+            .connection
+            .prepare_cached(
+                "SELECT status, mutation_count, parent_snapshot_id, source_revision
+                   FROM scans WHERE id=?1",
+            )?
+            .query_row([scan_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?
             .with_context(|| format!("scan {scan_id} was not found"))?;
-        let (snapshot_id, _) = completed_snapshot_identity(
+        let can_cache = status == "staging" && self.connection.is_autocommit();
+        let (data_version_before, changes_before) = if can_cache {
+            let dv: i64 = self
+                .connection
+                .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+            (dv, self.connection.total_changes())
+        } else {
+            (0, 0)
+        };
+        if can_cache
+            && let Some(cached) = self.prospective_identity_cache.borrow().as_ref()
+            && cached.scan_id == scan_id
+            && cached.mutation_count == mutation_count
+            && cached.parent_snapshot_id == parent_snapshot_id
+            && cached.source_revision == source_revision
+            && cached.data_version == data_version_before
+            && cached.expected_total_changes == changes_before
+        {
+            return Ok(cached.snapshot_id.clone());
+        }
+        let (snapshot_id, profile_ids) = completed_snapshot_identity(
             &self.connection,
             scan_id,
             None,
             &[],
-            scan.parent_snapshot_id.as_deref(),
-            scan.source_revision.as_deref(),
+            parent_snapshot_id.as_deref(),
+            source_revision.as_deref(),
         )?;
+        if can_cache {
+            let data_version_after: i64 =
+                self.connection
+                    .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+            let changes_after = self.connection.total_changes();
+            if data_version_after == data_version_before && changes_after == changes_before {
+                *self.prospective_identity_cache.borrow_mut() = Some(CachedProspectiveIdentity {
+                    scan_id: scan_id.to_owned(),
+                    mutation_count,
+                    parent_snapshot_id,
+                    source_revision,
+                    data_version: data_version_after,
+                    expected_total_changes: changes_after,
+                    snapshot_id: snapshot_id.clone(),
+                    profile_ids,
+                });
+            }
+        }
         Ok(snapshot_id)
     }
 
@@ -2779,7 +3015,7 @@ fn insert_analysis_unit_ledger_record(
     scan_id: &str,
     record: &AnalysisUnitLedgerRecord,
 ) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO analysis_unit_ledger(
              scan_id, contract_version, unit_id, adapter, unit_root, stage,
              chunk_id, chunk_index, chunk_count, status, reused,
@@ -2788,28 +3024,28 @@ fn insert_analysis_unit_ledger_record(
              unknown_dependencies, error
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                    ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-        params![
-            scan_id,
-            record.contract_version,
-            record.unit_id,
-            record.adapter,
-            record.unit_root,
-            record.stage,
-            record.chunk_id,
-            record.chunk_index.map(|value| value as i64),
-            record.chunk_count.map(|value| value as i64),
-            record.status,
-            record.reused,
-            serde_json::to_string(&record.source_paths)?,
-            serde_json::to_string(&record.context_paths)?,
-            serde_json::to_string(&record.auxiliary_paths)?,
-            record.context_fingerprint,
-            record.input_fingerprint,
-            serde_json::to_string(&record.dependency_ids)?,
-            record.unknown_dependencies,
-            record.error,
-        ],
-    )?;
+    )?
+    .execute(params![
+        scan_id,
+        record.contract_version,
+        record.unit_id,
+        record.adapter,
+        record.unit_root,
+        record.stage,
+        record.chunk_id,
+        record.chunk_index.map(|value| value as i64),
+        record.chunk_count.map(|value| value as i64),
+        record.status,
+        record.reused,
+        serde_json::to_string(&record.source_paths)?,
+        serde_json::to_string(&record.context_paths)?,
+        serde_json::to_string(&record.auxiliary_paths)?,
+        record.context_fingerprint,
+        record.input_fingerprint,
+        serde_json::to_string(&record.dependency_ids)?,
+        record.unknown_dependencies,
+        record.error,
+    ])?;
     Ok(())
 }
 
@@ -3027,8 +3263,7 @@ fn validate_snapshot_name(name: &str) -> Result<()> {
 fn ingest_event_in_transaction(
     tx: &Transaction<'_>,
     event: &Value,
-    replace_existing_evidence: bool,
-    evidence_owners: &mut HashSet<(String, String)>,
+    next_diagnostic_ordinal: &mut Option<i64>,
 ) -> Result<()> {
     let scan_id = required_str(event, "scan_id")?;
     let event_type = required_str(event, "event")?;
@@ -3039,40 +3274,27 @@ fn ingest_event_in_transaction(
     match event_type {
         "scan_started" => {
             if let Some(executed) = event.get("project_code_executed").and_then(Value::as_bool) {
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE scans SET project_code_executed = project_code_executed OR ?2 WHERE id = ?1",
-                    params![scan_id, executed],
-                )?;
+                )?
+                .execute(params![scan_id, executed])?;
             }
         }
         "profile_declared" => insert_profile(tx, scan_id, required_object(event, "profile")?)?,
         "node_upsert" => insert_node(tx, scan_id, required_object(event, "node")?)?,
-        "dependency_site" => insert_site(
-            tx,
-            scan_id,
-            required_object(event, "site")?,
-            replace_existing_evidence,
-            evidence_owners,
-        )?,
-        "edge_upsert" => insert_edge(
-            tx,
-            scan_id,
-            required_object(event, "edge")?,
-            replace_existing_evidence,
-            evidence_owners,
-        )?,
+        "dependency_site" => insert_site(tx, scan_id, required_object(event, "site")?)?,
+        "edge_upsert" => insert_edge(tx, scan_id, required_object(event, "edge")?)?,
         "diagnostic" => insert_diagnostic(
             tx,
             scan_id,
             adapter,
             required_object(event, "diagnostic")?,
-            replace_existing_evidence,
-            evidence_owners,
+            next_diagnostic_ordinal,
         )?,
         "file_completed" => insert_file_coverage(tx, scan_id, adapter, event)?,
         "profile_completed" => insert_profile_coverage(tx, scan_id, event)?,
         "scan_completed" => {
-            let coverage = required_object(event, "coverage")?.clone();
+            let coverage = required_object(event, "coverage")?;
             let existing = tx
                 .query_row(
                     "SELECT json FROM coverage WHERE scan_id = ?1",
@@ -3082,23 +3304,31 @@ fn ingest_event_in_transaction(
                 .optional()?
                 .map(|raw| serde_json::from_str::<Value>(&raw))
                 .transpose()?;
-            let coverage = existing
-                .map(|current| merge_coverage(current, coverage.clone()))
-                .unwrap_or(coverage);
-            tx.execute(
+            let (coverage_json, project_code_executed) = match existing {
+                Some(current) => {
+                    let merged = merge_coverage(current, coverage.clone());
+                    let executed = merged
+                        .get("project_code_executed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    (serde_json::to_string(&merged)?, executed)
+                }
+                None => {
+                    let executed = coverage
+                        .get("project_code_executed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    (serde_json::to_string(coverage)?, executed)
+                }
+            };
+            tx.prepare_cached(
                 "INSERT INTO coverage(scan_id, json) VALUES (?1, ?2)
                  ON CONFLICT(scan_id) DO UPDATE SET json = excluded.json",
-                params![scan_id, serde_json::to_string(&coverage)?],
-            )?;
-            if coverage
-                .get("project_code_executed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                tx.execute(
-                    "UPDATE scans SET project_code_executed = 1 WHERE id = ?1",
-                    [scan_id],
-                )?;
+            )?
+            .execute(params![scan_id, coverage_json])?;
+            if project_code_executed {
+                tx.prepare_cached("UPDATE scans SET project_code_executed = 1 WHERE id = ?1")?
+                    .execute([scan_id])?;
             }
         }
         other => bail!("unknown protocol event {other}"),
@@ -3111,20 +3341,13 @@ fn ingest_events_in_transaction<'a>(
     events: impl IntoIterator<Item = Result<Cow<'a, Value>>>,
     scan_id: &str,
 ) -> Result<()> {
-    // Adapter logs may already have advanced mutation_count, so evidence
-    // itself is the authoritative signal that an owner can need replacing.
-    let replace_existing_evidence: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM evidence WHERE scan_id=?1 LIMIT 1)",
-        [scan_id],
-        |row| row.get(0),
-    )?;
-    let mut evidence_owners = HashSet::new();
+    let mut next_diagnostic_ordinal = None;
     for event in events {
         let event = event?;
         if required_str(&event, "scan_id")? != scan_id {
             bail!("event batch contains multiple scan IDs");
         }
-        ingest_event_in_transaction(tx, &event, replace_existing_evidence, &mut evidence_owners)?;
+        ingest_event_in_transaction(tx, &event, &mut next_diagnostic_ordinal)?;
     }
     Ok(())
 }
@@ -3481,26 +3704,30 @@ fn required_object<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
 }
 
 fn insert_profile(tx: &Transaction<'_>, scan_id: &str, profile: &Value) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO profiles(scan_id, id, json) VALUES (?1, ?2, ?3)
          ON CONFLICT(scan_id, id) DO UPDATE SET json = excluded.json",
-        params![
-            scan_id,
-            required_str(profile, "id")?,
-            serde_json::to_string(profile)?
-        ],
-    )?;
+    )?
+    .execute(params![
+        scan_id,
+        required_str(profile, "id")?,
+        serde_json::to_string(profile)?
+    ])?;
     Ok(())
 }
 
 fn insert_profile_coverage(tx: &Transaction<'_>, scan_id: &str, event: &Value) -> Result<()> {
     let profile_id = required_str(event, "profile_id")?;
     let coverage = required_object(event, "coverage")?;
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO profile_coverage(scan_id, profile_id, json) VALUES (?1, ?2, ?3)
          ON CONFLICT(scan_id, profile_id) DO UPDATE SET json=excluded.json",
-        params![scan_id, profile_id, serde_json::to_string(coverage)?],
-    )?;
+    )?
+    .execute(params![
+        scan_id,
+        profile_id,
+        serde_json::to_string(coverage)?
+    ])?;
     Ok(())
 }
 
@@ -3509,7 +3736,10 @@ fn insert_node(tx: &Transaction<'_>, scan_id: &str, node: &Value) -> Result<()> 
         .get("display_name")
         .and_then(Value::as_str)
         .unwrap_or_else(|| required_str(node, "locator").unwrap_or("<unknown>"));
-    let properties = node.get("properties").cloned().unwrap_or_else(|| json!({}));
+    let properties_json = match node.get("properties") {
+        Some(value) => Cow::Owned(serde_json::to_string(value)?),
+        None => Cow::Borrowed("{}"),
+    };
     tx.prepare_cached(
         "INSERT INTO nodes(scan_id, id, kind, locator, display_name, properties_json, raw_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -3523,119 +3753,225 @@ fn insert_node(tx: &Transaction<'_>, scan_id: &str, node: &Value) -> Result<()> 
         required_str(node, "kind")?,
         required_str(node, "locator")?,
         display_name,
-        serde_json::to_string(&properties)?,
+        properties_json.as_ref(),
         serde_json::to_string(node)?
     ])?;
     Ok(())
 }
 
-fn insert_site(
-    tx: &Transaction<'_>,
-    scan_id: &str,
-    site: &Value,
-    replace_existing_evidence: bool,
-    evidence_owners: &mut HashSet<(String, String)>,
-) -> Result<()> {
-    upsert_site_row(tx, scan_id, site)?;
-    insert_evidence(
-        tx,
-        scan_id,
-        "site",
-        required_str(site, "id")?,
-        site,
-        replace_existing_evidence,
-        evidence_owners,
-    )?;
+fn insert_site(tx: &Transaction<'_>, scan_id: &str, site: &Value) -> Result<()> {
+    let id = required_str(site, "id")?;
+    let is_new = upsert_site_row(tx, scan_id, id, site)?;
+    insert_evidence(tx, scan_id, "site", id, site, !is_new)?;
     Ok(())
 }
 
-fn upsert_site_row(tx: &Transaction<'_>, scan_id: &str, site: &Value) -> Result<()> {
-    let targets = site.get("target_ids").cloned().unwrap_or_else(|| json!([]));
-    let condition = site
-        .get("condition")
-        .cloned()
-        .unwrap_or_else(|| json!({"op":"all","conditions":[]}));
-    tx.prepare_cached(
-        "INSERT INTO sites(scan_id, id, source, kind, specifier, profile_id,
-                           resolution_status, precision, condition_json, target_ids_json,
-                           reason, raw_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-         ON CONFLICT(scan_id, id) DO UPDATE SET
-           source=excluded.source, kind=excluded.kind, specifier=excluded.specifier,
-           profile_id=excluded.profile_id, resolution_status=excluded.resolution_status,
-           precision=excluded.precision, condition_json=excluded.condition_json,
-           target_ids_json=excluded.target_ids_json, reason=excluded.reason, raw_json=excluded.raw_json",
-    )?
-    .execute(params![
+/// Insert a new site row via `INSERT OR IGNORE`; only on primary-key conflict
+/// run `UPDATE` (and fall back to strict `INSERT` if `UPDATE` matches 0 rows
+/// so foreign-key or CHECK errors are never masked). Returns `true` when the
+/// row is newly inserted, letting the caller skip deleting prior evidence.
+fn upsert_site_row(tx: &Transaction<'_>, scan_id: &str, id: &str, site: &Value) -> Result<bool> {
+    let source = required_str(site, "source")?;
+    let kind = required_str(site, "kind")?;
+    let specifier = site.get("specifier").and_then(Value::as_str);
+    let profile_id = required_str(site, "profile_id")?;
+    let resolution_status = required_str(site, "resolution_status")?;
+    let precision = site
+        .get("precision")
+        .and_then(Value::as_str)
+        .unwrap_or("heuristic");
+    let targets_json = match site.get("target_ids") {
+        Some(value) => Cow::Owned(serde_json::to_string(value)?),
+        None => Cow::Borrowed("[]"),
+    };
+    let condition_json = match site.get("condition") {
+        Some(value) => Cow::Owned(serde_json::to_string(value)?),
+        None => Cow::Borrowed(default_condition_json()),
+    };
+    let reason = site.get("reason").and_then(Value::as_str);
+    let raw_json = serialize_graph_object_without_evidence(site)?;
+
+    let inserted = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO sites(scan_id, id, source, kind, specifier, profile_id,
+                               resolution_status, precision, condition_json, target_ids_json,
+                               reason, raw_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?
+        .execute(params![
             scan_id,
-            required_str(site, "id")?,
-            required_str(site, "source")?,
-            required_str(site, "kind")?,
-            site.get("specifier").and_then(Value::as_str),
-            required_str(site, "profile_id")?,
-            required_str(site, "resolution_status")?,
-            site.get("precision").and_then(Value::as_str).unwrap_or("heuristic"),
-            serde_json::to_string(&condition)?,
-            serde_json::to_string(&targets)?,
-            site.get("reason").and_then(Value::as_str),
-            serialize_graph_object_without_evidence(site)?
+            id,
+            source,
+            kind,
+            specifier,
+            profile_id,
+            resolution_status,
+            precision,
+            condition_json.as_ref(),
+            targets_json.as_ref(),
+            reason,
+            &raw_json,
         ])?;
-    Ok(())
-}
-
-fn insert_edge(
-    tx: &Transaction<'_>,
-    scan_id: &str,
-    edge: &Value,
-    replace_existing_evidence: bool,
-    evidence_owners: &mut HashSet<(String, String)>,
-) -> Result<()> {
-    upsert_edge_row(tx, scan_id, edge)?;
-    insert_evidence(
-        tx,
-        scan_id,
-        "edge",
-        required_str(edge, "id")?,
-        edge,
-        replace_existing_evidence,
-        evidence_owners,
-    )?;
-    Ok(())
-}
-
-fn upsert_edge_row(tx: &Transaction<'_>, scan_id: &str, edge: &Value) -> Result<()> {
-    let condition = edge
-        .get("condition")
-        .cloned()
-        .unwrap_or_else(|| json!({"op":"all","conditions":[]}));
-    tx.prepare_cached(
-        "INSERT INTO edges(scan_id, id, site_id, source, target, kind, phase, environment,
-                           profile_id, resolution_status, precision, condition_json, generated, raw_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT(scan_id, id) DO UPDATE SET
-           site_id=excluded.site_id, source=excluded.source, target=excluded.target,
-           kind=excluded.kind, phase=excluded.phase, environment=excluded.environment,
-           profile_id=excluded.profile_id, resolution_status=excluded.resolution_status,
-           precision=excluded.precision, condition_json=excluded.condition_json,
-           generated=excluded.generated, raw_json=excluded.raw_json",
-    )?
-    .execute(params![
+    if inserted == 1 {
+        return Ok(true);
+    }
+    let updated = tx
+        .prepare_cached(
+            "UPDATE sites
+                SET source=?3, kind=?4, specifier=?5, profile_id=?6,
+                    resolution_status=?7, precision=?8, condition_json=?9,
+                    target_ids_json=?10, reason=?11, raw_json=?12
+              WHERE scan_id=?1 AND id=?2",
+        )?
+        .execute(params![
             scan_id,
-            required_str(edge, "id")?,
-            edge.get("site_id").and_then(Value::as_str),
-            required_str(edge, "source")?,
-            required_str(edge, "target")?,
-            required_str(edge, "kind")?,
-            edge.get("phase").and_then(Value::as_str).unwrap_or("source"),
-            edge.get("environment").and_then(Value::as_str).unwrap_or("any"),
-            required_str(edge, "profile_id")?,
-            required_str(edge, "resolution_status")?,
-            required_str(edge, "precision")?,
-            serde_json::to_string(&condition)?,
-            edge.get("generated").and_then(Value::as_bool).unwrap_or(false),
-            serialize_graph_object_without_evidence(edge)?
+            id,
+            source,
+            kind,
+            specifier,
+            profile_id,
+            resolution_status,
+            precision,
+            condition_json.as_ref(),
+            targets_json.as_ref(),
+            reason,
+            &raw_json,
         ])?;
+    if updated == 0 {
+        tx.prepare_cached(
+            "INSERT INTO sites(scan_id, id, source, kind, specifier, profile_id,
+                               resolution_status, precision, condition_json, target_ids_json,
+                               reason, raw_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?
+        .execute(params![
+            scan_id,
+            id,
+            source,
+            kind,
+            specifier,
+            profile_id,
+            resolution_status,
+            precision,
+            condition_json.as_ref(),
+            targets_json.as_ref(),
+            reason,
+            &raw_json,
+        ])?;
+    }
+    Ok(false)
+}
+
+fn insert_edge(tx: &Transaction<'_>, scan_id: &str, edge: &Value) -> Result<()> {
+    let id = required_str(edge, "id")?;
+    let is_new = upsert_edge_row(tx, scan_id, id, edge)?;
+    insert_evidence(tx, scan_id, "edge", id, edge, !is_new)?;
     Ok(())
+}
+
+/// Insert a new edge row via `INSERT OR IGNORE`; only on primary-key conflict
+/// run `UPDATE` (and fall back to strict `INSERT` if `UPDATE` matches 0 rows
+/// so foreign-key or CHECK errors are never masked). Returns `true` when the
+/// row is newly inserted.
+fn upsert_edge_row(tx: &Transaction<'_>, scan_id: &str, id: &str, edge: &Value) -> Result<bool> {
+    let site_id = edge.get("site_id").and_then(Value::as_str);
+    let source = required_str(edge, "source")?;
+    let target = required_str(edge, "target")?;
+    let kind = required_str(edge, "kind")?;
+    let phase = edge
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("source");
+    let environment = edge
+        .get("environment")
+        .and_then(Value::as_str)
+        .unwrap_or("any");
+    let profile_id = required_str(edge, "profile_id")?;
+    let resolution_status = required_str(edge, "resolution_status")?;
+    let precision = required_str(edge, "precision")?;
+    let condition_json = match edge.get("condition") {
+        Some(value) => Cow::Owned(serde_json::to_string(value)?),
+        None => Cow::Borrowed(default_condition_json()),
+    };
+    let generated = edge
+        .get("generated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let raw_json = serialize_graph_object_without_evidence(edge)?;
+
+    let inserted = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO edges(scan_id, id, site_id, source, target, kind, phase, environment,
+                               profile_id, resolution_status, precision, condition_json, generated, raw_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?
+        .execute(params![
+            scan_id,
+            id,
+            site_id,
+            source,
+            target,
+            kind,
+            phase,
+            environment,
+            profile_id,
+            resolution_status,
+            precision,
+            condition_json.as_ref(),
+            generated,
+            &raw_json,
+        ])?;
+    if inserted == 1 {
+        return Ok(true);
+    }
+    let updated = tx
+        .prepare_cached(
+            "UPDATE edges
+                SET site_id=?3, source=?4, target=?5, kind=?6, phase=?7, environment=?8,
+                    profile_id=?9, resolution_status=?10, precision=?11,
+                    condition_json=?12, generated=?13, raw_json=?14
+              WHERE scan_id=?1 AND id=?2",
+        )?
+        .execute(params![
+            scan_id,
+            id,
+            site_id,
+            source,
+            target,
+            kind,
+            phase,
+            environment,
+            profile_id,
+            resolution_status,
+            precision,
+            condition_json.as_ref(),
+            generated,
+            &raw_json,
+        ])?;
+    if updated == 0 {
+        tx.prepare_cached(
+            "INSERT INTO edges(scan_id, id, site_id, source, target, kind, phase, environment,
+                               profile_id, resolution_status, precision, condition_json, generated, raw_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?
+        .execute(params![
+            scan_id,
+            id,
+            site_id,
+            source,
+            target,
+            kind,
+            phase,
+            environment,
+            profile_id,
+            resolution_status,
+            precision,
+            condition_json.as_ref(),
+            generated,
+            &raw_json,
+        ])?;
+    }
+    Ok(false)
 }
 
 // Evidence is authoritative in the normalized evidence table. Keeping an
@@ -3677,11 +4013,9 @@ fn insert_evidence(
     owner_type: &str,
     owner_id: &str,
     object: &Value,
-    replace_existing_evidence: bool,
-    evidence_owners: &mut HashSet<(String, String)>,
+    replace_existing: bool,
 ) -> Result<()> {
-    let duplicate_in_batch = !evidence_owners.insert((owner_type.to_owned(), owner_id.to_owned()));
-    if replace_existing_evidence || duplicate_in_batch {
+    if replace_existing {
         tx.prepare_cached(
             "DELETE FROM evidence WHERE scan_id=?1 AND owner_type=?2 AND owner_id=?3",
         )?
@@ -3692,14 +4026,17 @@ fn insert_evidence(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    if evidence.is_empty() {
+        return Ok(());
+    }
+    let mut statement = tx.prepare_cached(
+        "INSERT INTO evidence(scan_id, owner_type, owner_id, ordinal, kind, extractor,
+                              extractor_version, path, start_line, start_column,
+                              end_line, end_column, raw_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
     for (ordinal, item) in evidence.iter().enumerate() {
-        tx.prepare_cached(
-            "INSERT INTO evidence(scan_id, owner_type, owner_id, ordinal, kind, extractor,
-                                  extractor_version, path, start_line, start_column,
-                                  end_line, end_column, raw_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        )?
-        .execute(params![
+        statement.execute(params![
             scan_id,
             owner_type,
             owner_id,
@@ -3729,46 +4066,97 @@ fn insert_diagnostic(
     scan_id: &str,
     adapter: &str,
     diagnostic: &Value,
-    replace_existing_evidence: bool,
-    evidence_owners: &mut HashSet<(String, String)>,
+    next_diagnostic_ordinal: &mut Option<i64>,
 ) -> Result<()> {
-    let ordinal: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM diagnostics WHERE scan_id = ?1",
-        [scan_id],
-        |row| row.get(0),
-    )?;
-    let id = diagnostic
-        .get("id")
+    let ordinal = match *next_diagnostic_ordinal {
+        Some(next) => next,
+        None => {
+            let next: i64 = tx
+                .prepare_cached(
+                    "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM diagnostics WHERE scan_id = ?1",
+                )?
+                .query_row([scan_id], |row| row.get(0))?;
+            *next_diagnostic_ordinal = Some(next);
+            next
+        }
+    };
+    let id = match diagnostic.get("id").and_then(Value::as_str) {
+        Some(existing) => Cow::Borrowed(existing),
+        None => Cow::Owned(format!("diagnostic:{scan_id}:{ordinal}")),
+    };
+    let severity = diagnostic
+        .get("severity")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("diagnostic:{scan_id}:{ordinal}"));
-    tx.execute(
-        "INSERT INTO diagnostics(scan_id, ordinal, id, severity, code, message, path, adapter, raw_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(scan_id, id) DO UPDATE SET
-           severity=excluded.severity, code=excluded.code, message=excluded.message,
-           path=excluded.path, adapter=excluded.adapter, raw_json=excluded.raw_json",
-        params![
+        .unwrap_or("warning");
+    let code = diagnostic
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let message = diagnostic
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown diagnostic");
+    let path = diagnostic.get("path").and_then(Value::as_str);
+    let raw_json = serde_json::to_string(diagnostic)?;
+
+    let inserted = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO diagnostics(
+                 scan_id, ordinal, id, severity, code, message, path, adapter, raw_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?
+        .execute(params![
             scan_id,
             ordinal,
-            &id,
-            diagnostic.get("severity").and_then(Value::as_str).unwrap_or("warning"),
-            diagnostic.get("code").and_then(Value::as_str).unwrap_or("unknown"),
-            diagnostic.get("message").and_then(Value::as_str).unwrap_or("unknown diagnostic"),
-            diagnostic.get("path").and_then(Value::as_str),
+            id.as_ref(),
+            severity,
+            code,
+            message,
+            path,
             adapter,
-            serde_json::to_string(diagnostic)?
-        ],
-    )?;
-    insert_evidence(
-        tx,
-        scan_id,
-        "diagnostic",
-        &id,
-        diagnostic,
-        replace_existing_evidence,
-        evidence_owners,
-    )?;
+            &raw_json,
+        ])?;
+    let is_new = if inserted == 1 {
+        *next_diagnostic_ordinal = Some(ordinal.saturating_add(1));
+        true
+    } else {
+        let updated = tx
+            .prepare_cached(
+                "UPDATE diagnostics
+                    SET severity=?3, code=?4, message=?5, path=?6, adapter=?7, raw_json=?8
+                  WHERE scan_id=?1 AND id=?2",
+            )?
+            .execute(params![
+                scan_id,
+                id.as_ref(),
+                severity,
+                code,
+                message,
+                path,
+                adapter,
+                &raw_json,
+            ])?;
+        if updated == 0 {
+            tx.prepare_cached(
+                "INSERT INTO diagnostics(
+                     scan_id, ordinal, id, severity, code, message, path, adapter, raw_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?
+            .execute(params![
+                scan_id,
+                ordinal,
+                id.as_ref(),
+                severity,
+                code,
+                message,
+                path,
+                adapter,
+                &raw_json,
+            ])?;
+        }
+        false
+    };
+    insert_evidence(tx, scan_id, "diagnostic", id.as_ref(), diagnostic, !is_new)?;
     Ok(())
 }
 
@@ -3778,24 +4166,448 @@ fn insert_file_coverage(
     adapter: &str,
     event: &Value,
 ) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO file_coverage(scan_id, path, discovered_sites, emitted_sites, skipped_sites, skipped, reason, adapter)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(scan_id, adapter, path) DO UPDATE SET
            discovered_sites=excluded.discovered_sites, emitted_sites=excluded.emitted_sites,
            skipped_sites=excluded.skipped_sites, skipped=excluded.skipped, reason=excluded.reason",
-        params![
-            scan_id,
-            required_str(event, "path")?,
-            event.get("discovered_sites").and_then(Value::as_u64).unwrap_or(0),
-            event.get("emitted_sites").and_then(Value::as_u64).unwrap_or(0),
-            event.get("skipped_sites").and_then(Value::as_u64).unwrap_or(0),
-            event.get("skipped").and_then(Value::as_bool).unwrap_or(false),
-            event.get("reason").and_then(Value::as_str),
-            adapter
-        ],
-    )?;
+    )?
+    .execute(params![
+        scan_id,
+        required_str(event, "path")?,
+        event.get("discovered_sites").and_then(Value::as_u64).unwrap_or(0),
+        event.get("emitted_sites").and_then(Value::as_u64).unwrap_or(0),
+        event.get("skipped_sites").and_then(Value::as_u64).unwrap_or(0),
+        event.get("skipped").and_then(Value::as_bool).unwrap_or(false),
+        event.get("reason").and_then(Value::as_str),
+        adapter
+    ])?;
     Ok(())
+}
+
+enum CompletedSnapshotLayerShape {
+    NotFound,
+    Invalid,
+    PlainScan(String),
+    Layered,
+}
+
+fn classify_completed_snapshot_layers(
+    connection: &Connection,
+    snapshot_id: &str,
+) -> Result<CompletedSnapshotLayerShape> {
+    let row = connection
+        .prepare_cached(
+            "SELECT snapshot.scan_id,
+                    snapshot.source_kind,
+                    snapshot.build_attempt_id,
+                    snapshot.runtime_session_set_json,
+                    scan.id IS NOT NULL,
+                    scan.parent_snapshot_id,
+                    EXISTS(SELECT 1 FROM profiles WHERE scan_id=snapshot.scan_id),
+                    (SELECT COUNT(*) FROM incremental_deltas
+                      WHERE scan_id=snapshot.scan_id AND status='applied')
+               FROM completed_snapshots AS snapshot
+               LEFT JOIN scans AS scan ON scan.id=snapshot.scan_id
+              WHERE snapshot.id=?1 AND snapshot.status='completed'",
+        )?
+        .query_row([snapshot_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, bool>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        scan_id,
+        source_kind,
+        build_attempt_id,
+        runtime_session_set_json,
+        scan_exists,
+        scan_parent_snapshot_id,
+        has_profiles,
+        applied_deltas,
+    )) = row
+    else {
+        return Ok(CompletedSnapshotLayerShape::NotFound);
+    };
+    if !scan_exists {
+        return Ok(CompletedSnapshotLayerShape::Invalid);
+    }
+    let is_semantic_noop = build_attempt_id.is_none()
+        && runtime_session_set_json == "[]"
+        && scan_parent_snapshot_id.is_some()
+        && !has_profiles
+        && applied_deltas == 1;
+    let is_plain = source_kind == "scan"
+        && build_attempt_id.is_none()
+        && runtime_session_set_json == "[]"
+        && !is_semantic_noop;
+    if is_plain {
+        Ok(CompletedSnapshotLayerShape::PlainScan(scan_id))
+    } else {
+        Ok(CompletedSnapshotLayerShape::Layered)
+    }
+}
+
+/// Fast path for paged node lookups on a plain unlayered scan snapshot:
+/// `nodes` already has primary key `(scan_id, id)` in `COLLATE BINARY` order,
+/// so no layer CTE, window function, or temp B-tree sort is needed.
+fn plain_scan_nodes_page(
+    connection: &Connection,
+    scan_id: &str,
+    query: &str,
+    match_mode: NodeTextMatch,
+    kinds: &[String],
+    offset: i64,
+    limit: i64,
+) -> Result<StorePage<NodeSummaryRecord>> {
+    let mut where_clauses = vec!["scan_id=?1".to_owned()];
+    let mut kinds_json_storage = None::<String>;
+    let mut filter_params: Vec<&dyn rusqlite::ToSql> = vec![&scan_id];
+
+    if kinds.len() == 1 {
+        filter_params.push(&kinds[0]);
+        where_clauses.push(format!("kind=?{}", filter_params.len()));
+    } else if !kinds.is_empty() {
+        let json = serde_json::to_string(kinds)?;
+        kinds_json_storage = Some(json);
+    }
+    if let Some(kinds_json) = kinds_json_storage.as_ref() {
+        filter_params.push(kinds_json);
+        where_clauses.push(format!(
+            "kind IN (SELECT CAST(value AS TEXT) FROM json_each(?{}))",
+            filter_params.len()
+        ));
+    }
+
+    let match_all_text =
+        query.is_empty() && matches!(match_mode, NodeTextMatch::Contains | NodeTextMatch::Prefix);
+    if !match_all_text {
+        filter_params.push(&query);
+        let q = filter_params.len();
+        let text_clause = match match_mode {
+            NodeTextMatch::Exact => {
+                format!("(id=?{q} OR kind=?{q} OR locator=?{q} OR display_name=?{q})")
+            }
+            NodeTextMatch::Prefix => format!(
+                "(substr(id, 1, length(?{q}))=?{q}
+                  OR substr(kind, 1, length(?{q}))=?{q}
+                  OR substr(locator, 1, length(?{q}))=?{q}
+                  OR substr(display_name, 1, length(?{q}))=?{q})"
+            ),
+            NodeTextMatch::Contains => format!(
+                "(instr(id, ?{q})>0 OR instr(kind, ?{q})>0
+                  OR instr(locator, ?{q})>0 OR instr(display_name, ?{q})>0)"
+            ),
+        };
+        where_clauses.push(text_clause);
+    }
+
+    let where_sql = where_clauses.join(" AND ");
+    let limit_idx = filter_params.len() + 1;
+    let offset_idx = filter_params.len() + 2;
+    let page_sql = format!(
+        "SELECT id, kind, locator, display_name
+           FROM nodes
+          WHERE {where_sql}
+          ORDER BY id COLLATE BINARY
+          LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    );
+    let mut page_params = filter_params.clone();
+    page_params.push(&limit);
+    page_params.push(&offset);
+    let mut statement = connection.prepare_cached(&page_sql)?;
+    let items = statement
+        .query_map(page_params.as_slice(), |row| {
+            Ok(NodeSummaryRecord {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                locator: row.get(2)?,
+                display_name: row.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let total_items = if (items.len() as i64) < limit && (offset == 0 || !items.is_empty()) {
+        (offset as u64).saturating_add(items.len() as u64)
+    } else {
+        let count_sql = format!("SELECT COUNT(*) FROM nodes WHERE {where_sql}");
+        connection
+            .prepare_cached(&count_sql)?
+            .query_row(filter_params.as_slice(), |row| row.get::<_, u64>(0))?
+    };
+    Ok(StorePage { items, total_items })
+}
+
+/// Layered single-node lookup pushing `id=?2` inside every layer branch and
+/// probing semantic no-op overlay nodes directly by primary key instead of
+/// materializing and window-ranking all N nodes.
+fn completed_snapshot_single_node_layered(
+    connection: &Connection,
+    snapshot_id: &str,
+    node_id: &str,
+) -> Result<Option<NodeSummaryRecord>> {
+    let sql = concat!(
+        completed_snapshot_layers_sql!(),
+        r#"
+single_node_candidates(
+    id, kind, locator, display_name,
+    layer_depth, source_order, collection_order, item_order
+) AS (
+    SELECT node.id, node.kind, node.locator, node.display_name,
+           layer.depth, 0, 0, node.rowid
+      FROM snapshot_layers AS layer
+      JOIN nodes AS node ON node.scan_id=layer.scan_id AND node.id=?2
+     WHERE layer.follow_parent=0 AND layer.cycle=0
+    UNION ALL
+    SELECT json_extract(item.value, '$.id'),
+           json_extract(item.value, '$.kind'),
+           json_extract(item.value, '$.locator'),
+           json_extract(item.value, '$.display_name'),
+           layer.depth, 1, 0, CAST(item.key AS INTEGER)
+      FROM applicable_build_layers AS layer
+     CROSS JOIN build_attempts AS attempt ON attempt.id=layer.build_attempt_id
+      JOIN json_each(attempt.delta_json, '$.nodes') AS item
+     WHERE attempt.base_scan_id=layer.scan_id
+       AND attempt.status='completed'
+       AND attempt.delta_json IS NOT NULL
+       AND json_extract(item.value, '$.id')=?2
+    UNION ALL
+    SELECT json_extract(node.raw_json, '$.id'),
+           json_extract(node.raw_json, '$.kind'),
+           json_extract(node.raw_json, '$.locator'),
+           json_extract(node.raw_json, '$.display_name'),
+           session.layer_depth, 2, session.session_ordinal, node.rowid
+      FROM runtime_layer_sessions AS session
+      JOIN runtime_nodes AS node ON node.session_id=session.session_id
+     WHERE json_extract(node.raw_json, '$.id')=?2
+),
+semantic_overlay_nodes AS (
+    SELECT layer.depth AS overlay_depth,
+           overlay.id AS overlay_id,
+           overlay.kind AS overlay_kind,
+           overlay.locator AS overlay_locator,
+           overlay.display_name AS overlay_display_name
+      FROM snapshot_layers AS layer
+      JOIN nodes AS overlay ON overlay.scan_id=layer.scan_id
+     WHERE layer.semantic_noop=1
+),
+semantic_parent_raw AS (
+    SELECT ov.overlay_depth, ov.overlay_id, ov.overlay_kind, ov.overlay_locator,
+           ov.overlay_display_name,
+           node.kind AS parent_kind, node.locator AS parent_locator,
+           node.display_name AS parent_display_name,
+           parent_layer.depth AS layer_depth, 0 AS source_order,
+           0 AS collection_order, node.rowid AS item_order
+      FROM semantic_overlay_nodes AS ov
+      JOIN snapshot_layers AS parent_layer
+        ON parent_layer.depth>ov.overlay_depth
+       AND parent_layer.follow_parent=0 AND parent_layer.cycle=0
+      JOIN nodes AS node
+        ON node.scan_id=parent_layer.scan_id AND node.id=ov.overlay_id
+    UNION ALL
+    SELECT ov.overlay_depth, ov.overlay_id, ov.overlay_kind, ov.overlay_locator,
+           ov.overlay_display_name,
+           json_extract(item.value, '$.kind'),
+           json_extract(item.value, '$.locator'),
+           json_extract(item.value, '$.display_name'),
+           parent_layer.depth, 1, 0, CAST(item.key AS INTEGER)
+      FROM semantic_overlay_nodes AS ov
+      JOIN applicable_build_layers AS parent_layer
+        ON parent_layer.depth>ov.overlay_depth
+     CROSS JOIN build_attempts AS attempt ON attempt.id=parent_layer.build_attempt_id
+      JOIN json_each(attempt.delta_json, '$.nodes') AS item
+     WHERE attempt.base_scan_id=parent_layer.scan_id
+       AND attempt.status='completed'
+       AND attempt.delta_json IS NOT NULL
+       AND json_extract(item.value, '$.id')=ov.overlay_id
+    UNION ALL
+    SELECT ov.overlay_depth, ov.overlay_id, ov.overlay_kind, ov.overlay_locator,
+           ov.overlay_display_name,
+           json_extract(node.raw_json, '$.kind'),
+           json_extract(node.raw_json, '$.locator'),
+           json_extract(node.raw_json, '$.display_name'),
+           session.layer_depth, 2, session.session_ordinal, node.rowid
+      FROM semantic_overlay_nodes AS ov
+      JOIN runtime_layer_sessions AS session
+        ON session.layer_depth>ov.overlay_depth
+      JOIN runtime_nodes AS node ON node.session_id=session.session_id
+     WHERE json_extract(node.raw_json, '$.id')=ov.overlay_id
+),
+semantic_parent_candidates AS (
+    SELECT overlay_depth, overlay_id, overlay_kind, overlay_locator,
+           overlay_display_name, parent_kind, parent_locator, parent_display_name,
+           ROW_NUMBER() OVER (
+       PARTITION BY overlay_depth, overlay_id
+       ORDER BY layer_depth DESC, source_order, collection_order, item_order
+           ) AS precedence
+      FROM semantic_parent_raw
+),
+projection_state(target_exists, integrity_valid) AS (
+    SELECT EXISTS(SELECT 1 FROM snapshot_layers WHERE depth=0),
+           CASE
+       WHEN NOT EXISTS(SELECT 1 FROM snapshot_layers WHERE depth=0) THEN 0
+       WHEN EXISTS(
+           SELECT 1 FROM snapshot_layers
+            WHERE cycle=1 OR scan_exists=0
+       ) THEN 0
+       WHEN EXISTS(
+           SELECT 1
+             FROM snapshot_layers AS layer
+            WHERE layer.follow_parent=1
+              AND (
+                  layer.parent_snapshot_id IS NULL
+                  OR NOT EXISTS (
+                      SELECT 1 FROM snapshot_layers AS parent
+                       WHERE parent.depth=layer.depth + 1
+                  )
+              )
+       ) THEN 0
+       WHEN EXISTS(
+           SELECT 1
+             FROM snapshot_layers AS layer
+            WHERE layer.semantic_noop=1
+              AND (
+                  layer.parent_snapshot_id IS NOT layer.scan_parent_snapshot_id
+                  OR (SELECT COUNT(*) FROM nodes
+                       WHERE scan_id=layer.scan_id) != 1
+                  OR EXISTS (
+                      SELECT 1 FROM nodes
+                       WHERE scan_id=layer.scan_id
+                         AND json_valid(properties_json)=0
+                  )
+                  OR NOT EXISTS (
+                      SELECT 1
+                        FROM semantic_parent_candidates AS parent
+                       WHERE parent.overlay_depth=layer.depth
+                         AND parent.precedence=1
+                         AND parent.overlay_kind=parent.parent_kind
+                         AND parent.overlay_locator=parent.parent_locator
+                         AND parent.overlay_display_name=parent.parent_display_name
+                  )
+              )
+       ) THEN 0
+       WHEN EXISTS(
+           SELECT 1
+             FROM applicable_build_layers AS layer
+             LEFT JOIN build_attempts AS attempt
+               ON attempt.id=layer.build_attempt_id
+              AND attempt.base_scan_id=layer.scan_id
+              AND attempt.status='completed'
+            WHERE attempt.id IS NULL
+               OR attempt.delta_json IS NULL
+               OR json_valid(attempt.delta_json)=0
+               OR json_type(attempt.delta_json, '$.profiles')!='array'
+               OR json_type(attempt.delta_json, '$.nodes')!='array'
+               OR json_type(attempt.delta_json, '$.sites')!='array'
+               OR json_type(attempt.delta_json, '$.edges')!='array'
+               OR json_type(attempt.delta_json, '$.evidence')!='array'
+               OR json_type(attempt.delta_json, '$.diagnostics')!='array'
+               OR json_type(attempt.delta_json, '$.coverage')!='object'
+       ) THEN 0
+       WHEN EXISTS(
+           SELECT 1
+             FROM applicable_build_layers AS layer
+            CROSS JOIN build_attempts AS attempt ON attempt.id=layer.build_attempt_id
+             JOIN json_each(attempt.delta_json, '$.nodes') AS node
+            WHERE json_type(node.value, '$.id')!='text'
+               OR json_type(node.value, '$.kind')!='text'
+               OR json_type(node.value, '$.locator')!='text'
+               OR json_type(node.value, '$.display_name')!='text'
+               OR json_type(node.value, '$.properties') IS NULL
+       ) THEN 0
+       WHEN EXISTS(
+           SELECT 1 FROM snapshot_layers AS layer
+            WHERE json_valid(layer.runtime_session_set_json)=0
+               OR json_type(layer.runtime_session_set_json)!='array'
+               OR EXISTS (
+                   SELECT 1 FROM json_each(layer.runtime_session_set_json)
+                    WHERE type!='text'
+               )
+       ) THEN 0
+       WHEN EXISTS(
+           SELECT 1
+             FROM runtime_layer_sessions AS earlier
+             JOIN runtime_layer_sessions AS later
+               ON later.layer_depth=earlier.layer_depth
+              AND later.session_ordinal>earlier.session_ordinal
+            WHERE earlier.session_id>=later.session_id
+       ) THEN 0
+       WHEN EXISTS(
+           SELECT 1
+             FROM runtime_layer_sessions AS layer
+             LEFT JOIN runtime_sessions AS session
+               ON session.id=layer.session_id
+            WHERE session.id IS NULL
+       ) THEN 0
+       WHEN EXISTS(
+           SELECT 1
+             FROM runtime_layer_sessions AS layer
+             JOIN runtime_nodes AS node ON node.session_id=layer.session_id
+            WHERE json_valid(node.raw_json)=0
+               OR json_type(node.raw_json, '$.id')!='text'
+               OR json_type(node.raw_json, '$.kind')!='text'
+               OR json_type(node.raw_json, '$.locator')!='text'
+               OR json_type(node.raw_json, '$.display_name')!='text'
+               OR json_type(node.raw_json, '$.properties') IS NULL
+       ) THEN 0
+       ELSE 1
+           END
+),
+best_node AS (
+    SELECT id, kind, locator, display_name
+      FROM single_node_candidates
+     ORDER BY layer_depth DESC, source_order, collection_order, item_order
+     LIMIT 1
+)
+SELECT state.target_exists, state.integrity_valid,
+       node.id, node.kind, node.locator, node.display_name
+  FROM projection_state AS state
+  LEFT JOIN best_node AS node ON state.integrity_valid=1
+"#
+    );
+    let (target_exists, integrity_valid, id, kind, locator, display_name): (
+        bool,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = connection
+        .prepare_cached(sql)?
+        .query_row(params![snapshot_id, node_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })?;
+    if !target_exists {
+        bail!("completed snapshot {snapshot_id} was not found");
+    }
+    if !integrity_valid {
+        bail!("completed snapshot {snapshot_id} node projection failed integrity validation");
+    }
+    match (id, kind, locator, display_name) {
+        (Some(id), Some(kind), Some(locator), Some(display_name)) => Ok(Some(NodeSummaryRecord {
+            id,
+            kind,
+            locator,
+            display_name,
+        })),
+        _ => Ok(None),
+    }
 }
 
 /// Run the node page query for one completed snapshot. The caller verifies
@@ -3828,7 +4640,7 @@ node_candidates(
            json_extract(item.value, '$.display_name'),
            layer.depth, 1, 0, CAST(item.key AS INTEGER)
       FROM applicable_build_layers AS layer
-      JOIN build_attempts AS attempt ON attempt.id=layer.build_attempt_id
+     CROSS JOIN build_attempts AS attempt ON attempt.id=layer.build_attempt_id
       JOIN json_each(attempt.delta_json, '$.nodes') AS item
      WHERE attempt.base_scan_id=layer.scan_id
        AND attempt.status='completed'
@@ -3936,7 +4748,7 @@ projection_state(target_exists, integrity_valid) AS (
        WHEN EXISTS(
            SELECT 1
              FROM applicable_build_layers AS layer
-             JOIN build_attempts AS attempt ON attempt.id=layer.build_attempt_id
+            CROSS JOIN build_attempts AS attempt ON attempt.id=layer.build_attempt_id
              JOIN json_each(attempt.delta_json, '$.nodes') AS node
             WHERE json_type(node.value, '$.id')!='text'
                OR json_type(node.value, '$.kind')!='text'
@@ -4094,7 +4906,7 @@ property_candidates(
     SELECT item.value -> '$.properties', 1, -layer.depth, 1, 0,
            CAST(item.key AS INTEGER)
       FROM applicable_build_layers AS layer
-      JOIN build_attempts AS attempt ON attempt.id=layer.build_attempt_id
+     CROSS JOIN build_attempts AS attempt ON attempt.id=layer.build_attempt_id
       JOIN json_each(attempt.delta_json, '$.nodes') AS item
      WHERE attempt.base_scan_id=layer.scan_id
        AND attempt.status='completed'
@@ -8562,6 +9374,185 @@ mod tests {
         assert_eq!(
             store.analysis_units("atomic-analysis")?[0].status,
             "completed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plain_scan_node_lookups_use_pk_plan_and_match_build_coverage_parity() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        ingest_protocol_fixture(
+            &mut store,
+            include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson"),
+        )?;
+        let base_snapshot_id = store.current_snapshot_id()?.context("base snapshot")?;
+        let base = store.load_completed_snapshot(&base_snapshot_id)?;
+
+        // Verify plain single-node lookup uses the PK index directly.
+        let single_plan = store
+            .connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id, kind, locator, display_name, properties_json
+                   FROM nodes
+                  WHERE scan_id=?1 AND id=?2",
+            )?
+            .query_map(params!["scan-golden", base.nodes[0].id.as_str()], |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            single_plan
+                .iter()
+                .any(|step| { step.contains("SEARCH nodes USING INDEX sqlite_autoindex_nodes_1") }),
+            "plain single-node query must seek PK: {single_plan:?}"
+        );
+
+        // Verify plain paged lookup streams PK order without TEMP B-TREE or WINDOW.
+        let page_plan = store
+            .connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id, kind, locator, display_name
+                   FROM nodes
+                  WHERE scan_id=?1
+                  ORDER BY id COLLATE BINARY
+                  LIMIT ?2 OFFSET ?3",
+            )?
+            .query_map(params!["scan-golden", 10_i64, 0_i64], |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            page_plan
+                .iter()
+                .any(|step| { step.contains("SEARCH nodes USING INDEX sqlite_autoindex_nodes_1") }),
+            "plain paged query must seek scan_id PK prefix: {page_plan:?}"
+        );
+        assert!(
+            !page_plan
+                .iter()
+                .any(|step| step.contains("TEMP B-TREE") || step.contains("WINDOW")),
+            "plain paged query must not materialize TEMP B-TREE or WINDOW: {page_plan:?}"
+        );
+
+        // Verify plain scan coverage, single-node lookup, and pagination match full snapshot.
+        assert_eq!(
+            snapshot::load_completed_snapshot_coverage(&store.connection, &base_snapshot_id)?,
+            base.coverage
+        );
+        assert_eq!(
+            store
+                .completed_snapshot_details(&base_snapshot_id)?
+                .coverage,
+            base.coverage
+        );
+        assert_node_page_matches_snapshot(&mut store, &base_snapshot_id, &base)?;
+        for expected in &base.nodes {
+            let found = store
+                .find_completed_snapshot_node(&base_snapshot_id, &expected.id, || false)?
+                .unwrap_or_else(|| panic!("missing plain node {}", expected.id));
+            assert_eq!(found, *expected);
+        }
+        assert_eq!(
+            store.find_completed_snapshot_node(&base_snapshot_id, "missing:node", || false)?,
+            None
+        );
+        let one_page = store.find_completed_snapshot_nodes_page(
+            &base_snapshot_id,
+            "",
+            NodeTextMatch::Contains,
+            &[],
+            0,
+            1,
+            || false,
+        )?;
+        assert_eq!(one_page.items.len(), 1);
+        assert_eq!(one_page.total_items, base.nodes.len() as u64);
+        let past_end = store.find_completed_snapshot_nodes_page(
+            &base_snapshot_id,
+            "",
+            NodeTextMatch::Contains,
+            &[],
+            base.nodes.len() + 10,
+            10,
+            || false,
+        )?;
+        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.total_items, base.nodes.len() as u64);
+
+        // Layer a build overlay and verify SQL-only coverage & node lookup parity.
+        let audit = build_attempt_audit("build-coverage-parity");
+        store.save_build_audit(&audit)?;
+        store.start_build_attempt("scan-golden", &audit)?;
+        let effective_input_id = canonical_effective_input_id(&base.profiles[0]);
+        let protocol = validate_build_ndjson(Cursor::new(build_protocol(
+            "build-coverage-parity",
+            false,
+            "production",
+            &effective_input_id,
+        )))?;
+        store.save_build_delta("build-coverage-parity", &protocol)?;
+        store.finish_build_attempt("build-coverage-parity", "completed", None, true)?;
+        let build_snapshot_id = store.current_snapshot_id()?.context("build snapshot")?;
+        let build_full = store.load_completed_snapshot(&build_snapshot_id)?;
+        assert_eq!(
+            snapshot::load_completed_snapshot_coverage(&store.connection, &build_snapshot_id)?,
+            build_full.coverage
+        );
+        assert_eq!(
+            store
+                .completed_snapshot_details(&build_snapshot_id)?
+                .coverage,
+            build_full.coverage
+        );
+        for expected in &build_full.nodes {
+            let found = store
+                .find_completed_snapshot_node(&build_snapshot_id, &expected.id, || false)?
+                .unwrap_or_else(|| panic!("missing build node {}", expected.id));
+            assert_eq!(found, *expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prospective_scan_identity_cache_reuses_hash_and_rejects_tampering() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        let scan_id = stage_protocol_fixture(
+            &mut store,
+            include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson"),
+            Some("fixture-revision"),
+        )?;
+        let validation = store.validate_scan_for_completion(&scan_id)?;
+        let prospective = store.prospective_scan_snapshot_id(&scan_id)?;
+        let completed = store.finish_validated_scan(validation, true)?;
+        assert_eq!(completed.snapshot_id, prospective);
+        assert!(store.verify_snapshot_integrity(&prospective)?.valid);
+
+        // Direct SQL mutation on the same connection after prospective hashing
+        // must invalidate the cached identity and fail closed on completion.
+        let tampered_scan_id = "scan-tampered-prospective";
+        stage_protocol_fixture_with_scan_id(
+            &mut store,
+            include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson"),
+            tampered_scan_id,
+            Some("tampered-revision"),
+        )?;
+        let validation = store.validate_scan_for_completion(tampered_scan_id)?;
+        let prospective_tampered = store.prospective_scan_snapshot_id(tampered_scan_id)?;
+        store.connection.execute(
+            "UPDATE nodes SET display_name='tampered' WHERE scan_id=?1",
+            [tampered_scan_id],
+        )?;
+        let completed_tampered = store.finish_validated_scan(validation, false)?;
+        assert_ne!(
+            completed_tampered.snapshot_id, prospective_tampered,
+            "tampered scan must recompute identity instead of reusing stale prospective hash"
+        );
+        assert!(
+            store
+                .verify_snapshot_integrity(&completed_tampered.snapshot_id)?
+                .valid
         );
         Ok(())
     }

@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use depgraph_protocol::{Condition, stable_id_from_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{DiagnosticRecord, EvidenceRecord, GraphSnapshot, ProfileRecord, SiteRecord};
 
@@ -129,6 +130,7 @@ struct EntryBuilder<'a> {
     profile_ids: BTreeSet<String>,
     parent_profile_ids: BTreeSet<String>,
     phases: BTreeSet<String>,
+    has_site: bool,
     conditions: Vec<&'a Value>,
     phase_coverage: BTreeMap<String, PhaseCoverageBuilder>,
     selection_reasons: BTreeSet<String>,
@@ -241,7 +243,9 @@ fn refresh_profile_matrix_inner(
 
     snapshot.profile_matrix = ProfileMatrixRecord::default();
     let matrix = build_profile_matrix(snapshot, include_graph);
+    let evidence_len_before_append = snapshot.evidence.len();
     append_matrix_diagnostics(snapshot, &matrix);
+    let appended_evidence = snapshot.evidence.len() > evidence_len_before_append;
     snapshot.profile_matrix = matrix;
     if canonicalize_diagnostics {
         snapshot
@@ -260,12 +264,19 @@ fn refresh_profile_matrix_inner(
             diagnostic.ordinal = next_diagnostic_ordinal.saturating_add(offset as i64);
         }
     }
-    snapshot.evidence.sort_by(|left, right| {
+    let evidence_order = |left: &EvidenceRecord, right: &EvidenceRecord| {
         left.owner_type
             .cmp(&right.owner_type)
             .then(left.owner_id.cmp(&right.owner_id))
             .then(left.ordinal.cmp(&right.ordinal))
-    });
+    };
+    if appended_evidence
+        || !snapshot
+            .evidence
+            .is_sorted_by(|left, right| evidence_order(left, right).is_le())
+    {
+        snapshot.evidence.sort_by(evidence_order);
+    }
 }
 
 /// Rebuilds the derived profile-matrix view after a caller has selected a
@@ -387,23 +398,29 @@ fn build_profile_matrix(snapshot: &GraphSnapshot, include_graph: bool) -> Profil
         }
     }
 
-    let evidence_phase = evidence_records
-        .iter()
-        .filter(|evidence| evidence.owner_type == "site")
-        .fold(BTreeMap::<&str, (i64, &str)>::new(), |mut map, evidence| {
-            let phase = evidence_kind_phase(&evidence.kind);
-            let key = evidence.owner_id.as_str();
-            if map
-                .get(&key)
-                .is_none_or(|(ordinal, _)| evidence.ordinal < *ordinal)
-            {
-                map.insert(key, (evidence.ordinal, phase));
+    let mut evidence_phase = HashMap::<&str, (i64, &str)>::with_capacity(sites.len());
+    for evidence in evidence_records {
+        if evidence.owner_type != "site" {
+            continue;
+        }
+        let phase = evidence_kind_phase(&evidence.kind);
+        let key = evidence.owner_id.as_str();
+        match evidence_phase.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut existing) => {
+                if evidence.ordinal < existing.get().0 {
+                    existing.insert((evidence.ordinal, phase));
+                }
             }
-            map
-        });
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((evidence.ordinal, phase));
+            }
+        }
+    }
 
-    let mut correlations = BTreeMap::<String, CorrelationBuilder>::new();
-    let mut site_correlations = BTreeMap::<&str, String>::new();
+    let mut correlation_builders = Vec::<CorrelationBuilder<'_>>::with_capacity(sites.len());
+    let mut correlation_index =
+        HashMap::<(&str, &str, &str, &str), usize>::with_capacity(sites.len());
+    let mut site_correlations = HashMap::<&str, usize>::with_capacity(sites.len());
     for site in sites {
         let phase = evidence_phase
             .get(site.id.as_str())
@@ -413,22 +430,26 @@ fn build_profile_matrix(snapshot: &GraphSnapshot, include_graph: bool) -> Profil
             continue;
         };
         let effective_profile_id = &effective_profile_ids[effective_input_id.as_str()];
-        let key = correlation_key(
-            effective_profile_id,
-            &site.source,
-            &site.kind,
-            site.specifier.as_deref().unwrap_or_default(),
+        let specifier = site.specifier.as_deref().unwrap_or_default();
+        let group_key = (
+            effective_profile_id.as_str(),
+            site.source.as_str(),
+            site.kind.as_str(),
+            specifier,
         );
-        site_correlations.insert(site.id.as_str(), key.clone());
-        let correlation = correlations
-            .entry(key)
-            .or_insert_with(|| CorrelationBuilder {
+        let index = *correlation_index.entry(group_key).or_insert_with(|| {
+            let next = correlation_builders.len();
+            correlation_builders.push(CorrelationBuilder {
                 effective_profile_id: effective_profile_id.clone(),
                 source: site.source.as_str(),
                 kind: site.kind.as_str(),
-                specifier: site.specifier.as_deref().unwrap_or_default(),
+                specifier,
                 ..CorrelationBuilder::default()
             });
+            next
+        });
+        site_correlations.insert(site.id.as_str(), index);
+        let correlation = &mut correlation_builders[index];
         correlation
             .conditions
             .entry(phase)
@@ -451,7 +472,10 @@ fn build_profile_matrix(snapshot: &GraphSnapshot, include_graph: bool) -> Profil
             .insert(site.id.as_str());
         if let Some(entry) = entries.get_mut(effective_input_id) {
             entry.phases.insert(phase.to_owned());
-            entry.conditions.push(&site.condition);
+            if !entry.has_site {
+                entry.has_site = true;
+                entry.conditions.clear();
+            }
             let coverage = entry.phase_coverage.entry(phase.to_owned()).or_default();
             coverage.profile_ids.insert(site.profile_id.clone());
             coverage.add_site(site);
@@ -461,12 +485,17 @@ fn build_profile_matrix(snapshot: &GraphSnapshot, include_graph: bool) -> Profil
         coverage.add_site(site);
     }
 
+    drop(evidence_phase);
+    drop(correlation_index);
+
     for edge in edges {
         let phase = canonical_phase(&edge.phase);
         if let Some(effective_input_id) = profile_effective.get(&edge.profile_id) {
             if let Some(entry) = entries.get_mut(effective_input_id) {
                 entry.phases.insert(phase.to_owned());
-                entry.conditions.push(&edge.condition);
+                if !entry.has_site {
+                    entry.conditions.push(&edge.condition);
+                }
                 let coverage = entry.phase_coverage.entry(phase.to_owned()).or_default();
                 coverage.profile_ids.insert(edge.profile_id.clone());
                 coverage.edges = coverage.edges.saturating_add(1);
@@ -476,10 +505,9 @@ fn build_profile_matrix(snapshot: &GraphSnapshot, include_graph: bool) -> Profil
             coverage.edges = coverage.edges.saturating_add(1);
         }
         if let Some(site_id) = edge.site_id.as_deref()
-            && let Some(correlation_key) = site_correlations.get(site_id)
-            && let Some(correlation) = correlations.get_mut(correlation_key)
+            && let Some(&index) = site_correlations.get(site_id)
         {
-            correlation
+            correlation_builders[index]
                 .edge_ids
                 .entry(phase)
                 .or_default()
@@ -487,46 +515,48 @@ fn build_profile_matrix(snapshot: &GraphSnapshot, include_graph: bool) -> Profil
         }
     }
 
-    drop(evidence_phase);
     drop(site_correlations);
 
-    let owner_profiles = sites
-        .iter()
-        .map(|site| (("site", site.id.as_str()), site.profile_id.as_str()))
-        .chain(
-            edges
-                .iter()
-                .map(|edge| (("edge", edge.id.as_str()), edge.profile_id.as_str())),
-        )
-        .collect::<BTreeMap<_, _>>();
+    let mut site_profiles = HashMap::<&str, &str>::with_capacity(sites.len());
+    for site in sites {
+        site_profiles.insert(site.id.as_str(), site.profile_id.as_str());
+    }
+    let mut edge_profiles = HashMap::<&str, &str>::with_capacity(edges.len());
+    for edge in edges {
+        edge_profiles.insert(edge.id.as_str(), edge.profile_id.as_str());
+    }
     for evidence in evidence_records {
-        let Some(profile_id) =
-            owner_profiles.get(&(evidence.owner_type.as_str(), evidence.owner_id.as_str()))
-        else {
+        let profile_id = match evidence.owner_type.as_str() {
+            "site" => site_profiles.get(evidence.owner_id.as_str()),
+            "edge" => edge_profiles.get(evidence.owner_id.as_str()),
+            _ => None,
+        };
+        let Some(&profile_id) = profile_id else {
             continue;
         };
         let phase = evidence_kind_phase(&evidence.kind);
-        if let Some(effective_input_id) = profile_effective.get(*profile_id)
+        if let Some(effective_input_id) = profile_effective.get(profile_id)
             && let Some(entry) = entries.get_mut(effective_input_id)
         {
             let coverage = entry.phase_coverage.entry(phase.to_owned()).or_default();
-            coverage.profile_ids.insert((*profile_id).to_owned());
+            coverage.profile_ids.insert(profile_id.to_owned());
             coverage.evidence = coverage.evidence.saturating_add(1);
         }
         let coverage = global_phase.entry(phase.to_owned()).or_default();
-        coverage.profile_ids.insert((*profile_id).to_owned());
+        coverage.profile_ids.insert(profile_id.to_owned());
         coverage.evidence = coverage.evidence.saturating_add(1);
     }
 
-    drop(owner_profiles);
+    drop(site_profiles);
+    drop(edge_profiles);
 
-    let mut correlation_records = correlations
-        .into_values()
+    let mut correlation_records = correlation_builders
+        .into_iter()
         .map(|builder| finish_correlation(builder, &mut condition_cache))
         .collect::<Vec<_>>();
     correlation_records.sort_by(|left, right| left.id.cmp(&right.id));
     let correlations_by_entry = correlation_records.iter().fold(
-        BTreeMap::<&str, Vec<&Value>>::new(),
+        HashMap::<&str, Vec<&Value>>::with_capacity(entries.len()),
         |mut map, correlation| {
             map.entry(correlation.effective_profile_id.as_str())
                 .or_default()
@@ -727,6 +757,59 @@ fn finish_correlation(
 }
 
 fn append_matrix_diagnostics(snapshot: &mut GraphSnapshot, matrix: &ProfileMatrixRecord) {
+    let mut conflict_site_ids = HashSet::<&str>::new();
+    for correlation in matrix.correlations.iter().filter(|correlation| {
+        correlation.status == "conflict" && correlation.diagnostic_id.is_some()
+    }) {
+        for site_id in correlation.site_ids_by_phase.values().flatten() {
+            conflict_site_ids.insert(site_id.as_str());
+        }
+    }
+    let mut conflict_profile_ids = HashSet::<&str>::new();
+    for entry in &matrix.entries {
+        for conflict in &entry.axis_conflicts {
+            conflict_profile_ids.insert(conflict.profile_id.as_str());
+        }
+    }
+    if conflict_site_ids.is_empty() && conflict_profile_ids.is_empty() {
+        return;
+    }
+
+    // Build conflict evidence lookup indexes in a single linear pass over the
+    // existing evidence slice (before any diagnostic evidence is appended).
+    let original_evidence_len = snapshot.evidence.len();
+    let mut site_evidence_indices =
+        HashMap::<String, Vec<usize>>::with_capacity(conflict_site_ids.len());
+    let mut build_profile_evidence_indices =
+        HashMap::<String, Vec<usize>>::with_capacity(conflict_profile_ids.len());
+    for (index, evidence) in snapshot.evidence[..original_evidence_len]
+        .iter()
+        .enumerate()
+    {
+        if !conflict_site_ids.is_empty()
+            && evidence.owner_type == "site"
+            && conflict_site_ids.contains(evidence.owner_id.as_str())
+        {
+            site_evidence_indices
+                .entry(evidence.owner_id.clone())
+                .or_default()
+                .push(index);
+        }
+        if !conflict_profile_ids.is_empty()
+            && evidence.kind == "build"
+            && let Some(profile_id) = evidence
+                .properties
+                .get("profile_id")
+                .and_then(Value::as_str)
+            && conflict_profile_ids.contains(profile_id)
+        {
+            build_profile_evidence_indices
+                .entry(profile_id.to_owned())
+                .or_default()
+                .push(index);
+        }
+    }
+
     for correlation in matrix
         .correlations
         .iter()
@@ -735,27 +818,32 @@ fn append_matrix_diagnostics(snapshot: &mut GraphSnapshot, matrix: &ProfileMatri
         let Some(id) = correlation.diagnostic_id.clone() else {
             continue;
         };
-        let site_ids = correlation
+        let mut matched_indices = Vec::new();
+        for site_id in correlation
             .site_ids_by_phase
             .values()
             .flatten()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        let build_run_ids = snapshot
-            .evidence
+            .collect::<BTreeSet<_>>()
+        {
+            if let Some(indices) = site_evidence_indices.get(site_id.as_str()) {
+                matched_indices.extend_from_slice(indices);
+            }
+        }
+        matched_indices.sort_unstable();
+        let build_run_ids = matched_indices
             .iter()
-            .filter(|evidence| {
-                evidence.owner_type == "site"
-                    && site_ids.contains(evidence.owner_id.as_str())
-                    && evidence.kind == "build"
+            .filter_map(|&index| {
+                let evidence = &snapshot.evidence[index];
+                (evidence.kind == "build")
+                    .then(|| {
+                        evidence
+                            .properties
+                            .get("build_run_id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .flatten()
             })
-            .filter_map(|evidence| {
-                evidence
-                    .properties
-                    .get("build_run_id")
-                    .and_then(Value::as_str)
-            })
-            .map(ToOwned::to_owned)
             .collect::<BTreeSet<_>>();
         snapshot.diagnostics.push(DiagnosticRecord {
             ordinal: 0,
@@ -782,7 +870,11 @@ fn append_matrix_diagnostics(snapshot: &mut GraphSnapshot, matrix: &ProfileMatri
                 "phases": correlation.site_ids_by_phase.keys().collect::<Vec<_>>(),
             }),
         });
-        append_correlation_evidence(snapshot, correlation, &id);
+        let matching = matched_indices
+            .into_iter()
+            .map(|index| snapshot.evidence[index].clone())
+            .collect::<Vec<_>>();
+        append_owned_evidence(snapshot, matching, &id);
     }
     for entry in &matrix.entries {
         for conflict in &entry.axis_conflicts {
@@ -808,44 +900,18 @@ fn append_matrix_diagnostics(snapshot: &mut GraphSnapshot, matrix: &ProfileMatri
                     "fields":conflict.fields,
                 }),
             });
-            let matching = snapshot
-                .evidence
-                .iter()
-                .filter(|evidence| {
-                    evidence.kind == "build"
-                        && evidence
-                            .properties
-                            .get("profile_id")
-                            .and_then(Value::as_str)
-                            == Some(conflict.profile_id.as_str())
+            let matching = build_profile_evidence_indices
+                .get(&conflict.profile_id)
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .map(|&index| snapshot.evidence[index].clone())
+                        .collect::<Vec<_>>()
                 })
-                .cloned()
-                .collect::<Vec<_>>();
+                .unwrap_or_default();
             append_owned_evidence(snapshot, matching, &conflict.diagnostic_id);
         }
     }
-}
-
-fn append_correlation_evidence(
-    snapshot: &mut GraphSnapshot,
-    correlation: &ProfileCorrelationRecord,
-    diagnostic_id: &str,
-) {
-    let site_ids = correlation
-        .site_ids_by_phase
-        .values()
-        .flatten()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let matching = snapshot
-        .evidence
-        .iter()
-        .filter(|evidence| {
-            evidence.owner_type == "site" && site_ids.contains(evidence.owner_id.as_str())
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    append_owned_evidence(snapshot, matching, diagnostic_id);
 }
 
 fn append_owned_evidence(
@@ -977,16 +1043,30 @@ fn correlation_key(
     kind: &str,
     specifier: &str,
 ) -> String {
-    stable_id_from_value(
-        "profile-correlation",
-        &json!({
-            "schema_version":PROFILE_MATRIX_SCHEMA_VERSION,
-            "effective_profile_id":effective_profile_id,
-            "source":source,
-            "kind":kind,
-            "specifier":specifier,
-        }),
-    )
+    let mut hasher = Sha256::new();
+    {
+        let mut writer = crate::snapshot::Sha256BufferedWriter::new(&mut hasher);
+        writer.write_bytes(b"{\"effective_profile_id\":");
+        writer.write_json_str(effective_profile_id);
+        writer.write_bytes(b",\"kind\":");
+        writer.write_json_str(kind);
+        writer.write_bytes(b",\"schema_version\":");
+        writer.write_json_str(PROFILE_MATRIX_SCHEMA_VERSION);
+        writer.write_bytes(b",\"source\":");
+        writer.write_json_str(source);
+        writer.write_bytes(b",\"specifier\":");
+        writer.write_json_str(specifier);
+        writer.write_bytes(b"}");
+        writer.finish();
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity("profile-correlation:sha256:".len() + 64);
+    out.push_str("profile-correlation:sha256:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 // Keep repeated conditions compact without retaining an unbounded second copy
@@ -1050,10 +1130,11 @@ pub fn correlation_for_edge<'a>(
     edge_id: &str,
 ) -> Option<&'a ProfileCorrelationRecord> {
     matrix.correlations.iter().find(|correlation| {
-        correlation
-            .edge_ids_by_phase
-            .values()
-            .any(|edges| edges.iter().any(|edge| edge == edge_id))
+        correlation.edge_ids_by_phase.values().any(|edges| {
+            edges
+                .binary_search_by(|edge| edge.as_str().cmp(edge_id))
+                .is_ok()
+        })
     })
 }
 
@@ -1062,10 +1143,11 @@ pub fn correlation_for_site<'a>(
     site_id: &str,
 ) -> Option<&'a ProfileCorrelationRecord> {
     matrix.correlations.iter().find(|correlation| {
-        correlation
-            .site_ids_by_phase
-            .values()
-            .any(|sites| sites.iter().any(|site| site == site_id))
+        correlation.site_ids_by_phase.values().any(|sites| {
+            sites
+                .binary_search_by(|site| site.as_str().cmp(site_id))
+                .is_ok()
+        })
     })
 }
 
@@ -1229,5 +1311,32 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("diagnostic:a", 0), ("diagnostic:z", 1)]
         );
+    }
+
+    #[test]
+    fn streaming_correlation_key_matches_canonical_json_reference() {
+        for effective_profile_id in ["profile:a", "profile:\"quoted\"\\雪"] {
+            for specifier in ["", "./dep", "pkg/sub\"path\\雪\nline"] {
+                let expected = depgraph_protocol::stable_id_from_value(
+                    "profile-correlation",
+                    &json!({
+                        "schema_version": PROFILE_MATRIX_SCHEMA_VERSION,
+                        "effective_profile_id": effective_profile_id,
+                        "source": "node:file:src/app.ts",
+                        "kind": "imports",
+                        "specifier": specifier,
+                    }),
+                );
+                assert_eq!(
+                    correlation_key(
+                        effective_profile_id,
+                        "node:file:src/app.ts",
+                        "imports",
+                        specifier,
+                    ),
+                    expected
+                );
+            }
+        }
     }
 }

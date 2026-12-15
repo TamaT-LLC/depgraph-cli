@@ -12,21 +12,24 @@
 //! sibling modules (`runtime`, `cache`, `incremental`, `schema`) call across
 //! the module boundary are `pub(crate)`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use depgraph_protocol::{canonical_json, stable_id_from_value};
+use depgraph_protocol::stable_id_from_value;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Serialize;
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    BuildGraphDelta, COMPLETED_SNAPSHOT_SEAL_VERSION, CompletedSnapshotRecord, GraphSnapshot,
-    LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION, LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2,
-    ProfileMatrixRecord, ProfileRecord, ScanRecord, incremental, load_adapter_logs,
-    load_diagnostics, load_edges, load_evidence, load_file_coverage, load_nodes, load_profiles,
-    load_sites, merge_build_delta, observed_coverage,
+    BuildGraphDelta, COMPLETED_SNAPSHOT_SEAL_VERSION, CompletedSnapshotRecord, CoverageRecord,
+    DiagnosticRecord, EdgeRecord, EvidenceRecord, FileCoverageRecord, GraphSnapshot,
+    LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION, LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2, NodeRecord,
+    ProfileMatrixRecord, ProfileRecord, ScanRecord, SiteRecord,
+    build::union_coverage,
+    incremental, load_adapter_logs, load_diagnostics, load_edges, load_evidence,
+    load_file_coverage, load_nodes, load_profiles, load_sites, merge_build_delta,
+    observed_coverage,
     profile_matrix::{
         is_profile_matrix_diagnostic, refresh_profile_matrix, refresh_profile_matrix_for_identity,
     },
@@ -36,6 +39,125 @@ use crate::{
     },
     runtime, table_exists, table_has_column,
 };
+
+/// Stack-buffered `std::io::Write` adapter that feeds a [`Sha256`] hasher in
+/// 4 KiB chunks without heap allocation.
+pub(crate) struct Sha256BufferedWriter<'a> {
+    hasher: &'a mut Sha256,
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl<'a> Sha256BufferedWriter<'a> {
+    pub(crate) fn new(hasher: &'a mut Sha256) -> Self {
+        Self {
+            hasher,
+            buf: [0; 4096],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+        if self.len + bytes.len() <= self.buf.len() {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            return;
+        }
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        if bytes.len() >= self.buf.len() {
+            self.hasher.update(bytes);
+        } else {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.len = bytes.len();
+        }
+    }
+
+    pub(crate) fn write_json_str(&mut self, value: &str) {
+        serde_json::to_writer(&mut *self, value).expect("JSON string serialization cannot fail");
+    }
+
+    pub(crate) fn write_canonical_json_value(&mut self, value: &Value) {
+        match value {
+            Value::Null => self.write_bytes(b"null"),
+            Value::Bool(true) => self.write_bytes(b"true"),
+            Value::Bool(false) => self.write_bytes(b"false"),
+            Value::Number(number) => {
+                serde_json::to_writer(&mut *self, number)
+                    .expect("JSON number serialization cannot fail");
+            }
+            Value::String(text) => self.write_json_str(text),
+            Value::Array(items) => {
+                self.write_bytes(b"[");
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        self.write_bytes(b",");
+                    }
+                    self.write_canonical_json_value(item);
+                }
+                self.write_bytes(b"]");
+            }
+            Value::Object(map) => {
+                self.write_bytes(b"{");
+                if map.len() <= 1 || map.keys().is_sorted() {
+                    for (index, (key, entry)) in map.iter().enumerate() {
+                        if index > 0 {
+                            self.write_bytes(b",");
+                        }
+                        self.write_json_str(key);
+                        self.write_bytes(b":");
+                        self.write_canonical_json_value(entry);
+                    }
+                } else {
+                    let mut entries = map.iter().collect::<Vec<_>>();
+                    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                    for (index, (key, entry)) in entries.into_iter().enumerate() {
+                        if index > 0 {
+                            self.write_bytes(b",");
+                        }
+                        self.write_json_str(key);
+                        self.write_bytes(b":");
+                        self.write_canonical_json_value(entry);
+                    }
+                }
+                self.write_bytes(b"}");
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+impl std::io::Write for Sha256BufferedWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Sha256BufferedWriter<'_> {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
 
 struct AnalysisLedgerIdentityRow {
     contract_version: String,
@@ -234,86 +356,202 @@ referenced_runtime_sessions(id) AS (
      WHERE session.type='text'
 )";
 
-struct SnapshotSealHasher(Sha256);
+const SEAL_BUFFER_CAPACITY: usize = 64 * 1024;
+const SEAL_TAG_ROW: &[u8] = b"\0\0\0\0\0\0\0\x03row";
+const SEAL_TAG_NULL: &[u8] = b"\0\0\0\0\0\0\0\x04null";
+const SEAL_TAG_INTEGER: &[u8] = b"\0\0\0\0\0\0\0\x07integer";
+const SEAL_TAG_REAL: &[u8] = b"\0\0\0\0\0\0\0\x04real";
+const SEAL_TAG_TEXT: &[u8] = b"\0\0\0\0\0\0\0\x04text";
+const SEAL_TAG_BLOB: &[u8] = b"\0\0\0\0\0\0\0\x04blob";
+
+struct SnapshotSealHasher {
+    hasher: Sha256,
+    buf: Vec<u8>,
+}
 
 impl SnapshotSealHasher {
     fn new(snapshot_id: &str, version: i64) -> Self {
-        let mut hasher = Self(Sha256::new());
+        let mut hasher = Self {
+            hasher: Sha256::new(),
+            buf: Vec::with_capacity(SEAL_BUFFER_CAPACITY),
+        };
         hasher
             .write_bytes(format!("depgraph-completed-snapshot-storage-seal-v{version}").as_bytes());
         hasher.write_bytes(snapshot_id.as_bytes());
         hasher
     }
 
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        self.0.update((bytes.len() as u64).to_be_bytes());
-        self.0.update(bytes);
+    #[inline]
+    fn push_raw(&mut self, bytes: &[u8]) {
+        if self.buf.len() + bytes.len() <= self.buf.capacity() {
+            self.buf.extend_from_slice(bytes);
+            return;
+        }
+        if !self.buf.is_empty() {
+            self.hasher.update(&self.buf);
+            self.buf.clear();
+        }
+        if bytes.len() >= self.buf.capacity() {
+            self.hasher.update(bytes);
+        } else {
+            self.buf.extend_from_slice(bytes);
+        }
     }
 
-    fn write_query(
-        &mut self,
-        connection: &Connection,
-        snapshot_id: &str,
-        closure_cte: &str,
-        domain: &str,
-        suffix: &str,
-    ) -> Result<()> {
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.push_raw(&(bytes.len() as u64).to_be_bytes());
+        self.push_raw(bytes);
+    }
+
+    fn write_empty_domain(&mut self, domain: &str) -> Result<()> {
         crate::profiling::run(&format!("store-snapshot-seal-{domain}"), || {
-            self.write_query_rows(connection, snapshot_id, closure_cte, domain, suffix)
+            self.write_bytes(domain.as_bytes());
+            self.push_raw(&0_u64.to_be_bytes());
+            Ok(())
         })
     }
 
-    fn write_query_rows(
+    fn write_domain_for_keys(
         &mut self,
         connection: &Connection,
-        snapshot_id: &str,
-        closure_cte: &str,
         domain: &str,
-        suffix: &str,
+        sql: &str,
+        keys: &[String],
     ) -> Result<()> {
-        self.write_bytes(domain.as_bytes());
-        let sql = format!("{closure_cte}{suffix}");
-        let mut statement = connection.prepare(&sql)?;
-        let column_count = statement.column_count();
-        let mut rows = statement.query([snapshot_id])?;
-        let mut row_count = 0_u64;
-        while let Some(row) = rows.next()? {
-            row_count += 1;
-            self.write_bytes(b"row");
-            self.0.update((column_count as u64).to_be_bytes());
-            for index in 0..column_count {
-                match row.get_ref(index)? {
-                    rusqlite::types::ValueRef::Null => self.write_bytes(b"null"),
-                    rusqlite::types::ValueRef::Integer(value) => {
-                        self.write_bytes(b"integer");
-                        self.0.update(value.to_be_bytes());
-                    }
-                    rusqlite::types::ValueRef::Real(value) => {
-                        self.write_bytes(b"real");
-                        self.0.update(value.to_bits().to_be_bytes());
-                    }
-                    rusqlite::types::ValueRef::Text(value) => {
-                        self.write_bytes(b"text");
-                        self.write_bytes(value);
-                    }
-                    rusqlite::types::ValueRef::Blob(value) => {
-                        self.write_bytes(b"blob");
-                        self.write_bytes(value);
+        crate::profiling::run(&format!("store-snapshot-seal-{domain}"), || {
+            self.write_bytes(domain.as_bytes());
+            if keys.is_empty() {
+                self.push_raw(&0_u64.to_be_bytes());
+                return Ok(());
+            }
+            let mut statement = connection.prepare_cached(sql)?;
+            let column_count = statement.column_count();
+            let column_count_be = (column_count as u64).to_be_bytes();
+            let mut row_count = 0_u64;
+            for key in keys {
+                let mut rows = statement.query([key.as_str()])?;
+                while let Some(row) = rows.next()? {
+                    row_count += 1;
+                    self.push_raw(SEAL_TAG_ROW);
+                    self.push_raw(&column_count_be);
+                    for index in 0..column_count {
+                        match row.get_ref(index)? {
+                            rusqlite::types::ValueRef::Null => self.push_raw(SEAL_TAG_NULL),
+                            rusqlite::types::ValueRef::Integer(value) => {
+                                self.push_raw(SEAL_TAG_INTEGER);
+                                self.push_raw(&value.to_be_bytes());
+                            }
+                            rusqlite::types::ValueRef::Real(value) => {
+                                self.push_raw(SEAL_TAG_REAL);
+                                self.push_raw(&value.to_bits().to_be_bytes());
+                            }
+                            rusqlite::types::ValueRef::Text(value) => {
+                                self.push_raw(SEAL_TAG_TEXT);
+                                self.write_bytes(value);
+                            }
+                            rusqlite::types::ValueRef::Blob(value) => {
+                                self.push_raw(SEAL_TAG_BLOB);
+                                self.write_bytes(value);
+                            }
+                        }
                     }
                 }
             }
-        }
-        self.0.update(row_count.to_be_bytes());
-        Ok(())
+            self.push_raw(&row_count.to_be_bytes());
+            Ok(())
+        })
     }
 
-    fn finish(self) -> String {
-        self.0
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+    fn finish(mut self) -> String {
+        if !self.buf.is_empty() {
+            self.hasher.update(&self.buf);
+            self.buf.clear();
+        }
+        let digest = self.hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
     }
+}
+
+struct ResolvedSealClosure {
+    snapshot_ids: Vec<String>,
+    scan_ids: Vec<String>,
+    build_attempt_ids: Vec<String>,
+    runtime_session_ids: Vec<String>,
+}
+
+fn resolve_seal_closure(
+    connection: &Connection,
+    snapshot_id: &str,
+    closure_cte: &str,
+) -> Result<ResolvedSealClosure> {
+    let closure_sql = format!(
+        "{closure_cte}
+         SELECT snapshot.id, snapshot.scan_id, snapshot.build_attempt_id,
+                snapshot.runtime_session_set_json
+           FROM completed_snapshots AS snapshot
+           JOIN snapshot_closure AS closure ON closure.id=snapshot.id
+          ORDER BY snapshot.id COLLATE BINARY"
+    );
+    let mut statement = connection.prepare_cached(&closure_sql)?;
+    let mut snapshot_ids = Vec::new();
+    let mut scan_ids = BTreeSet::new();
+    let mut build_attempt_ids = BTreeSet::new();
+    let mut has_nonempty_runtime_json = false;
+    let mut rows = statement.query([snapshot_id])?;
+    while let Some(row) = rows.next()? {
+        snapshot_ids.push(row.get::<_, String>(0)?);
+        scan_ids.insert(row.get::<_, String>(1)?);
+        if let Some(attempt_id) = row.get::<_, Option<String>>(2)? {
+            build_attempt_ids.insert(attempt_id);
+        }
+        if !has_nonempty_runtime_json
+            && !matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Text(b"[]"))
+        {
+            has_nonempty_runtime_json = true;
+        }
+    }
+    drop(rows);
+    drop(statement);
+
+    let runtime_session_ids = if has_nonempty_runtime_json {
+        let runtime_sql = format!(
+            "{closure_cte}{SNAPSHOT_SEAL_RUNTIME_CTES}
+             SELECT id FROM referenced_runtime_sessions ORDER BY id COLLATE BINARY"
+        );
+        let mut runtime_stmt = connection.prepare_cached(&runtime_sql)?;
+        runtime_stmt
+            .query_map([snapshot_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+
+    Ok(ResolvedSealClosure {
+        snapshot_ids,
+        scan_ids: scan_ids.into_iter().collect(),
+        build_attempt_ids: build_attempt_ids.into_iter().collect(),
+        runtime_session_ids,
+    })
+}
+
+fn closure_has_analysis_metadata(connection: &Connection, scan_ids: &[String]) -> Result<bool> {
+    if scan_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut statement = connection
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM analysis_scan_metadata WHERE scan_id=?1)")?;
+    for scan_id in scan_ids {
+        if statement.query_row([scan_id.as_str()], |row| row.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn completed_snapshot_storage_seal_with_version(
@@ -327,223 +565,157 @@ pub(crate) fn completed_snapshot_storage_seal_with_version(
     } else {
         SNAPSHOT_SEAL_CLOSURE_CTE_LEGACY
     };
+    let closure = resolve_seal_closure(connection, snapshot_id, closure_cte)?;
     let mut hasher = SnapshotSealHasher::new(snapshot_id, version);
-    let scan_suffix = if include_health_provenance {
-        "
-SELECT scan.id, scan.root, scan.status, scan.strict, scan.started_at,
-       scan.completed_at, scan.project_code_executed, scan.protocol_version,
-       scan.error, scan.parent_snapshot_id, scan.source_revision,
-       scan.mutation_count, scan.health_policy_config_digest,
-       scan.health_analyzer_version, scan.health_finding_contract_version
-  FROM scans AS scan
- WHERE scan.id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY scan.id COLLATE BINARY"
+
+    hasher.write_domain_for_keys(
+        connection,
+        "completed_snapshots",
+        "SELECT snapshot.id, snapshot.source_kind, snapshot.source_attempt_id,
+                snapshot.scan_id, snapshot.build_attempt_id, snapshot.runtime_import_id,
+                snapshot.runtime_session_set_json, snapshot.parent_snapshot_id,
+                snapshot.source_revision, snapshot.profile_set_json, snapshot.status,
+                snapshot.created_at
+           FROM completed_snapshots AS snapshot
+          WHERE snapshot.id=?1",
+        &closure.snapshot_ids,
+    )?;
+
+    let scan_sql = if include_health_provenance {
+        "SELECT scan.id, scan.root, scan.status, scan.strict, scan.started_at,
+                scan.completed_at, scan.project_code_executed, scan.protocol_version,
+                scan.error, scan.parent_snapshot_id, scan.source_revision,
+                scan.mutation_count, scan.health_policy_config_digest,
+                scan.health_analyzer_version, scan.health_finding_contract_version
+           FROM scans AS scan
+          WHERE scan.id=?1"
     } else {
-        "
-SELECT scan.id, scan.root, scan.status, scan.strict, scan.started_at,
-       scan.completed_at, scan.project_code_executed, scan.protocol_version,
-       scan.error, scan.parent_snapshot_id, scan.source_revision,
-       scan.mutation_count
-  FROM scans AS scan
- WHERE scan.id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY scan.id COLLATE BINARY"
+        "SELECT scan.id, scan.root, scan.status, scan.strict, scan.started_at,
+                scan.completed_at, scan.project_code_executed, scan.protocol_version,
+                scan.error, scan.parent_snapshot_id, scan.source_revision,
+                scan.mutation_count
+           FROM scans AS scan
+          WHERE scan.id=?1"
     };
-    for (domain, suffix) in [
-        (
-            "completed_snapshots",
-            "
-SELECT snapshot.id, snapshot.source_kind, snapshot.source_attempt_id,
-       snapshot.scan_id, snapshot.build_attempt_id, snapshot.runtime_import_id,
-       snapshot.runtime_session_set_json, snapshot.parent_snapshot_id,
-       snapshot.source_revision, snapshot.profile_set_json, snapshot.status,
-       snapshot.created_at
-  FROM completed_snapshots AS snapshot
-  JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- ORDER BY snapshot.id COLLATE BINARY",
-        ),
-        ("scans", scan_suffix),
+
+    for (domain, sql) in [
+        ("scans", scan_sql),
         (
             "profiles",
-            "
-SELECT profile.scan_id, profile.id, profile.json
-  FROM profiles AS profile
- WHERE profile.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY profile.scan_id COLLATE BINARY, profile.id COLLATE BINARY",
+            "SELECT profile.scan_id, profile.id, profile.json
+               FROM profiles AS profile
+              WHERE profile.scan_id=?1
+              ORDER BY profile.id COLLATE BINARY",
         ),
         (
             "profile_coverage",
-            "
-SELECT coverage.scan_id, coverage.profile_id, coverage.json
-  FROM profile_coverage AS coverage
- WHERE coverage.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY coverage.scan_id COLLATE BINARY, coverage.profile_id COLLATE BINARY",
+            "SELECT coverage.scan_id, coverage.profile_id, coverage.json
+               FROM profile_coverage AS coverage
+              WHERE coverage.scan_id=?1
+              ORDER BY coverage.profile_id COLLATE BINARY",
         ),
         (
             "nodes",
-            "
-SELECT node.scan_id, node.id, node.kind, node.locator, node.display_name,
-       node.properties_json, node.raw_json
-  FROM nodes AS node
- WHERE node.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY node.scan_id COLLATE BINARY, node.id COLLATE BINARY",
+            "SELECT node.scan_id, node.id, node.kind, node.locator, node.display_name,
+                    node.properties_json, node.raw_json
+               FROM nodes AS node
+              WHERE node.scan_id=?1
+              ORDER BY node.id COLLATE BINARY",
         ),
         (
             "sites",
-            "
-SELECT site.scan_id, site.id, site.source, site.kind, site.specifier,
-       site.profile_id, site.resolution_status, site.precision,
-       site.condition_json, site.target_ids_json, site.reason, site.raw_json
-  FROM sites AS site
- WHERE site.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY site.scan_id COLLATE BINARY, site.id COLLATE BINARY",
+            "SELECT site.scan_id, site.id, site.source, site.kind, site.specifier,
+                    site.profile_id, site.resolution_status, site.precision,
+                    site.condition_json, site.target_ids_json, site.reason, site.raw_json
+               FROM sites AS site
+              WHERE site.scan_id=?1
+              ORDER BY site.id COLLATE BINARY",
         ),
         (
             "edges",
-            "
-SELECT edge.scan_id, edge.id, edge.site_id, edge.source, edge.target,
-       edge.kind, edge.phase, edge.environment, edge.profile_id,
-       edge.resolution_status, edge.precision, edge.condition_json,
-       edge.generated, edge.raw_json
-  FROM edges AS edge
- WHERE edge.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY edge.scan_id COLLATE BINARY, edge.id COLLATE BINARY",
+            "SELECT edge.scan_id, edge.id, edge.site_id, edge.source, edge.target,
+                    edge.kind, edge.phase, edge.environment, edge.profile_id,
+                    edge.resolution_status, edge.precision, edge.condition_json,
+                    edge.generated, edge.raw_json
+               FROM edges AS edge
+              WHERE edge.scan_id=?1
+              ORDER BY edge.id COLLATE BINARY",
         ),
         (
             "evidence",
-            "
-SELECT evidence.scan_id, evidence.owner_type, evidence.owner_id,
-       evidence.ordinal, evidence.kind, evidence.extractor,
-       evidence.extractor_version, evidence.path, evidence.start_line,
-       evidence.start_column, evidence.end_line, evidence.end_column,
-       evidence.raw_json
-  FROM evidence
- WHERE evidence.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY evidence.scan_id COLLATE BINARY, evidence.owner_type COLLATE BINARY,
-          evidence.owner_id COLLATE BINARY, evidence.ordinal",
+            "SELECT evidence.scan_id, evidence.owner_type, evidence.owner_id,
+                    evidence.ordinal, evidence.kind, evidence.extractor,
+                    evidence.extractor_version, evidence.path, evidence.start_line,
+                    evidence.start_column, evidence.end_line, evidence.end_column,
+                    evidence.raw_json
+               FROM evidence
+              WHERE evidence.scan_id=?1
+              ORDER BY evidence.owner_type COLLATE BINARY,
+                       evidence.owner_id COLLATE BINARY, evidence.ordinal",
         ),
         (
             "diagnostics",
-            "
-SELECT diagnostic.scan_id, diagnostic.ordinal, diagnostic.id,
-       diagnostic.severity, diagnostic.code, diagnostic.message,
-       diagnostic.path, diagnostic.adapter, diagnostic.raw_json
-  FROM diagnostics AS diagnostic
- WHERE diagnostic.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY diagnostic.scan_id COLLATE BINARY, diagnostic.ordinal,
-          diagnostic.id COLLATE BINARY",
+            "SELECT diagnostic.scan_id, diagnostic.ordinal, diagnostic.id,
+                    diagnostic.severity, diagnostic.code, diagnostic.message,
+                    diagnostic.path, diagnostic.adapter, diagnostic.raw_json
+               FROM diagnostics AS diagnostic
+              WHERE diagnostic.scan_id=?1
+              ORDER BY diagnostic.ordinal, diagnostic.id COLLATE BINARY",
         ),
         (
             "file_coverage",
-            "
-SELECT coverage.scan_id, coverage.adapter, coverage.path,
-       coverage.discovered_sites, coverage.emitted_sites,
-       coverage.skipped_sites, coverage.skipped, coverage.reason
-  FROM file_coverage AS coverage
- WHERE coverage.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY coverage.scan_id COLLATE BINARY, coverage.adapter COLLATE BINARY,
-          coverage.path COLLATE BINARY",
+            "SELECT coverage.scan_id, coverage.adapter, coverage.path,
+                    coverage.discovered_sites, coverage.emitted_sites,
+                    coverage.skipped_sites, coverage.skipped, coverage.reason
+               FROM file_coverage AS coverage
+              WHERE coverage.scan_id=?1
+              ORDER BY coverage.adapter COLLATE BINARY, coverage.path COLLATE BINARY",
         ),
         (
             "coverage",
-            "
-SELECT coverage.scan_id, coverage.json
-  FROM coverage
- WHERE coverage.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY coverage.scan_id COLLATE BINARY",
+            "SELECT coverage.scan_id, coverage.json
+               FROM coverage
+              WHERE coverage.scan_id=?1",
         ),
         (
             "adapter_logs",
-            "
-SELECT log.scan_id, log.adapter, log.stderr, log.truncated
-  FROM adapter_logs AS log
- WHERE log.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY log.scan_id COLLATE BINARY, log.adapter COLLATE BINARY",
+            "SELECT log.scan_id, log.adapter, log.stderr, log.truncated
+               FROM adapter_logs AS log
+              WHERE log.scan_id=?1
+              ORDER BY log.adapter COLLATE BINARY",
         ),
         (
             "incremental_deltas",
-            "
-SELECT delta.scan_id, delta.delta_id, delta.adapter,
-       delta.base_snapshot_id, delta.base_graph_digest,
-       delta.result_graph_digest, delta.scope_json, delta.events_json,
-       delta.mutation_count, delta.status, delta.prospective_snapshot_id,
-       delta.staged_at, delta.completed_at, delta.error
-  FROM incremental_deltas AS delta
- WHERE delta.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY delta.scan_id COLLATE BINARY, delta.delta_id COLLATE BINARY",
-        ),
-        (
-            "build_attempts",
-            "
-SELECT attempt.id, attempt.base_scan_id, attempt.base_snapshot_id,
-       attempt.audit_run_id, attempt.status, attempt.observer,
-       attempt.observer_version, attempt.profile_id,
-       attempt.command_plan_digest, attempt.toolchain_executable_digest,
-       attempt.environment_key_set_digest, attempt.validated_output_digest,
-       attempt.started_at, attempt.completed_at, attempt.error,
-       attempt.delta_json
-  FROM build_attempts AS attempt
- WHERE attempt.id IN (
-       SELECT snapshot.build_attempt_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
-        WHERE snapshot.build_attempt_id IS NOT NULL
- )
- ORDER BY attempt.id COLLATE BINARY",
+            "SELECT delta.scan_id, delta.delta_id, delta.adapter,
+                    delta.base_snapshot_id, delta.base_graph_digest,
+                    delta.result_graph_digest, delta.scope_json, delta.events_json,
+                    delta.mutation_count, delta.status, delta.prospective_snapshot_id,
+                    delta.staged_at, delta.completed_at, delta.error
+               FROM incremental_deltas AS delta
+              WHERE delta.scan_id=?1
+              ORDER BY delta.delta_id COLLATE BINARY",
         ),
     ] {
-        hasher.write_query(connection, snapshot_id, closure_cte, domain, suffix)?;
+        hasher.write_domain_for_keys(connection, domain, sql, &closure.scan_ids)?;
+    }
+
+    if closure.build_attempt_ids.is_empty() {
+        hasher.write_empty_domain("build_attempts")?;
+    } else {
+        hasher.write_domain_for_keys(
+            connection,
+            "build_attempts",
+            "SELECT attempt.id, attempt.base_scan_id, attempt.base_snapshot_id,
+                    attempt.audit_run_id, attempt.status, attempt.observer,
+                    attempt.observer_version, attempt.profile_id,
+                    attempt.command_plan_digest, attempt.toolchain_executable_digest,
+                    attempt.environment_key_set_digest, attempt.validated_output_digest,
+                    attempt.started_at, attempt.completed_at, attempt.error,
+                    attempt.delta_json
+               FROM build_attempts AS attempt
+              WHERE attempt.id=?1",
+            &closure.build_attempt_ids,
+        )?;
     }
 
     // Analysis-unit evidence was added after the original v2 seal.  Include
@@ -552,129 +724,105 @@ SELECT attempt.id, attempt.base_scan_id, attempt.base_snapshot_id,
     // completed scan records its unit status before promotion, making the
     // partial/completeness proof part of the immutable snapshot seal.
     if table_exists(connection, "analysis_scan_metadata")?
-        && connection.query_row(
-            &format!(
-                "{closure_cte}
-SELECT EXISTS(
-                    SELECT 1 FROM analysis_scan_metadata AS metadata
-                     WHERE metadata.scan_id IN (
-                         SELECT snapshot.scan_id
-                           FROM completed_snapshots AS snapshot
-                           JOIN snapshot_closure AS closure ON closure.id=snapshot.id
-                     )
-                )",
-            ),
-            [snapshot_id],
-            |row| row.get::<_, bool>(0),
-        )?
+        && closure_has_analysis_metadata(connection, &closure.scan_ids)?
     {
-        hasher.write_query(
+        hasher.write_domain_for_keys(
             connection,
-            snapshot_id,
-            closure_cte,
             "analysis_scan_metadata",
-            "
-SELECT metadata.scan_id, metadata.contract_version, metadata.plan_id,
-       metadata.input_digest, metadata.created_at
-  FROM analysis_scan_metadata AS metadata
- WHERE metadata.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY metadata.scan_id COLLATE BINARY",
+            "SELECT metadata.scan_id, metadata.contract_version, metadata.plan_id,
+                    metadata.input_digest, metadata.created_at
+               FROM analysis_scan_metadata AS metadata
+              WHERE metadata.scan_id=?1",
+            &closure.scan_ids,
         )?;
-        hasher.write_query(
+        hasher.write_domain_for_keys(
             connection,
-            snapshot_id,
-            closure_cte,
             "analysis_unit_ledger",
-            "
-SELECT ledger.scan_id, ledger.contract_version, ledger.unit_id,
-       ledger.adapter, ledger.unit_root, ledger.stage, ledger.chunk_id,
-       ledger.chunk_index, ledger.chunk_count, ledger.status, ledger.reused,
-       ledger.source_paths_json, ledger.context_paths_json,
-       ledger.auxiliary_paths_json, ledger.context_fingerprint,
-       ledger.input_fingerprint, ledger.dependency_ids_json,
-       ledger.unknown_dependencies, ledger.error
-  FROM analysis_unit_ledger AS ledger
- WHERE ledger.scan_id IN (
-       SELECT snapshot.scan_id
-         FROM completed_snapshots AS snapshot
-         JOIN snapshot_closure AS closure ON closure.id=snapshot.id
- )
- ORDER BY ledger.scan_id COLLATE BINARY, ledger.unit_id COLLATE BINARY,
-          ledger.unit_root COLLATE BINARY, ledger.stage COLLATE BINARY,
-          ledger.chunk_index, ledger.chunk_id COLLATE BINARY",
+            "SELECT ledger.scan_id, ledger.contract_version, ledger.unit_id,
+                    ledger.adapter, ledger.unit_root, ledger.stage, ledger.chunk_id,
+                    ledger.chunk_index, ledger.chunk_count, ledger.status, ledger.reused,
+                    ledger.source_paths_json, ledger.context_paths_json,
+                    ledger.auxiliary_paths_json, ledger.context_fingerprint,
+                    ledger.input_fingerprint, ledger.dependency_ids_json,
+                    ledger.unknown_dependencies, ledger.error
+               FROM analysis_unit_ledger AS ledger
+              WHERE ledger.scan_id=?1
+              ORDER BY ledger.unit_id COLLATE BINARY, ledger.unit_root COLLATE BINARY,
+                       ledger.stage COLLATE BINARY, ledger.chunk_index,
+                       ledger.chunk_id COLLATE BINARY",
+            &closure.scan_ids,
         )?;
     }
 
-    for (domain, suffix) in [
-        (
+    if closure.runtime_session_ids.is_empty() {
+        for domain in [
             "runtime_sessions",
-            "
-SELECT session.id, session.base_snapshot_id, session.source_session_id,
-       session.schema_version, session.status, session.trace_digest,
-       session.profile_id, session.parent_profile_id, session.profile_status,
-       session.profile_reason, session.profile_json, session.environment_json,
-       session.redaction_json, session.started_at, session.ended_at,
-       session.first_observed_at, session.last_observed_at,
-       session.event_count, session.observation_count,
-       session.resolved_targets, session.external_targets,
-       session.unresolved_targets, session.redacted_values,
-       session.coverage_json, session.created_at
-  FROM runtime_sessions AS session
-  JOIN referenced_runtime_sessions AS referenced ON referenced.id=session.id
- ORDER BY session.id COLLATE BINARY",
-        ),
-        (
             "runtime_nodes",
-            "
-SELECT node.session_id, node.id, node.raw_json
-  FROM runtime_nodes AS node
-  JOIN referenced_runtime_sessions AS referenced ON referenced.id=node.session_id
- ORDER BY node.session_id COLLATE BINARY, node.id COLLATE BINARY",
-        ),
-        (
             "runtime_sites",
-            "
-SELECT site.session_id, site.id, site.raw_json
-  FROM runtime_sites AS site
-  JOIN referenced_runtime_sessions AS referenced ON referenced.id=site.session_id
- ORDER BY site.session_id COLLATE BINARY, site.id COLLATE BINARY",
-        ),
-        (
             "runtime_edges",
-            "
-SELECT edge.session_id, edge.id, edge.raw_json
-  FROM runtime_edges AS edge
-  JOIN referenced_runtime_sessions AS referenced ON referenced.id=edge.session_id
- ORDER BY edge.session_id COLLATE BINARY, edge.id COLLATE BINARY",
-        ),
-        (
             "runtime_evidence",
-            "
-SELECT evidence.session_id, evidence.owner_type, evidence.owner_id,
-       evidence.ordinal, evidence.raw_json
-  FROM runtime_evidence AS evidence
-  JOIN referenced_runtime_sessions AS referenced ON referenced.id=evidence.session_id
- ORDER BY evidence.session_id COLLATE BINARY,
-          evidence.owner_type COLLATE BINARY, evidence.owner_id COLLATE BINARY,
-          evidence.ordinal",
-        ),
-        (
             "runtime_diagnostics",
-            "
-SELECT diagnostic.session_id, diagnostic.ordinal, diagnostic.id,
-       diagnostic.raw_json
-  FROM runtime_diagnostics AS diagnostic
-  JOIN referenced_runtime_sessions AS referenced ON referenced.id=diagnostic.session_id
- ORDER BY diagnostic.session_id COLLATE BINARY, diagnostic.ordinal,
-          diagnostic.id COLLATE BINARY",
-        ),
-    ] {
-        let suffix = format!("{SNAPSHOT_SEAL_RUNTIME_CTES}{suffix}");
-        hasher.write_query(connection, snapshot_id, closure_cte, domain, &suffix)?;
+        ] {
+            hasher.write_empty_domain(domain)?;
+        }
+    } else {
+        for (domain, sql) in [
+            (
+                "runtime_sessions",
+                "SELECT session.id, session.base_snapshot_id, session.source_session_id,
+                        session.schema_version, session.status, session.trace_digest,
+                        session.profile_id, session.parent_profile_id, session.profile_status,
+                        session.profile_reason, session.profile_json, session.environment_json,
+                        session.redaction_json, session.started_at, session.ended_at,
+                        session.first_observed_at, session.last_observed_at,
+                        session.event_count, session.observation_count,
+                        session.resolved_targets, session.external_targets,
+                        session.unresolved_targets, session.redacted_values,
+                        session.coverage_json, session.created_at
+                   FROM runtime_sessions AS session
+                  WHERE session.id=?1",
+            ),
+            (
+                "runtime_nodes",
+                "SELECT node.session_id, node.id, node.raw_json
+                   FROM runtime_nodes AS node
+                  WHERE node.session_id=?1
+                  ORDER BY node.id COLLATE BINARY",
+            ),
+            (
+                "runtime_sites",
+                "SELECT site.session_id, site.id, site.raw_json
+                   FROM runtime_sites AS site
+                  WHERE site.session_id=?1
+                  ORDER BY site.id COLLATE BINARY",
+            ),
+            (
+                "runtime_edges",
+                "SELECT edge.session_id, edge.id, edge.raw_json
+                   FROM runtime_edges AS edge
+                  WHERE edge.session_id=?1
+                  ORDER BY edge.id COLLATE BINARY",
+            ),
+            (
+                "runtime_evidence",
+                "SELECT evidence.session_id, evidence.owner_type, evidence.owner_id,
+                        evidence.ordinal, evidence.raw_json
+                   FROM runtime_evidence AS evidence
+                  WHERE evidence.session_id=?1
+                  ORDER BY evidence.owner_type COLLATE BINARY,
+                           evidence.owner_id COLLATE BINARY, evidence.ordinal",
+            ),
+            (
+                "runtime_diagnostics",
+                "SELECT diagnostic.session_id, diagnostic.ordinal, diagnostic.id,
+                        diagnostic.raw_json
+                   FROM runtime_diagnostics AS diagnostic
+                  WHERE diagnostic.session_id=?1
+                  ORDER BY diagnostic.ordinal, diagnostic.id COLLATE BINARY",
+            ),
+        ] {
+            hasher.write_domain_for_keys(connection, domain, sql, &closure.runtime_session_ids)?;
+        }
     }
     Ok(hasher.finish())
 }
@@ -830,7 +978,7 @@ pub(crate) fn verify_completed_snapshot_seal(
     })
 }
 
-fn completed_snapshot_seal_table_exists(connection: &Connection) -> Result<bool> {
+pub(crate) fn completed_snapshot_seal_table_exists(connection: &Connection) -> Result<bool> {
     Ok(connection
         .query_row(
             "SELECT 1 FROM sqlite_master
@@ -1174,6 +1322,251 @@ pub(crate) fn load_completed_snapshot_from_connection(
     }
 
     load_inner(connection, snapshot_id, &mut BTreeSet::new())
+}
+
+#[derive(Deserialize)]
+struct CoverageIdOnly {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct CoverageSiteStatusOnly {
+    id: String,
+    resolution_status: String,
+}
+
+#[derive(Deserialize)]
+struct BuildDeltaCoverageOnly {
+    profiles: Vec<CoverageIdOnly>,
+    #[serde(default)]
+    sites: Vec<CoverageSiteStatusOnly>,
+    coverage: CoverageRecord,
+}
+
+struct SnapshotCoverageState {
+    base_scan_id: String,
+    base_site_counts: (u64, u64, u64, u64, u64),
+    coverage: CoverageRecord,
+    profile_ids: BTreeSet<String>,
+    overlay_sites: BTreeMap<String, String>,
+}
+
+/// Compute a completed snapshot's [`CoverageRecord`] from metadata and SQL
+/// aggregates without materializing nodes, sites, edges, evidence, or the
+/// profile matrix. Matches `load_completed_snapshot_from_connection().coverage`
+/// across plain scans, semantic no-op overlays, build overlays, and runtime
+/// overlays.
+pub(crate) fn load_completed_snapshot_coverage(
+    connection: &Connection,
+    snapshot_id: &str,
+) -> Result<CoverageRecord> {
+    fn load_base_scan_coverage_state(
+        connection: &Connection,
+        scan_id: &str,
+    ) -> Result<SnapshotCoverageState> {
+        let coverage = load_staging_coverage(connection, scan_id)?;
+        let base_site_counts = (
+            coverage.dependency_sites,
+            coverage.resolved,
+            coverage.candidates,
+            coverage.external,
+            coverage.unresolved,
+        );
+        let mut statement =
+            connection.prepare_cached("SELECT id FROM profiles WHERE scan_id=?1 ORDER BY id")?;
+        let profile_ids = statement
+            .query_map([scan_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        Ok(SnapshotCoverageState {
+            base_scan_id: scan_id.to_owned(),
+            base_site_counts,
+            coverage,
+            profile_ids,
+            overlay_sites: BTreeMap::new(),
+        })
+    }
+
+    fn load_effective_scan_coverage_state(
+        connection: &Connection,
+        scan_id: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> Result<SnapshotCoverageState> {
+        if !incremental::scan_is_semantic_noop_overlay(connection, scan_id)? {
+            return load_base_scan_coverage_state(connection, scan_id);
+        }
+        let parent_snapshot_id = connection
+            .query_row(
+                "SELECT parent_snapshot_id FROM scans WHERE id=?1",
+                [scan_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .with_context(|| format!("scan {scan_id} was not found"))?
+            .context("semantic no-op overlay has no parent completed snapshot")?;
+        load_inner(connection, &parent_snapshot_id, visited)
+    }
+
+    fn load_inner(
+        connection: &Connection,
+        snapshot_id: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> Result<SnapshotCoverageState> {
+        if !visited.insert(snapshot_id.to_owned()) {
+            bail!("completed snapshot parent cycle detected while loading snapshot");
+        }
+        let record = load_completed_snapshot_record(connection, snapshot_id)?
+            .with_context(|| format!("completed snapshot {snapshot_id} was not found"))?;
+        let semantic_noop = record.build_attempt_id.is_none()
+            && record.runtime_session_ids.is_empty()
+            && incremental::scan_is_semantic_noop_overlay(connection, &record.scan_id)?;
+        if semantic_noop {
+            let scan_parent_snapshot_id = connection
+                .query_row(
+                    "SELECT parent_snapshot_id FROM scans WHERE id=?1",
+                    [&record.scan_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .with_context(|| format!("scan {} was not found", record.scan_id))?;
+            if record.parent_snapshot_id != scan_parent_snapshot_id {
+                bail!("completed snapshot parent differs from its semantic overlay scan parent");
+            }
+            let parent_id = record
+                .parent_snapshot_id
+                .as_deref()
+                .context("semantic no-op overlay has no parent completed snapshot")?;
+            return load_inner(connection, parent_id, visited);
+        }
+
+        let layered = matches!(record.source_kind.as_str(), "build" | "runtime");
+        let parent_record = if layered {
+            record
+                .parent_snapshot_id
+                .as_deref()
+                .map(|parent_id| {
+                    load_completed_snapshot_record(connection, parent_id)?.with_context(|| {
+                        format!("parent completed snapshot {parent_id} was not found")
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let mut state = if layered {
+            if let Some(parent_id) = record.parent_snapshot_id.as_deref() {
+                load_inner(connection, parent_id, visited)?
+            } else {
+                load_effective_scan_coverage_state(connection, &record.scan_id, visited)?
+            }
+        } else {
+            load_effective_scan_coverage_state(connection, &record.scan_id, visited)?
+        };
+
+        if let Some(attempt_id) = &record.build_attempt_id
+            && parent_record
+                .as_ref()
+                .and_then(|parent| parent.build_attempt_id.as_deref())
+                != Some(attempt_id.as_str())
+        {
+            let raw = connection
+                .query_row(
+                    "SELECT delta_json FROM build_attempts
+                      WHERE id=?1 AND base_scan_id=?2 AND status='completed'",
+                    params![attempt_id, record.scan_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .with_context(|| {
+                    format!("snapshot {snapshot_id} build attempt {attempt_id} has no delta")
+                })?;
+            let delta: BuildDeltaCoverageOnly = serde_json::from_str(&raw)?;
+            for profile in delta.profiles {
+                state.profile_ids.insert(profile.id);
+            }
+            for site in delta.sites {
+                state.overlay_sites.insert(site.id, site.resolution_status);
+            }
+            union_coverage(&mut state.coverage, &delta.coverage);
+            state.coverage.profiles = state.profile_ids.len() as u64;
+        }
+
+        let parent_runtime_ids = parent_record
+            .as_ref()
+            .map(|parent| parent.runtime_session_ids.as_slice())
+            .unwrap_or(&[]);
+        let new_runtime_ids = record
+            .runtime_session_ids
+            .iter()
+            .filter(|id| !parent_runtime_ids.contains(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !new_runtime_ids.is_empty() {
+            let canonical = new_runtime_ids
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if canonical != new_runtime_ids {
+                bail!("completed snapshot runtime session set is not canonical");
+            }
+            let mut session_stmt = connection.prepare_cached(
+                "SELECT profile_json, coverage_json FROM runtime_sessions WHERE id=?1",
+            )?;
+            let mut site_stmt = connection.prepare_cached(
+                "SELECT raw_json FROM runtime_sites WHERE session_id=?1 ORDER BY id",
+            )?;
+            for session_id in &new_runtime_ids {
+                let (profile_json, coverage_json): (String, String) = session_stmt
+                    .query_row([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?
+                    .with_context(|| format!("runtime session {session_id} was not found"))?;
+                let profile: CoverageIdOnly = serde_json::from_str(&profile_json)?;
+                let session_coverage: CoverageRecord = serde_json::from_str(&coverage_json)?;
+                state.profile_ids.insert(profile.id);
+                runtime::union_runtime_coverage_metadata(&mut state.coverage, &session_coverage);
+                let mut rows = site_stmt.query([session_id])?;
+                while let Some(row) = rows.next()? {
+                    let raw = row.get_ref(0)?.as_str()?;
+                    let site: CoverageSiteStatusOnly = serde_json::from_str(raw)?;
+                    state
+                        .overlay_sites
+                        .entry(site.id)
+                        .or_insert(site.resolution_status);
+                }
+            }
+            // Recompute deduplicated site counts matching merge_runtime_sessions:
+            // base scan sites + any distinct overlay site not already present in base.
+            let (mut total, mut resolved, mut candidates, mut external, mut unresolved) =
+                state.base_site_counts;
+            let mut base_exists_stmt = connection
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM sites WHERE scan_id=?1 AND id=?2)")?;
+            for (site_id, status) in &state.overlay_sites {
+                let in_base: bool = base_exists_stmt
+                    .query_row(params![state.base_scan_id, site_id], |row| row.get(0))?;
+                if !in_base {
+                    total += 1;
+                    match status.as_str() {
+                        "resolved" => resolved += 1,
+                        "candidates" => candidates += 1,
+                        "external" => external += 1,
+                        "unresolved" => unresolved += 1,
+                        _ => {}
+                    }
+                }
+            }
+            state.coverage.profiles = state.profile_ids.len() as u64;
+            state.coverage.dependency_sites = total;
+            state.coverage.resolved = resolved;
+            state.coverage.candidates = candidates;
+            state.coverage.external = external;
+            state.coverage.unresolved = unresolved;
+        }
+        Ok(state)
+    }
+
+    Ok(load_inner(connection, snapshot_id, &mut BTreeSet::new())?.coverage)
 }
 
 pub(crate) fn load_completed_snapshot_profiles_from_connection(
@@ -1572,79 +1965,372 @@ fn hash_snapshot_identity_with(
     runtime_session_ids: &[String],
     parent_snapshot_id: Option<&str>,
     source_revision: Option<&str>,
-    mut write_array: impl FnMut(&mut Sha256, IdentityArray) -> Result<()>,
+    mut write_array: impl FnMut(&mut Sha256BufferedWriter<'_>, IdentityArray) -> Result<()>,
 ) -> Result<String> {
     #[cfg(test)]
     identity_tests::observe_work(1);
     let mut hash = Sha256::new();
-    hash.update(b"{");
-    if let Some(digest) = analysis_digest {
-        hash.update(b"\"analysis_proof_digest\":");
-        hash_identity_value(&mut hash, &digest)?;
-        hash.update(b",");
+    {
+        let mut writer = Sha256BufferedWriter::new(&mut hash);
+        writer.write_bytes(b"{");
+        if let Some(digest) = analysis_digest {
+            writer.write_bytes(b"\"analysis_proof_digest\":");
+            writer.write_json_str(digest);
+            writer.write_bytes(b",");
+        }
+        // Both object levels use the lexicographic field order of canonical_json.
+        writer.write_bytes(b"\"graph\":{\"coverage\":");
+        snapshot.coverage.write_canonical(&mut writer);
+        writer.write_bytes(b",\"diagnostics\":");
+        write_canonical_slice(&mut writer, &snapshot.diagnostics);
+        writer.write_bytes(b",\"edges\":");
+        write_array(&mut writer, IdentityArray::Edges)?;
+        writer.write_bytes(b",\"evidence\":");
+        write_array(&mut writer, IdentityArray::Evidence)?;
+        writer.write_bytes(b",\"file_coverage\":");
+        write_array(&mut writer, IdentityArray::FileCoverage)?;
+        writer.write_bytes(b",\"nodes\":");
+        write_array(&mut writer, IdentityArray::Nodes)?;
+        writer.write_bytes(b",\"profiles\":");
+        write_canonical_slice(&mut writer, &snapshot.profiles);
+        writer.write_bytes(b",\"sites\":");
+        write_array(&mut writer, IdentityArray::Sites)?;
+        writer.write_bytes(b"},\"parent_snapshot_id\":");
+        parent_snapshot_id.write_canonical(&mut writer);
+        writer.write_bytes(b",\"profile_ids\":");
+        write_canonical_slice(&mut writer, profile_ids);
+        if !runtime_session_ids.is_empty() {
+            writer.write_bytes(b",\"runtime_session_ids\":");
+            write_canonical_slice(&mut writer, runtime_session_ids);
+        }
+        writer.write_bytes(b",\"schema\":");
+        let schema = match (runtime_session_ids.is_empty(), analysis_digest.is_some()) {
+            (true, false) => "completed-snapshot-v1",
+            (true, true) => "completed-snapshot-v3-analysis",
+            (false, false) => "completed-snapshot-v2",
+            (false, true) => "completed-snapshot-v4-analysis-runtime",
+        };
+        writer.write_json_str(schema);
+        writer.write_bytes(b",\"source_revision\":");
+        source_revision.write_canonical(&mut writer);
+        writer.write_bytes(b"}");
+        writer.finish();
     }
-    // Both object levels use the lexicographic field order of canonical_json.
-    hash.update(b"\"graph\":{\"coverage\":");
-    hash_identity_value(&mut hash, &snapshot.coverage)?;
-    hash.update(b",\"diagnostics\":");
-    hash_identity_array(&mut hash, &snapshot.diagnostics)?;
-    hash.update(b",\"edges\":");
-    write_array(&mut hash, IdentityArray::Edges)?;
-    hash.update(b",\"evidence\":");
-    write_array(&mut hash, IdentityArray::Evidence)?;
-    hash.update(b",\"file_coverage\":");
-    write_array(&mut hash, IdentityArray::FileCoverage)?;
-    hash.update(b",\"nodes\":");
-    write_array(&mut hash, IdentityArray::Nodes)?;
-    hash.update(b",\"profiles\":");
-    hash_identity_array(&mut hash, &snapshot.profiles)?;
-    hash.update(b",\"sites\":");
-    write_array(&mut hash, IdentityArray::Sites)?;
-    hash.update(b"},\"parent_snapshot_id\":");
-    hash_identity_value(&mut hash, &parent_snapshot_id)?;
-    hash.update(b",\"profile_ids\":");
-    hash_identity_array(&mut hash, profile_ids)?;
-    if !runtime_session_ids.is_empty() {
-        hash.update(b",\"runtime_session_ids\":");
-        hash_identity_array(&mut hash, runtime_session_ids)?;
-    }
-    hash.update(b",\"schema\":");
-    let schema = match (runtime_session_ids.is_empty(), analysis_digest.is_some()) {
-        (true, false) => "completed-snapshot-v1",
-        (true, true) => "completed-snapshot-v3-analysis",
-        (false, false) => "completed-snapshot-v2",
-        (false, true) => "completed-snapshot-v4-analysis-runtime",
-    };
-    hash_identity_value(&mut hash, &schema)?;
-    hash.update(b",\"source_revision\":");
-    hash_identity_value(&mut hash, &source_revision)?;
-    hash.update(b"}");
     Ok(format!("snapshot:sha256:{:x}", hash.finalize()))
 }
 
-fn hash_identity_value(hash: &mut Sha256, value: &impl Serialize) -> Result<()> {
-    hash.update(canonical_json(&serde_json::to_value(value)?).as_bytes());
+trait CanonicalJsonWrite {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>);
+}
+
+impl CanonicalJsonWrite for str {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_json_str(self);
+    }
+}
+
+impl CanonicalJsonWrite for &str {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_json_str(self);
+    }
+}
+
+impl CanonicalJsonWrite for String {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_json_str(self);
+    }
+}
+
+impl CanonicalJsonWrite for bool {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(if *self { b"true" } else { b"false" });
+    }
+}
+
+impl CanonicalJsonWrite for u64 {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        serde_json::to_writer(&mut *writer, self).expect("u64 serialization cannot fail");
+    }
+}
+
+impl CanonicalJsonWrite for i64 {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        serde_json::to_writer(&mut *writer, self).expect("i64 serialization cannot fail");
+    }
+}
+
+impl CanonicalJsonWrite for Value {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_canonical_json_value(self);
+    }
+}
+
+impl<T: CanonicalJsonWrite> CanonicalJsonWrite for Option<T> {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        match self {
+            Some(value) => value.write_canonical(writer),
+            None => writer.write_bytes(b"null"),
+        }
+    }
+}
+
+impl<T: CanonicalJsonWrite> CanonicalJsonWrite for Vec<T> {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        write_canonical_slice(writer, self);
+    }
+}
+
+impl CanonicalJsonWrite for NodeRecord {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(b"{\"display_name\":");
+        writer.write_json_str(&self.display_name);
+        writer.write_bytes(b",\"id\":");
+        writer.write_json_str(&self.id);
+        writer.write_bytes(b",\"kind\":");
+        writer.write_json_str(&self.kind);
+        writer.write_bytes(b",\"locator\":");
+        writer.write_json_str(&self.locator);
+        writer.write_bytes(b",\"properties\":");
+        writer.write_canonical_json_value(&self.properties);
+        writer.write_bytes(b"}");
+    }
+}
+
+impl CanonicalJsonWrite for SiteRecord {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(b"{\"condition\":");
+        writer.write_canonical_json_value(&self.condition);
+        writer.write_bytes(b",\"id\":");
+        writer.write_json_str(&self.id);
+        writer.write_bytes(b",\"kind\":");
+        writer.write_json_str(&self.kind);
+        writer.write_bytes(b",\"precision\":");
+        writer.write_json_str(&self.precision);
+        writer.write_bytes(b",\"profile_id\":");
+        writer.write_json_str(&self.profile_id);
+        writer.write_bytes(b",\"reason\":");
+        self.reason.write_canonical(writer);
+        writer.write_bytes(b",\"resolution_status\":");
+        writer.write_json_str(&self.resolution_status);
+        writer.write_bytes(b",\"source\":");
+        writer.write_json_str(&self.source);
+        writer.write_bytes(b",\"specifier\":");
+        self.specifier.write_canonical(writer);
+        writer.write_bytes(b",\"target_ids\":");
+        write_canonical_slice(writer, &self.target_ids);
+        writer.write_bytes(b"}");
+    }
+}
+
+impl CanonicalJsonWrite for EdgeRecord {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(b"{\"condition\":");
+        writer.write_canonical_json_value(&self.condition);
+        writer.write_bytes(b",\"environment\":");
+        writer.write_json_str(&self.environment);
+        writer.write_bytes(b",\"generated\":");
+        self.generated.write_canonical(writer);
+        writer.write_bytes(b",\"id\":");
+        writer.write_json_str(&self.id);
+        writer.write_bytes(b",\"kind\":");
+        writer.write_json_str(&self.kind);
+        writer.write_bytes(b",\"phase\":");
+        writer.write_json_str(&self.phase);
+        writer.write_bytes(b",\"precision\":");
+        writer.write_json_str(&self.precision);
+        writer.write_bytes(b",\"profile_id\":");
+        writer.write_json_str(&self.profile_id);
+        writer.write_bytes(b",\"resolution_status\":");
+        writer.write_json_str(&self.resolution_status);
+        writer.write_bytes(b",\"site_id\":");
+        self.site_id.write_canonical(writer);
+        writer.write_bytes(b",\"source\":");
+        writer.write_json_str(&self.source);
+        writer.write_bytes(b",\"target\":");
+        writer.write_json_str(&self.target);
+        writer.write_bytes(b"}");
+    }
+}
+
+impl CanonicalJsonWrite for EvidenceRecord {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(b"{\"detail\":");
+        self.detail.write_canonical(writer);
+        writer.write_bytes(b",\"end_column\":");
+        self.end_column.write_canonical(writer);
+        writer.write_bytes(b",\"end_line\":");
+        self.end_line.write_canonical(writer);
+        writer.write_bytes(b",\"extractor\":");
+        writer.write_json_str(&self.extractor);
+        writer.write_bytes(b",\"extractor_version\":");
+        writer.write_json_str(&self.extractor_version);
+        writer.write_bytes(b",\"kind\":");
+        writer.write_json_str(&self.kind);
+        writer.write_bytes(b",\"ordinal\":");
+        self.ordinal.write_canonical(writer);
+        writer.write_bytes(b",\"owner_id\":");
+        writer.write_json_str(&self.owner_id);
+        writer.write_bytes(b",\"owner_type\":");
+        writer.write_json_str(&self.owner_type);
+        writer.write_bytes(b",\"path\":");
+        writer.write_json_str(&self.path);
+        writer.write_bytes(b",\"properties\":");
+        writer.write_canonical_json_value(&self.properties);
+        writer.write_bytes(b",\"start_column\":");
+        self.start_column.write_canonical(writer);
+        writer.write_bytes(b",\"start_line\":");
+        self.start_line.write_canonical(writer);
+        writer.write_bytes(b"}");
+    }
+}
+
+impl CanonicalJsonWrite for FileCoverageRecord {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(b"{\"adapter\":");
+        writer.write_json_str(&self.adapter);
+        writer.write_bytes(b",\"discovered_sites\":");
+        self.discovered_sites.write_canonical(writer);
+        writer.write_bytes(b",\"emitted_sites\":");
+        self.emitted_sites.write_canonical(writer);
+        writer.write_bytes(b",\"path\":");
+        writer.write_json_str(&self.path);
+        writer.write_bytes(b",\"reason\":");
+        self.reason.write_canonical(writer);
+        writer.write_bytes(b",\"skipped\":");
+        self.skipped.write_canonical(writer);
+        writer.write_bytes(b",\"skipped_sites\":");
+        self.skipped_sites.write_canonical(writer);
+        writer.write_bytes(b"}");
+    }
+}
+
+impl CanonicalJsonWrite for DiagnosticRecord {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(b"{\"adapter\":");
+        self.adapter.write_canonical(writer);
+        writer.write_bytes(b",\"code\":");
+        writer.write_json_str(&self.code);
+        writer.write_bytes(b",\"end_column\":");
+        self.end_column.write_canonical(writer);
+        writer.write_bytes(b",\"end_line\":");
+        self.end_line.write_canonical(writer);
+        writer.write_bytes(b",\"id\":");
+        writer.write_json_str(&self.id);
+        writer.write_bytes(b",\"message\":");
+        writer.write_json_str(&self.message);
+        writer.write_bytes(b",\"ordinal\":");
+        self.ordinal.write_canonical(writer);
+        writer.write_bytes(b",\"path\":");
+        self.path.write_canonical(writer);
+        writer.write_bytes(b",\"properties\":");
+        writer.write_canonical_json_value(&self.properties);
+        writer.write_bytes(b",\"severity\":");
+        writer.write_json_str(&self.severity);
+        writer.write_bytes(b",\"start_column\":");
+        self.start_column.write_canonical(writer);
+        writer.write_bytes(b",\"start_line\":");
+        self.start_line.write_canonical(writer);
+        writer.write_bytes(b"}");
+    }
+}
+
+impl CanonicalJsonWrite for CoverageRecord {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(b"{\"candidates\":");
+        self.candidates.write_canonical(writer);
+        writer.write_bytes(b",\"completeness\":");
+        write_canonical_slice(writer, &self.completeness);
+        writer.write_bytes(b",\"dependency_sites\":");
+        self.dependency_sites.write_canonical(writer);
+        writer.write_bytes(b",\"external\":");
+        self.external.write_canonical(writer);
+        writer.write_bytes(b",\"files_analyzed\":");
+        self.files_analyzed.write_canonical(writer);
+        writer.write_bytes(b",\"files_discovered\":");
+        self.files_discovered.write_canonical(writer);
+        writer.write_bytes(b",\"files_skipped\":");
+        self.files_skipped.write_canonical(writer);
+        writer.write_bytes(b",\"profiles\":");
+        self.profiles.write_canonical(writer);
+        writer.write_bytes(b",\"project_code_executed\":");
+        self.project_code_executed.write_canonical(writer);
+        writer.write_bytes(b",\"reasons\":");
+        write_canonical_slice(writer, &self.reasons);
+        writer.write_bytes(b",\"resolved\":");
+        self.resolved.write_canonical(writer);
+        writer.write_bytes(b",\"unresolved\":");
+        self.unresolved.write_canonical(writer);
+        writer.write_bytes(b",\"unsupported_syntax\":");
+        self.unsupported_syntax.write_canonical(writer);
+        writer.write_bytes(b"}");
+    }
+}
+
+impl CanonicalJsonWrite for ProfileRecord {
+    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+        writer.write_bytes(b"{\"command\":");
+        self.command.write_canonical(writer);
+        writer.write_bytes(b",\"coverage\":");
+        self.coverage.write_canonical(writer);
+        writer.write_bytes(b",\"environment\":");
+        writer.write_canonical_json_value(&self.environment);
+        writer.write_bytes(b",\"features\":");
+        write_canonical_slice(writer, &self.features);
+        writer.write_bytes(b",\"id\":");
+        writer.write_json_str(&self.id);
+        writer.write_bytes(b",\"language\":");
+        writer.write_json_str(&self.language);
+        writer.write_bytes(b",\"properties\":");
+        writer.write_canonical_json_value(&self.properties);
+        if let Some(source_revision) = &self.source_revision {
+            writer.write_bytes(b",\"source_revision\":");
+            writer.write_json_str(source_revision);
+        }
+        writer.write_bytes(b",\"target\":");
+        self.target.write_canonical(writer);
+        writer.write_bytes(b",\"toolchain\":");
+        self.toolchain.write_canonical(writer);
+        writer.write_bytes(b"}");
+    }
+}
+
+fn write_canonical_slice<T: CanonicalJsonWrite>(
+    writer: &mut Sha256BufferedWriter<'_>,
+    values: &[T],
+) {
+    writer.write_bytes(b"[");
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            writer.write_bytes(b",");
+        }
+        value.write_canonical(writer);
+    }
+    writer.write_bytes(b"]");
+}
+
+fn hash_identity_array<T: CanonicalJsonWrite>(
+    writer: &mut Sha256BufferedWriter<'_>,
+    values: &[T],
+) -> Result<()> {
+    write_canonical_slice(writer, values);
     Ok(())
 }
 
-fn hash_identity_array<T: Serialize>(hash: &mut Sha256, values: &[T]) -> Result<()> {
-    hash_identity_records(hash, |emit| values.iter().try_for_each(emit))
-}
-
-fn hash_identity_records<T: Serialize>(
-    hash: &mut Sha256,
+fn hash_identity_records<T: CanonicalJsonWrite>(
+    writer: &mut Sha256BufferedWriter<'_>,
     read: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
-    hash.update(b"[");
+    writer.write_bytes(b"[");
     let mut first = true;
     read(&mut |value| {
         if !first {
-            hash.update(b",");
+            writer.write_bytes(b",");
         }
         first = false;
-        hash_identity_value(hash, &value)
+        value.write_canonical(writer);
+        Ok(())
     })?;
-    hash.update(b"]");
+    writer.write_bytes(b"]");
     Ok(())
 }
 
@@ -1652,13 +2338,14 @@ pub(crate) fn create_completed_snapshot(
     connection: &Connection,
     source: SnapshotSource<'_>,
 ) -> Result<String> {
-    create_completed_snapshot_inner(connection, source, false).map(|(id, _)| id)
+    create_completed_snapshot_inner(connection, source, false, None).map(|(id, _)| id)
 }
 
 pub(crate) fn create_and_maybe_promote_scan_snapshot(
     transaction: &Transaction<'_>,
     source: SnapshotSource<'_>,
     promote: bool,
+    cached_identity: Option<(String, Vec<String>)>,
 ) -> Result<(String, bool)> {
     if source.source_kind != "scan"
         || source.build_attempt_id.is_some()
@@ -1667,24 +2354,29 @@ pub(crate) fn create_and_maybe_promote_scan_snapshot(
     {
         bail!("scan completion requires an unlayered scan snapshot");
     }
-    create_completed_snapshot_inner(transaction, source, promote)
+    create_completed_snapshot_inner(transaction, source, promote, cached_identity)
 }
 
 fn create_completed_snapshot_inner(
     connection: &Connection,
     source: SnapshotSource<'_>,
     promote_scan: bool,
+    cached_identity: Option<(String, Vec<String>)>,
 ) -> Result<(String, bool)> {
-    let (snapshot_id, profile_ids) = crate::profiling::run("store-snapshot-identity", || {
-        completed_snapshot_identity(
-            connection,
-            source.scan_id,
-            source.build_attempt_id,
-            source.runtime_session_ids,
-            source.parent_snapshot_id,
-            source.source_revision,
-        )
-    })?;
+    let (snapshot_id, profile_ids) = if let Some(cached) = cached_identity {
+        cached
+    } else {
+        crate::profiling::run("store-snapshot-identity", || {
+            completed_snapshot_identity(
+                connection,
+                source.scan_id,
+                source.build_attempt_id,
+                source.runtime_session_ids,
+                source.parent_snapshot_id,
+                source.source_revision,
+            )
+        })?
+    };
     let profile_set_json = serde_json::to_string(&profile_ids)?;
     let runtime_session_set_json = serde_json::to_string(source.runtime_session_ids)?;
     // A fresh full-scan identity has already loaded and canonically validated
@@ -1771,6 +2463,14 @@ fn create_completed_snapshot_inner(
 }
 
 pub(crate) fn promote_completed_snapshot(connection: &Connection, snapshot_id: &str) -> Result<()> {
+    promote_completed_snapshot_with_seal_state(connection, snapshot_id, false)
+}
+
+pub(crate) fn promote_completed_snapshot_with_seal_state(
+    connection: &Connection,
+    snapshot_id: &str,
+    seal_already_verified: bool,
+) -> Result<()> {
     let status = connection
         .query_row(
             "SELECT status FROM completed_snapshots WHERE id=?1",
@@ -1782,7 +2482,7 @@ pub(crate) fn promote_completed_snapshot(connection: &Connection, snapshot_id: &
     if status != "completed" {
         bail!("snapshot {snapshot_id} cannot be promoted from status {status}");
     }
-    if completed_snapshot_seal_table_exists(connection)? {
+    if !seal_already_verified && completed_snapshot_seal_table_exists(connection)? {
         verify_completed_snapshot_seal(connection, snapshot_id)?;
     }
     connection.execute(

@@ -2,11 +2,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
-use depgraph_protocol::stable_id_from_value;
 use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use super::Store;
+use super::{Store, snapshot::Sha256BufferedWriter};
 
 pub const IMPACT_QUERY_CACHE_CONTRACT_VERSION: u32 = 1;
 pub const IMPACT_QUERY_CACHE_MAX_ENTRIES: usize = 128;
@@ -83,6 +83,8 @@ impl Store {
         // Touch metadata is best-effort and deliberately uses its own
         // autocommit write. A concurrent CLI writer may hold SQLite's single
         // writer lock; the already validated cached result remains usable.
+        // Matching by the verified 64-byte SHA-256 `payload_digest` avoids
+        // sending up to 8 MiB of `payload_json` back into SQLite on every hit.
         best_effort_cache_write(
             &self.connection,
             "UPDATE impact_query_cache
@@ -95,14 +97,12 @@ impl Store {
               WHERE key=?1
                 AND contract_version=?3
                 AND snapshot_id=?4
-                AND payload_json=?5
-                AND payload_digest=?6",
+                AND payload_digest=?5",
             params![
                 key,
                 now(),
                 stored.contract_version,
                 stored.snapshot_id,
-                stored.payload_json,
                 stored.payload_digest,
             ],
         );
@@ -194,7 +194,13 @@ fn validate_cache_identity(key: &str, snapshot_id: &str) -> Result<()> {
 fn payload_digest(payload_json: &str) -> Result<String> {
     let value: Value =
         serde_json::from_str(payload_json).context("impact query cache payload is invalid JSON")?;
-    Ok(stable_id_from_value("impact-query-result", &value))
+    let mut hash = Sha256::new();
+    {
+        let mut writer = Sha256BufferedWriter::new(&mut hash);
+        writer.write_canonical_json_value(&value);
+        writer.finish();
+    }
+    Ok(format!("impact-query-result:sha256:{:x}", hash.finalize()))
 }
 
 fn best_effort_cache_write<P: Params>(connection: &Connection, sql: &str, params: P) -> bool {
@@ -206,7 +212,9 @@ fn best_effort_cache_write<P: Params>(connection: &Connection, sql: &str, params
     if connection.busy_timeout(Duration::ZERO).is_err() {
         return false;
     }
-    let changed = connection.execute(sql, params);
+    let changed = connection
+        .prepare_cached(sql)
+        .and_then(|mut statement| statement.execute(params));
     let restored = connection.busy_timeout(Duration::from_millis(previous_timeout_ms));
     matches!(changed, Ok(count) if count > 0) && restored.is_ok()
 }
@@ -439,6 +447,24 @@ mod tests {
             r#"{"complete":true}"#,
         )?);
         assert_eq!(store.impact_query_cache_entry_count()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_payload_digest_matches_stable_id_from_value() -> Result<()> {
+        for payload in [
+            r#"{"z":1,"a":[true,null,-3.25,{"雪":"\n\"\\","b":2,"a":1}]}"#,
+            r#"{"complete":true,"impacts":[]}"#,
+            r#"[1,2,3,{"k":"v"}]"#,
+            r#""plain-string""#,
+        ] {
+            let value: Value = serde_json::from_str(payload)?;
+            assert_eq!(
+                payload_digest(payload)?,
+                depgraph_protocol::stable_id_from_value("impact-query-result", &value),
+                "payload_digest must match stable_id_from_value for {payload}"
+            );
+        }
         Ok(())
     }
 }

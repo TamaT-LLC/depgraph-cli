@@ -1233,13 +1233,10 @@ fn validate_runtime_union(base: &GraphSnapshot, delta: &RuntimeSessionDelta) -> 
             bail!("runtime diagnostics are not canonical for their session");
         }
     }
-    if owners.iter().any(|(owner_type, owner_id)| {
-        !delta.evidence.iter().any(|evidence| {
-            evidence.owner_type == *owner_type
-                && evidence.owner_id == *owner_id
-                && evidence.ordinal == 0
-        })
-    }) {
+    if owners
+        .iter()
+        .any(|(owner_type, owner_id)| !evidence_keys.contains(&(*owner_type, *owner_id, 0)))
+    {
         bail!("runtime graph owner is missing primary evidence");
     }
     Ok(())
@@ -1311,31 +1308,35 @@ fn store_runtime_session(tx: &Transaction<'_>, delta: &RuntimeSessionDelta) -> R
     insert_json_rows(tx, "runtime_edges", &session.id, &delta.edges, |edge| {
         edge.id.as_str()
     })?;
-    for evidence in &delta.evidence {
-        tx.execute(
+    if !delta.evidence.is_empty() {
+        let mut statement = tx.prepare_cached(
             "INSERT INTO runtime_evidence(
                 session_id, owner_type, owner_id, ordinal, raw_json
              ) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
+        )?;
+        for evidence in &delta.evidence {
+            statement.execute(params![
                 session.id,
                 evidence.owner_type,
                 evidence.owner_id,
                 evidence.ordinal,
                 serde_json::to_string(evidence)?,
-            ],
-        )?;
+            ])?;
+        }
     }
-    for diagnostic in &delta.diagnostics {
-        tx.execute(
+    if !delta.diagnostics.is_empty() {
+        let mut statement = tx.prepare_cached(
             "INSERT INTO runtime_diagnostics(session_id, ordinal, id, raw_json)
              VALUES (?1, ?2, ?3, ?4)",
-            params![
+        )?;
+        for diagnostic in &delta.diagnostics {
+            statement.execute(params![
                 session.id,
                 diagnostic.ordinal,
                 diagnostic.id,
                 serde_json::to_string(diagnostic)?,
-            ],
-        )?;
+            ])?;
+        }
     }
     Ok(())
 }
@@ -1347,12 +1348,28 @@ fn insert_json_rows<T: Serialize>(
     values: &[T],
     id: impl Fn(&T) -> &str,
 ) -> Result<()> {
-    let sql = format!("INSERT INTO {table}(session_id, id, raw_json) VALUES (?1, ?2, ?3)");
+    if values.is_empty() {
+        return Ok(());
+    }
+    let sql = match table {
+        "runtime_nodes" => {
+            "INSERT INTO runtime_nodes(session_id, id, raw_json) VALUES (?1, ?2, ?3)"
+        }
+        "runtime_sites" => {
+            "INSERT INTO runtime_sites(session_id, id, raw_json) VALUES (?1, ?2, ?3)"
+        }
+        "runtime_edges" => {
+            "INSERT INTO runtime_edges(session_id, id, raw_json) VALUES (?1, ?2, ?3)"
+        }
+        _ => unreachable!("runtime json inserts use fixed runtime tables"),
+    };
+    let mut statement = tx.prepare_cached(sql)?;
     for value in values {
-        tx.execute(
-            &sql,
-            params![session_id, id(value), serde_json::to_string(value)?],
-        )?;
+        statement.execute(params![
+            session_id,
+            id(value),
+            serde_json::to_string(value)?
+        ])?;
     }
     Ok(())
 }
@@ -1652,9 +1669,14 @@ fn evidence_session_id(evidence: &EvidenceRecord) -> &str {
 
 pub fn runtime_context_for_edge(snapshot: &GraphSnapshot, edge: &EdgeRecord) -> RuntimeEdgeContext {
     let mut context = RuntimeEdgeContext::default();
-    for evidence in snapshot.evidence.iter().filter(|evidence| {
-        evidence.owner_type == "edge" && evidence.owner_id == edge.id && evidence.kind == "runtime"
-    }) {
+    let start = snapshot.evidence.partition_point(|evidence| {
+        (evidence.owner_type.as_str(), evidence.owner_id.as_str()) < ("edge", edge.id.as_str())
+    });
+    for evidence in snapshot.evidence[start..]
+        .iter()
+        .take_while(|evidence| evidence.owner_type == "edge" && evidence.owner_id == edge.id)
+        .filter(|evidence| evidence.kind == "runtime")
+    {
         push_string(
             &mut context.session_ids,
             evidence.properties.get("session_id"),
@@ -2610,6 +2632,37 @@ mod tests {
 
         assert_eq!(page.total_items, canonical.len() as u64);
         assert_eq!(page.items, canonical);
+
+        // Differential parity: SQL-only coverage loader and single-node lookup
+        // must match full snapshot reconstruction for plain base, runtime
+        // overlay, and semantic-noop-over-runtime snapshots.
+        for snap_id in [
+            base_snapshot_id.as_str(),
+            runtime_snapshot_id.as_str(),
+            semantic_snapshot_id.as_str(),
+        ] {
+            let full = store.load_completed_snapshot(snap_id)?;
+            let sql_coverage = super::super::snapshot::load_completed_snapshot_coverage(
+                &store.connection,
+                snap_id,
+            )?;
+            assert_eq!(sql_coverage, full.coverage, "coverage parity for {snap_id}");
+            let details = store.completed_snapshot_details(snap_id)?;
+            assert_eq!(
+                details.coverage, full.coverage,
+                "details coverage parity for {snap_id}"
+            );
+            for expected_node in &full.nodes {
+                let found = store
+                    .find_completed_snapshot_node(snap_id, &expected_node.id, || false)?
+                    .unwrap_or_else(|| panic!("missing node {} in {snap_id}", expected_node.id));
+                assert_eq!(found, *expected_node);
+            }
+            assert_eq!(
+                store.find_completed_snapshot_node(snap_id, "missing:node", || false)?,
+                None
+            );
+        }
         Ok(())
     }
 }

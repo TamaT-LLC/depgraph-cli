@@ -41,43 +41,20 @@ pub(crate) fn validate_scan_graph(
     if missing_nodes > 0 {
         bail!("scan {scan_id} has {missing_nodes} edges with missing endpoint nodes");
     }
-    let (site_count, resolved, candidates, external, unresolved): (i64, i64, i64, i64, i64) =
-        connection.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN resolution_status='resolved' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN resolution_status='candidates' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN resolution_status='external' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN resolution_status='unresolved' THEN 1 ELSE 0 END), 0)
-             FROM sites WHERE scan_id = ?1",
-            [scan_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?;
-    if site_count != resolved + candidates + external + unresolved {
-        bail!("coverage invariant failed for scan {scan_id}");
-    }
-
     let mut sites_by_profile = BTreeMap::<String, [u64; 5]>::new();
     let mut invalid_sentinels = 0_u64;
     let mut first_site_error = None;
     crate::profiling::run("store-validate-sites", || {
         visit_site_validation_groups(connection, scan_id, |site, site_edges| {
-            let counts = sites_by_profile.entry(site.profile_id.clone()).or_default();
-            counts[0] += 1;
             let status_index = match site.resolution_status.as_str() {
                 "resolved" => 1,
                 "candidates" => 2,
                 "external" => 3,
                 "unresolved" => 4,
-                status => bail!("site {} has unknown resolution status {status}", site.id),
+                _ => bail!("coverage invariant failed for scan {scan_id}"),
             };
+            let counts = sites_by_profile.entry(site.profile_id.clone()).or_default();
+            counts[0] += 1;
             counts[status_index] += 1;
             invalid_sentinels += site_edges
                 .iter()
@@ -101,6 +78,18 @@ pub(crate) fn validate_scan_graph(
     }
     if let Some(error) = first_site_error {
         return Err(error);
+    }
+    let mut site_count = 0_i64;
+    let mut resolved = 0_i64;
+    let mut candidates = 0_i64;
+    let mut external = 0_i64;
+    let mut unresolved = 0_i64;
+    for counts in sites_by_profile.values() {
+        site_count += counts[0] as i64;
+        resolved += counts[1] as i64;
+        candidates += counts[2] as i64;
+        external += counts[3] as i64;
+        unresolved += counts[4] as i64;
     }
     Ok(ScanValidationCounts {
         sites: site_count,
