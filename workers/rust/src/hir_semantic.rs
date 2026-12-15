@@ -31,7 +31,7 @@ use ra_ap_ide_db::{
     defs::{Definition, NameClass, NameRefClass},
     line_index,
 };
-use ra_ap_syntax::{AstNode, SyntaxNode, TextRange, ast};
+use ra_ap_syntax::{AstNode, SyntaxKind, SyntaxNode, TextRange, WalkEvent, ast};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -83,12 +83,29 @@ struct FileSyntaxIndex {
     macro_calls: BTreeMap<SourceSpan, Vec<ast::MacroCall>>,
 }
 
-impl FileSyntaxIndex {
-    fn new(db: &RootDatabase, file_id: FileId, parsed: &ast::SourceFile) -> Self {
-        let line_index = line_index(db, file_id);
+struct FilePassCollector {
+    closures: Vec<ast::ClosureExpr>,
+    local_names: Vec<(ast::Name, bool)>,
+    candidate_name_refs: Vec<ast::NameRef>,
+    saw_anon_name_ref: bool,
+    let_stmts: Vec<(ast::Pat, ast::Expr)>,
+    syntax_index: FileSyntaxIndex,
+}
+
+impl FilePassCollector {
+    fn collect(
+        db: &RootDatabase,
+        file_id: FileId,
+        parsed: &ast::SourceFile,
+        need_syntax_index: bool,
+        collect_generic_name_refs: bool,
+        local_generic_method_names: &HashSet<String>,
+    ) -> Self {
+        let line_index = need_syntax_index.then(|| line_index(db, file_id));
         let source_span = |range: TextRange| {
-            let start = line_index.try_line_col(range.start())?;
-            let end = line_index.try_line_col(range.end())?;
+            let index = line_index.as_ref()?;
+            let start = index.try_line_col(range.start())?;
+            let end = index.try_line_col(range.end())?;
             Some(SourceSpan {
                 start_line: start.line + 1,
                 start_column: start.col + 1,
@@ -96,47 +113,268 @@ impl FileSyntaxIndex {
                 end_column: end.col + 1,
             })
         };
-        let mut index = Self::default();
-        for node in parsed.syntax().descendants() {
-            if let Some(tree) = ast::UseTree::cast(node.clone())
-                && tree.use_tree_list().is_none()
-                && let Some(span) = source_span(tree.syntax().text_range())
-            {
-                index.use_trees.entry(span).or_default().push(tree);
-            }
-            if let Some(item) = ast::ExternCrate::cast(node.clone())
-                && let Some(span) = source_span(item.syntax().text_range())
-            {
-                index.extern_crates.entry(span).or_default().push(item);
-            }
-            if let Some(path_type) = ast::PathType::cast(node.clone())
-                && let Some(path) = path_type.path()
-                && let Some(span) = source_span(path.syntax().text_range())
-            {
-                index
-                    .path_types
-                    .entry(span)
-                    .or_default()
-                    .push((path_type, path));
-            }
-            if let Some(call) = ast::CallExpr::cast(node.clone())
-                && let Some(span) = source_span(call.syntax().text_range())
-            {
-                index.calls.entry(span).or_default().push(call);
-            }
-            if let Some(call) = ast::MethodCallExpr::cast(node.clone())
-                && let Some(span) = source_span(call.syntax().text_range())
-            {
-                index.method_calls.entry(span).or_default().push(call);
-            }
-            if let Some(call) = ast::MacroCall::cast(node)
-                && let Some(span) = source_span(call.syntax().text_range())
-            {
-                index.macro_calls.entry(span).or_default().push(call);
+
+        let mut closures = Vec::new();
+        let mut local_names = Vec::new();
+        let mut candidate_name_refs = Vec::new();
+        let mut saw_anon_name_ref = false;
+        let mut let_stmts = Vec::new();
+        let mut syntax_index = FileSyntaxIndex::default();
+
+        let mut anon_scope_stack: Vec<bool> = Vec::new();
+        let mut macro_call_depth: u32 = 0;
+        let mut skip_name_ref_subtree_depth: u32 = 0;
+
+        for event in parsed.syntax().preorder() {
+            match event {
+                WalkEvent::Enter(node) => {
+                    let kind = node.kind();
+                    match kind {
+                        SyntaxKind::CLOSURE_EXPR => {
+                            if macro_call_depth == 0
+                                && let Some(closure) = ast::ClosureExpr::cast(node)
+                            {
+                                closures.push(closure);
+                            }
+                            anon_scope_stack.push(false);
+                        }
+                        SyntaxKind::CONST_ARG => {
+                            anon_scope_stack.push(true);
+                        }
+                        SyntaxKind::BLOCK_EXPR => {
+                            if is_unrepresented_block_expr(&node) {
+                                anon_scope_stack.push(true);
+                            }
+                        }
+                        SyntaxKind::MACRO_CALL => {
+                            if need_syntax_index
+                                && let Some(call) = ast::MacroCall::cast(node)
+                                && let Some(span) = source_span(call.syntax().text_range())
+                            {
+                                syntax_index.macro_calls.entry(span).or_default().push(call);
+                            }
+                            macro_call_depth += 1;
+                            skip_name_ref_subtree_depth += 1;
+                        }
+                        SyntaxKind::USE_TREE => {
+                            if need_syntax_index
+                                && let Some(tree) = ast::UseTree::cast(node)
+                                && tree.use_tree_list().is_none()
+                                && let Some(span) = source_span(tree.syntax().text_range())
+                            {
+                                syntax_index.use_trees.entry(span).or_default().push(tree);
+                            }
+                            skip_name_ref_subtree_depth += 1;
+                        }
+                        SyntaxKind::VISIBILITY => {
+                            skip_name_ref_subtree_depth += 1;
+                        }
+                        SyntaxKind::EXTERN_CRATE => {
+                            if need_syntax_index
+                                && let Some(item) = ast::ExternCrate::cast(node)
+                                && let Some(span) = source_span(item.syntax().text_range())
+                            {
+                                syntax_index
+                                    .extern_crates
+                                    .entry(span)
+                                    .or_default()
+                                    .push(item);
+                            }
+                        }
+                        SyntaxKind::PATH_TYPE => {
+                            if need_syntax_index
+                                && let Some(path_type) = ast::PathType::cast(node)
+                                && let Some(path) = path_type.path()
+                                && let Some(span) = source_span(path.syntax().text_range())
+                            {
+                                syntax_index
+                                    .path_types
+                                    .entry(span)
+                                    .or_default()
+                                    .push((path_type, path));
+                            }
+                        }
+                        SyntaxKind::CALL_EXPR => {
+                            if need_syntax_index
+                                && let Some(call) = ast::CallExpr::cast(node)
+                                && let Some(span) = source_span(call.syntax().text_range())
+                            {
+                                syntax_index.calls.entry(span).or_default().push(call);
+                            }
+                        }
+                        SyntaxKind::METHOD_CALL_EXPR => {
+                            if need_syntax_index
+                                && let Some(call) = ast::MethodCallExpr::cast(node)
+                                && let Some(span) = source_span(call.syntax().text_range())
+                            {
+                                syntax_index
+                                    .method_calls
+                                    .entry(span)
+                                    .or_default()
+                                    .push(call);
+                            }
+                        }
+                        SyntaxKind::NAME => {
+                            if node.parent().is_some_and(|parent| {
+                                matches!(
+                                    parent.kind(),
+                                    SyntaxKind::IDENT_PAT | SyntaxKind::SELF_PARAM
+                                )
+                            }) && let Some(name) = ast::Name::cast(node)
+                            {
+                                let in_unrepresented_anon =
+                                    anon_scope_stack.last().copied().unwrap_or(false);
+                                local_names.push((name, in_unrepresented_anon));
+                            }
+                        }
+                        SyntaxKind::NAME_REF => {
+                            if anon_scope_stack.last().copied().unwrap_or(false) {
+                                saw_anon_name_ref = true;
+                            } else if collect_generic_name_refs
+                                && skip_name_ref_subtree_depth == 0
+                                && let Some(name_ref) =
+                                    is_candidate_generic_name_ref(node, local_generic_method_names)
+                            {
+                                candidate_name_refs.push(name_ref);
+                            }
+                        }
+                        SyntaxKind::LET_STMT => {
+                            if let Some(statement) = ast::LetStmt::cast(node)
+                                && let Some(pattern) = statement.pat()
+                                && let Some(initializer) = statement.initializer()
+                                && expr_may_produce_callable_target(&initializer)
+                                && pat_has_immutable_ident(&pattern)
+                            {
+                                let_stmts.push((pattern, initializer));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                WalkEvent::Leave(node) => match node.kind() {
+                    SyntaxKind::CLOSURE_EXPR | SyntaxKind::CONST_ARG => {
+                        anon_scope_stack.pop();
+                    }
+                    SyntaxKind::BLOCK_EXPR => {
+                        if is_unrepresented_block_expr(&node) {
+                            anon_scope_stack.pop();
+                        }
+                    }
+                    SyntaxKind::MACRO_CALL => {
+                        macro_call_depth -= 1;
+                        skip_name_ref_subtree_depth -= 1;
+                    }
+                    SyntaxKind::USE_TREE | SyntaxKind::VISIBILITY => {
+                        skip_name_ref_subtree_depth -= 1;
+                    }
+                    _ => {}
+                },
             }
         }
-        index
+
+        Self {
+            closures,
+            local_names,
+            candidate_name_refs,
+            saw_anon_name_ref,
+            let_stmts,
+            syntax_index,
+        }
     }
+}
+
+fn is_unrepresented_block_expr(node: &SyntaxNode) -> bool {
+    ast::BlockExpr::cast(node.clone()).is_some_and(|block| {
+        block.async_token().is_some()
+            || block.const_token().is_some()
+            || block.gen_token().is_some()
+    })
+}
+
+fn is_candidate_generic_name_ref(
+    node: SyntaxNode,
+    local_generic_method_names: &HashSet<String>,
+) -> Option<ast::NameRef> {
+    let parent = node.parent()?;
+    match parent.kind() {
+        SyntaxKind::METHOD_CALL_EXPR => {
+            let name_ref = ast::NameRef::cast(node)?;
+            let text = name_ref.text();
+            local_generic_method_names
+                .contains(text.trim_start_matches("r#"))
+                .then_some(name_ref)
+        }
+        SyntaxKind::PATH_SEGMENT => {
+            let mut top_path = parent.parent();
+            while let Some(ref current) = top_path
+                && current.kind() == SyntaxKind::PATH
+                && current
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == SyntaxKind::PATH)
+            {
+                top_path = current.parent();
+            }
+            let in_meta_path = top_path
+                .and_then(|path| path.parent())
+                .is_some_and(|grandparent| ast::Meta::can_cast(grandparent.kind()));
+            if in_meta_path {
+                return None;
+            }
+            let name_ref = ast::NameRef::cast(node)?;
+            ast::RecordExprField::for_field_name(&name_ref)
+                .is_none()
+                .then_some(name_ref)
+        }
+        _ => None,
+    }
+}
+
+fn expr_may_produce_callable_target(expression: &ast::Expr) -> bool {
+    match expression {
+        ast::Expr::ParenExpr(paren) => paren
+            .expr()
+            .is_some_and(|expr| expr_may_produce_callable_target(&expr)),
+        ast::Expr::CastExpr(cast) => cast
+            .expr()
+            .is_some_and(|expr| expr_may_produce_callable_target(&expr)),
+        ast::Expr::BlockExpr(block) => block
+            .tail_expr()
+            .is_some_and(|expr| expr_may_produce_callable_target(&expr)),
+        ast::Expr::IfExpr(if_expression) => {
+            let Some(then_expr) = if_expression
+                .then_branch()
+                .and_then(|block| block.tail_expr())
+            else {
+                return false;
+            };
+            let Some(else_branch) = if_expression.else_branch() else {
+                return false;
+            };
+            let else_ok = match else_branch {
+                ast::ElseBranch::Block(block) => block
+                    .tail_expr()
+                    .is_some_and(|expr| expr_may_produce_callable_target(&expr)),
+                ast::ElseBranch::IfExpr(if_expression) => {
+                    expr_may_produce_callable_target(&ast::Expr::IfExpr(if_expression))
+                }
+            };
+            expr_may_produce_callable_target(&then_expr) && else_ok
+        }
+        ast::Expr::PathExpr(_) | ast::Expr::ClosureExpr(_) => true,
+        _ => false,
+    }
+}
+
+fn pat_has_immutable_ident(pattern: &ast::Pat) -> bool {
+    pattern
+        .syntax()
+        .descendants()
+        .filter_map(ast::IdentPat::cast)
+        .any(|ident| {
+            ident.mut_token().is_none()
+                && ident.ref_token().is_none()
+                && ast::HasName::name(&ident).is_some()
+        })
 }
 
 impl SourceLocation {
@@ -178,16 +416,55 @@ struct Extractor<'a> {
     refined_type_use_keys: BTreeSet<TypeUseOccurrenceKey>,
     refined_call_keys: BTreeSet<CallOccurrenceKey>,
     node_ids: HashMap<Definition, String>,
+    /// Lazily materialized bundled sysroot definitions are kept separate from
+    /// `node_ids`/`resolvers` so merging definition extraction and dependency
+    /// emission into a single pass per file never leaks sysroot entries into
+    /// local type/generic-instance resolution.
+    sysroot_node_ids: HashMap<Definition, String>,
     resolvers: HashMap<Definition, String>,
     impl_ids: HashMap<Impl, String>,
     impl_resolvers: HashMap<Impl, String>,
-    external_crates: BTreeMap<(String, String), String>,
+    has_local_generic_defs: bool,
+    local_generic_method_names: HashSet<String>,
+    external_crates: HashMap<String, HashMap<String, String>>,
+    external_crates_normalized: HashMap<String, HashMap<String, Option<(String, String)>>>,
     external_aliases: BTreeMap<(String, Vec<String>, String), BTreeSet<ExternalAlias>>,
     closure_nodes_by_range: HashMap<(u32, TextRange), String>,
     closure_nodes_by_callable: BTreeMap<String, String>,
+    deferred_closure_calls: Vec<DeferredClosureCall>,
     generic_instances_by_range: HashMap<(u32, TextRange), String>,
     fn_pointer_targets: HashMap<ra_ap_hir::Local, CallCandidateSet>,
+    closed_trait_cache: HashMap<(ra_ap_hir::Trait, ra_ap_hir::Function), ClosedTraitOutcome>,
     issues: BTreeMap<(String, Option<String>, String), SemanticIssue>,
+}
+
+#[derive(Clone, Debug)]
+enum ClosedTraitOutcome {
+    PublicOpen,
+    Incomplete,
+    Closed(Vec<String>),
+}
+
+struct DeferredClosureCall {
+    crate_key: String,
+    source: String,
+    specifier: String,
+    condition: Condition,
+    location: SourceLocation,
+    call_key: CallOccurrenceKey,
+    syntax_kind: CallSyntaxKind,
+    callable_key: String,
+}
+
+enum FunctionCallOutcome {
+    Immediate {
+        resolution: SemanticResolution,
+        dispatch: &'static str,
+        algorithm: Option<&'static str>,
+    },
+    DeferredClosure {
+        callable_key: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -260,20 +537,36 @@ pub(crate) fn extract_semantic_delta(
         .iter()
         .map(|(name, krate)| (*krate, name.clone()))
         .collect();
-    let external_crates = model
-        .snapshot()
-        .externals
-        .iter()
-        .map(|external| {
-            (
-                (external.from_crate.clone(), external.name.clone()),
-                serde_json::to_value(external.kind)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{:?}", external.kind)),
-            )
-        })
-        .collect();
+    let mut external_crates: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for external in &model.snapshot().externals {
+        let kind = serde_json::to_value(external.kind)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("{:?}", external.kind));
+        external_crates
+            .entry(external.from_crate.clone())
+            .or_default()
+            .insert(external.name.clone(), kind);
+    }
+    let mut external_crates_normalized: HashMap<String, HashMap<String, Option<(String, String)>>> =
+        HashMap::with_capacity(external_crates.len());
+    for (crate_key, crates) in &external_crates {
+        let mut normalized = HashMap::with_capacity(crates.len());
+        for (name, kind) in crates {
+            let normalized_name = name.replace('-', "_");
+            match normalized.get_mut(&normalized_name) {
+                None => {
+                    normalized.insert(normalized_name, Some((name.clone(), kind.clone())));
+                }
+                Some(slot) => {
+                    // Distinct keys normalizing to the same identifier are
+                    // ambiguous; setting `None` is independent of map order.
+                    *slot = None;
+                }
+            }
+        }
+        external_crates_normalized.insert(crate_key.clone(), normalized);
+    }
     let mut extractor = Extractor {
         model,
         db,
@@ -291,15 +584,21 @@ pub(crate) fn extract_semantic_delta(
         refined_type_use_keys: BTreeSet::new(),
         refined_call_keys: BTreeSet::new(),
         node_ids: HashMap::new(),
+        sysroot_node_ids: HashMap::new(),
         resolvers: HashMap::new(),
         impl_ids: HashMap::new(),
         impl_resolvers: HashMap::new(),
+        has_local_generic_defs: false,
+        local_generic_method_names: HashSet::new(),
         external_crates,
+        external_crates_normalized,
         external_aliases: BTreeMap::new(),
         closure_nodes_by_range: HashMap::new(),
         closure_nodes_by_callable: BTreeMap::new(),
+        deferred_closure_calls: Vec::new(),
         generic_instances_by_range: HashMap::new(),
         fn_pointer_targets: HashMap::new(),
+        closed_trait_cache: HashMap::new(),
         issues: BTreeMap::new(),
     };
     attach_db(db, || extractor.extract())?;
@@ -337,12 +636,13 @@ impl Extractor<'_> {
                 ),
             );
         }
+        let all_crates: HashMap<_, _> = Crate::all(self.db)
+            .into_iter()
+            .map(|krate| (krate.base(), krate))
+            .collect();
         let mut crates = Vec::new();
         for (key, base) in self.model.crate_instances() {
-            let Some(krate) = Crate::all(self.db)
-                .into_iter()
-                .find(|candidate| candidate.base() == *base)
-            else {
+            let Some(&krate) = all_crates.get(base) else {
                 bail!("rust-analyzer crate instance for {key} disappeared");
             };
             if self.contexts.contains_key(key) {
@@ -631,22 +931,41 @@ impl Extractor<'_> {
     }
 
     fn extract_impls(&mut self, crate_key: &str, krate: Crate) -> Result<()> {
-        let mut impls = Impl::all_in_crate(self.db, krate);
-        impls.sort_by_key(|impl_| {
-            self.definition_location(Definition::SelfType(*impl_))
-                .map(|location| {
-                    (
-                        location.path,
-                        location.start_line,
-                        location.start_column,
-                        location.end_line,
-                        location.end_column,
-                    )
-                })
-        });
-        for impl_ in impls {
+        let mut impls: Vec<_> = Impl::all_in_crate(self.db, krate)
+            .into_iter()
+            .map(|impl_| {
+                let source = self.sema.source_with_range(impl_);
+                let has_explicit_trait = source
+                    .as_ref()
+                    .and_then(|source| source.value.1.as_ref())
+                    .and_then(|syntax| syntax.trait_())
+                    .is_some();
+                let location = source.and_then(|source| {
+                    let (range, missing_source_ast) = source_range(source);
+                    let mut location = self.location_from_range(range)?;
+                    location.generated |= missing_source_ast;
+                    Some(location)
+                });
+                (impl_, location, has_explicit_trait)
+            })
+            .collect();
+        fn impl_location_key(
+            location: &Option<SourceLocation>,
+        ) -> Option<(&str, u32, u32, u32, u32)> {
+            location.as_ref().map(|location| {
+                (
+                    location.path.as_str(),
+                    location.start_line,
+                    location.start_column,
+                    location.end_line,
+                    location.end_column,
+                )
+            })
+        }
+        impls.sort_by(|left, right| impl_location_key(&left.1).cmp(&impl_location_key(&right.1)));
+        for (impl_, location, has_explicit_trait) in impls {
             let definition = Definition::SelfType(impl_);
-            let Some(location) = self.definition_location(definition) else {
+            let Some(location) = location else {
                 self.issue(
                     "RUST_HIR_GENERATED_IMPL_SKIPPED",
                     None,
@@ -667,7 +986,6 @@ impl Extractor<'_> {
                 );
                 continue;
             }
-            let has_explicit_trait = self.impl_has_explicit_trait(impl_);
             let module_path = self.module_path(impl_.module(self.db));
             let Some(module_owner) = self.module_owner(crate_key, &module_path) else {
                 self.issue(
@@ -840,14 +1158,6 @@ impl Extractor<'_> {
         Ok(())
     }
 
-    fn impl_has_explicit_trait(&self, impl_: Impl) -> bool {
-        self.sema
-            .source_with_range(impl_)
-            .and_then(|source| source.value.1)
-            .and_then(|syntax| syntax.trait_())
-            .is_some()
-    }
-
     fn emit_assoc_item(
         &mut self,
         crate_key: &str,
@@ -875,6 +1185,12 @@ impl Extractor<'_> {
                     "HIR associated function definition",
                 )? {
                     self.emit_type_parameters(crate_key, GenericDef::Function(function), &node_id)?;
+                    if self.function_requires_instance(function)
+                        || self.generic_has_lifetime_parameters(GenericDef::Function(function))
+                    {
+                        self.local_generic_method_names
+                            .insert(name.as_str().to_owned());
+                    }
                 }
             }
             AssocItem::Const(constant) => {
@@ -912,7 +1228,11 @@ impl Extractor<'_> {
         let Some(owner_resolver) = self.resolvers.get(&Definition::from(generic)).cloned() else {
             return Ok(());
         };
-        for parameter in generic.params(self.db) {
+        let params = generic.params(self.db);
+        if !params.is_empty() || !generic.lifetime_params(self.db).is_empty() {
+            self.has_local_generic_defs = true;
+        }
+        for parameter in params {
             let GenericParam::TypeParam(type_param) = parameter else {
                 continue;
             };
@@ -941,7 +1261,7 @@ impl Extractor<'_> {
             .iter()
             .map(|file| (file.file_id, file.path.clone()))
             .collect();
-        let mut dependency_sources = Vec::new();
+        let mut unambiguous_files = Vec::new();
         for (raw_file_id, path) in files {
             let file_id = FileId::from_raw(raw_file_id);
             let modules: Vec<_> = self
@@ -971,19 +1291,51 @@ impl Extractor<'_> {
             else {
                 continue;
             };
+            let occurrences = self
+                .occurrences_by_path
+                .get(path.as_str())
+                .copied()
+                .unwrap_or_default();
+            let file_module_path = self.module_path(module);
+            if self
+                .external_crates
+                .get(&crate_key)
+                .is_some_and(|crates| !crates.is_empty())
+            {
+                self.index_external_aliases(&crate_key, &file_module_path, occurrences);
+            }
+            unambiguous_files.push((
+                crate_key,
+                file_id,
+                path,
+                module,
+                file_module_path,
+                occurrences,
+            ));
+        }
+
+        for (crate_key, file_id, path, module, file_module_path, occurrences) in unambiguous_files {
             let parsed = self.sema.parse_guess_edition(file_id);
-            self.emit_closures(&crate_key, file_id, module, &parsed)?;
+            let collected = FilePassCollector::collect(
+                self.db,
+                file_id,
+                &parsed,
+                !occurrences.is_empty(),
+                self.has_local_generic_defs,
+                &self.local_generic_method_names,
+            );
+            self.emit_closures(&crate_key, file_id, module, &collected.closures)?;
             let mut seen_locals = HashSet::new();
-            for name in parsed.syntax().descendants().filter_map(ast::Name::cast) {
+            for (name, in_unrepresented_anon) in &collected.local_names {
                 let Some(definition) =
-                    NameClass::classify(&self.sema, &name).and_then(NameClass::defined)
+                    NameClass::classify(&self.sema, name).and_then(NameClass::defined)
                 else {
                     continue;
                 };
                 if let Definition::Local(local) = definition
                     && seen_locals.insert(local)
                 {
-                    if self.has_unrepresented_anonymous_execution_ancestor(name.syntax()) {
+                    if *in_unrepresented_anon {
                         self.issue(
                             "RUST_HIR_ANONYMOUS_BODY_DEFINITION_SKIPPED",
                             Some(path.clone()),
@@ -995,55 +1347,89 @@ impl Extractor<'_> {
                     self.emit_local(&crate_key, file_id, local)?;
                 }
             }
-            for name_ref in parsed.syntax().descendants().filter_map(ast::NameRef::cast) {
-                if self.has_unrepresented_anonymous_execution_ancestor(name_ref.syntax()) {
-                    self.issue(
-                        "RUST_HIR_ANONYMOUS_BODY_DEFINITION_SKIPPED",
-                        Some(path.clone()),
-                        "generic instantiation inside a closure, async block, const block, or generator was skipped until anonymous body identities are available"
-                            .into(),
-                    );
-                    continue;
-                }
-                self.emit_generic_reference(&crate_key, file_id, &name_ref)?;
+            if collected.saw_anon_name_ref {
+                self.issue(
+                    "RUST_HIR_ANONYMOUS_BODY_DEFINITION_SKIPPED",
+                    Some(path.clone()),
+                    "generic instantiation inside a closure, async block, const block, or generator was skipped until anonymous body identities are available"
+                        .into(),
+                );
             }
-            self.index_fn_pointer_targets(file_id, module, &parsed);
-            let occurrences = self
-                .occurrences_by_path
-                .get(path.as_str())
-                .copied()
-                .unwrap_or_default();
-            let syntax_index = FileSyntaxIndex::new(self.db, file_id, &parsed);
-            self.index_external_aliases(&crate_key, module, &syntax_index, occurrences);
-            drop(syntax_index);
+            for name_ref in &collected.candidate_name_refs {
+                self.emit_generic_reference(&crate_key, file_id, name_ref)?;
+            }
+            self.index_fn_pointer_targets(file_id, module, &collected.let_stmts);
+            if !occurrences.is_empty() {
+                self.extract_dependency_occurrences(
+                    &crate_key,
+                    file_id,
+                    &path,
+                    module,
+                    &file_module_path,
+                    &collected.syntax_index,
+                    occurrences,
+                )?;
+            }
+            // Clear strictly file-scoped caches and reset `Semantics` after each
+            // file so per-file syntax trees and sema caches stay bounded (#578).
+            self.closure_nodes_by_range.clear();
+            self.generic_instances_by_range.clear();
+            self.fn_pointer_targets.clear();
+            drop(collected);
             drop(parsed);
             self.sema = Semantics::new(self.db);
-            dependency_sources.push((crate_key, file_id, path, module, occurrences));
         }
-        for (crate_key, file_id, path, module, occurrences) in dependency_sources {
-            let parsed = self.sema.parse_guess_edition(file_id);
-            let syntax_index = FileSyntaxIndex::new(self.db, file_id, &parsed);
-            self.extract_dependency_occurrences(
-                &crate_key,
-                file_id,
-                &path,
-                module,
-                &syntax_index,
-                occurrences,
+
+        for deferred in std::mem::take(&mut self.deferred_closure_calls) {
+            let resolution = if let Some(target) = self
+                .closure_nodes_by_callable
+                .get(&deferred.callable_key)
+                .cloned()
+            {
+                SemanticResolution {
+                    target_ids: vec![target],
+                    status: ResolutionStatus::Resolved,
+                    precision: Precision::Exact,
+                    reason: None,
+                }
+            } else {
+                self.unresolved_resolution(
+                    &deferred.crate_key,
+                    "call",
+                    &deferred.specifier,
+                    &deferred.location,
+                    "rust-analyzer resolved a closure callable whose source identity is unavailable",
+                )?
+            };
+            let mut properties = Properties::new();
+            properties.insert("call_syntax".into(), json!(deferred.syntax_kind.as_str()));
+            properties.insert("dispatch".into(), json!("closure"));
+            self.add_dependency_site(
+                &deferred.crate_key,
+                "call",
+                "calls",
+                &deferred.source,
+                &deferred.specifier,
+                deferred.condition,
+                resolution,
+                &deferred.location,
+                "HIR-resolved Rust call",
+                "call",
+                properties,
             )?;
-            drop(syntax_index);
-            drop(parsed);
-            self.sema = Semantics::new(self.db);
+            self.refined_call_keys.insert(deferred.call_key);
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extract_dependency_occurrences(
         &mut self,
         crate_key: &str,
         file_id: FileId,
         path: &str,
         module: Module,
+        file_module_path: &[String],
         syntax_index: &FileSyntaxIndex,
         occurrences: &[Occurrence],
     ) -> Result<()> {
@@ -1107,6 +1493,7 @@ impl Extractor<'_> {
                         crate_key,
                         path,
                         module,
+                        file_module_path,
                         syntax_index,
                         specifier,
                         *context,
@@ -1128,6 +1515,7 @@ impl Extractor<'_> {
                         file_id,
                         path,
                         module,
+                        file_module_path,
                         syntax_index,
                         specifier,
                         *syntax_kind,
@@ -1148,22 +1536,9 @@ impl Extractor<'_> {
         crate_key: &str,
         file_id: FileId,
         module: Module,
-        parsed: &ast::SourceFile,
+        closures: &[ast::ClosureExpr],
     ) -> Result<()> {
-        let closures: Vec<_> = parsed
-            .syntax()
-            .descendants()
-            .filter_map(ast::ClosureExpr::cast)
-            .collect();
         for closure in closures {
-            if closure
-                .syntax()
-                .ancestors()
-                .skip(1)
-                .any(|node| ast::MacroCall::can_cast(node.kind()))
-            {
-                continue;
-            }
             let Some(owner_id) = self.semantic_call_owner_id(file_id, closure.syntax()) else {
                 let path = self.paths_by_file.get(&file_id.index()).cloned();
                 self.issue(
@@ -1265,19 +1640,18 @@ impl Extractor<'_> {
         &mut self,
         file_id: FileId,
         module: Module,
-        parsed: &ast::SourceFile,
+        let_stmts: &[(ast::Pat, ast::Expr)],
     ) {
-        for statement in parsed.syntax().descendants().filter_map(ast::LetStmt::cast) {
-            let Some(pattern) = statement.pat() else {
+        for (pattern, initializer) in let_stmts {
+            let candidates = self.callable_initializer_targets(file_id, module, initializer);
+            if !candidates.complete || candidates.target_ids.is_empty() {
                 continue;
-            };
-            let Some(initializer) = statement.initializer() else {
-                continue;
-            };
-            let candidates = self.callable_initializer_targets(file_id, module, &initializer);
-            let pattern_nodes =
-                std::iter::once(pattern.syntax().clone()).chain(pattern.syntax().descendants());
-            for ident in pattern_nodes.filter_map(ast::IdentPat::cast) {
+            }
+            for ident in pattern
+                .syntax()
+                .descendants()
+                .filter_map(ast::IdentPat::cast)
+            {
                 if ident.mut_token().is_some() || ident.ref_token().is_some() {
                     continue;
                 }
@@ -1443,48 +1817,49 @@ impl Extractor<'_> {
     fn index_external_aliases(
         &mut self,
         crate_key: &str,
-        module: Module,
-        syntax_index: &FileSyntaxIndex,
+        file_module_path: &[String],
         occurrences: &[Occurrence],
     ) {
         for occurrence in occurrences {
-            let (target_specifier, alias, glob, inline_ancestors, condition, span, extern_crate) =
+            let (target_specifier, alias, glob, module_scope, inline_ancestors, condition) =
                 match occurrence {
                     Occurrence::Use {
                         target_specifier,
                         alias,
                         glob,
+                        module_scope,
                         inline_ancestors,
                         condition,
-                        span,
                         ..
                     } => (
                         target_specifier,
                         alias,
                         *glob,
+                        *module_scope,
                         inline_ancestors,
                         condition,
-                        *span,
-                        false,
                     ),
                     Occurrence::ExternCrate {
                         specifier,
                         alias,
+                        module_scope,
                         inline_ancestors,
                         condition,
-                        span,
+                        ..
                     } => (
                         specifier,
                         alias,
                         false,
+                        *module_scope,
                         inline_ancestors,
                         condition,
-                        *span,
-                        true,
                     ),
                     _ => continue,
                 };
-            if glob || alias.as_deref() == Some("_") {
+            if !module_scope || glob || alias.as_deref() == Some("_") {
+                // Block-local aliases require lexical scope ranges. Keep their
+                // downstream type uses unresolved rather than leaking a name
+                // into the surrounding module.
                 continue;
             }
             let Some((external_name, external_kind)) =
@@ -1492,39 +1867,6 @@ impl Extractor<'_> {
             else {
                 continue;
             };
-            let module_level = if extern_crate {
-                let mut matches = syntax_index.extern_crates.get(&span).into_iter().flatten();
-                let Some(item) = matches.next() else {
-                    continue;
-                };
-                matches.next().is_none()
-                    && !item
-                        .syntax()
-                        .ancestors()
-                        .any(|node| ast::StmtList::can_cast(node.kind()))
-            } else {
-                let mut matches = syntax_index
-                    .use_trees
-                    .get(&span)
-                    .into_iter()
-                    .flatten()
-                    .filter(|tree| tree.star_token().is_some() == glob)
-                    .filter(|tree| self.use_tree_alias(tree).as_deref() == alias.as_deref());
-                let Some(tree) = matches.next() else {
-                    continue;
-                };
-                matches.next().is_none()
-                    && !tree
-                        .syntax()
-                        .ancestors()
-                        .any(|node| ast::StmtList::can_cast(node.kind()))
-            };
-            if !module_level {
-                // Block-local aliases require lexical scope ranges. Keep their
-                // downstream type uses unresolved rather than leaking a name
-                // into the surrounding module.
-                continue;
-            }
             let visible_name = alias.as_deref().or_else(|| {
                 target_specifier
                     .trim_start_matches("::")
@@ -1534,7 +1876,7 @@ impl Extractor<'_> {
             let Some(visible_name) = visible_name.filter(|name| !name.is_empty()) else {
                 continue;
             };
-            let mut module_path = self.module_path(module);
+            let mut module_path = file_module_path.to_vec();
             module_path.extend(inline_ancestors.iter().cloned());
             let key = (crate_key.into(), module_path, visible_name.into());
             self.external_aliases
@@ -1777,6 +2119,7 @@ impl Extractor<'_> {
         crate_key: &str,
         path: &str,
         module: Module,
+        file_module_path: &[String],
         syntax_index: &FileSyntaxIndex,
         specifier: &str,
         context: TypeUseContext,
@@ -1837,7 +2180,7 @@ impl Extractor<'_> {
             .resolve_path_per_ns(type_path)
             .and_then(|resolution| resolution.type_ns);
         let location = SourceLocation::from_span(path, span);
-        let mut lexical_module_path = self.module_path(module);
+        let mut lexical_module_path = file_module_path.to_vec();
         lexical_module_path.extend(inline_ancestors.iter().cloned());
         let resolution = self.classify_type_resolution(
             crate_key,
@@ -1873,6 +2216,7 @@ impl Extractor<'_> {
         file_id: FileId,
         path: &str,
         module: Module,
+        file_module_path: &[String],
         syntax_index: &FileSyntaxIndex,
         specifier: &str,
         syntax_kind: CallSyntaxKind,
@@ -2010,10 +2354,11 @@ impl Extractor<'_> {
                 let Some(callee) = call.expr() else {
                     return Ok(());
                 };
-                let Some((resolution, dispatch, algorithm)) = self.classify_function_call(
+                let Some(outcome) = self.classify_function_call(
                     crate_key,
                     file_id,
                     module,
+                    file_module_path,
                     &callee,
                     specifier,
                     inline_ancestors,
@@ -2025,7 +2370,35 @@ impl Extractor<'_> {
                     // function calls in the shared call graph vocabulary.
                     return Ok(());
                 };
-                (call.syntax().clone(), resolution, dispatch, algorithm)
+                match outcome {
+                    FunctionCallOutcome::Immediate {
+                        resolution,
+                        dispatch,
+                        algorithm,
+                    } => (call.syntax().clone(), resolution, dispatch, algorithm),
+                    FunctionCallOutcome::DeferredClosure { callable_key } => {
+                        let Some(source) = self.semantic_call_owner_id(file_id, call.syntax())
+                        else {
+                            self.issue(
+                                "RUST_HIR_CALL_OWNER_UNAVAILABLE",
+                                Some(path.into()),
+                                format!("call {specifier:?} has no exact caller symbol"),
+                            );
+                            return Ok(());
+                        };
+                        self.deferred_closure_calls.push(DeferredClosureCall {
+                            crate_key: crate_key.into(),
+                            source,
+                            specifier: specifier.into(),
+                            condition,
+                            location,
+                            call_key,
+                            syntax_kind,
+                            callable_key,
+                        });
+                        return Ok(());
+                    }
+                }
             }
             CallSyntaxKind::Method => {
                 let matches = syntax_index
@@ -2060,7 +2433,7 @@ impl Extractor<'_> {
                 let (resolution, dispatch, algorithm) = self.classify_method_call(
                     crate_key,
                     file_id,
-                    module,
+                    file_module_path,
                     call,
                     specifier,
                     inline_ancestors,
@@ -2113,16 +2486,17 @@ impl Extractor<'_> {
         crate_key: &str,
         file_id: FileId,
         module: Module,
+        file_module_path: &[String],
         callee: &ast::Expr,
         specifier: &str,
         inline_ancestors: &[String],
         condition: &Condition,
         location: &SourceLocation,
-    ) -> Result<Option<(SemanticResolution, &'static str, Option<&'static str>)>> {
+    ) -> Result<Option<FunctionCallOutcome>> {
         let Some(callable) = self.sema.resolve_expr_as_callable(callee) else {
             let resolution = self.external_call_or_unresolved(
                 crate_key,
-                module,
+                file_module_path,
                 specifier,
                 inline_ancestors,
                 condition,
@@ -2134,7 +2508,11 @@ impl Extractor<'_> {
             } else {
                 "unresolved"
             };
-            return Ok(Some((resolution, dispatch, None)));
+            return Ok(Some(FunctionCallOutcome::Immediate {
+                resolution,
+                dispatch,
+                algorithm: None,
+            }));
         };
         match callable.kind() {
             CallableKind::Function(function) => {
@@ -2145,14 +2523,22 @@ impl Extractor<'_> {
                     if let Some((resolution, dispatch)) = self.concrete_trait_function_resolution(
                         crate_key, file_id, callee, function, specifier, location,
                     )? {
-                        return Ok(Some((resolution, dispatch, None)));
+                        return Ok(Some(FunctionCallOutcome::Immediate {
+                            resolution,
+                            dispatch,
+                            algorithm: None,
+                        }));
                     }
                     let resolution = self.closed_trait_call_resolution(
                         crate_key, trait_, function, specifier, location,
                     )?;
                     let algorithm = (resolution.status == ResolutionStatus::Candidates)
                         .then_some("rust-analyzer-local-trait-impls-v1");
-                    return Ok(Some((resolution, "trait_associated", algorithm)));
+                    return Ok(Some(FunctionCallOutcome::Immediate {
+                        resolution,
+                        dispatch: "trait_associated",
+                        algorithm,
+                    }));
                 }
                 let resolution = self.exact_function_resolution(
                     crate_key,
@@ -2167,30 +2553,31 @@ impl Extractor<'_> {
                 } else {
                     "static"
                 };
-                Ok(Some((resolution, dispatch, None)))
+                Ok(Some(FunctionCallOutcome::Immediate {
+                    resolution,
+                    dispatch,
+                    algorithm: None,
+                }))
             }
             CallableKind::Closure(closure) => {
                 let key = closure
                     .display_with_id(self.db, module.krate(self.db).to_display_target(self.db));
-                let resolution = if let Some(target) =
-                    self.closure_nodes_by_callable.get(&key).cloned()
-                {
-                    SemanticResolution {
-                        target_ids: vec![target],
-                        status: ResolutionStatus::Resolved,
-                        precision: Precision::Exact,
-                        reason: None,
-                    }
+                if let Some(target) = self.closure_nodes_by_callable.get(&key).cloned() {
+                    Ok(Some(FunctionCallOutcome::Immediate {
+                        resolution: SemanticResolution {
+                            target_ids: vec![target],
+                            status: ResolutionStatus::Resolved,
+                            precision: Precision::Exact,
+                            reason: None,
+                        },
+                        dispatch: "closure",
+                        algorithm: None,
+                    }))
                 } else {
-                    self.unresolved_resolution(
-                        crate_key,
-                        "call",
-                        specifier,
-                        location,
-                        "rust-analyzer resolved a closure callable whose source identity is unavailable",
-                    )?
-                };
-                Ok(Some((resolution, "closure", None)))
+                    Ok(Some(FunctionCallOutcome::DeferredClosure {
+                        callable_key: key,
+                    }))
+                }
             }
             CallableKind::FnPtr => {
                 let candidates = self.fn_pointer_candidates(callee);
@@ -2215,7 +2602,11 @@ impl Extractor<'_> {
                 };
                 let algorithm = (resolution.status == ResolutionStatus::Candidates)
                     .then_some("rust-immutable-fn-pointer-flow-v1");
-                Ok(Some((resolution, "function_pointer", algorithm)))
+                Ok(Some(FunctionCallOutcome::Immediate {
+                    resolution,
+                    dispatch: "function_pointer",
+                    algorithm,
+                }))
             }
             CallableKind::FnImpl(_) => {
                 let resolution = self.unresolved_resolution(
@@ -2225,7 +2616,11 @@ impl Extractor<'_> {
                     location,
                     "Fn trait dispatch has no complete local points-to set",
                 )?;
-                Ok(Some((resolution, "fn_trait", None)))
+                Ok(Some(FunctionCallOutcome::Immediate {
+                    resolution,
+                    dispatch: "fn_trait",
+                    algorithm: None,
+                }))
             }
             CallableKind::TupleStruct(_) | CallableKind::TupleEnumVariant(_) => Ok(None),
         }
@@ -2236,7 +2631,7 @@ impl Extractor<'_> {
         &mut self,
         crate_key: &str,
         file_id: FileId,
-        module: Module,
+        file_module_path: &[String],
         call: &ast::MethodCallExpr,
         specifier: &str,
         inline_ancestors: &[String],
@@ -2246,7 +2641,7 @@ impl Extractor<'_> {
         let Some(function) = self.sema.resolve_method_call(call) else {
             let resolution = self.external_call_or_unresolved(
                 crate_key,
-                module,
+                file_module_path,
                 specifier,
                 inline_ancestors,
                 condition,
@@ -2315,7 +2710,10 @@ impl Extractor<'_> {
             });
         }
         let definition = Definition::Function(function);
-        if self.node_ids.contains_key(&definition) && self.function_requires_instance(function) {
+        if (self.node_ids.contains_key(&definition)
+            || self.sysroot_node_ids.contains_key(&definition))
+            && self.function_requires_instance(function)
+        {
             return self.unresolved_resolution(
                 crate_key,
                 "call",
@@ -2434,63 +2832,79 @@ impl Extractor<'_> {
         specifier: &str,
         location: &SourceLocation,
     ) -> Result<SemanticResolution> {
-        if matches!(trait_.visibility(self.db), Visibility::Public) {
-            return self.unresolved_resolution(
+        let outcome = if let Some(cached) = self.closed_trait_cache.get(&(trait_, trait_function)) {
+            cached.clone()
+        } else {
+            let computed = if matches!(trait_.visibility(self.db), Visibility::Public) {
+                ClosedTraitOutcome::PublicOpen
+            } else {
+                let method_name = trait_function.name(self.db);
+                let mut targets = BTreeSet::new();
+                let mut complete = true;
+                let impls = Impl::all_for_trait(self.db, trait_);
+                for impl_ in impls
+                    .iter()
+                    .copied()
+                    .filter(|impl_| !impl_.is_negative(self.db))
+                {
+                    let implementation = impl_.items(self.db).into_iter().find_map(|item| {
+                        let function = item.as_function()?;
+                        (function.name(self.db) == method_name).then_some(function)
+                    });
+                    if let Some(function) = implementation {
+                        if let Some(target) =
+                            self.node_ids.get(&Definition::Function(function)).cloned()
+                        {
+                            targets.insert(target);
+                        } else {
+                            complete = false;
+                        }
+                    } else if trait_function.has_body(self.db) {
+                        if let Some(target) = self
+                            .node_ids
+                            .get(&Definition::Function(trait_function))
+                            .cloned()
+                        {
+                            targets.insert(target);
+                        } else {
+                            complete = false;
+                        }
+                    } else {
+                        complete = false;
+                    }
+                }
+                if impls.is_empty() || !complete || targets.is_empty() {
+                    ClosedTraitOutcome::Incomplete
+                } else {
+                    ClosedTraitOutcome::Closed(targets.into_iter().collect())
+                }
+            };
+            self.closed_trait_cache
+                .insert((trait_, trait_function), computed.clone());
+            computed
+        };
+        match outcome {
+            ClosedTraitOutcome::PublicOpen => self.unresolved_resolution(
                 crate_key,
                 "call",
                 specifier,
                 location,
                 "public trait dispatch is open to implementations outside the confined crate graph",
-            );
-        }
-        let method_name = trait_function.name(self.db);
-        let mut targets = BTreeSet::new();
-        let mut complete = true;
-        let impls = Impl::all_for_trait(self.db, trait_);
-        for impl_ in impls
-            .iter()
-            .copied()
-            .filter(|impl_| !impl_.is_negative(self.db))
-        {
-            let implementation = impl_.items(self.db).into_iter().find_map(|item| {
-                let function = item.as_function()?;
-                (function.name(self.db) == method_name).then_some(function)
-            });
-            if let Some(function) = implementation {
-                if let Some(target) = self.node_ids.get(&Definition::Function(function)).cloned() {
-                    targets.insert(target);
-                } else {
-                    complete = false;
-                }
-            } else if trait_function.has_body(self.db) {
-                if let Some(target) = self
-                    .node_ids
-                    .get(&Definition::Function(trait_function))
-                    .cloned()
-                {
-                    targets.insert(target);
-                } else {
-                    complete = false;
-                }
-            } else {
-                complete = false;
-            }
-        }
-        if impls.is_empty() || !complete || targets.is_empty() {
-            return self.unresolved_resolution(
+            ),
+            ClosedTraitOutcome::Incomplete => self.unresolved_resolution(
                 crate_key,
                 "call",
                 specifier,
                 location,
                 "trait dispatch candidates are not complete in the confined crate graph",
-            );
+            ),
+            ClosedTraitOutcome::Closed(target_ids) => Ok(SemanticResolution {
+                target_ids,
+                status: ResolutionStatus::Candidates,
+                precision: Precision::Overapprox,
+                reason: Some("closed non-public trait implementation set".into()),
+            }),
         }
-        Ok(SemanticResolution {
-            target_ids: targets.into_iter().collect(),
-            status: ResolutionStatus::Candidates,
-            precision: Precision::Overapprox,
-            reason: Some("closed non-public trait implementation set".into()),
-        })
     }
 
     fn fn_pointer_candidates(&self, callee: &ast::Expr) -> CallCandidateSet {
@@ -2525,14 +2939,14 @@ impl Extractor<'_> {
     fn external_call_or_unresolved(
         &mut self,
         crate_key: &str,
-        module: Module,
+        file_module_path: &[String],
         specifier: &str,
         inline_ancestors: &[String],
         condition: &Condition,
         location: &SourceLocation,
         unresolved_reason: &str,
     ) -> Result<SemanticResolution> {
-        let mut module_path = self.module_path(module);
+        let mut module_path = file_module_path.to_vec();
         module_path.extend(inline_ancestors.iter().cloned());
         let external = self
             .external_metadata(crate_key, specifier)
@@ -2811,7 +3225,12 @@ impl Extractor<'_> {
         target_kind: &str,
         definition: Definition,
     ) -> Result<ClassifiedTarget> {
-        if let Some(node_id) = self.node_ids.get(&definition).cloned() {
+        if let Some(node_id) = self
+            .node_ids
+            .get(&definition)
+            .or_else(|| self.sysroot_node_ids.get(&definition))
+            .cloned()
+        {
             return Ok(ClassifiedTarget::Concrete {
                 node_id,
                 external: false,
@@ -2992,8 +3411,7 @@ impl Extractor<'_> {
             display_name: Some(display_name),
             properties: node_properties,
         })?;
-        self.node_ids.insert(definition, node_id.clone());
-        self.resolvers.insert(definition, resolver);
+        self.sysroot_node_ids.insert(definition, node_id.clone());
         Ok(ClassifiedTarget::Concrete {
             node_id,
             external: false,
@@ -3376,21 +3794,16 @@ impl Extractor<'_> {
         }
         if let Some(kind) = self
             .external_crates
-            .get(&(crate_key.into(), root.into()))
-            .cloned()
+            .get(crate_key)
+            .and_then(|crates| crates.get(root))
         {
-            return Some((root.into(), kind));
+            return Some((root.into(), kind.clone()));
         }
-        let normalized: BTreeSet<_> = self
-            .external_crates
-            .iter()
-            .filter(|((from_crate, _), _)| from_crate == crate_key)
-            .filter(|((_, name), _)| name.replace('-', "_") == root)
-            .map(|((_, name), kind)| (name.clone(), kind.clone()))
-            .collect();
-        (normalized.len() == 1)
-            .then(|| normalized.into_iter().next())
-            .flatten()
+        self.external_crates_normalized
+            .get(crate_key)
+            .and_then(|crates| crates.get(root))
+            .and_then(Option::as_ref)
+            .cloned()
     }
 
     #[allow(clippy::too_many_arguments)]

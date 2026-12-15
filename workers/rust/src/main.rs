@@ -69,7 +69,7 @@ fn run() -> Result<()> {
     let performance = std::mem::take(&mut result.performance);
     let encoding = requested_evidence_encoding();
     let stdout = std::io::stdout();
-    let mut writer = CountingWriter::new(BufWriter::new(stdout.lock()));
+    let mut writer = CountingWriter::new(BufWriter::with_capacity(256 * 1024, stdout.lock()));
     // Events are built and written one at a time from the owned scan result,
     // so the result and a second copy of it as events are never both resident.
     #[cfg(debug_assertions)]

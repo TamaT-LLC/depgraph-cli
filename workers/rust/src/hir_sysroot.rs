@@ -138,7 +138,10 @@ pub(crate) fn load_attested_sysroot(
         "library/alloc/src/lib.rs",
         "library/std/src/lib.rs",
     ] {
-        if !files.iter().any(|source| source.rel_path == required) {
+        if files
+            .binary_search_by(|source| source.rel_path.as_str().cmp(required))
+            .is_err()
+        {
             return Err(format!(
                 "the attested Rust sysroot inventory is missing {required}"
             ));

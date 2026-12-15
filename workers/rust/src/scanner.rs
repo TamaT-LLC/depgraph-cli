@@ -4,8 +4,8 @@ use crate::{
     RUST_SYSROOT_COMPONENT_VERSION, RUST_SYSROOT_CONTRACT_VERSION, RUST_SYSROOT_SOURCE_LAYOUT,
     RUST_TOOLCHAIN_BASELINE, RUSTC_BASELINE_COMMIT,
     hir_project::{
-        HirProjectMode, HirProjectProfile, InventorySource, ProjectModelErrorKind,
-        SafeProjectModel, build_safe_project_model_with_sysroot,
+        HirProjectMode, HirProjectProfile, HirSyntaxFacts, InventorySource, ProjectModelErrorKind,
+        SafeProjectModel, build_safe_project_model_with_sysroot_owned,
     },
     hir_semantic::{
         SemanticCrateContext, SemanticDelta, extract_semantic_delta, hir_evidence_property_defaults,
@@ -36,7 +36,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ffi::OsStr,
     fs,
     path::{Component, Path, PathBuf},
@@ -82,6 +82,10 @@ struct SourceUnit {
     rel_path: String,
     package_index: Option<usize>,
     text: Option<String>,
+    /// Pre-extracted cfg predicates and crate-root sysroot facts collected
+    /// during the initial `syn::parse_file` pass so HIR project building does
+    /// not re-parse every file.
+    hir_syntax_facts: Option<HirSyntaxFacts>,
     /// Only these facts outlive the syntax tree: each tree is dropped right
     /// after its occurrences are collected so a scan never holds every tree.
     parsed: bool,
@@ -432,7 +436,11 @@ fn scan_with_shared_site_evidence(
     let toolchain_remediation =
         rust_hir_toolchain_remediation(&declared_toolchain, hir_toolchain_status);
 
-    let (documents, discovery_failures) = discover_manifests(&root, inventory.as_ref())?;
+    let DiscoveredManifests {
+        documents,
+        failures: discovery_failures,
+        walked_rust_sources,
+    } = discover_manifests(&root, inventory.as_ref())?;
     let metadata_manifest = documents
         .iter()
         .find(|document| document.rel_path == "Cargo.toml")
@@ -646,7 +654,8 @@ fn scan_with_shared_site_evidence(
         })
         .map(|document| document.dir.clone())
         .collect();
-    let sources = state.discover_sources(&packages, &inactive_manifest_dirs)?;
+    let mut sources =
+        state.discover_sources(&packages, &inactive_manifest_dirs, walked_rust_sources)?;
     state.add_targets(&packages)?;
     state.add_manifest_dependencies(&packages, lock.path.as_deref())?;
     state.add_unexecuted_build_capabilities(&packages)?;
@@ -667,7 +676,7 @@ fn scan_with_shared_site_evidence(
     let hir_project_started = Instant::now();
     let hir_model = state.build_hir_project_model(
         &packages,
-        &sources,
+        &mut sources,
         metadata_succeeded,
         metadata_manifest.is_some(),
         hir_toolchain_status,
@@ -1018,6 +1027,7 @@ impl State {
         &mut self,
         packages: &[Package],
         inactive_manifest_dirs: &[PathBuf],
+        walked_rust_sources: Option<Vec<PathBuf>>,
     ) -> Result<Vec<SourceUnit>> {
         let mut paths = Vec::new();
         let root = self.root.clone();
@@ -1026,6 +1036,8 @@ impl State {
                 .paths()
                 .map(|relative| root.join(relative))
                 .collect::<Vec<_>>()
+        } else if let Some(walked_rust_sources) = walked_rust_sources {
+            walked_rust_sources
         } else {
             WalkDir::new(&root)
                 .follow_links(false)
@@ -1071,14 +1083,17 @@ impl State {
         }
         paths.sort();
 
+        let mut canonical_dirs: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
         let mut sources = Vec::with_capacity(paths.len());
         for abs_path in paths {
             let original_rel_path = relative_path(&self.root, &abs_path);
             let source_result =
-                canonical_file_within(&self.root, &abs_path).and_then(|canonical| {
-                    fs::read_to_string(&canonical)
-                        .with_context(|| format!("read {original_rel_path}"))
-                });
+                canonical_file_within_cached(&self.root, &abs_path, &mut canonical_dirs).and_then(
+                    |canonical| {
+                        fs::read_to_string(&canonical)
+                            .with_context(|| format!("read {original_rel_path}"))
+                    },
+                );
             let rel_path = if source_result.is_ok() {
                 original_rel_path.clone()
             } else {
@@ -1164,6 +1179,10 @@ impl State {
                 .is_some_and(|syntax| syntax_mentions_attribute(syntax, "no_implicit_prelude"));
             let mut occurrences = syntax.as_ref().map(collect_occurrences).unwrap_or_default();
             occurrences.shrink_to_fit();
+            let hir_syntax_facts = source.as_ref().map(|_| match syntax.as_ref() {
+                Some(syntax) => HirSyntaxFacts::extract(syntax),
+                None => HirSyntaxFacts::ParseError,
+            });
             drop(syntax);
             // proc-macro2 keeps a per-thread copy of every parsed source for
             // span locations. Occurrences store plain line/column spans, and
@@ -1173,6 +1192,7 @@ impl State {
                 rel_path,
                 package_index,
                 text: source,
+                hir_syntax_facts,
                 parsed,
                 no_std,
                 no_implicit_prelude,
@@ -1283,7 +1303,7 @@ impl State {
     fn build_hir_project_model(
         &mut self,
         packages: &[Package],
-        sources: &[SourceUnit],
+        sources: &mut [SourceUnit],
         metadata_succeeded: bool,
         manifest_found: bool,
         hir_toolchain_status: ToolchainProbeStatus,
@@ -1312,12 +1332,13 @@ impl State {
         }
 
         let inventory: Vec<_> = sources
-            .iter()
+            .iter_mut()
             .filter_map(|source| {
-                source.text.as_ref().map(|text| InventorySource {
+                source.text.take().map(|text| InventorySource {
                     rel_path: source.rel_path.clone(),
                     package_index: source.package_index,
-                    text: text.clone(),
+                    text,
+                    syntax_facts: source.hir_syntax_facts.take(),
                 })
             })
             .collect();
@@ -1375,10 +1396,10 @@ impl State {
                 None
             }
         };
-        match build_safe_project_model_with_sysroot(
+        match build_safe_project_model_with_sysroot_owned(
             packages,
-            &inventory,
-            sysroot.as_ref(),
+            inventory,
+            sysroot,
             &project_profile,
             Path::new(""),
         ) {
@@ -2199,28 +2220,28 @@ impl State {
     }
 
     fn propagate_module_contexts(&mut self, sources: &[SourceUnit]) {
-        loop {
-            let mut additions = Vec::new();
-            for source in sources {
-                let (Some(package_index), true) = (source.package_index, source.parsed) else {
-                    continue;
-                };
-                let Some(contexts) = self
-                    .source_module_contexts
-                    .get(&(package_index, source.rel_path.clone()))
-                    .cloned()
-                else {
-                    continue;
-                };
-                for occurrence in
-                    source
-                        .occurrences
-                        .iter()
-                        .filter_map(|occurrence| match occurrence {
-                            Occurrence::Module { .. } => Some(occurrence.clone()),
-                            _ => None,
-                        })
-                {
+        let mut sources_by_key: HashMap<(usize, &str), usize> = HashMap::new();
+        for (index, source) in sources.iter().enumerate() {
+            if let (Some(package_index), true) = (source.package_index, source.parsed) {
+                sources_by_key.insert((package_index, source.rel_path.as_str()), index);
+            }
+        }
+        let mut outgoing_cache: HashMap<usize, Vec<(String, Vec<String>, String)>> = HashMap::new();
+        let mut worklist = VecDeque::new();
+        for ((package_index, rel_path), contexts) in &self.source_module_contexts {
+            for context in contexts {
+                worklist.push_back(((*package_index, rel_path.clone()), context.clone()));
+            }
+        }
+        while let Some(((package_index, rel_path), context)) = worklist.pop_front() {
+            let Some(&source_index) = sources_by_key.get(&(package_index, rel_path.as_str()))
+            else {
+                continue;
+            };
+            let edges = outgoing_cache.entry(source_index).or_insert_with(|| {
+                let source = &sources[source_index];
+                let mut edges = Vec::new();
+                for occurrence in &source.occurrences {
                     let Occurrence::Module {
                         name,
                         inline: false,
@@ -2233,40 +2254,35 @@ impl State {
                     };
                     let (_, candidates) = module_file_candidates(
                         &source.rel_path,
-                        &name,
-                        &inline_ancestors,
+                        name,
+                        inline_ancestors,
                         path_override.as_deref(),
                     );
                     for candidate in candidates {
                         let candidate = slash_path(&normalize_path(&candidate));
-                        if !self.file_nodes.contains_key(&candidate) {
-                            continue;
-                        }
-                        for context in &contexts {
-                            let mut path = context.path.clone();
-                            path.extend(inline_ancestors.iter().cloned());
-                            path.push(name.clone());
-                            additions.push((
-                                (package_index, candidate.clone()),
-                                ModuleContext {
-                                    scope: context.scope.clone(),
-                                    path,
-                                },
-                            ));
+                        if self.file_nodes.contains_key(&candidate) {
+                            edges.push((candidate, inline_ancestors.clone(), name.clone()));
                         }
                     }
                 }
-            }
-            let mut changed = false;
-            for (key, context) in additions {
-                changed |= self
+                edges
+            });
+            for (candidate, inline_ancestors, name) in edges.iter() {
+                let mut path = context.path.clone();
+                path.extend(inline_ancestors.iter().cloned());
+                path.push(name.clone());
+                let child = ModuleContext {
+                    scope: context.scope.clone(),
+                    path,
+                };
+                if self
                     .source_module_contexts
-                    .entry(key)
+                    .entry((package_index, candidate.clone()))
                     .or_default()
-                    .insert(context);
-            }
-            if !changed {
-                break;
+                    .insert(child.clone())
+                {
+                    worklist.push_back(((package_index, candidate.clone()), child));
+                }
             }
         }
     }
@@ -2822,18 +2838,7 @@ impl State {
             }
             let source_node = self.file_nodes[&source.rel_path].clone();
             let import_bindings = syntax_import_bindings(&source.occurrences);
-            for occurrence in source
-                .occurrences
-                .iter()
-                .filter_map(|occurrence| match occurrence {
-                    Occurrence::Call { .. }
-                    | Occurrence::Module { inline: true, .. }
-                    | Occurrence::TypeDefinition { .. }
-                    | Occurrence::ItemDefinition { .. }
-                    | Occurrence::ItemMacroInvocation { .. } => None,
-                    _ => Some(occurrence.clone()),
-                })
-            {
+            for occurrence in &source.occurrences {
                 match occurrence {
                     Occurrence::Use {
                         target_specifier,
@@ -2850,27 +2855,27 @@ impl State {
                         let resolution = self.resolve_rust_path_through_reexports(
                             packages,
                             source.package_index,
-                            &target_specifier,
+                            target_specifier,
                             &source.rel_path,
-                            &inline_ancestors,
-                            span,
+                            inline_ancestors,
+                            *span,
                             Some(&mut reexport_chain),
                         )?;
-                        let (site_kind, edge_kind) = if reexport {
+                        let (site_kind, edge_kind) = if *reexport {
                             ("rust_reexport", "reexports")
                         } else {
                             ("rust_use", "imports")
                         };
                         // The same import facts the HIR adapter records, so the
                         // agent tools can name the imported binding (Issue #566).
-                        let mut evidence = source_evidence(&source.rel_path, span, site_kind);
+                        let mut evidence = source_evidence(&source.rel_path, *span, site_kind);
                         evidence
                             .properties
                             .insert("target_specifier".into(), json!(target_specifier));
-                        evidence.properties.insert("glob".into(), json!(glob));
+                        evidence.properties.insert("glob".into(), json!(*glob));
                         evidence
                             .properties
-                            .insert("reexport".into(), json!(reexport));
+                            .insert("reexport".into(), json!(*reexport));
                         if let Some(alias) = alias {
                             evidence.properties.insert("alias".into(), json!(alias));
                         }
@@ -2894,9 +2899,9 @@ impl State {
                         self.add_site(
                             &source_node,
                             site_kind,
-                            &site_specifier,
+                            site_specifier,
                             edge_kind,
-                            condition,
+                            condition.clone(),
                             resolution,
                             evidence,
                         )?;
@@ -2911,11 +2916,11 @@ impl State {
                     } => {
                         let occurrence_key = TypeUseOccurrenceKey::from_occurrence(
                             &source.rel_path,
-                            &specifier,
-                            context,
-                            &inline_ancestors,
-                            &condition,
-                            span,
+                            specifier,
+                            *context,
+                            inline_ancestors,
+                            condition,
+                            *span,
                         );
                         if self.semantic_type_use_occurrences.contains(&occurrence_key) {
                             continue;
@@ -2923,15 +2928,15 @@ impl State {
                         let resolution = self.resolve_rust_type_fallback(
                             packages,
                             source.package_index,
-                            &specifier,
+                            specifier,
                             &source.rel_path,
-                            &inline_ancestors,
-                            &condition,
+                            inline_ancestors,
+                            condition,
                             &import_bindings,
-                            span,
+                            *span,
                         )?;
                         let mut evidence =
-                            source_evidence(&source.rel_path, span, "Rust type-use fallback");
+                            source_evidence(&source.rel_path, *span, "Rust type-use fallback");
                         evidence.properties.insert(
                             "type_use_context".into(),
                             Value::String(context.as_str().into()),
@@ -2954,9 +2959,9 @@ impl State {
                         self.add_site(
                             &source_node,
                             "type_use",
-                            &specifier,
+                            specifier,
                             "type_uses",
-                            condition,
+                            condition.clone(),
                             resolution,
                             evidence,
                         )?;
@@ -2968,20 +2973,21 @@ impl State {
                         inline_ancestors,
                         condition,
                         span,
+                        ..
                     } => {
                         let resolution = self.resolve_rust_path(
                             packages,
                             source.package_index,
-                            &specifier,
+                            specifier,
                             &source.rel_path,
-                            &inline_ancestors,
-                            span,
+                            inline_ancestors,
+                            *span,
                         )?;
                         let site_specifier = alias
                             .as_deref()
                             .map(|alias| format!("{specifier} as {alias}"))
                             .unwrap_or_else(|| specifier.clone());
-                        let mut evidence = source_evidence(&source.rel_path, span, "extern crate");
+                        let mut evidence = source_evidence(&source.rel_path, *span, "extern crate");
                         evidence
                             .properties
                             .insert("target_specifier".into(), json!(specifier));
@@ -2993,7 +2999,7 @@ impl State {
                             "extern_crate",
                             &site_specifier,
                             "imports",
-                            condition,
+                            condition.clone(),
                             resolution,
                             evidence,
                         )?;
@@ -3009,19 +3015,19 @@ impl State {
                     } => {
                         let (specifier, resolution) = self.resolve_module_file(
                             source,
-                            &name,
-                            &inline_ancestors,
+                            name,
+                            inline_ancestors,
                             path_override.as_deref(),
-                            span,
+                            *span,
                         )?;
                         self.add_site(
                             &source_node,
                             "module_declaration",
                             &specifier,
                             "imports",
-                            condition,
+                            condition.clone(),
                             resolution,
-                            source_evidence(&source.rel_path, span, "external module declaration"),
+                            source_evidence(&source.rel_path, *span, "external module declaration"),
                         )?;
                         self.increment_file_site(&source.rel_path);
                     }
@@ -3034,10 +3040,10 @@ impl State {
                     } => {
                         let (specifier, resolution) = self.resolve_include(
                             &source.rel_path,
-                            &macro_name,
-                            argument,
-                            &raw_argument,
-                            span,
+                            macro_name,
+                            argument.clone(),
+                            raw_argument,
+                            *span,
                         )?;
                         let edge_kind = if macro_name == "include" {
                             "imports"
@@ -3046,12 +3052,12 @@ impl State {
                         };
                         self.add_site(
                             &source_node,
-                            &macro_name,
+                            macro_name,
                             &specifier,
                             edge_kind,
-                            condition,
+                            condition.clone(),
                             resolution,
-                            source_evidence(&source.rel_path, span, &format!("{macro_name}!")),
+                            source_evidence(&source.rel_path, *span, &format!("{macro_name}!")),
                         )?;
                         self.increment_file_site(&source.rel_path);
                     }
@@ -3068,7 +3074,7 @@ impl State {
                             coverage_reason,
                             reason,
                             message,
-                        ) = if boundary_kind == crate::source::MacroExpansionBoundaryKind::Bang {
+                        ) = if *boundary_kind == crate::source::MacroExpansionBoundaryKind::Bang {
                             (
                                 "macro_expansion",
                                 "macro_expansion",
@@ -3089,14 +3095,14 @@ impl State {
                         };
                         let unknown = self.unknown_node(
                             node_kind,
-                            &specifier,
+                            specifier,
                             &source.rel_path,
-                            span,
+                            *span,
                             reason,
                         )?;
                         let mut evidence = source_evidence(
                             &source.rel_path,
-                            span,
+                            *span,
                             "safe macro expansion boundary",
                         );
                         evidence.properties.insert(
@@ -3110,9 +3116,9 @@ impl State {
                         let site_id = self.add_site(
                             &source_node,
                             site_kind,
-                            &specifier,
+                            specifier,
                             "expands",
-                            condition,
+                            condition.clone(),
                             unresolved(unknown, reason),
                             evidence.clone(),
                         )?;
@@ -3138,7 +3144,7 @@ impl State {
                         span,
                     } => {
                         let out_dir = variable.as_deref() == Some("OUT_DIR");
-                        let specifier = variable.as_deref().unwrap_or(&raw_argument);
+                        let specifier = variable.as_deref().unwrap_or(raw_argument.as_str());
                         let (node_kind, diagnostic_code, coverage_reason, reason, message) =
                             if out_dir {
                                 (
@@ -3161,18 +3167,18 @@ impl State {
                             node_kind,
                             specifier,
                             &source.rel_path,
-                            span,
+                            *span,
                             reason,
                         )?;
                         let mut evidence = source_evidence(
                             &source.rel_path,
-                            span,
+                            *span,
                             "safe build environment boundary",
                         );
                         evidence
                             .properties
                             .insert("macro_name".into(), Value::String(macro_name.clone()));
-                        if let Some(variable) = &variable {
+                        if let Some(variable) = variable {
                             evidence.properties.insert(
                                 "environment_variable".into(),
                                 Value::String(variable.clone()),
@@ -3187,7 +3193,7 @@ impl State {
                             "build_environment",
                             specifier,
                             "reads_build_environment",
-                            condition,
+                            condition.clone(),
                             unresolved(unknown, reason),
                             evidence.clone(),
                         )?;
@@ -3215,14 +3221,14 @@ impl State {
                         self.reasons.insert("unsupported-attribute".into());
                         let unknown = self.unknown_node(
                             "rust_attribute",
-                            &specifier,
+                            specifier,
                             &source.rel_path,
-                            span,
-                            &reason,
+                            *span,
+                            reason,
                         )?;
                         let mut evidence = source_evidence(
                             &source.rel_path,
-                            span,
+                            *span,
                             "unsupported Rust attribute payload",
                         );
                         evidence.properties.insert(
@@ -3232,10 +3238,10 @@ impl State {
                         let site_id = self.add_site(
                             &source_node,
                             "unsupported_attribute",
-                            &specifier,
+                            specifier,
                             "requires",
-                            condition,
-                            unresolved(unknown, &reason),
+                            condition.clone(),
+                            unresolved(unknown, reason),
                             evidence.clone(),
                         )?;
                         self.increment_file_site(&source.rel_path);
@@ -3261,14 +3267,14 @@ impl State {
                         let reason = "built-in macro arguments could not be inspected in safe scan";
                         let unknown = self.unknown_node(
                             "rust_macro_arguments",
-                            &specifier,
+                            specifier,
                             &source.rel_path,
-                            span,
+                            *span,
                             reason,
                         )?;
                         let mut evidence = source_evidence(
                             &source.rel_path,
-                            span,
+                            *span,
                             "unsupported built-in macro arguments",
                         );
                         evidence.properties.insert(
@@ -3278,9 +3284,9 @@ impl State {
                         let site_id = self.add_site(
                             &source_node,
                             "unsupported_macro_arguments",
-                            &specifier,
+                            specifier,
                             "requires",
-                            condition,
+                            condition.clone(),
                             unresolved(unknown, reason),
                             evidence.clone(),
                         )?;
@@ -3297,9 +3303,9 @@ impl State {
                             evidence,
                         );
                     }
-                    Occurrence::Call { .. } => {}
-                    Occurrence::Module { inline: true, .. } => {}
-                    Occurrence::TypeDefinition { .. }
+                    Occurrence::Call { .. }
+                    | Occurrence::Module { inline: true, .. }
+                    | Occurrence::TypeDefinition { .. }
                     | Occurrence::ItemDefinition { .. }
                     | Occurrence::ItemMacroInvocation { .. } => {}
                 }
@@ -3317,7 +3323,7 @@ impl State {
         path: &str,
         inline_ancestors: &[String],
         condition: &Condition,
-        import_bindings: &[SyntaxImportBinding],
+        import_bindings: &HashMap<String, Vec<SyntaxImportBinding>>,
         span: SourceSpan,
     ) -> Result<TargetResolution> {
         let first = specifier
@@ -3342,10 +3348,11 @@ impl State {
             .collect::<Vec<_>>()
             .join("::");
         let matching_imports: Vec<_> = import_bindings
-            .iter()
+            .get(first)
+            .into_iter()
+            .flatten()
             .filter(|binding| {
-                binding.local_name == first
-                    && binding.inline_ancestors == inline_ancestors
+                binding.inline_ancestors == inline_ancestors
                     && condition_implies(condition, &binding.condition)
             })
             .cloned()
@@ -4450,6 +4457,41 @@ fn confined_skipped_ledger_path(root: &Path, path: &Path, relative: &str) -> Str
     }
 }
 
+fn canonical_file_within_cached(
+    root: &Path,
+    path: &Path,
+    canonical_dirs: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Result<PathBuf> {
+    let Some(parent) = path.parent() else {
+        return canonical_file_within(root, path);
+    };
+    let Some(file_name) = path.file_name() else {
+        return canonical_file_within(root, path);
+    };
+    let canonical_parent = match canonical_dirs.get(parent) {
+        Some(Some(dir)) => dir.clone(),
+        Some(None) => return canonical_file_within(root, path),
+        None => {
+            let resolved = parent
+                .canonicalize()
+                .ok()
+                .filter(|canonical| canonical.starts_with(root) && canonical.is_dir());
+            canonical_dirs.insert(parent.to_path_buf(), resolved.clone());
+            match resolved {
+                Some(dir) => dir,
+                None => return canonical_file_within(root, path),
+            }
+        }
+    };
+    let candidate = canonical_parent.join(file_name);
+    let metadata = fs::symlink_metadata(&candidate)
+        .with_context(|| format!("canonicalize {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return canonical_file_within(root, path);
+    }
+    Ok(candidate)
+}
+
 fn canonical_file_within(root: &Path, path: &Path) -> Result<PathBuf> {
     let canonical = path
         .canonicalize()
@@ -4471,12 +4513,19 @@ struct RustProfileSelection {
     rust_mode: String,
 }
 
+struct DiscoveredManifests {
+    documents: Vec<ManifestDocument>,
+    failures: Vec<DiscoveryFailure>,
+    walked_rust_sources: Option<Vec<PathBuf>>,
+}
+
 fn discover_manifests(
     root: &Path,
     inventory: Option<&RepositoryInventory>,
-) -> Result<(Vec<ManifestDocument>, Vec<DiscoveryFailure>)> {
+) -> Result<DiscoveredManifests> {
     let mut paths = Vec::new();
     let mut failures = Vec::new();
+    let mut walked_rust_sources = inventory.is_none().then(Vec::new);
     let candidate_paths = if let Some(inventory) = inventory {
         inventory
             .paths()
@@ -4492,6 +4541,12 @@ fn discover_manifests(
             .context("walk Cargo manifests")?
     };
     for path in candidate_paths {
+        if let Some(rust_sources) = walked_rust_sources.as_mut()
+            && path.extension() == Some(OsStr::new("rs"))
+        {
+            rust_sources.push(path);
+            continue;
+        }
         if path.file_name() != Some(OsStr::new("Cargo.toml")) {
             continue;
         }
@@ -4558,7 +4613,11 @@ fn discover_manifests(
             }),
         }
     }
-    Ok((documents, failures))
+    Ok(DiscoveredManifests {
+        documents,
+        failures,
+        walked_rust_sources,
+    })
 }
 
 fn cargo_ancestor_manifest_failed(
@@ -5112,56 +5171,63 @@ fn use_binding_name(target_specifier: &str, alias: Option<&str>) -> Option<Strin
     (!name.is_empty() && !matches!(name, "_" | "self" | "super" | "crate")).then(|| name.to_owned())
 }
 
-fn syntax_import_bindings(occurrences: &[Occurrence]) -> Vec<SyntaxImportBinding> {
-    let mut bindings = occurrences
-        .iter()
-        .filter_map(|occurrence| {
-            let Occurrence::Use {
-                target_specifier,
-                alias,
-                glob: false,
-                module_scope: true,
-                inline_ancestors,
-                condition,
-                span,
-                ..
-            } = occurrence
-            else {
-                return None;
-            };
-            let local_name = alias.as_deref().unwrap_or_else(|| {
-                target_specifier
-                    .rsplit("::")
-                    .find(|part| !part.is_empty())
-                    .unwrap_or(target_specifier)
-            });
-            (!local_name.is_empty() && local_name != "_").then(|| SyntaxImportBinding {
-                local_name: local_name.trim_start_matches("r#").to_owned(),
+fn syntax_import_bindings(occurrences: &[Occurrence]) -> HashMap<String, Vec<SyntaxImportBinding>> {
+    let mut bindings_by_name: HashMap<String, Vec<SyntaxImportBinding>> = HashMap::new();
+    for occurrence in occurrences {
+        let Occurrence::Use {
+            target_specifier,
+            alias,
+            glob: false,
+            module_scope: true,
+            inline_ancestors,
+            condition,
+            span,
+            ..
+        } = occurrence
+        else {
+            continue;
+        };
+        let local_name = alias.as_deref().unwrap_or_else(|| {
+            target_specifier
+                .rsplit("::")
+                .find(|part| !part.is_empty())
+                .unwrap_or(target_specifier)
+        });
+        if local_name.is_empty() || local_name == "_" {
+            continue;
+        }
+        let local_name = local_name.trim_start_matches("r#").to_owned();
+        bindings_by_name
+            .entry(local_name.clone())
+            .or_default()
+            .push(SyntaxImportBinding {
+                local_name,
                 target_specifier: target_specifier.clone(),
                 inline_ancestors: inline_ancestors.clone(),
                 condition: condition.clone(),
                 span: *span,
-            })
-        })
-        .collect::<Vec<_>>();
-    bindings.sort_by(|left, right| {
-        (
-            &left.inline_ancestors,
-            &left.local_name,
-            left.condition.render(),
-            &left.target_specifier,
-            left.span,
-        )
-            .cmp(&(
-                &right.inline_ancestors,
-                &right.local_name,
-                right.condition.render(),
-                &right.target_specifier,
-                right.span,
-            ))
-    });
-    bindings.dedup();
-    bindings
+            });
+    }
+    for bindings in bindings_by_name.values_mut() {
+        bindings.sort_by(|left, right| {
+            (
+                &left.inline_ancestors,
+                &left.local_name,
+                left.condition.render(),
+                &left.target_specifier,
+                left.span,
+            )
+                .cmp(&(
+                    &right.inline_ancestors,
+                    &right.local_name,
+                    right.condition.render(),
+                    &right.target_specifier,
+                    right.span,
+                ))
+        });
+        bindings.dedup();
+    }
+    bindings_by_name
 }
 
 fn condition_implies(assumption: &Condition, required: &Condition) -> bool {

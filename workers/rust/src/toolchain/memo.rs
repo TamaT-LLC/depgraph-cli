@@ -97,6 +97,13 @@ impl<K: Eq + Hash, V: Clone> BoundedCache<K, V> {
         Self(Mutex::new(HashMap::new()))
     }
 
+    fn is_empty(&self) -> bool {
+        self.0
+            .lock()
+            .map(|entries| entries.is_empty())
+            .unwrap_or(true)
+    }
+
     fn get(&self, key: &K) -> Option<V> {
         self.0.lock().ok()?.get(key).cloned()
     }
@@ -136,23 +143,29 @@ pub(super) struct ProbeKey {
     rustup_state: Vec<(PathBuf, Option<FileFingerprint>)>,
 }
 
+const PROBE_ENV_KEYS: [&str; 7] = [
+    "PATH",
+    "RUSTUP_HOME",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "SystemRoot",
+];
+
 impl ProbeKey {
+    pub(super) fn capture_environment() -> Vec<(&'static str, Option<OsString>)> {
+        PROBE_ENV_KEYS
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect()
+    }
+
     pub(super) fn capture(root: &Path) -> Option<Self> {
         if !cfg!(unix) {
             return None;
         }
-        let environment = [
-            "PATH",
-            "RUSTUP_HOME",
-            "HOME",
-            "USERPROFILE",
-            "LANG",
-            "LC_ALL",
-            "SystemRoot",
-        ]
-        .into_iter()
-        .map(|key| (key, std::env::var_os(key)))
-        .collect();
+        let environment = Self::capture_environment();
         let tools = ["rustc", "cargo", "rustup"]
             .into_iter()
             .map(|tool| {
@@ -169,18 +182,42 @@ impl ProbeKey {
             rustup_state: rustup_state(root),
         })
     }
+
+    pub(super) fn environment(&self) -> &[(&'static str, Option<OsString>)] {
+        &self.environment
+    }
+
+    /// True when every present fingerprint in the probe key was last modified
+    /// clearly before `started`, so none of the observed toolchain files or
+    /// rustup directories changed while the probe was running.
+    pub(super) fn all_settled_before(&self, started: SystemTime) -> bool {
+        self.tools
+            .iter()
+            .filter_map(|(_, fingerprint)| fingerprint.as_ref())
+            .chain(
+                self.rustup_state
+                    .iter()
+                    .filter_map(|(_, fingerprint)| fingerprint.as_ref()),
+            )
+            .all(|fingerprint| fingerprint.settled_before(started))
+    }
 }
 
-/// Fingerprints the Rustup files that select a toolchain: the settings file
-/// (default toolchain), the toolchains directory (installs, removals and
-/// `rustup update` renames), and each toolchain's executables and library
-/// directory, so an in-place toolchain update also invalidates the probe.
+/// Fingerprints the Rustup files that select a toolchain: the rustup home
+/// directory, the settings file (default toolchain), the toolchains directory
+/// (installs, removals and `rustup update` renames), and each toolchain's
+/// executables and library directory, so an in-place toolchain update also
+/// invalidates the probe.
 fn rustup_state(root: &Path) -> Vec<(PathBuf, Option<FileFingerprint>)> {
     let Some(rustup_home) = safe_rustup_home(root) else {
         return Vec::new();
     };
     let toolchains = rustup_home.join("toolchains");
-    let mut paths = vec![rustup_home.join("settings.toml"), toolchains.clone()];
+    let mut paths = vec![
+        rustup_home.clone(),
+        rustup_home.join("settings.toml"),
+        toolchains.clone(),
+    ];
     let mut entries = fs::read_dir(&toolchains)
         .map(|entries| {
             entries
@@ -207,6 +244,10 @@ fn rustup_state(root: &Path) -> Vec<(PathBuf, Option<FileFingerprint>)> {
 fn probes() -> &'static BoundedCache<ProbeKey, RustToolchainSelection> {
     static PROBES: OnceLock<BoundedCache<ProbeKey, RustToolchainSelection>> = OnceLock::new();
     PROBES.get_or_init(BoundedCache::new)
+}
+
+pub(super) fn has_cached_probes() -> bool {
+    !probes().is_empty()
 }
 
 pub(super) fn cached_probe(key: &ProbeKey) -> Option<RustToolchainSelection> {

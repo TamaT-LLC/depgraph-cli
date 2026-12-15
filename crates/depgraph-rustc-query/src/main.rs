@@ -26,7 +26,7 @@ use rustc_public::{
     },
     ty::{ConstantKind, IntTy, RigidTy, Ty, TyConstKind, TyKind, UintTy},
 };
-use serde::Serialize;
+use serde::{Serialize, ser::SerializeStruct};
 use sha2::{Digest, Sha256};
 
 const SCHEMA_VERSION: &str = "depgraph-rust-compiler-precise-v1";
@@ -39,43 +39,47 @@ const MAX_ATOMS: usize = 1_000_000;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TYPE_DEPTH: usize = 32;
 
+// All DTO structs serialized through `canonical_json_bytes` / `digest_json`
+// declare (or explicitly serialize) their fields in strictly ascending UTF-8
+// key order so streaming `serde_json` output is byte-identical to recursive
+// `serde_json::Value` key sorting without building an intermediate DOM.
 #[derive(Clone, Serialize)]
 struct Unit {
-    schema_version: &'static str,
-    digest: String,
     attempt_digest: String,
+    bodies: Vec<MirBody>,
+    calls: Vec<CompilerCall>,
+    compiler_pack_manifest_sha256: String,
+    digest: String,
+    instances: Vec<CompilerInstance>,
     invocation_id: String,
-    unit_id: String,
     package_id: String,
-    target_digest: String,
+    profile_digest: String,
+    query_capabilities: Vec<String>,
+    rustc_commit: &'static str,
+    schema_version: &'static str,
     source_path: String,
     source_sha256: String,
-    profile_digest: String,
-    compiler_pack_manifest_sha256: String,
-    rustc_commit: &'static str,
-    query_capabilities: Vec<String>,
-    instances: Vec<CompilerInstance>,
-    calls: Vec<CompilerCall>,
-    bodies: Vec<MirBody>,
+    target_digest: String,
+    unit_id: String,
     unsupported: Vec<Unsupported>,
 }
 
 #[derive(Serialize)]
 struct UnitIdentity<'a> {
     attempt_digest: &'a str,
+    bodies: &'a [MirBody],
+    calls: &'a [CompilerCall],
+    compiler_pack_manifest_sha256: &'a str,
+    instances: &'a [CompilerInstance],
     invocation_id: &'a str,
-    unit_id: &'a str,
     package_id: &'a str,
-    target_digest: &'a str,
+    profile_digest: &'a str,
+    query_capabilities: &'a [String],
+    rustc_commit: &'a str,
     source_path: &'a str,
     source_sha256: &'a str,
-    profile_digest: &'a str,
-    compiler_pack_manifest_sha256: &'a str,
-    rustc_commit: &'a str,
-    query_capabilities: &'a [String],
-    instances: &'a [CompilerInstance],
-    calls: &'a [CompilerCall],
-    bodies: &'a [MirBody],
+    target_digest: &'a str,
+    unit_id: &'a str,
     unsupported: &'a [Unsupported],
 }
 
@@ -93,14 +97,14 @@ struct ComponentHandshake {
 
 #[derive(Clone, Serialize)]
 struct CompilerInstance {
+    compiler_generated: bool,
+    definition: Option<Definition>,
+    definition_path: String,
+    generic_arguments: Vec<CompilerGenericArgument>,
     instance_id: String,
     kind: CompilerInstanceKind,
-    variant: String,
-    definition_path: String,
     symbol_name: String,
-    generic_arguments: Vec<CompilerGenericArgument>,
-    definition: Option<Definition>,
-    compiler_generated: bool,
+    variant: String,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -132,16 +136,16 @@ enum CompilerGenericArgumentKind {
 
 #[derive(Clone, Serialize)]
 struct CompilerCall {
+    block_ordinal: u32,
     call_id: String,
     caller_instance_id: String,
-    block_ordinal: u32,
+    evidence: CompilerCallEvidence,
     operation_ordinal: u32,
+    reason_code: Option<CompilerCallReason>,
     relation: CompilerCallRelation,
     resolution: CompilerCallResolution,
-    evidence: CompilerCallEvidence,
-    target_instance_ids: Vec<String>,
     span: Option<Span>,
-    reason_code: Option<CompilerCallReason>,
+    target_instance_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -178,15 +182,15 @@ enum CompilerCallReason {
 
 #[derive(Clone, Serialize)]
 struct MirBody {
+    blocks: Vec<Block>,
     body_id: String,
-    kind: BodyKind,
-    definition: Definition,
-    span: Span,
-    types: Vec<MirType>,
     constants: Vec<Constant>,
+    definition: Definition,
+    kind: BodyKind,
     locals: Vec<Local>,
     places: Vec<MirPlace>,
-    blocks: Vec<Block>,
+    span: Span,
+    types: Vec<MirType>,
 }
 
 #[derive(Clone, Serialize)]
@@ -210,34 +214,34 @@ struct Definition {
 
 #[derive(Clone, Serialize)]
 struct Span {
+    end_column: u32,
+    end_line: u32,
     source_path: String,
     source_sha256: String,
-    start_line: u32,
     start_column: u32,
-    end_line: u32,
-    end_column: u32,
+    start_line: u32,
 }
 
 #[derive(Clone, Serialize)]
 struct MirType {
-    type_id: String,
-    kind: String,
     arguments: Vec<String>,
     definition_id: Option<String>,
+    kind: String,
     mutability: Option<String>,
-    value: Option<String>,
+    type_id: String,
     unsupported_reason: Option<String>,
+    value: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
 struct Constant {
     constant_id: String,
-    type_id: String,
-    kind: String,
-    value: Option<String>,
     definition_id: Option<String>,
-    unsupported_reason: Option<String>,
+    kind: String,
     span: Span,
+    type_id: String,
+    unsupported_reason: Option<String>,
+    value: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -245,61 +249,119 @@ struct Local {
     local_id: String,
     ordinal: u32,
     role: String,
-    type_id: String,
     span: Span,
+    type_id: String,
 }
 
 #[derive(Clone, Serialize)]
 struct MirPlace {
-    place_id: String,
     local_id: String,
+    place_id: String,
     projections: Vec<Projection>,
     type_id: String,
 }
 
 #[derive(Clone, Serialize)]
 struct Projection {
-    kind: String,
-    index: Option<u64>,
     from: Option<u64>,
-    to: Option<u64>,
     from_end: Option<bool>,
-    type_id: Option<String>,
+    index: Option<u64>,
+    kind: String,
     local_id: Option<String>,
+    to: Option<u64>,
+    type_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
 struct Block {
     block_id: String,
-    ordinal: u32,
     operations: Vec<Operation>,
+    ordinal: u32,
     successors: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
 struct Operation {
+    constants: Vec<String>,
+    kind: String,
     operation_id: String,
     ordinal: u32,
-    kind: String,
-    span: Span,
     places: Vec<String>,
-    constants: Vec<String>,
+    span: Span,
     unsupported_reason: Option<String>,
 }
 
-#[derive(Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+// Keep declaration order `(scope_id, construct_kind, reason_code)` intact so
+// derived `Ord` matches the exact array sorting order, while custom `Serialize`
+// emits keys in canonical alphabetical order.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Unsupported {
     scope_id: String,
     construct_kind: String,
     reason_code: String,
 }
 
-struct ExtractContext {
-    workspace: PathBuf,
-    cargo_home: PathBuf,
+impl Serialize for Unsupported {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("Unsupported", 3)?;
+        state.serialize_field("construct_kind", &self.construct_kind)?;
+        state.serialize_field("reason_code", &self.reason_code)?;
+        state.serialize_field("scope_id", &self.scope_id)?;
+        state.end()
+    }
+}
+
+struct SpanSourceCache<'a> {
+    workspace: &'a Path,
+    cargo_home: &'a Path,
+    entries: HashMap<String, Option<(String, String)>>,
+}
+
+impl<'a> SpanSourceCache<'a> {
+    fn new(workspace: &'a Path, cargo_home: &'a Path) -> Self {
+        Self {
+            workspace,
+            cargo_home,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, filename: String) -> Option<&(String, String)> {
+        let workspace = self.workspace;
+        let cargo_home = self.cargo_home;
+        self.entries
+            .entry(filename)
+            .or_insert_with_key(|filename| {
+                let path = PathBuf::from(filename);
+                let resolved = if path.is_absolute() {
+                    path
+                } else {
+                    workspace.join(path)
+                };
+                let canonical = resolved.canonicalize().ok()?;
+                let source_path = if let Ok(relative) = canonical.strip_prefix(workspace) {
+                    logical_path("repo://", relative).ok()
+                } else if let Ok(relative) = canonical.strip_prefix(cargo_home) {
+                    logical_path("cargo-home://", relative).ok()
+                } else {
+                    None
+                }?;
+                let bytes = fs::read(&canonical).ok()?;
+                Some((source_path, digest_bytes(&bytes)))
+            })
+            .as_ref()
+    }
+}
+
+struct ExtractContext<'a, 'b> {
+    span_cache: &'a mut SpanSourceCache<'b>,
     fallback_span: Option<Span>,
     body_id: String,
     types: BTreeMap<String, MirType>,
+    interned_types: HashMap<(Ty, usize), String>,
     constants: BTreeMap<String, Constant>,
     places: BTreeMap<String, MirPlace>,
     local_ids: Vec<String>,
@@ -369,20 +431,19 @@ fn extract_unit() -> Result<()> {
     if mono_items.len() > MAX_ATOMS {
         bail!("compiler-selected mono item count exceeds its limit");
     }
+    let mut span_cache = SpanSourceCache::new(&workspace, &cargo_home);
     let identity = InstanceIdentityContext {
         unit_id: &unit_id,
         package_id: &package_id,
         target_digest: &target_digest,
         profile_digest: &profile_digest,
         compiler_pack_manifest_sha256: &compiler_pack_manifest_sha256,
-        workspace: &workspace,
-        cargo_home: &cargo_home,
     };
     let mut instance_by_id = BTreeMap::new();
     let mut instance_ids = HashMap::new();
     let mut callable_items = Vec::new();
     for item in mono_items {
-        let extracted = reviewed_compiler_instance(item, &identity)?;
+        let extracted = reviewed_compiler_instance(item, &identity, &mut span_cache)?;
         if let rustc_private_bridge::ReviewedMonoItem::Function { instance, .. } = item {
             instance_ids.insert(instance, extracted.instance_id.clone());
             callable_items.push(instance);
@@ -404,8 +465,7 @@ fn extract_unit() -> Result<()> {
                 instance,
                 caller_instance_id,
                 &body,
-                &workspace,
-                &cargo_home,
+                &mut span_cache,
             )?);
         }
     }
@@ -416,7 +476,7 @@ fn extract_unit() -> Result<()> {
             let target_id = if let Some(target_id) = instance_ids.get(&target) {
                 target_id.clone()
             } else {
-                let extracted = public_compiler_instance(target, &identity)?;
+                let extracted = public_compiler_instance(target, &identity, &mut span_cache)?;
                 let target_id = extracted.instance_id.clone();
                 instance_by_id.entry(target_id.clone()).or_insert(extracted);
                 instance_ids.insert(target, target_id.clone());
@@ -470,8 +530,7 @@ fn extract_unit() -> Result<()> {
                 &package_id,
                 &target_digest,
                 &profile_digest,
-                &workspace,
-                &cargo_home,
+                &mut span_cache,
             )?;
             unsupported.extend(extracted.1);
             bodies.push(extracted.0);
@@ -538,10 +597,9 @@ fn extract_body(
     package_id: &str,
     target_digest: &str,
     profile_digest: &str,
-    workspace: &Path,
-    cargo_home: &Path,
+    span_cache: &mut SpanSourceCache<'_>,
 ) -> Result<(MirBody, Vec<Unsupported>)> {
-    let definition_span = convert_span(item.span(), workspace, cargo_home, None)?;
+    let definition_span = convert_span(item.span(), span_cache, None)?;
     let path = item.name();
     validate_text(&path)?;
     let definition_id = digest_json(&(
@@ -567,13 +625,13 @@ fn extract_body(
         &kind,
         &definition,
     ))?;
-    let span = convert_span(body.span, workspace, cargo_home, Some(&definition_span))?;
+    let span = convert_span(body.span, span_cache, Some(&definition_span))?;
     let mut context = ExtractContext {
-        workspace: workspace.to_path_buf(),
-        cargo_home: cargo_home.to_path_buf(),
+        span_cache,
         fallback_span: Some(definition_span),
         body_id: body_id.clone(),
         types: BTreeMap::new(),
+        interned_types: HashMap::new(),
         constants: BTreeMap::new(),
         places: BTreeMap::new(),
         local_ids: Vec::new(),
@@ -587,6 +645,11 @@ fn extract_body(
         let local_id = digest_json(&(body_id.as_str(), "local", ordinal))?;
         context.local_ids.push(local_id.clone());
         let type_id = intern_type(&mut context, local.ty, 0)?;
+        let local_span = convert_span(
+            local.span,
+            context.span_cache,
+            context.fallback_span.as_ref(),
+        )?;
         locals.push(Local {
             local_id,
             ordinal,
@@ -599,20 +662,22 @@ fn extract_body(
             }
             .to_owned(),
             type_id,
-            span: convert_span(
-                local.span,
-                &context.workspace,
-                &context.cargo_home,
-                context.fallback_span.as_ref(),
-            )?,
+            span: local_span,
         });
     }
 
-    let mut blocks = Vec::with_capacity(body.blocks.len());
-    for (block_ordinal, block) in body.blocks.iter().enumerate() {
+    let mut block_ids = Vec::with_capacity(body.blocks.len());
+    for block_ordinal in 0..body.blocks.len() {
         let block_ordinal =
             u32::try_from(block_ordinal).context("typed MIR block ordinal overflowed")?;
-        let block_id = digest_json(&(body_id.as_str(), "block", block_ordinal))?;
+        block_ids.push(digest_json(&(body_id.as_str(), "block", block_ordinal))?);
+    }
+
+    let mut blocks = Vec::with_capacity(body.blocks.len());
+    for (block_index, block) in body.blocks.iter().enumerate() {
+        let block_ordinal =
+            u32::try_from(block_index).context("typed MIR block ordinal overflowed")?;
+        let block_id = block_ids[block_index].clone();
         let mut operations = Vec::with_capacity(block.statements.len() + 1);
         for statement in &block.statements {
             let ordinal =
@@ -638,8 +703,12 @@ fn extract_body(
             .successors()
             .into_iter()
             .map(|target| {
-                let target = u32::try_from(target).context("typed MIR successor overflowed")?;
-                digest_json(&(body_id.as_str(), "block", target))
+                if let Some(cached) = block_ids.get(target) {
+                    Ok(cached.clone())
+                } else {
+                    let target = u32::try_from(target).context("typed MIR successor overflowed")?;
+                    digest_json(&(body_id.as_str(), "block", target))
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         successors.sort();
@@ -651,12 +720,9 @@ fn extract_body(
             successors,
         });
     }
-    let mut types = context.types.into_values().collect::<Vec<_>>();
-    types.sort_by(|left, right| left.type_id.cmp(&right.type_id));
-    let mut constants = context.constants.into_values().collect::<Vec<_>>();
-    constants.sort_by(|left, right| left.constant_id.cmp(&right.constant_id));
-    let mut places = context.places.into_values().collect::<Vec<_>>();
-    places.sort_by(|left, right| left.place_id.cmp(&right.place_id));
+    let types = context.types.into_values().collect::<Vec<_>>();
+    let constants = context.constants.into_values().collect::<Vec<_>>();
+    let places = context.places.into_values().collect::<Vec<_>>();
     // Keep this admission formula identical to the parent validator: nested
     // projections, operations, and successors are DTO atoms too.
     let nested_atoms = places
@@ -727,8 +793,6 @@ struct InstanceIdentityContext<'a> {
     target_digest: &'a str,
     profile_digest: &'a str,
     compiler_pack_manifest_sha256: &'a str,
-    workspace: &'a Path,
-    cargo_home: &'a Path,
 }
 
 struct PendingCall {
@@ -746,6 +810,7 @@ struct PendingCall {
 fn reviewed_compiler_instance(
     item: rustc_private_bridge::ReviewedMonoItem,
     context: &InstanceIdentityContext<'_>,
+    span_cache: &mut SpanSourceCache<'_>,
 ) -> Result<CompilerInstance> {
     use rustc_private_bridge::{
         ReviewedInstanceKind as InstanceKind, ReviewedMonoItem, ReviewedShimKind,
@@ -797,19 +862,20 @@ fn reviewed_compiler_instance(
                     (variant.to_owned(), kind, true)
                 }
             };
-            compiler_instance(instance, kind, variant, compiler_generated, context)
+            compiler_instance(
+                instance,
+                kind,
+                variant,
+                compiler_generated,
+                context,
+                span_cache,
+            )
         }
         ReviewedMonoItem::Static(definition) => {
             let definition_path = definition.name();
             validate_text(&definition_path)?;
             let source_definition = if definition.krate().is_local {
-                source_definition(
-                    definition_path.clone(),
-                    definition.span(),
-                    context.workspace,
-                    context.cargo_home,
-                )
-                .ok()
+                source_definition(definition_path.clone(), definition.span(), span_cache).ok()
             } else {
                 None
             };
@@ -842,6 +908,7 @@ fn reviewed_compiler_instance(
 fn public_compiler_instance(
     instance: Instance,
     context: &InstanceIdentityContext<'_>,
+    span_cache: &mut SpanSourceCache<'_>,
 ) -> Result<CompilerInstance> {
     let (kind, variant, compiler_generated) = match instance.kind {
         PublicInstanceKind::Item => (source_instance_kind(instance), "item".to_owned(), false),
@@ -866,7 +933,14 @@ fn public_compiler_instance(
             true,
         ),
     };
-    compiler_instance(instance, kind, variant, compiler_generated, context)
+    compiler_instance(
+        instance,
+        kind,
+        variant,
+        compiler_generated,
+        context,
+        span_cache,
+    )
 }
 
 fn compiler_instance(
@@ -875,6 +949,7 @@ fn compiler_instance(
     variant: String,
     compiler_generated: bool,
     context: &InstanceIdentityContext<'_>,
+    span_cache: &mut SpanSourceCache<'_>,
 ) -> Result<CompilerInstance> {
     let definition_path = instance.def.name();
     let symbol_name = instance.mangled_name();
@@ -892,13 +967,7 @@ fn compiler_instance(
     }
     let generic_arguments = compiler_generic_arguments(&instance.args())?;
     let definition = if is_local && !compiler_generated {
-        source_definition(
-            definition_path.clone(),
-            instance.def.span(),
-            context.workspace,
-            context.cargo_home,
-        )
-        .ok()
+        source_definition(definition_path.clone(), instance.def.span(), span_cache).ok()
     } else {
         None
     };
@@ -956,10 +1025,9 @@ fn compiler_instance_id(
 fn source_definition(
     path: String,
     span: rustc_public::ty::Span,
-    workspace: &Path,
-    cargo_home: &Path,
+    span_cache: &mut SpanSourceCache<'_>,
 ) -> Result<Definition> {
-    let span = convert_span(span, workspace, cargo_home, None)?;
+    let span = convert_span(span, span_cache, None)?;
     let definition_id = digest_json(&(
         path.as_str(),
         span.source_path.as_str(),
@@ -1256,25 +1324,18 @@ fn extract_instance_calls(
     _caller: Instance,
     caller_instance_id: &str,
     body: &Body,
-    workspace: &Path,
-    cargo_home: &Path,
+    span_cache: &mut SpanSourceCache<'_>,
 ) -> Result<Vec<PendingCall>> {
-    let fn_pointer_candidates = collect_fn_pointer_candidates(body)?;
+    let mut fn_pointer_candidates: Option<HashMap<usize, Vec<Instance>>> = None;
     let mut calls = Vec::new();
     for (block_index, block) in body.blocks.iter().enumerate() {
         let block_ordinal =
             u32::try_from(block_index).context("call graph block ordinal overflowed")?;
         let operation_ordinal = u32::try_from(block.statements.len())
             .context("call graph operation ordinal overflowed")?;
-        let span = convert_span(
-            block.terminator.source_info.span,
-            workspace,
-            cargo_home,
-            None,
-        )
-        .ok();
         match &block.terminator.kind {
             TerminatorKind::Call { func, .. } => {
+                let span = convert_span(block.terminator.source_info.span, span_cache, None).ok();
                 let ty = func.ty(body.locals()).ok().map(|ty| ty.kind());
                 let call = match ty {
                     Some(TyKind::RigidTy(RigidTy::FnDef(definition, arguments))) => {
@@ -1307,10 +1368,21 @@ fn extract_instance_calls(
                         }
                     }
                     Some(TyKind::RigidTy(RigidTy::FnPtr(_))) => {
-                        let targets = operand_local(func)
-                            .and_then(|local| fn_pointer_candidates.get(&local))
-                            .cloned()
-                            .unwrap_or_default();
+                        let targets = if let Some(local) = operand_local(func) {
+                            let candidates = match fn_pointer_candidates.as_ref() {
+                                Some(candidates) => candidates,
+                                None => {
+                                    fn_pointer_candidates =
+                                        Some(collect_fn_pointer_candidates(body)?);
+                                    fn_pointer_candidates
+                                        .as_ref()
+                                        .expect("fn pointer candidates initialized")
+                                }
+                            };
+                            candidates.get(&local).cloned().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         if targets.is_empty() {
                             unknown_call(
                                 caller_instance_id,
@@ -1343,6 +1415,8 @@ fn extract_instance_calls(
                 if let Ok(ty) = place.ty(body.locals()) {
                     let target = Instance::resolve_drop_in_place(ty);
                     if !target.is_empty_shim() {
+                        let span =
+                            convert_span(block.terminator.source_info.span, span_cache, None).ok();
                         calls.push(resolved_call(
                             caller_instance_id,
                             block_ordinal,
@@ -1484,7 +1558,7 @@ fn unknown_call(
 }
 
 fn statement_operation(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     body: &Body,
     block_id: &str,
     ordinal: u32,
@@ -1570,7 +1644,7 @@ fn statement_operation(
 }
 
 fn terminator_operation(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     body: &Body,
     block_id: &str,
     ordinal: u32,
@@ -1635,7 +1709,7 @@ fn terminator_operation(
 
 #[allow(clippy::too_many_arguments)]
 fn operation(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     block_id: &str,
     ordinal: u32,
     kind: &str,
@@ -1656,16 +1730,12 @@ fn operation(
             reason_code: reason.to_owned(),
         });
     }
+    let span = convert_span(span, context.span_cache, context.fallback_span.as_ref())?;
     Ok(Operation {
         operation_id,
         ordinal,
         kind: kind.to_owned(),
-        span: convert_span(
-            span,
-            &context.workspace,
-            &context.cargo_home,
-            context.fallback_span.as_ref(),
-        )?,
+        span,
         places,
         constants,
         unsupported_reason: unsupported_reason.map(str::to_owned),
@@ -1673,7 +1743,7 @@ fn operation(
 }
 
 fn collect_rvalue(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     body: &Body,
     rvalue: &Rvalue,
     places: &mut Vec<String>,
@@ -1707,7 +1777,7 @@ fn collect_rvalue(
 }
 
 fn collect_operand(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     body: &Body,
     operand: &Operand,
     places: &mut Vec<String>,
@@ -1725,7 +1795,11 @@ fn collect_operand(
     Ok(())
 }
 
-fn intern_place(context: &mut ExtractContext, body: &Body, place: &Place) -> Result<String> {
+fn intern_place(
+    context: &mut ExtractContext<'_, '_>,
+    body: &Body,
+    place: &Place,
+) -> Result<String> {
     let ordinal = place.local;
     let local_id = context
         .local_ids
@@ -1824,12 +1898,14 @@ fn empty_projection(kind: &str) -> Projection {
     }
 }
 
-fn intern_constant(context: &mut ExtractContext, constant: &ConstOperand) -> Result<String> {
+fn intern_constant(
+    context: &mut ExtractContext<'_, '_>,
+    constant: &ConstOperand,
+) -> Result<String> {
     let type_id = intern_type(context, constant.ty(), 0)?;
     let span = convert_span(
         constant.span,
-        &context.workspace,
-        &context.cargo_home,
+        context.span_cache,
         context.fallback_span.as_ref(),
     )?;
     let (kind, value, definition_id, unsupported_reason) = match constant.const_.kind() {
@@ -1880,9 +1956,12 @@ fn intern_constant(context: &mut ExtractContext, constant: &ConstOperand) -> Res
     Ok(constant_id)
 }
 
-fn intern_type(context: &mut ExtractContext, ty: Ty, depth: usize) -> Result<String> {
+fn intern_type(context: &mut ExtractContext<'_, '_>, ty: Ty, depth: usize) -> Result<String> {
+    if let Some(type_id) = context.interned_types.get(&(ty, depth)) {
+        return Ok(type_id.clone());
+    }
     if depth >= MAX_TYPE_DEPTH {
-        return type_atom(
+        let type_id = type_atom(
             context,
             "unsupported",
             Vec::new(),
@@ -1890,7 +1969,9 @@ fn intern_type(context: &mut ExtractContext, ty: Ty, depth: usize) -> Result<Str
             None,
             None,
             Some("depth_limit"),
-        );
+        )?;
+        context.interned_types.insert((ty, depth), type_id.clone());
+        return Ok(type_id);
     }
     let (kind, arguments, mutability, value, unsupported) = match ty.kind() {
         TyKind::RigidTy(rigid) => match rigid {
@@ -1998,7 +2079,7 @@ fn intern_type(context: &mut ExtractContext, ty: Ty, depth: usize) -> Result<Str
             Some("unsupported_type"),
         ),
     };
-    type_atom(
+    let type_id = type_atom(
         context,
         &kind,
         arguments,
@@ -2006,7 +2087,9 @@ fn intern_type(context: &mut ExtractContext, ty: Ty, depth: usize) -> Result<Str
         mutability,
         value,
         unsupported,
-    )
+    )?;
+    context.interned_types.insert((ty, depth), type_id.clone());
+    Ok(type_id)
 }
 
 type TypeParts = (
@@ -2032,7 +2115,7 @@ fn unsupported_type(kind: &str) -> TypeParts {
 }
 
 fn composite(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     kind: &str,
     values: &[Ty],
     depth: usize,
@@ -2045,7 +2128,7 @@ fn composite(
 }
 
 fn generic_type(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     kind: &str,
     definition: String,
     arguments: &rustc_public::ty::GenericArgs,
@@ -2061,7 +2144,7 @@ fn generic_type(
 }
 
 fn generic_arguments(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     arguments: &rustc_public::ty::GenericArgs,
     depth: usize,
 ) -> Result<(Vec<String>, Vec<String>)> {
@@ -2083,7 +2166,7 @@ fn generic_arguments(
 
 #[allow(clippy::too_many_arguments)]
 fn type_atom(
-    context: &mut ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
     kind: &str,
     arguments: Vec<String>,
     definition_id: Option<String>,
@@ -2145,14 +2228,9 @@ fn mutability_name(value: rustc_public::mir::Mutability) -> String {
 fn definition_id(
     path: String,
     span: rustc_public::ty::Span,
-    context: &ExtractContext,
+    context: &mut ExtractContext<'_, '_>,
 ) -> Result<String> {
-    let span = convert_span(
-        span,
-        &context.workspace,
-        &context.cargo_home,
-        context.fallback_span.as_ref(),
-    )?;
+    let span = convert_span(span, context.span_cache, context.fallback_span.as_ref())?;
     digest_json(&(
         path.as_str(),
         span.source_path.as_str(),
@@ -2166,37 +2244,17 @@ fn definition_id(
 
 fn convert_span(
     span: rustc_public::ty::Span,
-    workspace: &Path,
-    cargo_home: &Path,
+    span_cache: &mut SpanSourceCache<'_>,
     fallback: Option<&Span>,
 ) -> Result<Span> {
     let filename = span.get_filename();
-    let path = PathBuf::from(&filename);
-    let resolved = if path.is_absolute() {
-        path
-    } else {
-        workspace.join(path)
-    };
-    let canonical = resolved.canonicalize().ok();
-    let logical = canonical.as_ref().and_then(|path| {
-        if let Ok(relative) = path.strip_prefix(workspace) {
-            logical_path("repo://", relative).ok()
-        } else if let Ok(relative) = path.strip_prefix(cargo_home) {
-            logical_path("cargo-home://", relative).ok()
-        } else {
-            None
-        }
-    });
-    let Some((source_path, source_sha256)) = logical.zip(
-        canonical
-            .as_ref()
-            .and_then(|path| fs::read(path).ok())
-            .map(|bytes| digest_bytes(&bytes)),
-    ) else {
+    let Some((source_path, source_sha256)) = span_cache.resolve(filename) else {
         return fallback
             .cloned()
             .context("compiler span is outside the staged source roots");
     };
+    let source_path = source_path.clone();
+    let source_sha256 = source_sha256.clone();
     let lines = span.get_lines();
     Ok(Span {
         source_path,
@@ -2298,35 +2356,347 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+struct Sha256Stream {
+    hasher: Sha256,
+    buffer: [u8; 4096],
+    filled: usize,
+}
+
+impl Sha256Stream {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buffer: [0; 4096],
+            filled: 0,
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        if self.filled > 0 {
+            self.hasher.update(&self.buffer[..self.filled]);
+            self.filled = 0;
+        }
+        hex::encode(self.hasher.finalize())
+    }
+}
+
+impl Write for Sha256Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() >= self.buffer.len() - self.filled {
+            if self.filled > 0 {
+                self.hasher.update(&self.buffer[..self.filled]);
+                self.filled = 0;
+            }
+            if buf.len() >= self.buffer.len() {
+                self.hasher.update(buf);
+                return Ok(buf.len());
+            }
+        }
+        self.buffer[self.filled..self.filled + buf.len()].copy_from_slice(buf);
+        self.filled += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.filled > 0 {
+            self.hasher.update(&self.buffer[..self.filled]);
+            self.filled = 0;
+        }
+        Ok(())
+    }
+}
+
 fn canonical_json_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
-    let mut value = serde_json::to_value(value)?;
-    sort_json(&mut value);
-    Ok(serde_json::to_vec(&value)?)
+    // Every DTO struct serialized through this path defines its fields (or custom
+    // `Serialize` impl) in strictly ascending UTF-8 key order, so direct
+    // streaming serialization is byte-identical to `to_value` + recursive key sort.
+    Ok(serde_json::to_vec(value)?)
 }
 
 fn digest_json(value: &impl Serialize) -> Result<String> {
-    Ok(digest_bytes(&canonical_json_bytes(value)?))
-}
-
-fn sort_json(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Array(values) => {
-            for value in values {
-                sort_json(value);
-            }
-        }
-        serde_json::Value::Object(object) => {
-            let mut entries = std::mem::take(object).into_iter().collect::<Vec<_>>();
-            entries.sort_by(|left, right| left.0.cmp(&right.0));
-            for (key, mut value) in entries {
-                sort_json(&mut value);
-                object.insert(key, value);
-            }
-        }
-        _ => {}
-    }
+    let mut stream = Sha256Stream::new();
+    serde_json::to_writer(&mut stream, value)?;
+    Ok(stream.finish_hex())
 }
 
 fn digest_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_canonical_json_bytes(value: &impl Serialize) -> Vec<u8> {
+        let mut dom = serde_json::to_value(value).expect("serialize to Value");
+        sort_json_dom(&mut dom);
+        serde_json::to_vec(&dom).expect("serialize sorted Value")
+    }
+
+    fn sort_json_dom(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    sort_json_dom(value);
+                }
+            }
+            serde_json::Value::Object(object) => {
+                let mut entries = std::mem::take(object).into_iter().collect::<Vec<_>>();
+                entries.sort_by(|left, right| left.0.cmp(&right.0));
+                for (key, mut value) in entries {
+                    sort_json_dom(&mut value);
+                    object.insert(key, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sample_span() -> Span {
+        Span {
+            source_path: "repo://src/lib.rs".to_owned(),
+            source_sha256: "a".repeat(64),
+            start_line: 10,
+            start_column: 2,
+            end_line: 12,
+            end_column: 18,
+        }
+    }
+
+    #[test]
+    fn streaming_canonical_json_and_digest_match_sorted_dom_byte_for_byte() {
+        let span = sample_span();
+        let definition = Definition {
+            definition_id: "def-1".to_owned(),
+            path: "demo::run".to_owned(),
+            span: span.clone(),
+        };
+        let mut unsupported = vec![
+            Unsupported {
+                scope_id: "b-scope".to_owned(),
+                construct_kind: "z-kind".to_owned(),
+                reason_code: "reason-2".to_owned(),
+            },
+            Unsupported {
+                scope_id: "a-scope".to_owned(),
+                construct_kind: "z-kind".to_owned(),
+                reason_code: "reason-1".to_owned(),
+            },
+        ];
+        unsupported.sort();
+        assert_eq!(unsupported[0].scope_id, "a-scope");
+        assert_eq!(unsupported[1].scope_id, "b-scope");
+
+        let unit = Unit {
+            schema_version: SCHEMA_VERSION,
+            digest: "d".repeat(64),
+            attempt_digest: "1".repeat(64),
+            invocation_id: "2".repeat(64),
+            unit_id: "unit-1".to_owned(),
+            package_id: "pkg-1".to_owned(),
+            target_digest: "3".repeat(64),
+            source_path: "repo://src/lib.rs".to_owned(),
+            source_sha256: "4".repeat(64),
+            profile_digest: "5".repeat(64),
+            compiler_pack_manifest_sha256: "6".repeat(64),
+            rustc_commit: RUSTC_COMMIT,
+            query_capabilities: vec![
+                "monomorphized_call_graph".to_owned(),
+                "typed_mir".to_owned(),
+            ],
+            instances: vec![CompilerInstance {
+                instance_id: "inst-1".to_owned(),
+                kind: CompilerInstanceKind::Method,
+                variant: "item".to_owned(),
+                definition_path: "demo::S::run".to_owned(),
+                symbol_name: "_ZN4demo1S3runE".to_owned(),
+                generic_arguments: vec![
+                    CompilerGenericArgument {
+                        kind: CompilerGenericArgumentKind::Type,
+                        value: "u32".to_owned(),
+                    },
+                    CompilerGenericArgument {
+                        kind: CompilerGenericArgumentKind::Constant,
+                        value: "value:usize:4".to_owned(),
+                    },
+                ],
+                definition: Some(definition.clone()),
+                compiler_generated: false,
+            }],
+            calls: vec![CompilerCall {
+                call_id: "call-1".to_owned(),
+                caller_instance_id: "inst-1".to_owned(),
+                block_ordinal: 0,
+                operation_ordinal: 3,
+                relation: CompilerCallRelation::MayCall,
+                resolution: CompilerCallResolution::Candidate,
+                evidence: CompilerCallEvidence::Candidate,
+                target_instance_ids: vec!["inst-2".to_owned()],
+                span: Some(span.clone()),
+                reason_code: Some(CompilerCallReason::FnPointerUnbounded),
+            }],
+            bodies: vec![MirBody {
+                body_id: "body-1".to_owned(),
+                kind: BodyKind::Async,
+                definition: definition.clone(),
+                span: span.clone(),
+                types: vec![MirType {
+                    type_id: "ty-1".to_owned(),
+                    kind: "reference".to_owned(),
+                    arguments: vec!["ty-0".to_owned()],
+                    definition_id: None,
+                    mutability: Some("immutable".to_owned()),
+                    value: None,
+                    unsupported_reason: None,
+                }],
+                constants: vec![Constant {
+                    constant_id: "const-1".to_owned(),
+                    type_id: "ty-1".to_owned(),
+                    kind: "type".to_owned(),
+                    value: Some("42".to_owned()),
+                    definition_id: None,
+                    unsupported_reason: None,
+                    span: span.clone(),
+                }],
+                locals: vec![Local {
+                    local_id: "local-0".to_owned(),
+                    ordinal: 0,
+                    role: "return".to_owned(),
+                    type_id: "ty-1".to_owned(),
+                    span: span.clone(),
+                }],
+                places: vec![MirPlace {
+                    place_id: "place-0".to_owned(),
+                    local_id: "local-0".to_owned(),
+                    projections: vec![Projection {
+                        kind: "field".to_owned(),
+                        index: Some(1),
+                        from: Some(0),
+                        to: Some(2),
+                        from_end: Some(false),
+                        type_id: Some("ty-1".to_owned()),
+                        local_id: Some("local-0".to_owned()),
+                    }],
+                    type_id: "ty-1".to_owned(),
+                }],
+                blocks: vec![Block {
+                    block_id: "block-0".to_owned(),
+                    ordinal: 0,
+                    operations: vec![Operation {
+                        operation_id: "op-0".to_owned(),
+                        ordinal: 0,
+                        kind: "call".to_owned(),
+                        span: span.clone(),
+                        places: vec!["place-0".to_owned()],
+                        constants: vec!["const-1".to_owned()],
+                        unsupported_reason: None,
+                    }],
+                    successors: vec!["block-1".to_owned()],
+                }],
+            }],
+            unsupported,
+        };
+
+        assert_eq!(
+            canonical_json_bytes(&unit).expect("canonical unit"),
+            reference_canonical_json_bytes(&unit)
+        );
+        assert_eq!(
+            digest_json(&unit).expect("digest unit"),
+            digest_bytes(&reference_canonical_json_bytes(&unit))
+        );
+
+        let identity = UnitIdentity {
+            attempt_digest: &unit.attempt_digest,
+            invocation_id: &unit.invocation_id,
+            unit_id: &unit.unit_id,
+            package_id: &unit.package_id,
+            target_digest: &unit.target_digest,
+            source_path: &unit.source_path,
+            source_sha256: &unit.source_sha256,
+            profile_digest: &unit.profile_digest,
+            compiler_pack_manifest_sha256: &unit.compiler_pack_manifest_sha256,
+            rustc_commit: unit.rustc_commit,
+            query_capabilities: &unit.query_capabilities,
+            instances: &unit.instances,
+            calls: &unit.calls,
+            bodies: &unit.bodies,
+            unsupported: &unit.unsupported,
+        };
+        assert_eq!(
+            digest_json(&identity).expect("digest identity"),
+            digest_bytes(&reference_canonical_json_bytes(&identity))
+        );
+
+        let tuple_payload = (
+            "body-1",
+            "local-0",
+            &unit.bodies[0].places[0].projections,
+            "ty-1",
+            &unit.bodies[0].definition,
+            &unit.instances[0].generic_arguments,
+            Some(&span),
+        );
+        assert_eq!(
+            digest_json(&tuple_payload).expect("digest tuple"),
+            digest_bytes(&reference_canonical_json_bytes(&tuple_payload))
+        );
+    }
+
+    #[test]
+    fn span_source_cache_memoizes_workspace_cargo_home_and_outside_paths() {
+        let base = env::temp_dir().join(format!(
+            "depgraph-rustc-query-cache-test-{}",
+            std::process::id()
+        ));
+        let workspace = base.join("ws");
+        let cargo_home = base.join("cargo");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(workspace.join("src")).expect("create workspace");
+        fs::create_dir_all(cargo_home.join("registry")).expect("create cargo_home");
+        fs::create_dir_all(&outside).expect("create outside");
+
+        let ws_file = workspace.join("src/lib.rs");
+        fs::write(&ws_file, b"pub fn alpha() {}\n").expect("write ws file");
+        let cargo_file = cargo_home.join("registry/dep.rs");
+        fs::write(&cargo_file, b"pub fn beta() {}\n").expect("write cargo file");
+        let out_file = outside.join("other.rs");
+        fs::write(&out_file, b"pub fn gamma() {}\n").expect("write outside file");
+
+        let workspace_canon = workspace.canonicalize().expect("canon ws");
+        let cargo_canon = cargo_home.canonicalize().expect("canon cargo");
+        let mut cache = SpanSourceCache::new(&workspace_canon, &cargo_canon);
+
+        let first = cache
+            .resolve("src/lib.rs".to_owned())
+            .cloned()
+            .expect("resolve relative workspace file");
+        assert_eq!(first.0, "repo://src/lib.rs");
+        assert_eq!(first.1, digest_bytes(b"pub fn alpha() {}\n"));
+
+        // Overwrite file on disk: cached entry must return memoized tuple without re-reading.
+        fs::write(&ws_file, b"changed\n").expect("mutate ws file");
+        let second = cache
+            .resolve("src/lib.rs".to_owned())
+            .cloned()
+            .expect("cached workspace file");
+        assert_eq!(second, first);
+
+        let cargo_entry = cache
+            .resolve(cargo_file.to_string_lossy().into_owned())
+            .cloned()
+            .expect("resolve cargo file");
+        assert_eq!(cargo_entry.0, "cargo-home://registry/dep.rs");
+        assert_eq!(cargo_entry.1, digest_bytes(b"pub fn beta() {}\n"));
+
+        assert!(
+            cache
+                .resolve(out_file.to_string_lossy().into_owned())
+                .is_none()
+        );
+        assert_eq!(cache.entries.len(), 3);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

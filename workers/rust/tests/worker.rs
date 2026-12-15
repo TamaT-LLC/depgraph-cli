@@ -4019,3 +4019,131 @@ fn issue_578_hir_evidence_holds_shared_properties_once_per_result() {
     }
     assert!(checked > 0);
 }
+
+#[test]
+fn single_pass_hir_resolves_cross_file_generics_closures_and_module_scope_aliases() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("single-pass-cross-file");
+    write_minimal_crate(
+        &root,
+        "single-pass-cross-file-fixture",
+        "pub mod a_caller;\npub mod z_provider;\n",
+    );
+    fs::write(
+        root.join("src/a_caller.rs"),
+        r#"use std::mem::size_of as mod_size;
+
+pub fn block_only() -> usize {
+    use std::mem::align_of as block_align;
+    let _ = block_align::<u32>();
+    0
+}
+
+pub fn run(input: u32) -> usize {
+    let boxed = crate::z_provider::Boxed(input);
+    let _ = crate::z_provider::generic_id::<u32>(input);
+    let _ = boxed.convert::<u64>();
+    let fp: fn(u32) -> u32 = crate::z_provider::helper;
+    let _ = fp(input);
+    let local_closure = |x: u32| crate::z_provider::helper(x);
+    let _ = local_closure(input);
+    mod_size::<u32>()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/z_provider.rs"),
+        r#"pub struct Boxed<T>(pub T);
+
+impl<T> Boxed<T> {
+    pub fn convert<U>(&self) -> usize {
+        0
+    }
+}
+
+pub fn generic_id<T>(value: T) -> T {
+    value
+}
+
+pub fn helper(x: u32) -> u32 {
+    x + 1
+}
+"#,
+    )
+    .unwrap();
+
+    let result = scan(&root).unwrap();
+    assert_ne!(result.profile.properties["rust_hir_status"], "failed");
+
+    let node = |id: &str| {
+        result
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .unwrap_or_else(|| panic!("missing node {id}"))
+    };
+    let caller_site = |specifier: &str| {
+        result
+            .sites
+            .iter()
+            .find(|site| {
+                site.kind == "call"
+                    && site.specifier == specifier
+                    && site
+                        .evidence
+                        .iter()
+                        .any(|ev| ev.path.as_deref() == Some("src/a_caller.rs"))
+            })
+            .unwrap_or_else(|| panic!("missing call site `{specifier}` in src/a_caller.rs"))
+    };
+
+    let generic_fn_call = caller_site("crate::z_provider::generic_id");
+    assert_eq!(
+        generic_fn_call.resolution_status,
+        ResolutionStatus::Resolved
+    );
+    assert_eq!(generic_fn_call.target_ids.len(), 1);
+    assert_eq!(
+        node(&generic_fn_call.target_ids[0]).properties["symbol_kind"],
+        "function_instance"
+    );
+
+    let generic_method_call = caller_site("convert");
+    assert_eq!(
+        generic_method_call.resolution_status,
+        ResolutionStatus::Resolved
+    );
+    assert_eq!(generic_method_call.target_ids.len(), 1);
+    assert_eq!(
+        node(&generic_method_call.target_ids[0]).properties["symbol_kind"],
+        "function_instance"
+    );
+
+    let fp_call = caller_site("fp");
+    assert_eq!(fp_call.resolution_status, ResolutionStatus::Candidates);
+    assert_eq!(fp_call.target_ids.len(), 1);
+    assert_eq!(
+        node(&fp_call.target_ids[0]).display_name.as_deref(),
+        Some("helper")
+    );
+
+    let closure_call = caller_site("local_closure");
+    assert_eq!(closure_call.resolution_status, ResolutionStatus::Resolved);
+    assert_eq!(closure_call.target_ids.len(), 1);
+    assert_eq!(
+        node(&closure_call.target_ids[0]).properties["symbol_kind"],
+        "closure"
+    );
+
+    let mod_alias_call = caller_site("mod_size");
+    assert_eq!(mod_alias_call.resolution_status, ResolutionStatus::External);
+    assert_eq!(mod_alias_call.target_ids.len(), 1);
+    assert_eq!(node(&mod_alias_call.target_ids[0]).kind, "external_system");
+
+    let block_alias_call = caller_site("block_align");
+    assert_eq!(
+        block_alias_call.resolution_status,
+        ResolutionStatus::Unresolved
+    );
+}
