@@ -2197,7 +2197,10 @@ fn apply_auto_store_retention(store: &mut Store, store_config: &StoreConfig, sca
     };
     let options = depgraph_store::SnapshotRetentionOptions {
         keep_recent_anonymous: store_config.retain_anonymous_snapshots,
-        prune_unreferenced_attempts: true,
+        // Keep unreferenced terminal/cancelled scan attempts during scan auto-retention
+        // so durable operation runners and diagnostics can inspect prior attempts;
+        // explicit `store prune` collects them.
+        prune_unreferenced_attempts: false,
         dry_run: false,
         vacuum,
     };
