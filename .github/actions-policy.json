@@ -7,6 +7,11 @@
       "reviewed_upstream_ref": "v2"
     },
     {
+      "identity": "TamaT-LLC/ai-code-review",
+      "sha": "f7d06ac137f817e540d81eecbc3c115ed0c9df24",
+      "reviewed_upstream_ref": "v1"
+    },
+    {
       "identity": "actions/checkout",
       "sha": "3d3c42e5aac5ba805825da76410c181273ba90b1",
       "reviewed_upstream_ref": "v7"
