@@ -302,6 +302,13 @@ depgraph diff baseline current --json
 depgraph diff baseline current --kind symbol --profile web:production:server
 depgraph diff baseline current --phase semantic --status unresolved
 
+# ストア配下の孤児DB検査・回収と、単一DB内の無名スナップショット世代整理を行います。
+# DEPGRAPH_STORE_DIR を設定すると既定ストアベースディレクトリを上書きできます。
+depgraph store gc --dry-run --json
+depgraph store gc --grace-days 7 --temp-grace-days 0 --json
+depgraph store prune /path/to/repository --dry-run --json
+depgraph store prune /path/to/repository --keep-anonymous 5 --json
+
 depgraph export --format json --output graph.json
 depgraph export --format dot > graph.dot
 depgraph export --format mermaid > graph.mmd

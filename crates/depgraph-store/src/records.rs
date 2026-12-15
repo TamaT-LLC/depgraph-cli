@@ -273,6 +273,9 @@ pub enum RetentionVacuumMode {
 pub struct SnapshotRetentionOptions {
     pub keep_recent_anonymous: usize,
     pub prune_unreferenced_attempts: bool,
+    /// When `false` (the default), snapshots referencing imported runtime
+    /// observation sessions are preserved alongside their session closures.
+    pub include_runtime_sessions: bool,
     pub dry_run: bool,
     pub vacuum: RetentionVacuumMode,
 }
@@ -282,6 +285,7 @@ impl Default for SnapshotRetentionOptions {
         Self {
             keep_recent_anonymous: 5,
             prune_unreferenced_attempts: true,
+            include_runtime_sessions: false,
             dry_run: false,
             vacuum: RetentionVacuumMode::Auto {
                 min_freelist_percent: 20,
@@ -309,6 +313,8 @@ pub struct SnapshotRetentionReport {
     pub db_bytes_before: Option<u64>,
     pub db_bytes_after: Option<u64>,
     pub vacuum_executed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vacuum_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

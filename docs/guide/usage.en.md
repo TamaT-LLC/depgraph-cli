@@ -371,6 +371,15 @@ depgraph diff baseline current --json
 depgraph diff baseline current --kind symbol --profile web:production:server
 depgraph diff baseline current --phase semantic --status unresolved
 
+# Inspect/collect orphaned per-repository default stores or prune unnamed snapshots.
+# Set DEPGRAPH_STORE_DIR to override the default Store base directory.
+# Completed scans automatically retain current, named, runtime-session, and recent
+# unnamed snapshots (`[store].retain_anonymous_snapshots = 5` by default).
+depgraph store gc --dry-run --json
+depgraph store gc --grace-days 7 --temp-grace-days 0 --json
+depgraph store prune /path/to/repository --dry-run --json
+depgraph store prune /path/to/repository --keep-anonymous 5 --json
+
 depgraph export --format json --output graph.json
 depgraph export --format dot > graph.dot
 depgraph export --format mermaid > graph.mmd

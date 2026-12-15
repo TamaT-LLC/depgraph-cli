@@ -699,6 +699,9 @@ enum StoreCommands {
         /// Keep unreferenced failed or cancelled attempts instead of pruning them.
         #[arg(long)]
         keep_failed_attempts: bool,
+        /// Also prune old unnamed snapshots that reference imported runtime sessions.
+        #[arg(long)]
+        include_runtime: bool,
         /// Report what would be pruned without modifying the store.
         #[arg(long)]
         dry_run: bool,
@@ -2758,6 +2761,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 path,
                 keep_anonymous,
                 keep_failed_attempts,
+                include_runtime,
                 dry_run,
                 no_vacuum,
                 json,
@@ -2791,6 +2795,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     SnapshotRetentionOptions {
                         keep_recent_anonymous,
                         prune_unreferenced_attempts: !keep_failed_attempts,
+                        include_runtime_sessions: include_runtime,
                         dry_run,
                         vacuum,
                     },
@@ -2901,6 +2906,9 @@ fn print_store_prune_human(
             .map(|value| value.to_string())
             .unwrap_or_else(|| "unknown".to_owned()),
     );
+    if let Some(error) = report.vacuum_error.as_deref() {
+        println!("vacuum error: {error}");
+    }
 }
 
 #[cfg(test)]

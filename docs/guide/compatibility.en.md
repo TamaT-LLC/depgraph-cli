@@ -23,7 +23,7 @@ schema `20`, operation journal schema `6`, `depgraph-mcp-tools-v1`, and
 `depgraph-operation-v2`.
 The published `v0.5.4` artifact uses Store schema `17`. Current post-tag
 `main` uses Store schema `20`; a Store migrated to schema 20 cannot be opened
-by the published `v0.5.4` binary.
+by the published `v0.5.4` binary. Published `v0.6.x`–`v0.7.6` binaries supporting up to schema 19 also cannot open a schema-20 Store.
 
 `v0.4.0` is a historical reserved baseline; no `v0.4.0` stable GitHub Release
 was published. Its contract remains in the historical

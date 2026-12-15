@@ -837,14 +837,15 @@ impl Store {
                 let parent = self
                     .completed_snapshot(&parent_id)?
                     .with_context(|| format!("completed snapshot {parent_id} was not found"))?;
-                let (parent_observed_id, parent_observed_profiles) = completed_snapshot_identity(
-                    &self.connection,
-                    &parent.scan_id,
-                    parent.build_attempt_id.as_deref(),
-                    &parent.runtime_session_ids,
-                    parent.parent_snapshot_id.as_deref(),
-                    parent.source_revision.as_deref(),
-                )?;
+                let (parent_observed_id, parent_observed_profiles) =
+                    completed_snapshot_identity_allowing_pruned_parent(
+                        &self.connection,
+                        &parent.scan_id,
+                        parent.build_attempt_id.as_deref(),
+                        &parent.runtime_session_ids,
+                        parent.parent_snapshot_id.as_deref(),
+                        parent.source_revision.as_deref(),
+                    )?;
                 if parent_observed_id != parent.id
                     || parent_observed_profiles != parent.profile_ids
                     || parent.status != "completed"

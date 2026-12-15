@@ -1,6 +1,7 @@
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
+    io::ErrorKind,
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -216,6 +217,10 @@ pub fn prune_single_store(
         }
     }
 
+    if options.dry_run {
+        return Store::preview_anonymous_snapshots_read_only(store_path, options);
+    }
+
     let writer_lock = acquire_store_writer_lock(store_path)?;
     let report = {
         let mut store = Store::open(store_path)?;
@@ -325,13 +330,24 @@ fn process_repository_store_entry(
             return entry;
         }
     };
+    let runner_lock =
+        match try_lock_existing_sidecar(&db_path, ".operations.sqlite.runner-purge-lock") {
+            Ok(guard) => guard,
+            Err(()) => {
+                if let Some(guard) = daemon_lock {
+                    let _ = guard.unlock();
+                }
+                let _ = writer_lock.unlock();
+                entry.status = StoreGcStatus::SkippedActiveLock;
+                entry.reason = "active operation runner lock acquired concurrently".to_owned();
+                return entry;
+            }
+        };
 
     let rechecked = match inspect_store_metadata_read_only(&db_path) {
         Ok(info) => info,
         Err(error) => {
-            if let Some(guard) = daemon_lock {
-                let _ = guard.unlock();
-            }
+            drop_sidecar_guards(runner_lock, daemon_lock);
             let _ = writer_lock.unlock();
             entry.status = StoreGcStatus::SkippedInvalidEntry;
             entry.reason = format!("failed to re-inspect SQLite metadata: {error:#}");
@@ -341,33 +357,16 @@ fn process_repository_store_entry(
     populate_entry_from_inspection(&mut entry, &rechecked);
     let rechecked_mtime = latest_store_mtime(&db_path).or(latest_mtime);
     if let Some((status, reason)) = classify_candidate(&rechecked, rechecked_mtime, now, options) {
-        if let Some(guard) = daemon_lock {
-            let _ = guard.unlock();
-        }
+        drop_sidecar_guards(runner_lock, daemon_lock);
         let _ = writer_lock.unlock();
         entry.status = status;
         entry.reason = reason;
         return entry;
     }
 
-    if let Err(error) = remove_store_payload_files_while_locked(&db_path) {
-        if let Some(guard) = daemon_lock {
-            let _ = guard.unlock();
-        }
-        let _ = writer_lock.unlock();
-        entry.status = StoreGcStatus::SkippedInvalidEntry;
-        entry.reason = format!("failed to delete store database files: {error:#}");
-        return entry;
-    }
-
-    if let Some(guard) = daemon_lock {
-        let _ = guard.unlock();
-        drop(guard);
-    }
-    let _ = writer_lock.unlock();
-    drop(writer_lock);
-
-    if let Err(error) = fs::remove_dir_all(entry_dir) {
+    if let Err(error) =
+        remove_store_directory_safely(entry_dir, &db_path, writer_lock, daemon_lock, runner_lock)
+    {
         entry.status = StoreGcStatus::SkippedInvalidEntry;
         entry.reason = format!("failed to remove store directory: {error:#}");
         return entry;
@@ -406,14 +405,25 @@ fn classify_candidate(
             "store contains no scan roots".to_owned(),
         ));
     }
-    if inspection
-        .scan_roots
-        .iter()
-        .any(|root| path_exists_on_disk(Path::new(root)))
-    {
+    let mut first_unreadable: Option<String> = None;
+    for root in &inspection.scan_roots {
+        match check_root_disk_state(Path::new(root)) {
+            RootDiskState::Present => {
+                return Some((
+                    StoreGcStatus::KeptActiveRoot,
+                    "repository root exists on disk".to_owned(),
+                ));
+            }
+            RootDiskState::Unreadable(reason) if first_unreadable.is_none() => {
+                first_unreadable = Some(reason);
+            }
+            RootDiskState::Missing | RootDiskState::Unreadable(_) => {}
+        }
+    }
+    if let Some(reason) = first_unreadable {
         return Some((
-            StoreGcStatus::KeptActiveRoot,
-            "repository root exists on disk".to_owned(),
+            StoreGcStatus::SkippedInvalidEntry,
+            format!("repository root is unreadable: {reason}"),
         ));
     }
     if !options.allow_unmounted
@@ -487,8 +497,45 @@ fn is_sha256_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn path_exists_on_disk(path: &Path) -> bool {
-    path.exists() || fs::symlink_metadata(path).is_ok()
+enum RootDiskState {
+    Present,
+    Missing,
+    Unreadable(String),
+}
+
+fn check_root_disk_state(path: &Path) -> RootDiskState {
+    match fs::symlink_metadata(path) {
+        Ok(_) => RootDiskState::Present,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            RootDiskState::Missing
+        }
+        Err(error) => RootDiskState::Unreadable(error.to_string()),
+    }
+}
+
+pub(crate) fn is_mount_point_unmounted(mount_point: &Path) -> bool {
+    let Ok(mount_meta) = fs::symlink_metadata(mount_point) else {
+        return true;
+    };
+    if mount_meta.is_dir() {
+        let Ok(mut entries) = fs::read_dir(mount_point) else {
+            return true;
+        };
+        if entries.next().is_none() {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(parent) = mount_point.parent()
+            && let Ok(parent_meta) = fs::symlink_metadata(parent)
+            && mount_meta.dev() == parent_meta.dev()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn is_ephemeral_temp_root(path: &Path) -> bool {
@@ -527,7 +574,7 @@ pub(crate) fn is_likely_unmounted_external_volume(path: &Path) -> bool {
                     mount_point.push(part);
                     count += 1;
                     if count == depth {
-                        return !path_exists_on_disk(&mount_point);
+                        return is_mount_point_unmounted(&mount_point);
                     }
                 }
             }
@@ -537,12 +584,119 @@ pub(crate) fn is_likely_unmounted_external_volume(path: &Path) -> bool {
     {
         if let Some(Component::Prefix(prefix)) = path.components().next() {
             let root = PathBuf::from(prefix.as_os_str()).join("\\");
-            if !path_exists_on_disk(&root) {
+            if !matches!(check_root_disk_state(&root), RootDiskState::Present) {
                 return true;
             }
         }
     }
     false
+}
+
+fn drop_sidecar_guards(
+    runner_lock: Option<SidecarLockGuard>,
+    daemon_lock: Option<SidecarLockGuard>,
+) {
+    if let Some(guard) = runner_lock {
+        let _ = guard.unlock();
+    }
+    if let Some(guard) = daemon_lock {
+        let _ = guard.unlock();
+    }
+}
+
+const OWNED_STORE_DELETE_SUFFIXES: [&str; 13] = [
+    "",
+    "-wal",
+    "-shm",
+    "-journal",
+    ".daemon-status.json",
+    ".daemon-stop",
+    ".operations.sqlite",
+    ".operations.sqlite-wal",
+    ".operations.sqlite-shm",
+    ".operations.sqlite-journal",
+    ".operations.sqlite.runner-purge-lock",
+    ".daemon-lock",
+    ".writer-lock",
+];
+
+fn remove_owned_checkpoint_dir_while_locked(entry_dir: &Path) -> Result<()> {
+    let checkpoint_dir = entry_dir.join(".depgraph");
+    match fs::symlink_metadata(&checkpoint_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "refusing to remove symlinked checkpoint directory {}",
+                checkpoint_dir.display()
+            );
+        }
+        Ok(meta) if meta.is_dir() => {
+            fs::remove_dir_all(&checkpoint_dir).with_context(|| {
+                format!(
+                    "failed to remove checkpoint directory {}",
+                    checkpoint_dir.display()
+                )
+            })?;
+        }
+        Ok(_) => {
+            bail!("unexpected non-directory at {}", checkpoint_dir.display());
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to inspect checkpoint directory {}",
+                    checkpoint_dir.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+fn remove_store_directory_safely(
+    entry_dir: &Path,
+    db_path: &Path,
+    writer_lock: crate::StoreLockGuard,
+    daemon_lock: Option<SidecarLockGuard>,
+    runner_lock: Option<SidecarLockGuard>,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let remove_res = remove_owned_checkpoint_dir_while_locked(entry_dir)
+            .and_then(|()| {
+                remove_store_payload_files_while_locked(db_path, &OWNED_STORE_DELETE_SUFFIXES)
+            })
+            .and_then(|()| {
+                fs::remove_dir(entry_dir).with_context(|| {
+                    format!(
+                        "store directory {} is not empty after removing owned files",
+                        entry_dir.display()
+                    )
+                })
+            });
+        drop_sidecar_guards(runner_lock, daemon_lock);
+        let _ = writer_lock.unlock();
+        drop(writer_lock);
+        remove_res
+    }
+    #[cfg(not(unix))]
+    {
+        let payload_res = remove_owned_checkpoint_dir_while_locked(entry_dir).and_then(|()| {
+            remove_store_payload_files_while_locked(db_path, &OWNED_STORE_DELETE_SUFFIXES[..10])
+        });
+        drop_sidecar_guards(runner_lock, daemon_lock);
+        let _ = writer_lock.unlock();
+        drop(writer_lock);
+        payload_res?;
+        let _ =
+            remove_store_payload_files_while_locked(db_path, &OWNED_STORE_DELETE_SUFFIXES[10..]);
+        fs::remove_dir(entry_dir).with_context(|| {
+            format!(
+                "store directory {} is not empty after removing owned files",
+                entry_dir.display()
+            )
+        })
+    }
 }
 
 fn with_path_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -552,7 +706,11 @@ fn with_path_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn is_store_lock_held(db_path: &Path) -> bool {
-    for suffix in [".writer-lock", ".daemon-lock"] {
+    for suffix in [
+        ".writer-lock",
+        ".daemon-lock",
+        ".operations.sqlite.runner-purge-lock",
+    ] {
         let lock_path = with_path_suffix(db_path, suffix);
         let meta = match fs::symlink_metadata(&lock_path) {
             Ok(meta) => meta,
@@ -609,8 +767,8 @@ fn try_lock_existing_sidecar(
     Ok(Some(SidecarLockGuard(file)))
 }
 
-fn remove_store_payload_files_while_locked(db_path: &Path) -> Result<()> {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
+fn remove_store_payload_files_while_locked(db_path: &Path, suffixes: &[&str]) -> Result<()> {
+    for suffix in suffixes {
         let target = with_path_suffix(db_path, suffix);
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -637,13 +795,19 @@ fn latest_store_mtime(db_path: &Path) -> Option<SystemTime> {
     let mut latest = None::<SystemTime>;
     for suffix in ["", "-wal"] {
         let target = with_path_suffix(db_path, suffix);
-        if let Ok(meta) = fs::symlink_metadata(&target)
-            && let Ok(mtime) = meta.modified()
-        {
-            latest = Some(match latest {
-                Some(current) => current.max(mtime),
-                None => mtime,
-            });
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            // Opening a WAL-mode database with SQLITE_OPEN_READ_ONLY can leave a
+            // zero-byte `-wal` sidecar with the inspection timestamp; ignore empty
+            // WAL files so `--dry-run` and read-only checks do not reset grace age.
+            if suffix == "-wal" && meta.len() == 0 {
+                continue;
+            }
+            if let Ok(mtime) = meta.modified() {
+                latest = Some(match latest {
+                    Some(current) => current.max(mtime),
+                    None => mtime,
+                });
+            }
         }
     }
     latest
@@ -977,6 +1141,89 @@ mod tests {
         assert!(!runtime_db.exists());
         assert!(locked_db.exists());
         assert!(active_db.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_gc_real_time_aged_db_deletes_after_dry_run_and_protects_unreadable_and_stub_mounts()
+    -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let repos_dir = sandbox.path().join("repositories");
+        fs::create_dir_all(&repos_dir)?;
+
+        // 1. Real-time aged orphan store (non-ephemeral missing root, graph.db mtime 10 days ago).
+        let aged_root = Path::new("/nonexistent-regular-root/deleted-long-ago");
+        let (aged_id, aged_db) = seed_store_with_root(&repos_dir, aged_root, false, false)?;
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        OpenOptions::new()
+            .write(true)
+            .open(&aged_db)?
+            .set_modified(ten_days_ago)?;
+
+        // Dry-run opens SQLite read-only (which on WAL mode can touch/create sidecars)
+        // and must still report WouldDelete and NOT reset the grace age for the real run.
+        let dry = collect_orphan_stores_in(
+            &repos_dir,
+            &StoreGcOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(dry.would_delete_count, 1);
+        assert_eq!(dry.entries[0].identity, aged_id);
+        assert_eq!(dry.entries[0].status, StoreGcStatus::WouldDelete);
+
+        let real = collect_orphan_stores_in(&repos_dir, &StoreGcOptions::default())?;
+        assert_eq!(real.deleted_count, 1);
+        assert!(!aged_db.exists());
+        assert!(!aged_db.parent().expect("aged parent").exists());
+
+        // 2. Empty directory or same-filesystem directory at mountpoint must be treated as unmounted.
+        let empty_mount = sandbox.path().join("empty-mount");
+        fs::create_dir_all(&empty_mount)?;
+        assert!(is_mount_point_unmounted(&empty_mount));
+        let same_dev_nonempty = sandbox.path().join("nonempty-stub");
+        fs::create_dir_all(same_dev_nonempty.join("marker"))?;
+        #[cfg(unix)]
+        assert!(is_mount_point_unmounted(&same_dev_nonempty));
+
+        // 3. Unreadable root (e.g. chmod 000 parent directory on Unix) must never be deleted.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_parent = sandbox.path().join("unreadable-parent");
+            let unreadable_root = locked_parent.join("repo");
+            fs::create_dir_all(&unreadable_root)?;
+            let (unreadable_id, unreadable_db) =
+                seed_store_with_root(&repos_dir, &unreadable_root, false, false)?;
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000))?;
+            let gc_result = collect_orphan_stores_in(
+                &repos_dir,
+                &StoreGcOptions {
+                    grace_days: 0,
+                    temp_grace_days: 0,
+                    ..Default::default()
+                },
+            );
+            let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755));
+            let gc = gc_result?;
+            let entry = gc
+                .entries
+                .iter()
+                .find(|entry| entry.identity == unreadable_id)
+                .expect("unreadable entry");
+            // Running as root bypasses chmod 000 and sees KeptActiveRoot; normal users see SkippedInvalidEntry.
+            assert!(
+                matches!(
+                    entry.status,
+                    StoreGcStatus::SkippedInvalidEntry | StoreGcStatus::KeptActiveRoot
+                ),
+                "unexpected status for unreadable root: {:?} ({})",
+                entry.status,
+                entry.reason
+            );
+            assert!(unreadable_db.exists());
+        }
         Ok(())
     }
 }

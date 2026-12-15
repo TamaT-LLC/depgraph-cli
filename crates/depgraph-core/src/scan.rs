@@ -2201,15 +2201,38 @@ fn apply_auto_store_retention(store: &mut Store, store_config: &StoreConfig, sca
         // so durable operation runners and diagnostics can inspect prior attempts;
         // explicit `store prune` collects them.
         prune_unreferenced_attempts: false,
+        // Preserve user-imported runtime observation sessions unless explicitly
+        // requested via `depgraph store prune --include-runtime`.
+        include_runtime_sessions: false,
         dry_run: false,
         vacuum,
     };
-    if let Err(error) = store.prune_anonymous_snapshots(options) {
-        tracing::warn!(
-            scan_id,
-            error = %error,
-            "completed scan retention cleanup failed"
-        );
+    match store.prune_anonymous_snapshots(options) {
+        Ok(report) => {
+            if let Some(vacuum_error) = report.vacuum_error.as_deref() {
+                tracing::warn!(
+                    scan_id,
+                    snapshots_deleted = report.snapshots_deleted,
+                    vacuum_error,
+                    "completed scan retention cleanup succeeded but SQLite vacuum failed"
+                );
+            } else if report.snapshots_deleted > 0 || report.vacuum_executed != "none" {
+                tracing::info!(
+                    scan_id,
+                    snapshots_deleted = report.snapshots_deleted,
+                    scans_deleted = report.scans_deleted,
+                    vacuum_executed = %report.vacuum_executed,
+                    "completed scan retention cleanup"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                scan_id,
+                error = %error,
+                "completed scan retention cleanup failed"
+            );
+        }
     }
 }
 
