@@ -1574,7 +1574,6 @@ impl Store {
         Ok(ValidatedScan {
             scan_id: scan_id.to_owned(),
             mutation_count,
-            cached_identity: None,
         })
     }
 
@@ -1589,7 +1588,6 @@ impl Store {
             None,
             promote,
             Some(validation.mutation_count),
-            validation.cached_identity,
             true,
         )?;
         let snapshot_id = finished
@@ -1838,7 +1836,6 @@ impl Store {
                     None,
                     true,
                     Some(validation.mutation_count),
-                    validation.cached_identity,
                     true,
                 )?;
                 if finished.completed_snapshot_id.as_deref() != Some(identity.snapshot_id) {
@@ -2181,13 +2178,11 @@ impl Store {
             error,
             promote,
             validated_mutation_count,
-            None,
             false,
         )
         .map(|_| ())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_scan_inner(
         &mut self,
         scan_id: &str,
@@ -2195,7 +2190,6 @@ impl Store {
         error: Option<&str>,
         promote: bool,
         validated_mutation_count: Option<i64>,
-        validation_cached_identity: Option<(String, Vec<String>)>,
         allow_store_identity_cache: bool,
     ) -> Result<FinishedScan> {
         let store_cached_identity = self.prospective_identity_cache.borrow_mut().take();
@@ -2272,12 +2266,8 @@ impl Store {
                     [scan_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
-            let cached_identity = if scan_update_clean {
-                validation_cached_identity.or_else(|| {
-                    if !allow_store_identity_cache {
-                        return None;
-                    }
-                    let cached = store_cached_identity?;
+            let cached_identity = if scan_update_clean && allow_store_identity_cache {
+                store_cached_identity.and_then(|cached| {
                     (cached.scan_id == scan_id
                         && Some(cached.mutation_count) == observed_mutation_count
                         && cached.parent_snapshot_id == parent_snapshot_id

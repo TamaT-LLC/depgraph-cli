@@ -833,6 +833,16 @@ impl Store {
         semantic: &CacheKey,
         scan_id: &str,
     ) -> Result<Option<ValidatedScanCacheHit>> {
+        self.lookup_scan_cache_with_after_verify(syntax, semantic, scan_id, || Ok(()))
+    }
+
+    fn lookup_scan_cache_with_after_verify(
+        &mut self,
+        syntax: &CacheKey,
+        semantic: &CacheKey,
+        scan_id: &str,
+        after_verify: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<ValidatedScanCacheHit>> {
         syntax.validate()?;
         semantic.validate()?;
         validate_context(syntax.layer, Some(scan_id), None)?;
@@ -870,8 +880,18 @@ impl Store {
             )?;
             return Ok(None);
         }
+        // Capture `data_version` BEFORE verifying the snapshot or reading its
+        // metadata/coverage/diagnostics so any concurrent write by another
+        // connection between seal verification and the end of `lookup_scan_cache`
+        // invalidates `seal_verified` and forces re-verification inside
+        // `promote_validated_scan_cache_hit_with_precommit`.
+        let data_version_before: i64 =
+            self.connection
+                .query_row("PRAGMA data_version", [], |row| row.get(0))?;
         let snapshot = match self.completed_snapshot(&semantic_entry.snapshot_id)? {
-            Some(snapshot) if snapshot.source_kind == "scan" => snapshot,
+            Some(snapshot) if snapshot.source_kind == "scan" && snapshot.status == "completed" => {
+                snapshot
+            }
             _ => {
                 let _ = self.lookup_snapshot_cache(syntax, Some(scan_id), None)?;
                 self.record_cache_event(
@@ -885,7 +905,7 @@ impl Store {
                 return Ok(None);
             }
         };
-        let seal_verified = if completed_snapshot_seal_table_exists(&self.connection)? {
+        let mut seal_verified = if completed_snapshot_seal_table_exists(&self.connection)? {
             if verify_completed_snapshot_seal(&self.connection, &semantic_entry.snapshot_id)
                 .is_err()
             {
@@ -919,6 +939,7 @@ impl Store {
             }
             false
         };
+        after_verify()?;
         let semantic_payload_digest =
             self.cache_payload_digest(CacheLayer::Semantic, &semantic_entry.snapshot_id)?;
         if semantic_payload_digest != semantic_entry.payload_digest {
@@ -979,11 +1000,14 @@ impl Store {
             };
 
         // Batch all cache touch and event writes into one WAL transaction.
+        let changes_before_touch = self.connection.total_changes();
+        let mut expected_touch_writes: u64 = 2;
         {
             let tx = self.connection.transaction()?;
             if let Some((touch_syntax, outcome, reason)) = syntax_event {
                 if touch_syntax {
                     touch_cache_entry_on(&tx, CacheLayer::Syntax, &syntax.key)?;
+                    expected_touch_writes += 1;
                 }
                 record_cache_event_on(
                     &tx,
@@ -994,6 +1018,7 @@ impl Store {
                     outcome,
                     &reason,
                 )?;
+                expected_touch_writes += 1;
             }
             touch_cache_entry_on(&tx, CacheLayer::Semantic, &semantic.key)?;
             record_cache_event_on(
@@ -1007,10 +1032,15 @@ impl Store {
             )?;
             tx.commit()?;
         }
-        let data_version = self
+        let data_version: i64 = self
             .connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))?;
         let total_changes = self.connection.total_changes();
+        let touch_writes_clean =
+            changes_before_touch.checked_add(expected_touch_writes) == Some(total_changes);
+        if data_version != data_version_before || !touch_writes_clean {
+            seal_verified = false;
+        }
         Ok(Some(ValidatedScanCacheHit {
             snapshot_id: semantic_entry.snapshot_id,
             data_version,
@@ -2387,5 +2417,141 @@ mod tests {
             store.snapshot_id_for_source("scan", "target").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn cross_connection_tampering_between_seal_verify_and_touch_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let mut store = Store::open(&db_path).unwrap();
+        let snapshot_id = complete_fixture_scan(&mut store, "source", dir.path());
+        let (syntax, semantic) = scan_cache_keys();
+        store
+            .store_snapshot_cache(&syntax, &snapshot_id, Some("source"), None)
+            .unwrap();
+        store
+            .store_snapshot_cache(&semantic, &snapshot_id, Some("source"), None)
+            .unwrap();
+
+        // First verify the clean path sets `seal_verified == true`.
+        store.start_scan("clean-target", dir.path(), false).unwrap();
+        let clean_hit = store
+            .lookup_scan_cache(&syntax, &semantic, "clean-target")
+            .unwrap()
+            .expect("clean scan cache hit");
+        assert!(clean_hit.seal_verified);
+
+        // Now simulate another connection mutating the snapshot graph RIGHT
+        // AFTER `verify_completed_snapshot_seal` succeeds and BEFORE the touch
+        // transaction commits inside `lookup_scan_cache`.
+        store.start_scan("target", dir.path(), false).unwrap();
+        let tamper_conn = Connection::open(&db_path).unwrap();
+        let hit = store
+            .lookup_scan_cache_with_after_verify(&syntax, &semantic, "target", || {
+                let updated = tamper_conn.execute(
+                    "UPDATE nodes SET display_name='cross-conn-tampered' WHERE scan_id='source'",
+                    [],
+                )?;
+                assert!(updated > 0);
+                Ok(())
+            })
+            .unwrap()
+            .expect("hit returned before promotion re-verification");
+        assert!(
+            !hit.seal_verified,
+            "concurrent write between verify and touch must clear seal_verified"
+        );
+
+        let error = store
+            .promote_validated_scan_cache_hit("target", &hit)
+            .expect_err("promotion must re-verify the storage seal and reject the tampered graph");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("storage seal") || message.contains("integrity"),
+            "unexpected tampering error: {message}"
+        );
+        assert_eq!(
+            store.snapshot_id_for_source("scan", "target").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn non_completed_sealed_snapshot_is_rejected_cleanly_in_scan_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let snapshot_id = complete_fixture_scan(&mut store, "source", root.path());
+        let (syntax, semantic) = scan_cache_keys();
+        store
+            .store_snapshot_cache(&syntax, &snapshot_id, Some("source"), None)
+            .unwrap();
+        store
+            .store_snapshot_cache(&semantic, &snapshot_id, Some("source"), None)
+            .unwrap();
+
+        // Force the snapshot row to a non-completed status (bypassing the table
+        // CHECK constraint as an external tamper or legacy schema could) while
+        // keeping BOTH its storage seal and cache payload digest matching the
+        // mutated row so only the `snapshot.status == "completed"` check rejects it.
+        store
+            .connection
+            .execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE completed_snapshots SET status='failed' WHERE id=?1",
+                [&snapshot_id],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute_batch("PRAGMA ignore_check_constraints = OFF;")
+            .unwrap();
+        let forged_seal = super::super::snapshot::completed_snapshot_storage_seal_with_version(
+            &store.connection,
+            &snapshot_id,
+            crate::COMPLETED_SNAPSHOT_SEAL_VERSION,
+            true,
+        )
+        .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE completed_snapshot_seals SET seal_sha256=?2 WHERE snapshot_id=?1",
+                params![&snapshot_id, forged_seal],
+            )
+            .unwrap();
+        // Sanity check: the forged seal passes raw storage-seal verification,
+        // proving `lookup_scan_cache` rejects the row specifically via its
+        // `snapshot.status == "completed"` check.
+        verify_completed_snapshot_seal(&store.connection, &snapshot_id).unwrap();
+        let updated_digest = store
+            .cache_payload_digest(CacheLayer::Semantic, &snapshot_id)
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE semantic_cache SET payload_digest=?2 WHERE key=?1",
+                params![semantic.key, updated_digest],
+            )
+            .unwrap();
+
+        store
+            .start_scan("non-completed-target", root.path(), false)
+            .unwrap();
+        assert!(
+            store
+                .lookup_scan_cache(&syntax, &semantic, "non-completed-target")
+                .unwrap()
+                .is_none(),
+            "non-completed snapshot must be rejected cleanly as a cache miss/reject"
+        );
+        let events = store.cache_events_for_scan("non-completed-target").unwrap();
+        assert!(events.iter().any(|event| {
+            event.layer == CacheLayer::Semantic
+                && event.outcome == "reject"
+                && event.reason == "snapshot-integrity-failed"
+        }));
     }
 }
