@@ -160,4 +160,20 @@ func TestGoReferenceDeclarationLocationsDropAmbiguousKeys(t *testing.T) {
 	if got := locations["T.M"]; got != want {
 		t.Fatalf("T.M = %+v, want %+v", got, want)
 	}
+
+	filtered := goReferenceDeclarationLocationsForKeys(
+		root,
+		[]string{root + "/dep/a.go", root + "/dep/b.go"},
+		map[string]struct{}{"Shared": {}, "T.M": {}},
+		newConfinedMetadataCache(root),
+	)
+	if _, ok := filtered["Shared"]; ok {
+		t.Fatalf("filtered locations failed to drop ambiguous Shared: %+v", filtered["Shared"])
+	}
+	if got := filtered["T.M"]; got != want {
+		t.Fatalf("filtered T.M = %+v, want %+v", got, want)
+	}
+	if len(filtered) != 1 {
+		t.Fatalf("filtered location count = %d, want 1 (%+v)", len(filtered), filtered)
+	}
 }

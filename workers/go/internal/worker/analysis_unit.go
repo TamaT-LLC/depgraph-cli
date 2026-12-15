@@ -266,38 +266,58 @@ func (request AnalysisUnitRequest) ValidateForRoot(root string) error {
 	if err := request.Validate(); err != nil {
 		return err
 	}
-	root = canonicalPathForConfinement(root)
+	dirCache := newCanonicalDirCache()
+	root = dirCache.canonicalDir(root)
 	if root == "" {
 		return fmt.Errorf("analysis unit repository root could not be canonicalized")
 	}
 	unitPath := root
 	if request.UnitRoot != "." {
-		unitPath = canonicalPathForConfinement(pathJoin(root, request.UnitRoot))
+		unitPath = dirCache.canonicalDir(pathJoin(root, request.UnitRoot))
 	}
 	if unitPath == "" || !isWithinRoot(root, unitPath) {
 		return fmt.Errorf("analysis unit unit_root %q escapes repository root", request.UnitRoot)
 	}
-	for sourcePath := range request.sourcePathSet() {
-		absolute := canonicalPathForConfinement(pathJoin(root, sourcePath))
+	resolved := make(map[string]string, len(request.ContextPaths)+len(request.AuxiliaryPaths))
+	canonicalFor := func(rel string) string {
+		if cached, ok := resolved[rel]; ok {
+			return cached
+		}
+		absolute := dirCache.canonicalPath(pathJoin(root, rel))
+		resolved[rel] = absolute
+		return absolute
+	}
+	for _, sourcePath := range request.SourcePaths {
+		absolute := canonicalFor(sourcePath)
 		if absolute == "" || !isWithinRoot(unitPath, absolute) {
 			return fmt.Errorf("analysis unit source path %q escapes repository root", sourcePath)
 		}
 	}
-	for contextPath := range request.contextPathSet() {
-		absolute := canonicalPathForConfinement(pathJoin(root, contextPath))
+	contextPaths := request.ContextPaths
+	if request.ContractVersion == LegacyAnalysisUnitContractVersion && len(contextPaths) == 0 {
+		contextPaths = request.SourcePaths
+	}
+	for _, contextPath := range contextPaths {
+		absolute := canonicalFor(contextPath)
 		if absolute == "" || !isWithinRoot(root, absolute) {
 			return fmt.Errorf("analysis unit context path %q escapes repository root", contextPath)
 		}
 	}
-	for auxiliaryPath := range request.auxiliaryPathSet() {
-		absolute := canonicalPathForConfinement(pathJoin(root, auxiliaryPath))
+	for _, auxiliaryPath := range request.AuxiliaryPaths {
+		absolute := canonicalFor(auxiliaryPath)
 		if absolute == "" || !isWithinRoot(root, absolute) {
 			return fmt.Errorf("analysis unit auxiliary path %q escapes repository root", auxiliaryPath)
 		}
 	}
 	if request.Split != nil {
-		for _, loaderPath := range append(append([]string(nil), request.Split.Loader.Paths...), request.Split.Loader.ReferencePaths...) {
-			absolute := canonicalPathForConfinement(pathJoin(root, loaderPath))
+		for _, loaderPath := range request.Split.Loader.Paths {
+			absolute := canonicalFor(loaderPath)
+			if absolute == "" || !isWithinRoot(root, absolute) {
+				return fmt.Errorf("analysis unit split loader path %q escapes repository root", loaderPath)
+			}
+		}
+		for _, loaderPath := range request.Split.Loader.ReferencePaths {
+			absolute := canonicalFor(loaderPath)
 			if absolute == "" || !isWithinRoot(root, absolute) {
 				return fmt.Errorf("analysis unit split loader path %q escapes repository root", loaderPath)
 			}

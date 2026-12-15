@@ -285,19 +285,22 @@ func (e *goSemanticExtractor) inheritSymbolOrigins(nodeID, originNodeID string) 
 }
 
 func (p *goSemanticPackage) visibleSymbolNode(resolver, importPath string) string {
-	resolvers := []string{resolver}
+	p.ensureReferencePackagesForImport(importPath)
+	if resolverPkg := goSemanticResolverPackagePath(resolver); resolverPkg != "" && resolverPkg != importPath {
+		p.ensureReferencePackagesForImport(resolverPkg)
+	}
+	for _, nodeID := range p.extractor.symbolNodesByResolver[resolver] {
+		if p.symbolNodeVisible(nodeID, importPath) {
+			return nodeID
+		}
+	}
 	sourceDir := p.moduleDir()
 	if _, rewritten, replaced := p.extractor.state.moduleResolution.replacementImport(sourceDir, importPath); replaced {
 		if rewrittenResolver := goSemanticRewriteResolver(resolver, importPath, rewritten); rewrittenResolver != resolver {
-			resolvers = append(resolvers, rewrittenResolver)
-		}
-	}
-	for _, candidate := range resolvers {
-		nodeIDs := append([]string(nil), p.extractor.symbolNodesByResolver[candidate]...)
-		sort.Strings(nodeIDs)
-		for _, nodeID := range nodeIDs {
-			if p.symbolNodeVisible(nodeID, importPath) {
-				return nodeID
+			for _, nodeID := range p.extractor.symbolNodesByResolver[rewrittenResolver] {
+				if p.symbolNodeVisible(nodeID, importPath) {
+					return nodeID
+				}
 			}
 		}
 	}
@@ -322,6 +325,9 @@ func (p *goSemanticPackage) symbolNodeVisible(nodeID, importPath string) bool {
 }
 
 func (p *goSemanticPackage) moduleDir() string {
+	if p.cachedModuleDir != "" {
+		return p.cachedModuleDir
+	}
 	return filepath.Clean(filepath.Join(p.extractor.state.root, filepath.FromSlash(p.typed.ModuleRelativeDir)))
 }
 
@@ -470,6 +476,10 @@ func goSemanticExternalSymbolKind(function *types.Func) string {
 }
 
 func (e *goSemanticExtractor) ensureExternalSymbol(resolver, displayName, symbolKind string) string {
+	key := goExternalSymbolKey{resolver: resolver, displayName: displayName, symbolKind: symbolKind}
+	if cached, ok := e.externalSymbolIDs[key]; ok {
+		return cached
+	}
 	identity := map[string]any{
 		"language": "go", "resolver_identity": resolver,
 		"target_kind": "symbol", "symbol_kind": symbolKind,
@@ -487,6 +497,7 @@ func (e *goSemanticExtractor) ensureExternalSymbol(resolver, displayName, symbol
 		return ""
 	}
 	e.nodeResolvers[targetID] = resolver
+	e.externalSymbolIDs[key] = targetID
 	return targetID
 }
 
@@ -501,32 +512,27 @@ func (e *goSemanticExtractor) addCall(
 	}
 	condition = canonicalCondition(condition)
 	primary := evidence[0]
-	siteIdentity := map[string]any{
-		"condition": condition, "kind": "call", "path": primary.Path,
-		"profile_id": e.state.identityProfileID(), "source": sourceID,
-		"span": goSemanticSpan(primary),
-	}
 	site := Site{
-		ID: stableIDFromValue("site", siteIdentity), Source: sourceID, Kind: "call",
+		ID:     stableSemanticSiteID(condition, "call", primary.Path, e.state.identityProfileID(), sourceID, primary),
+		Source: sourceID, Kind: "call",
 		Specifier: specifier, ResolutionStatus: status, TargetIDs: []string{targetID},
 		ProfileID: e.state.profile.ID, Condition: condition, Precision: precision,
 		Evidence: append([]Evidence(nil), evidence...), Reason: reason,
 	}
 	if old, ok := e.state.sites[site.ID]; ok {
-		if !goSemanticEqual(old, site) {
+		if !sitesJSONEqual(old, site) {
 			e.fail("go_semantic_identity_conflict", primary.Path, "conflicting semantic call site "+site.ID)
 		}
 		return site.ID
 	}
 	e.state.sites[site.ID] = site
-	edgeIdentity := map[string]any{"kind": "calls", "site_id": site.ID, "target": targetID}
 	edge := Edge{
-		ID: stableIDFromValue("edge", edgeIdentity), Source: sourceID, Target: targetID,
+		ID: stableSemanticSiteEdgeID("calls", site.ID, targetID), Source: sourceID, Target: targetID,
 		Kind: "calls", SiteID: site.ID, Phase: "semantic", Environment: "any",
 		ResolutionStatus: status, ProfileID: e.state.profile.ID, Condition: condition,
 		Precision: precision, Generated: generated, Evidence: append([]Evidence(nil), evidence...),
 	}
-	if old, ok := e.state.edges[edge.ID]; ok && !goSemanticEqual(old, edge) {
+	if old, ok := e.state.edges[edge.ID]; ok && !edgesJSONEqual(old, edge) {
 		e.fail("go_semantic_identity_conflict", primary.Path, "conflicting semantic calls edge "+edge.ID)
 		return site.ID
 	}
@@ -553,33 +559,28 @@ func (e *goSemanticExtractor) addCandidateCall(pending goSemanticPendingCall, ta
 
 	condition := canonicalCondition(pending.condition)
 	primary := evidence[0]
-	siteIdentity := map[string]any{
-		"condition": condition, "kind": "call", "path": primary.Path,
-		"profile_id": e.state.identityProfileID(), "source": pending.callerID,
-		"span": goSemanticSpan(primary),
-	}
 	site := Site{
-		ID: stableIDFromValue("site", siteIdentity), Source: pending.callerID, Kind: "call",
+		ID:     stableSemanticSiteID(condition, "call", primary.Path, e.state.identityProfileID(), pending.callerID, primary),
+		Source: pending.callerID, Kind: "call",
 		Specifier: pending.specifier, ResolutionStatus: "candidates", TargetIDs: append([]string(nil), targetIDs...),
 		ProfileID: e.state.profile.ID, Condition: condition, Precision: "overapprox",
 		Evidence: append([]Evidence(nil), evidence...),
 	}
 	if old, ok := e.state.sites[site.ID]; ok {
-		if !goSemanticEqual(old, site) {
+		if !sitesJSONEqual(old, site) {
 			e.fail("go_semantic_identity_conflict", primary.Path, "conflicting candidate call site "+site.ID)
 			return false
 		}
 	}
 	edges := make([]Edge, 0, len(targetIDs))
 	for _, targetID := range targetIDs {
-		edgeIdentity := map[string]any{"kind": "may_call", "site_id": site.ID, "target": targetID}
 		edge := Edge{
-			ID: stableIDFromValue("edge", edgeIdentity), Source: pending.callerID, Target: targetID,
+			ID: stableSemanticSiteEdgeID("may_call", site.ID, targetID), Source: pending.callerID, Target: targetID,
 			Kind: "may_call", SiteID: site.ID, Phase: "semantic", Environment: "any",
 			ResolutionStatus: "candidates", ProfileID: e.state.profile.ID, Condition: condition,
 			Precision: "overapprox", Generated: pending.generated, Evidence: append([]Evidence(nil), evidence...),
 		}
-		if old, ok := e.state.edges[edge.ID]; ok && !goSemanticEqual(old, edge) {
+		if old, ok := e.state.edges[edge.ID]; ok && !edgesJSONEqual(old, edge) {
 			e.fail("go_semantic_identity_conflict", primary.Path, "conflicting semantic may_call edge "+edge.ID)
 			return false
 		}

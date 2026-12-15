@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // goSemanticReferenceContext registers the canonical node identities of an
@@ -25,15 +27,22 @@ type goSemanticReferenceContext struct {
 	packageLocator string
 	moduleDir      string
 	structOwners   map[*types.Struct]*types.TypeName
-	// locations maps a declaration key (see goReferenceDeclarationLocations)
-	// to the span of its declaring identifier, as the owning unit records it.
-	locations map[string]goSemanticSourceSpanKey
+	declared       bool
 }
 
-// registerReferencePackages runs before any target context declares its own
-// objects so that resolver lookups, imported-interface records and SSA
-// candidate mapping observe the dependency identities.
+type goReferenceNodeLocationRef struct {
+	ctx *goSemanticReferenceContext
+	key string
+}
+
+// registerReferencePackages indexes in-repo export-data dependency packages so
+// their canonical identities can be declared lazily on demand (only for
+// packages actually imported or referenced by this unit) and their source
+// locations parsed only for surviving referenced nodes.
 func (e *goSemanticExtractor) registerReferencePackages() {
+	if len(e.state.goPackages.ReferencePackages) == 0 {
+		return
+	}
 	references := append([]goReferencePackage(nil), e.state.goPackages.ReferencePackages...)
 	sort.SliceStable(references, func(left, right int) bool {
 		if references[left].ModuleRelativeDir != references[right].ModuleRelativeDir {
@@ -53,9 +62,41 @@ func (e *goSemanticExtractor) registerReferencePackages() {
 			extractor: e, reference: reference, stub: stub,
 			packageLocator: goSemanticPackageLocator(stub),
 			moduleDir:      filepath.Clean(filepath.Join(e.state.root, filepath.FromSlash(cleanSlash(reference.ModuleRelativeDir)))),
-			locations:      goReferenceDeclarationLocations(e.state.root, reference.CompiledGoFiles),
 		}
-		context.declare()
+		pkgPath := reference.Types.Path()
+		e.referencePackagesByPath[pkgPath] = append(e.referencePackagesByPath[pkgPath], context)
+		if reference.PkgPath != "" && reference.PkgPath != pkgPath {
+			e.referencePackagesByPath[reference.PkgPath] = append(e.referencePackagesByPath[reference.PkgPath], context)
+		}
+	}
+}
+
+func (e *goSemanticExtractor) ensureReferencePackageDeclared(pkgPath string) {
+	if pkgPath == "" || len(e.referencePackagesByPath) == 0 {
+		return
+	}
+	if e.declaredReferencePaths[pkgPath] {
+		return
+	}
+	e.declaredReferencePaths[pkgPath] = true
+	contexts := e.referencePackagesByPath[pkgPath]
+	for _, ctx := range contexts {
+		if ctx.declared {
+			continue
+		}
+		ctx.declared = true
+		ctx.declare()
+	}
+}
+
+func (p *goSemanticPackage) ensureReferencePackagesForImport(importPath string) {
+	if len(p.extractor.referencePackagesByPath) == 0 || importPath == "" {
+		return
+	}
+	p.extractor.ensureReferencePackageDeclared(importPath)
+	sourceDir := p.moduleDir()
+	if _, rewritten, replaced := p.extractor.state.moduleResolution.replacementImport(sourceDir, importPath); replaced && rewritten != importPath {
+		p.extractor.ensureReferencePackageDeclared(rewritten)
 	}
 }
 
@@ -158,12 +199,14 @@ func (c *goSemanticReferenceContext) declareType(object *types.TypeName, resolve
 			"type_kind": typeKind, "canonical_identity": identity,
 		},
 	}
-	c.addLocation(nodeValue.Properties, object.Name())
 	if !c.extractor.addNode(nodeValue, "") {
 		return ""
 	}
 	extractor := c.extractor
 	extractor.referenceNodeIDs[nodeID] = true
+	if _, hasLoc := extractor.referenceNodeLocs[nodeID]; !hasLoc {
+		extractor.referenceNodeLocs[nodeID] = goReferenceNodeLocationRef{ctx: c, key: object.Name()}
+	}
 	extractor.typeNodesByObject[object] = nodeID
 	extractor.nodeResolvers[nodeID] = resolver
 	extractor.registerResolver(extractor.typeNodesByResolver, resolver, nodeID, "")
@@ -241,12 +284,14 @@ func (c *goSemanticReferenceContext) declareSymbol(object types.Object, symbolKi
 			"symbol_kind": symbolKind, "canonical_identity": identity,
 		},
 	}
-	c.addLocation(nodeValue.Properties, locationKey)
 	if !c.extractor.addNode(nodeValue, "") {
 		return ""
 	}
 	extractor := c.extractor
 	extractor.referenceNodeIDs[nodeID] = true
+	if _, hasLoc := extractor.referenceNodeLocs[nodeID]; !hasLoc {
+		extractor.referenceNodeLocs[nodeID] = goReferenceNodeLocationRef{ctx: c, key: locationKey}
+	}
 	extractor.symbolNodesByObject[object] = nodeID
 	extractor.nodeResolvers[nodeID] = resolver
 	extractor.registerResolver(extractor.symbolNodesByResolver, resolver, nodeID, "")
@@ -255,19 +300,64 @@ func (c *goSemanticReferenceContext) declareSymbol(object types.Object, symbolKi
 }
 
 // pruneReferenceNodes drops reference identities that no retained site or
-// edge of this unit points at. The owning unit emits the complete declaration
-// set; this unit only needs the targets it actually references so that its
-// graph is a subset of the module-whole-program graph rather than a superset.
+// edge of this unit points at, then attaches declaration source_path and
+// source_span to only the surviving reference nodes. The owning unit emits the
+// complete declaration set; this unit only needs the targets it actually
+// references so that its graph is a subset of the module-whole-program graph
+// rather than a superset.
 func (e *goSemanticExtractor) pruneReferenceNodes() {
 	if len(e.referenceNodeIDs) == 0 {
 		return
 	}
 	referenced := e.state.referencedNodeIDs()
+	survivingByCtx := map[*goSemanticReferenceContext][]string{}
 	for nodeID := range e.referenceNodeIDs {
 		if !referenced[nodeID] {
 			delete(e.state.nodes, nodeID)
+			delete(e.referenceNodeLocs, nodeID)
+			continue
+		}
+		if ref, ok := e.referenceNodeLocs[nodeID]; ok && ref.ctx != nil {
+			survivingByCtx[ref.ctx] = append(survivingByCtx[ref.ctx], nodeID)
 		}
 	}
+	for ctx, nodeIDs := range survivingByCtx {
+		neededKeys := make(map[string]struct{}, len(nodeIDs))
+		for _, nodeID := range nodeIDs {
+			ref := e.referenceNodeLocs[nodeID]
+			neededKeys[ref.key] = struct{}{}
+		}
+		locations := goReferenceDeclarationLocationsForKeys(
+			e.state.root, ctx.reference.CompiledGoFiles, neededKeys, e.state.confinedFiles,
+		)
+		for _, nodeID := range nodeIDs {
+			ref := e.referenceNodeLocs[nodeID]
+			delete(e.referenceNodeLocs, nodeID)
+			if node, exists := e.state.nodes[nodeID]; exists {
+				applyGoReferenceLocation(node.Properties, locations, ref.key)
+			}
+		}
+	}
+}
+
+// ensureSingleReferenceNodeLocation resolves source_path/source_span for one
+// reference node immediately (used when a generic instance copies its origin's
+// declaration span or before checking an identity conflict).
+func (e *goSemanticExtractor) ensureSingleReferenceNodeLocation(nodeID string) {
+	ref, ok := e.referenceNodeLocs[nodeID]
+	if !ok || ref.ctx == nil {
+		return
+	}
+	delete(e.referenceNodeLocs, nodeID)
+	node, exists := e.state.nodes[nodeID]
+	if !exists {
+		return
+	}
+	needed := map[string]struct{}{ref.key: {}}
+	locations := goReferenceDeclarationLocationsForKeys(
+		e.state.root, ref.ctx.reference.CompiledGoFiles, needed, e.state.confinedFiles,
+	)
+	applyGoReferenceLocation(node.Properties, locations, ref.key)
 }
 
 // referencedNodeIDs is the set of node IDs that a retained site or edge of
@@ -288,12 +378,13 @@ func (s *scannerState) referencedNodeIDs() map[string]bool {
 	return referenced
 }
 
-// addLocation gives a reference node the source_path and source_span that the
-// unit owning the declaration records (#596). The core rejects a node whose
-// properties differ between units, so a reference node must carry exactly the
-// owner's values, or nothing when the declaration cannot be located.
-func (c *goSemanticReferenceContext) addLocation(properties map[string]any, key string) {
-	location, ok := c.locations[key]
+// applyGoReferenceLocation gives a reference node the source_path and
+// source_span that the unit owning the declaration records (#596). The core
+// rejects a node whose properties differ between units, so a reference node
+// must carry exactly the owner's values, or nothing when the declaration cannot
+// be located.
+func applyGoReferenceLocation(properties map[string]any, locations map[string]goSemanticSourceSpanKey, key string) {
+	location, ok := locations[key]
 	if !ok {
 		return
 	}
@@ -312,15 +403,72 @@ func (c *goSemanticReferenceContext) addLocation(properties map[string]any, key 
 // "Type.Member" for methods, struct fields and interface methods. A key
 // declared twice is dropped rather than guessed.
 func goReferenceDeclarationLocations(root string, compiledGoFiles []string) map[string]goSemanticSourceSpanKey {
+	return goReferenceDeclarationLocationsForKeys(root, compiledGoFiles, nil, nil)
+}
+
+type goReferenceKeyNeedle struct {
+	first  []byte
+	second []byte
+}
+
+func goReferenceKeyNeedles(neededKeys map[string]struct{}) []goReferenceKeyNeedle {
+	needles := make([]goReferenceKeyNeedle, 0, len(neededKeys))
+	for key := range neededKeys {
+		if dot := strings.IndexByte(key, '.'); dot >= 0 {
+			needles = append(needles, goReferenceKeyNeedle{
+				first:  []byte(key[:dot]),
+				second: []byte(key[dot+1:]),
+			})
+		} else {
+			needles = append(needles, goReferenceKeyNeedle{first: []byte(key)})
+		}
+	}
+	return needles
+}
+
+func goReferenceSourceMayDeclareAny(source []byte, needles []goReferenceKeyNeedle) bool {
+	for _, needle := range needles {
+		if !bytes.Contains(source, needle.first) {
+			continue
+		}
+		if len(needle.second) == 0 || bytes.Contains(source, needle.second) {
+			return true
+		}
+	}
+	return false
+}
+
+func goReferenceDeclarationLocationsForKeys(
+	root string,
+	compiledGoFiles []string,
+	neededKeys map[string]struct{},
+	confinedCache *confinedMetadataCache,
+) map[string]goSemanticSourceSpanKey {
 	locations := map[string]goSemanticSourceSpanKey{}
 	ambiguous := map[string]bool{}
+	var needles []goReferenceKeyNeedle
+	if neededKeys != nil {
+		if len(neededKeys) == 0 {
+			return locations
+		}
+		needles = goReferenceKeyNeedles(neededKeys)
+	}
 	for _, file := range compiledGoFiles {
-		confined, ok := confinedMetadataFile(root, file)
+		var confined string
+		var ok bool
+		if confinedCache != nil {
+			confined, ok = confinedCache.resolve(file)
+		} else {
+			confined, ok = confinedMetadataFile(root, file)
+		}
 		if !ok {
 			continue
 		}
 		source, err := os.ReadFile(confined)
 		if err != nil {
+			continue
+		}
+		if needles != nil && !goReferenceSourceMayDeclareAny(source, needles) {
 			continue
 		}
 		fset := token.NewFileSet()
@@ -332,6 +480,11 @@ func goReferenceDeclarationLocations(root string, compiledGoFiles []string) map[
 		record := func(key string, identifier *ast.Ident) {
 			if identifier == nil || identifier.Name == "_" || ambiguous[key] {
 				return
+			}
+			if neededKeys != nil {
+				if _, want := neededKeys[key]; !want {
+					return
+				}
 			}
 			if _, exists := locations[key]; exists {
 				delete(locations, key)

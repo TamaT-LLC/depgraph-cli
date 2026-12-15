@@ -195,30 +195,33 @@ func (resolution localModuleResolution) requirementTargets(source Module, requir
 }
 
 type scannerState struct {
-	root               string
-	workspaceIdentity  string
-	profile            Profile
-	logicalProfileID   string
-	progress           AnalysisProgressFunc
-	analysisUnit       *AnalysisUnitRequest
-	ownedModules       map[string]bool
-	contextModules     map[string]bool
-	ownedSourcePaths   map[string]bool
-	contextSourcePaths map[string]bool
-	analysisStage      AnalysisUnitStage
-	goPackages         goPackagesInventory
-	moduleResolution   localModuleResolution
-	inventory          *repositoryInventory
-	nodes              map[string]Node
-	edges              map[string]Edge
-	sites              map[string]Site
-	diagnostics        []Diagnostic
-	files              []FileCompletion
-	unsupported        int
-	typedStageComplete bool
-	semanticIncomplete bool
-	unknownNodeID      string
-	workspaceNodeID    string
+	root                  string
+	workspaceIdentity     string
+	profile               Profile
+	logicalProfileID      string
+	progress              AnalysisProgressFunc
+	analysisUnit          *AnalysisUnitRequest
+	ownedModules          map[string]bool
+	contextModules        map[string]bool
+	ownedSourcePaths      map[string]bool
+	contextSourcePaths    map[string]bool
+	auxiliaryPaths        map[string]struct{}
+	analysisStage         AnalysisUnitStage
+	goPackages            goPackagesInventory
+	moduleResolution      localModuleResolution
+	inventory             *repositoryInventory
+	confinedFiles         *confinedMetadataCache
+	nodes                 map[string]Node
+	edges                 map[string]Edge
+	sites                 map[string]Site
+	diagnostics           []Diagnostic
+	callGraphLimitDiagIDs map[string]struct{}
+	files                 []FileCompletion
+	unsupported           int
+	typedStageComplete    bool
+	semanticIncomplete    bool
+	unknownNodeID         string
+	workspaceNodeID       string
 }
 
 func (s *scannerState) scopedID(kind string, parts ...string) string {
@@ -493,8 +496,18 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 			}
 		}
 		ignoredContextPaths := []string{}
+		contextDirModule := map[string]*Module{}
 		for _, contextPath := range analysisUnit.ContextPaths {
-			module := moduleForPath(modules, filepath.Join(absRoot, filepath.FromSlash(contextPath)))
+			relDir := slashDir(contextPath)
+			module, cached := contextDirModule[relDir]
+			if !cached {
+				absDir := absRoot
+				if relDir != "." {
+					absDir = filepath.Join(absRoot, filepath.FromSlash(relDir))
+				}
+				module = moduleForPath(modules, absDir)
+				contextDirModule[relDir] = module
+			}
 			if module == nil || !contextModules[module.Dir] {
 				// The planner and the Go command can disagree about the local
 				// module closure. Ignoring the path keeps the closure semantics
@@ -628,15 +641,21 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 		Environment: map[string]string{"GOOS": runtime.GOOS, "GOARCH": runtime.GOARCH, "CGO_ENABLED": cgoEnabled, "GO_TAGS": strings.Join(configuredTags, ",")},
 		Properties:  profileProperties,
 	}
+	var auxiliaryPaths map[string]struct{}
+	if analysisUnit != nil {
+		auxiliaryPaths = analysisUnit.auxiliaryPathSet()
+	}
 	state := &scannerState{
 		root: absRoot, workspaceIdentity: workspaceIdentity, profile: profile, logicalProfileID: logicalProfileID, goPackages: goPackages,
 		progress:     progress,
 		analysisUnit: analysisUnit, ownedModules: ownedModules, contextModules: contextModules,
-		ownedSourcePaths: ownedSourcePaths, contextSourcePaths: contextSourcePaths, analysisStage: analysisUnitStage(analysisUnit),
+		ownedSourcePaths: ownedSourcePaths, contextSourcePaths: contextSourcePaths, auxiliaryPaths: auxiliaryPaths, analysisStage: analysisUnitStage(analysisUnit),
 		moduleResolution: moduleResolution,
 		inventory:        inventory,
+		confinedFiles:    newConfinedMetadataCache(absRoot),
 		nodes:            map[string]Node{}, edges: map[string]Edge{}, sites: map[string]Site{}, diagnostics: initialDiagnostics,
-		files: skippedMetadata,
+		callGraphLimitDiagIDs: map[string]struct{}{},
+		files:                 skippedMetadata,
 	}
 	state.retainAnalysisScopeDiagnostics()
 	state.workspaceNodeID = stableID("workspace", workspaceIdentity, "root")
@@ -677,7 +696,7 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 	}
 	contextSources := allSources
 	if analysisUnit != nil {
-		contextSources, err = state.discoverSourceMetadata(modules)
+		contextSources, err = state.discoverSourceMetadata(modules, allSources)
 		if err != nil {
 			return Result{}, err
 		}
@@ -864,7 +883,10 @@ func (s *scannerState) ownsAuxiliaryPath(relative string) bool {
 	if s.analysisUnit == nil {
 		return true
 	}
-	_, ok := s.analysisUnit.auxiliaryPathSet()[cleanSlash(relative)]
+	if s.auxiliaryPaths == nil {
+		s.auxiliaryPaths = s.analysisUnit.auxiliaryPathSet()
+	}
+	_, ok := s.auxiliaryPaths[cleanSlash(relative)]
 	return ok
 }
 
@@ -1021,6 +1043,7 @@ func (s *scannerState) dropCallGraphLimitDiagnosticsForSites(siteIDs map[string]
 	for _, diagnostic := range s.diagnostics {
 		siteID, _ := diagnostic.Properties["site_id"].(string)
 		if diagnostic.Code == "go_callgraph_limit" && siteIDs[siteID] {
+			delete(s.callGraphLimitDiagIDs, diagnostic.ID)
 			continue
 		}
 		owned = append(owned, diagnostic)
@@ -1155,13 +1178,55 @@ func (s *scannerState) addModules(modules []Module, work WorkFile) (map[string]N
 	return moduleNodes, nil
 }
 
+func slashBase(relative string) string {
+	if index := strings.LastIndexByte(relative, '/'); index >= 0 {
+		return relative[index+1:]
+	}
+	return relative
+}
+
+func slashDir(relative string) string {
+	if index := strings.LastIndexByte(relative, '/'); index >= 0 {
+		return relative[:index]
+	}
+	return "."
+}
+
+func isGoSourceFileName(name string) bool {
+	return strings.HasSuffix(name, ".go") && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_")
+}
+
+func (s *scannerState) readRegularSourceFile(path string) ([]byte, error) {
+	if s.confinedFiles != nil {
+		if resolved, ok := s.confinedFiles.resolve(path); ok {
+			return os.ReadFile(resolved)
+		}
+	}
+	return readRegularFileWithinRoot(s.root, path)
+}
+
 func (s *scannerState) discoverAndParseFiles(modules []Module, requestedPaths map[string]bool) ([]*sourceFile, error) {
 	var paths []string
 	parsedItems := 0
 	if s.analysisUnit != nil {
 		s.reportProgress("go_syntax", "progress", 0)
 	}
-	entries, err := repositoryFileEntries(s.root, s.inventory)
+	var entries []repositoryFileEntry
+	var err error
+	if requestedPaths != nil {
+		requested := make([]string, 0, len(requestedPaths))
+		for relative := range requestedPaths {
+			if isGoSourceFileName(slashBase(relative)) {
+				requested = append(requested, relative)
+			}
+		}
+		sort.Strings(requested)
+		entries, err = repositoryFileEntriesForPaths(s.root, s.inventory, requested)
+	} else {
+		entries, err = repositoryFileEntriesFiltered(s.root, s.inventory, func(_, base string) bool {
+			return isGoSourceFileName(base)
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("discover Go files: %w", err)
 	}
@@ -1169,7 +1234,7 @@ func (s *scannerState) discoverAndParseFiles(modules []Module, requestedPaths ma
 		path := candidate.path
 		entry := candidate.entry
 		if entry.Type()&os.ModeSymlink != 0 {
-			if strings.HasSuffix(entry.Name(), ".go") && !strings.HasPrefix(entry.Name(), ".") && !strings.HasPrefix(entry.Name(), "_") {
+			if isGoSourceFileName(entry.Name()) {
 				originalPath := relativePath(s.root, path)
 				if requestedPaths != nil && !requestedPaths[originalPath] {
 					continue
@@ -1199,7 +1264,7 @@ func (s *scannerState) discoverAndParseFiles(modules []Module, requestedPaths ma
 			}
 			continue
 		}
-		if strings.HasSuffix(entry.Name(), ".go") && !strings.HasPrefix(entry.Name(), ".") && !strings.HasPrefix(entry.Name(), "_") {
+		if isGoSourceFileName(entry.Name()) {
 			relative := relativePath(s.root, path)
 			if requestedPaths == nil || requestedPaths[relative] {
 				paths = append(paths, path)
@@ -1209,7 +1274,7 @@ func (s *scannerState) discoverAndParseFiles(modules []Module, requestedPaths ma
 	sort.Strings(paths)
 	sources := make([]*sourceFile, 0, len(paths))
 	for _, path := range paths {
-		sourceBytes, readErr := readRegularFileWithinRoot(s.root, path)
+		sourceBytes, readErr := s.readRegularSourceFile(path)
 		rel := relativePath(s.root, path)
 		owned := s.ownsSourcePath(rel)
 		if readErr != nil {
@@ -1237,7 +1302,7 @@ func (s *scannerState) discoverAndParseFiles(modules []Module, requestedPaths ma
 			module = &modules[0]
 		}
 		fset := token.NewFileSet()
-		parsed, parseErr := parser.ParseFile(fset, path, sourceBytes, parser.ParseComments|parser.AllErrors)
+		parsed, parseErr := parser.ParseFile(fset, path, sourceBytes, parser.ParseComments|parser.AllErrors|parser.SkipObjectResolution)
 		condition, conditionText, conditionErr := parseBuildCondition(sourceBytes)
 		if conditionErr != nil {
 			if owned {
@@ -1287,37 +1352,299 @@ func (s *scannerState) discoverAndParseFiles(modules []Module, requestedPaths ma
 // every file in the repository. Syntax source batches parse only their owned
 // paths; context modules still need package names and stable file identities so
 // imports can resolve to declarations emitted by another unit.
-func (s *scannerState) discoverSourceMetadata(modules []Module) ([]*sourceFile, error) {
-	entries, err := repositoryFileEntries(s.root, s.inventory)
-	if err != nil {
-		return nil, fmt.Errorf("discover Go source metadata: %w", err)
+func (s *scannerState) discoverSourceMetadata(modules []Module, parsedSources []*sourceFile) ([]*sourceFile, error) {
+	parsedByPath := make(map[string]*sourceFile, len(parsedSources))
+	parsedByDir := make(map[string][]*sourceFile)
+	ownedDirs := make(map[string]bool)
+	for _, source := range parsedSources {
+		parsedByPath[source.RelPath] = source
+		parsedByDir[source.Dir] = append(parsedByDir[source.Dir], source)
+		if s.ownsSourcePath(source.RelPath) {
+			ownedDirs[source.Dir] = true
+		}
 	}
-	metadata := make([]*sourceFile, 0)
-	for _, candidate := range entries {
-		path := candidate.path
-		entry := candidate.entry
-		if entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(entry.Name(), ".go") ||
-			strings.HasPrefix(entry.Name(), ".") || strings.HasPrefix(entry.Name(), "_") {
-			continue
+
+	type metadataCandidate struct {
+		rel    string
+		abs    string
+		dir    string
+		isTest bool
+		module *Module
+	}
+
+	byDir := map[string][]metadataCandidate{}
+	alreadySorted := false
+	if s.analysisUnit != nil {
+		alreadySorted = true
+		type dirEntryInfo struct {
+			absDir  string
+			module  *Module
+			visible bool
 		}
-		relative := relativePath(s.root, path)
-		if s.analysisUnit != nil && !s.contextSourcePaths[relative] {
-			continue
+		dirInfoCache := map[string]dirEntryInfo{}
+		contextPaths := s.analysisUnit.ContextPaths
+		if s.analysisUnit.ContractVersion == LegacyAnalysisUnitContractVersion && len(contextPaths) == 0 {
+			contextPaths = s.analysisUnit.SourcePaths
 		}
-		module := moduleForPath(modules, path)
-		if module == nil || !s.moduleIsVisible(module) {
-			continue
+		for _, relative := range contextPaths {
+			if !s.contextSourcePaths[relative] {
+				continue
+			}
+			base := slashBase(relative)
+			if !isGoSourceFileName(base) {
+				continue
+			}
+			if s.inventory != nil {
+				if !s.inventory.contains(relative) {
+					continue
+				}
+			} else if pathInSkippedDirectory(relative) {
+				continue
+			}
+			relDir := slashDir(relative)
+			info, cached := dirInfoCache[relDir]
+			if !cached {
+				absDir := s.root
+				if relDir != "." {
+					absDir = filepath.Join(s.root, filepath.FromSlash(relDir))
+				}
+				module := moduleForPath(modules, absDir)
+				info = dirEntryInfo{
+					absDir:  absDir,
+					module:  module,
+					visible: module != nil && s.moduleIsVisible(module),
+				}
+				dirInfoCache[relDir] = info
+			}
+			if !info.visible {
+				continue
+			}
+			byDir[info.absDir] = append(byDir[info.absDir], metadataCandidate{
+				rel:    relative,
+				abs:    filepath.Join(info.absDir, base),
+				dir:    info.absDir,
+				isTest: strings.HasSuffix(base, "_test.go"),
+				module: info.module,
+			})
 		}
-		packageName := readPackageNameMetadata(path)
+	} else {
+		entries, err := repositoryFileEntriesFiltered(s.root, s.inventory, func(_, base string) bool {
+			return isGoSourceFileName(base)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("discover Go source metadata: %w", err)
+		}
+		for _, candidate := range entries {
+			if candidate.entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			absPath := candidate.path
+			relative := relativePath(s.root, absPath)
+			module := moduleForPath(modules, absPath)
+			if module == nil || !s.moduleIsVisible(module) {
+				continue
+			}
+			dir := filepath.Dir(absPath)
+			byDir[dir] = append(byDir[dir], metadataCandidate{
+				rel:    relative,
+				abs:    absPath,
+				dir:    dir,
+				isTest: strings.HasSuffix(absPath, "_test.go"),
+				module: module,
+			})
+		}
+	}
+
+	checkRegular := func(cand metadataCandidate) (bool, error) {
+		if _, parsed := parsedByPath[cand.rel]; parsed {
+			return true, nil
+		}
+		if s.analysisUnit == nil {
+			// Non-unit branch already filtered symlinks via DirEntry.
+			return true, nil
+		}
+		info, err := os.Lstat(cand.abs)
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("discover Go source metadata: inspect %s: %w", cand.rel, err)
+		}
+		return info.Mode().IsRegular(), nil
+	}
+
+	metadata := make([]*sourceFile, 0, len(byDir)*2)
+	addMeta := func(cand metadataCandidate, packageName string) {
+		if _, parsed := parsedByPath[cand.rel]; parsed {
+			return
+		}
 		source := &sourceFile{
-			AbsPath: path, RelPath: relative, Dir: filepath.Dir(path), Module: module,
-			PackageName: packageName, IsTest: strings.HasSuffix(path, "_test.go"),
+			AbsPath: cand.abs, RelPath: cand.rel, Dir: cand.dir, Module: cand.module,
+			PackageName: packageName, IsTest: cand.isTest,
 			Condition: AlwaysCondition(),
 		}
-		source.ImportPath = packageImportPath(s.root, *module, source.Dir)
-		source.FileNodeID = s.targetID("file", module.Path, source.RelPath)
+		source.ImportPath = packageImportPath(s.root, *cand.module, cand.dir)
 		metadata = append(metadata, source)
 	}
+
+	dirs := make([]string, 0, len(byDir))
+	for dir := range byDir {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	for _, dir := range dirs {
+		candidates := byDir[dir]
+		if !alreadySorted {
+			sort.Slice(candidates, func(left, right int) bool {
+				return candidates[left].rel < candidates[right].rel
+			})
+		}
+
+		firstIdx := -1
+		firstNonTestIdx := -1
+		for idx, cand := range candidates {
+			if firstIdx >= 0 && firstNonTestIdx >= 0 {
+				break
+			}
+			if firstIdx >= 0 && cand.isTest {
+				continue
+			}
+			ok, err := checkRegular(cand)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			if firstIdx < 0 {
+				firstIdx = idx
+			}
+			if !cand.isTest && firstNonTestIdx < 0 {
+				firstNonTestIdx = idx
+			}
+		}
+		if firstIdx < 0 {
+			continue
+		}
+
+		if !ownedDirs[dir] {
+			// Unowned package directories only contribute group.Files[0].RelPath
+			// (for packageEvidence) and group.BaseName (from the first non-test
+			// file, or the first file if only tests exist). Read at most 1 file.
+			if firstNonTestIdx >= 0 {
+				nonTest := candidates[firstNonTestIdx]
+				if _, parsed := parsedByPath[nonTest.rel]; !parsed {
+					addMeta(nonTest, readPackageNameMetadata(nonTest.abs))
+				}
+				if firstIdx != firstNonTestIdx {
+					addMeta(candidates[firstIdx], "unknown")
+				}
+			} else {
+				first := candidates[firstIdx]
+				if _, parsed := parsedByPath[first.rel]; !parsed {
+					addMeta(first, readPackageNameMetadata(first.abs))
+				}
+			}
+			continue
+		}
+
+		// Owned package directory: preserve BaseName, group.Files[0].RelPath,
+		// and all build variants (normal, internal_test, external_test).
+		baseName := ""
+		addedFirst := false
+		if firstNonTestIdx >= 0 {
+			nonTest := candidates[firstNonTestIdx]
+			if parsed := parsedByPath[nonTest.rel]; parsed != nil {
+				baseName = parsed.PackageName
+			} else {
+				baseName = readPackageNameMetadata(nonTest.abs)
+				addMeta(nonTest, baseName)
+			}
+			if firstIdx == firstNonTestIdx {
+				addedFirst = true
+			}
+		} else {
+			first := candidates[firstIdx]
+			if parsed := parsedByPath[first.rel]; parsed != nil {
+				baseName = strings.TrimSuffix(parsed.PackageName, "_test")
+			} else {
+				pkgName := readPackageNameMetadata(first.abs)
+				baseName = strings.TrimSuffix(pkgName, "_test")
+				addMeta(first, pkgName)
+			}
+			addedFirst = true
+		}
+
+		hasInternal := false
+		hasExternal := false
+		for _, parsed := range parsedByDir[dir] {
+			if !parsed.IsTest {
+				continue
+			}
+			if parsed.PackageName == baseName {
+				hasInternal = true
+			} else {
+				hasExternal = true
+			}
+		}
+		if !addedFirst {
+			first := candidates[firstIdx]
+			if parsed := parsedByPath[first.rel]; parsed != nil {
+				if parsed.IsTest {
+					if parsed.PackageName == baseName {
+						hasInternal = true
+					} else {
+						hasExternal = true
+					}
+				}
+			} else {
+				pkgName := readPackageNameMetadata(first.abs)
+				addMeta(first, pkgName)
+				if first.isTest {
+					if pkgName == baseName {
+						hasInternal = true
+					} else {
+						hasExternal = true
+					}
+				}
+			}
+		}
+		if hasInternal && hasExternal {
+			continue
+		}
+		for idx, cand := range candidates {
+			if !cand.isTest || idx == firstIdx {
+				continue
+			}
+			if _, parsed := parsedByPath[cand.rel]; parsed {
+				continue
+			}
+			ok, err := checkRegular(cand)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			pkgName := readPackageNameMetadata(cand.abs)
+			if pkgName == baseName {
+				if !hasInternal {
+					hasInternal = true
+					addMeta(cand, pkgName)
+				}
+			} else {
+				if !hasExternal {
+					hasExternal = true
+					addMeta(cand, pkgName)
+				}
+			}
+			if hasInternal && hasExternal {
+				break
+			}
+		}
+	}
+
 	sort.Slice(metadata, func(left, right int) bool { return metadata[left].RelPath < metadata[right].RelPath })
 	return metadata, nil
 }
@@ -1485,6 +1812,21 @@ func (s *scannerState) addAssemblyBoundaries(
 	moduleNodes map[string]Node,
 	groups map[string][]*packageGroup,
 ) (int, error) {
+	var requestedAssembly []string
+	if s.analysisUnit != nil {
+		if len(s.analysisUnit.AuxiliaryPaths) == 0 {
+			return 0, nil
+		}
+		for _, aux := range s.analysisUnit.AuxiliaryPaths {
+			base := slashBase(aux)
+			if isGoAssemblyPath(base) && !strings.HasPrefix(base, ".") && !strings.HasPrefix(base, "_") && s.ownsAnalysisFilePath(aux) {
+				requestedAssembly = append(requestedAssembly, aux)
+			}
+		}
+		if len(requestedAssembly) == 0 {
+			return 0, nil
+		}
+	}
 	var paths []string
 	discovered := 0
 	groupsByDir := map[string]*packageGroup{}
@@ -1493,7 +1835,15 @@ func (s *scannerState) addAssemblyBoundaries(
 			groupsByDir[filepath.Clean(group.Dir)] = group
 		}
 	}
-	entries, err := repositoryFileEntries(s.root, s.inventory)
+	var entries []repositoryFileEntry
+	var err error
+	if s.analysisUnit != nil {
+		entries, err = repositoryFileEntriesForPaths(s.root, s.inventory, requestedAssembly)
+	} else {
+		entries, err = repositoryFileEntriesFiltered(s.root, s.inventory, func(_, base string) bool {
+			return isGoAssemblyPath(base) && !strings.HasPrefix(base, ".") && !strings.HasPrefix(base, "_")
+		})
+	}
 	if err != nil {
 		return discovered, fmt.Errorf("discover Go assembly files: %w", err)
 	}
@@ -1905,11 +2255,18 @@ func (s *scannerState) addCallGraphLimitDiagnostic(siteID, boundary, reason, mes
 			"boundary": boundary, "reason": reason, "site_id": siteID,
 		},
 	}
-	for _, existing := range s.diagnostics {
-		if existing.ID == diagnostic.ID {
-			return
+	if s.callGraphLimitDiagIDs == nil {
+		s.callGraphLimitDiagIDs = make(map[string]struct{}, len(s.diagnostics))
+		for _, existing := range s.diagnostics {
+			if existing.ID != "" {
+				s.callGraphLimitDiagIDs[existing.ID] = struct{}{}
+			}
 		}
 	}
+	if _, exists := s.callGraphLimitDiagIDs[diagnostic.ID]; exists {
+		return
+	}
+	s.callGraphLimitDiagIDs[diagnostic.ID] = struct{}{}
 	s.diagnostics = append(s.diagnostics, diagnostic)
 }
 
@@ -2090,7 +2447,15 @@ func (s *scannerState) recordCallGraphBoundaryProfile() {
 	s.profile.Properties["go_callgraph_boundary_completeness_policy"] = "semantic-complete-allowed-with-explicit-boundaries"
 }
 
+var (
+	goEmbedDirectiveBytes    = []byte("//go:embed")
+	goGenerateDirectiveBytes = []byte("//go:generate")
+)
+
 func (s *scannerState) extractEmbedDirectives(source *sourceFile) {
+	if !bytes.Contains(source.Source, goEmbedDirectiveBytes) {
+		return
+	}
 	lines := bytes.Split(source.Source, []byte("\n"))
 	for index, lineBytes := range lines {
 		line := strings.TrimSpace(string(lineBytes))
@@ -2220,6 +2585,9 @@ func (s *scannerState) resolveEmbedPattern(source *sourceFile, pattern string) (
 }
 
 func (s *scannerState) extractGenerateDirectives(source *sourceFile) {
+	if !bytes.Contains(source.Source, goGenerateDirectiveBytes) {
+		return
+	}
 	lines := bytes.Split(source.Source, []byte("\n"))
 	for index, lineBytes := range lines {
 		line := strings.TrimSpace(string(lineBytes))
@@ -2693,6 +3061,19 @@ func variantsForGroup(group *packageGroup) []string {
 	return variants
 }
 
+var (
+	knownGOOS = map[string]bool{
+		"aix": true, "android": true, "darwin": true, "dragonfly": true, "freebsd": true, "hurd": true,
+		"illumos": true, "ios": true, "js": true, "linux": true, "netbsd": true, "openbsd": true,
+		"plan9": true, "solaris": true, "wasip1": true, "windows": true,
+	}
+	knownGOARCH = map[string]bool{
+		"386": true, "amd64": true, "arm": true, "arm64": true, "loong64": true, "mips": true,
+		"mips64": true, "mips64le": true, "mipsle": true, "ppc64": true, "ppc64le": true,
+		"riscv64": true, "s390x": true, "wasm": true,
+	}
+)
+
 func buildConditionFromFilename(name string) (Condition, string, bool) {
 	base := strings.TrimSuffix(name, filepath.Ext(name))
 	base = strings.TrimSuffix(base, "_test")
@@ -2700,30 +3081,20 @@ func buildConditionFromFilename(name string) (Condition, string, bool) {
 	if len(parts) < 2 {
 		return Condition{}, "", false
 	}
-	goos := map[string]bool{
-		"aix": true, "android": true, "darwin": true, "dragonfly": true, "freebsd": true, "hurd": true,
-		"illumos": true, "ios": true, "js": true, "linux": true, "netbsd": true, "openbsd": true,
-		"plan9": true, "solaris": true, "wasip1": true, "windows": true,
-	}
-	goarch := map[string]bool{
-		"386": true, "amd64": true, "arm": true, "arm64": true, "loong64": true, "mips": true,
-		"mips64": true, "mips64le": true, "mipsle": true, "ppc64": true, "ppc64le": true,
-		"riscv64": true, "s390x": true, "wasm": true,
-	}
 	last := parts[len(parts)-1]
 	conditions := []Condition{}
 	labels := []string{}
-	if goarch[last] {
+	if knownGOARCH[last] {
 		conditions = append(conditions, buildTagCondition(last))
 		labels = append(labels, last)
 		if len(parts) >= 3 {
 			previous := parts[len(parts)-2]
-			if goos[previous] {
+			if knownGOOS[previous] {
 				conditions = append(conditions, buildTagCondition(previous))
 				labels = append(labels, previous)
 			}
 		}
-	} else if goos[last] {
+	} else if knownGOOS[last] {
 		conditions = append(conditions, buildTagCondition(last))
 		labels = append(labels, last)
 	}

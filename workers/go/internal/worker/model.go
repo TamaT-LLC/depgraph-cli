@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -45,18 +46,8 @@ func AlwaysCondition() Condition {
 }
 
 func (c Condition) MarshalJSON() ([]byte, error) {
-	if c.Op == "all" || c.Op == "any" {
-		conditions := c.Conditions
-		if conditions == nil {
-			conditions = []Condition{}
-		}
-		return json.Marshal(struct {
-			Op         string      `json:"op"`
-			Conditions []Condition `json:"conditions"`
-		}{Op: c.Op, Conditions: conditions})
-	}
-	type conditionAlias Condition
-	return json.Marshal(conditionAlias(c))
+	buf := appendConditionMarshalJSON(make([]byte, 0, 64), c)
+	return buf, nil
 }
 
 func isAlwaysCondition(c Condition) bool {
@@ -64,8 +55,15 @@ func isAlwaysCondition(c Condition) bool {
 }
 
 func canonicalCondition(c Condition) Condition {
-	for i := range c.Conditions {
-		c.Conditions[i] = canonicalCondition(c.Conditions[i])
+	if isAlwaysCondition(c) {
+		return AlwaysCondition()
+	}
+	if len(c.Conditions) > 0 {
+		children := make([]Condition, len(c.Conditions))
+		for i := range c.Conditions {
+			children[i] = canonicalCondition(c.Conditions[i])
+		}
+		c.Conditions = children
 	}
 	if c.Condition != nil {
 		v := canonicalCondition(*c.Condition)
@@ -89,22 +87,31 @@ func canonicalCondition(c Condition) Condition {
 				flattened = append(flattened, child)
 			}
 		}
-		c.Conditions = flattened
-		sort.Slice(c.Conditions, func(i, j int) bool {
-			left, _ := json.Marshal(c.Conditions[i])
-			right, _ := json.Marshal(c.Conditions[j])
-			return string(left) < string(right)
-		})
-		unique := c.Conditions[:0]
-		last := ""
-		for index, condition := range c.Conditions {
-			encoded, _ := json.Marshal(condition)
-			if index == 0 || string(encoded) != last {
-				unique = append(unique, condition)
-				last = string(encoded)
+		if len(flattened) > 1 {
+			type keyedCondition struct {
+				key  string
+				cond Condition
 			}
+			bufPtr := acquireCanonicalBuf()
+			items := make([]keyedCondition, len(flattened))
+			for i, cond := range flattened {
+				buf := appendConditionMarshalJSON((*bufPtr)[:0], cond)
+				items[i] = keyedCondition{key: string(buf), cond: cond}
+				*bufPtr = buf
+			}
+			releaseCanonicalBuf(bufPtr)
+			sort.Slice(items, func(i, j int) bool {
+				return items[i].key < items[j].key
+			})
+			unique := make([]Condition, 0, len(items))
+			for i, item := range items {
+				if i == 0 || item.key != items[i-1].key {
+					unique = append(unique, item.cond)
+				}
+			}
+			flattened = unique
 		}
-		c.Conditions = unique
+		c.Conditions = flattened
 		if c.Op == "all" && len(c.Conditions) == 0 {
 			return AlwaysCondition()
 		}
@@ -112,10 +119,11 @@ func canonicalCondition(c Condition) Condition {
 			return c.Conditions[0]
 		}
 	}
-	if c.Op == "in" {
-		sort.Strings(c.Values)
-		unique := c.Values[:0]
-		for _, value := range c.Values {
+	if c.Op == "in" && len(c.Values) > 0 {
+		values := append([]string(nil), c.Values...)
+		sort.Strings(values)
+		unique := values[:0]
+		for _, value := range values {
 			if len(unique) == 0 || unique[len(unique)-1] != value {
 				unique = append(unique, value)
 			}
@@ -244,23 +252,49 @@ type Result struct {
 }
 
 func stableID(kind, workspace string, parts ...string) string {
-	// encoding/json sorts map keys, producing the same compact canonical JSON
-	// object order used by the Rust protocol implementation.
-	b, err := json.Marshal(map[string]any{"kind": kind, "parts": parts, "workspace": workspace})
-	if err != nil {
-		panic(err)
+	// Matches json.Marshal(map[string]any{"kind": kind, "parts": parts, "workspace": workspace})
+	// byte-for-byte, including HTML escaping and nil-vs-empty slice representation.
+	bufPtr := acquireCanonicalBuf()
+	buf := *bufPtr
+	buf = append(buf, `{"kind":`...)
+	buf = appendJSONString(buf, kind, true, false)
+	buf = append(buf, `,"parts":`...)
+	if parts == nil {
+		buf = append(buf, "null"...)
+	} else {
+		buf = append(buf, '[')
+		for i, part := range parts {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = appendJSONString(buf, part, true, false)
+		}
+		buf = append(buf, ']')
 	}
-	sum := sha256.Sum256(b)
-	return kind + ":sha256:" + hex.EncodeToString(sum[:])
+	buf = append(buf, `,"workspace":`...)
+	buf = appendJSONString(buf, workspace, true, false)
+	buf = append(buf, '}')
+	sum := sha256.Sum256(buf)
+	*bufPtr = buf
+	releaseCanonicalBuf(bufPtr)
+	return formatSHA256ID(kind, sum)
 }
 
 func contentHash(contents []byte) string {
 	sum := sha256.Sum256(contents)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	var encoded [64]byte
+	hex.Encode(encoded[:], sum[:])
+	return "sha256:" + string(encoded[:])
 }
 
 func profileScopedID(kind, workspace, profileID string, parts ...string) string {
-	canonicalParts := make([]string, 0, len(parts)+2)
+	var stackParts [8]string
+	var canonicalParts []string
+	if len(parts)+2 <= len(stackParts) {
+		canonicalParts = stackParts[:0]
+	} else {
+		canonicalParts = make([]string, 0, len(parts)+2)
+	}
 	canonicalParts = append(canonicalParts, "profile", profileID)
 	canonicalParts = append(canonicalParts, parts...)
 	return stableID(kind, workspace, canonicalParts...)
@@ -272,15 +306,249 @@ func edgeID(workspace string, edge Edge) string {
 
 func addNode(nodes map[string]Node, node Node) error {
 	if old, ok := nodes[node.ID]; ok {
-		oldJSON, _ := json.Marshal(old)
-		newJSON, _ := json.Marshal(node)
-		if string(oldJSON) != string(newJSON) {
+		if !nodesJSONEqual(old, node) {
 			return fmt.Errorf("conflicting node identity %s", node.ID)
 		}
 		return nil
 	}
 	nodes[node.ID] = node
 	return nil
+}
+
+func nodesJSONEqual(left, right Node) bool {
+	if left.ID != right.ID ||
+		left.Kind != right.Kind ||
+		left.Locator != right.Locator ||
+		left.DisplayName != right.DisplayName {
+		return false
+	}
+	return jsonOmitEmptyMapEqual(left.Properties, right.Properties)
+}
+
+func sitesJSONEqual(left, right Site) bool {
+	if left.ID != right.ID ||
+		left.Source != right.Source ||
+		left.Kind != right.Kind ||
+		left.Specifier != right.Specifier ||
+		left.ResolutionStatus != right.ResolutionStatus ||
+		left.ProfileID != right.ProfileID ||
+		left.Precision != right.Precision ||
+		left.Reason != right.Reason {
+		return false
+	}
+	if !jsonStringSliceEqual(left.TargetIDs, right.TargetIDs) {
+		return false
+	}
+	if !conditionsJSONEqual(left.Condition, right.Condition) {
+		return false
+	}
+	return evidenceSliceJSONEqual(left.Evidence, right.Evidence)
+}
+
+func edgesJSONEqual(left, right Edge) bool {
+	if left.ID != right.ID ||
+		left.Source != right.Source ||
+		left.Target != right.Target ||
+		left.Kind != right.Kind ||
+		left.SiteID != right.SiteID ||
+		left.Phase != right.Phase ||
+		left.Environment != right.Environment ||
+		left.ResolutionStatus != right.ResolutionStatus ||
+		left.ProfileID != right.ProfileID ||
+		left.Precision != right.Precision ||
+		left.Generated != right.Generated {
+		return false
+	}
+	if !conditionsJSONEqual(left.Condition, right.Condition) {
+		return false
+	}
+	return evidenceSliceJSONEqual(left.Evidence, right.Evidence)
+}
+
+func conditionsJSONEqual(left, right Condition) bool {
+	if left.Op != right.Op {
+		return false
+	}
+	if left.Op == "all" || left.Op == "any" {
+		if len(left.Conditions) != len(right.Conditions) {
+			return false
+		}
+		for i := range left.Conditions {
+			if !conditionsJSONEqual(left.Conditions[i], right.Conditions[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if left.Key != right.Key || left.Value != right.Value {
+		return false
+	}
+	if (left.Condition == nil) != (right.Condition == nil) {
+		return false
+	}
+	if left.Condition != nil && !conditionsJSONEqual(*left.Condition, *right.Condition) {
+		return false
+	}
+	if len(left.Conditions) != len(right.Conditions) {
+		return false
+	}
+	for i := range left.Conditions {
+		if !conditionsJSONEqual(left.Conditions[i], right.Conditions[i]) {
+			return false
+		}
+	}
+	if len(left.Values) != len(right.Values) {
+		return false
+	}
+	for i := range left.Values {
+		if left.Values[i] != right.Values[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func evidenceSliceJSONEqual(left, right []Evidence) bool {
+	if (left == nil) != (right == nil) || len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		a, b := left[i], right[i]
+		if a.Kind != b.Kind ||
+			a.Extractor != b.Extractor ||
+			a.ExtractorVersion != b.ExtractorVersion ||
+			a.Path != b.Path ||
+			a.StartLine != b.StartLine ||
+			a.StartColumn != b.StartColumn ||
+			a.EndLine != b.EndLine ||
+			a.EndColumn != b.EndColumn ||
+			a.Detail != b.Detail {
+			return false
+		}
+		if !jsonOmitEmptyMapEqual(a.Properties, b.Properties) {
+			return false
+		}
+	}
+	return true
+}
+
+func jsonStringSliceEqual(left, right []string) bool {
+	if (left == nil) != (right == nil) || len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func jsonOmitEmptyMapEqual(left, right map[string]any) bool {
+	if len(left) == 0 && len(right) == 0 {
+		return true
+	}
+	if len(left) != len(right) {
+		return false
+	}
+	for k, lv := range left {
+		rv, ok := right[k]
+		if !ok || !jsonAnyEqual(lv, rv) {
+			return false
+		}
+	}
+	return true
+}
+
+func jsonAnyEqual(left, right any) bool {
+	if left == nil && right == nil {
+		return true
+	}
+	if left == nil || right == nil {
+		return false
+	}
+	switch l := left.(type) {
+	case string:
+		r, ok := right.(string)
+		return ok && l == r
+	case bool:
+		r, ok := right.(bool)
+		return ok && l == r
+	case int:
+		if r, ok := right.(int); ok {
+			return l == r
+		}
+	case int64:
+		if r, ok := right.(int64); ok {
+			return l == r
+		}
+	case uint64:
+		if r, ok := right.(uint64); ok {
+			return l == r
+		}
+	case float64:
+		if r, ok := right.(float64); ok {
+			if !math.IsNaN(l) && !math.IsInf(l, 0) && !math.IsNaN(r) && !math.IsInf(r, 0) {
+				return math.Float64bits(l) == math.Float64bits(r)
+			}
+		}
+	case Condition:
+		if r, ok := right.(Condition); ok {
+			return conditionsJSONEqual(l, r)
+		}
+	case *Condition:
+		if r, ok := right.(*Condition); ok {
+			if (l == nil) != (r == nil) {
+				return false
+			}
+			return l == nil || conditionsJSONEqual(*l, *r)
+		}
+	case []string:
+		if r, ok := right.([]string); ok {
+			return jsonStringSliceEqual(l, r)
+		}
+	case []any:
+		if r, ok := right.([]any); ok {
+			if (l == nil) != (r == nil) || len(l) != len(r) {
+				return false
+			}
+			for i := range l {
+				if !jsonAnyEqual(l[i], r[i]) {
+					return false
+				}
+			}
+			return true
+		}
+	case map[string]any:
+		if r, ok := right.(map[string]any); ok {
+			if (l == nil) != (r == nil) || len(l) != len(r) {
+				return false
+			}
+			for k, lv := range l {
+				rv, exists := r[k]
+				if !exists || !jsonAnyEqual(lv, rv) {
+					return false
+				}
+			}
+			return true
+		}
+	case map[string]string:
+		if r, ok := right.(map[string]string); ok {
+			if (l == nil) != (r == nil) || len(l) != len(r) {
+				return false
+			}
+			for k, lv := range l {
+				rv, exists := r[k]
+				if !exists || lv != rv {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	leftJSON, leftErr := json.Marshal(left)
+	rightJSON, rightErr := json.Marshal(right)
+	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
 }
 
 func sortResult(result *Result) {

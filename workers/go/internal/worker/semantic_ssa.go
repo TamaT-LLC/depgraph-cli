@@ -71,13 +71,32 @@ func (e *goSemanticExtractor) emitSSACalls() {
 
 	inputs := make([]*goSSAInput, 0)
 	seenInputs := map[*goSSAInput]bool{}
+	pendingKeysByInput := map[*goSSAInput]map[goSSACallKey]struct{}{}
+	pendingPkgsByInput := map[*goSSAInput]map[*types.Package]struct{}{}
+	rtaPkgsByInput := map[*goSSAInput]map[*types.Package]bool{}
 	for _, pending := range e.pendingCalls {
 		input := pending.context.typed.SSAInput
-		if input == nil || seenInputs[input] {
+		if input == nil {
 			continue
 		}
-		seenInputs[input] = true
-		inputs = append(inputs, input)
+		if !seenInputs[input] {
+			seenInputs[input] = true
+			inputs = append(inputs, input)
+			pendingKeysByInput[input] = map[goSSACallKey]struct{}{}
+			pendingPkgsByInput[input] = map[*types.Package]struct{}{}
+		}
+		callerTypes := pending.context.typed.Types
+		key := goSSACallKey{input: input, callerTypes: callerTypes, position: pending.call.Lparen}
+		pendingKeysByInput[input][key] = struct{}{}
+		if callerTypes != nil {
+			pendingPkgsByInput[input][callerTypes] = struct{}{}
+			if pending.context.typed.Name == "main" || pending.context.typed.ForTest != "" {
+				if rtaPkgsByInput[input] == nil {
+					rtaPkgsByInput[input] = map[*types.Package]bool{}
+				}
+				rtaPkgsByInput[input][callerTypes] = true
+			}
+		}
 	}
 	sort.Slice(inputs, func(left, right int) bool {
 		if inputs[left].ModuleRelativeDir != inputs[right].ModuleRelativeDir {
@@ -135,7 +154,13 @@ func (e *goSemanticExtractor) emitSSACalls() {
 			}
 		}
 
-		chaGraph, err := buildGoCHAGraph(build.program, build.scope)
+		pendingKeys := pendingKeysByInput[input]
+		pendingPkgs := pendingPkgsByInput[input]
+
+		// Build the raw CHA graph without mutating it (synthetic wrappers are
+		// resolved on demand during indexing) so VTA can reuse the exact same
+		// CHA graph instead of computing cha.CallGraph(program) a second time.
+		chaGraph, err := buildGoCHAGraphRaw(build.program, build.scope, input, pendingKeys, pendingPkgs)
 		if err != nil {
 			buildFailures[input] = true
 			e.complete = false
@@ -143,35 +168,39 @@ func (e *goSemanticExtractor) emitSSACalls() {
 			reportInputCompleted()
 			continue
 		}
-		chaByInput[input] = indexGoSSAGraph(input, chaGraph)
+		chaByInput[input] = indexGoSSAGraphForKeys(input, chaGraph, pendingKeys, pendingPkgs)
 
 		if outcome.requestedVTA && build.complete {
-			vtaGraph, vtaErr := buildGoVTAGraph(build.program)
+			vtaGraph, vtaErr := buildGoVTAGraphRaw(build.program, chaGraph)
 			if vtaErr != nil {
 				vtaFallbackByInput[input] = "vta_construction_failed_fallback"
 				outcome.fallbackReasons[vtaFallbackByInput[input]] = true
 				e.addSSAVTAFallbackDiagnostic(input, vtaErr)
 			} else {
-				vtaByInput[input] = indexGoSSAGraph(input, vtaGraph)
+				vtaByInput[input] = indexGoSSAGraphForKeys(input, vtaGraph, pendingKeys, pendingPkgs)
 			}
 		}
 
 		rtaIndex := newGoSSAGraphIndex()
-		if build.complete {
+		rtaTargets := rtaPkgsByInput[input]
+		if build.complete && len(rtaTargets) > 0 {
 			mains := goSSAMainPackages(build.initial)
 			for _, mainPackage := range mains {
+				if !goSSAMainReachesAnyPackage(mainPackage, rtaTargets) {
+					continue
+				}
 				roots := goSSAMainRoots(mainPackage)
 				if len(roots) == 0 {
 					continue
 				}
-				rtaGraph, rtaErr := buildGoRTAGraph(roots)
+				rtaGraph, rtaErr := buildGoRTAGraphRaw(roots)
 				if rtaErr != nil {
 					buildFailures[input] = true
 					e.complete = false
 					e.addSSABuildDiagnostic(input, fmt.Errorf("RTA construction failed: %w", rtaErr))
 					break
 				}
-				mergeGoSSAGraphIndex(&rtaIndex, indexGoSSAGraph(input, rtaGraph))
+				mergeGoSSAGraphIndex(&rtaIndex, indexGoSSAGraphForKeys(input, rtaGraph, pendingKeys, pendingPkgs))
 			}
 		}
 		if !buildFailures[input] {
@@ -345,10 +374,7 @@ func goSSAPendingSiteID(profileID string, pending goSemanticPendingCall, evidenc
 		return ""
 	}
 	primary := evidence[0]
-	return stableIDFromValue("site", map[string]any{
-		"condition": canonicalCondition(pending.condition), "kind": "call", "path": primary.Path,
-		"profile_id": profileID, "source": pending.callerID, "span": goSemanticSpan(primary),
-	})
+	return stableSemanticSiteID(canonicalCondition(pending.condition), "call", primary.Path, profileID, pending.callerID, primary)
 }
 
 func goSSAUnmappableExamples(values []string, limit int) ([]string, int, bool) {
@@ -623,6 +649,21 @@ func goSSAInputCompleteness(roots []*packages.Package) (bool, string) {
 }
 
 func buildGoCHAGraph(program *ssa.Program, scope goSSAProgramScope) (graph *callgraph.Graph, err error) {
+	graph, err = buildGoCHAGraphRaw(program, scope, nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	inlineGoSSASyntheticWrappers(graph)
+	return graph, nil
+}
+
+func buildGoCHAGraphRaw(
+	program *ssa.Program,
+	scope goSSAProgramScope,
+	input *goSSAInput,
+	pendingKeys map[goSSACallKey]struct{},
+	pendingPkgs map[*types.Package]struct{},
+) (graph *callgraph.Graph, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("%v", recovered)
@@ -635,15 +676,23 @@ func buildGoCHAGraph(program *ssa.Program, scope goSSAProgramScope) (graph *call
 	if scope == goSSAProgramScopePackage {
 		// Dependencies carry declarations only; restore the whole-program
 		// candidate universe from their method sets (see semantic_cha_scope.go).
-		graph = goPackageScopeCallGraph(program)
+		graph = goPackageScopeCallGraphForKeys(program, input, pendingKeys, pendingPkgs)
 	} else {
 		graph = cha.CallGraph(program)
+	}
+	return graph, nil
+}
+
+func buildGoRTAGraph(roots []*ssa.Function) (graph *callgraph.Graph, err error) {
+	graph, err = buildGoRTAGraphRaw(roots)
+	if err != nil {
+		return nil, err
 	}
 	inlineGoSSASyntheticWrappers(graph)
 	return graph, nil
 }
 
-func buildGoRTAGraph(roots []*ssa.Function) (graph *callgraph.Graph, err error) {
+func buildGoRTAGraphRaw(roots []*ssa.Function) (graph *callgraph.Graph, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("%v", recovered)
@@ -654,11 +703,19 @@ func buildGoRTAGraph(roots []*ssa.Function) (graph *callgraph.Graph, err error) 
 	if result == nil || result.CallGraph == nil {
 		return nil, fmt.Errorf("RTA returned no call graph")
 	}
-	inlineGoSSASyntheticWrappers(result.CallGraph)
 	return result.CallGraph, nil
 }
 
 func buildGoVTAGraph(program *ssa.Program) (graph *callgraph.Graph, err error) {
+	graph, err = buildGoVTAGraphRaw(program, nil)
+	if err != nil {
+		return nil, err
+	}
+	inlineGoSSASyntheticWrappers(graph)
+	return graph, nil
+}
+
+func buildGoVTAGraphRaw(program *ssa.Program, baseCHA *callgraph.Graph) (graph *callgraph.Graph, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("%v", recovered)
@@ -672,14 +729,82 @@ func buildGoVTAGraph(program *ssa.Program) (graph *callgraph.Graph, err error) {
 	if len(functions) == 0 {
 		return nil, fmt.Errorf("SSA program contains no functions")
 	}
-	// VTA uses the sound CHA graph as its refinement boundary. Construct a
-	// fresh graph here because the export-oriented CHA index inlines wrappers.
-	graph = vta.CallGraph(functions, cha.CallGraph(program))
+	// VTA uses the sound CHA graph as its refinement boundary. Reuse an
+	// unmutated CHA graph when available to avoid computing CHA twice.
+	if baseCHA == nil {
+		baseCHA = cha.CallGraph(program)
+	}
+	graph = vta.CallGraph(functions, baseCHA)
 	if graph == nil {
 		return nil, fmt.Errorf("VTA returned no call graph")
 	}
-	inlineGoSSASyntheticWrappers(graph)
 	return graph, nil
+}
+
+func goSSAMainReachesAnyPackage(mainPackage *ssa.Package, targetPkgs map[*types.Package]bool) bool {
+	if mainPackage == nil || mainPackage.Pkg == nil || len(targetPkgs) == 0 {
+		return false
+	}
+	seen := map[*types.Package]bool{mainPackage.Pkg: true}
+	queue := []*types.Package{mainPackage.Pkg}
+	for len(queue) > 0 {
+		pkg := queue[0]
+		queue = queue[1:]
+		if targetPkgs[pkg] {
+			return true
+		}
+		for _, imp := range pkg.Imports() {
+			if imp != nil && !seen[imp] {
+				seen[imp] = true
+				queue = append(queue, imp)
+			}
+		}
+	}
+	return false
+}
+
+func isInlineableSyntheticWrapper(graph *callgraph.Graph, node *callgraph.Node) bool {
+	if node == nil || node == graph.Root || node.Func == nil {
+		return false
+	}
+	return node.Func.Syntax() == nil && !goSSAFunctionIsPackageInit(node.Func) && len(node.Out) > 0
+}
+
+func resolveNonWrapperTargets(
+	graph *callgraph.Graph,
+	start *callgraph.Node,
+	memo map[*callgraph.Node][]*ssa.Function,
+) []*ssa.Function {
+	if cached, ok := memo[start]; ok {
+		return cached
+	}
+	visited := map[*callgraph.Node]bool{start: true}
+	queue := []*callgraph.Node{start}
+	seenFuncs := map[*ssa.Function]bool{}
+	var targets []*ssa.Function
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, edge := range current.Out {
+			if edge == nil || edge.Callee == nil || edge.Callee.Func == nil {
+				continue
+			}
+			next := edge.Callee
+			if !isInlineableSyntheticWrapper(graph, next) {
+				if !seenFuncs[next.Func] {
+					seenFuncs[next.Func] = true
+					targets = append(targets, next.Func)
+				}
+				continue
+			}
+			if !visited[next] {
+				visited[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	memo[start] = targets
+	return targets
 }
 
 // inlineGoSSASyntheticWrappers applies the reachability-preserving part of
@@ -775,6 +900,69 @@ func newGoSSAGraphIndex() goSSAGraphIndex {
 		sites:   map[goSSACallKey]bool{},
 		targets: map[goSSACallKey]map[*ssa.Function]bool{},
 	}
+}
+
+func indexGoSSAGraphForKeys(
+	input *goSSAInput,
+	graph *callgraph.Graph,
+	pendingKeys map[goSSACallKey]struct{},
+	pendingPkgs map[*types.Package]struct{},
+) goSSAGraphIndex {
+	index := newGoSSAGraphIndex()
+	if graph == nil || len(pendingKeys) == 0 {
+		return index
+	}
+	wrapperMemo := map[*callgraph.Node][]*ssa.Function{}
+	for _, node := range graph.Nodes {
+		if node == nil || node.Func == nil || isInlineableSyntheticWrapper(graph, node) {
+			continue
+		}
+		callerTypes := goSSAFunctionPackage(node.Func)
+		if callerTypes == nil {
+			continue
+		}
+		if _, wanted := pendingPkgs[callerTypes]; !wanted {
+			continue
+		}
+		for _, block := range node.Func.Blocks {
+			for _, instruction := range block.Instrs {
+				site, ok := instruction.(ssa.CallInstruction)
+				if !ok || site.Common().Pos() == token.NoPos {
+					continue
+				}
+				key := goSSACallKey{input: input, callerTypes: callerTypes, position: site.Common().Pos()}
+				if _, wanted := pendingKeys[key]; wanted {
+					index.sites[key] = true
+				}
+			}
+		}
+		for _, edge := range node.Out {
+			if edge == nil || edge.Site == nil || edge.Callee == nil || edge.Callee.Func == nil {
+				continue
+			}
+			pos := edge.Site.Common().Pos()
+			if pos == token.NoPos {
+				continue
+			}
+			key := goSSACallKey{input: input, callerTypes: callerTypes, position: pos}
+			if _, wanted := pendingKeys[key]; !wanted {
+				continue
+			}
+			targets := index.targets[key]
+			if targets == nil {
+				targets = map[*ssa.Function]bool{}
+				index.targets[key] = targets
+			}
+			if !isInlineableSyntheticWrapper(graph, edge.Callee) {
+				targets[edge.Callee.Func] = true
+			} else {
+				for _, fn := range resolveNonWrapperTargets(graph, edge.Callee, wrapperMemo) {
+					targets[fn] = true
+				}
+			}
+		}
+	}
+	return index
 }
 
 func indexGoSSAGraph(input *goSSAInput, graph *callgraph.Graph) goSSAGraphIndex {
@@ -934,12 +1122,14 @@ func (e *goSemanticExtractor) mapGoSSAFunction(
 		return e.mappedGoSSANode(pending, nodeID)
 	}
 	if object := goSSAFunctionObject(function); object != nil {
+		packagePath := goSemanticFunctionPackagePath(object)
+		pending.context.ensureReferencePackagesForImport(packagePath)
 		nodeID := e.symbolNodesByObject[object]
 		if nodeID != "" && pending.context.ssaSymbolVisible(nodeID, object) {
 			return e.mappedGoSSANode(pending, nodeID)
 		}
 		resolver := goSemanticFunctionResolver(object)
-		if nodeID = pending.context.visibleSymbolNode(resolver, goSemanticFunctionPackagePath(object)); nodeID != "" {
+		if nodeID = pending.context.visibleSymbolNode(resolver, packagePath); nodeID != "" {
 			return e.mappedGoSSANode(pending, nodeID)
 		}
 	}
@@ -967,13 +1157,21 @@ func (e *goSemanticExtractor) goSSAFunctionSourceSpan(function *ssa.Function) (g
 	syntax := function.Syntax()
 	start := function.Prog.Fset.PositionFor(syntax.Pos(), false)
 	end := function.Prog.Fset.PositionFor(syntax.End(), false)
-	startFile, ok := confinedMetadataFile(e.state.root, start.Filename)
+	resolveFile := func(filename string) (string, bool) {
+		if e.state.confinedFiles != nil {
+			return e.state.confinedFiles.resolve(filename)
+		}
+		return confinedMetadataFile(e.state.root, filename)
+	}
+	startFile, ok := resolveFile(start.Filename)
 	if !ok {
 		return goSemanticSourceSpanKey{}, false
 	}
-	endFile, ok := confinedMetadataFile(e.state.root, end.Filename)
-	if !ok || endFile != startFile {
-		return goSemanticSourceSpanKey{}, false
+	if end.Filename != start.Filename {
+		endFile, ok := resolveFile(end.Filename)
+		if !ok || endFile != startFile {
+			return goSemanticSourceSpanKey{}, false
+		}
 	}
 	return goSemanticSourceSpanFromEvidence(Evidence{
 		Path:        relativePath(e.state.root, startFile),
@@ -988,19 +1186,18 @@ func (p *goSemanticPackage) visibleGoSSAFunctionInstance(resolver string, object
 	if p == nil || object == nil {
 		return ""
 	}
-	resolvers := []string{resolver}
+	for _, nodeID := range p.extractor.functionInstances[resolver] {
+		if p.ssaSymbolVisible(nodeID, object) {
+			return nodeID
+		}
+	}
 	importPath := goSemanticFunctionPackagePath(object)
 	if _, rewritten, replaced := p.extractor.state.moduleResolution.replacementImport(p.moduleDir(), importPath); replaced {
 		if rewrittenResolver := goSemanticRewriteResolver(resolver, importPath, rewritten); rewrittenResolver != resolver {
-			resolvers = append(resolvers, rewrittenResolver)
-		}
-	}
-	for _, candidate := range resolvers {
-		nodeIDs := append([]string(nil), p.extractor.functionInstances[candidate]...)
-		sort.Strings(nodeIDs)
-		for _, nodeID := range nodeIDs {
-			if p.ssaSymbolVisible(nodeID, object) {
-				return nodeID
+			for _, nodeID := range p.extractor.functionInstances[rewrittenResolver] {
+				if p.ssaSymbolVisible(nodeID, object) {
+					return nodeID
+				}
 			}
 		}
 	}

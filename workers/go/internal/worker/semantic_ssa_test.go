@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/tools/go/callgraph"
 	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
 )
 
 const ssaLibrarySource = `package candidate
@@ -1048,5 +1050,34 @@ func TestReleaseGoSSASyntaxAfterBuildDropsLoaderTrees(t *testing.T) {
 	if extractor.state.goPackages.TypedPackages[0].TypesInfo != nil ||
 		extractor.state.goPackages.TypedPackages[0].Files[0].Syntax != nil {
 		t.Fatal("inventory typed package still holds TypesInfo or file syntax")
+	}
+}
+
+func TestGoSSAResolveNonWrapperTargetsPreservesLeavesAndBreaksCycles(t *testing.T) {
+	// Verify on-demand wrapper traversal matches inlineGoSSASyntheticWrappers:
+	// synthetic wrappers with outgoing edges are traversed (even across cycles),
+	// while synthetic leaf functions (len(Out) == 0) are retained so mapping
+	// stays conservative.
+	graph := callgraph.New(nil)
+	wrapper1 := graph.CreateNode(&ssa.Function{})
+	wrapper2 := graph.CreateNode(&ssa.Function{})
+	synthLeaf := graph.CreateNode(&ssa.Function{})
+
+	callgraph.AddEdge(wrapper1, nil, wrapper2)
+	callgraph.AddEdge(wrapper2, nil, wrapper1)
+	callgraph.AddEdge(wrapper2, nil, synthLeaf)
+
+	memo := map[*callgraph.Node][]*ssa.Function{}
+	got := resolveNonWrapperTargets(graph, wrapper1, memo)
+	if len(got) != 1 || got[0] != synthLeaf.Func {
+		t.Fatalf("resolveNonWrapperTargets(wrapper1) = %v, want [%v]", got, synthLeaf.Func)
+	}
+	// Pure cycle with no leaf yields zero targets.
+	cyc1 := graph.CreateNode(&ssa.Function{})
+	cyc2 := graph.CreateNode(&ssa.Function{})
+	callgraph.AddEdge(cyc1, nil, cyc2)
+	callgraph.AddEdge(cyc2, nil, cyc1)
+	if gotCycle := resolveNonWrapperTargets(graph, cyc1, memo); len(gotCycle) != 0 {
+		t.Fatalf("resolveNonWrapperTargets(pure cycle) = %v, want empty", gotCycle)
 	}
 }

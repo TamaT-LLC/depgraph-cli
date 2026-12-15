@@ -74,24 +74,83 @@ func loadGoPackagesInventoryPackageScopeWith(root string, modules []Module, targ
 	}
 
 	knownModuleDirs := make(map[string]bool, len(modules))
+	moduleByCanonDir := make(map[string]Module, len(modules))
 	for _, candidate := range modules {
-		knownModuleDirs[canonicalPathForConfinement(candidate.Dir)] = true
+		dir := canonicalPathForConfinement(candidate.Dir)
+		knownModuleDirs[dir] = true
+		moduleByCanonDir[dir] = candidate
 	}
-	preflights := make(map[string]goModulePreflight, len(modules))
-	for _, candidate := range modules {
+	targetCanonDir := canonicalPathForConfinement(module.Dir)
+
+	workPath := ""
+	workSafe := false
+	workReason := ""
+	sourceWorkPath := ""
+	inWorkspace := false
+	if work.Path != "" {
+		workPath, workSafe, workReason = confinedWorkFile(root, work)
+		sourceWorkPath = workPath
+		if !workSafe {
+			sourceWorkPath = lexicalWorkspacePath(root, work.Path)
+		}
+		inWorkspace = sourceWorkPath != "" && moduleIsWorkspaceMember(root, *module, work, sourceWorkPath)
+	}
+
+	// Scope preflight to the target module plus its reachable local-replacement
+	// closure (and workspace members/replacements when the target is in go.work).
+	preflights := map[string]goModulePreflight{}
+	localTargetsByDir := map[string][]string{}
+	checkedDirs := map[string]bool{}
+	var preflightModules []Module
+	var queue []string
+	enqueue := func(dir string) {
+		if dir == "" || checkedDirs[dir] {
+			return
+		}
+		if _, ok := moduleByCanonDir[dir]; !ok {
+			return
+		}
+		checkedDirs[dir] = true
+		queue = append(queue, dir)
+	}
+	enqueue(targetCanonDir)
+	if inWorkspace && workSafe {
+		for _, candidate := range modules {
+			if moduleIsWorkspaceMember(root, candidate, work, sourceWorkPath) {
+				enqueue(canonicalPathForConfinement(candidate.Dir))
+			}
+		}
+		workDir := filepath.Dir(sourceWorkPath)
+		for _, replacement := range work.Replacements {
+			target, local, _ := resolveLocalReplacement(root, Module{Dir: workDir}, replacement)
+			if local {
+				enqueue(target)
+			}
+		}
+	}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		candidate := moduleByCanonDir[dir]
 		if candidate.ManifestPath == "" {
 			continue
 		}
-		if reason := moduleUnsafeForGoPackages(root, candidate, knownModuleDirs); reason != "" {
-			preflights[canonicalPathForConfinement(candidate.Dir)] = goModulePreflight{Code: "go_packages_module_confined_fallback", Reason: reason}
+		preflightModules = append(preflightModules, candidate)
+		reason, localTargets := inspectModuleForGoPackages(root, candidate, knownModuleDirs)
+		if reason != "" {
+			preflights[dir] = goModulePreflight{Code: "go_packages_module_confined_fallback", Reason: reason}
 			continue
 		}
+		localTargetsByDir[dir] = localTargets
+		for _, targetDir := range localTargets {
+			enqueue(targetDir)
+		}
 		if reason := moduleSourceConfinementIssue(candidate, knownModuleDirs); reason != "" {
-			preflights[canonicalPathForConfinement(candidate.Dir)] = goModulePreflight{Code: "go_packages_source_confinement", Reason: reason}
+			preflights[dir] = goModulePreflight{Code: "go_packages_source_confinement", Reason: reason}
 		}
 	}
-	propagateUnsafeLocalReplacements(root, modules, preflights)
-	if preflight := preflights[canonicalPathForConfinement(module.Dir)]; preflight.Reason != "" {
+	propagateUnsafeLocalReplacementsWithTargets(root, preflightModules, preflights, localTargetsByDir)
+	if preflight := preflights[targetCanonDir]; preflight.Reason != "" {
 		inventory.Diagnostics = append(inventory.Diagnostics, Diagnostic{
 			Code: preflight.Code, Severity: "warning", Recoverable: true, Path: relativePath(root, module.ManifestPath),
 			Message: normalizeGoPackagesMessage(root, preflight.Reason+"; go/packages was not invoked and the static parser inventory was retained for this module"),
@@ -101,37 +160,30 @@ func loadGoPackagesInventoryPackageScopeWith(root string, modules []Module, targ
 
 	goWork := ""
 	var removeIsolatedWork func()
-	if work.Path != "" {
-		workPath, workSafe, workReason := confinedWorkFile(root, work)
-		sourceWorkPath := workPath
+	if inWorkspace {
 		if !workSafe {
-			sourceWorkPath = lexicalWorkspacePath(root, work.Path)
+			inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_workspace_disabled", "warning",
+				workReason+"; go/packages was not invoked for parsed workspace members and the parser retained workspace syntax"))
+			return inventory
 		}
-		if sourceWorkPath != "" && moduleIsWorkspaceMember(root, *module, work, sourceWorkPath) {
-			if !workSafe {
-				inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_workspace_disabled", "warning",
-					workReason+"; go/packages was not invoked for parsed workspace members and the parser retained workspace syntax"))
-				return inventory
-			}
-			if reason := workspaceModulesUnsafeForGoPackages(root, modules, work, sourceWorkPath, knownModuleDirs); reason != "" {
-				inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_workspace_disabled", "warning",
-					"go.work could not be isolated safely: "+reason+"; go/packages was not invoked for workspace members and the parser retained workspace syntax"))
-				return inventory
-			}
-			if reason := unsafeWorkspaceReplacementReason(root, work, sourceWorkPath, preflights); reason != "" {
-				inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_workspace_disabled", "warning",
-					"go.work replacement is unsafe for typed loading: "+reason+"; go/packages was not invoked for workspace members and the parser retained workspace syntax"))
-				return inventory
-			}
-			isolated, cleanup, err := isolatedGoWorkFile(root, work, sourceWorkPath)
-			if err != nil {
-				inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_workspace_disabled", "warning",
-					"go.work could not be isolated outside the scan root: "+err.Error()+"; go/packages was not invoked for workspace members and the parser retained workspace syntax"))
-				return inventory
-			}
-			goWork = isolated
-			removeIsolatedWork = cleanup
+		if reason := workspaceModulesUnsafeForGoPackages(root, modules, work, sourceWorkPath, knownModuleDirs); reason != "" {
+			inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_workspace_disabled", "warning",
+				"go.work could not be isolated safely: "+reason+"; go/packages was not invoked for workspace members and the parser retained workspace syntax"))
+			return inventory
 		}
+		if reason := unsafeWorkspaceReplacementReason(root, work, sourceWorkPath, preflights); reason != "" {
+			inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_workspace_disabled", "warning",
+				"go.work replacement is unsafe for typed loading: "+reason+"; go/packages was not invoked for workspace members and the parser retained workspace syntax"))
+			return inventory
+		}
+		isolated, cleanup, err := isolatedGoWorkFile(root, work, sourceWorkPath)
+		if err != nil {
+			inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_workspace_disabled", "warning",
+				"go.work could not be isolated outside the scan root: "+err.Error()+"; go/packages was not invoked for workspace members and the parser retained workspace syntax"))
+			return inventory
+		}
+		goWork = isolated
+		removeIsolatedWork = cleanup
 	}
 	if removeIsolatedWork != nil {
 		defer removeIsolatedWork()
@@ -173,23 +225,24 @@ func loadGoPackagesInventoryPackageScopeWith(root string, modules []Module, targ
 	activeFiles := map[string]bool{}
 	compiledFiles := map[string]bool{}
 	embedFiles := map[string]bool{}
+	confinedCache := newConfinedMetadataCache(root)
 	testVariants := 0
 	for _, target := range result.Targets {
 		if target.ForTest != "" {
 			testVariants++
 		}
 		for _, file := range target.GoFiles {
-			if confined, ok := confinedMetadataFile(root, file); ok {
+			if confined, ok := confinedCache.resolve(file); ok {
 				activeFiles[confined] = true
 			}
 		}
 		for _, file := range target.CompiledGoFiles {
-			if confined, ok := confinedMetadataFile(root, file); ok {
+			if confined, ok := confinedCache.resolve(file); ok {
 				compiledFiles[confined] = true
 			}
 		}
 		for _, file := range target.EmbedFiles {
-			if confined, ok := confinedMetadataFile(root, file); ok {
+			if confined, ok := confinedCache.resolve(file); ok {
 				embedFiles[confined] = true
 			}
 		}

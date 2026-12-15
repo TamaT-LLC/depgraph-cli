@@ -358,25 +358,29 @@ func (s *goLoaderSession) listModule(module Module, work string, tags []string) 
 
 // goLoaderRun carries the state of one package-scope load.
 type goLoaderRun struct {
-	session     *goLoaderSession
-	scope       goLoaderScope
-	fset        *token.FileSet
-	sizes       types.Sizes
-	byID        map[string]*packages.Package
-	targets     map[string]*packages.Package
-	exportRoots map[string]*packages.Package
-	exportByID  map[string]*packages.Package
-	checked     map[string]*packages.Package
-	inProgress  map[string]bool
-	references  map[string]*goLoaderReference
-	unsafePkg   *packages.Package
-	result      *goLoaderResult
-	incomplete  bool
-	errorCount  int
-	seenErrors  map[string]bool
-	truncated   bool
-	progress    AnalysisProgressFunc
-	checkedUnit int
+	session          *goLoaderSession
+	scope            goLoaderScope
+	fset             *token.FileSet
+	sizes            types.Sizes
+	byID             map[string]*packages.Package
+	targets          map[string]*packages.Package
+	exportRoots      map[string]*packages.Package
+	exportByID       map[string]*packages.Package
+	checked          map[string]*packages.Package
+	inProgress       map[string]bool
+	references       map[string]*goLoaderReference
+	unsafePkg        *packages.Package
+	result           *goLoaderResult
+	incomplete       bool
+	errorCount       int
+	seenErrors       map[string]bool
+	truncated        bool
+	progress         AnalysisProgressFunc
+	checkedUnit      int
+	canonDirs        *canonicalDirCache
+	confinedFiles    *confinedMetadataCache
+	goRoot           string
+	moduleByCanonDir map[string]Module
 }
 
 // loadPackageScope runs the hybrid loader for one scope. The returned typed
@@ -384,14 +388,25 @@ type goLoaderRun struct {
 // SSA input is declared package-with-declaration-deps so the semantic stage
 // never attempts RTA/VTA over export-data dependencies.
 func (s *goLoaderSession) loadPackageScope(scope goLoaderScope, progress AnalysisProgressFunc) goLoaderResult {
+	canonDirs := newCanonicalDirCache()
+	moduleByCanonDir := make(map[string]Module, len(scope.Modules))
+	for _, module := range scope.Modules {
+		if dir := canonDirs.canonicalDir(module.Dir); dir != "" {
+			moduleByCanonDir[dir] = module
+		}
+	}
 	run := &goLoaderRun{
 		session: s, scope: scope, fset: token.NewFileSet(),
 		byID: map[string]*packages.Package{}, targets: map[string]*packages.Package{},
 		exportRoots: map[string]*packages.Package{}, exportByID: map[string]*packages.Package{},
 		checked: map[string]*packages.Package{}, inProgress: map[string]bool{},
 		references: map[string]*goLoaderReference{}, seenErrors: map[string]bool{},
-		result:   &goLoaderResult{Status: "fallback", Mode: goLoaderModePackage},
-		progress: progress,
+		result:           &goLoaderResult{Status: "fallback", Mode: goLoaderModePackage},
+		progress:         progress,
+		canonDirs:        canonDirs,
+		confinedFiles:    newConfinedMetadataCache(s.root),
+		goRoot:           runtimeGoRoot(),
+		moduleByCanonDir: moduleByCanonDir,
 	}
 	run.result.Metrics.Mode = goLoaderModePackage
 	run.result.Metrics.BuildCacheShared = s.buildCache.Shared
@@ -497,7 +512,7 @@ func (r *goLoaderRun) execute() {
 		if pkg == nil || goLoaderIsTestMain(pkg) {
 			continue
 		}
-		dir := canonicalPathForConfinement(pkg.Dir)
+		dir := r.canonDirs.canonicalDir(pkg.Dir)
 		if dir == "" {
 			dir = goLoaderPackageDir(root, pkg)
 		}
@@ -509,7 +524,7 @@ func (r *goLoaderRun) execute() {
 			r.fail("go_loader_target_mismatch", fmt.Sprintf("target directory %q lists package %q instead of %q", spec.Dir, pkg.PkgPath, spec.PkgPath))
 			continue
 		}
-		if !packageBelongsToModule(root, module, pkg) {
+		if !packageBelongsToModuleCached(root, module, pkg, r.confinedFiles) {
 			r.fail("go_loader_target_mismatch", fmt.Sprintf("package %q does not belong to the scope module", pkg.ID))
 			continue
 		}
@@ -712,7 +727,7 @@ func (r *goLoaderRun) checkVariant(variant *packages.Package, ignoreBodies bool)
 	stripped := map[string]bool{}
 	bodyFiles := 0
 	for _, file := range variant.CompiledGoFiles {
-		confined, ok := confinedMetadataFile(root, file)
+		confined, ok := r.confinedFiles.resolve(file)
 		if !ok {
 			if candidate := r.admittedExternalFile(file); candidate != "" {
 				confined = candidate
@@ -725,7 +740,7 @@ func (r *goLoaderRun) checkVariant(variant *packages.Package, ignoreBodies bool)
 			return nil, fmt.Errorf("read %q: %w", relativePath(root, confined), err)
 		}
 		bytesRead += int64(len(source))
-		syntax, err := parser.ParseFile(r.fset, confined, source, parser.AllErrors|parser.ParseComments)
+		syntax, err := parser.ParseFile(r.fset, confined, source, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
 		if syntax == nil {
 			return nil, fmt.Errorf("parse %q: %v", relativePath(root, confined), err)
 		}
@@ -963,7 +978,7 @@ func (r *goLoaderRun) recordReference(pkg *packages.Package, source string, dire
 		existing.Direct = existing.Direct || direct
 		return
 	}
-	origin, module := goLoaderClassifyPackage(r.session.root, r.scope.Modules, pkg)
+	origin, module := r.classifyPackage(pkg)
 	reference := &goLoaderReference{
 		ID: pkg.ID, PkgPath: pkg.PkgPath, Name: pkg.Name, Origin: origin, Source: source, Direct: direct,
 	}
@@ -981,6 +996,49 @@ func (r *goLoaderRun) recordReference(pkg *packages.Package, source string, dire
 // module. In-repo packages are identified by their effective module directory
 // (after local replacement) so same-path modules in different directories keep
 // distinct identities.
+func (r *goLoaderRun) classifyPackage(pkg *packages.Package) (string, Module) {
+	if pkg == nil {
+		return goLoaderOriginExternal, Module{}
+	}
+	root := r.session.root
+	if pkg.Module != nil {
+		effective := pkg.Module
+		if effective.Replace != nil {
+			effective = effective.Replace
+		}
+		dir := r.canonDirs.canonicalDir(effective.Dir)
+		if dir != "" && isWithinRoot(root, dir) {
+			if module, ok := r.moduleByCanonDir[dir]; ok {
+				return goLoaderOriginInRepo, module
+			}
+			return goLoaderOriginInRepo, Module{Dir: dir, RelativeDir: relativePath(root, dir), Path: effective.Path}
+		}
+		return goLoaderOriginExternal, Module{}
+	}
+	if looksLikeStandardLibrary(pkg.PkgPath) {
+		return goLoaderOriginStandard, Module{}
+	}
+	for _, list := range [][]string{pkg.GoFiles, pkg.CompiledGoFiles} {
+		for _, file := range list {
+			if r.goRoot != "" {
+				if candidate := r.canonDirs.canonicalPath(file); candidate != "" && isWithinRoot(r.goRoot, candidate) {
+					return goLoaderOriginStandard, Module{}
+				}
+			}
+		}
+	}
+	for _, list := range [][]string{pkg.GoFiles, pkg.CompiledGoFiles} {
+		for _, file := range list {
+			if confined, ok := r.confinedFiles.resolve(file); ok {
+				if module := moduleForPath(r.scope.Modules, confined); module != nil {
+					return goLoaderOriginInRepo, *module
+				}
+			}
+		}
+	}
+	return goLoaderOriginExternal, Module{}
+}
+
 func goLoaderClassifyPackage(root string, modules []Module, pkg *packages.Package) (string, Module) {
 	if pkg == nil {
 		return goLoaderOriginExternal, Module{}
@@ -1073,14 +1131,14 @@ func (r *goLoaderRun) finish() {
 			}
 		}
 	}
-	r.result.Metrics.Witness = goLoaderWitness(root, r.result.Targets)
+	r.result.Metrics.Witness = goLoaderWitnessCached(root, r.result.Targets, r.canonDirs, r.goRoot)
 	r.result.ReferenceFingerprint = computeGoReferenceFingerprint(root, r.scope.Modules, targetListing(r.result.Listing, r.targets), r.session.digests)
 	if r.incomplete {
 		return
 	}
 	typedPackages := make([]goTypedPackage, 0, len(r.result.Targets))
 	for _, target := range r.result.Targets {
-		typed, err := collectGoTypedPackage(root, module, target)
+		typed, err := collectGoTypedPackageCached(root, module, target, r.confinedFiles)
 		if err != nil {
 			r.fail("go_loader_target_incomplete", fmt.Sprintf("package %q has incomplete typed data: %v", target.ID, err))
 			return
@@ -1118,6 +1176,10 @@ func targetListing(listing []*packages.Package, targets map[string]*packages.Pac
 // goLoaderWitness digests exactly which packages and files took part in the
 // load. It is chunk-level evidence and never part of a profile identity.
 func goLoaderWitness(root string, roots []*packages.Package) string {
+	return goLoaderWitnessCached(root, roots, newCanonicalDirCache(), runtimeGoRoot())
+}
+
+func goLoaderWitnessCached(root string, roots []*packages.Package, canonDirs *canonicalDirCache, goRoot string) string {
 	type witnessEntry struct {
 		ID        string   `json:"id"`
 		PkgPath   string   `json:"pkg_path"`
@@ -1127,7 +1189,9 @@ func goLoaderWitness(root string, roots []*packages.Package) string {
 		FileCount int      `json:"file_count"`
 	}
 	var entries []witnessEntry
-	goRoot := runtimeGoRoot()
+	if canonDirs == nil {
+		canonDirs = newCanonicalDirCache()
+	}
 	packages.Visit(roots, nil, func(pkg *packages.Package) {
 		if pkg == nil {
 			return
@@ -1139,7 +1203,7 @@ func goLoaderWitness(root string, roots []*packages.Package) string {
 			if effective.Replace != nil {
 				effective = effective.Replace
 			}
-			base = canonicalPathForConfinement(effective.Dir)
+			base = canonDirs.canonicalDir(effective.Dir)
 			entry.Module = effective.Path + "@" + effective.Version
 			if base != "" && isWithinRoot(root, base) {
 				entry.Module = "repo:" + relativePath(root, base)
@@ -1148,7 +1212,7 @@ func goLoaderWitness(root string, roots []*packages.Package) string {
 		files := dependencySnapshotPackageFiles(pkg)
 		entry.FileCount = len(files)
 		for _, file := range files {
-			candidate := canonicalPathForConfinement(file)
+			candidate := canonDirs.canonicalPath(file)
 			switch {
 			case candidate != "" && isWithinRoot(root, candidate):
 				entry.Files = append(entry.Files, relativePath(root, candidate))
