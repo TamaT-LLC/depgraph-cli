@@ -9339,4 +9339,22 @@ fn repeated_scans_and_store_prune_bound_anonymous_snapshots_and_compact_db() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("cannot be combined"));
+
+    // Invalid `.depgraph.toml` must fail with exit code 2 even with `--store` instead of
+    // silently falling back to the default retention count.
+    fs::write(
+        root.path().join(".depgraph.toml"),
+        "schema_version = 1\n[store]\nunknown_key = true\n",
+    )
+    .unwrap();
+    Command::cargo_bin("depgraph")
+        .unwrap()
+        .current_dir(root.path())
+        .args(["--store", db_path.to_str().unwrap(), "store", "prune"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(".depgraph.toml"));
+    let unchanged_after_bad_config =
+        depgraph_store::inspect_store_metadata_read_only(&db_path).unwrap();
+    assert_eq!(unchanged_after_bad_config.completed_snapshot_count, 2);
 }

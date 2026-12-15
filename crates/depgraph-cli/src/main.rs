@@ -2769,22 +2769,21 @@ async fn run(cli: Cli) -> Result<u8> {
                 if cli.scan_id.is_some() {
                     anyhow::bail!("--scan-id cannot be combined with `depgraph store prune`");
                 }
-                let (store_path, default_keep) = if let Some(explicit_store) = cli.store {
-                    let configured_keep = canonical_directory(path)
-                        .ok()
-                        .and_then(|root| depgraph_core::Config::load(&root).ok())
-                        .map(|config| config.store.retain_anonymous_snapshots)
-                        .unwrap_or(depgraph_core::DEFAULT_RETAIN_ANONYMOUS_SNAPSHOTS);
-                    (std::path::absolute(explicit_store)?, configured_keep)
+                let store_path = if let Some(explicit_store) = cli.store {
+                    std::path::absolute(explicit_store)?
                 } else {
-                    let root = canonical_directory(path)?;
-                    let config = depgraph_core::Config::load(&root)?;
-                    (
-                        default_store_path(&root)?,
-                        config.store.retain_anonymous_snapshots,
-                    )
+                    let root = canonical_directory(path.clone())?;
+                    default_store_path(&root)?
                 };
-                let keep_recent_anonymous = keep_anonymous.unwrap_or(default_keep);
+                let keep_recent_anonymous = match keep_anonymous {
+                    Some(keep) => keep,
+                    None => {
+                        let root = canonical_directory(path)?;
+                        depgraph_core::Config::load(&root)?
+                            .store
+                            .retain_anonymous_snapshots
+                    }
+                };
                 let vacuum = if no_vacuum {
                     RetentionVacuumMode::None
                 } else {

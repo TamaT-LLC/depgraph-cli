@@ -304,6 +304,9 @@ depgraph diff baseline current --phase semantic --status unresolved
 
 # ストア配下の孤児DB検査・回収と、単一DB内の無名スナップショット世代整理を行います。
 # DEPGRAPH_STORE_DIR を設定すると既定ストアベースディレクトリを上書きできます。
+# スキャン完了時は既定で current・名前付き・runtime 観測・直近5世代の無名スナップショットを自動保持し、
+# 古い無名スナップショットを整理します（`.depgraph.toml` の `[store].auto_prune_on_scan = false` で無効化可）。
+# 長期保持したい世代は `depgraph snapshot create <name>` で名前を付けてください。
 depgraph store gc --dry-run --json
 depgraph store gc --grace-days 7 --temp-grace-days 0 --json
 depgraph store prune /path/to/repository --dry-run --json
