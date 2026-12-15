@@ -1,14 +1,17 @@
 use crate::{
     CompletenessLevel, Condition, DependencySite, Diagnostic, Evidence, EvidenceKind, GraphEdge,
     GraphNode, PROTOCOL_VERSION, Phase, Precision, Profile, ProtocolEvent, ResolutionStatus,
-    canonical_json,
     cross_language::{is_cross_language_artifact_evidence, validate_cross_language_maps},
+    stable_id::{
+        Sha256Writer, canonical_json_sha256, format_stable_id, matches_stable_id,
+        write_canonical_condition, write_canonical_json, write_json_str,
+    },
     stable_id_from_value,
 };
 use serde_json::{Value, json};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::BufRead;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::fmt;
+use std::io::{BufRead, Write as _};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
@@ -116,6 +119,8 @@ pub struct ProtocolValidator {
     identity: Option<StreamIdentity>,
     last_seq: Option<u64>,
     root: Option<PathBuf>,
+    canonical_root: Option<PathBuf>,
+    validated_paths: HashSet<String>,
     safe_mode: bool,
     project_code_executed: bool,
     payload_closed: bool,
@@ -157,6 +162,8 @@ impl ProtocolValidator {
             identity: None,
             last_seq: None,
             root: None,
+            canonical_root: None,
+            validated_paths: HashSet::new(),
             safe_mode: false,
             project_code_executed: false,
             payload_closed: false,
@@ -267,7 +274,10 @@ impl ProtocolValidator {
                         "safe-mode scan reports project_code_executed=true".into(),
                     ));
                 }
-                self.root = Some(PathBuf::from(&started.root));
+                let root = PathBuf::from(&started.root);
+                self.canonical_root = root.canonicalize().ok();
+                self.root = Some(root);
+                self.validated_paths.clear();
                 self.safe_mode = started.safe_mode;
                 self.project_code_executed = started.project_code_executed;
                 self.state = StreamState::Scanning;
@@ -289,34 +299,19 @@ impl ProtocolValidator {
             }
             ProtocolEvent::NodeUpsert(upsert) => {
                 validate_node(&upsert.node)?;
-                insert_upsert(
-                    &mut self.nodes,
-                    upsert.node.id.clone(),
-                    upsert.node.clone(),
-                    "node",
-                )?;
+                check_upsert_conflict(&self.nodes, &upsert.node.id, &upsert.node, "node")?;
             }
             ProtocolEvent::EdgeUpsert(upsert) => {
                 validate_edge(&upsert.edge)?;
                 self.require_active_profile(&upsert.edge.profile_id, event.event_name())?;
                 self.validate_evidence_paths(&upsert.edge.evidence)?;
-                insert_upsert(
-                    &mut self.edges,
-                    upsert.edge.id.clone(),
-                    upsert.edge.clone(),
-                    "edge",
-                )?;
+                check_upsert_conflict(&self.edges, &upsert.edge.id, &upsert.edge, "edge")?;
             }
             ProtocolEvent::DependencySite(site) => {
                 validate_site(&site.site)?;
                 self.require_active_profile(&site.site.profile_id, event.event_name())?;
                 self.validate_evidence_paths(&site.site.evidence)?;
-                insert_upsert(
-                    &mut self.sites,
-                    site.site.id.clone(),
-                    site.site.clone(),
-                    "dependency_site",
-                )?;
+                check_upsert_conflict(&self.sites, &site.site.id, &site.site, "dependency_site")?;
             }
             ProtocolEvent::Diagnostic(diagnostic) => {
                 validate_diagnostic(&diagnostic.diagnostic)?;
@@ -332,10 +327,10 @@ impl ProtocolValidator {
                     self.validate_path(path)?;
                 }
                 self.validate_evidence_paths(&diagnostic.diagnostic.evidence)?;
-                insert_upsert(
-                    &mut self.diagnostics,
-                    diagnostic.diagnostic.id.clone(),
-                    diagnostic.diagnostic.clone(),
+                check_upsert_conflict(
+                    &self.diagnostics,
+                    &diagnostic.diagnostic.id,
+                    &diagnostic.diagnostic,
                     "diagnostic",
                 )?;
             }
@@ -449,6 +444,7 @@ impl ProtocolValidator {
                     &self.edges,
                     &self.sites,
                     EdgeEvidence::Required,
+                    EntityValidation::Prevalidated,
                 )?;
                 validate_cross_language_maps(
                     &self.profiles,
@@ -461,8 +457,63 @@ impl ProtocolValidator {
         }
 
         observe(&event);
-        if self.retain_graph_events || !is_graph_event(&event) {
+        if self.retain_graph_events {
+            match &event {
+                ProtocolEvent::NodeUpsert(upsert) => {
+                    if !self.nodes.contains_key(&upsert.node.id) {
+                        self.nodes
+                            .insert(upsert.node.id.clone(), upsert.node.clone());
+                    }
+                }
+                ProtocolEvent::EdgeUpsert(upsert) => {
+                    if !self.edges.contains_key(&upsert.edge.id) {
+                        self.edges
+                            .insert(upsert.edge.id.clone(), upsert.edge.clone());
+                    }
+                }
+                ProtocolEvent::DependencySite(site) => {
+                    if !self.sites.contains_key(&site.site.id) {
+                        self.sites.insert(site.site.id.clone(), site.site.clone());
+                    }
+                }
+                ProtocolEvent::Diagnostic(diagnostic) => {
+                    if !self.diagnostics.contains_key(&diagnostic.diagnostic.id) {
+                        self.diagnostics.insert(
+                            diagnostic.diagnostic.id.clone(),
+                            diagnostic.diagnostic.clone(),
+                        );
+                    }
+                }
+                _ => {}
+            }
             self.events.push(event);
+        } else {
+            match event {
+                ProtocolEvent::NodeUpsert(upsert) => {
+                    if !self.nodes.contains_key(&upsert.node.id) {
+                        self.nodes.insert(upsert.node.id.clone(), upsert.node);
+                    }
+                }
+                ProtocolEvent::EdgeUpsert(upsert) => {
+                    if !self.edges.contains_key(&upsert.edge.id) {
+                        self.edges.insert(upsert.edge.id.clone(), upsert.edge);
+                    }
+                }
+                ProtocolEvent::DependencySite(site) => {
+                    if !self.sites.contains_key(&site.site.id) {
+                        self.sites.insert(site.site.id.clone(), site.site);
+                    }
+                }
+                ProtocolEvent::Diagnostic(diagnostic) => {
+                    if !self.diagnostics.contains_key(&diagnostic.diagnostic.id) {
+                        self.diagnostics
+                            .insert(diagnostic.diagnostic.id.clone(), diagnostic.diagnostic);
+                    }
+                }
+                non_graph => {
+                    self.events.push(non_graph);
+                }
+            }
         }
         Ok(())
     }
@@ -549,7 +600,7 @@ impl ProtocolValidator {
         Ok(())
     }
 
-    fn validate_evidence_paths(&self, evidence: &[Evidence]) -> Result<(), ProtocolError> {
+    fn validate_evidence_paths(&mut self, evidence: &[Evidence]) -> Result<(), ProtocolError> {
         for item in evidence {
             if let Some(path) = &item.path {
                 self.validate_path(path)?;
@@ -558,7 +609,10 @@ impl ProtocolValidator {
         Ok(())
     }
 
-    fn validate_path(&self, path: &str) -> Result<(), ProtocolError> {
+    fn validate_path(&mut self, path: &str) -> Result<(), ProtocolError> {
+        if self.validated_paths.contains(path) {
+            return Ok(());
+        }
         let root = self
             .root
             .as_deref()
@@ -578,14 +632,14 @@ impl ProtocolValidator {
         // Lexical checks cannot see a symlink under the repository that points
         // outside it. When both paths exist, canonicalize them and enforce the
         // same confinement rule on their resolved locations.
-        if let Ok(canonical_root) = root.canonicalize() {
+        if let Some(canonical_root) = self.canonical_root.as_deref() {
             let absolute_candidate = if candidate.is_absolute() {
                 candidate.to_path_buf()
             } else {
                 root.join(candidate)
             };
             if let Some(canonical_candidate) = canonical_existing_ancestor(&absolute_candidate)
-                && !canonical_candidate.starts_with(&canonical_root)
+                && !canonical_candidate.starts_with(canonical_root)
             {
                 return Err(ProtocolError::UnsafePath {
                     path: path.into(),
@@ -593,6 +647,7 @@ impl ProtocolValidator {
                 });
             }
         }
+        self.validated_paths.insert(path.to_owned());
         Ok(())
     }
 }
@@ -639,7 +694,14 @@ pub fn validate_safe_ndjson(reader: impl BufRead) -> Result<ValidatedProtocol, P
 /// for other producers.
 pub fn validate_semantic_ndjson(reader: impl BufRead) -> Result<ValidatedProtocol, ProtocolError> {
     let protocol = validate_ndjson(reader)?;
-    validate_semantic_contract(&protocol)?;
+    validate_semantic_maps(
+        &protocol.profiles,
+        &protocol.nodes,
+        &protocol.edges,
+        &protocol.sites,
+        EdgeEvidence::Required,
+        None,
+    )?;
     Ok(protocol)
 }
 
@@ -649,7 +711,14 @@ pub fn validate_safe_semantic_ndjson(
     reader: impl BufRead,
 ) -> Result<ValidatedProtocol, ProtocolError> {
     let protocol = validate_safe_ndjson(reader)?;
-    validate_semantic_contract(&protocol)?;
+    validate_semantic_maps(
+        &protocol.profiles,
+        &protocol.nodes,
+        &protocol.edges,
+        &protocol.sites,
+        EdgeEvidence::Required,
+        None,
+    )?;
     Ok(protocol)
 }
 
@@ -785,11 +854,12 @@ pub fn validate_build_contract(protocol: &ValidatedProtocol) -> Result<(), Proto
 /// Validates the opt-in Milestone 2 semantic graph contract on an already
 /// validated protocol stream.
 pub fn validate_semantic_contract(protocol: &ValidatedProtocol) -> Result<(), ProtocolError> {
-    validate_site_edge_maps(
+    let edges_by_site = validate_site_edge_maps(
         &protocol.nodes,
         &protocol.edges,
         &protocol.sites,
         EdgeEvidence::Required,
+        EntityValidation::Full,
     )?;
     validate_semantic_maps(
         &protocol.profiles,
@@ -797,6 +867,7 @@ pub fn validate_semantic_contract(protocol: &ValidatedProtocol) -> Result<(), Pr
         &protocol.edges,
         &protocol.sites,
         EdgeEvidence::Required,
+        Some(&edges_by_site),
     )?;
     validate_cross_language_maps(
         &protocol.profiles,
@@ -807,15 +878,27 @@ pub fn validate_semantic_contract(protocol: &ValidatedProtocol) -> Result<(), Pr
 }
 
 fn validate_ndjson_with(
-    reader: impl BufRead,
+    mut reader: impl BufRead,
     mut validator: ProtocolValidator,
 ) -> Result<ValidatedProtocol, ProtocolError> {
-    for (index, line) in reader.split(b'\n').enumerate() {
-        let line_number = index + 1;
-        let mut line = line.map_err(|source| ProtocolError::Io {
-            line: line_number,
-            source,
-        })?;
+    let mut line = Vec::new();
+    let mut line_number = 0_usize;
+    loop {
+        line.clear();
+        let bytes_read =
+            reader
+                .read_until(b'\n', &mut line)
+                .map_err(|source| ProtocolError::Io {
+                    line: line_number + 1,
+                    source,
+                })?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_number += 1;
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
         if line.last() == Some(&b'\r') {
             line.pop();
         }
@@ -856,7 +939,14 @@ pub fn validate_site_edge_invariants(
         .cloned()
         .map(|site| (site.id.clone(), site))
         .collect();
-    validate_site_edge_maps(&nodes, &edges, &sites, EdgeEvidence::Required)
+    validate_site_edge_maps(
+        &nodes,
+        &edges,
+        &sites,
+        EdgeEvidence::Required,
+        EntityValidation::Full,
+    )?;
+    Ok(())
 }
 
 /// Validates an in-memory graph against both the base endpoint/site contract
@@ -922,9 +1012,17 @@ fn validate_graph_maps(
     sites: &BTreeMap<String, DependencySite>,
     edge_evidence: EdgeEvidence,
 ) -> Result<(), ProtocolError> {
-    validate_site_edge_maps(nodes, edges, sites, edge_evidence)?;
+    let edges_by_site =
+        validate_site_edge_maps(nodes, edges, sites, edge_evidence, EntityValidation::Full)?;
     let profiles = BTreeMap::new();
-    validate_semantic_maps(&profiles, nodes, edges, sites, edge_evidence)
+    validate_semantic_maps(
+        &profiles,
+        nodes,
+        edges,
+        sites,
+        edge_evidence,
+        Some(&edges_by_site),
+    )
 }
 
 /// Whether a site-linked edge with empty `evidence` shares its site's
@@ -935,37 +1033,120 @@ enum EdgeEvidence {
     SharedWithSite,
 }
 
-/// The edge as a consumer receives it: a shared-evidence edge gets a
-/// transient copy of its linked site's evidence. Every other edge, and every
-/// edge under `EdgeEvidence::Required`, is returned unchanged.
-fn edge_with_evidence<'a>(
-    edge: &'a GraphEdge,
-    site: Option<&DependencySite>,
-    edge_evidence: EdgeEvidence,
-) -> Cow<'a, GraphEdge> {
-    match site {
-        Some(site) if edge_evidence == EdgeEvidence::SharedWithSite && edge.evidence.is_empty() => {
-            let mut shared = edge.clone();
-            shared.evidence.clone_from(&site.evidence);
-            Cow::Owned(shared)
-        }
-        _ => Cow::Borrowed(edge),
+/// Whether per-entity checks (`validate_node`/`validate_edge`/`validate_site`)
+/// still need to run over the map values or were already enforced incrementally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntityValidation {
+    Full,
+    Prevalidated,
+}
+
+#[derive(Clone, Copy)]
+struct Owner<'a> {
+    prefix: &'a str,
+    id: &'a str,
+}
+
+impl fmt::Display for Owner<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.prefix)?;
+        f.write_str(" ")?;
+        f.write_str(self.id)
     }
 }
 
-fn validate_site_edge_maps(
-    nodes: &BTreeMap<String, GraphNode>,
-    edges: &BTreeMap<String, GraphEdge>,
-    sites: &BTreeMap<String, DependencySite>,
+#[derive(Clone, Copy)]
+struct SuffixedOwner<T> {
+    owner: T,
+    suffix: &'static str,
+}
+
+impl<T: fmt::Display> fmt::Display for SuffixedOwner<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.owner, self.suffix)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SourceSpan {
+    start_line: u32,
+    start_column: u32,
+    end_line: u32,
+    end_column: u32,
+}
+
+/// Returns the effective evidence slice for `edge` without cloning `GraphEdge`
+/// or `Vec<Evidence>`: a shared-evidence edge borrows its linked site's
+/// evidence when its own evidence list is empty.
+fn effective_edge_evidence<'a>(
+    edge: &'a GraphEdge,
+    site: Option<&'a DependencySite>,
     edge_evidence: EdgeEvidence,
+) -> &'a [Evidence] {
+    match site {
+        Some(site) if edge_evidence == EdgeEvidence::SharedWithSite && edge.evidence.is_empty() => {
+            &site.evidence
+        }
+        _ => &edge.evidence,
+    }
+}
+
+fn validate_site_target_node(
+    site: &DependencySite,
+    target: &str,
+    nodes: &BTreeMap<String, GraphNode>,
 ) -> Result<(), ProtocolError> {
-    let mut edges_by_site = BTreeMap::<&str, Vec<&GraphEdge>>::new();
+    let node = nodes.get(target).ok_or_else(|| {
+        ProtocolError::Invariant(format!(
+            "dependency site {} references missing target node {}",
+            site.id, target
+        ))
+    })?;
+    match site.resolution_status {
+        ResolutionStatus::Resolved
+            if matches!(node.kind.as_str(), "external_system" | "unknown_target") =>
+        {
+            return invariant(format!(
+                "resolved dependency site {} targets non-concrete node {} of kind {}",
+                site.id, node.id, node.kind
+            ));
+        }
+        ResolutionStatus::External if node.kind != "external_system" => {
+            return invariant(format!(
+                "external dependency site {} targets node {} of kind {}",
+                site.id, node.id, node.kind
+            ));
+        }
+        ResolutionStatus::Unresolved if node.kind != "unknown_target" => {
+            return invariant(format!(
+                "unresolved dependency site {} targets node {} of kind {}",
+                site.id, node.id, node.kind
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_site_edge_maps<'a>(
+    nodes: &BTreeMap<String, GraphNode>,
+    edges: &'a BTreeMap<String, GraphEdge>,
+    sites: &'a BTreeMap<String, DependencySite>,
+    edge_evidence: EdgeEvidence,
+    entity_validation: EntityValidation,
+) -> Result<HashMap<&'a str, Vec<&'a GraphEdge>>, ProtocolError> {
+    let mut edges_by_site = HashMap::<&'a str, Vec<&'a GraphEdge>>::with_capacity(sites.len());
     for edge in edges.values() {
         let linked_site = edge
             .site_id
             .as_deref()
             .and_then(|site_id| sites.get(site_id));
-        validate_edge(&edge_with_evidence(edge, linked_site, edge_evidence))?;
+        if entity_validation == EntityValidation::Full {
+            validate_edge_with_evidence(
+                edge,
+                effective_edge_evidence(edge, linked_site, edge_evidence),
+            )?;
+        }
         if !nodes.contains_key(&edge.source) {
             return invariant(format!(
                 "edge {} references missing source node {}",
@@ -978,7 +1159,7 @@ fn validate_site_edge_maps(
                 edge.id, edge.target
             ));
         }
-        if let Some(site_id) = &edge.site_id {
+        if let Some(site_id) = edge.site_id.as_deref() {
             if !sites.contains_key(site_id) {
                 return invariant(format!(
                     "edge {} references missing dependency site {}",
@@ -990,71 +1171,61 @@ fn validate_site_edge_maps(
     }
 
     for site in sites.values() {
-        validate_site(site)?;
+        if entity_validation == EntityValidation::Full {
+            validate_site(site)?;
+        }
         if !nodes.contains_key(&site.source) {
             return invariant(format!(
                 "dependency site {} references missing source node {}",
                 site.id, site.source
             ));
         }
-        let targets: BTreeSet<_> = site.target_ids.iter().cloned().collect();
-        if targets.len() != site.target_ids.len() {
-            return invariant(format!(
-                "dependency site {} contains duplicate targets",
-                site.id
-            ));
-        }
-        match site.resolution_status {
-            ResolutionStatus::Resolved
-            | ResolutionStatus::External
-            | ResolutionStatus::Unresolved
-                if targets.len() != 1 =>
-            {
-                return invariant(format!(
-                    "dependency site {} with status {:?} must have exactly one target",
-                    site.id, site.resolution_status
-                ));
-            }
-            ResolutionStatus::Candidates if targets.is_empty() => {
-                return invariant(format!(
-                    "candidate dependency site {} must have at least one target",
-                    site.id
-                ));
-            }
-            _ => {}
-        }
-
-        for target in &targets {
-            let node = nodes.get(target).ok_or_else(|| {
-                ProtocolError::Invariant(format!(
-                    "dependency site {} references missing target node {}",
-                    site.id, target
-                ))
-            })?;
-            match site.resolution_status {
+        let multi_targets: Option<BTreeSet<&str>> = match site.target_ids.as_slice() {
+            [] => match site.resolution_status {
                 ResolutionStatus::Resolved
-                    if matches!(node.kind.as_str(), "external_system" | "unknown_target") =>
-                {
+                | ResolutionStatus::External
+                | ResolutionStatus::Unresolved => {
                     return invariant(format!(
-                        "resolved dependency site {} targets non-concrete node {} of kind {}",
-                        site.id, node.id, node.kind
+                        "dependency site {} with status {:?} must have exactly one target",
+                        site.id, site.resolution_status
                     ));
                 }
-                ResolutionStatus::External if node.kind != "external_system" => {
+                ResolutionStatus::Candidates => {
                     return invariant(format!(
-                        "external dependency site {} targets node {} of kind {}",
-                        site.id, node.id, node.kind
+                        "candidate dependency site {} must have at least one target",
+                        site.id
                     ));
                 }
-                ResolutionStatus::Unresolved if node.kind != "unknown_target" => {
-                    return invariant(format!(
-                        "unresolved dependency site {} targets node {} of kind {}",
-                        site.id, node.id, node.kind
-                    ));
-                }
-                _ => {}
+            },
+            [single] => {
+                validate_site_target_node(site, single, nodes)?;
+                None
             }
-        }
+            many => {
+                let targets: BTreeSet<&str> = many.iter().map(String::as_str).collect();
+                if targets.len() != many.len() {
+                    return invariant(format!(
+                        "dependency site {} contains duplicate targets",
+                        site.id
+                    ));
+                }
+                if matches!(
+                    site.resolution_status,
+                    ResolutionStatus::Resolved
+                        | ResolutionStatus::External
+                        | ResolutionStatus::Unresolved
+                ) {
+                    return invariant(format!(
+                        "dependency site {} with status {:?} must have exactly one target",
+                        site.id, site.resolution_status
+                    ));
+                }
+                for &target in &targets {
+                    validate_site_target_node(site, target, nodes)?;
+                }
+                Some(targets)
+            }
+        };
         if site.resolution_status == ResolutionStatus::Unresolved && site.reason.is_none() {
             return invariant(format!(
                 "unresolved dependency site {} has no reason",
@@ -1062,27 +1233,34 @@ fn validate_site_edge_maps(
             ));
         }
 
-        let site_edges = edges_by_site
+        let target_count = multi_targets.as_ref().map_or(1, BTreeSet::len);
+        let site_edges: &[&GraphEdge] = edges_by_site
             .get(site.id.as_str())
-            .cloned()
-            .unwrap_or_default();
-        if site_edges.len() != targets.len() {
+            .map_or(&[], Vec::as_slice);
+        if site_edges.len() != target_count {
             return invariant(format!(
                 "dependency site {} has {} targets but {} edges",
                 site.id,
-                targets.len(),
+                target_count,
                 site_edges.len()
             ));
         }
-        let edge_targets: BTreeSet<_> = site_edges.iter().map(|edge| edge.target.clone()).collect();
-        if edge_targets != targets {
+        let targets_match = match multi_targets {
+            None => site_edges[0].target.as_str() == site.target_ids[0].as_str(),
+            Some(targets) => {
+                let edge_targets: BTreeSet<&str> =
+                    site_edges.iter().map(|edge| edge.target.as_str()).collect();
+                edge_targets == targets
+            }
+        };
+        if !targets_match {
             return invariant(format!(
                 "dependency site {} target set does not match its edge target set",
                 site.id
             ));
         }
-        for edge in site_edges {
-            let edge = &*edge_with_evidence(edge, Some(site), edge_evidence);
+        for &edge in site_edges {
+            let effective_evidence = effective_edge_evidence(edge, Some(site), edge_evidence);
             if edge.source != site.source {
                 return invariant(format!(
                     "edge {} source does not match dependency site {}",
@@ -1119,14 +1297,20 @@ fn validate_site_edge_maps(
                     ));
                 }
                 let site_provenance = build_provenance(
-                    &format!("build dependency site {}", site.id),
+                    Owner {
+                        prefix: "build dependency site",
+                        id: &site.id,
+                    },
                     &site.profile_id,
                     &site.evidence,
                 )?;
                 let edge_provenance = build_provenance(
-                    &format!("build edge {}", edge.id),
+                    Owner {
+                        prefix: "build edge",
+                        id: &edge.id,
+                    },
                     &edge.profile_id,
-                    &edge.evidence,
+                    effective_evidence,
                 )?;
                 if !site_provenance.same_attempt(edge_provenance) {
                     return invariant(format!(
@@ -1141,7 +1325,8 @@ fn validate_site_edge_maps(
                         site.id, expected_site_id
                     ));
                 }
-                let expected_edge_id = build_edge_stable_id(edge)?;
+                let expected_edge_id =
+                    build_edge_stable_id_with_evidence(edge, effective_evidence)?;
                 if edge.id != expected_edge_id {
                     return invariant(format!(
                         "build edge {} does not match its stable identity; expected {}",
@@ -1154,10 +1339,12 @@ fn validate_site_edge_maps(
             // (for example package exports' browser vs. server targets).
         }
     }
-    for node in nodes.values() {
-        validate_node(node)?;
+    if entity_validation == EntityValidation::Full {
+        for node in nodes.values() {
+            validate_node(node)?;
+        }
     }
-    Ok(())
+    Ok(edges_by_site)
 }
 
 const SOURCE_BATCH_CONTRACT_VERSION: &str = "depgraph-analysis-unit-v2";
@@ -1250,19 +1437,28 @@ pub fn semantic_identity_profile_id(
     Ok(logical.to_owned())
 }
 
-fn validate_semantic_maps(
+fn resolve_logical_profile_id<'cache, 'key>(
+    cache: &'cache mut HashMap<&'key str, String>,
+    profile_id: &'key str,
+    profiles: &BTreeMap<String, Profile>,
+) -> Result<&'cache str, ProtocolError> {
+    match cache.entry(profile_id) {
+        Entry::Occupied(entry) => Ok(entry.into_mut().as_str()),
+        Entry::Vacant(entry) => {
+            let resolved = semantic_identity_profile_id(profile_id, profiles)?;
+            Ok(entry.insert(resolved).as_str())
+        }
+    }
+}
+
+fn validate_semantic_maps<'a>(
     profiles: &BTreeMap<String, Profile>,
     nodes: &BTreeMap<String, GraphNode>,
-    edges: &BTreeMap<String, GraphEdge>,
-    sites: &BTreeMap<String, DependencySite>,
+    edges: &'a BTreeMap<String, GraphEdge>,
+    sites: &'a BTreeMap<String, DependencySite>,
     edge_evidence: EdgeEvidence,
+    prebuilt_edges_by_site: Option<&HashMap<&'a str, Vec<&'a GraphEdge>>>,
 ) -> Result<(), ProtocolError> {
-    let strict_dependency_sites: BTreeSet<_> = sites
-        .values()
-        .filter(|site| is_evidence_driven_semantic_site(site))
-        .map(|site| site.id.as_str())
-        .collect();
-
     for node in nodes.values() {
         validate_semantic_node(node)?;
         if node.kind == "symbol"
@@ -1287,26 +1483,36 @@ fn validate_semantic_maps(
         }
     }
 
+    let mut logical_profile_ids = HashMap::<&'a str, String>::with_capacity(profiles.len());
     for edge in edges.values() {
         let linked_site = edge
             .site_id
             .as_deref()
             .and_then(|site_id| sites.get(site_id));
-        let edge = &*edge_with_evidence(edge, linked_site, edge_evidence);
-        let linked_to_strict_site =
-            linked_site.is_some_and(|site| strict_dependency_sites.contains(site.id.as_str()));
+        let effective_evidence = effective_edge_evidence(edge, linked_site, edge_evidence);
+        let linked_to_strict_site = linked_site.is_some_and(is_evidence_driven_semantic_site);
         if let Some(expected_kind) = linked_site.and_then(source_fallback_edge_kind_for_site) {
             validate_source_fallback_edge(
                 linked_site.expect("source fallback edge has a linked site"),
                 edge,
+                effective_evidence,
                 expected_kind,
             )?;
             continue;
         }
-        let logical_profile_id = semantic_identity_profile_id(&edge.profile_id, profiles)?;
-        validate_semantic_edge(edge, linked_to_strict_site, &logical_profile_id)?;
+        let logical_profile_id = resolve_logical_profile_id(
+            &mut logical_profile_ids,
+            edge.profile_id.as_str(),
+            profiles,
+        )?;
+        validate_semantic_edge(
+            edge,
+            effective_evidence,
+            linked_to_strict_site,
+            logical_profile_id,
+        )?;
 
-        if is_semantic_definition_relation(edge) {
+        if is_semantic_definition_relation(edge, effective_evidence) {
             validate_definition_relation_endpoints(nodes, edge)?;
         }
 
@@ -1315,7 +1521,8 @@ fn validate_semantic_maps(
         };
         let expected_edge_kind = semantic_edge_kind_for_site(site, linked_to_strict_site);
         if expected_edge_kind.is_none() {
-            if is_common_semantic_edge_kind(edge.kind.as_str()) || is_framework_semantic_edge(edge)
+            if is_common_semantic_edge_kind(edge.kind.as_str())
+                || is_framework_semantic_edge(edge, effective_evidence)
             {
                 return invariant(format!(
                     "semantic edge {} of kind {} requires a compatible semantic dependency site, found {}",
@@ -1333,21 +1540,34 @@ fn validate_semantic_maps(
         }
     }
 
-    // Index edges by their dependency site once. Scanning every edge for
-    // every site made this validation quadratic, which took tens of minutes
-    // on a workspace with a few hundred thousand HIR edges (#564).
-    let mut edges_by_site = BTreeMap::<&str, Vec<&GraphEdge>>::new();
-    for edge in edges.values() {
-        if let Some(site_id) = edge.site_id.as_deref() {
-            edges_by_site.entry(site_id).or_default().push(edge);
+    // Index edges by their dependency site once (reusing the caller's index
+    // when available). Scanning every edge for every site made this validation
+    // quadratic, which took tens of minutes on a workspace with a few hundred
+    // thousand HIR edges (#564).
+    let owned_edges_by_site;
+    let edges_by_site = match prebuilt_edges_by_site {
+        Some(index) => index,
+        None => {
+            let mut index = HashMap::<&'a str, Vec<&'a GraphEdge>>::with_capacity(sites.len());
+            for edge in edges.values() {
+                if let Some(site_id) = edge.site_id.as_deref() {
+                    index.entry(site_id).or_default().push(edge);
+                }
+            }
+            owned_edges_by_site = index;
+            &owned_edges_by_site
         }
-    }
+    };
 
     let mut code_link_sources = BTreeSet::new();
     for site in sites.values() {
-        let strict_dependency_site = strict_dependency_sites.contains(site.id.as_str());
-        let logical_profile_id = semantic_identity_profile_id(&site.profile_id, profiles)?;
-        validate_semantic_site(site, strict_dependency_site, &logical_profile_id)?;
+        let strict_dependency_site = is_evidence_driven_semantic_site(site);
+        let logical_profile_id = resolve_logical_profile_id(
+            &mut logical_profile_ids,
+            site.profile_id.as_str(),
+            profiles,
+        )?;
+        validate_semantic_site(site, strict_dependency_site, logical_profile_id)?;
         if is_framework_code_link_kind(&site.kind)
             && !code_link_sources.insert((
                 site.kind.as_str(),
@@ -1547,8 +1767,11 @@ fn validate_semantic_maps(
             || go_semantic_site
             || framework_semantic_site
             || (web_semantic_site && site.kind == "call");
-        for edge in edges_by_site.get(site.id.as_str()).into_iter().flatten() {
-            let edge = &*edge_with_evidence(edge, Some(site), edge_evidence);
+        for &edge in edges_by_site
+            .get(site.id.as_str())
+            .map_or(&[][..], Vec::as_slice)
+        {
+            let effective_evidence = effective_edge_evidence(edge, Some(site), edge_evidence);
             if edge.kind != expected_edge_kind {
                 return invariant(format!(
                     "semantic dependency site {} requires {expected_edge_kind} edges, found {}",
@@ -1556,23 +1779,21 @@ fn validate_semantic_maps(
                 ));
             }
             if primary_evidence_anchor(&site.evidence[0])
-                != primary_evidence_anchor(&edge.evidence[0])
+                != primary_evidence_anchor(&effective_evidence[0])
             {
                 return invariant(format!(
                     "semantic edge {} primary evidence anchor does not match dependency site {}",
                     edge.id, site.id
                 ));
             }
-            if require_same_condition
-                && edge.condition.canonicalized() != site.condition.canonicalized()
-            {
+            if require_same_condition && !conditions_equivalent(&edge.condition, &site.condition) {
                 return invariant(format!(
                     "semantic edge {} condition does not match dependency site {}",
                     edge.id, site.id
                 ));
             }
             if framework_semantic_site {
-                validate_framework_edge_contract(nodes, site, edge)?;
+                validate_framework_edge_contract(nodes, site, edge, effective_evidence)?;
             }
         }
     }
@@ -1624,11 +1845,10 @@ fn is_framework_code_link_kind(kind: &str) -> bool {
     )
 }
 
-fn is_framework_semantic_edge(edge: &GraphEdge) -> bool {
+fn is_framework_semantic_edge(edge: &GraphEdge, evidence: &[Evidence]) -> bool {
     is_framework_semantic_site_kind(&edge.kind)
         && (edge.phase == Phase::Semantic
-            || edge
-                .evidence
+            || evidence
                 .first()
                 .is_some_and(|evidence| evidence.kind == EvidenceKind::Semantic))
 }
@@ -1637,11 +1857,10 @@ fn is_definition_relation_kind(kind: &str) -> bool {
     matches!(kind, "declares" | "extends" | "implements" | "instantiates")
 }
 
-fn is_semantic_definition_relation(edge: &GraphEdge) -> bool {
+fn is_semantic_definition_relation(edge: &GraphEdge, evidence: &[Evidence]) -> bool {
     is_definition_relation_kind(edge.kind.as_str())
         && (edge.phase == Phase::Semantic
-            || edge
-                .evidence
+            || evidence
                 .first()
                 .is_some_and(|evidence| evidence.kind == EvidenceKind::Semantic))
 }
@@ -1778,7 +1997,10 @@ fn validate_source_fallback_site(
     site: &DependencySite,
 ) -> Result<(), ProtocolError> {
     validate_primary_source_evidence(
-        &format!("source fallback dependency site {}", site.id),
+        Owner {
+            prefix: "source fallback dependency site",
+            id: &site.id,
+        },
         &site.evidence,
     )?;
     if site.kind == "type_use" && site.precision != Precision::Heuristic {
@@ -1811,6 +2033,7 @@ fn validate_source_fallback_site(
 fn validate_source_fallback_edge(
     site: &DependencySite,
     edge: &GraphEdge,
+    edge_evidence: &[Evidence],
     expected_kind: &str,
 ) -> Result<(), ProtocolError> {
     if edge.kind != expected_kind {
@@ -1826,12 +2049,18 @@ fn validate_source_fallback_edge(
         ));
     }
     let site_primary = validate_primary_source_evidence(
-        &format!("source fallback dependency site {}", site.id),
+        Owner {
+            prefix: "source fallback dependency site",
+            id: &site.id,
+        },
         &site.evidence,
     )?;
     let edge_primary = validate_primary_source_evidence(
-        &format!("source fallback edge {}", edge.id),
-        &edge.evidence,
+        Owner {
+            prefix: "source fallback edge",
+            id: &edge.id,
+        },
+        edge_evidence,
     )?;
     if primary_evidence_anchor(site_primary) != primary_evidence_anchor(edge_primary) {
         return invariant(format!(
@@ -1839,7 +2068,7 @@ fn validate_source_fallback_edge(
             edge.id, site.id
         ));
     }
-    if edge.condition.canonicalized() != site.condition.canonicalized() {
+    if !conditions_equivalent(&edge.condition, &site.condition) {
         return invariant(format!(
             "source fallback edge {} condition does not match dependency site {}",
             edge.id, site.id
@@ -1955,16 +2184,6 @@ fn is_web_semantic_dependency_site(site: &DependencySite, source: &GraphNode) ->
             ))
 }
 
-fn is_graph_event(event: &ProtocolEvent) -> bool {
-    matches!(
-        event,
-        ProtocolEvent::NodeUpsert(_)
-            | ProtocolEvent::EdgeUpsert(_)
-            | ProtocolEvent::DependencySite(_)
-            | ProtocolEvent::Diagnostic(_)
-    )
-}
-
 fn is_payload_event(event: &ProtocolEvent) -> bool {
     matches!(
         event,
@@ -2022,8 +2241,9 @@ fn validate_node(node: &GraphNode) -> Result<(), ProtocolError> {
                     node.id
                 ))
             })?;
-        let expected_id = stable_id_from_value(&node.kind, identity);
-        if node.id != expected_id {
+        let digest = canonical_json_sha256(identity);
+        if !matches_stable_id(&node.id, &node.kind, &digest) {
+            let expected_id = format_stable_id(&node.kind, &digest);
             return invariant(format!(
                 "build-generated node {} does not match its stable identity; expected {}",
                 node.id, expected_id
@@ -2064,7 +2284,13 @@ fn validate_node(node: &GraphNode) -> Result<(), ProtocolError> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         validate_canonical_relative_path(
-            &format!("build-generated node {} logical artifact", node.id),
+            SuffixedOwner {
+                owner: Owner {
+                    prefix: "build-generated node",
+                    id: &node.id,
+                },
+                suffix: "logical artifact",
+            },
             path,
         )?;
     }
@@ -2072,6 +2298,13 @@ fn validate_node(node: &GraphNode) -> Result<(), ProtocolError> {
 }
 
 fn validate_edge(edge: &GraphEdge) -> Result<(), ProtocolError> {
+    validate_edge_with_evidence(edge, &edge.evidence)
+}
+
+fn validate_edge_with_evidence(
+    edge: &GraphEdge,
+    evidence: &[Evidence],
+) -> Result<(), ProtocolError> {
     require_non_empty("edge.id", &edge.id)?;
     require_non_empty("edge.source", &edge.source)?;
     require_non_empty("edge.target", &edge.target)?;
@@ -2083,10 +2316,9 @@ fn validate_edge(edge: &GraphEdge) -> Result<(), ProtocolError> {
     validate_condition(&edge.condition)?;
     validate_dependency_evidence(
         "edge",
-        &edge.evidence,
+        evidence,
         matches!(edge.phase, Phase::Source | Phase::Semantic)
-            && !edge
-                .evidence
+            && !evidence
                 .first()
                 .is_some_and(is_cross_language_artifact_evidence),
     )?;
@@ -2098,15 +2330,14 @@ fn validate_edge(edge: &GraphEdge) -> Result<(), ProtocolError> {
             ));
         }
         build_provenance(
-            &format!("build edge {}", edge.id),
+            Owner {
+                prefix: "build edge",
+                id: &edge.id,
+            },
             &edge.profile_id,
-            &edge.evidence,
+            evidence,
         )?;
-    } else if edge
-        .evidence
-        .first()
-        .is_some_and(is_observed_build_evidence)
-    {
+    } else if evidence.first().is_some_and(is_observed_build_evidence) {
         return invariant(format!(
             "edge {} with primary build evidence must use phase=build",
             edge.id
@@ -2187,7 +2418,7 @@ impl BuildProvenance<'_> {
 }
 
 fn build_provenance<'a>(
-    owner: &str,
+    owner: impl fmt::Display + Copy,
     profile_id: &str,
     evidence: &'a [Evidence],
 ) -> Result<BuildProvenance<'a>, ProtocolError> {
@@ -2252,7 +2483,10 @@ fn build_provenance<'a>(
     if !has_complete_span(primary) {
         let logical_path = required("logical_artifact_path")?;
         validate_canonical_relative_path(
-            &format!("{owner} properties.logical_artifact_path"),
+            SuffixedOwner {
+                owner,
+                suffix: "properties.logical_artifact_path",
+            },
             logical_path,
         )?;
         if !is_sha256_hex(required("artifact_digest")?) {
@@ -2315,6 +2549,13 @@ pub fn build_site_stable_id(site: &DependencySite) -> Result<String, ProtocolErr
 /// Computes the stable ID for an observed build edge. Its phase is included so
 /// a matching source/semantic relationship remains a separate evidence layer.
 pub fn build_edge_stable_id(edge: &GraphEdge) -> Result<String, ProtocolError> {
+    build_edge_stable_id_with_evidence(edge, &edge.evidence)
+}
+
+fn build_edge_stable_id_with_evidence(
+    edge: &GraphEdge,
+    evidence: &[Evidence],
+) -> Result<String, ProtocolError> {
     if edge.phase != Phase::Build {
         return invariant("build edge stable ID requires phase=build".into());
     }
@@ -2327,8 +2568,7 @@ pub fn build_edge_stable_id(edge: &GraphEdge) -> Result<String, ProtocolError> {
         "target": edge.target,
         "phase": "build",
     });
-    if let Some(contract_version) = edge
-        .evidence
+    if let Some(contract_version) = evidence
         .first()
         .and_then(|evidence| evidence.properties.get("contract_version"))
     {
@@ -2345,10 +2585,10 @@ fn is_sha256_hex(value: &str) -> bool {
 }
 
 fn reject_secret_like_properties(
-    owner: &str,
+    owner: impl fmt::Display + Copy,
     properties: &crate::Properties,
 ) -> Result<(), ProtocolError> {
-    fn visit(owner: &str, value: &Value) -> Result<(), ProtocolError> {
+    fn visit(owner: impl fmt::Display + Copy, value: &Value) -> Result<(), ProtocolError> {
         match value {
             Value::Object(object) => {
                 for (key, value) in object {
@@ -2422,24 +2662,38 @@ fn validate_semantic_node(node: &GraphNode) -> Result<(), ProtocolError> {
             node.kind, node.id
         ));
     }
-    let mut mirrored = vec![
-        ("package_locator", package_locator),
-        (kind_property, semantic_kind),
-    ];
     if matches!(node.kind.as_str(), "symbol" | "type") {
-        mirrored.insert(0, ("language", required_node_property(node, "language")?));
+        let language = required_node_property(node, "language")?;
+        for (field, expected) in [
+            ("language", language),
+            ("package_locator", package_locator),
+            (kind_property, semantic_kind),
+        ] {
+            let found = required_identity_string(identity, field, &node.id)?;
+            if found != expected {
+                return invariant(format!(
+                    "{} node {} property {field}={expected:?} disagrees with canonical_identity value {found:?}",
+                    node.kind, node.id
+                ));
+            }
+        }
     } else {
-        mirrored.insert(0, ("framework", required_node_property(node, "framework")?));
-        mirrored.push(("environment", required_node_property(node, "environment")?));
+        let framework = required_node_property(node, "framework")?;
+        let environment = required_node_property(node, "environment")?;
         required_node_property(node, "profile_id")?;
-    }
-    for (field, expected) in mirrored {
-        let found = required_identity_string(identity, field, &node.id)?;
-        if found != expected {
-            return invariant(format!(
-                "{} node {} property {field}={expected:?} disagrees with canonical_identity value {found:?}",
-                node.kind, node.id
-            ));
+        for (field, expected) in [
+            ("framework", framework),
+            ("package_locator", package_locator),
+            (kind_property, semantic_kind),
+            ("environment", environment),
+        ] {
+            let found = required_identity_string(identity, field, &node.id)?;
+            if found != expected {
+                return invariant(format!(
+                    "{} node {} property {field}={expected:?} disagrees with canonical_identity value {found:?}",
+                    node.kind, node.id
+                ));
+            }
         }
     }
 
@@ -2471,8 +2725,9 @@ fn validate_semantic_node(node: &GraphNode) -> Result<(), ProtocolError> {
         _ => unreachable!("semantic node kind matched above"),
     }
 
-    let expected_id = stable_id_from_value(&node.kind, identity);
-    if node.id != expected_id {
+    let digest = canonical_json_sha256(identity);
+    if !matches_stable_id(&node.id, &node.kind, &digest) {
+        let expected_id = format_stable_id(&node.kind, &digest);
         return invariant(format!(
             "{} node {} does not match its canonical identity; expected {}",
             node.kind, node.id, expected_id
@@ -2610,17 +2865,122 @@ fn validate_identity_span(span: &Value, node_id: &str) -> Result<(), ProtocolErr
     Ok(())
 }
 
+fn semantic_edge_id_digest(kind: &str, site_id: &str, target: &str) -> [u8; 32] {
+    // Keys are in strictly sorted ASCII order: kind < site_id < target.
+    let mut writer = Sha256Writer::new();
+    writer
+        .write_all(b"{\"kind\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, kind).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"site_id\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, site_id).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"target\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, target).expect("hashing cannot fail");
+    writer.write_all(b"}").expect("hashing cannot fail");
+    writer.finish()
+}
+
+fn semantic_definition_relation_id_digest(
+    condition: &Condition,
+    kind: &str,
+    path: &str,
+    logical_profile_id: &str,
+    source: &str,
+    span: SourceSpan,
+    target: &str,
+) -> [u8; 32] {
+    // Keys are in strictly sorted ASCII order:
+    // condition < kind < path < profile_id < source < span < target,
+    // and inside span: end_column < end_line < start_column < start_line.
+    let mut writer = Sha256Writer::new();
+    writer
+        .write_all(b"{\"condition\":")
+        .expect("hashing cannot fail");
+    write_canonical_condition(condition, &mut writer).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"kind\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, kind).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"path\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, path).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"profile_id\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, logical_profile_id).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"source\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, source).expect("hashing cannot fail");
+    write!(
+        writer,
+        ",\"span\":{{\"end_column\":{},\"end_line\":{},\"start_column\":{},\"start_line\":{}}},\"target\":",
+        span.end_column, span.end_line, span.start_column, span.start_line
+    )
+    .expect("hashing cannot fail");
+    write_json_str(&mut writer, target).expect("hashing cannot fail");
+    writer.write_all(b"}").expect("hashing cannot fail");
+    writer.finish()
+}
+
+fn semantic_site_id_digest(
+    condition: &Condition,
+    kind: &str,
+    path: &str,
+    logical_profile_id: &str,
+    source: &str,
+    span: SourceSpan,
+) -> [u8; 32] {
+    // Keys are in strictly sorted ASCII order:
+    // condition < kind < path < profile_id < source < span,
+    // and inside span: end_column < end_line < start_column < start_line.
+    let mut writer = Sha256Writer::new();
+    writer
+        .write_all(b"{\"condition\":")
+        .expect("hashing cannot fail");
+    write_canonical_condition(condition, &mut writer).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"kind\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, kind).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"path\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, path).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"profile_id\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, logical_profile_id).expect("hashing cannot fail");
+    writer
+        .write_all(b",\"source\":")
+        .expect("hashing cannot fail");
+    write_json_str(&mut writer, source).expect("hashing cannot fail");
+    write!(
+        writer,
+        ",\"span\":{{\"end_column\":{},\"end_line\":{},\"start_column\":{},\"start_line\":{}}}}}",
+        span.end_column, span.end_line, span.start_column, span.start_line
+    )
+    .expect("hashing cannot fail");
+    writer.finish()
+}
+
 fn validate_semantic_edge(
     edge: &GraphEdge,
+    evidence: &[Evidence],
     linked_to_strict_site: bool,
     logical_profile_id: &str,
 ) -> Result<(), ProtocolError> {
-    if is_semantic_definition_relation(edge) {
-        return validate_semantic_definition_relation(edge, logical_profile_id);
+    if is_semantic_definition_relation(edge, evidence) {
+        return validate_semantic_definition_relation(edge, evidence, logical_profile_id);
     }
     if !is_common_semantic_edge_kind(edge.kind.as_str())
         && !linked_to_strict_site
-        && !is_framework_semantic_edge(edge)
+        && !is_framework_semantic_edge(edge, evidence)
     {
         return Ok(());
     }
@@ -2636,13 +2996,12 @@ fn validate_semantic_edge(
             edge.id, edge.kind
         ))
     })?;
-    let primary =
-        validate_primary_semantic_evidence(&format!("semantic edge {}", edge.id), &edge.evidence)?;
-    validate_semantic_resolution(
-        &format!("semantic edge {}", edge.id),
-        edge.resolution_status,
-        edge.precision,
-    )?;
+    let owner = Owner {
+        prefix: "semantic edge",
+        id: &edge.id,
+    };
+    let primary = validate_primary_semantic_evidence(owner, evidence)?;
+    validate_semantic_resolution(owner, edge.resolution_status, edge.precision)?;
     match edge.kind.as_str() {
         "calls" if edge.resolution_status == ResolutionStatus::Candidates => {
             return invariant(format!(
@@ -2666,19 +3025,19 @@ fn validate_semantic_edge(
             ));
         }
         "may_call" => {
-            validate_candidate_algorithm(&format!("may_call edge {}", edge.id), primary)?;
+            validate_candidate_algorithm(
+                Owner {
+                    prefix: "may_call edge",
+                    id: &edge.id,
+                },
+                primary,
+            )?;
         }
         _ => {}
     }
-    let expected_id = stable_id_from_value(
-        "edge",
-        &json!({
-            "kind": edge.kind,
-            "site_id": site_id,
-            "target": edge.target,
-        }),
-    );
-    if edge.id != expected_id {
+    let digest = semantic_edge_id_digest(&edge.kind, site_id, &edge.target);
+    if !matches_stable_id(&edge.id, "edge", &digest) {
+        let expected_id = format_stable_id("edge", &digest);
         return invariant(format!(
             "semantic edge {} does not match its canonical identity; expected {}",
             edge.id, expected_id
@@ -2689,6 +3048,7 @@ fn validate_semantic_edge(
 
 fn validate_semantic_definition_relation(
     edge: &GraphEdge,
+    evidence: &[Evidence],
     logical_profile_id: &str,
 ) -> Result<(), ProtocolError> {
     if edge.phase != Phase::Semantic {
@@ -2710,27 +3070,33 @@ fn validate_semantic_definition_relation(
         ));
     }
     let primary = validate_primary_semantic_evidence(
-        &format!("semantic definition relation {}", edge.id),
-        &edge.evidence,
+        Owner {
+            prefix: "semantic definition relation",
+            id: &edge.id,
+        },
+        evidence,
     )?;
-    let expected_id = stable_id_from_value(
-        "edge",
-        &json!({
-            "condition": edge.condition.canonicalized(),
-            "kind": edge.kind,
-            "path": primary.path.as_deref().expect("complete semantic evidence path"),
-            "profile_id": logical_profile_id,
-            "source": edge.source,
-            "span": {
-                "end_column": primary.end_column.expect("complete semantic evidence span"),
-                "end_line": primary.end_line.expect("complete semantic evidence span"),
-                "start_column": primary.start_column.expect("complete semantic evidence span"),
-                "start_line": primary.start_line.expect("complete semantic evidence span"),
-            },
-            "target": edge.target,
-        }),
+    let digest = semantic_definition_relation_id_digest(
+        &edge.condition,
+        &edge.kind,
+        primary
+            .path
+            .as_deref()
+            .expect("complete semantic evidence path"),
+        logical_profile_id,
+        &edge.source,
+        SourceSpan {
+            start_line: primary.start_line.expect("complete semantic evidence span"),
+            start_column: primary
+                .start_column
+                .expect("complete semantic evidence span"),
+            end_line: primary.end_line.expect("complete semantic evidence span"),
+            end_column: primary.end_column.expect("complete semantic evidence span"),
+        },
+        &edge.target,
     );
-    if edge.id != expected_id {
+    if !matches_stable_id(&edge.id, "edge", &digest) {
+        let expected_id = format_stable_id("edge", &digest);
         return invariant(format!(
             "semantic definition relation {} does not match its canonical identity; expected {}",
             edge.id, expected_id
@@ -2750,21 +3116,27 @@ fn validate_semantic_site(
     if site.specifier.is_empty() && !matches!(site.kind.as_str(), "web_import" | "web_reexport") {
         return invariant("semantic dependency_site.specifier must not be empty".into());
     }
-    let primary = validate_primary_semantic_evidence(
-        &format!("semantic dependency site {}", site.id),
-        &site.evidence,
-    )?;
-    validate_semantic_resolution(
-        &format!("semantic dependency site {}", site.id),
-        site.resolution_status,
-        site.precision,
-    )?;
+    let owner = Owner {
+        prefix: "semantic dependency site",
+        id: &site.id,
+    };
+    let primary = validate_primary_semantic_evidence(owner, &site.evidence)?;
+    validate_semantic_resolution(owner, site.resolution_status, site.precision)?;
     if site.kind == "call" && site.resolution_status == ResolutionStatus::Candidates {
-        validate_candidate_algorithm(&format!("candidate call site {}", site.id), primary)?;
+        validate_candidate_algorithm(
+            Owner {
+                prefix: "candidate call site",
+                id: &site.id,
+            },
+            primary,
+        )?;
     }
     if is_framework_semantic_site_kind(&site.kind) {
         validate_framework_semantic_evidence(
-            &format!("framework semantic dependency site {}", site.id),
+            Owner {
+                prefix: "framework semantic dependency site",
+                id: &site.id,
+            },
             &site.profile_id,
             &site.evidence,
         )?;
@@ -2782,7 +3154,10 @@ fn validate_semantic_site(
                 ));
             }
             validate_candidate_algorithm(
-                &format!("candidate framework dependency site {}", site.id),
+                Owner {
+                    prefix: "candidate framework dependency site",
+                    id: &site.id,
+                },
                 primary,
             )?;
         }
@@ -2831,23 +3206,21 @@ fn validate_semantic_site(
         .path
         .as_deref()
         .expect("primary semantic evidence has a complete span");
-    let expected_id = stable_id_from_value(
-        "site",
-        &json!({
-            "condition": site.condition.canonicalized(),
-            "kind": site.kind,
-            "path": path,
-            "profile_id": logical_profile_id,
-            "source": site.source,
-            "span": {
-                "end_column": primary.end_column.expect("complete span"),
-                "end_line": primary.end_line.expect("complete span"),
-                "start_column": primary.start_column.expect("complete span"),
-                "start_line": primary.start_line.expect("complete span"),
-            }
-        }),
+    let digest = semantic_site_id_digest(
+        &site.condition,
+        &site.kind,
+        path,
+        logical_profile_id,
+        &site.source,
+        SourceSpan {
+            start_line: primary.start_line.expect("complete span"),
+            start_column: primary.start_column.expect("complete span"),
+            end_line: primary.end_line.expect("complete span"),
+            end_column: primary.end_column.expect("complete span"),
+        },
     );
-    if site.id != expected_id {
+    if !matches_stable_id(&site.id, "site", &digest) {
+        let expected_id = format_stable_id("site", &digest);
         return invariant(format!(
             "semantic dependency site {} does not match its canonical identity; expected {}",
             site.id, expected_id
@@ -2872,7 +3245,7 @@ fn framework_site_allows_candidates(kind: &str) -> bool {
 }
 
 fn validate_framework_semantic_evidence(
-    owner: &str,
+    owner: impl fmt::Display + Copy,
     profile_id: &str,
     evidence: &[Evidence],
 ) -> Result<(), ProtocolError> {
@@ -3180,6 +3553,7 @@ fn validate_framework_edge_contract(
     nodes: &BTreeMap<String, GraphNode>,
     site: &DependencySite,
     edge: &GraphEdge,
+    edge_evidence: &[Evidence],
 ) -> Result<(), ProtocolError> {
     let environment = edge
         .environment
@@ -3197,7 +3571,7 @@ fn validate_framework_edge_contract(
             edge.id
         ));
     }
-    if edge.evidence != site.evidence {
+    if edge_evidence != site.evidence.as_slice() {
         return invariant(format!(
             "framework semantic edge {} evidence must match dependency site {}",
             edge.id, site.id
@@ -3216,11 +3590,14 @@ fn validate_framework_edge_contract(
         }
     }
     validate_framework_semantic_evidence(
-        &format!("framework semantic edge {}", edge.id),
+        Owner {
+            prefix: "framework semantic edge",
+            id: &edge.id,
+        },
         &edge.profile_id,
-        &edge.evidence,
+        edge_evidence,
     )?;
-    let framework = edge.evidence[0]
+    let framework = edge_evidence[0]
         .properties
         .get("framework")
         .and_then(Value::as_str)
@@ -3261,10 +3638,10 @@ fn validate_framework_edge_contract(
     Ok(())
 }
 
-fn validate_primary_semantic_evidence<'a>(
-    owner: &str,
-    evidence: &'a [Evidence],
-) -> Result<&'a Evidence, ProtocolError> {
+fn validate_primary_semantic_evidence(
+    owner: impl fmt::Display + Copy,
+    evidence: &[Evidence],
+) -> Result<&Evidence, ProtocolError> {
     let primary = evidence.first().ok_or_else(|| {
         ProtocolError::Invariant(format!("{owner} must include primary semantic evidence"))
     })?;
@@ -3274,32 +3651,39 @@ fn validate_primary_semantic_evidence<'a>(
         ));
     }
     validate_canonical_relative_path(
-        &format!("{owner} primary evidence path"),
+        SuffixedOwner {
+            owner,
+            suffix: "primary evidence path",
+        },
         primary
             .path
             .as_deref()
             .expect("complete span includes path"),
     )?;
 
-    let supporting_keys: Vec<_> = evidence[1..]
-        .iter()
-        .map(|item| {
+    if evidence.len() > 2 {
+        let mut previous = Vec::new();
+        let mut current = Vec::new();
+        for (index, item) in evidence[1..].iter().enumerate() {
+            current.clear();
             let value = serde_json::to_value(item).expect("Evidence is always serializable");
-            canonical_json(&value)
-        })
-        .collect();
-    if supporting_keys.windows(2).any(|pair| pair[0] > pair[1]) {
-        return invariant(format!(
-            "{owner} supporting evidence must be in canonical JSON order"
-        ));
+            write_canonical_json(&value, &mut current)
+                .expect("writing canonical JSON to Vec cannot fail");
+            if index > 0 && previous > current {
+                return invariant(format!(
+                    "{owner} supporting evidence must be in canonical JSON order"
+                ));
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
     }
     Ok(primary)
 }
 
-fn validate_primary_source_evidence<'a>(
-    owner: &str,
-    evidence: &'a [Evidence],
-) -> Result<&'a Evidence, ProtocolError> {
+fn validate_primary_source_evidence(
+    owner: impl fmt::Display + Copy,
+    evidence: &[Evidence],
+) -> Result<&Evidence, ProtocolError> {
     let primary = evidence.first().ok_or_else(|| {
         ProtocolError::Invariant(format!("{owner} must include primary source evidence"))
     })?;
@@ -3309,7 +3693,10 @@ fn validate_primary_source_evidence<'a>(
         ));
     }
     validate_canonical_relative_path(
-        &format!("{owner} primary evidence path"),
+        SuffixedOwner {
+            owner,
+            suffix: "primary evidence path",
+        },
         primary
             .path
             .as_deref()
@@ -3318,7 +3705,10 @@ fn validate_primary_source_evidence<'a>(
     Ok(primary)
 }
 
-fn validate_candidate_algorithm(owner: &str, primary: &Evidence) -> Result<(), ProtocolError> {
+fn validate_candidate_algorithm(
+    owner: impl fmt::Display,
+    primary: &Evidence,
+) -> Result<(), ProtocolError> {
     if primary
         .properties
         .get("algorithm")
@@ -3333,7 +3723,7 @@ fn validate_candidate_algorithm(owner: &str, primary: &Evidence) -> Result<(), P
 }
 
 fn validate_semantic_resolution(
-    owner: &str,
+    owner: impl fmt::Display,
     status: ResolutionStatus,
     precision: Precision,
 ) -> Result<(), ProtocolError> {
@@ -3351,7 +3741,10 @@ fn validate_semantic_resolution(
     Ok(())
 }
 
-fn validate_canonical_relative_path(owner: &str, path: &str) -> Result<(), ProtocolError> {
+fn validate_canonical_relative_path(
+    owner: impl fmt::Display,
+    path: &str,
+) -> Result<(), ProtocolError> {
     let has_drive_prefix = path.as_bytes().get(1) == Some(&b':');
     if path.is_empty()
         || path.starts_with('/')
@@ -3463,8 +3856,10 @@ fn validate_span(
     end_line: Option<u32>,
     end_column: Option<u32>,
 ) -> Result<(), ProtocolError> {
-    if let Some(path) = path {
-        require_non_empty(&format!("{owner}.path"), path)?;
+    if let Some(path) = path
+        && path.is_empty()
+    {
+        return invariant(format!("{owner}.path must not be empty"));
     }
     let coordinates = [start_line, start_column, end_line, end_column];
     if coordinates.iter().all(Option::is_none) {
@@ -3530,16 +3925,49 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+fn is_trivially_canonical_condition(condition: &Condition) -> bool {
+    match condition {
+        Condition::All { conditions } | Condition::Any { conditions } => conditions.is_empty(),
+        Condition::Eq { .. } | Condition::Defined { .. } => true,
+        Condition::Not { .. } | Condition::In { .. } => false,
+    }
+}
+
+fn conditions_equivalent(left: &Condition, right: &Condition) -> bool {
+    left == right || left.canonicalized() == right.canonicalized()
+}
+
 fn normalize_conditions(event: &mut ProtocolEvent) {
     match event {
-        ProtocolEvent::EdgeUpsert(event) => {
+        ProtocolEvent::EdgeUpsert(event)
+            if !is_trivially_canonical_condition(&event.edge.condition) =>
+        {
             event.edge.condition = event.edge.condition.canonicalized();
         }
-        ProtocolEvent::DependencySite(event) => {
+        ProtocolEvent::DependencySite(event)
+            if !is_trivially_canonical_condition(&event.site.condition) =>
+        {
             event.site.condition = event.site.condition.canonicalized();
         }
         _ => {}
     }
+}
+
+fn check_upsert_conflict<T: PartialEq>(
+    collection: &BTreeMap<String, T>,
+    id: &str,
+    value: &T,
+    entity: &'static str,
+) -> Result<(), ProtocolError> {
+    if let Some(existing) = collection.get(id)
+        && existing != value
+    {
+        return Err(ProtocolError::ConflictingUpsert {
+            entity,
+            id: id.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn insert_upsert<T: PartialEq>(
@@ -4311,4 +4739,680 @@ fn validate_site_counts<'a>(
 
 fn invariant<T>(message: String) -> Result<T, ProtocolError> {
     Err(ProtocolError::Invariant(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EdgeEvidence, ProtocolError, ProtocolValidator, SOURCE_BATCH_CONTRACT_VERSION, SourceSpan,
+        semantic_definition_relation_id_digest, semantic_edge_id_digest, semantic_site_id_digest,
+        validate_semantic_maps,
+    };
+    use crate::{
+        CommonFields, Condition, DependencySite, Evidence, EvidenceKind, GraphEdge, GraphNode,
+        NodeUpsert, PROTOCOL_VERSION, Phase, Precision, Profile, ProtocolEvent, ResolutionStatus,
+        ScanStarted, stable_id::format_stable_id, stable_id_from_value,
+    };
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    fn common(seq: u64) -> CommonFields {
+        CommonFields {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            scan_id: "scan-unit".to_owned(),
+            adapter: "unit".to_owned(),
+            adapter_version: "0.1.0".to_owned(),
+            seq,
+        }
+    }
+
+    fn span_evidence(kind: EvidenceKind, path: &str) -> Evidence {
+        Evidence {
+            kind,
+            extractor: "test-extractor".to_owned(),
+            extractor_version: "0.1.0".to_owned(),
+            path: Some(path.to_owned()),
+            start_line: Some(1),
+            start_column: Some(1),
+            end_line: Some(1),
+            end_column: Some(10),
+            detail: None,
+            properties: BTreeMap::new(),
+        }
+    }
+
+    fn malformed_source_batch_profile(id: &str, missing_field: Option<&str>) -> Profile {
+        let mut properties = BTreeMap::new();
+        properties.insert(
+            "analysis_unit_contract".to_owned(),
+            Value::String(SOURCE_BATCH_CONTRACT_VERSION.to_owned()),
+        );
+        if missing_field != Some("analysis_base_profile_id") {
+            properties.insert(
+                "analysis_base_profile_id".to_owned(),
+                Value::String("web:default".to_owned()),
+            );
+        }
+        if missing_field != Some("analysis_unit_id") {
+            properties.insert(
+                "analysis_unit_id".to_owned(),
+                Value::String(format!("unit-{id}")),
+            );
+        }
+        if missing_field != Some("analysis_stage") {
+            properties.insert(
+                "analysis_stage".to_owned(),
+                Value::String("semantic".to_owned()),
+            );
+        }
+        if missing_field != Some("analysis_logical_profile_id") {
+            properties.insert(
+                "analysis_logical_profile_id".to_owned(),
+                Value::String("profile:sha256:0000".to_owned()),
+            );
+        }
+        Profile {
+            id: id.to_owned(),
+            language: "typescript".to_owned(),
+            toolchain: None,
+            command: None,
+            target: None,
+            features: Vec::new(),
+            environment: BTreeMap::new(),
+            source_revision: None,
+            properties,
+        }
+    }
+
+    #[test]
+    fn streaming_semantic_id_digests_match_value_stable_ids() {
+        let conditions = [
+            Condition::default(),
+            Condition::Eq {
+                key: "environment".to_owned(),
+                value: json!("client"),
+            },
+            Condition::All {
+                conditions: vec![
+                    Condition::Eq {
+                        key: "z".to_owned(),
+                        value: json!("2"),
+                    },
+                    Condition::In {
+                        key: "os".to_owned(),
+                        values: vec![json!("windows"), json!("linux"), json!("linux")],
+                    },
+                ],
+            },
+        ];
+
+        let span = SourceSpan {
+            start_line: 12,
+            start_column: 4,
+            end_line: 15,
+            end_column: 28,
+        };
+        let path = "src/日本語/file\"name\\a.ts";
+        let profile = "profile:sha256:abcd";
+        let source = "symbol:sha256:1111";
+        let target = "symbol:sha256:2222";
+        let site_id = "site:sha256:3333";
+
+        let edge_digest = semantic_edge_id_digest("calls", site_id, target);
+        let expected_edge = stable_id_from_value(
+            "edge",
+            &json!({
+                "kind": "calls",
+                "site_id": site_id,
+                "target": target,
+            }),
+        );
+        assert_eq!(format_stable_id("edge", &edge_digest), expected_edge);
+
+        for condition in &conditions {
+            let rel_digest = semantic_definition_relation_id_digest(
+                condition, "declares", path, profile, source, span, target,
+            );
+            let expected_rel = stable_id_from_value(
+                "edge",
+                &json!({
+                    "condition": condition.canonicalized(),
+                    "kind": "declares",
+                    "path": path,
+                    "profile_id": profile,
+                    "source": source,
+                    "span": {
+                        "end_column": span.end_column,
+                        "end_line": span.end_line,
+                        "start_column": span.start_column,
+                        "start_line": span.start_line,
+                    },
+                    "target": target,
+                }),
+            );
+            assert_eq!(format_stable_id("edge", &rel_digest), expected_rel);
+
+            let site_digest =
+                semantic_site_id_digest(condition, "call", path, profile, source, span);
+            let expected_site = stable_id_from_value(
+                "site",
+                &json!({
+                    "condition": condition.canonicalized(),
+                    "kind": "call",
+                    "path": path,
+                    "profile_id": profile,
+                    "source": source,
+                    "span": {
+                        "end_column": span.end_column,
+                        "end_line": span.end_line,
+                        "start_column": span.start_column,
+                        "start_line": span.start_line,
+                    }
+                }),
+            );
+            assert_eq!(format_stable_id("site", &site_digest), expected_site);
+        }
+    }
+
+    #[test]
+    fn validator_caches_canonical_root_and_validated_paths_while_rejecting_escapes() {
+        let root = tempfile::tempdir().expect("tempdir must succeed");
+        let outside = tempfile::tempdir().expect("tempdir must succeed");
+        std::fs::create_dir_all(root.path().join("src")).expect("create src dir");
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn a() {}\n").expect("write lib.rs");
+
+        let mut validator = ProtocolValidator::new();
+        validator
+            .push(ProtocolEvent::ScanStarted(ScanStarted {
+                common: common(1),
+                root: root.path().to_string_lossy().into_owned(),
+                project_code_executed: false,
+                safe_mode: true,
+            }))
+            .expect("scan_started must validate");
+
+        let expected_canonical_root = root.path().canonicalize().expect("root canonicalizes");
+        assert_eq!(
+            validator.canonical_root.as_deref(),
+            Some(expected_canonical_root.as_path())
+        );
+        assert!(validator.validated_paths.is_empty());
+
+        validator
+            .validate_path("src/lib.rs")
+            .expect("in-root relative path must validate");
+        assert_eq!(validator.validated_paths.len(), 1);
+        assert!(validator.validated_paths.contains("src/lib.rs"));
+
+        // Repeated validation hits the per-stream memoized set without growing it.
+        validator
+            .validate_path("src/lib.rs")
+            .expect("memoized path must validate");
+        assert_eq!(validator.validated_paths.len(), 1);
+
+        // Lexical parent traversal is rejected and never cached.
+        let err = validator
+            .validate_path("../outside.rs")
+            .expect_err("parent traversal must fail");
+        let ProtocolError::UnsafePath { path, .. } = err else {
+            panic!("expected UnsafePath for parent traversal, got {err:?}");
+        };
+        assert_eq!(path, "../outside.rs");
+        assert!(!validator.validated_paths.contains("../outside.rs"));
+
+        // Absolute path outside root is rejected and never cached.
+        let outside_abs = outside
+            .path()
+            .join("secret.rs")
+            .to_string_lossy()
+            .into_owned();
+        let err = validator
+            .validate_path(&outside_abs)
+            .expect_err("absolute outside path must fail");
+        let ProtocolError::UnsafePath { path, .. } = err else {
+            panic!("expected UnsafePath for outside absolute path, got {err:?}");
+        };
+        assert_eq!(path, outside_abs);
+        assert!(!validator.validated_paths.contains(&outside_abs));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            symlink(outside.path(), root.path().join("escape_dir")).expect("create escape symlink");
+            symlink(
+                root.path().join("src/lib.rs"),
+                root.path().join("src/in_root_link.rs"),
+            )
+            .expect("create in-root symlink");
+
+            let err = validator
+                .validate_path("escape_dir/missing.rs")
+                .expect_err("escaping symlink must fail");
+            let ProtocolError::UnsafePath {
+                path,
+                root: err_root,
+            } = err
+            else {
+                panic!("expected UnsafePath for escaping symlink, got {err:?}");
+            };
+            assert_eq!(path, "escape_dir/missing.rs");
+            assert_eq!(err_root, expected_canonical_root.display().to_string());
+            assert!(!validator.validated_paths.contains("escape_dir/missing.rs"));
+
+            validator
+                .validate_path("src/in_root_link.rs")
+                .expect("in-root symlink must validate");
+            assert!(validator.validated_paths.contains("src/in_root_link.rs"));
+            assert_eq!(validator.validated_paths.len(), 2);
+        }
+    }
+
+    #[test]
+    fn lazy_semantic_profile_id_memoization_preserves_first_encounter_error_order() {
+        let mut profiles = BTreeMap::new();
+        // Profile "p-unused" is malformed but referenced by no edge or site.
+        profiles.insert(
+            "p-unused".to_owned(),
+            malformed_source_batch_profile("p-unused", Some("analysis_base_profile_id")),
+        );
+        // Profile "p-a" is missing analysis_unit_id.
+        profiles.insert(
+            "p-a".to_owned(),
+            malformed_source_batch_profile("p-a", Some("analysis_unit_id")),
+        );
+        // Profile "p-b" is missing analysis_stage.
+        profiles.insert(
+            "p-b".to_owned(),
+            malformed_source_batch_profile("p-b", Some("analysis_stage")),
+        );
+
+        let nodes = BTreeMap::new();
+        let sites = BTreeMap::new();
+
+        // With no edges/sites touching malformed profiles, lazy validation succeeds.
+        let empty_edges = BTreeMap::new();
+        validate_semantic_maps(
+            &profiles,
+            &nodes,
+            &empty_edges,
+            &sites,
+            EdgeEvidence::Required,
+            None,
+        )
+        .expect("unused malformed profile must not fail lazy validation");
+
+        // Edge "e1" uses "p-b" (missing analysis_stage) and edge "e2" uses "p-a"
+        // (missing analysis_unit_id). Because edges iterate in BTreeMap key order
+        // ("e1" before "e2"), "p-b" must fail first — even though "p-a" < "p-b"
+        // in the profiles map!
+        let mut edges = BTreeMap::new();
+        edges.insert(
+            "e1".to_owned(),
+            GraphEdge {
+                id: "e1".to_owned(),
+                source: "n1".to_owned(),
+                target: "n2".to_owned(),
+                kind: "imports".to_owned(),
+                site_id: None,
+                phase: Phase::Source,
+                environment: None,
+                profile_id: "p-b".to_owned(),
+                condition: Condition::default(),
+                resolution_status: ResolutionStatus::Resolved,
+                precision: Precision::Exact,
+                generated: false,
+                evidence: vec![span_evidence(EvidenceKind::Source, "src/a.ts")],
+            },
+        );
+        edges.insert(
+            "e2".to_owned(),
+            GraphEdge {
+                id: "e2".to_owned(),
+                source: "n1".to_owned(),
+                target: "n2".to_owned(),
+                kind: "imports".to_owned(),
+                site_id: None,
+                phase: Phase::Source,
+                environment: None,
+                profile_id: "p-a".to_owned(),
+                condition: Condition::default(),
+                resolution_status: ResolutionStatus::Resolved,
+                precision: Precision::Exact,
+                generated: false,
+                evidence: vec![span_evidence(EvidenceKind::Source, "src/b.ts")],
+            },
+        );
+
+        let error = validate_semantic_maps(
+            &profiles,
+            &nodes,
+            &edges,
+            &sites,
+            EdgeEvidence::Required,
+            None,
+        )
+        .expect_err("first encountered malformed profile must fail");
+        let ProtocolError::Invariant(message) = error else {
+            panic!("expected Invariant error, got {error:?}");
+        };
+        assert_eq!(message, "source-batch profile p-b omitted analysis_stage");
+
+        // A source-fallback edge linked to a source type_use site skips
+        // `semantic_identity_profile_id` and must NOT trigger "p-b" before "e2" hits "p-a".
+        let mut fallback_sites = BTreeMap::new();
+        fallback_sites.insert(
+            "s-fallback".to_owned(),
+            DependencySite {
+                id: "s-fallback".to_owned(),
+                source: "n1".to_owned(),
+                kind: "type_use".to_owned(),
+                specifier: "Foo".to_owned(),
+                resolution_status: ResolutionStatus::Unresolved,
+                target_ids: vec!["n-unknown".to_owned()],
+                profile_id: "p-b".to_owned(),
+                condition: Condition::default(),
+                precision: Precision::Heuristic,
+                reason: Some("fallback".to_owned()),
+                evidence: vec![span_evidence(EvidenceKind::Source, "src/a.ts")],
+            },
+        );
+        let fallback_edge = edges.get_mut("e1").expect("e1 exists");
+        fallback_edge.kind = "type_uses".to_owned();
+        fallback_edge.site_id = Some("s-fallback".to_owned());
+        fallback_edge.resolution_status = ResolutionStatus::Unresolved;
+        fallback_edge.precision = Precision::Heuristic;
+
+        let error = validate_semantic_maps(
+            &profiles,
+            &nodes,
+            &edges,
+            &fallback_sites,
+            EdgeEvidence::Required,
+            None,
+        )
+        .expect_err("e2 should encounter p-a before fallback site encounters p-b");
+        let ProtocolError::Invariant(message) = error else {
+            panic!("expected Invariant error, got {error:?}");
+        };
+        assert_eq!(message, "source-batch profile p-a omitted analysis_unit_id");
+    }
+
+    #[test]
+    fn without_graph_event_retention_moves_upserts_and_rejects_conflicts_before_observe() {
+        let mut validator = ProtocolValidator::new().without_graph_event_retention();
+        let mut observed_seqs = Vec::new();
+        validator
+            .push_observed(
+                ProtocolEvent::ScanStarted(ScanStarted {
+                    common: common(1),
+                    root: "/repo".to_owned(),
+                    project_code_executed: false,
+                    safe_mode: true,
+                }),
+                |event| observed_seqs.push(event.common().seq),
+            )
+            .expect("scan_started");
+
+        let node = GraphNode {
+            id: "file:1".to_owned(),
+            kind: "file".to_owned(),
+            locator: "src/lib.rs".to_owned(),
+            display_name: None,
+            properties: BTreeMap::new(),
+        };
+        validator
+            .push_observed(
+                ProtocolEvent::NodeUpsert(NodeUpsert {
+                    common: common(2),
+                    node: node.clone(),
+                }),
+                |event| observed_seqs.push(event.common().seq),
+            )
+            .expect("first node upsert");
+        // Identical duplicate upsert is accepted and observed.
+        validator
+            .push_observed(
+                ProtocolEvent::NodeUpsert(NodeUpsert {
+                    common: common(3),
+                    node: node.clone(),
+                }),
+                |event| observed_seqs.push(event.common().seq),
+            )
+            .expect("identical duplicate node upsert");
+
+        // Conflicting upsert is rejected and must NOT invoke observe.
+        let mut conflicting = node;
+        conflicting.locator = "src/other.rs".to_owned();
+        let error = validator
+            .push_observed(
+                ProtocolEvent::NodeUpsert(NodeUpsert {
+                    common: common(4),
+                    node: conflicting,
+                }),
+                |event| observed_seqs.push(event.common().seq),
+            )
+            .expect_err("conflicting node upsert must fail");
+        let ProtocolError::ConflictingUpsert { entity, id } = error else {
+            panic!("expected ConflictingUpsert, got {error:?}");
+        };
+        assert_eq!(entity, "node");
+        assert_eq!(id, "file:1");
+        assert_eq!(observed_seqs, vec![1, 2, 3]);
+        assert_eq!(validator.validated_events().len(), 1);
+        assert_eq!(
+            validator
+                .nodes
+                .get("file:1")
+                .expect("accepted node must be stored")
+                .locator,
+            "src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn site_edge_maps_handles_zero_single_multi_target_and_shared_evidence() {
+        use super::{EntityValidation, validate_site_edge_maps};
+
+        let mut nodes = BTreeMap::new();
+        for id in ["src", "t1", "t2", "t3"] {
+            nodes.insert(
+                id.to_owned(),
+                GraphNode {
+                    id: id.to_owned(),
+                    kind: "file".to_owned(),
+                    locator: format!("src/{id}.ts"),
+                    display_name: None,
+                    properties: BTreeMap::new(),
+                },
+            );
+        }
+
+        let make_site = |targets: Vec<&str>, status: ResolutionStatus, precision: Precision| {
+            let mut sites = BTreeMap::new();
+            sites.insert(
+                "s1".to_owned(),
+                DependencySite {
+                    id: "s1".to_owned(),
+                    source: "src".to_owned(),
+                    kind: "import".to_owned(),
+                    specifier: "./dep".to_owned(),
+                    resolution_status: status,
+                    target_ids: targets.into_iter().map(str::to_owned).collect(),
+                    profile_id: "p1".to_owned(),
+                    condition: Condition::default(),
+                    precision,
+                    reason: None,
+                    evidence: vec![span_evidence(EvidenceKind::Source, "src/src.ts")],
+                },
+            );
+            sites
+        };
+        let make_edge = |id: &str,
+                         target: &str,
+                         status: ResolutionStatus,
+                         precision: Precision,
+                         omit_evidence: bool| GraphEdge {
+            id: id.to_owned(),
+            source: "src".to_owned(),
+            target: target.to_owned(),
+            kind: "imports".to_owned(),
+            site_id: Some("s1".to_owned()),
+            phase: Phase::Source,
+            environment: None,
+            profile_id: "p1".to_owned(),
+            condition: Condition::default(),
+            resolution_status: status,
+            precision,
+            generated: false,
+            evidence: if omit_evidence {
+                Vec::new()
+            } else {
+                vec![span_evidence(EvidenceKind::Source, "src/src.ts")]
+            },
+        };
+
+        // 0-target candidate site fails explicitly.
+        let empty_edges = BTreeMap::new();
+        let sites_zero = make_site(vec![], ResolutionStatus::Candidates, Precision::Overapprox);
+        let err = validate_site_edge_maps(
+            &nodes,
+            &empty_edges,
+            &sites_zero,
+            EdgeEvidence::Required,
+            EntityValidation::Full,
+        )
+        .expect_err("0-target candidate site must fail");
+        let ProtocolError::Invariant(msg) = err else {
+            panic!("expected Invariant, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            "candidate dependency site s1 must have at least one target"
+        );
+
+        // 1-target resolved site with shared site evidence validates cleanly.
+        let sites_one = make_site(vec!["t1"], ResolutionStatus::Resolved, Precision::Exact);
+        let mut edges_one = BTreeMap::new();
+        edges_one.insert(
+            "e1".to_owned(),
+            make_edge(
+                "e1",
+                "t1",
+                ResolutionStatus::Resolved,
+                Precision::Exact,
+                true,
+            ),
+        );
+        let index = validate_site_edge_maps(
+            &nodes,
+            &edges_one,
+            &sites_one,
+            EdgeEvidence::SharedWithSite,
+            EntityValidation::Full,
+        )
+        .expect("shared-evidence single-target site must validate");
+        assert_eq!(index.get("s1").expect("s1 indexed").len(), 1);
+
+        // 1-target mismatch fails with target-set error.
+        let mut edges_wrong = BTreeMap::new();
+        edges_wrong.insert(
+            "e1".to_owned(),
+            make_edge(
+                "e1",
+                "t2",
+                ResolutionStatus::Resolved,
+                Precision::Exact,
+                false,
+            ),
+        );
+        let err = validate_site_edge_maps(
+            &nodes,
+            &edges_wrong,
+            &sites_one,
+            EdgeEvidence::Required,
+            EntityValidation::Full,
+        )
+        .expect_err("mismatched 1-target edge must fail");
+        let ProtocolError::Invariant(msg) = err else {
+            panic!("expected Invariant, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            "dependency site s1 target set does not match its edge target set"
+        );
+
+        // Multi-target candidate site: duplicate targets rejected.
+        let sites_dup = make_site(
+            vec!["t1", "t1"],
+            ResolutionStatus::Candidates,
+            Precision::Overapprox,
+        );
+        let err = validate_site_edge_maps(
+            &nodes,
+            &empty_edges,
+            &sites_dup,
+            EdgeEvidence::Required,
+            EntityValidation::Full,
+        )
+        .expect_err("duplicate targets must fail");
+        let ProtocolError::Invariant(msg) = err else {
+            panic!("expected Invariant, got {err:?}");
+        };
+        assert_eq!(msg, "dependency site s1 contains duplicate targets");
+
+        // Multi-target candidate site: valid 2 targets & mismatched edge targets.
+        let sites_two = make_site(
+            vec!["t2", "t1"],
+            ResolutionStatus::Candidates,
+            Precision::Overapprox,
+        );
+        let mut edges_two = BTreeMap::new();
+        edges_two.insert(
+            "e1".to_owned(),
+            make_edge(
+                "e1",
+                "t1",
+                ResolutionStatus::Candidates,
+                Precision::Overapprox,
+                false,
+            ),
+        );
+        edges_two.insert(
+            "e2".to_owned(),
+            make_edge(
+                "e2",
+                "t2",
+                ResolutionStatus::Candidates,
+                Precision::Overapprox,
+                false,
+            ),
+        );
+        let index = validate_site_edge_maps(
+            &nodes,
+            &edges_two,
+            &sites_two,
+            EdgeEvidence::Required,
+            EntityValidation::Full,
+        )
+        .expect("matching multi-target candidate site must validate");
+        assert_eq!(index.get("s1").expect("s1 indexed").len(), 2);
+
+        edges_two.get_mut("e2").expect("e2 exists").target = "t3".to_owned();
+        let err = validate_site_edge_maps(
+            &nodes,
+            &edges_two,
+            &sites_two,
+            EdgeEvidence::Required,
+            EntityValidation::Full,
+        )
+        .expect_err("mismatched multi-target edge set must fail");
+        let ProtocolError::Invariant(msg) = err else {
+            panic!("expected Invariant, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            "dependency site s1 target set does not match its edge target set"
+        );
+    }
 }

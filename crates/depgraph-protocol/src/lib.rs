@@ -55,7 +55,10 @@ pub use model::{
     CompletenessLevel, Coverage, DependencySite, Diagnostic, DiagnosticSeverity, Evidence,
     EvidenceKind, GraphEdge, GraphNode, Phase, Precision, Profile, Properties, ResolutionStatus,
 };
-pub use stable_id::{StableIdInput, canonical_json, stable_id, stable_id_from_value};
+pub use stable_id::{
+    Sha256Writer, StableIdInput, canonical_json, canonical_json_sha256, stable_id,
+    stable_id_from_value, write_canonical_json,
+};
 pub use validator::{
     MAX_EVENT_LINE_BYTES, ProtocolError, ProtocolValidator, ValidatedProtocol, ValidationPolicy,
     build_edge_stable_id, build_site_stable_id, semantic_identity_profile_id,
