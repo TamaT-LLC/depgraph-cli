@@ -4193,7 +4193,34 @@ fn cli_cancellation_stops_the_supervised_build_and_retains_the_safe_snapshot() {
 
 #[test]
 fn daemon_cli_reports_completed_attempt_and_stops_cleanly() {
-    use std::{process::Stdio, thread, time::Duration};
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn watch_test_timeout() -> Duration {
+        let default_secs = if cfg!(target_os = "macos") { 120 } else { 10 };
+        match std::env::var("DEPGRAPH_TEST_WATCH_TIMEOUT_SECS") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Duration::from_secs(default_secs)
+                } else {
+                    let secs: u64 = trimmed
+                        .parse()
+                        .expect("DEPGRAPH_TEST_WATCH_TIMEOUT_SECS must be a positive integer");
+                    assert!(
+                        secs > 0,
+                        "DEPGRAPH_TEST_WATCH_TIMEOUT_SECS must be greater than 0"
+                    );
+                    Duration::from_secs(secs)
+                }
+            }
+            Err(std::env::VarError::NotPresent) => Duration::from_secs(default_secs),
+            Err(error) => panic!("failed to read DEPGRAPH_TEST_WATCH_TIMEOUT_SECS: {error}"),
+        }
+    }
 
     struct ChildGuard(Option<std::process::Child>);
 
@@ -4227,17 +4254,20 @@ fn daemon_cli_reports_completed_attempt_and_stops_cleanly() {
             .unwrap(),
     ));
 
-    for _ in 0..1_000 {
-        if status_path.exists() {
+    let startup_deadline = Instant::now() + Duration::from_secs(10);
+    while !status_path.exists() {
+        let Some(remaining) = startup_deadline.checked_duration_since(Instant::now()) else {
             break;
-        }
-        thread::sleep(Duration::from_millis(10));
+        };
+        thread::sleep(remaining.min(Duration::from_millis(10)));
     }
     assert!(status_path.exists(), "daemon did not publish its status");
     fs::write(root.path().join("watched.rs"), "fn watched() {}\n").unwrap();
 
+    let watch_timeout = watch_test_timeout();
+    let watch_deadline = Instant::now() + watch_timeout;
     let mut completed = None;
-    for _ in 0..1_000 {
+    loop {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_depgraph"))
             .args([
                 "--store",
@@ -4256,9 +4286,17 @@ fn daemon_cli_reports_completed_attempt_and_stops_cleanly() {
             completed = Some(status);
             break;
         }
-        thread::sleep(Duration::from_millis(10));
+        let Some(remaining) = watch_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        thread::sleep(remaining.min(Duration::from_millis(25)));
     }
-    let completed = completed.expect("daemon did not complete the watched scan");
+    let completed = completed.unwrap_or_else(|| {
+        panic!(
+            "daemon did not complete the watched scan within {}s",
+            watch_timeout.as_secs()
+        )
+    });
     assert_eq!(completed["phase"], "idle");
     assert_eq!(
         completed["last_completed_attempt"]["changes"][0]["new_path"],

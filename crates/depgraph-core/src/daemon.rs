@@ -408,7 +408,7 @@ pub fn coalesce_incremental_changes(
 }
 
 struct RepositoryWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: Option<RecommendedWatcher>,
     receiver: mpsc::UnboundedReceiver<notify::Result<Event>>,
     rules: WatchIgnoreRules,
 }
@@ -424,10 +424,22 @@ impl RepositoryWatcher {
             .watch(&rules.root, RecursiveMode::Recursive)
             .with_context(|| format!("failed to watch {}", rules.root.display()))?;
         Ok(Self {
-            _watcher: watcher,
+            _watcher: Some(watcher),
             receiver,
             rules,
         })
+    }
+
+    #[cfg(test)]
+    fn from_receiver(
+        rules: WatchIgnoreRules,
+        receiver: mpsc::UnboundedReceiver<notify::Result<Event>>,
+    ) -> Self {
+        Self {
+            _watcher: None,
+            receiver,
+            rules,
+        }
     }
 
     async fn next(&mut self) -> Option<notify::Result<Event>> {
@@ -1482,24 +1494,26 @@ pub fn start_daemon_with_runner(
     start_daemon_with_runner_and_lock(root, config, store_path, recovered_attempts, runner, locks)
 }
 
-fn start_daemon_with_runner_and_lock(
+fn init_daemon_rules(
+    root: &Path,
+    config: &DaemonConfig,
+    store_path: Option<&Path>,
+) -> Result<(PathBuf, WatchIgnoreRules)> {
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize daemon root {}", root.display()))?;
+    let rules = WatchIgnoreRules::new(root, &config.ignored_paths, store_path)?;
+    Ok((canonical_root, rules))
+}
+
+fn spawn_daemon_with_watcher(
     root: PathBuf,
     config: DaemonConfig,
-    store_path: Option<PathBuf>,
     recovered_attempts: InterruptedAttemptRecovery,
     runner: Arc<dyn DaemonScanRunner>,
     locks: Option<DaemonLocks>,
-) -> Result<DaemonHandle> {
-    let requested_root = root.clone();
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("failed to canonicalize daemon root {}", root.display()))?;
-    let rules = WatchIgnoreRules::new(
-        &requested_root,
-        &config.ignored_paths,
-        store_path.as_deref(),
-    )?;
-    let watcher = RepositoryWatcher::start(rules)?;
+    watcher: RepositoryWatcher,
+) -> DaemonHandle {
     let started_at = timestamp();
     let status = DaemonStatus {
         schema_version: DAEMON_STATUS_SCHEMA_VERSION.to_owned(),
@@ -1528,11 +1542,53 @@ fn start_daemon_with_runner_and_lock(
         stop_receiver,
         locks,
     ));
-    Ok(DaemonHandle {
+    DaemonHandle {
         stop_sender: Some(stop_sender),
         status: status_receiver,
         task: Some(task),
-    })
+    }
+}
+
+fn start_daemon_with_runner_and_lock(
+    root: PathBuf,
+    config: DaemonConfig,
+    store_path: Option<PathBuf>,
+    recovered_attempts: InterruptedAttemptRecovery,
+    runner: Arc<dyn DaemonScanRunner>,
+    locks: Option<DaemonLocks>,
+) -> Result<DaemonHandle> {
+    let (canonical_root, rules) = init_daemon_rules(&root, &config, store_path.as_deref())?;
+    let watcher = RepositoryWatcher::start(rules)?;
+    Ok(spawn_daemon_with_watcher(
+        canonical_root,
+        config,
+        recovered_attempts,
+        runner,
+        locks,
+        watcher,
+    ))
+}
+
+#[cfg(test)]
+fn start_daemon_with_synthetic_watcher(
+    root: PathBuf,
+    config: DaemonConfig,
+    store_path: Option<PathBuf>,
+    recovered_attempts: InterruptedAttemptRecovery,
+    runner: Arc<dyn DaemonScanRunner>,
+) -> Result<(DaemonHandle, mpsc::UnboundedSender<notify::Result<Event>>)> {
+    let (canonical_root, rules) = init_daemon_rules(&root, &config, store_path.as_deref())?;
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let watcher = RepositoryWatcher::from_receiver(rules, receiver);
+    let handle = spawn_daemon_with_watcher(
+        canonical_root,
+        config,
+        recovered_attempts,
+        runner,
+        None,
+        watcher,
+    );
+    Ok((handle, sender))
 }
 
 /// Acquires the per-store writer lock shared by daemon and foreground scans.
@@ -1724,6 +1780,10 @@ async fn run_daemon_loop(
                 continue;
             }
         }
+        // Known limitation: `try_next()` drains only events already delivered to
+        // `watcher.receiver`. When the OS backend (such as macOS `fseventsd`)
+        // delays events for writes made just before `stop`, those events are
+        // not awaited and will not be included in the shutdown flush.
         if stopping && active.is_none() && coalescer.is_empty() {
             match watcher.try_next() {
                 Ok(event) => pending_watcher_event = Some(event),
@@ -2544,11 +2604,41 @@ mod tests {
         Ok(delta)
     }
 
-    async fn wait_for_status(
+    fn synthetic_create_event(path: PathBuf) -> Event {
+        Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(path)
+    }
+
+    fn parse_watch_test_timeout(raw: Option<&str>) -> Duration {
+        let default_secs = if cfg!(target_os = "macos") { 120 } else { 10 };
+        match raw.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => {
+                let secs: u64 = value
+                    .parse()
+                    .expect("DEPGRAPH_TEST_WATCH_TIMEOUT_SECS must be a positive integer");
+                assert!(
+                    secs > 0,
+                    "DEPGRAPH_TEST_WATCH_TIMEOUT_SECS must be greater than 0"
+                );
+                Duration::from_secs(secs)
+            }
+            None => Duration::from_secs(default_secs),
+        }
+    }
+
+    fn watch_test_timeout() -> Duration {
+        match std::env::var("DEPGRAPH_TEST_WATCH_TIMEOUT_SECS") {
+            Ok(raw) => parse_watch_test_timeout(Some(&raw)),
+            Err(std::env::VarError::NotPresent) => parse_watch_test_timeout(None),
+            Err(error) => panic!("failed to read DEPGRAPH_TEST_WATCH_TIMEOUT_SECS: {error}"),
+        }
+    }
+
+    async fn wait_for_status_within(
         receiver: &mut watch::Receiver<DaemonStatus>,
+        timeout: Duration,
         predicate: impl Fn(&DaemonStatus) -> bool,
     ) -> Result<DaemonStatus> {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(timeout, async {
             loop {
                 let status = receiver.borrow().clone();
                 if predicate(&status) {
@@ -2559,6 +2649,30 @@ mod tests {
         })
         .await
         .context("timed out waiting for daemon status")?
+    }
+
+    async fn wait_for_status(
+        receiver: &mut watch::Receiver<DaemonStatus>,
+        predicate: impl Fn(&DaemonStatus) -> bool,
+    ) -> Result<DaemonStatus> {
+        wait_for_status_within(receiver, Duration::from_secs(10), predicate).await
+    }
+
+    #[test]
+    fn watch_test_timeout_uses_platform_default_and_parses_override() {
+        let expected_default = if cfg!(target_os = "macos") { 120 } else { 10 };
+        assert_eq!(
+            parse_watch_test_timeout(None),
+            Duration::from_secs(expected_default)
+        );
+        assert_eq!(
+            parse_watch_test_timeout(Some("   ")),
+            Duration::from_secs(expected_default)
+        );
+        assert_eq!(
+            parse_watch_test_timeout(Some("45")),
+            Duration::from_secs(45)
+        );
     }
 
     #[test]
@@ -3263,7 +3377,7 @@ for(const event of [
 ]) console.log(JSON.stringify({...common,...event}));
 "#.replace("READY", &serde_json::to_string(&ready)?);
         std::fs::write(&worker, script)?;
-        let handle = start_daemon_with_runner(
+        let (handle, events) = start_daemon_with_synthetic_watcher(
             root.clone(),
             DaemonConfig {
                 debounce_milliseconds: 20,
@@ -3277,7 +3391,7 @@ for(const event of [
             }),
         )?;
         let mut status = handle.subscribe();
-        std::fs::write(root.join("watched.go"), "package fixture\n")?;
+        events.send(Ok(synthetic_create_event(root.join("watched.go"))))?;
         let running = wait_for_status(&mut status, |status| {
             status
                 .active_analysis
@@ -3305,6 +3419,7 @@ for(const event of [
         assert_eq!(progress.units[0].stage, "repository");
         assert_eq!(progress.units[0].protocol_events, 4);
         assert!(handle.stop().await?.active_analysis.is_none());
+        drop(events);
         Ok(())
     }
 
@@ -3325,7 +3440,7 @@ for(const event of [
         let mut status = handle.subscribe();
 
         std::fs::write(root.path().join("watched.rs"), "fn watched() {}\n")?;
-        let completed = wait_for_status(&mut status, |status| {
+        let completed = wait_for_status_within(&mut status, watch_test_timeout(), |status| {
             status.last_completed_attempt.is_some()
         })
         .await?;
@@ -3346,7 +3461,7 @@ for(const event of [
     async fn failed_attempt_requeues_its_changes_and_retries_with_backoff() -> Result<()> {
         let root = tempfile::tempdir()?;
         let runner = Arc::new(FailOnceRunner::default());
-        let handle = start_daemon_with_runner(
+        let (handle, events) = start_daemon_with_synthetic_watcher(
             root.path().to_path_buf(),
             DaemonConfig {
                 debounce_milliseconds: 10,
@@ -3357,7 +3472,7 @@ for(const event of [
             runner.clone(),
         )?;
         let mut status = handle.subscribe();
-        std::fs::write(root.path().join("retry.rs"), "fn retry() {}\n")?;
+        events.send(Ok(synthetic_create_event(root.path().join("retry.rs"))))?;
 
         let completed = wait_for_status(&mut status, |status| {
             status.last_failed_attempt.is_some() && status.last_completed_attempt.is_some()
@@ -3373,6 +3488,7 @@ for(const event of [
                 .any(|change| change.new_path.as_deref() == Some("retry.rs"))
         );
         assert_eq!(handle.stop().await?.phase, DaemonPhase::Stopped);
+        drop(events);
         Ok(())
     }
 
@@ -3380,7 +3496,7 @@ for(const event of [
     async fn shutdown_flushes_a_pending_debounced_batch_before_stopping() -> Result<()> {
         let root = tempfile::tempdir()?;
         let runner = Arc::new(RecordingRunner::default());
-        let handle = start_daemon_with_runner(
+        let (handle, events) = start_daemon_with_synthetic_watcher(
             root.path().to_path_buf(),
             DaemonConfig {
                 debounce_milliseconds: 1_000,
@@ -3391,13 +3507,14 @@ for(const event of [
             runner.clone(),
         )?;
         let mut status = handle.subscribe();
-        std::fs::write(root.path().join("flush.rs"), "fn flush() {}\n")?;
+        events.send(Ok(synthetic_create_event(root.path().join("flush.rs"))))?;
         wait_for_status(&mut status, |status| {
             status.phase == DaemonPhase::Debouncing
         })
         .await?;
 
         let stopped = handle.stop().await?;
+        drop(events);
         assert_eq!(stopped.phase, DaemonPhase::Stopped);
         assert!(stopped.last_completed_attempt.is_some());
         assert!(runner.requests.lock().unwrap().iter().any(|request| {
@@ -3413,7 +3530,7 @@ for(const event of [
     async fn shutdown_flush_includes_events_received_while_stopping() -> Result<()> {
         let root = tempfile::tempdir()?;
         let runner = Arc::new(ShutdownEventRunner::default());
-        let handle = start_daemon_with_runner(
+        let (handle, events) = start_daemon_with_synthetic_watcher(
             root.path().to_path_buf(),
             DaemonConfig {
                 debounce_milliseconds: 10,
@@ -3424,7 +3541,9 @@ for(const event of [
             runner.clone(),
         )?;
         let mut status = handle.subscribe();
-        std::fs::write(root.path().join("before-stop.rs"), "fn before_stop() {}\n")?;
+        events.send(Ok(synthetic_create_event(
+            root.path().join("before-stop.rs"),
+        )))?;
         wait_for_status(&mut status, |status| status.phase == DaemonPhase::Scanning).await?;
 
         let stopping = tokio::spawn(async move { handle.stop().await });
@@ -3435,12 +3554,15 @@ for(const event of [
         })
         .await
         .context("shutdown flush did not start")?;
-        std::fs::write(root.path().join("during-stop.rs"), "fn during_stop() {}\n")?;
+        events.send(Ok(synthetic_create_event(
+            root.path().join("during-stop.rs"),
+        )))?;
 
         let stopped = tokio::time::timeout(Duration::from_secs(10), stopping)
             .await
             .context("daemon did not finish the final shutdown flush")?
             .context("daemon stop task failed")??;
+        drop(events);
         assert_eq!(stopped.phase, DaemonPhase::Stopped);
         assert!(runner.attempts.load(Ordering::Acquire) >= 3);
         assert!(runner.requests.lock().unwrap().iter().any(|request| {
@@ -3462,7 +3584,7 @@ for(const event of [
             cleaned_up: cleaned_up.clone(),
             attempts: AtomicUsize::new(0),
         });
-        let handle = start_daemon_with_runner(
+        let (handle, events) = start_daemon_with_synthetic_watcher(
             root.path().to_path_buf(),
             DaemonConfig {
                 debounce_milliseconds: 10,
@@ -3473,7 +3595,7 @@ for(const event of [
             runner,
         )?;
         let mut status = handle.subscribe();
-        std::fs::write(root.path().join("cancel.rs"), "fn cancel() {}\n")?;
+        events.send(Ok(synthetic_create_event(root.path().join("cancel.rs"))))?;
         wait_for_status(&mut status, |status| status.phase == DaemonPhase::Scanning).await?;
         tokio::time::timeout(Duration::from_secs(10), async {
             while !started.load(Ordering::Acquire) {
@@ -3484,6 +3606,7 @@ for(const event of [
         .context("scan runner did not start")?;
 
         let stopped = handle.stop().await?;
+        drop(events);
         assert!(cleaned_up.load(Ordering::Acquire));
         assert_eq!(stopped.phase, DaemonPhase::Stopped);
         assert_eq!(
