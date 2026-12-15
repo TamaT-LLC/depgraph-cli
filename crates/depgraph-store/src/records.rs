@@ -257,6 +257,73 @@ pub struct GarbageCollectionReport {
     pub build_audits_deleted: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RetentionVacuumMode {
+    #[default]
+    None,
+    /// Reclaim free pages via incremental vacuum (or full VACUUM if
+    /// `auto_vacuum` is disabled) when freelist pages meet or exceed
+    /// `min_freelist_percent` of the database pages.
+    Auto { min_freelist_percent: u8 },
+    /// Always compact the database with `VACUUM`.
+    ForceFull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotRetentionOptions {
+    pub keep_recent_anonymous: usize,
+    pub prune_unreferenced_attempts: bool,
+    pub dry_run: bool,
+    pub vacuum: RetentionVacuumMode,
+}
+
+impl Default for SnapshotRetentionOptions {
+    fn default() -> Self {
+        Self {
+            keep_recent_anonymous: 5,
+            prune_unreferenced_attempts: true,
+            dry_run: false,
+            vacuum: RetentionVacuumMode::Auto {
+                min_freelist_percent: 20,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SnapshotRetentionReport {
+    pub dry_run: bool,
+    pub protected_snapshots: u64,
+    pub snapshots_deleted: u64,
+    pub deleted_snapshot_ids: Vec<String>,
+    pub scans_deleted: u64,
+    pub build_attempts_deleted: u64,
+    pub build_audits_deleted: u64,
+    pub runtime_sessions_deleted: u64,
+    pub runtime_imports_deleted: u64,
+    pub cache_entries_deleted: u64,
+    pub freelist_pages_before: u64,
+    pub freelist_pages_after: u64,
+    pub page_count_before: u64,
+    pub page_count_after: u64,
+    pub db_bytes_before: Option<u64>,
+    pub db_bytes_after: Option<u64>,
+    pub vacuum_executed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct StoreMetadataInspection {
+    pub schema_version: i64,
+    pub scan_roots: Vec<String>,
+    pub scan_count: u64,
+    pub completed_snapshot_count: u64,
+    pub named_snapshot_count: u64,
+    pub runtime_session_count: u64,
+    pub freelist_pages: u64,
+    pub page_count: u64,
+    pub page_size: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct InterruptedAttemptRecovery {
     pub scan_attempt_ids: Vec<String>,

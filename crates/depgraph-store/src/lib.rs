@@ -26,6 +26,7 @@ mod profiling;
 mod read;
 mod read_cache;
 mod records;
+mod retention;
 mod runtime;
 mod schema;
 mod snapshot;
@@ -74,6 +75,7 @@ use read::{
 };
 pub use read_cache::enable_read_cache;
 pub use records::*;
+pub use retention::inspect_store_metadata_read_only;
 pub use runtime::{
     PreparedRuntimeImport, RuntimeEdgeContext, RuntimeImportRecoveryIdentity, RuntimeImportResult,
     RuntimeSessionDelta, RuntimeSessionRecord, runtime_context_for_edge,
@@ -81,17 +83,19 @@ pub use runtime::{
 use schema::{table_exists, table_has_column};
 use snapshot::{
     SnapshotSource, backfill_completed_snapshot_seals, backfill_completed_snapshot_seals_v1,
-    backfill_completed_snapshots, completed_snapshot_identity,
+    backfill_completed_snapshot_seals_v2, backfill_completed_snapshots,
+    completed_snapshot_identity, completed_snapshot_identity_allowing_pruned_parent,
     create_and_maybe_promote_scan_snapshot, create_completed_snapshot,
     load_base_snapshot_from_connection, load_completed_snapshot_from_connection,
     load_completed_snapshot_profiles_from_connection, load_completed_snapshot_record,
     persist_completed_snapshot_seal, promote_completed_snapshot, verify_completed_snapshot_seal,
-    verify_completed_snapshot_seal_v1,
+    verify_completed_snapshot_seal_v1, verify_completed_snapshot_seal_v2,
 };
 
-pub const STORE_SCHEMA_VERSION: i64 = 19;
+pub const STORE_SCHEMA_VERSION: i64 = 20;
 const LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION: i64 = 1;
-const COMPLETED_SNAPSHOT_SEAL_VERSION: i64 = 2;
+const LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2: i64 = 2;
+const COMPLETED_SNAPSHOT_SEAL_VERSION: i64 = 3;
 const MAX_PENDING_CANCELLED_SCAN_OPERATIONS: usize = 64;
 // This namespace is not a real operation ID and is rejected by attach/release APIs.
 const LEGACY_RUNTIME_IMPORT_OWNER_PREFIX: &str =
@@ -797,7 +801,7 @@ impl Store {
         let record = self
             .completed_snapshot(snapshot_id)?
             .with_context(|| format!("completed snapshot {snapshot_id} was not found"))?;
-        let (observed_id, observed_profiles) = completed_snapshot_identity(
+        let (observed_id, observed_profiles) = completed_snapshot_identity_allowing_pruned_parent(
             &self.connection,
             &record.scan_id,
             record.build_attempt_id.as_deref(),
@@ -4634,7 +4638,7 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         let path = temporary.path().join("fresh-v18.db");
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 19);
+        assert_eq!(store.schema_version()?, STORE_SCHEMA_VERSION);
         for column in [
             "health_policy_config_digest",
             "health_analyzer_version",
@@ -4655,7 +4659,7 @@ mod tests {
             [],
             |row| row.get(0),
         )?;
-        assert!(seal_schema.contains("seal_version = 2"));
+        assert!(seal_schema.contains("seal_version = 3"));
         Ok(())
     }
 

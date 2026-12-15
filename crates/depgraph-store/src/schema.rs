@@ -18,9 +18,10 @@ use crate::{
     LegacyRuntimeImportCandidate, LegacyScanOperationCandidate, STORE_CACHE_SIZE_KIB,
     STORE_PAGE_SIZE_BYTES, STORE_SCHEMA_VERSION, ScanHealthProvenance, Store,
     backfill_completed_snapshot_seals, backfill_completed_snapshot_seals_v1,
-    backfill_completed_snapshots, legacy_runtime_import_owner_id,
-    legacy_scan_operation_candidate_id, load_scan_operation_recovery_binding_from,
-    validate_internal_scan_operation_binding, validate_legacy_scan_operation_candidate,
+    backfill_completed_snapshot_seals_v2, backfill_completed_snapshots,
+    legacy_runtime_import_owner_id, legacy_scan_operation_candidate_id,
+    load_scan_operation_recovery_binding_from, validate_internal_scan_operation_binding,
+    validate_legacy_scan_operation_candidate,
 };
 
 const RUNTIME_IMPORT_OPERATION_OWNERS_TABLE_SQL: &str =
@@ -80,6 +81,8 @@ impl Store {
         if current == 0 {
             self.connection
                 .pragma_update(None, "page_size", STORE_PAGE_SIZE_BYTES)?;
+            self.connection
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         }
         self.connection.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -879,7 +882,7 @@ impl Store {
             } else {
                 None
             };
-            if existing_seal_version.is_some_and(|version| version != 1 && version != 2) {
+            if existing_seal_version.is_some_and(|version| !matches!(version, 1..=3)) {
                 bail!("completed snapshot seals contain an unsupported version");
             }
             let existing_seals = if existing_seal_version.is_some() && completed_snapshots_available
@@ -917,38 +920,47 @@ impl Store {
             // transaction.
             if existing_seal_version == Some(2) {
                 for snapshot_id in &existing_seals {
+                    crate::verify_completed_snapshot_seal_v2(&tx, snapshot_id).with_context(
+                        || format!("failed to validate v2 storage seal for {snapshot_id}"),
+                    )?;
+                }
+            }
+            if existing_seal_version == Some(3) {
+                for snapshot_id in &existing_seals {
                     crate::verify_completed_snapshot_seal(&tx, snapshot_id).with_context(|| {
-                        format!("failed to validate v2 storage seal for {snapshot_id}")
+                        format!("failed to validate v3 storage seal for {snapshot_id}")
                     })?;
                 }
             }
             if seals_table_exists {
-                tx.execute_batch(
-                    "CREATE TABLE completed_snapshot_seals_v18 (
-                        snapshot_id TEXT PRIMARY KEY
-                            REFERENCES completed_snapshots(id) ON DELETE CASCADE,
-                        seal_version INTEGER NOT NULL CHECK (seal_version = 2),
-                        seal_sha256 TEXT NOT NULL
-                            CHECK (length(seal_sha256) = 64
-                                AND seal_sha256 NOT GLOB '*[^0-9a-f]*')
-                     );",
-                )?;
-                if existing_seal_version == Some(2) {
-                    tx.execute(
-                        "INSERT INTO completed_snapshot_seals_v18(
-                             snapshot_id, seal_version, seal_sha256
-                         )
-                         SELECT snapshot_id, seal_version, seal_sha256
-                           FROM completed_snapshot_seals",
-                        [],
+                if existing_seal_version != Some(3) {
+                    tx.execute_batch(
+                        "CREATE TABLE completed_snapshot_seals_v18 (
+                            snapshot_id TEXT PRIMARY KEY
+                                REFERENCES completed_snapshots(id) ON DELETE CASCADE,
+                            seal_version INTEGER NOT NULL CHECK (seal_version = 2),
+                            seal_sha256 TEXT NOT NULL
+                                CHECK (length(seal_sha256) = 64
+                                    AND seal_sha256 NOT GLOB '*[^0-9a-f]*')
+                         );",
                     )?;
+                    if existing_seal_version == Some(2) {
+                        tx.execute(
+                            "INSERT INTO completed_snapshot_seals_v18(
+                                 snapshot_id, seal_version, seal_sha256
+                             )
+                             SELECT snapshot_id, seal_version, seal_sha256
+                               FROM completed_snapshot_seals",
+                            [],
+                        )?;
+                    }
+                    tx.execute_batch(
+                        "DROP TABLE completed_snapshot_seals;
+                         ALTER TABLE completed_snapshot_seals_v18
+                             RENAME TO completed_snapshot_seals;",
+                    )?;
+                    backfill_completed_snapshot_seals_v2(&tx)?;
                 }
-                tx.execute_batch(
-                    "DROP TABLE completed_snapshot_seals;
-                     ALTER TABLE completed_snapshot_seals_v18
-                         RENAME TO completed_snapshot_seals;",
-                )?;
-                backfill_completed_snapshot_seals(&tx)?;
             } else if table_has_column(&tx, "completed_snapshots", "created_at")? {
                 tx.execute_batch(
                     "CREATE TABLE completed_snapshot_seals (
@@ -960,7 +972,7 @@ impl Store {
                                 AND seal_sha256 NOT GLOB '*[^0-9a-f]*')
                      );",
                 )?;
-                backfill_completed_snapshot_seals(&tx)?;
+                backfill_completed_snapshot_seals_v2(&tx)?;
             }
             validate_health_provenance_schema_and_rows(&tx)?;
             validate_store_foreign_keys(&tx, 18)?;
@@ -1014,6 +1026,234 @@ impl Store {
             validate_analysis_unit_ledger_schema_and_rows(&tx)?;
             validate_store_foreign_keys(&tx, 19)?;
             tx.commit()?;
+        }
+        if current < 20 {
+            self.connection
+                .execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let migration = (|| -> Result<()> {
+                let tx = self.connection.transaction()?;
+                let seals_table_exists = table_exists(&tx, "completed_snapshot_seals")?;
+                let completed_snapshots_available =
+                    table_has_column(&tx, "completed_snapshots", "created_at")?;
+                let snapshot_count = if current >= 15 && completed_snapshots_available {
+                    tx.query_row("SELECT COUNT(*) FROM completed_snapshots", [], |row| {
+                        row.get::<_, u64>(0)
+                    })?
+                } else {
+                    0
+                };
+                let seal_count = if current >= 15 && seals_table_exists {
+                    tx.query_row("SELECT COUNT(*) FROM completed_snapshot_seals", [], |row| {
+                        row.get::<_, u64>(0)
+                    })?
+                } else {
+                    0
+                };
+                if current >= 15 && completed_snapshots_available && snapshot_count != seal_count {
+                    bail!(
+                        "schema {current} completed snapshot seals are incomplete: \
+                         {seal_count} seals for {snapshot_count} snapshots"
+                    );
+                }
+                if current >= 15
+                    && completed_snapshots_available
+                    && snapshot_count > 0
+                    && !seals_table_exists
+                {
+                    bail!("schema {current} completed snapshot seal table is missing");
+                }
+                let existing_seal_version = if seals_table_exists {
+                    tx.query_row(
+                        "SELECT MIN(seal_version) FROM completed_snapshot_seals",
+                        [],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )?
+                } else {
+                    None
+                };
+                if existing_seal_version.is_some_and(|version| !matches!(version, 1..=3)) {
+                    bail!("completed snapshot seals contain an unsupported version");
+                }
+                let existing_seals =
+                    if existing_seal_version.is_some() && completed_snapshots_available {
+                        let mut statement = tx.prepare(
+                            "SELECT snapshot_id FROM completed_snapshot_seals
+                           ORDER BY snapshot_id COLLATE BINARY",
+                        )?;
+                        statement
+                            .query_map([], |row| row.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?
+                    } else {
+                        Vec::new()
+                    };
+                match existing_seal_version {
+                    Some(1) => {
+                        for snapshot_id in &existing_seals {
+                            crate::verify_completed_snapshot_seal_v1(&tx, snapshot_id)
+                                .with_context(|| {
+                                    format!(
+                                        "failed to validate pre-v20 v1 storage seal for {snapshot_id}"
+                                    )
+                                })?;
+                        }
+                    }
+                    Some(2) => {
+                        for snapshot_id in &existing_seals {
+                            crate::verify_completed_snapshot_seal_v2(&tx, snapshot_id)
+                                .with_context(|| {
+                                    format!(
+                                        "failed to validate pre-v20 v2 storage seal for {snapshot_id}"
+                                    )
+                                })?;
+                        }
+                    }
+                    Some(3) => {
+                        for snapshot_id in &existing_seals {
+                            crate::verify_completed_snapshot_seal(&tx, snapshot_id).with_context(
+                                || format!("failed to validate v3 storage seal for {snapshot_id}"),
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+
+                if completed_snapshots_available {
+                    tx.execute_batch(
+                        "CREATE TABLE completed_snapshots_v20 (
+                            id TEXT PRIMARY KEY,
+                            source_kind TEXT NOT NULL
+                                CHECK (source_kind IN ('scan', 'build', 'runtime')),
+                            source_attempt_id TEXT NOT NULL,
+                            scan_id TEXT NOT NULL REFERENCES scans(id),
+                            build_attempt_id TEXT REFERENCES build_attempts(id),
+                            runtime_import_id TEXT,
+                            runtime_session_set_json TEXT NOT NULL DEFAULT '[]',
+                            parent_snapshot_id TEXT,
+                            source_revision TEXT,
+                            profile_set_json TEXT NOT NULL,
+                            status TEXT NOT NULL CHECK (status = 'completed'),
+                            created_at TEXT NOT NULL,
+                            CHECK (
+                                (source_kind = 'scan'
+                                    AND build_attempt_id IS NULL
+                                    AND runtime_import_id IS NULL
+                                    AND runtime_session_set_json = '[]')
+                                OR (source_kind = 'build'
+                                    AND build_attempt_id IS NOT NULL
+                                    AND runtime_import_id IS NULL)
+                                OR (source_kind = 'runtime'
+                                    AND runtime_import_id IS NOT NULL
+                                    AND runtime_session_set_json != '[]')
+                            )
+                         );
+                         INSERT INTO completed_snapshots_v20(
+                            id, source_kind, source_attempt_id, scan_id, build_attempt_id,
+                            runtime_import_id, runtime_session_set_json, parent_snapshot_id,
+                            source_revision, profile_set_json, status, created_at
+                         )
+                         SELECT id, source_kind, source_attempt_id, scan_id, build_attempt_id,
+                                runtime_import_id, runtime_session_set_json, parent_snapshot_id,
+                                source_revision, profile_set_json, status, created_at
+                           FROM completed_snapshots;
+                         DROP TABLE completed_snapshots;
+                         ALTER TABLE completed_snapshots_v20 RENAME TO completed_snapshots;
+                         CREATE INDEX completed_snapshots_scan_created
+                            ON completed_snapshots(scan_id, created_at, id);
+                         CREATE INDEX completed_snapshots_parent
+                            ON completed_snapshots(parent_snapshot_id, id);",
+                    )?;
+                }
+
+                if table_exists(&tx, "incremental_deltas")? {
+                    tx.execute_batch(
+                        "CREATE TABLE incremental_deltas_v20 (
+                            scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+                            delta_id TEXT NOT NULL,
+                            adapter TEXT NOT NULL,
+                            base_snapshot_id TEXT NOT NULL,
+                            base_graph_digest TEXT NOT NULL,
+                            result_graph_digest TEXT NOT NULL,
+                            scope_json TEXT NOT NULL,
+                            events_json TEXT NOT NULL,
+                            mutation_count INTEGER NOT NULL CHECK (mutation_count > 0),
+                            status TEXT NOT NULL
+                                CHECK (status IN ('staging', 'applied', 'failed', 'cancelled')),
+                            prospective_snapshot_id TEXT,
+                            staged_at TEXT NOT NULL,
+                            completed_at TEXT,
+                            error TEXT,
+                            PRIMARY KEY (scan_id, delta_id)
+                         );
+                         INSERT INTO incremental_deltas_v20(
+                            scan_id, delta_id, adapter, base_snapshot_id, base_graph_digest,
+                            result_graph_digest, scope_json, events_json, mutation_count,
+                            status, prospective_snapshot_id, staged_at, completed_at, error
+                         )
+                         SELECT scan_id, delta_id, adapter, base_snapshot_id, base_graph_digest,
+                                result_graph_digest, scope_json, events_json, mutation_count,
+                                status, prospective_snapshot_id, staged_at, completed_at, error
+                           FROM incremental_deltas;
+                         DROP TABLE incremental_deltas;
+                         ALTER TABLE incremental_deltas_v20 RENAME TO incremental_deltas;
+                         CREATE INDEX incremental_deltas_base_status
+                            ON incremental_deltas(base_snapshot_id, status, staged_at, scan_id, delta_id);",
+                    )?;
+                }
+
+                if seals_table_exists {
+                    tx.execute_batch(
+                        "CREATE TABLE completed_snapshot_seals_v20 (
+                            snapshot_id TEXT PRIMARY KEY
+                                REFERENCES completed_snapshots(id) ON DELETE CASCADE,
+                            seal_version INTEGER NOT NULL CHECK (seal_version = 3),
+                            seal_sha256 TEXT NOT NULL
+                                CHECK (length(seal_sha256) = 64
+                                    AND seal_sha256 NOT GLOB '*[^0-9a-f]*')
+                         );",
+                    )?;
+                    if existing_seal_version == Some(3) {
+                        tx.execute(
+                            "INSERT INTO completed_snapshot_seals_v20(
+                                 snapshot_id, seal_version, seal_sha256
+                             )
+                             SELECT snapshot_id, seal_version, seal_sha256
+                               FROM completed_snapshot_seals",
+                            [],
+                        )?;
+                    }
+                    tx.execute_batch(
+                        "DROP TABLE completed_snapshot_seals;
+                         ALTER TABLE completed_snapshot_seals_v20
+                             RENAME TO completed_snapshot_seals;",
+                    )?;
+                    if existing_seal_version != Some(3) {
+                        backfill_completed_snapshot_seals(&tx)?;
+                    }
+                } else if completed_snapshots_available {
+                    tx.execute_batch(
+                        "CREATE TABLE completed_snapshot_seals (
+                            snapshot_id TEXT PRIMARY KEY
+                                REFERENCES completed_snapshots(id) ON DELETE CASCADE,
+                            seal_version INTEGER NOT NULL CHECK (seal_version = 3),
+                            seal_sha256 TEXT NOT NULL
+                                CHECK (length(seal_sha256) = 64
+                                    AND seal_sha256 NOT GLOB '*[^0-9a-f]*')
+                         );",
+                    )?;
+                    backfill_completed_snapshot_seals(&tx)?;
+                }
+
+                validate_runtime_import_operation_ownership_schema_and_rows(&tx)?;
+                validate_scan_operation_staging_schema_and_rows(&tx)?;
+                validate_health_provenance_schema_and_rows(&tx)?;
+                validate_analysis_unit_ledger_schema_and_rows(&tx)?;
+                validate_store_foreign_keys(&tx, 20)?;
+                tx.execute_batch("PRAGMA user_version = 20;")?;
+                tx.commit()?;
+                Ok(())
+            })();
+            self.connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+            migration?;
         }
         validate_runtime_import_operation_ownership_schema_and_rows(&self.connection)?;
         validate_scan_operation_staging_schema_and_rows(&self.connection)?;

@@ -27,17 +27,20 @@ use depgraph_core::symbol_rollup::{DependencyRollup, SymbolRollup};
 use depgraph_core::{
     BoundedQueryExecutionError, BoundedQueryPlan, BoundedQueryResult, BuildOutcomeKind,
     CancellationToken, ChangedSetImpactRequest, ChangedSetImpactResult, CycleLevel,
-    DEFAULT_INTERACTIVE_QUERY_MAX_BYTES, DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS,
-    DEFAULT_INTERACTIVE_QUERY_MAX_TRAVERSAL, DaemonStatus, GitChange, GraphQueryFilter,
-    HotspotWeights, ImpactFilters, ImpactResult, InteractiveQueryPage, InteractiveQueryPageRequest,
+    DEFAULT_EPHEMERAL_TEMP_GRACE_DAYS, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES,
+    DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, DEFAULT_INTERACTIVE_QUERY_MAX_TRAVERSAL,
+    DEFAULT_ORPHAN_GRACE_DAYS, DaemonStatus, GitChange, GraphQueryFilter, HotspotWeights,
+    ImpactFilters, ImpactResult, InteractiveQueryPage, InteractiveQueryPageRequest,
     PolicyAnnotation, QueryDiagnostic, QueryFailureClass, RepositoryProfilePlanPreview,
-    ScanCacheMode, TraversalPageItem, TypedProjection, UnresolvedResult, default_store_path,
-    paginate_interactive_query, profile_selection_human_summary, read_compiler_pack_requirement,
-    render_condition, render_github_annotations, service::AnalysisDegradation, traversal_summary,
-    unresolved_summary, validate_interactive_query_bounds,
+    ScanCacheMode, StoreGcOptions, StoreGcReport, StoreGcStatus, TraversalPageItem,
+    TypedProjection, UnresolvedResult, collect_orphan_stores, default_store_path,
+    paginate_interactive_query, profile_selection_human_summary, prune_single_store,
+    read_compiler_pack_requirement, render_condition, render_github_annotations,
+    service::AnalysisDegradation, traversal_summary, unresolved_summary,
+    validate_interactive_query_bounds,
 };
 use depgraph_protocol::canonical_json;
-use depgraph_store::CoverageRecord;
+use depgraph_store::{CoverageRecord, RetentionVacuumMode, SnapshotRetentionOptions};
 use serde::Serialize;
 
 mod agent_config;
@@ -127,6 +130,11 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         command: McpCommands,
+    },
+    /// Inspect, garbage-collect, and prune local SQLite stores.
+    Store {
+        #[command(subcommand)]
+        command: StoreCommands,
     },
     /// Verify one packaged MCP launch tuple and print an Agent host configuration.
     AgentConfig {
@@ -655,6 +663,54 @@ enum DaemonCommands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum StoreCommands {
+    /// Inspect and collect orphaned per-repository default stores under repositories/.
+    Gc {
+        /// Report candidate orphan stores without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Minimum age in days before non-ephemeral orphan stores are deleted.
+        #[arg(long, value_name = "DAYS", default_value_t = DEFAULT_ORPHAN_GRACE_DAYS)]
+        grace_days: u64,
+        /// Minimum age in days before ephemeral temp orphan stores are deleted.
+        #[arg(long, value_name = "DAYS", default_value_t = DEFAULT_EPHEMERAL_TEMP_GRACE_DAYS)]
+        temp_grace_days: u64,
+        /// Also delete orphaned stores that contain named snapshots.
+        #[arg(long)]
+        include_named: bool,
+        /// Also delete orphaned stores that contain runtime observation sessions.
+        #[arg(long)]
+        include_runtime: bool,
+        /// Also delete orphaned stores whose root lies under an unmounted external volume.
+        #[arg(long)]
+        allow_unmounted: bool,
+        /// Emit a structured JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune old unnamed completed snapshots and reclaim SQLite space in a single store.
+    Prune {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Keep at most this many recent unnamed completed snapshots (defaults to repository config).
+        #[arg(long, value_name = "N")]
+        keep_anonymous: Option<usize>,
+        /// Keep unreferenced failed or cancelled attempts instead of pruning them.
+        #[arg(long)]
+        keep_failed_attempts: bool,
+        /// Report what would be pruned without modifying the store.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip SQLite VACUUM compaction after pruning.
+        #[arg(long)]
+        no_vacuum: bool,
+        /// Emit a structured JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum McpHostArg {
     Codex,
@@ -817,6 +873,7 @@ enum RuntimeCommands {
 fn catalog_action_for_command(command: &Commands) -> Option<CliAction> {
     match command {
         Commands::Mcp { .. } => None,
+        Commands::Store { .. } => None,
         Commands::AgentConfig { .. } => None,
         Commands::Init { .. } => Some(CliAction::Init),
         Commands::Scan { .. } => Some(CliAction::Scan),
@@ -1128,6 +1185,7 @@ fn error_exit_code(error: &anyhow::Error) -> u8 {
             "runtime trace",
             "profile-budget",
             "explicit profiles",
+            "cannot be combined with",
         ]
         .iter()
         .any(|needle| message.contains(needle))
@@ -2658,7 +2716,191 @@ async fn run(cli: Cli) -> Result<u8> {
             }
             Ok(0)
         }
+        Commands::Store { command } => match command {
+            StoreCommands::Gc {
+                dry_run,
+                grace_days,
+                temp_grace_days,
+                include_named,
+                include_runtime,
+                allow_unmounted,
+                json,
+            } => {
+                if cli.store.is_some() {
+                    anyhow::bail!("--store cannot be combined with `depgraph store gc`");
+                }
+                if cli.scan_id.is_some() {
+                    anyhow::bail!("--scan-id cannot be combined with `depgraph store gc`");
+                }
+                let report = collect_orphan_stores(&StoreGcOptions {
+                    dry_run,
+                    grace_days,
+                    temp_grace_days,
+                    include_named,
+                    include_runtime,
+                    allow_unmounted,
+                })?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": "1.0",
+                            "command": "store.gc",
+                            "data": report,
+                        }))?
+                    );
+                } else {
+                    print_store_gc_human(&report);
+                }
+                Ok(0)
+            }
+            StoreCommands::Prune {
+                path,
+                keep_anonymous,
+                keep_failed_attempts,
+                dry_run,
+                no_vacuum,
+                json,
+            } => {
+                if cli.scan_id.is_some() {
+                    anyhow::bail!("--scan-id cannot be combined with `depgraph store prune`");
+                }
+                let (store_path, default_keep) = if let Some(explicit_store) = cli.store {
+                    let configured_keep = canonical_directory(path)
+                        .ok()
+                        .and_then(|root| depgraph_core::Config::load(&root).ok())
+                        .map(|config| config.store.retain_anonymous_snapshots)
+                        .unwrap_or(depgraph_core::DEFAULT_RETAIN_ANONYMOUS_SNAPSHOTS);
+                    (std::path::absolute(explicit_store)?, configured_keep)
+                } else {
+                    let root = canonical_directory(path)?;
+                    let config = depgraph_core::Config::load(&root)?;
+                    (
+                        default_store_path(&root)?,
+                        config.store.retain_anonymous_snapshots,
+                    )
+                };
+                let keep_recent_anonymous = keep_anonymous.unwrap_or(default_keep);
+                let vacuum = if no_vacuum {
+                    RetentionVacuumMode::None
+                } else {
+                    RetentionVacuumMode::ForceFull
+                };
+                let report = prune_single_store(
+                    &store_path,
+                    SnapshotRetentionOptions {
+                        keep_recent_anonymous,
+                        prune_unreferenced_attempts: !keep_failed_attempts,
+                        dry_run,
+                        vacuum,
+                    },
+                )?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": "1.0",
+                            "command": "store.prune",
+                            "data": {
+                                "store": store_path.display().to_string(),
+                                "keep_anonymous": keep_recent_anonymous,
+                                "report": report,
+                            },
+                        }))?
+                    );
+                } else {
+                    print_store_prune_human(&store_path, keep_recent_anonymous, &report);
+                }
+                Ok(0)
+            }
+        },
     }
+}
+
+fn store_gc_status_label(status: StoreGcStatus) -> &'static str {
+    match status {
+        StoreGcStatus::Deleted => "deleted",
+        StoreGcStatus::WouldDelete => "would_delete",
+        StoreGcStatus::KeptActiveRoot => "kept_active_root",
+        StoreGcStatus::SkippedActiveLock => "skipped_active_lock",
+        StoreGcStatus::SkippedNamedSnapshots => "skipped_named_snapshots",
+        StoreGcStatus::SkippedRuntimeSessions => "skipped_runtime_sessions",
+        StoreGcStatus::SkippedGracePeriod => "skipped_grace_period",
+        StoreGcStatus::SkippedUnmountedExternalVolume => "skipped_unmounted_external_volume",
+        StoreGcStatus::SkippedInvalidEntry => "skipped_invalid_entry",
+    }
+}
+
+fn print_store_gc_human(report: &StoreGcReport) {
+    println!("repositories: {}", report.repositories_dir.display());
+    println!("mode: {}", if report.dry_run { "dry-run" } else { "apply" });
+    for entry in &report.entries {
+        let modified = entry.modified_at.as_deref().unwrap_or("unknown");
+        let roots = if entry.scan_roots.is_empty() {
+            "none".to_owned()
+        } else {
+            entry.scan_roots.join(",")
+        };
+        println!(
+            "{} {} dir={} bytes={} modified={} named={} runtime={} roots={} reason={}",
+            store_gc_status_label(entry.status),
+            entry.identity,
+            entry.store_dir.display(),
+            entry.total_bytes,
+            modified,
+            entry.named_snapshot_count,
+            entry.runtime_session_count,
+            roots,
+            entry.reason,
+        );
+    }
+    println!(
+        "summary: scanned={} deleted={} would_delete={} active={} skipped={} reclaimed_bytes={} would_reclaim_bytes={}",
+        report.scanned_entries,
+        report.deleted_count,
+        report.would_delete_count,
+        report.active_count,
+        report.skipped_count,
+        report.reclaimed_bytes,
+        report.would_reclaim_bytes,
+    );
+}
+
+fn print_store_prune_human(
+    store_path: &Path,
+    keep_anonymous: usize,
+    report: &depgraph_store::SnapshotRetentionReport,
+) {
+    println!("store: {}", store_path.display());
+    println!("mode: {}", if report.dry_run { "dry-run" } else { "apply" });
+    println!("keep anonymous snapshots: {keep_anonymous}");
+    println!("protected snapshots: {}", report.protected_snapshots);
+    println!("deleted snapshots: {}", report.snapshots_deleted);
+    println!(
+        "deleted dependents: scans={} build_attempts={} build_audits={} runtime_sessions={} runtime_imports={} cache_entries={}",
+        report.scans_deleted,
+        report.build_attempts_deleted,
+        report.build_audits_deleted,
+        report.runtime_sessions_deleted,
+        report.runtime_imports_deleted,
+        report.cache_entries_deleted,
+    );
+    println!(
+        "vacuum: {} pages={}->{} freelist={}->{} bytes={}->{}",
+        report.vacuum_executed,
+        report.page_count_before,
+        report.page_count_after,
+        report.freelist_pages_before,
+        report.freelist_pages_after,
+        report
+            .db_bytes_before
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        report
+            .db_bytes_after
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+    );
 }
 
 #[cfg(test)]
@@ -4650,13 +4892,15 @@ mod tests {
         assert_eq!(catalog_action_for_command(&control_plane.command), None);
 
         for arguments in [
-            ["depgraph", "mcp", "setup", "--host", "codex"],
-            ["depgraph", "mcp", "status", "--host", "codex"],
-            ["depgraph", "mcp", "update", "--host", "codex"],
-            ["depgraph", "mcp", "uninstall", "--host", "codex"],
+            ["depgraph", "mcp", "setup", "--host", "codex"].as_slice(),
+            ["depgraph", "mcp", "status", "--host", "codex"].as_slice(),
+            ["depgraph", "mcp", "update", "--host", "codex"].as_slice(),
+            ["depgraph", "mcp", "uninstall", "--host", "codex"].as_slice(),
+            ["depgraph", "store", "gc", "--dry-run"].as_slice(),
+            ["depgraph", "store", "prune", "--dry-run"].as_slice(),
         ] {
             let control_plane = <Cli as clap::Parser>::try_parse_from(arguments)
-                .expect("MCP repository control-plane command parses");
+                .expect("local control-plane command parses");
             assert_eq!(catalog_action_for_command(&control_plane.command), None);
         }
 
@@ -4718,6 +4962,12 @@ mod tests {
             2
         );
         assert_eq!(error_exit_code(&anyhow::anyhow!("Git ref is invalid")), 2);
+        assert_eq!(
+            error_exit_code(&anyhow::anyhow!(
+                "--store cannot be combined with `depgraph store gc`"
+            )),
+            2
+        );
         assert_eq!(
             error_exit_code(&anyhow::anyhow!("security policy violation")),
             4

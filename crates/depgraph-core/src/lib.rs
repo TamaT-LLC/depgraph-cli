@@ -60,6 +60,7 @@ mod service_limits;
 mod service_repository;
 mod service_snapshot;
 mod service_store_write;
+pub mod store_gc;
 pub mod symbol_rollup;
 pub mod worker;
 mod worker_memory;
@@ -268,7 +269,11 @@ pub use compiler_precise_graph::{
     COMPILER_PRECISE_GRAPH_CAPABILITY, COMPILER_PRECISE_GRAPH_CONTRACT_VERSION,
     compiler_precise_graph_events, compiler_precise_graph_ndjson, compiler_precise_profile_id,
 };
-pub use config::{Config, DaemonConfig, default_store_path, init_config};
+pub use config::{
+    Config, DEFAULT_RETAIN_ANONYMOUS_SNAPSHOTS, DaemonConfig, STORE_DIR_ENV, StoreConfig,
+    default_repositories_store_dir, default_store_base_dir, default_store_path, init_config,
+    repository_identity,
+};
 pub use daemon::{
     DAEMON_INCREMENTAL_TRACE_SCHEMA_VERSION, DAEMON_STATUS_SCHEMA_VERSION, DaemonAttempt,
     DaemonHandle, DaemonIncrementalTrace, DaemonPhase, DaemonScanFuture, DaemonScanOutcome,
@@ -452,6 +457,11 @@ pub use release_compatibility::{
 };
 pub use release_health::ReleaseHealth;
 pub(crate) use release_health::verify_release_compatibility;
+pub use store_gc::{
+    DEFAULT_EPHEMERAL_TEMP_GRACE_DAYS, DEFAULT_ORPHAN_GRACE_DAYS, StoreGcEntryReport,
+    StoreGcOptions, StoreGcReport, StoreGcStatus, collect_orphan_stores, collect_orphan_stores_in,
+    prune_single_store,
+};
 
 pub fn open_store(path: &Path) -> Result<Store> {
     Store::open(path)

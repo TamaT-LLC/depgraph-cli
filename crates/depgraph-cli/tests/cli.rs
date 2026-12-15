@@ -9109,3 +9109,231 @@ fn issue_623_a_cursor_is_bound_to_the_rollup() {
     assert!(!resume(&with, false));
     assert!(!resume(&without, true));
 }
+
+#[cfg(unix)]
+#[test]
+fn depgraph_store_dir_override_and_store_gc_workflow() {
+    let store_base = tempfile::tempdir().unwrap();
+    let active_root = fixture_root();
+    let unnamed_root = fixture_root();
+    let named_root = fixture_root();
+    let worker_dir = tempfile::tempdir().unwrap();
+    let worker = worker_dir.path().join("go-worker.sh");
+    write_worker(&worker, &complete_worker("file:gc-node"));
+
+    let scan_default_store = |root: &Path| {
+        let output = Command::cargo_bin("depgraph")
+            .unwrap()
+            .env("DEPGRAPH_STORE_DIR", store_base.path())
+            .env("DEPGRAPH_GO_WORKER", &worker)
+            .args(["scan", root.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    scan_default_store(active_root.path());
+    scan_default_store(unnamed_root.path());
+    scan_default_store(named_root.path());
+
+    Command::cargo_bin("depgraph")
+        .unwrap()
+        .current_dir(named_root.path())
+        .env("DEPGRAPH_STORE_DIR", store_base.path())
+        .args(["snapshot", "create", "keep-base"])
+        .assert()
+        .code(0);
+
+    let active_id = depgraph_core::repository_identity(active_root.path());
+    let unnamed_id = depgraph_core::repository_identity(unnamed_root.path());
+    let named_id = depgraph_core::repository_identity(named_root.path());
+
+    let repos_dir = store_base.path().join("repositories");
+    let active_db = repos_dir.join(&active_id).join("graph.db");
+    let unnamed_db = repos_dir.join(&unnamed_id).join("graph.db");
+    let named_db = repos_dir.join(&named_id).join("graph.db");
+    assert!(active_db.is_file());
+    assert!(unnamed_db.is_file());
+    assert!(named_db.is_file());
+
+    // Delete the two ephemeral checkouts so their stores become orphaned.
+    drop(unnamed_root);
+    drop(named_root);
+
+    let dry_out = Command::cargo_bin("depgraph")
+        .unwrap()
+        .env("DEPGRAPH_STORE_DIR", store_base.path())
+        .args(["store", "gc", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry_out.status.code(), Some(0));
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["command"], "store.gc");
+    assert_eq!(dry_json["data"]["dry_run"], true);
+    assert_eq!(dry_json["data"]["scanned_entries"], 3);
+    assert_eq!(dry_json["data"]["would_delete_count"], 1);
+    assert_eq!(dry_json["data"]["active_count"], 1);
+    assert_eq!(dry_json["data"]["skipped_count"], 1);
+    let dry_entries = dry_json["data"]["entries"].as_array().unwrap();
+    assert_eq!(dry_entries.len(), 3);
+    let status_for = |entries: &[serde_json::Value], id: &str| -> String {
+        entries
+            .iter()
+            .find(|entry| entry["identity"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing store gc entry for {id}"))["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(status_for(dry_entries, &active_id), "kept_active_root");
+    assert_eq!(status_for(dry_entries, &unnamed_id), "would_delete");
+    assert_eq!(
+        status_for(dry_entries, &named_id),
+        "skipped_named_snapshots"
+    );
+    assert!(unnamed_db.exists());
+
+    // Default GC deletes only the unnamed ephemeral store.
+    let gc_out = Command::cargo_bin("depgraph")
+        .unwrap()
+        .env("DEPGRAPH_STORE_DIR", store_base.path())
+        .args(["store", "gc", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(gc_out.status.code(), Some(0));
+    let gc_json: serde_json::Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert_eq!(gc_json["data"]["deleted_count"], 1);
+    assert_eq!(gc_json["data"]["active_count"], 1);
+    assert_eq!(gc_json["data"]["skipped_count"], 1);
+    assert!(!unnamed_db.exists());
+    assert!(named_db.exists());
+    assert!(active_db.exists());
+
+    // `--include-named` allows reclaiming the orphaned named store while keeping the active store.
+    let include_named_out = Command::cargo_bin("depgraph")
+        .unwrap()
+        .env("DEPGRAPH_STORE_DIR", store_base.path())
+        .args(["store", "gc", "--include-named", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(include_named_out.status.code(), Some(0));
+    let include_named_json: serde_json::Value =
+        serde_json::from_slice(&include_named_out.stdout).unwrap();
+    assert_eq!(include_named_json["data"]["deleted_count"], 1);
+    assert!(!named_db.exists());
+    assert!(active_db.exists());
+
+    // Passing `--store` to `store gc` is rejected as a usage error (exit code 2).
+    Command::cargo_bin("depgraph")
+        .unwrap()
+        .env("DEPGRAPH_STORE_DIR", store_base.path())
+        .args(["--store", active_db.to_str().unwrap(), "store", "gc"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be combined"));
+}
+
+#[cfg(unix)]
+#[test]
+fn repeated_scans_and_store_prune_bound_anonymous_snapshots_and_compact_db() {
+    let store_base = tempfile::tempdir().unwrap();
+    let root = fixture_root();
+    fs::write(
+        root.path().join(".depgraph.toml"),
+        "schema_version = 1\n[store]\nauto_prune_on_scan = true\nretain_anonymous_snapshots = 2\nauto_vacuum_freelist_percent = 1\n",
+    )
+    .unwrap();
+    let worker_dir = tempfile::tempdir().unwrap();
+    let worker = worker_dir.path().join("go-worker.sh");
+    write_worker(&worker, &complete_worker("file:prune-node"));
+
+    let run_scan = |iteration: usize| {
+        fs::write(
+            root.path().join("go.mod"),
+            format!("module example.com/prune{iteration}\n\ngo 1.24\n"),
+        )
+        .unwrap();
+        let output = Command::cargo_bin("depgraph")
+            .unwrap()
+            .current_dir(root.path())
+            .env("DEPGRAPH_STORE_DIR", store_base.path())
+            .env("DEPGRAPH_GO_WORKER", &worker)
+            .args(["scan", ".", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run_scan(1);
+    run_scan(2);
+    Command::cargo_bin("depgraph")
+        .unwrap()
+        .current_dir(root.path())
+        .env("DEPGRAPH_STORE_DIR", store_base.path())
+        .args(["snapshot", "create", "pinned"])
+        .assert()
+        .code(0);
+
+    for iteration in 3..=6 {
+        run_scan(iteration);
+    }
+
+    let db_path = store_base
+        .path()
+        .join("repositories")
+        .join(depgraph_core::repository_identity(root.path()))
+        .join("graph.db");
+    let inspection = depgraph_store::inspect_store_metadata_read_only(&db_path).unwrap();
+    // Auto-retention keeps `pinned` (named) + 2 most recent anonymous snapshots = 3 total.
+    assert_eq!(inspection.completed_snapshot_count, 3);
+    assert_eq!(inspection.named_snapshot_count, 1);
+
+    let prune_out = Command::cargo_bin("depgraph")
+        .unwrap()
+        .current_dir(root.path())
+        .env("DEPGRAPH_STORE_DIR", store_base.path())
+        .args(["store", "prune", "--keep-anonymous", "1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(prune_out.status.code(), Some(0));
+    let prune_json: serde_json::Value = serde_json::from_slice(&prune_out.stdout).unwrap();
+    assert_eq!(prune_json["command"], "store.prune");
+    assert_eq!(prune_json["data"]["keep_anonymous"], 1);
+    assert_eq!(prune_json["data"]["report"]["protected_snapshots"], 2);
+    assert_eq!(prune_json["data"]["report"]["snapshots_deleted"], 1);
+    assert_eq!(prune_json["data"]["report"]["vacuum_executed"], "full");
+
+    let after_inspection = depgraph_store::inspect_store_metadata_read_only(&db_path).unwrap();
+    assert_eq!(after_inspection.completed_snapshot_count, 2);
+
+    for selector in ["pinned", "current"] {
+        Command::cargo_bin("depgraph")
+            .unwrap()
+            .current_dir(root.path())
+            .env("DEPGRAPH_STORE_DIR", store_base.path())
+            .args(["snapshot", "show", selector])
+            .assert()
+            .code(0);
+    }
+
+    Command::cargo_bin("depgraph")
+        .unwrap()
+        .current_dir(root.path())
+        .env("DEPGRAPH_STORE_DIR", store_base.path())
+        .args(["--scan-id", "some-scan", "store", "prune"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be combined"));
+}
