@@ -55,12 +55,14 @@ import {
   childTraversalKey,
   compareStrings,
   compilerPathKey,
+  createTypeCheckerQuerySession,
   DependencyContractError,
   hasUnpairedSurrogate,
   isAmbientRequireSymbol,
   isCanonicalRelativePath,
   isLexicallyShadowedBinding,
   isModuleLoaderCall,
+  isUnknownSymbolCached,
   MAX_AST_DEPTH,
   MAX_AST_NODES,
   MAX_BINDING_NAME_CHARS,
@@ -91,6 +93,7 @@ import {
 import type {
   QueryCounter,
   ResolutionModeDirective,
+  TypeCheckerQuerySession,
   TypeScriptBindingKind,
   TypeScriptRawCallDispatch,
   TypeScriptRawCallKind,
@@ -255,20 +258,643 @@ async function queryTypeSymbol(
   return await type.getSymbol();
 }
 
+interface RawSymbolTargetsCacheEntry {
+  readonly canonicalDefinitions: Extract<TypeScriptRawDependencyTarget, { kind: "definition" }>[];
+  readonly files: TypeScriptRawDependencyTarget[];
+  readonly external: boolean;
+  readonly repositoryDeclarations: boolean;
+}
+
+interface DependencyCheckerCache {
+  readonly typeByNode: WeakMap<Node, CompilerType | undefined>;
+  readonly typeBySymbolId: Map<number, CompilerType | undefined>;
+  readonly aliasTargetById: Map<number, CompilerSymbol | null>;
+  readonly typeSymbolById: Map<number, CompilerSymbol | undefined>;
+  readonly exportsByModuleId: Map<number, CompilerSymbol[]>;
+  readonly propertiesByTypeId: Map<number, CompilerSymbol[]>;
+  readonly propertyByTypeAndName: Map<string, CompilerSymbol | undefined>;
+  readonly resolvedSignatureByNode: WeakMap<Node, Signature | undefined>;
+  readonly signaturesByTypeAndKind: Map<string, readonly Signature[]>;
+  readonly exportSpecifierTargetByNode: WeakMap<ExportSpecifier, CompilerSymbol | undefined>;
+  readonly rawSymbolTargetsByKey: Map<string, RawSymbolTargetsCacheEntry>;
+}
+
+const DEPENDENCY_BATCH_SIZE = 256;
+const DEPENDENCY_PIPELINE_SIZE = 64;
+const dependencyCheckerCaches = new WeakMap<QueryCounter, DependencyCheckerCache>();
+
+function createDependencyCheckerCache(): DependencyCheckerCache {
+  return {
+    typeByNode: new WeakMap(),
+    typeBySymbolId: new Map(),
+    aliasTargetById: new Map(),
+    typeSymbolById: new Map(),
+    exportsByModuleId: new Map(),
+    propertiesByTypeId: new Map(),
+    propertyByTypeAndName: new Map(),
+    resolvedSignatureByNode: new WeakMap(),
+    signaturesByTypeAndKind: new Map(),
+    exportSpecifierTargetByNode: new WeakMap(),
+    rawSymbolTargetsByKey: new Map(),
+  };
+}
+
+function dependencyCacheFor(counter: QueryCounter): DependencyCheckerCache | undefined {
+  return dependencyCheckerCaches.get(counter);
+}
+
+function collectUncachedWeak<T extends object>(
+  items: readonly T[],
+  isCached: (item: T) => boolean,
+): T[] {
+  const missing: T[] = [];
+  const seen = new WeakSet<T>();
+  for (const item of items) {
+    if (isCached(item)) continue;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    missing.push(item);
+  }
+  return missing;
+}
+
+function shouldEnqueueId(
+  id: number | null,
+  isCached: (id: number) => boolean,
+  seen: Set<number>,
+): id is number {
+  return id !== null && !isCached(id) && !seen.has(id);
+}
+
+function collectUncachedIds<T>(
+  items: readonly T[],
+  extractId: (item: T) => number | null,
+  isCached: (id: number) => boolean,
+): T[] {
+  const missing: T[] = [];
+  const seen = new Set<number>();
+  for (const item of items) {
+    const id = extractId(item);
+    if (!shouldEnqueueId(id, isCached, seen)) continue;
+    seen.add(id);
+    missing.push(item);
+  }
+  return missing;
+}
+
+async function runPipelinedBatch<T, R>(
+  batch: readonly T[],
+  counter: QueryCounter,
+  query: (item: T) => Promise<R>,
+  onResult: (item: T, result: R) => void,
+): Promise<void> {
+  for (let index = 0; index < batch.length; index += 1) beginQuery(counter);
+  const results = await Promise.all(batch.map(query));
+  for (let index = 0; index < batch.length; index += 1) {
+    onResult(batch[index]!, results[index]!);
+  }
+}
+
+async function runPipelinedQueries<T, R>(
+  items: readonly T[],
+  counter: QueryCounter,
+  query: (item: T) => Promise<R>,
+  onResult: (item: T, result: R) => void,
+): Promise<void> {
+  for (let offset = 0; offset < items.length; offset += DEPENDENCY_PIPELINE_SIZE) {
+    await runPipelinedBatch(items.slice(offset, offset + DEPENDENCY_PIPELINE_SIZE), counter, query, onResult);
+  }
+}
+
+async function queryCheckedBatchChunk<T, R>(
+  chunk: T[],
+  counter: QueryCounter,
+  query: (chunk: T[]) => Promise<R[]>,
+  errorMessage: string,
+): Promise<R[]> {
+  beginQuery(counter);
+  const batch = await query(chunk);
+  if (!Array.isArray(batch) || batch.length !== chunk.length) {
+    throw new DependencyContractError(errorMessage);
+  }
+  return batch;
+}
+
+async function runChunkedArrayQuery<T, R>(
+  items: readonly T[],
+  counter: QueryCounter,
+  query: (chunk: T[]) => Promise<R[]>,
+  errorMessage: string,
+  onChunk: (chunk: T[], results: R[]) => void,
+): Promise<void> {
+  for (let offset = 0; offset < items.length; offset += DEPENDENCY_BATCH_SIZE) {
+    const chunk = items.slice(offset, offset + DEPENDENCY_BATCH_SIZE);
+    onChunk(chunk, await queryCheckedBatchChunk(chunk, counter, query, errorMessage));
+  }
+}
+
+function unknownSymbolId(symbol: CompilerSymbol | undefined): number | null {
+  return symbol === undefined ? null : symbol.id;
+}
+
+function aliasSymbolId(symbol: CompilerSymbol): number | null {
+  return (symbol.flags & SymbolFlags.Alias) === 0 ? null : symbol.id;
+}
+
+function normalizeCompilerType(raw: CompilerType | undefined): CompilerType | undefined {
+  if (raw === undefined) return undefined;
+  return raw.isErrorType() ? undefined : raw;
+}
+
+function resolveBatchSymbolEntry(
+  symbol: CompilerSymbol | undefined,
+  unknownCache: ReadonlyMap<number, boolean>,
+): CompilerSymbol | undefined {
+  if (symbol === undefined) return undefined;
+  return unknownCache.get(symbol.id) === true ? undefined : symbol;
+}
+
+function storeBatchSymbols(
+  missing: readonly Node[],
+  returnedSymbols: readonly (CompilerSymbol | undefined)[],
+  session: TypeCheckerQuerySession,
+): void {
+  for (let index = 0; index < missing.length; index += 1) {
+    session.symbolByNode.set(missing[index]!, resolveBatchSymbolEntry(returnedSymbols[index], session.unknownSymbolById));
+  }
+}
+
+function storeBatchTypes(
+  chunk: readonly Node[],
+  results: readonly (CompilerType | undefined)[],
+  cache: DependencyCheckerCache,
+): void {
+  for (let index = 0; index < chunk.length; index += 1) {
+    cache.typeByNode.set(chunk[index]!, normalizeCompilerType(results[index]));
+  }
+}
+
+function storeAliasTargets(
+  aliases: readonly CompilerSymbol[],
+  targets: readonly CompilerSymbol[],
+  unknownCache: ReadonlyMap<number, boolean> | undefined,
+  cache: DependencyCheckerCache,
+): void {
+  for (let index = 0; index < aliases.length; index += 1) {
+    const target = targets[index]!;
+    const isUnknown = unknownCache !== undefined && unknownCache.get(target.id) === true;
+    cache.aliasTargetById.set(aliases[index]!.id, isUnknown ? null : target);
+  }
+}
+
+function storeCallSignatureBatchResult(
+  cache: DependencyCheckerCache,
+  key: string,
+  raw: readonly Signature[],
+): void {
+  if (!Array.isArray(raw) || raw.length > MAX_SYMBOL_DECLARATIONS) {
+    throw new DependencyContractError("call signature response exceeds its bounded cardinality");
+  }
+  cache.signaturesByTypeAndKind.set(key, raw);
+}
+
+interface CallSignaturePrewarmRequest {
+  key: string;
+  type: CompilerType;
+  kind: SignatureKind;
+}
+
+function buildCallSignatureRequest(
+  node: CallExpression | NewExpression | TaggedTemplateExpression,
+  cache: DependencyCheckerCache,
+): CallSignaturePrewarmRequest | null {
+  const calleeType = cache.typeByNode.get(callCallee(node));
+  if (calleeType === undefined) return null;
+  const kind = node.kind === SyntaxKind.NewExpression ? SignatureKind.Construct : SignatureKind.Call;
+  return { key: `${calleeType.id}\0${kind}`, type: calleeType, kind };
+}
+
+function shouldEnqueueCallSignature(
+  request: CallSignaturePrewarmRequest | null,
+  cache: DependencyCheckerCache,
+  seen: ReadonlySet<string>,
+): request is CallSignaturePrewarmRequest {
+  return request !== null && !cache.signaturesByTypeAndKind.has(request.key) && !seen.has(request.key);
+}
+
+function collectCallSignatureRequests(
+  callNodes: readonly (CallExpression | NewExpression | TaggedTemplateExpression)[],
+  cache: DependencyCheckerCache,
+): CallSignaturePrewarmRequest[] {
+  const requests: CallSignaturePrewarmRequest[] = [];
+  const seen = new Set<string>();
+  for (const node of callNodes) {
+    const request = buildCallSignatureRequest(node, cache);
+    if (!shouldEnqueueCallSignature(request, cache, seen)) continue;
+    seen.add(request.key);
+    requests.push(request);
+  }
+  return requests;
+}
+
+async function prewarmUnknownSymbols(
+  checker: Checker,
+  symbols: readonly (CompilerSymbol | undefined)[],
+  counter: QueryCounter,
+): Promise<void> {
+  const unknownCache = counter.session?.unknownSymbolById;
+  if (unknownCache === undefined) return;
+  const toCheck = collectUncachedIds(symbols, unknownSymbolId, (id) => unknownCache.has(id)) as CompilerSymbol[];
+  await runPipelinedQueries(
+    toCheck,
+    counter,
+    (symbol) => checker.isUnknownSymbol(symbol),
+    (symbol, result) => unknownCache.set(symbol.id, result),
+  );
+}
+
+async function prewarmBatchSymbols(
+  checker: Checker,
+  nodes: readonly Node[],
+  counter: QueryCounter,
+): Promise<void> {
+  const session = counter.session;
+  if (session === undefined || session.verifyCorrelation) return;
+  const missing = collectUncachedWeak(nodes, (node) => session.symbolByNode.has(node));
+  const returnedSymbols: (CompilerSymbol | undefined)[] = [];
+  await runChunkedArrayQuery(
+    missing,
+    counter,
+    (chunk) => checker.getSymbolAtLocation(chunk),
+    "dependency prewarm symbol batch cardinality mismatch",
+    (_chunk, batch) => returnedSymbols.push(...batch),
+  );
+  await prewarmUnknownSymbols(checker, returnedSymbols, counter);
+  storeBatchSymbols(missing, returnedSymbols, session);
+}
+
+async function prewarmBatchTypes(
+  checker: Checker,
+  nodes: readonly Node[],
+  counter: QueryCounter,
+): Promise<void> {
+  const cache = dependencyCacheFor(counter);
+  if (cache === undefined) return;
+  const missing = collectUncachedWeak(nodes, (node) => cache.typeByNode.has(node));
+  await runChunkedArrayQuery(
+    missing,
+    counter,
+    (chunk) => checker.getTypeAtLocation(chunk),
+    "dependency prewarm type batch cardinality mismatch",
+    (chunk, batch) => storeBatchTypes(chunk, batch, cache),
+  );
+}
+
+async function prewarmResolvedSignatures(
+  checker: Checker,
+  nodes: readonly (CallExpression | NewExpression | TaggedTemplateExpression)[],
+  counter: QueryCounter,
+): Promise<void> {
+  const cache = dependencyCacheFor(counter);
+  if (cache === undefined) return;
+  const missing = collectUncachedWeak(nodes, (node) => cache.resolvedSignatureByNode.has(node));
+  await runPipelinedQueries(
+    missing,
+    counter,
+    (node) => checker.getResolvedSignature(node),
+    (node, signature) => cache.resolvedSignatureByNode.set(node, signature),
+  );
+}
+
+async function prewarmAliasTargets(
+  checker: Checker,
+  symbols: readonly CompilerSymbol[],
+  counter: QueryCounter,
+): Promise<void> {
+  const cache = dependencyCacheFor(counter);
+  if (cache === undefined) return;
+  const aliases = collectUncachedIds(symbols, aliasSymbolId, (id) => cache.aliasTargetById.has(id));
+  const targets: CompilerSymbol[] = [];
+  await runPipelinedQueries(
+    aliases,
+    counter,
+    (symbol) => checker.getAliasedSymbol(symbol),
+    (_symbol, resolved) => targets.push(resolved),
+  );
+  await prewarmUnknownSymbols(checker, targets, counter);
+  storeAliasTargets(aliases, targets, counter.session?.unknownSymbolById, cache);
+}
+
+async function queryExportSpecifierLocalTarget(
+  checker: Checker,
+  element: ExportSpecifier,
+  counter: QueryCounter,
+): Promise<CompilerSymbol | undefined> {
+  const cache = dependencyCacheFor(counter);
+  if (cache !== undefined && cache.exportSpecifierTargetByNode.has(element)) {
+    return cache.exportSpecifierTargetByNode.get(element);
+  }
+  beginQuery(counter);
+  const target = await checker.getExportSpecifierLocalTargetSymbol(element);
+  cache?.exportSpecifierTargetByNode.set(element, target);
+  return target;
+}
+
+function recordExportSpecifierPrewarmResult(
+  cache: DependencyCheckerCache,
+  returned: CompilerSymbol[],
+  specifier: ExportSpecifier,
+  symbol: CompilerSymbol | undefined,
+): void {
+  cache.exportSpecifierTargetByNode.set(specifier, symbol);
+  if (symbol !== undefined) returned.push(symbol);
+}
+
+async function prewarmExportSpecifierTargets(
+  checker: Checker,
+  specifiers: readonly ExportSpecifier[],
+  counter: QueryCounter,
+): Promise<CompilerSymbol[]> {
+  const cache = dependencyCacheFor(counter);
+  if (cache === undefined) return [];
+  const missing = collectUncachedWeak(specifiers, (specifier) => cache.exportSpecifierTargetByNode.has(specifier));
+  const returned: CompilerSymbol[] = [];
+  await runPipelinedQueries(
+    missing,
+    counter,
+    (specifier) => checker.getExportSpecifierLocalTargetSymbol(specifier),
+    (specifier, symbol) => recordExportSpecifierPrewarmResult(cache, returned, specifier, symbol),
+  );
+  return returned;
+}
+
+async function prewarmCallSignatures(
+  checker: Checker,
+  callNodes: readonly (CallExpression | NewExpression | TaggedTemplateExpression)[],
+  counter: QueryCounter,
+): Promise<void> {
+  const cache = dependencyCacheFor(counter);
+  if (cache === undefined) return;
+  const requests = collectCallSignatureRequests(callNodes, cache);
+  await runPipelinedQueries(
+    requests,
+    counter,
+    (item) => checker.getSignaturesOfType(item.type, item.kind),
+    (item, raw) => storeCallSignatureBatchResult(cache, item.key, raw),
+  );
+}
+
+interface PrewarmTargetBuckets {
+  readonly symbolNodes: Node[];
+  readonly typeNodes: Node[];
+  readonly callNodes: (CallExpression | NewExpression | TaggedTemplateExpression)[];
+  readonly exportSpecifiers: ExportSpecifier[];
+}
+
+function pushNodeWithTerminal(node: Node, symbolNodes: Node[]): void {
+  symbolNodes.push(node);
+  const terminal = terminalIdentifier(node);
+  if (terminal !== null) symbolNodes.push(terminal);
+}
+
+function collectPrewarmNamedBindings(namedBindings: NonNullable<ImportDeclaration["importClause"]>["namedBindings"], symbolNodes: Node[]): void {
+  if (namedBindings === undefined) return;
+  if (namedBindings.kind === SyntaxKind.NamespaceImport) {
+    symbolNodes.push(namedBindings.name);
+    return;
+  }
+  for (const element of namedBindings.elements) symbolNodes.push(element.name);
+}
+
+function collectPrewarmNodesFromImport(
+  declaration: ImportDeclaration,
+  buckets: PrewarmTargetBuckets,
+): void {
+  buckets.symbolNodes.push(declaration.moduleSpecifier);
+  const clause = declaration.importClause;
+  if (clause === undefined) return;
+  if (clause.name !== undefined) buckets.symbolNodes.push(clause.name);
+  collectPrewarmNamedBindings(clause.namedBindings, buckets.symbolNodes);
+}
+
+function collectPrewarmExportSpecifier(element: ExportSpecifier, buckets: PrewarmTargetBuckets): void {
+  buckets.symbolNodes.push(element.name);
+  if (element.propertyName !== undefined) buckets.symbolNodes.push(element.propertyName);
+  buckets.exportSpecifiers.push(element);
+}
+
+function collectPrewarmExportClause(
+  clause: ExportDeclaration["exportClause"],
+  buckets: PrewarmTargetBuckets,
+): void {
+  if (clause === undefined) return;
+  if (clause.kind === SyntaxKind.NamespaceExport) {
+    buckets.symbolNodes.push(clause.name);
+    return;
+  }
+  for (const element of clause.elements) collectPrewarmExportSpecifier(element, buckets);
+}
+
+function collectPrewarmNodesFromExport(
+  declaration: ExportDeclaration,
+  buckets: PrewarmTargetBuckets,
+): void {
+  if (declaration.moduleSpecifier !== undefined) buckets.symbolNodes.push(declaration.moduleSpecifier);
+  collectPrewarmExportClause(declaration.exportClause, buckets);
+}
+
+function collectPrewarmNodesFromCall(
+  node: CallExpression | NewExpression | TaggedTemplateExpression,
+  buckets: PrewarmTargetBuckets,
+): void {
+  const callee = callCallee(node);
+  pushNodeWithTerminal(callee, buckets.symbolNodes);
+  if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+    const receiver = (callee as unknown as { readonly expression: Node }).expression;
+    buckets.symbolNodes.push(receiver);
+    buckets.typeNodes.push(receiver);
+  }
+  buckets.typeNodes.push(callee);
+  buckets.callNodes.push(node);
+}
+
+function collectPrewarmTypeReference(node: Node, buckets: PrewarmTargetBuckets): void {
+  const typeName = (node as TypeReferenceNode).typeName;
+  pushNodeWithTerminal(typeName, buckets.symbolNodes);
+  buckets.typeNodes.push(typeName);
+}
+
+function collectPrewarmTypeQuery(node: Node, buckets: PrewarmTargetBuckets): void {
+  pushNodeWithTerminal((node as TypeQueryNode).exprName, buckets.symbolNodes);
+}
+
+function collectPrewarmHeritage(node: Node, buckets: PrewarmTargetBuckets): void {
+  pushNodeWithTerminal((node as Node & { readonly expression: Node }).expression, buckets.symbolNodes);
+}
+
+type PrewarmNodeCollector = (node: Node, buckets: PrewarmTargetBuckets) => void;
+
+const PREWARM_NODE_COLLECTORS = new Map<SyntaxKind, PrewarmNodeCollector>([
+  [SyntaxKind.ImportDeclaration, (node, buckets) => collectPrewarmNodesFromImport(node as ImportDeclaration, buckets)],
+  [SyntaxKind.ExportDeclaration, (node, buckets) => collectPrewarmNodesFromExport(node as ExportDeclaration, buckets)],
+  [SyntaxKind.ImportEqualsDeclaration, (node, buckets) => buckets.symbolNodes.push((node as ImportEqualsDeclaration).name)],
+  [SyntaxKind.TypeReference, collectPrewarmTypeReference],
+  [SyntaxKind.TypeQuery, collectPrewarmTypeQuery],
+  [SyntaxKind.ExpressionWithTypeArguments, collectPrewarmHeritage],
+  [SyntaxKind.CallExpression, (node, buckets) => collectPrewarmNodesFromCall(node as CallExpression, buckets)],
+  [SyntaxKind.NewExpression, (node, buckets) => collectPrewarmNodesFromCall(node as NewExpression, buckets)],
+  [SyntaxKind.TaggedTemplateExpression, (node, buckets) => collectPrewarmNodesFromCall(node as TaggedTemplateExpression, buckets)],
+]);
+
+function collectPrewarmNodesFromNode(node: Node, buckets: PrewarmTargetBuckets): void {
+  const collector = PREWARM_NODE_COLLECTORS.get(node.kind);
+  if (collector !== undefined) collector(node, buckets);
+}
+
+function createPrewarmBuckets(): PrewarmTargetBuckets {
+  return { symbolNodes: [], typeNodes: [], callNodes: [], exportSpecifiers: [] };
+}
+
+function mergePrewarmBuckets(target: PrewarmTargetBuckets, source: PrewarmTargetBuckets): void {
+  target.symbolNodes.push(...source.symbolNodes);
+  target.typeNodes.push(...source.typeNodes);
+  target.callNodes.push(...source.callNodes);
+  target.exportSpecifiers.push(...source.exportSpecifiers);
+}
+
+function collectPrewarmTargetsForSource(
+  source: TypeScriptSemanticSource,
+  buckets: PrewarmTargetBuckets,
+): void {
+  if (!source.syntacticallyValid) return;
+  let visited = 0;
+  let exceeded = false;
+  const local = createPrewarmBuckets();
+  const walk = (node: Node, depth: number): void => {
+    if (exceeded || depth > MAX_AST_DEPTH || visited >= MAX_AST_NODES) {
+      exceeded = true;
+      return;
+    }
+    visited += 1;
+    collectPrewarmNodesFromNode(node, local);
+    node.forEachChild((child) => {
+      walk(child, depth + 1);
+      return undefined;
+    });
+  };
+  walk(source.sourceFile, 0);
+  if (!exceeded) mergePrewarmBuckets(buckets, local);
+}
+
+function collectResolvedPrewarmSymbols(
+  symbolNodes: readonly Node[],
+  exportTargets: readonly CompilerSymbol[],
+  session: TypeCheckerQuerySession,
+): CompilerSymbol[] {
+  const resolvedSymbols: CompilerSymbol[] = [...exportTargets];
+  for (const node of symbolNodes) {
+    const symbol = session.symbolByNode.get(node);
+    if (symbol !== undefined) resolvedSymbols.push(symbol);
+  }
+  return resolvedSymbols;
+}
+
+async function prewarmDependencySources(
+  checker: Checker,
+  dependencySources: readonly TypeScriptSemanticSource[],
+  counter: QueryCounter,
+): Promise<void> {
+  const session = counter.session;
+  if (session === undefined || session.verifyCorrelation) return;
+  const buckets = createPrewarmBuckets();
+  for (const source of dependencySources) collectPrewarmTargetsForSource(source, buckets);
+  await prewarmBatchSymbols(checker, buckets.symbolNodes, counter);
+  const exportTargets = await prewarmExportSpecifierTargets(checker, buckets.exportSpecifiers, counter);
+  await prewarmAliasTargets(checker, collectResolvedPrewarmSymbols(buckets.symbolNodes, exportTargets, session), counter);
+  await prewarmBatchTypes(checker, buckets.typeNodes, counter);
+  await prewarmResolvedSignatures(checker, buckets.callNodes, counter);
+  await prewarmCallSignatures(checker, buckets.callNodes, counter);
+}
+
+async function queryCachedNodeType(
+  checker: Checker,
+  node: Node,
+  counter: QueryCounter,
+  cache: DependencyCheckerCache,
+): Promise<CompilerType | undefined> {
+  if (cache.typeByNode.has(node)) return cache.typeByNode.get(node);
+  beginQuery(counter);
+  const resolved = normalizeCompilerType(await checker.getTypeAtLocation(node));
+  cache.typeByNode.set(node, resolved);
+  return resolved;
+}
+
+function assertSingleTypeBatchResult(
+  batch: (CompilerType | undefined)[],
+  purpose: string,
+): CompilerType | undefined {
+  if (!Array.isArray(batch) || batch.length !== 1) {
+    throw new DependencyContractError(`${purpose} type batch cardinality mismatch`);
+  }
+  return batch[0];
+}
+
+function compilerTypeId(type: CompilerType | undefined): number | undefined {
+  return type === undefined ? undefined : type.id;
+}
+
+function assertCorrelatedSingleType(
+  batchType: CompilerType | undefined,
+  singleton: CompilerType | undefined,
+  purpose: string,
+): CompilerType | undefined {
+  if (compilerTypeId(batchType) !== compilerTypeId(singleton)) {
+    throw new DependencyContractError(`${purpose} type response correlation mismatch`);
+  }
+  return normalizeCompilerType(batchType);
+}
+
+async function queryCorrelatedSingleType<T>(
+  queryBatch: (items: [T]) => Promise<(CompilerType | undefined)[]>,
+  querySingle: (item: T) => Promise<CompilerType | undefined>,
+  item: T,
+  counter: QueryCounter,
+  purpose: string,
+): Promise<CompilerType | undefined> {
+  beginQuery(counter);
+  const batchType = assertSingleTypeBatchResult(await queryBatch([item]), purpose);
+  beginQuery(counter);
+  return assertCorrelatedSingleType(batchType, await querySingle(item), purpose);
+}
+
 async function queryTypeAtLocation(
   checker: Checker,
   node: Node,
   counter: QueryCounter,
   purpose: string,
 ): Promise<CompilerType | undefined> {
+  const cache = dependencyCacheFor(counter);
+  if (cache !== undefined) return queryCachedNodeType(checker, node, counter, cache);
+  return queryCorrelatedSingleType(
+    (items) => checker.getTypeAtLocation(items),
+    (target) => checker.getTypeAtLocation(target),
+    node,
+    counter,
+    purpose,
+  );
+}
+
+async function queryCachedSymbolType(
+  checker: Checker,
+  symbol: CompilerSymbol,
+  counter: QueryCounter,
+  cache: DependencyCheckerCache,
+): Promise<CompilerType | undefined> {
+  if (cache.typeBySymbolId.has(symbol.id)) return cache.typeBySymbolId.get(symbol.id);
   beginQuery(counter);
-  const batch = await checker.getTypeAtLocation([node]);
-  if (!Array.isArray(batch) || batch.length !== 1) throw new DependencyContractError(`${purpose} type batch cardinality mismatch`);
-  beginQuery(counter);
-  const singleton = await checker.getTypeAtLocation(node);
-  if (batch[0]?.id !== singleton?.id) throw new DependencyContractError(`${purpose} type response correlation mismatch`);
-  const type: CompilerType | undefined = batch[0];
-  return type === undefined || type.isErrorType() ? undefined : type;
+  const resolved = normalizeCompilerType(await checker.getTypeOfSymbol(symbol));
+  cache.typeBySymbolId.set(symbol.id, resolved);
+  return resolved;
 }
 
 async function queryTypeOfSymbol(
@@ -277,29 +903,48 @@ async function queryTypeOfSymbol(
   counter: QueryCounter,
   purpose: string,
 ): Promise<CompilerType | undefined> {
-  beginQuery(counter);
-  const batch = await checker.getTypeOfSymbol([symbol]);
-  if (!Array.isArray(batch) || batch.length !== 1) {
-    throw new DependencyContractError(`${purpose} type batch cardinality mismatch`);
-  }
-  beginQuery(counter);
-  const singleton = await checker.getTypeOfSymbol(symbol);
-  if (batch[0]?.id !== singleton?.id) {
-    throw new DependencyContractError(`${purpose} type response correlation mismatch`);
-  }
-  const type: CompilerType | undefined = batch[0];
-  return type === undefined || type.isErrorType() ? undefined : type;
+  const cache = dependencyCacheFor(counter);
+  if (cache !== undefined) return queryCachedSymbolType(checker, symbol, counter, cache);
+  return queryCorrelatedSingleType(
+    (items) => checker.getTypeOfSymbol(items),
+    (target) => checker.getTypeOfSymbol(target),
+    symbol,
+    counter,
+    purpose,
+  );
 }
 
 async function compilerTypeSymbol(
   type: CompilerType,
   counter: QueryCounter,
 ): Promise<CompilerSymbol | undefined> {
+  const cache = dependencyCacheFor(counter);
+  if (cache !== undefined && cache.typeSymbolById.has(type.id)) {
+    return cache.typeSymbolById.get(type.id);
+  }
   beginQuery(counter);
   const alias = await type.getAliasSymbol();
-  if (alias !== undefined) return alias;
+  if (alias !== undefined) {
+    cache?.typeSymbolById.set(type.id, alias);
+    return alias;
+  }
   beginQuery(counter);
-  return await type.getSymbol();
+  const direct = await type.getSymbol();
+  cache?.typeSymbolById.set(type.id, direct);
+  return direct;
+}
+
+async function queryUncachedAliasTarget(
+  checker: Checker,
+  symbol: CompilerSymbol,
+  counter: QueryCounter,
+  cache: DependencyCheckerCache | undefined,
+): Promise<CompilerSymbol | null> {
+  beginQuery(counter);
+  const target = await checker.getAliasedSymbol(symbol);
+  const resolved = await isUnknownSymbolCached(checker, target, counter) ? null : target;
+  cache?.aliasTargetById.set(symbol.id, resolved);
+  return resolved;
 }
 
 async function unwrapAlias(
@@ -308,10 +953,11 @@ async function unwrapAlias(
   counter: QueryCounter,
 ): Promise<CompilerSymbol | null> {
   if ((symbol.flags & SymbolFlags.Alias) === 0) return symbol;
-  beginQuery(counter);
-  const target = await checker.getAliasedSymbol(symbol);
-  beginQuery(counter);
-  return await checker.isUnknownSymbol(target) ? null : target;
+  const cache = dependencyCacheFor(counter);
+  if (cache !== undefined && cache.aliasTargetById.has(symbol.id)) {
+    return cache.aliasTargetById.get(symbol.id)!;
+  }
+  return queryUncachedAliasTarget(checker, symbol, counter, cache);
 }
 
 function leftmostIdentifier(node: Node): Identifier | null {
@@ -506,6 +1152,18 @@ function sourcePathMap(sources: readonly TypeScriptSemanticSource[]): Map<string
   return result;
 }
 
+function selectTargetsByPreference(
+  entry: RawSymbolTargetsCacheEntry,
+  index: DefinitionIndex,
+  preferType: boolean,
+): { targets: TypeScriptRawDependencyTarget[]; external: boolean; repositoryDeclarations: boolean } {
+  const { canonicalDefinitions, files, external, repositoryDeclarations } = entry;
+  const preferred = canonicalDefinitions.filter((target) => index.definitions.get(target.key)?.graphKind === (preferType ? "type" : "symbol"));
+  const alternate = canonicalDefinitions.filter((target) => index.definitions.get(target.key)?.graphKind === (preferType ? "symbol" : "type"));
+  const selected = preferred.length > 0 ? preferred : alternate.length > 0 ? alternate : canonicalDefinitions;
+  return { targets: selected.length > 0 ? selected : files, external, repositoryDeclarations };
+}
+
 async function compilerSymbolTargets(
   symbol: CompilerSymbol,
   checker: Checker,
@@ -517,6 +1175,10 @@ async function compilerSymbolTargets(
 ): Promise<{ targets: TypeScriptRawDependencyTarget[]; external: boolean; repositoryDeclarations: boolean }> {
   const unwrapped = await unwrapAlias(checker, symbol, counter);
   if (unwrapped === null) return { targets: [], external: false, repositoryDeclarations: false };
+  const cache = dependencyCacheFor(counter);
+  const cacheKey = cache === undefined ? "" : `${unwrapped.id}:${allowCrossSourceDeclaration ? 1 : 0}`;
+  const cachedEntry = cache?.rawSymbolTargetsByKey.get(cacheKey);
+  if (cachedEntry !== undefined) return selectTargetsByPreference(cachedEntry, index, preferType);
   if (unwrapped.declarations.length > MAX_SYMBOL_DECLARATIONS) throw new DependencyContractError("dependency symbol declaration limit exceeded");
   const definitions: TypeScriptRawDependencyTarget[] = [];
   const files: TypeScriptRawDependencyTarget[] = [];
@@ -555,11 +1217,16 @@ async function compilerSymbolTargets(
     const keys = index.byDeclaration.get(declarationKey(source.relativePath, startOffset, endOffset)) ?? [];
     for (const key of keys) definitions.push({ kind: "definition", key });
   }
-  const canonicalDefinitions = deduplicateTargets(definitions).filter((target): target is Extract<TypeScriptRawDependencyTarget, { kind: "definition" }> => target.kind === "definition");
-  const preferred = canonicalDefinitions.filter((target) => index.definitions.get(target.key)?.graphKind === (preferType ? "type" : "symbol"));
-  const alternate = canonicalDefinitions.filter((target) => index.definitions.get(target.key)?.graphKind === (preferType ? "symbol" : "type"));
-  const selected = preferred.length > 0 ? preferred : alternate.length > 0 ? alternate : canonicalDefinitions;
-  return { targets: selected.length > 0 ? selected : deduplicateTargets(files), external, repositoryDeclarations };
+  const entry: RawSymbolTargetsCacheEntry = {
+    canonicalDefinitions: deduplicateTargets(definitions).filter(
+      (target): target is Extract<TypeScriptRawDependencyTarget, { kind: "definition" }> => target.kind === "definition",
+    ),
+    files: deduplicateTargets(files),
+    external,
+    repositoryDeclarations,
+  };
+  cache?.rawSymbolTargetsByKey.set(cacheKey, entry);
+  return selectTargetsByPreference(entry, index, preferType);
 }
 
 async function collectModuleExportProofs(
@@ -625,65 +1292,83 @@ async function collectModuleExportProofs(
     for (const key of definitionKeys) proof.definitionKeys.add(key);
     proofKeys.set(proofKey, proof);
   };
-  const queryExports = async (moduleSymbol: CompilerSymbol): Promise<CompilerSymbol[]> => {
+  const fetchBoundedSymbols = async (
+    query: () => Promise<readonly CompilerSymbol[]>,
+    label: string,
+  ): Promise<readonly CompilerSymbol[]> => {
     beginQuery(counter);
-    const first = await checker.getExportsOfModule(moduleSymbol);
-    if (!Array.isArray(first) || first.length > MAX_EXPORTS_PER_MODULE) {
-      throw new DependencyContractError("module export response exceeds its bounded cardinality");
+    const raw = await query();
+    if (!Array.isArray(raw) || raw.length > MAX_EXPORTS_PER_MODULE) {
+      throw new DependencyContractError(`${label} exceeds its bounded cardinality`);
     }
-    beginQuery(counter);
-    const second = await checker.getExportsOfModule(moduleSymbol);
-    if (!Array.isArray(second) || second.length > MAX_EXPORTS_PER_MODULE) {
-      throw new DependencyContractError("module export response exceeds its bounded cardinality");
+    return raw;
+  };
+  const symbolsEqual = (left: CompilerSymbol, right: CompilerSymbol | undefined): boolean => (
+    right !== undefined && left.id === right.id && left.name === right.name
+  );
+  const assertSymbolListCorrelated = (
+    firstCanonical: readonly CompilerSymbol[],
+    secondCanonical: readonly CompilerSymbol[],
+    label: string,
+  ): void => {
+    if (secondCanonical.length !== firstCanonical.length) {
+      throw new DependencyContractError(`${label} correlation mismatch`);
     }
-    const canonical = (symbols: readonly CompilerSymbol[]): CompilerSymbol[] => {
-      const sorted = [...symbols].sort((left, right) => left.id - right.id || compareStrings(left.name, right.name));
-      for (let indexValue = 1; indexValue < sorted.length; indexValue += 1) {
-        if (sorted[indexValue - 1]!.id === sorted[indexValue]!.id && sorted[indexValue - 1]!.name === sorted[indexValue]!.name) {
-          throw new DependencyContractError("module export response contains duplicate symbols");
-        }
+    for (let indexValue = 0; indexValue < firstCanonical.length; indexValue += 1) {
+      if (!symbolsEqual(firstCanonical[indexValue]!, secondCanonical[indexValue])) {
+        throw new DependencyContractError(`${label} correlation mismatch`);
       }
-      return sorted;
-    };
-    const firstCanonical = canonical(first);
-    const secondCanonical = canonical(second);
-    if (
-      secondCanonical.length !== firstCanonical.length
-      || firstCanonical.some((symbol, indexValue) => (
-        symbol.id !== secondCanonical[indexValue]?.id || symbol.name !== secondCanonical[indexValue]?.name
-      ))
-    ) throw new DependencyContractError("module export response correlation mismatch");
-    return firstCanonical;
+    }
+  };
+  const sortSymbolsByIdAndName = (symbols: readonly CompilerSymbol[]): CompilerSymbol[] => (
+    [...symbols].sort((left, right) => left.id - right.id || compareStrings(left.name, right.name))
+  );
+  const assertNoDuplicateSymbols = (sorted: readonly CompilerSymbol[], label: string): void => {
+    for (let indexValue = 1; indexValue < sorted.length; indexValue += 1) {
+      if (symbolsEqual(sorted[indexValue - 1]!, sorted[indexValue])) {
+        throw new DependencyContractError(`${label} contains duplicate symbols`);
+      }
+    }
+  };
+  const canonicalizeSymbolList = (symbols: readonly CompilerSymbol[], label: string): CompilerSymbol[] => {
+    const sorted = sortSymbolsByIdAndName(symbols);
+    assertNoDuplicateSymbols(sorted, label);
+    return sorted;
+  };
+  const queryCachedSymbolList = async (
+    cacheMap: Map<number, CompilerSymbol[]>,
+    key: number,
+    query: () => Promise<readonly CompilerSymbol[]>,
+    label: string,
+  ): Promise<CompilerSymbol[]> => {
+    const cached = cacheMap.get(key);
+    if (cached !== undefined) return cached;
+    const sorted = canonicalizeSymbolList(await fetchBoundedSymbols(query, label), label);
+    cacheMap.set(key, sorted);
+    return sorted;
+  };
+  const queryCorrelatedSymbolList = async (
+    query: () => Promise<readonly CompilerSymbol[]>,
+    label: string,
+  ): Promise<CompilerSymbol[]> => {
+    const first = sortSymbolsByIdAndName(await fetchBoundedSymbols(query, label));
+    const second = sortSymbolsByIdAndName(await fetchBoundedSymbols(query, label));
+    assertSymbolListCorrelated(first, second, label);
+    assertNoDuplicateSymbols(first, label);
+    return first;
+  };
+  const cache = dependencyCacheFor(counter);
+  const queryExports = async (moduleSymbol: CompilerSymbol): Promise<CompilerSymbol[]> => {
+    const label = "module export response";
+    const query = () => checker.getExportsOfModule(moduleSymbol);
+    if (cache !== undefined) return queryCachedSymbolList(cache.exportsByModuleId, moduleSymbol.id, query, label);
+    return queryCorrelatedSymbolList(query, label);
   };
   const queryProperties = async (type: CompilerType): Promise<CompilerSymbol[]> => {
-    beginQuery(counter);
-    const first = await checker.getPropertiesOfType(type);
-    if (!Array.isArray(first) || first.length > MAX_EXPORTS_PER_MODULE) {
-      throw new DependencyContractError("export-equals property response exceeds its bounded cardinality");
-    }
-    beginQuery(counter);
-    const second = await checker.getPropertiesOfType(type);
-    if (!Array.isArray(second) || second.length > MAX_EXPORTS_PER_MODULE) {
-      throw new DependencyContractError("export-equals property response exceeds its bounded cardinality");
-    }
-    const canonical = (symbols: readonly CompilerSymbol[]): CompilerSymbol[] => (
-      [...symbols].sort((left, right) => left.id - right.id || compareStrings(left.name, right.name))
-    );
-    const firstCanonical = canonical(first);
-    const secondCanonical = canonical(second);
-    if (
-      secondCanonical.length !== firstCanonical.length
-      || firstCanonical.some((symbol, indexValue) => (
-        symbol.id !== secondCanonical[indexValue]?.id || symbol.name !== secondCanonical[indexValue]?.name
-      ))
-    ) throw new DependencyContractError("export-equals property response correlation mismatch");
-    for (let indexValue = 1; indexValue < firstCanonical.length; indexValue += 1) {
-      if (
-        firstCanonical[indexValue - 1]!.id === firstCanonical[indexValue]!.id
-        && firstCanonical[indexValue - 1]!.name === firstCanonical[indexValue]!.name
-      ) throw new DependencyContractError("export-equals property response contains duplicate symbols");
-    }
-    return firstCanonical;
+    const label = "export-equals property response";
+    const query = () => checker.getPropertiesOfType(type);
+    if (cache !== undefined) return queryCachedSymbolList(cache.propertiesByTypeId, type.id, query, label);
+    return queryCorrelatedSymbolList(query, label);
   };
   const visitTypeProperties = async (
     source: TypeScriptSemanticSource,
@@ -756,7 +1441,36 @@ async function collectModuleExportProofs(
       }
     }
   };
-  for (const source of [...sources].sort((left, right) => compareStrings(left.relativePath, right.relativePath))) {
+  const sortedSources = [...sources].sort((left, right) => compareStrings(left.relativePath, right.relativePath));
+  if (cache !== undefined && counter.session !== undefined && !counter.session.verifyCorrelation) {
+    const validSources = sortedSources.filter((source) => source.syntacticallyValid);
+    await prewarmBatchSymbols(checker, validSources.map((source) => source.sourceFile), counter);
+    const moduleSymbols: CompilerSymbol[] = [];
+    const seenModules = new Set<number>();
+    for (const source of validSources) {
+      const symbol = counter.session.symbolByNode.get(source.sourceFile);
+      if (symbol === undefined || seenModules.has(symbol.id) || cache.exportsByModuleId.has(symbol.id)) continue;
+      seenModules.add(symbol.id);
+      moduleSymbols.push(symbol);
+    }
+    const allExportedSymbols: CompilerSymbol[] = [];
+    for (let offset = 0; offset < moduleSymbols.length; offset += DEPENDENCY_PIPELINE_SIZE) {
+      const batch = moduleSymbols.slice(offset, offset + DEPENDENCY_PIPELINE_SIZE);
+      for (let indexValue = 0; indexValue < batch.length; indexValue += 1) beginQuery(counter);
+      const results = await Promise.all(batch.map((symbol) => checker.getExportsOfModule(symbol)));
+      for (let indexValue = 0; indexValue < batch.length; indexValue += 1) {
+        const raw = results[indexValue];
+        if (!Array.isArray(raw) || raw.length > MAX_EXPORTS_PER_MODULE) {
+          throw new DependencyContractError("module export response exceeds its bounded cardinality");
+        }
+        const sorted = canonicalizeSymbolList(raw, "module export response contains duplicate symbols");
+        cache.exportsByModuleId.set(batch[indexValue]!.id, sorted);
+        allExportedSymbols.push(...sorted);
+      }
+    }
+    await prewarmAliasTargets(checker, allExportedSymbols, counter);
+  }
+  for (const source of sortedSources) {
     if (!source.syntacticallyValid) continue;
     const moduleSymbol = await querySymbol(checker, source.sourceFile, counter, "source module");
     if (moduleSymbol === undefined) continue;
@@ -1077,30 +1791,110 @@ function importedName(specifier: ImportSpecifier): string {
   return (source as Node & { readonly text: string }).text;
 }
 
+const directImportBindingOriginsCache = new WeakMap<Node, Map<string, BindingProvenance[]>>();
+
+function appendScopeOrigin(
+  byName: Map<string, BindingProvenance[]>,
+  localName: string,
+  origin: BindingProvenance,
+): void {
+  let list = byName.get(localName);
+  if (list === undefined) {
+    list = [];
+    byName.set(localName, list);
+  }
+  list.push(origin);
+}
+
+function exportPathForBindingKind(bindingKind: BindingKind, imported: string): string[] {
+  return bindingKind === "namespace" || bindingKind === "import_equals" ? [] : [imported];
+}
+
+function externalTargetsForBinding(moduleSpecifier: string, imported: string): TypeScriptRawDependencyTarget[] {
+  return isExternalModuleSpecifier(moduleSpecifier) ? [externalTarget(moduleSpecifier, imported)] : [];
+}
+
+function buildBindingProvenance(
+  binding: Node,
+  moduleSpecifier: string,
+  imported: string,
+  directive: ResolutionModeDirective,
+  bindingKind: BindingKind,
+  typeOnly: boolean,
+): BindingProvenance {
+  return {
+    moduleSpecifier,
+    importedName: imported,
+    exportPath: exportPathForBindingKind(bindingKind, imported),
+    targets: externalTargetsForBinding(moduleSpecifier, imported),
+    resolutionMode: directive.mode,
+    resolutionModeError: directive.error,
+    ...(directive.proof === undefined ? {} : { resolutionModeProof: directive.proof }),
+    bindingKind,
+    typeOnly,
+    bindingOrigin: bindingDeclarationOrigin(binding),
+  };
+}
+
+type ImportBindingVisitor = (
+  binding: Identifier,
+  imported: string,
+  bindingKind: BindingKind,
+  typeOnly: boolean,
+) => void;
+
+function visitNamedImportElements(
+  elements: readonly ImportSpecifier[],
+  clauseTypeOnly: boolean,
+  onBinding: ImportBindingVisitor,
+): void {
+  for (const element of elements) {
+    onBinding(element.name, importedName(element), "named", clauseTypeOnly || element.isTypeOnly);
+  }
+}
+
+function visitNamedImportBindings(
+  namedBindings: NonNullable<ImportDeclaration["importClause"]>["namedBindings"],
+  clauseTypeOnly: boolean,
+  onBinding: ImportBindingVisitor,
+): void {
+  if (namedBindings === undefined) return;
+  if (namedBindings.kind === SyntaxKind.NamespaceImport) {
+    onBinding(namedBindings.name, "*", "namespace", clauseTypeOnly);
+    return;
+  }
+  visitNamedImportElements(namedBindings.elements, clauseTypeOnly, onBinding);
+}
+
+function visitImportClauseBindings(
+  clause: NonNullable<ImportDeclaration["importClause"]>,
+  clauseTypeOnly: boolean,
+  onBinding: ImportBindingVisitor,
+): void {
+  if (clause.name !== undefined) {
+    onBinding(clause.name, "default", "default", clauseTypeOnly);
+  }
+  visitNamedImportBindings(clause.namedBindings, clauseTypeOnly, onBinding);
+}
+
 function directImportBindingOrigins(scope: Node, localName: string): BindingProvenance[] {
-  const origins: BindingProvenance[] = [];
+  const cached = directImportBindingOriginsCache.get(scope);
+  if (cached !== undefined) return cached.get(localName) ?? [];
+  const byName = new Map<string, BindingProvenance[]>();
   const add = (
     binding: Node,
+    name: string,
     moduleSpecifier: string,
     importedNameValue: string,
     bindingKind: BindingKind,
     directive: ResolutionModeDirective,
     typeOnly: boolean,
   ): void => {
-    origins.push({
-      moduleSpecifier,
-      importedName: importedNameValue,
-      exportPath: bindingKind === "namespace" || bindingKind === "import_equals" ? [] : [importedNameValue],
-      targets: isExternalModuleSpecifier(moduleSpecifier)
-        ? [externalTarget(moduleSpecifier, importedNameValue)]
-        : [],
-      resolutionMode: directive.mode,
-      resolutionModeError: directive.error,
-      ...(directive.proof === undefined ? {} : { resolutionModeProof: directive.proof }),
-      bindingKind,
-      typeOnly,
-      bindingOrigin: bindingDeclarationOrigin(binding),
-    });
+    appendScopeOrigin(
+      byName,
+      name,
+      buildBindingProvenance(binding, moduleSpecifier, importedNameValue, directive, bindingKind, typeOnly),
+    );
   };
   scope.forEachChild((child) => {
     if (child.kind === SyntaxKind.ImportDeclaration) {
@@ -1113,38 +1907,18 @@ function directImportBindingOrigins(scope: Node, localName: string): BindingProv
         resolutionModeDirective(declaration.attributes, clauseTypeOnly),
         clauseTypeOnly,
       );
-      if (clause.name?.text === localName) {
-        add(clause.name, moduleSpecifier, "default", "default", directive, clauseTypeOnly);
-      }
-      if (clause.namedBindings?.kind === SyntaxKind.NamespaceImport) {
-        if (clause.namedBindings.name.text === localName) {
-          add(clause.namedBindings.name, moduleSpecifier, "*", "namespace", directive, clauseTypeOnly);
-        }
-      } else if (clause.namedBindings?.kind === SyntaxKind.NamedImports) {
-        for (const element of clause.namedBindings.elements) {
-          if (element.name.text === localName) {
-            add(
-              element.name,
-              moduleSpecifier,
-              importedName(element),
-              "named",
-              directive,
-              clauseTypeOnly || element.isTypeOnly,
-            );
-          }
-        }
-      }
+      visitImportClauseBindings(clause, clauseTypeOnly, (binding, imported, kind, typeOnly) => {
+        add(binding, binding.text, moduleSpecifier, imported, kind, directive, typeOnly);
+      });
     } else if (child.kind === SyntaxKind.ImportEqualsDeclaration) {
       const declaration = child as ImportEqualsDeclaration;
-      if (
-        declaration.name.text === localName
-        && declaration.moduleReference.kind === SyntaxKind.ExternalModuleReference
-      ) {
+      if (declaration.moduleReference.kind === SyntaxKind.ExternalModuleReference) {
         const expression = (declaration.moduleReference as Node & { readonly expression: Node }).expression;
         const moduleSpecifier = stringLiteralText(expression);
         if (moduleSpecifier !== null) {
           add(
             declaration.name,
+            declaration.name.text,
             moduleSpecifier,
             "=",
             "import_equals",
@@ -1156,7 +1930,8 @@ function directImportBindingOrigins(scope: Node, localName: string): BindingProv
     }
     return undefined;
   });
-  return origins;
+  directImportBindingOriginsCache.set(scope, byName);
+  return byName.get(localName) ?? [];
 }
 
 function nearestDirectImportBindingOrigins(node: Node, localName: string): BindingProvenance[] {
@@ -1216,32 +1991,9 @@ function sourceBindingProvenance(sourceFile: SourceFile): Map<string, BindingPro
     const clauseTypeOnly = clause.phaseModifier === SyntaxKind.TypeKeyword || declaration.kind === SyntaxKind.JSDocImportTag;
     const directive = resolutionModeDirective(declaration.attributes, clauseTypeOnly);
     const clauseDirective = resolutionModeForOccurrence(directive, clauseTypeOnly);
-    if (clause.name !== undefined) {
-      add(clause.name, clause.name.text, moduleSpecifier, "default", clauseDirective, "default", clauseTypeOnly);
-    }
-    if (clause.namedBindings?.kind === SyntaxKind.NamespaceImport) {
-      add(
-        clause.namedBindings.name,
-        clause.namedBindings.name.text,
-        moduleSpecifier,
-        "*",
-        clauseDirective,
-        "namespace",
-        clauseTypeOnly,
-      );
-    } else if (clause.namedBindings?.kind === SyntaxKind.NamedImports) {
-      for (const element of clause.namedBindings.elements) {
-        add(
-          element.name,
-          element.name.text,
-          moduleSpecifier,
-          importedName(element),
-          clauseDirective,
-          "named",
-          clauseTypeOnly || element.isTypeOnly,
-        );
-      }
-    }
+    visitImportClauseBindings(clause, clauseTypeOnly, (binding, imported, kind, typeOnly) => {
+      add(binding, binding.text, moduleSpecifier, imported, clauseDirective, kind, typeOnly);
+    });
   };
   let visited = 0;
   const visitDetachedJSDoc = (node: Node, depth: number): void => {
@@ -1294,46 +2046,61 @@ function sourceBindingProvenance(sourceFile: SourceFile): Map<string, BindingPro
     .map(([localName, entries]) => [localName, entries[0]!]));
 }
 
-async function prepopulateBindingSymbols(
-  sourceFile: SourceFile,
-  checker: Checker,
-  counter: QueryCounter,
-  bindings: BindingProvenanceMap,
-): Promise<void> {
-  const record = async (
-    binding: Node,
-    moduleSpecifier: string,
-    imported: string,
-    directive: ResolutionModeDirective,
-    bindingKind: BindingKind,
-    typeOnly: boolean,
-  ): Promise<void> => {
-    const symbol = await querySymbol(checker, binding, counter, "binding provenance prepass");
-    if (symbol === undefined) return;
-    const provenance: BindingProvenance = {
-      moduleSpecifier,
-      importedName: imported,
-      exportPath: bindingKind === "namespace" || bindingKind === "import_equals" ? [] : [imported],
-      targets: isExternalModuleSpecifier(moduleSpecifier)
-        ? [externalTarget(moduleSpecifier, imported)]
-        : [],
-      resolutionMode: directive.mode,
-      resolutionModeError: directive.error,
-      ...(directive.proof === undefined ? {} : { resolutionModeProof: directive.proof }),
-      bindingKind,
-      typeOnly,
-      bindingOrigin: bindingDeclarationOrigin(binding),
-    };
-    if (bindings.isAmbiguous(symbol.id)) return;
-    const existing = bindings.get(symbol.id);
-    if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify(provenance)) {
-      bindings.markAmbiguous(symbol.id);
-      return;
-    }
-    bindings.set(symbol.id, provenance);
-  };
+interface PendingBindingRecord {
+  binding: Node;
+  moduleSpecifier: string;
+  imported: string;
+  directive: ResolutionModeDirective;
+  bindingKind: BindingKind;
+  typeOnly: boolean;
+}
+
+function collectPendingImportDeclaration(
+  declaration: ImportDeclaration,
+  pending: PendingBindingRecord[],
+): void {
+  const moduleSpecifier = stringLiteralText(declaration.moduleSpecifier);
+  const clause = declaration.importClause;
+  if (moduleSpecifier === null || clause === undefined) return;
+  const clauseTypeOnly = clause.phaseModifier === SyntaxKind.TypeKeyword;
+  const rawDirective = resolutionModeDirective(declaration.attributes, clauseTypeOnly);
+  const clauseDirective = resolutionModeForOccurrence(rawDirective, clauseTypeOnly);
+  visitImportClauseBindings(clause, clauseTypeOnly, (binding, imported, bindingKind, typeOnly) => {
+    const directive = bindingKind === "named" ? resolutionModeForOccurrence(clauseDirective, typeOnly) : clauseDirective;
+    pending.push({ binding, moduleSpecifier, imported, directive, bindingKind, typeOnly });
+  });
+}
+
+function collectPendingImportEquals(
+  declaration: ImportEqualsDeclaration,
+  pending: PendingBindingRecord[],
+): void {
+  if (declaration.moduleReference.kind !== SyntaxKind.ExternalModuleReference) return;
+  const expression = (declaration.moduleReference as Node & { readonly expression: Node }).expression;
+  const moduleSpecifier = stringLiteralText(expression);
+  if (moduleSpecifier === null) return;
+  pending.push({
+    binding: declaration.name,
+    moduleSpecifier,
+    imported: "=",
+    directive: { mode: "require", error: null },
+    bindingKind: "import_equals",
+    typeOnly: declaration.isTypeOnly,
+  });
+}
+
+function collectPendingBindingsFromNode(node: Node, pending: PendingBindingRecord[]): void {
+  if (node.kind === SyntaxKind.ImportDeclaration) {
+    collectPendingImportDeclaration(node as ImportDeclaration, pending);
+  } else if (node.kind === SyntaxKind.ImportEqualsDeclaration) {
+    collectPendingImportEquals(node as ImportEqualsDeclaration, pending);
+  }
+}
+
+function collectPendingBindingsInSource(sourceFile: SourceFile): PendingBindingRecord[] {
+  const pending: PendingBindingRecord[] = [];
   let visited = 0;
-  const visit = async (node: Node, depth: number): Promise<void> => {
+  const visit = (node: Node, depth: number): void => {
     if (depth > MAX_AST_DEPTH) {
       throw new DependencyAstLimitError("depth", `dependency AST depth ${MAX_AST_DEPTH} exceeded`);
     }
@@ -1341,67 +2108,49 @@ async function prepopulateBindingSymbols(
     if (visited > MAX_AST_NODES) {
       throw new DependencyAstLimitError("nodes", `dependency AST node limit ${MAX_AST_NODES} exceeded`);
     }
-    if (node.kind === SyntaxKind.ImportDeclaration) {
-      const declaration = node as ImportDeclaration;
-      const moduleSpecifier = stringLiteralText(declaration.moduleSpecifier);
-      const clause = declaration.importClause;
-      if (moduleSpecifier !== null && clause !== undefined) {
-        const clauseTypeOnly = clause.phaseModifier === SyntaxKind.TypeKeyword;
-        const directive = resolutionModeForOccurrence(
-          resolutionModeDirective(declaration.attributes, clauseTypeOnly),
-          clauseTypeOnly,
-        );
-        if (clause.name !== undefined) {
-          await record(clause.name, moduleSpecifier, "default", directive, "default", clauseTypeOnly);
-        }
-        if (clause.namedBindings?.kind === SyntaxKind.NamespaceImport) {
-          await record(
-            clause.namedBindings.name,
-            moduleSpecifier,
-            "*",
-            directive,
-            "namespace",
-            clauseTypeOnly,
-          );
-        } else if (clause.namedBindings?.kind === SyntaxKind.NamedImports) {
-          for (const element of clause.namedBindings.elements) {
-            const typeOnly = clauseTypeOnly || element.isTypeOnly;
-            await record(
-              element.name,
-              moduleSpecifier,
-              importedName(element),
-              resolutionModeForOccurrence(directive, typeOnly),
-              "named",
-              typeOnly,
-            );
-          }
-        }
-      }
-    } else if (node.kind === SyntaxKind.ImportEqualsDeclaration) {
-      const declaration = node as ImportEqualsDeclaration;
-      if (declaration.moduleReference.kind === SyntaxKind.ExternalModuleReference) {
-        const expression = (declaration.moduleReference as Node & { readonly expression: Node }).expression;
-        const moduleSpecifier = stringLiteralText(expression);
-        if (moduleSpecifier !== null) {
-          await record(
-            declaration.name,
-            moduleSpecifier,
-            "=",
-            { mode: "require", error: null },
-            "import_equals",
-            declaration.isTypeOnly,
-          );
-        }
-      }
-    }
-    const children: Node[] = [];
+    collectPendingBindingsFromNode(node, pending);
     node.forEachChild((child) => {
-      children.push(child);
+      visit(child, depth + 1);
       return undefined;
     });
-    for (const child of children) await visit(child, depth + 1);
   };
-  await visit(sourceFile, 0);
+  visit(sourceFile, 0);
+  return pending;
+}
+
+function recordPopulatedBinding(
+  bindings: BindingProvenanceMap,
+  symbolId: number,
+  item: PendingBindingRecord,
+): void {
+  if (bindings.isAmbiguous(symbolId)) return;
+  const provenance = buildBindingProvenance(
+    item.binding,
+    item.moduleSpecifier,
+    item.imported,
+    item.directive,
+    item.bindingKind,
+    item.typeOnly,
+  );
+  const existing = bindings.get(symbolId);
+  if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify(provenance)) {
+    bindings.markAmbiguous(symbolId);
+    return;
+  }
+  bindings.set(symbolId, provenance);
+}
+
+async function prepopulateBindingSymbols(
+  sourceFile: SourceFile,
+  checker: Checker,
+  counter: QueryCounter,
+  bindings: BindingProvenanceMap,
+): Promise<void> {
+  const pending = collectPendingBindingsInSource(sourceFile);
+  for (const item of pending) {
+    const symbol = await querySymbol(checker, item.binding, counter, "binding provenance prepass");
+    if (symbol !== undefined) recordPopulatedBinding(bindings, symbol.id, item);
+  }
 }
 
 function exportedName(specifier: ExportSpecifier): string {
@@ -1577,8 +2326,7 @@ async function collectExportDeclaration(
     for (const element of node.exportClause.elements) {
       const localNode = element.propertyName ?? element.name;
       const localName = (localNode as Node & { readonly text: string }).text;
-      beginQuery(counter);
-      const targetSymbol = await checker.getExportSpecifierLocalTargetSymbol(element);
+      const targetSymbol = await queryExportSpecifierLocalTarget(checker, element, counter);
       const syntaxSymbol = await querySymbol(checker, localNode, counter, "local re-export binding", true);
       const ambiguousSyntaxBinding = isAmbiguousImportBindingAt(element, localName)
         || (syntaxSymbol !== undefined && context.externalBindings.isAmbiguous(syntaxSymbol.id));
@@ -1697,9 +2445,7 @@ async function collectExportDeclaration(
   const sites: TypeScriptRawDependencySite[] = [];
   for (const element of clause.elements) {
     const typeOnly = node.isTypeOnly || element.isTypeOnly;
-    let targetSymbol: CompilerSymbol | undefined;
-    beginQuery(counter);
-    targetSymbol = await checker.getExportSpecifierLocalTargetSymbol(element);
+    const targetSymbol = await queryExportSpecifierLocalTarget(checker, element, counter);
     const syntaxSymbol = await querySymbol(checker, element.propertyName ?? element.name, counter, "export binding", true);
     if (targetSymbol !== undefined && syntaxSymbol !== undefined) {
       const syntaxTarget = await unwrapAlias(checker, syntaxSymbol, counter);
@@ -1823,7 +2569,20 @@ function callKindForDefinition(
   return "function";
 }
 
-async function queryResolvedSignature(
+async function queryCachedResolvedSignature(
+  checker: Checker,
+  node: CallExpression | NewExpression | TaggedTemplateExpression,
+  counter: QueryCounter,
+  cache: DependencyCheckerCache,
+): Promise<Signature | undefined> {
+  if (cache.resolvedSignatureByNode.has(node)) return cache.resolvedSignatureByNode.get(node);
+  beginQuery(counter);
+  const resolved = await checker.getResolvedSignature(node);
+  cache.resolvedSignatureByNode.set(node, resolved);
+  return resolved;
+}
+
+async function queryCorrelatedResolvedSignature(
   checker: Checker,
   node: CallExpression | NewExpression | TaggedTemplateExpression,
   counter: QueryCounter,
@@ -1836,6 +2595,16 @@ async function queryResolvedSignature(
     throw new DependencyContractError("resolved signature response correlation mismatch");
   }
   return first;
+}
+
+async function queryResolvedSignature(
+  checker: Checker,
+  node: CallExpression | NewExpression | TaggedTemplateExpression,
+  counter: QueryCounter,
+): Promise<Signature | undefined> {
+  const cache = dependencyCacheFor(counter);
+  if (cache !== undefined) return queryCachedResolvedSignature(checker, node, counter, cache);
+  return queryCorrelatedResolvedSignature(checker, node, counter);
 }
 
 async function resolvedSignatureDeclaration(
@@ -2389,7 +3158,22 @@ async function closedLocalFunctionCallTargets(
   return result?.kind === "targets" && result.value.targets.length === 0 ? null : result;
 }
 
-async function queryPropertyOfType(
+async function queryCachedPropertyOfType(
+  checker: Checker,
+  type: CompilerType,
+  name: string,
+  counter: QueryCounter,
+  cache: DependencyCheckerCache,
+): Promise<CompilerSymbol | undefined> {
+  const key = `${type.id}\0${name}`;
+  if (cache.propertyByTypeAndName.has(key)) return cache.propertyByTypeAndName.get(key);
+  beginQuery(counter);
+  const resolved = await checker.getPropertyOfType(type, name);
+  cache.propertyByTypeAndName.set(key, resolved);
+  return resolved;
+}
+
+async function queryCorrelatedPropertyOfType(
   checker: Checker,
   type: CompilerType,
   name: string,
@@ -2403,6 +3187,17 @@ async function queryPropertyOfType(
     throw new DependencyContractError("closed fresh-instance property response correlation mismatch");
   }
   return first;
+}
+
+async function queryPropertyOfType(
+  checker: Checker,
+  type: CompilerType,
+  name: string,
+  counter: QueryCounter,
+): Promise<CompilerSymbol | undefined> {
+  const cache = dependencyCacheFor(counter);
+  if (cache !== undefined) return queryCachedPropertyOfType(checker, type, name, counter, cache);
+  return queryCorrelatedPropertyOfType(checker, type, name, counter);
 }
 
 function hasDecoratorModifier(node: Node): boolean {
@@ -2851,29 +3646,43 @@ async function collectSemanticCall(
     )];
   }
   if (calleeType !== undefined) {
-    beginQuery(counter);
-    const firstSignatures = await checker.getSignaturesOfType(
-      calleeType,
-      node.kind === SyntaxKind.NewExpression ? SignatureKind.Construct : SignatureKind.Call,
-    );
-    beginQuery(counter);
-    const secondSignatures = await checker.getSignaturesOfType(
-      calleeType,
-      node.kind === SyntaxKind.NewExpression ? SignatureKind.Construct : SignatureKind.Call,
-    );
-    if (
-      !Array.isArray(firstSignatures)
-      || !Array.isArray(secondSignatures)
-      || firstSignatures.length > MAX_SYMBOL_DECLARATIONS
-      || secondSignatures.length > MAX_SYMBOL_DECLARATIONS
-    ) {
-      throw new DependencyContractError("call signature response exceeds its bounded cardinality");
-    }
-    if (
-      JSON.stringify(firstSignatures.map((candidate) => candidate.id))
-      !== JSON.stringify(secondSignatures.map((candidate) => candidate.id))
-    ) {
-      throw new DependencyContractError("call signature response correlation mismatch");
+    const signatureKind = node.kind === SyntaxKind.NewExpression ? SignatureKind.Construct : SignatureKind.Call;
+    const cache = dependencyCacheFor(counter);
+    let firstSignatures: readonly Signature[];
+    if (cache !== undefined) {
+      const sigKey = `${calleeType.id}\0${signatureKind}`;
+      const cachedSignatures = cache.signaturesByTypeAndKind.get(sigKey);
+      if (cachedSignatures !== undefined) {
+        firstSignatures = cachedSignatures;
+      } else {
+        beginQuery(counter);
+        const raw = await checker.getSignaturesOfType(calleeType, signatureKind);
+        if (!Array.isArray(raw) || raw.length > MAX_SYMBOL_DECLARATIONS) {
+          throw new DependencyContractError("call signature response exceeds its bounded cardinality");
+        }
+        cache.signaturesByTypeAndKind.set(sigKey, raw);
+        firstSignatures = raw;
+      }
+    } else {
+      beginQuery(counter);
+      const first = await checker.getSignaturesOfType(calleeType, signatureKind);
+      beginQuery(counter);
+      const secondSignatures = await checker.getSignaturesOfType(calleeType, signatureKind);
+      if (
+        !Array.isArray(first)
+        || !Array.isArray(secondSignatures)
+        || first.length > MAX_SYMBOL_DECLARATIONS
+        || secondSignatures.length > MAX_SYMBOL_DECLARATIONS
+      ) {
+        throw new DependencyContractError("call signature response exceeds its bounded cardinality");
+      }
+      if (
+        JSON.stringify(first.map((candidate) => candidate.id))
+        !== JSON.stringify(secondSignatures.map((candidate) => candidate.id))
+      ) {
+        throw new DependencyContractError("call signature response correlation mismatch");
+      }
+      firstSignatures = first;
     }
     if (firstSignatures.length > 1) {
       return [createCallSite(context, index, node, defaultCallKind(node), "dynamic",
@@ -3617,9 +4426,19 @@ export async function extractTypeScriptRawDependencyDelta(
   definitions: TypeScriptRawDefinitionDelta,
   priorTypeCheckerQueries = 0,
   validationTarget?: TypeScriptDependencyValidationTarget,
-  options: { sourcePaths?: ReadonlySet<string>; moduleExportPaths?: readonly (readonly string[])[]; externalDeclarationTargets?: ReadonlyMap<string, { locator: string; displayName: string }> } = {},
+  options: {
+    sourcePaths?: ReadonlySet<string>;
+    moduleExportPaths?: readonly (readonly string[])[];
+    externalDeclarationTargets?: ReadonlyMap<string, { locator: string; displayName: string }>;
+    deferValidation?: boolean;
+    verifyCorrelation?: boolean;
+  } = {},
 ): Promise<TypeScriptRawDependencyDelta> {
-  const counter: QueryCounter = { value: 0, prior: priorTypeCheckerQueries };
+  const verifyCorrelation = options.verifyCorrelation !== false;
+  const counter: QueryCounter = verifyCorrelation
+    ? { value: 0, prior: priorTypeCheckerQueries }
+    : { value: 0, prior: priorTypeCheckerQueries, session: createTypeCheckerQuerySession(false) };
+  if (!verifyCorrelation) dependencyCheckerCaches.set(counter, createDependencyCheckerCache());
   const sites: TypeScriptRawDependencySite[] = [];
   const calls: TypeScriptRawCallSite[] = [];
   const issues: TypeScriptSemanticIssue[] = [];
@@ -3957,10 +4776,13 @@ export async function extractTypeScriptRawDependencyDelta(
       for (const jsDoc of node.jsDoc ?? []) await visitDetachedJSDoc(jsDoc, childContext, depth + 1);
     };
 
-    const dependencySources = options.sourcePaths === undefined
+    const dependencySources = (options.sourcePaths === undefined
       ? sources
-      : sources.filter((source) => options.sourcePaths!.has(source.relativePath));
-    for (const source of [...dependencySources].sort((left, right) => compareStrings(left.relativePath, right.relativePath))) {
+      : sources.filter((source) => options.sourcePaths!.has(source.relativePath)))
+      .slice()
+      .sort((left, right) => compareStrings(left.relativePath, right.relativePath));
+    await prewarmDependencySources(checker, dependencySources, counter);
+    for (const source of dependencySources) {
       const externalBindings = new BindingProvenanceMap();
       const validation = validationByPath.get(source.relativePath);
       if (validation === undefined) {
@@ -4119,11 +4941,13 @@ export async function extractTypeScriptRawDependencyDelta(
       issues,
       typeCheckerQueries: counter.value,
     };
-    validateTypeScriptRawDependencyDelta(
-      result,
-      definitions,
-      validationSources,
-    );
+    if (!options.deferValidation) {
+      validateTypeScriptRawDependencyDelta(
+        result,
+        definitions,
+        validationSources,
+      );
+    }
     return result;
   } catch (error) {
     return {

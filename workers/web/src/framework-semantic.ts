@@ -1,5 +1,5 @@
 import { canonicalJson, stableId } from "./ids";
-import { objectValue, stringValue } from "./semantic-validation-utils";
+import { appendGroupedItem, mergeConsistentRecord, objectValue, stringValue } from "./semantic-validation-utils";
 import {
   canonicalizeCondition,
   compareUtf8,
@@ -738,24 +738,26 @@ export function mergeFrameworkSemanticDelta(
     if (deltaNodeIds.has(node.id)) throw new Error(`framework delta repeats node ${node.id}`);
     deltaNodeIds.add(node.id);
     validateFrameworkNode(node, options);
-    const existing = nodes.get(node.id);
-    if (existing && JSON.stringify(existing) !== JSON.stringify(node)) throw new Error(`framework delta conflicts with node ${node.id}`);
-    nodes.set(node.id, existing ?? node);
+    mergeConsistentRecord(nodes, node, `framework delta conflicts with node ${node.id}`);
   }
+  const deltaSiteIds = new Set<string>();
   for (const site of [...delta.sites].sort((left, right) => compareUtf8(left.id, right.id))) {
     if (sites.has(site.id)) throw new Error(`framework delta repeats or conflicts with site ${site.id}`);
     validateSite(site, nodes, options);
     sites.set(site.id, site);
+    deltaSiteIds.add(site.id);
   }
+  const edgesBySite = new Map<string, GraphEdge[]>();
   for (const edge of [...delta.edges].sort((left, right) => compareUtf8(left.id, right.id))) {
     if (edges.has(edge.id)) throw new Error(`framework delta repeats or conflicts with edge ${edge.id}`);
     const site = sites.get(edge.site_id ?? "");
-    if (!site || !delta.sites.some((candidate) => candidate.id === site.id)) throw new Error(`${edge.id} references a non-delta framework site`);
+    if (!site || !deltaSiteIds.has(site.id)) throw new Error(`${edge.id} references a non-delta framework site`);
     validateEdge(edge, site, nodes, options);
     edges.set(edge.id, edge);
+    appendGroupedItem(edgesBySite, site.id, edge);
   }
   for (const site of delta.sites) {
-    const linked = delta.edges.filter((edge) => edge.site_id === site.id);
+    const linked = edgesBySite.get(site.id) ?? [];
     if (linked.length !== site.target_ids.length || new Set(linked.map((edge) => edge.target)).size !== site.target_ids.length) {
       throw new Error(`${site.id} target set does not match its edge closure`);
     }

@@ -22,7 +22,7 @@ import {
   type TypeReferenceNode,
 } from "typescript/unstable/ast";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
-import { scanTypeScriptSyntaxTokens } from "./imports";
+import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
 import { aggregateConditions, canonicalizeCondition, type Condition } from "./types";
 import {
   isTypeUseTargetKind,
@@ -756,8 +756,31 @@ function inlineImportReferenceCorrelates(
     && JSON.stringify(path) === JSON.stringify(site.exportPath);
 }
 
+function isAsciiUpperOrLower(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiIdentifierStart(code: number): boolean {
+  return isAsciiUpperOrLower(code) || code === 95 || code === 36;
+}
+
+function isAsciiIdentifierPart(code: number): boolean {
+  return isAsciiIdentifierStart(code) || (code >= 48 && code <= 57);
+}
+
+function isPlainAsciiIdentifier(sourceText: string, startOffset: number, endOffset: number): boolean {
+  if (!isAsciiIdentifierStart(sourceText.charCodeAt(startOffset))) return false;
+  for (let index = startOffset + 1; index < endOffset; index += 1) {
+    if (!isAsciiIdentifierPart(sourceText.charCodeAt(index))) return false;
+  }
+  return true;
+}
+
 function identifierValueAt(sourceText: string, startOffset: number, endOffset: number): string | null {
   if (startOffset < 0 || endOffset <= startOffset || endOffset > sourceText.length) return null;
+  if (isPlainAsciiIdentifier(sourceText, startOffset, endOffset)) {
+    return sourceText.slice(startOffset, endOffset);
+  }
   const scanner = createScanner(true, LanguageVariant.Standard, sourceText, startOffset, endOffset - startOffset);
   if (
     !tokenIsIdentifierOrKeyword(scanner.scan() as SyntaxKind)
@@ -804,21 +827,26 @@ interface DependencyValidationToken {
   matchingIndex: number | null;
 }
 
+const MATCHING_OPEN_DELIMITER = new Map<SyntaxKind, SyntaxKind>([
+  [SyntaxKind.CloseBraceToken, SyntaxKind.OpenBraceToken],
+  [SyntaxKind.CloseBracketToken, SyntaxKind.OpenBracketToken],
+  [SyntaxKind.CloseParenToken, SyntaxKind.OpenParenToken],
+]);
+
 function dependencyValidationTokens(
   sourceText: string,
   startOffset = 0,
   endOffset = sourceText.length,
   jsDoc = false,
   jsx = false,
+  preScannedTokens?: readonly TypeScriptSyntaxToken[],
 ): DependencyValidationToken[] {
-  const scannedTokens = scanTypeScriptSyntaxTokens(sourceText.slice(startOffset, endOffset), jsx);
+  const scannedTokens = preScannedTokens !== undefined && startOffset === 0 && endOffset === sourceText.length && !jsDoc
+    ? preScannedTokens
+    : scanTypeScriptSyntaxTokens(sourceText.slice(startOffset, endOffset), jsx);
   const tokens: DependencyValidationToken[] = [];
   const delimiterStack: Array<{ index: number; kind: SyntaxKind }> = [];
-  const matchingOpen = new Map<SyntaxKind, SyntaxKind>([
-    [SyntaxKind.CloseBraceToken, SyntaxKind.OpenBraceToken],
-    [SyntaxKind.CloseBracketToken, SyntaxKind.OpenBracketToken],
-    [SyntaxKind.CloseParenToken, SyntaxKind.OpenParenToken],
-  ]);
+  const openBraceIndices: number[] = [];
   for (const scanned of scannedTokens) {
     const kind = scanned.kind;
     const tokenStart = startOffset + scanned.start;
@@ -829,13 +857,13 @@ function dependencyValidationTokens(
       ) + 1;
       if (/^\s*$/u.test(sourceText.slice(lineStart, tokenStart))) continue;
     }
-    const expectedOpen = matchingOpen.get(kind);
+    const expectedOpen = MATCHING_OPEN_DELIMITER.get(kind);
     let matchingIndex: number | null = null;
     if (expectedOpen !== undefined && delimiterStack.at(-1)?.kind === expectedOpen) {
       matchingIndex = delimiterStack.pop()!.index;
+      if (expectedOpen === SyntaxKind.OpenBraceToken) openBraceIndices.pop();
     }
-    const enclosingOpenBraceIndex = [...delimiterStack].reverse()
-      .find((entry) => entry.kind === SyntaxKind.OpenBraceToken)?.index ?? null;
+    const enclosingOpenBraceIndex = openBraceIndices.at(-1) ?? null;
     tokens.push({
       kind,
       startOffset: tokenStart,
@@ -850,9 +878,68 @@ function dependencyValidationTokens(
       kind === SyntaxKind.OpenBraceToken
       || kind === SyntaxKind.OpenBracketToken
       || kind === SyntaxKind.OpenParenToken
-    ) delimiterStack.push({ index, kind });
+    ) {
+      delimiterStack.push({ index, kind });
+      if (kind === SyntaxKind.OpenBraceToken) openBraceIndices.push(index);
+    }
   }
   return tokens;
+}
+
+function lowerBoundTokenStart(tokens: readonly DependencyValidationToken[], startOffset: number): number {
+  let low = 0;
+  let high = tokens.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (tokens[mid]!.startOffset < startOffset) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function findTokenIndexBySpan(
+  tokens: readonly DependencyValidationToken[],
+  startOffset: number,
+  endOffset: number,
+): number {
+  for (let index = lowerBoundTokenStart(tokens, startOffset); index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.startOffset !== startOffset) break;
+    if (token.endOffset === endOffset) return index;
+  }
+  return -1;
+}
+
+function findMatchingBindingToken(
+  tokens: readonly DependencyValidationToken[],
+  site: TypeScriptRawDependencySite,
+): number {
+  const index = findTokenIndexBySpan(tokens, site.evidence.startOffset, site.evidence.endOffset);
+  return index >= 0 && localNameMatchesBinding(site, tokens[index]!) ? index : -1;
+}
+
+function findFromKeywordAfter(
+  tokens: readonly DependencyValidationToken[],
+  afterIndex: number,
+  statementScope: number | null | undefined,
+): number {
+  for (let index = afterIndex + 1; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.kind === SyntaxKind.FromKeyword && token.enclosingOpenBraceIndex === statementScope) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function findAnyFromKeywordAfter(
+  tokens: readonly DependencyValidationToken[],
+  afterIndex: number,
+): number {
+  for (let index = afterIndex + 1; index < tokens.length; index += 1) {
+    if (tokens[index]!.kind === SyntaxKind.FromKeyword) return index;
+  }
+  return -1;
 }
 
 interface SyntaxResolutionMode {
@@ -1111,15 +1198,9 @@ function jsDocBindingSyntaxCorrelates(
 ): boolean {
   const tokens = jsDocImportTagTokens(site, sourceText);
   if (tokens === null) return false;
-  const evidenceIndex = tokens.findIndex((token) => (
-    token.startOffset === site.evidence.startOffset
-    && token.endOffset === site.evidence.endOffset
-    && localNameMatchesBinding(site, token)
-  ));
+  const evidenceIndex = findMatchingBindingToken(tokens, site);
   if (evidenceIndex < 0) return false;
-  const fromIndex = tokens.findIndex((token, indexValue) => (
-    indexValue > evidenceIndex && token.kind === SyntaxKind.FromKeyword
-  ));
+  const fromIndex = findAnyFromKeywordAfter(tokens, evidenceIndex);
   const moduleIndex = fromIndex < 0 ? -1 : fromIndex + 1;
   const moduleToken = tokens[moduleIndex];
   if (moduleToken?.kind !== SyntaxKind.StringLiteral || moduleToken.value !== site.moduleSpecifier) return false;
@@ -1164,9 +1245,7 @@ function directBindingSyntaxCorrelates(
   sourceText: string,
   tokens: readonly DependencyValidationToken[],
 ): boolean {
-  const evidenceIndex = tokens.findIndex((token) => (
-    token.startOffset === site.evidence.startOffset && token.endOffset === site.evidence.endOffset
-  ));
+  const evidenceIndex = findTokenIndexBySpan(tokens, site.evidence.startOffset, site.evidence.endOffset);
   if (evidenceIndex < 0) return jsDocBindingSyntaxCorrelates(site, sourceText);
   if (!localNameMatchesBinding(site, tokens[evidenceIndex]!)) return false;
   for (let importIndex = evidenceIndex - 1; importIndex >= 0; importIndex -= 1) {
@@ -1192,11 +1271,7 @@ function directBindingSyntaxCorrelates(
       return true;
     }
     const statementScope = tokens[importIndex]?.enclosingOpenBraceIndex;
-    const fromIndex = tokens.findIndex((token, indexValue) => (
-      indexValue > evidenceIndex
-      && token.kind === SyntaxKind.FromKeyword
-      && token.enclosingOpenBraceIndex === statementScope
-    ));
+    const fromIndex = findFromKeywordAfter(tokens, evidenceIndex, statementScope);
     const moduleIndex = fromIndex < 0 ? -1 : fromIndex + 1;
     if (tokens[moduleIndex]?.kind !== SyntaxKind.StringLiteral || tokens[moduleIndex]?.value !== site.moduleSpecifier) {
       continue;
@@ -1251,9 +1326,7 @@ function reexportSyntaxCorrelates(
   tokens: readonly DependencyValidationToken[],
   sitesByKey: ReadonlyMap<string, TypeScriptRawDependencySite>,
 ): boolean {
-  const evidenceIndex = tokens.findIndex((token) => (
-    token.startOffset === site.evidence.startOffset && token.endOffset === site.evidence.endOffset
-  ));
+  const evidenceIndex = findTokenIndexBySpan(tokens, site.evidence.startOffset, site.evidence.endOffset);
   if (evidenceIndex < 0) return false;
   for (let exportIndex = evidenceIndex - 1; exportIndex >= 0; exportIndex -= 1) {
     if (tokens[exportIndex]?.kind !== SyntaxKind.ExportKeyword) continue;
@@ -1321,11 +1394,10 @@ function jsDocModuleImportSyntaxCorrelates(
 ): boolean {
   const tokens = jsDocImportTagTokens(site, sourceText);
   if (tokens === null) return false;
-  const moduleIndex = tokens.findIndex((token) => (
-    token.startOffset === site.evidence.startOffset
-    && token.endOffset === site.evidence.endOffset
-    && token.kind === SyntaxKind.StringLiteral
-  ));
+  const rawModuleIndex = findTokenIndexBySpan(tokens, site.evidence.startOffset, site.evidence.endOffset);
+  const moduleIndex = rawModuleIndex >= 0 && tokens[rawModuleIndex]?.kind === SyntaxKind.StringLiteral
+    ? rawModuleIndex
+    : -1;
   if (moduleIndex < 0 || tokens[moduleIndex]?.value !== site.moduleSpecifier) return false;
   const fromIndex = moduleIndex - 1;
   const hasFromClause = tokens[fromIndex]?.kind === SyntaxKind.FromKeyword;
@@ -1357,11 +1429,10 @@ function jsDocImportTypeSyntaxCorrelates(
   const importStart = sourceText.lastIndexOf("import", site.evidence.startOffset);
   if (importStart < commentStart) return false;
   const tokens = dependencyValidationTokens(sourceText, importStart, commentEnd, true);
-  const moduleIndex = tokens.findIndex((token) => (
-    token.startOffset === site.evidence.startOffset
-    && token.endOffset === site.evidence.endOffset
-    && token.kind === SyntaxKind.StringLiteral
-  ));
+  const rawModuleIndex = findTokenIndexBySpan(tokens, site.evidence.startOffset, site.evidence.endOffset);
+  const moduleIndex = rawModuleIndex >= 0 && tokens[rawModuleIndex]?.kind === SyntaxKind.StringLiteral
+    ? rawModuleIndex
+    : -1;
   return moduleIndex >= 2
     && tokens[moduleIndex - 1]?.kind === SyntaxKind.OpenParenToken
     && tokens[moduleIndex - 2]?.kind === SyntaxKind.ImportKeyword
@@ -1383,14 +1454,11 @@ function moduleLiteralSyntaxCorrelates(
   sourceText: string,
   tokens: readonly DependencyValidationToken[],
 ): boolean {
-  const moduleIndex = tokens.findIndex((token) => (
-    token.startOffset === site.evidence.startOffset
-    && token.endOffset === site.evidence.endOffset
-    && (
-      token.kind === SyntaxKind.StringLiteral
-      || token.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-    )
-  ));
+  const rawModuleIndex = findTokenIndexBySpan(tokens, site.evidence.startOffset, site.evidence.endOffset);
+  const moduleKind = rawModuleIndex >= 0 ? tokens[rawModuleIndex]?.kind : undefined;
+  const moduleIndex = moduleKind === SyntaxKind.StringLiteral || moduleKind === SyntaxKind.NoSubstitutionTemplateLiteral
+    ? rawModuleIndex
+    : -1;
   if (moduleIndex < 0) {
     return jsDocModuleImportSyntaxCorrelates(site, sourceText)
       || jsDocImportTypeSyntaxCorrelates(site, sourceText);
@@ -1600,9 +1668,7 @@ function ambiguousLocalReexportSyntaxCorrelates(
     || site.resolutionMode !== null
     || site.resolutionModeProof !== null
   ) return false;
-  const evidenceIndex = tokens.findIndex((token) => (
-    token.startOffset === site.evidence.startOffset && token.endOffset === site.evidence.endOffset
-  ));
+  const evidenceIndex = findTokenIndexBySpan(tokens, site.evidence.startOffset, site.evidence.endOffset);
   if (evidenceIndex < 0) return false;
   const openIndex = tokens[evidenceIndex]?.enclosingOpenBraceIndex;
   if (openIndex === null || openIndex === undefined) return false;
@@ -1647,9 +1713,7 @@ function ambiguousTypeUseSyntaxCorrelates(
   directBindingsByName: ReadonlyMap<string, readonly TypeScriptRawDependencySite[]>,
 ): boolean {
   const identifier = identifierValueAt(sourceText, site.evidence.startOffset, site.evidence.endOffset);
-  const evidenceIndex = tokens.findIndex((token) => (
-    token.startOffset === site.evidence.startOffset && token.endOffset === site.evidence.endOffset
-  ));
+  const evidenceIndex = findTokenIndexBySpan(tokens, site.evidence.startOffset, site.evidence.endOffset);
   let rootIndex = evidenceIndex;
   while (
     rootIndex >= 2
@@ -1991,26 +2055,45 @@ function validateTypeScriptDependencyPreflight(delta: Readonly<TypeScriptRawDepe
 interface TypeScriptDependencyLedgerValidationContext extends TypeScriptDependencyValidationContext {
   readonly sitesByKey: ReadonlyMap<string, TypeScriptRawDependencySite>;
   readonly definitions: ReadonlyMap<string, TypeScriptRawDefinitionDelta["definitions"][number]>;
-  readonly validationTokensBySource: ReadonlyMap<string, readonly DependencyValidationToken[]>;
+  readonly getValidationTokens: (relativePath: string) => readonly DependencyValidationToken[] | undefined;
+}
+
+function createValidationTokenLookup(
+  sourceTexts: ReadonlyMap<string, string>,
+  preScannedTokensByPath?: ReadonlyMap<string, readonly TypeScriptSyntaxToken[]>,
+): (relativePath: string) => readonly DependencyValidationToken[] | undefined {
+  const cache = new Map<string, readonly DependencyValidationToken[]>();
+  return (relativePath: string): readonly DependencyValidationToken[] | undefined => {
+    const cached = cache.get(relativePath);
+    if (cached !== undefined) return cached;
+    const sourceText = sourceTexts.get(relativePath);
+    if (sourceText === undefined) return undefined;
+    const built = dependencyValidationTokens(
+      sourceText,
+      0,
+      sourceText.length,
+      false,
+      /\.(?:jsx|tsx)$/iu.test(relativePath),
+      preScannedTokensByPath?.get(relativePath),
+    );
+    cache.set(relativePath, built);
+    return built;
+  };
 }
 
 function buildTypeScriptDependencyLedgerValidationContext(
   delta: Readonly<TypeScriptRawDependencyDelta>,
   definitionsDelta: Readonly<Pick<TypeScriptRawDefinitionDelta, "definitions">>,
   sourceContext: Readonly<TypeScriptDependencyValidationContext>,
+  preScannedTokensByPath?: ReadonlyMap<string, readonly TypeScriptSyntaxToken[]>,
 ): TypeScriptDependencyLedgerValidationContext {
   const sitesByKey = new Map(delta.sites.map((site) => [site.key, site]));
   const definitions = new Map(definitionsDelta.definitions.map((definition) => [definition.key, definition]));
-  const { sourceTexts } = sourceContext;
-  const validationTokensBySource = new Map([...sourceTexts].map(([relativePath, sourceText]) => [
-    relativePath,
-    dependencyValidationTokens(sourceText, 0, sourceText.length, false, /\.(?:jsx|tsx)$/iu.test(relativePath)),
-  ]));
   return Object.freeze({
     ...sourceContext,
     sitesByKey,
     definitions,
-    validationTokensBySource,
+    getValidationTokens: createValidationTokenLookup(sourceContext.sourceTexts, preScannedTokensByPath),
   });
 }
 
@@ -2136,7 +2219,7 @@ function validateTypeScriptDependencySiteAttestations(
     sourceSyntaxValidity,
     sourceTexts,
     typeUseSpans,
-    validationTokensBySource,
+    getValidationTokens,
   } = context;
   for (const site of delta.sites) {
     const attestationSourceLength = sourceLengths.get(site.evidence.relativePath);
@@ -2178,7 +2261,7 @@ function validateTypeScriptDependencySiteAttestations(
       throw new DependencyContractError("raw dependency site contradicts parser-valid source");
     }
     const sourceText = sourceTexts.get(site.evidence.relativePath);
-    const tokens = validationTokensBySource.get(site.evidence.relativePath);
+    const tokens = getValidationTokens(site.evidence.relativePath);
     if (sourceText === undefined || tokens === undefined) {
       throw new DependencyContractError("raw dependency source attestation context is missing");
     }
@@ -3045,6 +3128,7 @@ export function validateTypeScriptRawDependencyDelta(
   definitionsDelta: Pick<TypeScriptRawDefinitionDelta, "definitions">,
   sources: readonly TypeScriptDependencyValidationSource[],
   repositoryModulePaths: ReadonlySet<string> = new Set(),
+  preScannedTokensByPath?: ReadonlyMap<string, readonly TypeScriptSyntaxToken[]>,
 ): void {
   validateTypeScriptDependencyPreflight(delta);
   const sourceContext = buildTypeScriptDependencyValidationContext(sources);
@@ -3052,6 +3136,7 @@ export function validateTypeScriptRawDependencyDelta(
     delta,
     definitionsDelta,
     sourceContext,
+    preScannedTokensByPath,
   );
   validateTypeScriptModuleExportProofs(delta, ledgerContext);
   const bindingContext = buildTypeScriptDependencyBindingValidationContext(delta, ledgerContext);

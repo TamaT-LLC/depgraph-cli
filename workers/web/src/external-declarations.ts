@@ -1,6 +1,6 @@
 import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
-import { extractDependencies, type ModuleResolver, type TypeScriptPathRequest } from "./imports";
+import { extractDependencies, type ModuleResolver, type RawDependency, type TypeScriptPathRequest } from "./imports";
 import { normalizeRelative, resolveWithinRoot } from "./fs";
 import { compareUtf8 } from "./types";
 
@@ -48,22 +48,40 @@ async function readDeclaration(root: string, file: string, maxBytes: number): Pr
   finally { await handle.close(); }
 }
 
-function declarationRequests(file: string, relative: string, text: string): string[] {
-  const dependencies = extractDependencies(file, relative, text).dependencies
+function referenceTargetFromMatch(match: RegExpMatchArray): string {
+  const target = match[2]!;
+  if (match[1] !== "path") return target;
+  return target.startsWith(".") ? target : `./${target}`;
+}
+
+function declarationRequests(
+  file: string,
+  relative: string,
+  text: string,
+  preextracted?: { dependencies: readonly RawDependency[] },
+): string[] {
+  const extracted = preextracted ?? extractDependencies(file, relative, text);
+  const dependencies = extracted.dependencies
     .filter((dependency) => dependency.literal)
     .map((dependency) => dependency.specifier);
   for (const match of text.matchAll(/^\s*\/\/\/\s*<reference\s+(path|types)=["']([^"']+)["'][^>]*>/gmu)) {
-    const target = match[2]!;
-    dependencies.push(match[1] === "path" ? target.startsWith(".") ? target : `./${target}` : target);
+    dependencies.push(referenceTargetFromMatch(match));
   }
   return [...new Set(dependencies)].sort(compareUtf8);
 }
 
 /** Explicit module requests plus quoted JSDoc imports; ordinary string literals are not package probes. */
-export function externalDeclarationRequests(root: string, sources: ReadonlyMap<string, string>): TypeScriptPathRequest[] {
+export function externalDeclarationRequests(
+  root: string,
+  sources: ReadonlyMap<string, string>,
+  preextractedByPath?: ReadonlyMap<string, { dependencies: readonly RawDependency[] }>,
+): TypeScriptPathRequest[] {
   return [...sources].flatMap(([relative, text]) => {
     const sourceFile = path.join(root, relative);
-    const specifiers = [...declarationRequests(sourceFile, relative, text), ...commentModuleRequests(text)];
+    const specifiers = [
+      ...declarationRequests(sourceFile, relative, text, preextractedByPath?.get(relative)),
+      ...commentModuleRequests(text),
+    ];
     return [...new Set(specifiers)].map((specifier) => ({ sourceFile, specifier }));
   });
 }
@@ -180,10 +198,17 @@ class DeclarationLoader {
     for (const item of sorted) await this.request(item.specifier, item.sourceFile);
   }
 
-  async loadEntry(entry: Entry): Promise<void> {
+  async resolveEntryText(entry: Entry, remaining: number, prefetchedText?: string | null): Promise<string | null> {
+    if (prefetchedText === undefined) return await readDeclaration(this.canonicalRoot, entry.file, remaining);
+    if (prefetchedText === null) return null;
+    return Buffer.byteLength(prefetchedText, "utf8") <= remaining ? prefetchedText : null;
+  }
+
+  async loadEntry(entry: Entry, prefetchedText?: string | null): Promise<void> {
     if (this.ambiguousFiles.has(entry.file)) return;
     const relative = normalizeRelative(path.relative(this.canonicalRoot, entry.file));
-    const text = await readDeclaration(this.canonicalRoot, entry.file, Math.min(this.limits.fileBytes, this.limits.bytes - this.bytes));
+    const remaining = Math.min(this.limits.fileBytes, this.limits.bytes - this.bytes);
+    const text = await this.resolveEntryText(entry, remaining, prefetchedText);
     if (text === null) { this.issue(entry.file, "external_declaration_unreadable_or_byte_limit"); return; }
     this.bytes += Buffer.byteLength(text, "utf8");
     this.files.set(relative, { text, locator: entry.locator });
@@ -195,10 +220,35 @@ class DeclarationLoader {
     return [...new Map(issues.map((issue) => [JSON.stringify(issue), issue])).values()];
   }
 
-  async finish(): Promise<ExternalDeclarations> {
-    while (this.pending.length > 0) await this.loadEntry(this.pending.shift()!);
+  async prefetchWave(wave: readonly Entry[]): Promise<(string | null)[]> {
+    const maxReadBytes = Math.min(this.limits.fileBytes, Math.max(0, this.limits.bytes - this.bytes));
+    return await Promise.all(wave.map((entry) => (
+      this.ambiguousFiles.has(entry.file)
+        ? Promise.resolve(null)
+        : readDeclaration(this.canonicalRoot, entry.file, maxReadBytes)
+    )));
+  }
+
+  async processWave(wave: Entry[]): Promise<void> {
+    const prefetched = await this.prefetchWave(wave);
+    for (let index = 0; index < wave.length; index += 1) {
+      await this.loadEntry(wave[index]!, prefetched[index]);
+    }
+  }
+
+  pruneMissingPaths(): void {
     // Missing entries must not redirect the compiler to a partial file.
-    for (const [specifier, targets] of this.paths) if (!this.files.has(targets[0]!)) this.paths.delete(specifier);
+    for (const [specifier, targets] of this.paths) {
+      if (!this.files.has(targets[0]!)) this.paths.delete(specifier);
+    }
+  }
+
+  async finish(): Promise<ExternalDeclarations> {
+    const waveSize = 32;
+    while (this.pending.length > 0) {
+      await this.processWave(this.pending.splice(0, waveSize));
+    }
+    this.pruneMissingPaths();
     return { files: this.files, paths: Object.fromEntries(this.paths), issues: this.allIssues(), bytes: this.bytes };
   }
 }

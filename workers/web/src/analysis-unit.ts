@@ -318,6 +318,47 @@ export async function readAnalysisUnitRequest(file: string): Promise<AnalysisUni
   return parseAnalysisUnitRequest(parsed);
 }
 
+function buildInventoryPathSet(allFiles: readonly string[], lexicalRoot: string, canonicalRoot: string): Set<string> {
+  const inventory = new Set<string>();
+  const sameRoot = lexicalRoot === canonicalRoot;
+  for (const file of allFiles) {
+    const resolved = path.resolve(file);
+    inventory.add(normalizeRelative(path.relative(canonicalRoot, resolved)));
+    if (!sameRoot) inventory.add(normalizeRelative(path.relative(lexicalRoot, resolved)));
+  }
+  return inventory;
+}
+
+function assertBatchPathsConfined(
+  canonicalRoot: string,
+  prefix: string,
+  batch: readonly string[],
+  resolvedBatch: readonly string[],
+): void {
+  for (let index = 0; index < batch.length; index += 1) {
+    const canonical = resolvedBatch[index]!;
+    if (canonical !== canonicalRoot && !canonical.startsWith(prefix)) {
+      throw new Error(`analysis unit path ${batch[index]!} escapes repository root after symlink resolution`);
+    }
+  }
+}
+
+async function checkUnitPathsConfined(
+  canonicalRoot: string,
+  uniquePaths: readonly string[],
+): Promise<void> {
+  const prefix = `${canonicalRoot}${path.sep}`;
+  const batchSize = 64;
+  for (let offset = 0; offset < uniquePaths.length; offset += batchSize) {
+    const batch = uniquePaths.slice(offset, offset + batchSize);
+    const resolvedBatch = await Promise.all(batch.map(async (relative) => {
+      const absolute = path.resolve(canonicalRoot, ...relative.split("/"));
+      return await realpath(absolute).catch(() => absolute);
+    }));
+    assertBatchPathsConfined(canonicalRoot, prefix, batch, resolvedBatch);
+  }
+}
+
 /** Apply repository inventory and symlink confinement checks to a valid shape. */
 export async function validateAnalysisUnitForRoot(
   root: string,
@@ -330,10 +371,7 @@ export async function validateAnalysisUnitForRoot(
   // temp directory while the worker entrypoint already canonicalizes root.
   // Keep both spellings in the inventory witness; requested paths still pass
   // the canonical realpath confinement check below.
-  const inventory = new Set(allFiles.flatMap((file) => [
-    normalizeRelative(path.relative(lexicalRoot, path.resolve(file))),
-    normalizeRelative(path.relative(canonicalRoot, path.resolve(file))),
-  ]));
+  const inventory = buildInventoryPathSet(allFiles, lexicalRoot, canonicalRoot);
   const unitAbsolute = request.unit_root === "."
     ? canonicalRoot
     : path.resolve(canonicalRoot, ...request.unit_root.split("/"));
@@ -341,12 +379,13 @@ export async function validateAnalysisUnitForRoot(
   if (canonicalUnit !== canonicalRoot && !canonicalUnit.startsWith(`${canonicalRoot}${path.sep}`)) {
     throw new Error(`analysis unit unit_root ${request.unit_root} escapes repository root`);
   }
+  const uniquePaths: string[] = [];
+  const seen = new Set<string>();
   for (const relative of [...request.context_paths, ...request.source_paths, ...request.auxiliary_paths]) {
+    if (seen.has(relative)) continue;
+    seen.add(relative);
     if (!inventory.has(relative)) throw new Error(`analysis unit path ${relative} is absent from the repository inventory`);
-    const absolute = path.resolve(canonicalRoot, ...relative.split("/"));
-    const canonical = await realpath(absolute).catch(() => absolute);
-    if (canonical !== canonicalRoot && !canonical.startsWith(`${canonicalRoot}${path.sep}`)) {
-      throw new Error(`analysis unit path ${relative} escapes repository root after symlink resolution`);
-    }
+    uniquePaths.push(relative);
   }
+  await checkUnitPathsConfined(canonicalRoot, uniquePaths);
 }

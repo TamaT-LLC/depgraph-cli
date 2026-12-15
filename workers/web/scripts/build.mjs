@@ -18,6 +18,8 @@ const bundle = await build({
   platform: "node",
   format: "esm",
   target: "node24",
+  minifyWhitespace: true,
+  minifySyntax: true,
   metafile: true,
   define: {
     // Source-mode tests may use dist/typescript explicitly, but a packaged
@@ -110,6 +112,8 @@ const frameworkBuildConverterBundle = await build({
   platform: "node",
   format: "esm",
   target: "node24",
+  minifyWhitespace: true,
+  minifySyntax: true,
   metafile: true,
   sourcemap: false,
   legalComments: "external",
@@ -122,6 +126,8 @@ const collectorBundle = await build({
   platform: "node",
   format: "esm",
   target: "node24",
+  minifyWhitespace: true,
+  minifySyntax: true,
   metafile: true,
   sourcemap: false,
   legalComments: "external",

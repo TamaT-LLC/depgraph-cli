@@ -1,3 +1,4 @@
+import { sourceSpan } from "./source-positions";
 import {
   SyntaxKind,
   isArrowFunction,
@@ -93,20 +94,8 @@ export interface NextSemanticResult {
   diagnostics: Array<Omit<Diagnostic, "id">>;
 }
 
-function position(source: string, offset: number): { line: number; column: number } {
-  const lines = source.slice(0, Math.max(0, Math.min(source.length, offset))).split(/\r?\n/u);
-  return { line: lines.length, column: (lines.at(-1)?.length ?? 0) + 1 };
-}
-
 function spanFor(source: string, startOffset: number, endOffset: number): Span {
-  const start = position(source, startOffset);
-  const end = position(source, Math.max(startOffset, endOffset));
-  return {
-    start_line: start.line,
-    start_column: start.column,
-    end_line: end.line,
-    end_column: end.column,
-  };
+  return sourceSpan(source, startOffset, Math.max(startOffset, endOffset));
 }
 
 function sourceMetadata(sourceFile: SourceFile, source: string): SourceMetadata {

@@ -21,7 +21,7 @@ import {
   WEB_SEMANTIC_RELEASE_CAPABILITIES,
 } from "./framework-semantic";
 import { StderrProgressReporter } from "./progress";
-import { exitWorkerAfterFlushing } from "./worker-exit";
+import { exitWorkerAfterFlushing, writeNdjsonEvents } from "./worker-exit";
 import { scan } from "./scanner";
 import {
   TYPESCRIPT_COMPILER_PROFILE_PROPERTIES,
@@ -172,12 +172,12 @@ function analysisProfileProperties(request: AnalysisUnitRequest | null): Record<
   };
 }
 
-function eventsFor(
+function* eventsFor(
   model: ScanModel,
   root: string,
   scanId: string,
   analysisUnit: AnalysisUnitRequest | null = null,
-): ProtocolEvent[] {
+): Generator<ProtocolEvent> {
   let seq = 0;
   const common = (event: string): CommonEvent => ({
     event,
@@ -187,14 +187,13 @@ function eventsFor(
     adapter_version: ADAPTER_VERSION,
     seq: ++seq,
   });
-  const events: ProtocolEvent[] = [];
-  events.push({
+  yield {
     ...common("scan_started"),
     root,
     project_code_executed: false,
     safe_mode: true,
-  });
-  events.push({
+  };
+  yield {
     ...common("profile_declared"),
     profile: {
       id: PROFILE_ID,
@@ -214,13 +213,13 @@ function eventsFor(
         project_code_executed: "false",
       },
     },
-  });
-  for (const node of model.nodes) events.push({ ...common("node_upsert"), node });
-  for (const site of model.sites) events.push({ ...common("dependency_site"), site });
-  for (const edge of model.edges) events.push({ ...common("edge_upsert"), edge });
-  for (const diagnostic of model.diagnostics) events.push({ ...common("diagnostic"), diagnostic });
+  };
+  for (const node of model.nodes) yield { ...common("node_upsert"), node };
+  for (const site of model.sites) yield { ...common("dependency_site"), site };
+  for (const edge of model.edges) yield { ...common("edge_upsert"), edge };
+  for (const diagnostic of model.diagnostics) yield { ...common("diagnostic"), diagnostic };
   for (const file of model.files) {
-    events.push({
+    yield {
       ...common("file_completed"),
       path: file.path,
       discovered_sites: file.expected_sites,
@@ -228,11 +227,10 @@ function eventsFor(
       skipped_sites: file.skipped_sites,
       skipped: file.skipped_sites > 0,
       reason: file.skipped_sites > 0 ? file.skip_reason ?? "file_or_site_skipped" : null,
-    });
+    };
   }
-  events.push({ ...common("profile_completed"), profile_id: PROFILE_ID, coverage: model.coverage });
-  events.push({ ...common("scan_completed"), coverage: model.coverage });
-  return events;
+  yield { ...common("profile_completed"), profile_id: PROFILE_ID, coverage: model.coverage };
+  yield { ...common("scan_completed"), coverage: model.coverage };
 }
 
 function failureEventsFor(
@@ -313,39 +311,8 @@ function failureEventsFor(
   ];
 }
 
-async function writeEvents(events: readonly unknown[]): Promise<void> {
-  const write = async (chunk: string): Promise<void> => {
-    if (process.stdout.write(chunk)) return;
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = (): void => {
-        process.stdout.off("drain", drained);
-        process.stdout.off("error", failed);
-      };
-      const drained = (): void => {
-        cleanup();
-        resolve();
-      };
-      const failed = (error: Error): void => {
-        cleanup();
-        reject(error);
-      };
-      process.stdout.once("drain", drained);
-      process.stdout.once("error", failed);
-    });
-  };
-  const chunks: string[] = [];
-  let chunkLength = 0;
-  for (const event of events) {
-    const line = `${JSON.stringify(event)}\n`;
-    chunks.push(line);
-    chunkLength += line.length;
-    if (chunkLength >= 256 * 1024) {
-      await write(chunks.join(""));
-      chunks.length = 0;
-      chunkLength = 0;
-    }
-  }
-  if (chunks.length > 0) await write(chunks.join(""));
+async function writeEvents(events: Iterable<unknown>): Promise<void> {
+  await writeNdjsonEvents(events);
 }
 
 async function main(): Promise<void> {

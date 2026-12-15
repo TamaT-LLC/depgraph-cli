@@ -8,6 +8,7 @@ export interface PackageRecord {
   relativePath: string;
   manifestPath: string;
   manifest: Record<string, unknown>;
+  manifestSource?: string | null;
   name: string;
   version: string;
   locator: string;
@@ -229,7 +230,7 @@ export function selectPackageInstallCandidates(
     }
   }
 
-  const scoped = workspace.scopes.find((scope) => scope.root === owner.workspaceRoot);
+  const scoped = workspaceScopeForRoot(workspace, owner.workspaceRoot);
   const locked = scoped === undefined
     ? workspace.lockInstances.get(name) ?? []
     : scoped.lockInstances.get(name) ?? [];
@@ -288,12 +289,13 @@ function correlatedImporterInstances(
   return locked.filter((instance) => instance.locator === `pnpm:${name}@${imported.version}` && semverSatisfies(instance.version, declared) === true);
 }
 
-async function loadManifest(root: string, file: string): Promise<{ manifest: Record<string, unknown> | null; issue?: WorkspaceIssue }> {
+async function loadManifest(root: string, file: string): Promise<{ manifest: Record<string, unknown> | null; source?: string | null; issue?: WorkspaceIssue }> {
   const relative = normalizeRelative(path.relative(root, file));
   const source = await readUtf8(root, file);
   if (source === null) {
     return {
       manifest: null,
+      source: null,
       issue: {
         code: "web.package_manifest_read_failed",
         path: relative,
@@ -304,10 +306,11 @@ async function loadManifest(root: string, file: string): Promise<{ manifest: Rec
   try {
     const parsed: unknown = JSON.parse(source.replace(/^\uFEFF/u, ""));
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("root value is not an object");
-    return { manifest: parsed as Record<string, unknown> };
+    return { manifest: parsed as Record<string, unknown>, source };
   } catch {
     return {
       manifest: null,
+      source,
       issue: {
         code: "web.package_manifest_invalid",
         path: relative,
@@ -728,15 +731,25 @@ function detectManager(manifest: Record<string, unknown> | null, files: Set<stri
   return { manager: "npm", lockfile: null, ambiguousLockfiles: [] };
 }
 
+function compareLockInstances(left: LockInstance, right: LockInstance): number {
+  return compareUtf8(left.locator, right.locator) || compareUtf8(left.version, right.version);
+}
+
+function sortAllLockInstances(result: Map<string, LockInstance[]>): void {
+  for (const instances of result.values()) {
+    if (instances.length > 1) instances.sort(compareLockInstances);
+  }
+}
+
 function addLockInstance(result: Map<string, LockInstance[]>, name: string, version: string, locator: string): void {
   if (name.length === 0 || version.length === 0 || locator.length === 0) return;
-  const instances = result.get(name) ?? [];
+  let instances = result.get(name);
+  if (instances === undefined) {
+    instances = [{ version, locator }];
+    result.set(name, instances);
+    return;
+  }
   if (!instances.some((instance) => instance.locator === locator)) instances.push({ version, locator });
-  instances.sort((left, right) => compareUtf8(
-    `${left.locator}\0${left.version}`,
-    `${right.locator}\0${right.version}`,
-  ));
-  result.set(name, instances);
 }
 
 function collectJsonLockInstances(lock: Record<string, unknown>, result: Map<string, LockInstance[]>): void {
@@ -834,73 +847,135 @@ interface LockLoadResult {
   invalidReason: string | null;
 }
 
-function pnpmIndentIsValid(depth: number, ancestry: readonly string[]): boolean {
-  return Number.isInteger(depth) && depth <= ancestry.length;
+function escapePnpmSegment(segment: string): string {
+  return segment.replaceAll("\\", "\\\\").replaceAll("\0", "\\0");
 }
 
-function pnpmImporterVersionPath(parts: readonly string[]): boolean {
-  return parts.length === 5 && parts[0] === "importers" && parts[4] === "version";
+function pnpmIndentIsValid(depth: number, ancestry: readonly string[]): boolean {
+  return Number.isInteger(depth) && depth <= ancestry.length;
 }
 
 function pnpmIgnorableLine(line: string): boolean {
   return line.trim() === "" || line.trimStart().startsWith("#");
 }
 
-function pnpmStaticEntry(line: string, ancestry: string[]): { identity: string; rawValue: string | undefined } | null {
+interface PnpmLineEntry {
+  depth: number;
+  key: string;
+  identity: string;
+  parentIdentity: string;
+  rawValue: string | undefined;
+}
+
+function buildPnpmLineEntry(
+  depth: number,
+  key: string,
+  rawValue: string | undefined,
+  ancestry: string[],
+  keyStack: string[],
+): PnpmLineEntry {
+  ancestry.length = depth;
+  keyStack.length = depth;
+  const parentIdentity = depth === 0 ? "" : keyStack[depth - 1]!;
+  const escaped = escapePnpmSegment(key);
+  const identity = depth === 0 ? escaped : `${parentIdentity}\0${escaped}`;
+  ancestry.push(key);
+  keyStack.push(identity);
+  return { depth, key, identity, parentIdentity, rawValue };
+}
+
+function parsePnpmLineEntry(line: string, ancestry: string[], keyStack: string[]): PnpmLineEntry | null {
   const match = line.match(/^( *)(.*?):(?:[ \t]+(.*))?$/u);
   if (match === null) return null;
   const depth = match[1]!.length / 2;
   if (!pnpmIndentIsValid(depth, ancestry)) return null;
   const key = parsePnpmPattern(match[2]!);
   if (key === null) return null;
-  ancestry.length = depth;
-  ancestry.push(key);
-  return { identity: JSON.stringify(ancestry), rawValue: match[3] };
+  return buildPnpmLineEntry(depth, key, match[3], ancestry, keyStack);
 }
 
-function appendPnpmStaticValue(
-  line: string, ancestry: string[], blocks: Set<string>, values: Map<string, string | null>,
-): boolean {
-  const entry = pnpmStaticEntry(line, ancestry);
-  if (entry === null) { ancestry.length = 0; return true; }
-  if (!pnpmParentIsBlock(ancestry, blocks)) return true;
-  if (values.has(entry.identity)) return false;
-  recordPnpmStaticValue(entry, blocks, values);
+interface PnpmImporterState {
+  blocks: Set<string>;
+  seenKeys: Set<string>;
+  versions: Map<string, string | null>;
+  specifiers: Map<string, string | null>;
+}
+
+function pnpmFieldTargetMap(leaf: string, state: PnpmImporterState): Map<string, string | null> | null {
+  if (leaf === "version") return state.versions;
+  if (leaf === "specifier") return state.specifiers;
+  return null;
+}
+
+function parseOptionalPnpmPattern(rawValue: string | undefined): string | null {
+  return rawValue === undefined ? null : parsePnpmPattern(rawValue);
+}
+
+function recordPnpmImporterField(
+  ancestry: readonly string[],
+  rawValue: string | undefined,
+  state: PnpmImporterState,
+): void {
+  if (ancestry.length !== 5 || ancestry[0] !== "importers") return;
+  const target = pnpmFieldTargetMap(ancestry[4]!, state);
+  if (target === null) return;
+  target.set(
+    JSON.stringify([ancestry[1]!, ancestry[2]!, ancestry[3]!]),
+    parseOptionalPnpmPattern(rawValue),
+  );
+}
+
+function isOrphanPnpmEntry(entry: PnpmLineEntry, state: PnpmImporterState): boolean {
+  return entry.depth > 0 && !state.blocks.has(entry.parentIdentity);
+}
+
+function recordPnpmEntryKey(entry: PnpmLineEntry, state: PnpmImporterState): void {
+  state.seenKeys.add(entry.identity);
+  if (entry.rawValue === undefined) state.blocks.add(entry.identity);
+}
+
+function applyParsedPnpmEntry(entry: PnpmLineEntry, ancestry: readonly string[], state: PnpmImporterState): boolean {
+  if (isOrphanPnpmEntry(entry, state)) return true;
+  if (state.seenKeys.has(entry.identity)) return false;
+  recordPnpmEntryKey(entry, state);
+  recordPnpmImporterField(ancestry, entry.rawValue, state);
   return true;
 }
 
-function pnpmParentIsBlock(ancestry: readonly string[], blocks: ReadonlySet<string>): boolean {
-  return ancestry.length <= 1 || blocks.has(JSON.stringify(ancestry.slice(0, -1)));
+function applyPnpmLine(line: string, ancestry: string[], keyStack: string[], state: PnpmImporterState): boolean {
+  const entry = parsePnpmLineEntry(line, ancestry, keyStack);
+  if (entry !== null) return applyParsedPnpmEntry(entry, ancestry, state);
+  ancestry.length = 0;
+  keyStack.length = 0;
+  return true;
 }
 
-function recordPnpmStaticValue(
-  entry: { identity: string; rawValue: string | undefined }, blocks: Set<string>, values: Map<string, string | null>,
-): void {
-  if (entry.rawValue === undefined) blocks.add(entry.identity);
-  values.set(entry.identity, entry.rawValue === undefined ? null : parsePnpmPattern(entry.rawValue));
+function createPnpmImporterState(): PnpmImporterState {
+  return {
+    blocks: new Set(),
+    seenKeys: new Set(),
+    versions: new Map(),
+    specifiers: new Map(),
+  };
 }
 
-function pnpmStaticValues(source: string): ReadonlyMap<string, string | null> {
-  const values = new Map<string, string | null>();
-  const ancestry: string[] = [];
-  const blocks = new Set<string>();
-  for (const line of source.split(/\r?\n/u)) {
-    if (pnpmIgnorableLine(line)) continue;
-    if (!appendPnpmStaticValue(line, ancestry, blocks, values)) return new Map();
-  }
-  return values;
-}
-
-function parsePnpmImporterResolutions(source: string): ReadonlyMap<string, PnpmImporterResolution> {
-  const values = pnpmStaticValues(source);
+function buildPnpmImporterResolutions(state: PnpmImporterState): ReadonlyMap<string, PnpmImporterResolution> {
   const result = new Map<string, PnpmImporterResolution>();
-  for (const [key, value] of values) {
-    const parts = JSON.parse(key) as string[];
-    if (!pnpmImporterVersionPath(parts)) continue;
-    const specifier = values.get(JSON.stringify([...parts.slice(0, 4), "specifier"])) ?? null;
-    result.set(JSON.stringify(parts.slice(1, 4)), { specifier, version: value });
+  for (const [key, version] of state.versions) {
+    result.set(key, { specifier: state.specifiers.get(key) ?? null, version });
   }
   return result;
+}
+
+function parsePnpmImporterResolutionsFromLines(lines: readonly string[]): ReadonlyMap<string, PnpmImporterResolution> {
+  const ancestry: string[] = [];
+  const keyStack: string[] = [];
+  const state = createPnpmImporterState();
+  for (const line of lines) {
+    if (pnpmIgnorableLine(line)) continue;
+    if (!applyPnpmLine(line, ancestry, keyStack, state)) return new Map();
+  }
+  return buildPnpmImporterResolutions(state);
 }
 
 async function loadLockInstances(root: string, manager: string, lockfile: string | null): Promise<LockLoadResult> {
@@ -925,15 +1000,18 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
       }
       collectPnpInstances(value, result);
     }
+    sortAllLockInstances(result);
     return { instances: result, invalidReason: null };
   }
   const source = await readUtf8(root, absolute);
   if (source === null) return { instances: result, invalidReason: "lockfile could not be read within the repository boundary" };
   if (lockfile.endsWith(".lockb")) return { instances: result, invalidReason: null };
   let structurallyRecognized = source.trim() === "";
+  let pnpmLines: string[] | null = null;
   if (manager === "pnpm") {
     structurallyRecognized ||= /^lockfileVersion\s*:/mu.test(source);
-    for (const line of source.split(/\r?\n/u)) {
+    pnpmLines = source.split(/\r?\n/u);
+    for (const line of pnpmLines) {
       if (!/^\s{2,}\S/u.test(line) || !/:\s*$/u.test(line)) continue;
       const nativeLocator = unquoteLockScalar(line.trim().slice(0, -1)).replace(/^\//u, "");
       const parsed = nativeLocator.match(/^((?:@[^/()\s]+\/)?[^@()\s]+)@([^()\s]+)(?:\(.*\))?$/u);
@@ -981,9 +1059,10 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
       if (match[1] && match[2]) addLockInstance(result, match[1], match[2], `bun:${match[1]}@${match[2]}`);
     }
   }
+  sortAllLockInstances(result);
   return {
     instances: result,
-    ...(manager === "pnpm" ? { importerResolutions: parsePnpmImporterResolutions(source) } : {}),
+    ...(manager === "pnpm" ? { importerResolutions: parsePnpmImporterResolutionsFromLines(pnpmLines ?? []) } : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
   };
 }
@@ -1002,9 +1081,14 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     .map((file) => ({ file, relative: normalizeRelative(path.relative(root, path.dirname(file))) }));
   const manifestLoads = new Map<string, Awaited<ReturnType<typeof loadManifest>>>();
   manifestLoads.set(".", rootLoad);
-  for (const candidate of manifestCandidates) {
-    if (candidate.relative === ".") continue;
-    manifestLoads.set(candidate.relative, await loadManifest(root, candidate.file));
+  const nonRootCandidates = manifestCandidates.filter((candidate) => candidate.relative !== ".");
+  const manifestBatchSize = 32;
+  for (let offset = 0; offset < nonRootCandidates.length; offset += manifestBatchSize) {
+    const batch = nonRootCandidates.slice(offset, offset + manifestBatchSize);
+    const loadedBatch = await Promise.all(batch.map((candidate) => loadManifest(root, candidate.file)));
+    for (let index = 0; index < batch.length; index += 1) {
+      manifestLoads.set(batch[index]!.relative, loadedBatch[index]!);
+    }
   }
   // A repository can contain a package manager workspace below the scan root.
   // Keep each rule relative to the directory which declares it so nested
@@ -1124,11 +1208,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map() });
       continue;
     }
-    const scopeFiles = new Set(
-      [...relativeFiles]
-        .filter((relative) => relative === workspaceRoot || relative.startsWith(`${workspaceRoot}/`))
-        .map((relative) => normalizeRelative(path.relative(workspaceRoot, relative))),
-    );
+    const scopeFiles = scopeLockFiles(relativeFiles, workspaceRoot);
     const scopeManifest = manifestLoads.get(workspaceRoot)?.manifest ?? null;
     const detected = detectManager(scopeManifest, scopeFiles);
     const scopeIssuesPath = (value: string): string => normalizeRelative(path.join(workspaceRoot, value));
@@ -1159,9 +1239,10 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     });
   }
   if (scopes.length === 0) scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map() });
+  const scopeByRoot = new Map(scopes.map((scope) => [scope.root, scope]));
   const scopeForPackage = (relative: string): WorkspaceScope => {
     const scopeRoot = packageScopeRoots.get(relative) ?? ".";
-    return scopes.find((scope) => scope.root === scopeRoot) ?? scopes[0]!;
+    return scopeByRoot.get(scopeRoot) ?? scopes[0]!;
   };
   const manifests = manifestCandidates;
   const standaloneManifestPaths = manifestCandidates
@@ -1187,6 +1268,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       relativePath: relative,
       manifestPath: normalizeRelative(path.relative(root, file)),
       manifest,
+      manifestSource: loaded.source ?? null,
       name,
       version,
       locator,
@@ -1266,8 +1348,85 @@ export function packageProperties(record: PackageRecord, manager: string): Recor
   };
 }
 
+const MANAGER_LOCKFILES = [
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  ".pnp.data.json",
+  "bun.lock",
+  "bun.lockb",
+  "npm-shrinkwrap.json",
+  "package-lock.json",
+] as const;
+
+function scopeLockFiles(relativeFiles: ReadonlySet<string>, workspaceRoot: string): Set<string> {
+  const scopeFiles = new Set<string>();
+  const prefix = `${workspaceRoot}/`;
+  for (const lockName of MANAGER_LOCKFILES) {
+    if (relativeFiles.has(`${prefix}${lockName}`)) scopeFiles.add(lockName);
+  }
+  return scopeFiles;
+}
+
+const workspaceScopeIndex = new WeakMap<Workspace, Map<string, WorkspaceScope>>();
+
+function workspaceScopeForRoot(workspace: Workspace, scopeRoot: string): WorkspaceScope | undefined {
+  let index = workspaceScopeIndex.get(workspace);
+  if (index === undefined) {
+    index = new Map(workspace.scopes.map((scope) => [scope.root, scope]));
+    workspaceScopeIndex.set(workspace, index);
+  }
+  return index.get(scopeRoot);
+}
+
+interface PackageLookup {
+  byPath: Map<string, PackageRecord>;
+  dirCache: Map<string, PackageRecord>;
+  fallback: PackageRecord;
+}
+
+const packageLookupCache = new WeakMap<readonly PackageRecord[], PackageLookup>();
+
+function buildPackageLookup(packages: readonly PackageRecord[]): PackageLookup {
+  const byPath = new Map<string, PackageRecord>();
+  for (const record of packages) {
+    if (!byPath.has(record.absolutePath)) byPath.set(record.absolutePath, record);
+  }
+  return { byPath, dirCache: new Map(), fallback: packages[0]! };
+}
+
+function findPackageForDirectory(lookup: PackageLookup, directory: string): PackageRecord {
+  let current = directory;
+  while (true) {
+    const exact = lookup.byPath.get(current);
+    if (exact !== undefined) return exact;
+    const slash = current.lastIndexOf(path.sep);
+    if (slash < 0) return lookup.fallback;
+    current = current.slice(0, slash);
+  }
+}
+
+function lookupPackageForDirectory(lookup: PackageLookup, directory: string): PackageRecord {
+  const cached = lookup.dirCache.get(directory);
+  if (cached !== undefined) return cached;
+  const found = findPackageForDirectory(lookup, directory);
+  lookup.dirCache.set(directory, found);
+  return found;
+}
+
+function packageLookupFor(packages: readonly PackageRecord[]): PackageLookup {
+  let lookup = packageLookupCache.get(packages);
+  if (lookup === undefined) {
+    lookup = buildPackageLookup(packages);
+    packageLookupCache.set(packages, lookup);
+  }
+  return lookup;
+}
+
 export function owningPackage(workspace: Workspace, absoluteFile: string): PackageRecord {
-  return workspace.packages
-    .filter((record) => absoluteFile === record.absolutePath || absoluteFile.startsWith(`${record.absolutePath}${path.sep}`))
-    .sort((left, right) => right.absolutePath.length - left.absolutePath.length)[0] ?? workspace.packages[0]!;
+  if (workspace.packages.length <= 1) return workspace.packages[0]!;
+  const lookup = packageLookupFor(workspace.packages);
+  const exact = lookup.byPath.get(absoluteFile);
+  if (exact !== undefined) return exact;
+  const slash = absoluteFile.lastIndexOf(path.sep);
+  return slash < 0 ? lookup.fallback : lookupPackageForDirectory(lookup, absoluteFile.slice(0, slash));
 }

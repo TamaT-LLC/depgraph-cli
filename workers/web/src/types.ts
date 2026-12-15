@@ -63,12 +63,40 @@ export type Condition =
   | { op: "in"; key: string; values: JsonPrimitive[] }
   | { op: "defined"; key: string };
 
+function compareUtf8Fallback(left: string, right: string): number {
+  const bytes = Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
+  return bytes || (left < right ? -1 : 1);
+}
+
+function compareDifferingCodeUnits(
+  left: string,
+  right: string,
+  leftUnit: number,
+  rightUnit: number,
+): number {
+  if (leftUnit < 0xd800 && rightUnit < 0xd800) {
+    return leftUnit < rightUnit ? -1 : 1;
+  }
+  return compareUtf8Fallback(left, right);
+}
+
 export function compareUtf8(left: string, right: string): number {
   // Rust's protocol canonicalizer sorts serialized JSON as UTF-8 bytes.
-  // JavaScript's relational string order uses UTF-16 code units and differs
-  // for supplementary-plane characters, which would otherwise change IDs.
-  const bytes = Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
-  return bytes || (left < right ? -1 : left > right ? 1 : 0);
+  // JavaScript's relational string order uses UTF-16 code units and matches
+  // UTF-8 byte order whenever the first differing code units are below 0xD800
+  // (or when one string is a UTF-16 prefix of the other). Fall back to exact
+  // UTF-8 byte comparison only when a surrogate or U+E000..U+FFFF code unit is
+  // reached at the first difference.
+  if (left === right) return 0;
+  const limit = Math.min(left.length, right.length);
+  for (let index = 0; index < limit; index += 1) {
+    const leftUnit = left.charCodeAt(index);
+    const rightUnit = right.charCodeAt(index);
+    if (leftUnit !== rightUnit) {
+      return compareDifferingCodeUnits(left, right, leftUnit, rightUnit);
+    }
+  }
+  return Math.sign(left.length - right.length);
 }
 
 function canonicalConditionList(conditions: readonly Condition[]): Condition[] {

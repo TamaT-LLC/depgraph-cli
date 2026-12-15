@@ -4,52 +4,42 @@ import {
   SyntaxKind,
   type SyntaxKind as SyntaxKindValue,
 } from "typescript/unstable/ast";
-import { scanTypeScriptSyntaxTokensWithTrivia } from "./imports";
+import { scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
+import { sourceLineStarts } from "./source-positions";
 
 const SIGNIFICANT_COMMENT = /(?:^\/\/\/|@[a-z][\w-]*|["'])/iu;
+const HASH_FLUSH_CHARS = 16_384;
 
-function appendToken(
-  hash: ReturnType<typeof createHash>,
+function utf8ByteLength(text: string): number {
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) >= 0x80) return Buffer.byteLength(text, "utf8");
+  }
+  return text.length;
+}
+
+function advanceLineIndex(starts: readonly number[], current: number, offset: number): number {
+  let index = current;
+  while (index + 1 < starts.length && starts[index + 1]! <= offset) index += 1;
+  return index;
+}
+
+function formatTokenRecord(
   kind: SyntaxKindValue,
   text: string,
   startOffset: number,
   line: number,
   column: number,
-): void {
-  hash.update(String(kind), "utf8");
-  hash.update("\0", "utf8");
-  hash.update(String(startOffset), "utf8");
-  hash.update("\0", "utf8");
-  hash.update(String(line), "utf8");
-  hash.update("\0", "utf8");
-  hash.update(String(column), "utf8");
-  hash.update("\0", "utf8");
-  hash.update(String(Buffer.byteLength(text)), "utf8");
-  hash.update("\0", "utf8");
-  hash.update(text, "utf8");
-  hash.update("\0", "utf8");
+): string {
+  return `${kind}\0${startOffset}\0${line}\0${column}\0${utf8ByteLength(text)}\0${text}\0`;
 }
 
-function sourceLineStarts(source: string): number[] {
-  const starts = [0];
-  for (let index = 0; index < source.length; index += 1) {
-    if (source.charCodeAt(index) === 10) starts.push(index + 1);
-  }
-  return starts;
+function isCommentTrivia(kind: SyntaxKindValue): boolean {
+  return kind === SyntaxKind.SingleLineCommentTrivia || kind === SyntaxKind.MultiLineCommentTrivia;
 }
 
-function sourcePosition(
-  starts: readonly number[],
-  offset: number,
-): { line: number; column: number } {
-  let low = 0;
-  let high = starts.length;
-  while (low + 1 < high) {
-    const middle = low + Math.floor((high - low) / 2);
-    if (starts[middle]! <= offset) low = middle;
-    else high = middle;
-  }
-  return { line: low + 1, column: offset - starts[low]! + 1 };
+function isIncludedInFingerprint(kind: SyntaxKindValue, text: string): boolean {
+  if (kind === SyntaxKind.WhitespaceTrivia || kind === SyntaxKind.NewLineTrivia) return false;
+  return !isCommentTrivia(kind) || SIGNIFICANT_COMMENT.test(text);
 }
 
 /**
@@ -61,44 +51,36 @@ function sourcePosition(
  * directives, tag-bearing comments, and quoted comment strings remain inputs
  * because worker collectors can interpret them.
  */
-export function analysisContentHash(source: string, filePath: string): string {
+export function analysisContentHash(
+  source: string,
+  filePath: string,
+  preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
+): string {
   const extension = path.extname(filePath).toLowerCase();
-  const tokens = scanTypeScriptSyntaxTokensWithTrivia(
+  const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(
     source,
     extension === ".tsx" || extension === ".jsx",
   );
   const hash = createHash("sha256");
   const lineStarts = sourceLineStarts(source);
+  let lineIndex = 0;
+  let chunk = "";
   for (const token of tokens) {
-    const kind = token.kind;
-    if (
-      kind === SyntaxKind.WhitespaceTrivia
-      || kind === SyntaxKind.NewLineTrivia
-    ) {
-      continue;
-    }
-    if (
-      kind === SyntaxKind.SingleLineCommentTrivia
-      || kind === SyntaxKind.MultiLineCommentTrivia
-    ) {
-      const text = token.text;
-      if (SIGNIFICANT_COMMENT.test(text)) {
-        const startOffset = token.start;
-        const position = sourcePosition(lineStarts, startOffset);
-        appendToken(hash, kind, text, startOffset, position.line, position.column);
-      }
-      continue;
-    }
+    if (!isIncludedInFingerprint(token.kind, token.text)) continue;
     const startOffset = token.start;
-    const position = sourcePosition(lineStarts, startOffset);
-    appendToken(
-      hash,
-      kind,
+    lineIndex = advanceLineIndex(lineStarts, lineIndex, startOffset);
+    chunk += formatTokenRecord(
+      token.kind,
       token.text,
       startOffset,
-      position.line,
-      position.column,
+      lineIndex + 1,
+      startOffset - lineStarts[lineIndex]! + 1,
     );
+    if (chunk.length >= HASH_FLUSH_CHARS) {
+      hash.update(chunk, "utf8");
+      chunk = "";
+    }
   }
+  if (chunk.length > 0) hash.update(chunk, "utf8");
   return `sha256:${hash.digest("hex")}`;
 }

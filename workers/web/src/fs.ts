@@ -127,77 +127,203 @@ export async function readJson(root: string, file: string): Promise<Record<strin
   }
 }
 
+const INVENTORY_IO_CONCURRENCY = 64;
+
+interface DirectoryVisitResult {
+  files: string[];
+  issues: FileInventoryIssue[];
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runWorker = async (): Promise<void> => {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(items[current]!);
+    }
+  };
+  const poolSize = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: poolSize }, () => runWorker()));
+  return results;
+}
+
+async function resolveVerifiedDirectory(
+  canonicalRoot: string,
+  directory: string,
+  cache: Map<string, Promise<string | null>>,
+): Promise<string | null> {
+  let pending = cache.get(directory);
+  if (pending === undefined) {
+    pending = resolveWithinRoot(canonicalRoot, directory);
+    cache.set(directory, pending);
+  }
+  return pending;
+}
+
+function symlinkBoundaryIssue(
+  relativePath: string,
+  inside: boolean,
+  subjectLabel: string,
+): FileInventoryIssue {
+  return {
+    path: relativePath,
+    reason: inside ? "symlink_not_followed" : "out_of_root_symlink",
+    detail: inside
+      ? `${subjectLabel} was not ${subjectLabel.includes("directory") ? "traversed" : "read"} in safe mode`
+      : `${subjectLabel} resolves outside the repository boundary`,
+  };
+}
+
+async function isDirectoryTarget(target: string): Promise<boolean> {
+  return (await stat(target)).isDirectory();
+}
+
+async function inspectNonRelevantSymlink(
+  canonicalRoot: string,
+  absolute: string,
+  relativePath: string,
+): Promise<FileInventoryIssue | null> {
+  try {
+    const target = await realpath(absolute);
+    if (!await isDirectoryTarget(target)) return null;
+    return symlinkBoundaryIssue(relativePath, isWithinRoot(canonicalRoot, target), "symbolic-link directory");
+  } catch {
+    // Broken non-source links are not part of the Web inventory.
+    return null;
+  }
+}
+
+async function inspectRelevantSymlink(
+  canonicalRoot: string,
+  absolute: string,
+  relativePath: string,
+): Promise<FileInventoryIssue> {
+  try {
+    const target = await realpath(absolute);
+    return symlinkBoundaryIssue(relativePath, isWithinRoot(canonicalRoot, target), "symbolic-link source");
+  } catch {
+    return {
+      path: relativePath,
+      reason: "unreadable_path",
+      detail: "symbolic-link source target could not be read",
+    };
+  }
+}
+
+async function lstatOrNull(absolute: string): Promise<Stats | null> {
+  try {
+    return await lstat(absolute);
+  } catch {
+    return null;
+  }
+}
+
+interface ManifestEntryOutcome {
+  file?: string;
+  issue?: FileInventoryIssue;
+}
+
+async function inspectManifestSymlink(
+  canonicalRoot: string,
+  absolute: string,
+  relative: string,
+): Promise<ManifestEntryOutcome> {
+  if (!isRelevantFileName(path.basename(relative))) return {};
+  return { issue: await inspectRelevantSymlink(canonicalRoot, absolute, relative) };
+}
+
+async function inspectManifestRegularFile(
+  canonicalRoot: string,
+  absolute: string,
+  relative: string,
+  verifiedDirs: Map<string, Promise<string | null>>,
+): Promise<ManifestEntryOutcome> {
+  const canonicalParent = await resolveVerifiedDirectory(canonicalRoot, path.dirname(absolute), verifiedDirs);
+  if (canonicalParent !== null) return { file: path.join(canonicalParent, path.basename(absolute)) };
+  if (!isRelevantFileName(path.basename(relative))) return {};
+  return {
+    issue: {
+      path: relative,
+      reason: "unreadable_path",
+      detail: "source could not be resolved within the repository boundary",
+    },
+  };
+}
+
+async function inspectManifestEntry(
+  canonicalRoot: string,
+  relative: string,
+  verifiedDirs: Map<string, Promise<string | null>>,
+): Promise<ManifestEntryOutcome> {
+  const absolute = path.join(canonicalRoot, ...relative.split("/"));
+  const metadata = await lstatOrNull(absolute);
+  if (metadata === null) return {};
+  if (metadata.isSymbolicLink()) return inspectManifestSymlink(canonicalRoot, absolute, relative);
+  if (metadata.isFile()) return inspectManifestRegularFile(canonicalRoot, absolute, relative, verifiedDirs);
+  return {};
+}
+
 export async function inventoryFiles(root: string): Promise<FileInventory> {
   const canonicalRoot = await realpath(root);
-  const result: string[] = [];
-  const issues: FileInventoryIssue[] = [];
-  function issue(absolute: string, reason: FileInventoryIssue["reason"], detail: string): void {
-    issues.push({ path: normalizeRelative(path.relative(canonicalRoot, absolute)), reason, detail });
+  function makeIssue(absolute: string, reason: FileInventoryIssue["reason"], detail: string): FileInventoryIssue {
+    return { path: normalizeRelative(path.relative(canonicalRoot, absolute)), reason, detail };
   }
-  async function visit(directory: string): Promise<void> {
+  async function inspectSymlink(absolute: string, name: string): Promise<FileInventoryIssue | null> {
+    const relativePath = normalizeRelative(path.relative(canonicalRoot, absolute));
+    if (!isRelevantFileName(name)) return inspectNonRelevantSymlink(canonicalRoot, absolute, relativePath);
+    return inspectRelevantSymlink(canonicalRoot, absolute, relativePath);
+  }
+  async function visitNonSymlinkEntry(entry: Dirent, absolute: string): Promise<DirectoryVisitResult> {
+    if (entry.isDirectory()) return visit(absolute);
+    if (entry.isFile()) return { files: [absolute], issues: [] };
+    return { files: [], issues: [] };
+  }
+  async function visitEntry(entry: Dirent, directory: string): Promise<DirectoryVisitResult> {
+    if (IGNORED_DIRECTORIES.has(entry.name)) return { files: [], issues: [] };
+    const absolute = path.join(directory, entry.name);
+    if (!entry.isSymbolicLink()) return visitNonSymlinkEntry(entry, absolute);
+    const found = await inspectSymlink(absolute, entry.name);
+    return { files: [], issues: found === null ? [] : [found] };
+  }
+  async function visit(directory: string): Promise<DirectoryVisitResult> {
     const resolvedDirectory = await resolveWithinRoot(canonicalRoot, directory);
     if (resolvedDirectory === null) {
-      issue(directory, "unreadable_path", "directory could not be resolved within the repository boundary");
-      return;
+      return {
+        files: [],
+        issues: [makeIssue(directory, "unreadable_path", "directory could not be resolved within the repository boundary")],
+      };
     }
     let entries: Dirent[];
     try {
       entries = await readdir(resolvedDirectory, { withFileTypes: true });
     } catch {
-      issue(directory, "unreadable_path", "directory could not be read during source inventory");
-      return;
+      return {
+        files: [],
+        issues: [makeIssue(directory, "unreadable_path", "directory could not be read during source inventory")],
+      };
     }
     entries.sort((left, right) => compareUtf8(left.name, right.name));
-    for (const entry of entries) {
-      const absolute = path.join(directory, entry.name);
-      if (IGNORED_DIRECTORIES.has(entry.name)) continue;
-      if (entry.isSymbolicLink()) {
-        if (!isRelevantFileName(entry.name)) {
-          try {
-            const target = await realpath(absolute);
-            if ((await stat(target)).isDirectory()) {
-              const inside = isWithinRoot(canonicalRoot, target);
-              issue(
-                absolute,
-                inside ? "symlink_not_followed" : "out_of_root_symlink",
-                inside
-                  ? "symbolic-link directory was not traversed in safe mode"
-                  : "symbolic-link directory resolves outside the repository boundary",
-              );
-            }
-          } catch {
-            // Broken non-source links are not part of the Web inventory.
-          }
-          continue;
-        }
-        try {
-          const target = await realpath(absolute);
-          issue(
-            absolute,
-            isWithinRoot(canonicalRoot, target) ? "symlink_not_followed" : "out_of_root_symlink",
-            isWithinRoot(canonicalRoot, target)
-              ? "symbolic-link source was not read in safe mode"
-              : "symbolic-link source resolves outside the repository boundary",
-          );
-        } catch {
-          issue(absolute, "unreadable_path", "symbolic-link source target could not be read");
-        }
-        continue;
-      }
-      if (entry.isDirectory()) {
-        await visit(absolute);
-      } else if (entry.isFile()) {
-        if (await resolveWithinRoot(canonicalRoot, absolute) !== null) result.push(absolute);
-        else if (isRelevantFileName(entry.name)) issue(absolute, "unreadable_path", "source could not be resolved within the repository boundary");
-      }
+    const orderedParts = await mapWithConcurrency(entries, 32, (entry) => visitEntry(entry, directory));
+    const files: string[] = [];
+    const issues: FileInventoryIssue[] = [];
+    for (const part of orderedParts) {
+      files.push(...part.files);
+      issues.push(...part.issues);
     }
+    return { files, issues };
   }
-  await visit(root);
-  issues.sort((left, right) => compareUtf8(
+  const visited = await visit(root);
+  visited.issues.sort((left, right) => compareUtf8(
     `${left.path}\0${left.reason}\0${left.detail}`,
     `${right.path}\0${right.reason}\0${right.detail}`,
   ));
-  return { files: result, issues };
+  return visited;
 }
 
 export async function inventoryFilesFromManifest(
@@ -245,47 +371,18 @@ export async function inventoryFilesFromManifest(
   relativePaths.sort(compareUtf8);
 
   const canonicalRoot = await realpath(root);
+  const verifiedDirs = new Map<string, Promise<string | null>>();
+  verifiedDirs.set(canonicalRoot, Promise.resolve(canonicalRoot));
+  const outcomes = await mapWithConcurrency(
+    relativePaths,
+    INVENTORY_IO_CONCURRENCY,
+    (relative) => inspectManifestEntry(canonicalRoot, relative, verifiedDirs),
+  );
   const files: string[] = [];
   const issues: FileInventoryIssue[] = [];
-  for (const relative of relativePaths) {
-    const absolute = path.join(canonicalRoot, ...relative.split("/"));
-    let metadata: Stats;
-    try {
-      metadata = await lstat(absolute);
-    } catch {
-      // A tracked file may disappear between Git inventory and worker launch.
-      continue;
-    }
-    if (metadata.isSymbolicLink()) {
-      if (!isRelevantFileName(path.basename(relative))) continue;
-      try {
-        const target = await realpath(absolute);
-        const inside = isWithinRoot(canonicalRoot, target);
-        issues.push({
-          path: relative,
-          reason: inside ? "symlink_not_followed" : "out_of_root_symlink",
-          detail: inside
-            ? "symbolic-link source was not read in safe mode"
-            : "symbolic-link source resolves outside the repository boundary",
-        });
-      } catch {
-        issues.push({
-          path: relative,
-          reason: "unreadable_path",
-          detail: "symbolic-link source target could not be read",
-        });
-      }
-    } else if (metadata.isFile()) {
-      const resolved = await resolveWithinRoot(canonicalRoot, absolute);
-      if (resolved !== null) files.push(resolved);
-      else if (isRelevantFileName(path.basename(relative))) {
-        issues.push({
-          path: relative,
-          reason: "unreadable_path",
-          detail: "source could not be resolved within the repository boundary",
-        });
-      }
-    }
+  for (const outcome of outcomes) {
+    if (outcome.file !== undefined) files.push(outcome.file);
+    if (outcome.issue !== undefined) issues.push(outcome.issue);
   }
   issues.sort((left, right) => compareUtf8(
     `${left.path}\0${left.reason}\0${left.detail}`,

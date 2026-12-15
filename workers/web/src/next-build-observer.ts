@@ -790,10 +790,7 @@ function sanitizeRouting(
       });
     }
   }
-  return entries.sort((left, right) => compareUtf8(
-    canonicalJson(left as unknown as JsonValue),
-    canonicalJson(right as unknown as JsonValue),
-  ));
+  return sortByCanonicalJson(entries);
 }
 
 function outputArray(outputs: Record<string, unknown>, key: string): unknown[] {
@@ -997,10 +994,9 @@ async function sanitizeOutput(
       });
     }
   }
-  assets.sort((left, right) => compareUtf8(
-    canonicalJson(left as unknown as JsonValue),
-    canonicalJson(right as unknown as JsonValue),
-  ));
+  const sortedAssets = sortByCanonicalJson(assets);
+  assets.length = 0;
+  assets.push(...sortedAssets);
   const configRecord = record(output.config);
   if (expectedType !== "STATIC_FILE" && configRecord === null) fail("web.next_build_partial_build");
   const config = configRecord ?? {};
@@ -1124,11 +1120,7 @@ export async function collectNextBuildObservation(
     records.push(middleware);
   }
   resolveOutputParents(records);
-  const outputs = records.map((item) => item.output);
-  outputs.sort((left, right) => compareUtf8(
-    canonicalJson(left as unknown as JsonValue),
-    canonicalJson(right as unknown as JsonValue),
-  ));
+  const outputs = sortByCanonicalJson(records.map((item) => item.output));
   const manifests: NextObservedManifests = {
     contract_version: NEXT_BUILD_MANIFEST_CONTRACT,
     route_manifest_digest: digestIdentity(routing as unknown as JsonValue),
@@ -1411,14 +1403,6 @@ function diagnostic(
   );
 }
 
-function uniqueById<T extends { id: string }>(values: readonly T[], conflictCode: string): T[] {
-  try {
-    return deduplicateFrameworkBuildRecords(values);
-  } catch {
-    fail(conflictCode);
-  }
-}
-
 function validateNextBuildObservation(observation: NextBuildObservation): void {
   if (observation.schema_version !== NEXT_BUILD_OBSERVATION_SCHEMA
     || observation.capability !== NEXT_BUILD_OBSERVER_CAPABILITY
@@ -1439,18 +1423,7 @@ function validateNextBuildObservation(observation: NextBuildObservation): void {
     || manifests.build_manifest_digest !== digestIdentity(observation.outputs as unknown as JsonValue)) {
     fail("web.next_build_observation_contract_invalid");
   }
-  const sortedRouting = [...observation.routing].sort((left, right) => compareUtf8(
-    canonicalJson(left as unknown as JsonValue),
-    canonicalJson(right as unknown as JsonValue),
-  ));
-  const sortedOutputs = [...observation.outputs].sort((left, right) => compareUtf8(
-    canonicalJson(left as unknown as JsonValue),
-    canonicalJson(right as unknown as JsonValue),
-  ));
-  if (canonicalJson(sortedRouting as unknown as JsonValue)
-    !== canonicalJson(observation.routing as unknown as JsonValue)
-    || canonicalJson(sortedOutputs as unknown as JsonValue)
-    !== canonicalJson(observation.outputs as unknown as JsonValue)) {
+  if (!isSortedByCanonicalJson(observation.routing) || !isSortedByCanonicalJson(observation.outputs)) {
     fail("web.next_build_observation_contract_invalid");
   }
   for (const routing of observation.routing) {
@@ -1973,4 +1946,29 @@ export function nextBuildProtocolEvents(
       properties: { next_version: delta.nextVersion },
     },
   );
+}
+
+function uniqueById<T extends { id: string }>(values: readonly T[], conflictCode: string): T[] {
+  try {
+    return deduplicateFrameworkBuildRecords(values);
+  } catch {
+    fail(conflictCode);
+  }
+}
+
+function sortByCanonicalJson<T>(items: readonly T[]): T[] {
+  return items
+    .map((item) => ({ key: canonicalJson(item as unknown as JsonValue), item }))
+    .sort((left, right) => compareUtf8(left.key, right.key))
+    .map(({ item }) => item);
+}
+
+function isSortedByCanonicalJson<T>(items: readonly T[]): boolean {
+  let previous: string | null = null;
+  for (const item of items) {
+    const current = canonicalJson(item as unknown as JsonValue);
+    if (previous !== null && compareUtf8(previous, current) > 0) return false;
+    previous = current;
+  }
+  return true;
 }

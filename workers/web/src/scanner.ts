@@ -8,12 +8,20 @@ import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
+  scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
   type ResolvedTarget,
   type TypeScriptPathRequest,
+  type TypeScriptSyntaxToken,
 } from "./imports";
 import { analysisContentHash } from "./source-fingerprint";
+import {
+  sourceLineStarts,
+  sourcePosition,
+  sourceSpan as sourceSpanFromText,
+  sourceSpanFromLineStarts as sourceSpan,
+} from "./source-positions";
 import { NOOP_PROGRESS, type ProgressReporter } from "./progress";
 import { compareRouteSource, discoverRoutes, routeParentKeys, routeTreeKey, type RouteEntry } from "./routes";
 import { mergeTypeScriptDefinitionDelta, type TypeScriptDefinitionDelta } from "./semantic-delta";
@@ -125,36 +133,6 @@ function appendTargetCondition(map: Map<string, Condition[]>, key: string, condi
   const values = map.get(key) ?? [];
   values.push(canonicalizeCondition(condition));
   map.set(key, values);
-}
-
-function sourceLineStarts(source: string): number[] {
-  const starts = [0];
-  for (let index = 0; index < source.length; index += 1) {
-    if (source.charCodeAt(index) === 10) starts.push(index + 1);
-  }
-  return starts;
-}
-
-function sourcePosition(starts: readonly number[], offset: number): { line: number; column: number } {
-  let low = 0;
-  let high = starts.length;
-  while (low + 1 < high) {
-    const middle = low + Math.floor((high - low) / 2);
-    if (starts[middle]! <= offset) low = middle;
-    else high = middle;
-  }
-  return { line: low + 1, column: offset - starts[low]! + 1 };
-}
-
-function sourceSpan(starts: readonly number[], startOffset: number, endOffset: number): SourceSpan {
-  const start = sourcePosition(starts, startOffset);
-  const end = sourcePosition(starts, endOffset);
-  return {
-    start_line: start.line,
-    start_column: start.column,
-    end_line: end.line,
-    end_column: end.column,
-  };
 }
 
 function sameRouteSite(existing: DependencySite | undefined, site: DependencySite): existing is DependencySite {
@@ -1380,21 +1358,13 @@ function sourceEvidence(pathValue: string, extractor: string, detail?: string): 
 }
 
 function syntaxEvidence(source: string, pathValue: string, startOffset: number, endOffset: number): Evidence {
-  const position = (offset: number): { line: number; column: number } => {
-    const lines = source.slice(0, Math.max(0, offset)).split(/\r?\n/u);
-    return { line: lines.length, column: (lines.at(-1)?.length ?? 0) + 1 };
-  };
-  const start = position(startOffset);
-  const end = position(endOffset);
+  const span = sourceSpanFromText(source, startOffset, endOffset);
   return {
     kind: "source",
     extractor: "typescript-native-syntax",
     extractor_version: "7.0.2",
     path: pathValue,
-    start_line: start.line,
-    start_column: start.column,
-    end_line: end.line,
-    end_column: end.column,
+    ...span,
   };
 }
 
@@ -1456,6 +1426,7 @@ async function refineTypeScriptDependencyDelta(
   sources: ReadonlyMap<string, string>,
   validationSources: readonly TypeScriptDependencyValidationSource[],
   repositoryModulePaths: ReadonlySet<string>,
+  preScannedTokensByPath?: ReadonlyMap<string, readonly TypeScriptSyntaxToken[]>,
 ): Promise<TypeScriptRawDependencyDelta> {
   const definitionByKey = new Map(definitions.definitions.map((definition) => [definition.key, definition]));
   const moduleExportProofs = new Map(delta.moduleExports.map((proof) => [
@@ -1728,6 +1699,7 @@ async function refineTypeScriptDependencyDelta(
     definitions,
     validationSources,
     repositoryModulePaths,
+    preScannedTokensByPath,
   );
   return result;
 }
@@ -1736,10 +1708,7 @@ function lineEvidence(source: string | null, pathValue: string, token: string, e
   if (source === null) return sourceEvidence(pathValue, extractor, detail);
   const sectionIndex = section === undefined ? 0 : Math.max(0, source.indexOf(`"${section}"`));
   const index = source.indexOf(`"${token}"`, sectionIndex);
-  const prefix = index < 0 ? "" : source.slice(0, index);
-  const lines = prefix.split(/\r?\n/u);
-  const line = lines.length;
-  const column = (lines.at(-1)?.length ?? 0) + 1;
+  const { line, column } = index < 0 ? { line: 1, column: 1 } : sourcePosition(source, index);
   return {
     kind: "source",
     extractor,
@@ -1868,17 +1837,44 @@ function baseCoverage(
  * sibling source remain available while ownership and coverage stay bounded
  * to the requested batch.
  */
-function hydrateAnalysisFileWitnesses(nodes: Iterable<GraphNode>, sources: ReadonlyMap<string, string>): void {
-  for (const node of nodes) {
-    if (node.kind !== "file") continue;
-    const sourcePath = node.properties.path as string;
-    const source = sources.get(sourcePath);
-    if (source === undefined) continue;
-    // Imported context files and their owning batch must attest the same
-    // bytes. Hashing an existing context source adds no AST or file coverage.
-    node.properties.content_hash = contentHash(source);
-    node.properties.analysis_hash = analysisContentHash(source, sourcePath);
-  }
+function hasFileHashes(node: GraphNode): boolean {
+  return typeof node.properties.content_hash === "string" && typeof node.properties.analysis_hash === "string";
+}
+
+function isUnhashedFileNode(node: GraphNode): boolean {
+  return node.kind === "file" && !hasFileHashes(node);
+}
+
+function resolveAnalysisHash(
+  source: string,
+  sourcePath: string,
+  analysisHashByPath?: ReadonlyMap<string, string>,
+): string {
+  const cached = analysisHashByPath?.get(sourcePath);
+  return cached === undefined ? analysisContentHash(source, sourcePath) : cached;
+}
+
+function hydrateFileNodeWitness(
+  node: GraphNode,
+  sources: ReadonlyMap<string, string>,
+  analysisHashByPath?: ReadonlyMap<string, string>,
+): void {
+  if (!isUnhashedFileNode(node)) return;
+  const sourcePath = node.properties.path as string;
+  const source = sources.get(sourcePath);
+  if (source === undefined) return;
+  // Imported context files and their owning batch must attest the same
+  // bytes. Hashing an existing context source adds no AST or file coverage.
+  node.properties.content_hash = contentHash(source);
+  node.properties.analysis_hash = resolveAnalysisHash(source, sourcePath, analysisHashByPath);
+}
+
+function hydrateAnalysisFileWitnesses(
+  nodes: Iterable<GraphNode>,
+  sources: ReadonlyMap<string, string>,
+  analysisHashByPath?: ReadonlyMap<string, string>,
+): void {
+  for (const node of nodes) hydrateFileNodeWitness(node, sources, analysisHashByPath);
 }
 
 async function readAnalysisFileWitnesses(
@@ -2113,10 +2109,37 @@ function projectAnalysisUnitRecords(model: ScanModel, request: AnalysisUnitReque
   const retainedNodeIds = analysisUnitInitialNodeIds(model, ownedPaths, sites, stageEdges);
   const contextDefinitionEdges = retainAnalysisUnitContextWitnesses(model, retainedNodeIds, ownedPaths);
   const nodes = model.nodes.filter((node) => retainedNodeIds.has(node.id));
-  const edges = [...stageEdges, ...contextDefinitionEdges]
-    .filter((edge, index, all) => all.findIndex((candidate) => candidate.id === edge.id) === index)
-    .filter((edge) => retainedNodeIds.has(edge.source) && retainedNodeIds.has(edge.target));
+  const edges = deduplicateRetainedEdges(stageEdges, contextDefinitionEdges, retainedNodeIds);
   return { ownedPaths, nodes, sites, edges };
+}
+
+function isRetainedEdge(edge: GraphEdge, retainedNodeIds: ReadonlySet<string>): boolean {
+  return retainedNodeIds.has(edge.source) && retainedNodeIds.has(edge.target);
+}
+
+function appendRetainedEdges(
+  candidates: readonly GraphEdge[],
+  seen: Set<string>,
+  retainedNodeIds: ReadonlySet<string>,
+  retained: GraphEdge[],
+): void {
+  for (const edge of candidates) {
+    if (seen.has(edge.id)) continue;
+    seen.add(edge.id);
+    if (isRetainedEdge(edge, retainedNodeIds)) retained.push(edge);
+  }
+}
+
+function deduplicateRetainedEdges(
+  stageEdges: readonly GraphEdge[],
+  contextDefinitionEdges: readonly GraphEdge[],
+  retainedNodeIds: ReadonlySet<string>,
+): GraphEdge[] {
+  const seen = new Set<string>();
+  const retained: GraphEdge[] = [];
+  appendRetainedEdges(stageEdges, seen, retainedNodeIds, retained);
+  appendRetainedEdges(contextDefinitionEdges, seen, retainedNodeIds, retained);
+  return retained;
 }
 
 const ANALYSIS_UNIT_SEMANTIC_DIAGNOSTIC_FLAGS = [
@@ -2372,9 +2395,8 @@ function projectAnalysisUnitFrameworkSemanticStage(
   edges: readonly GraphEdge[],
 ): ScanModel["frameworkSemantic"] {
   const frameworkSites = sites.filter((site) => ANALYSIS_UNIT_FRAMEWORK_SITE_KINDS.has(site.kind));
-  const frameworkEdges = edges.filter((edge) => edge.site_id !== null && ANALYSIS_UNIT_FRAMEWORK_SITE_KINDS.has(
-    sites.find((site) => site.id === edge.site_id)?.kind ?? "",
-  ));
+  const frameworkSiteIds = new Set(frameworkSites.map((site) => site.id));
+  const frameworkEdges = edges.filter((edge) => edge.site_id !== null && frameworkSiteIds.has(edge.site_id));
   const frameworkNodes = nodes.filter((node) => ANALYSIS_UNIT_FRAMEWORK_NODE_KINDS.has(node.kind));
   const frameworkNames = [...new Set([
     ...ownedFrameworks,
@@ -2527,8 +2549,11 @@ function deduplicateLocalTypeScriptVersions(entries: readonly LocalTypeScriptVer
 
 async function localTypeScriptVersion(workspace: Workspace): Promise<LocalTypeScriptVersion[]> {
   const result: LocalTypeScriptVersion[] = [];
-  for (const record of workspace.packages) {
-    result.push(...await localTypeScriptVersionsForPackage(workspace, record));
+  const batchSize = 32;
+  for (let offset = 0; offset < workspace.packages.length; offset += batchSize) {
+    const batch = workspace.packages.slice(offset, offset + batchSize);
+    const loaded = await Promise.all(batch.map((record) => localTypeScriptVersionsForPackage(workspace, record)));
+    for (const entries of loaded) result.push(...entries);
   }
   return deduplicateLocalTypeScriptVersions(result);
 }
@@ -2888,7 +2913,9 @@ export async function scan(
     const manifestNode = graph.fileNode(path.join(record.absolutePath, "package.json"));
     graph.ensureCoverage(manifestNode, record.manifestPath);
     graph.structureEdge(packageNode, manifestNode, "contains", sourceEvidence(record.manifestPath, "workspace-manifest"));
-    const manifestSource = await readUtf8(root, path.join(record.absolutePath, "package.json"));
+    const manifestSource = record.manifestSource !== undefined
+      ? record.manifestSource
+      : await readUtf8(root, path.join(record.absolutePath, "package.json"));
     for (const [name, dependency] of [...record.dependencies.entries()].sort(([left], [right]) => compareUtf8(left, right))) {
       if (dependency.section === "devDependencies") continue;
       const evidence = {
@@ -2979,7 +3006,21 @@ export async function scan(
   // read. Bound the fan-out so large repositories do not serialize tens of
   // thousands of independent filesystem round trips or exhaust descriptors.
   const precompilerExtractions = new Map<string, ReturnType<typeof extractDependencies>>();
+  const analysisHashByPath = new Map<string, string>();
+  const scannedCodeTokensByPath = new Map<string, readonly TypeScriptSyntaxToken[]>();
   const typeScriptPathRequests: TypeScriptPathRequest[] = [];
+  const preextractCompilerSource = (absolute: string, relative: string, source: string): ReturnType<typeof extractDependencies> => {
+    const ext = path.extname(relative).toLowerCase();
+    const scanned = scanTypeScriptFileOnce(source, ext === ".tsx" || ext === ".jsx");
+    const extraction = extractDependencies(absolute, relative, source, [], scanned.codeTokens);
+    precompilerExtractions.set(relative, extraction);
+    scannedCodeTokensByPath.set(relative, scanned.codeTokens);
+    analysisHashByPath.set(relative, analysisContentHash(source, relative, scanned.withTrivia));
+    for (const specifier of extractPotentialTypeScriptModuleSpecifiers(absolute, source, scanned.withTrivia)) {
+      typeScriptPathRequests.push({ sourceFile: absolute, specifier });
+    }
+    return extraction;
+  };
   progress.start("source_read", {
     compiler_files: compilerFiles.length,
     context_source_files: compilerFiles.length,
@@ -3020,11 +3061,7 @@ export async function scan(
         if (source === null) continue;
         compilerSources.set(relative, source);
         const absolute = path.join(root, ...relative.split("/"));
-        const extraction = extractDependencies(absolute, relative, source);
-        if (analysisSourcePaths?.has(relative) === true) precompilerExtractions.set(relative, extraction);
-        for (const specifier of extractPotentialTypeScriptModuleSpecifiers(absolute, source)) {
-          typeScriptPathRequests.push({ sourceFile: absolute, specifier });
-        }
+        const extraction = preextractCompilerSource(absolute, relative, source);
         extractedFiles += 1;
         if (analysisUnit.stage === "syntax") continue;
         for (const dependency of extraction.dependencies) {
@@ -3058,11 +3095,7 @@ export async function scan(
     const extractionProgressInterval = Math.max(1, Math.ceil(compilerSources.size / 256));
     for (const [relative, source] of compilerSources) {
       const absolute = path.join(root, ...relative.split("/"));
-      const extraction = extractDependencies(absolute, relative, source);
-      precompilerExtractions.set(relative, extraction);
-      for (const specifier of extractPotentialTypeScriptModuleSpecifiers(absolute, source)) {
-        typeScriptPathRequests.push({ sourceFile: absolute, specifier });
-      }
+      preextractCompilerSource(absolute, relative, source);
       extractedFiles += 1;
       if (extractedFiles % extractionProgressInterval === 0 || extractedFiles === compilerSources.size) {
         progress.checkpoint("syntax_preextraction", {
@@ -3108,7 +3141,7 @@ export async function scan(
   }
   const externalDeclarations = analysisUnit?.stage === "syntax"
     ? { files: new Map(), paths: {}, issues: [], bytes: 0 }
-    : await loadExternalDeclarations(root, resolver, externalDeclarationRequests(root, compilerSources));
+    : await loadExternalDeclarations(root, resolver, externalDeclarationRequests(root, compilerSources, precompilerExtractions));
   for (const issue of externalDeclarations.issues) {
     graph.addDiagnostic({
       severity: "info", code: "web.external_declaration_incomplete",
@@ -3126,6 +3159,7 @@ export async function scan(
       externalDeclarations: externalDeclarations.files,
       moduleExportPaths: astroEndpointExportPaths(outputRouteEntries),
       frameworkConfigPaths,
+      deferDependencyValidation: true,
       ...(analysisUnit === null ? {} : {
         sourcePaths: new Set(analysisUnit.source_paths),
         astPaths: astSelection!.paths,
@@ -3237,12 +3271,12 @@ export async function scan(
       continue;
     }
     node.properties.content_hash = contentHash(source);
-    node.properties.analysis_hash = analysisContentHash(source, relative);
+    node.properties.analysis_hash = analysisHashByPath.get(relative) ?? analysisContentHash(source, relative);
     if (extension === ".astro") astroSources.set(relative, source);
     const typeOnlyRanges = nativeTypeScript.typeOnlyDependencyRanges.get(relative) ?? [];
     const extraction = typeOnlyRanges.length === 0
-      ? precompilerExtractions.get(relative) ?? extractDependencies(file, relative, source)
-      : extractDependencies(file, relative, source, typeOnlyRanges);
+      ? precompilerExtractions.get(relative) ?? extractDependencies(file, relative, source, [], scannedCodeTokensByPath.get(relative))
+      : extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative));
     if (extraction.fallbackReason) {
       graph.addDiagnostic({
         severity: "warning",
@@ -3335,7 +3369,9 @@ export async function scan(
         compilerSources,
         buildTypeScriptDependencyValidationSources(compilerSources, nativeTypeScript),
         new Set(allFiles.map((file) => normalizeRelative(path.relative(root, file)))),
+        scannedCodeTokensByPath,
       );
+      scannedCodeTokensByPath.clear();
       const counts = graph.mergeTypeScriptSemanticGraph(
         nativeTypeScript.definitionGraph,
         nativeTypeScript.dependencyGraph,
@@ -3735,7 +3771,7 @@ export async function scan(
   if (analysisUnit?.stage === "syntax") {
     await readAnalysisFileWitnesses(root, graph.nodes.values(), compilerSources);
   }
-  if (analysisUnit !== null) hydrateAnalysisFileWitnesses(graph.nodes.values(), compilerSources);
+  if (analysisUnit !== null) hydrateAnalysisFileWitnesses(graph.nodes.values(), compilerSources, analysisHashByPath);
   const files = [...graph.files.values()].sort((left, right) => compareUtf8(left.path, right.path));
   const sites = [...graph.sites.values()].sort(compareById);
   const coverageStats = coverageStatistics(files, sites);

@@ -1286,8 +1286,17 @@ function logicalIdKind(value: string): AstroObservedModule["module_kind"] | null
 }
 
 function isCanonicalStringSet(values: readonly string[]): boolean {
-  return canonicalJson([...new Set(values)].sort(compareUtf8) as unknown as JsonValue)
-    === canonicalJson(values as unknown as JsonValue);
+  for (let index = 1; index < values.length; index += 1) {
+    if (compareUtf8(values[index - 1]!, values[index]!) >= 0) return false;
+  }
+  return true;
+}
+
+function isSortedByRouteDigest(items: readonly { route_digest: string }[]): boolean {
+  for (let index = 1; index < items.length; index += 1) {
+    if (compareUtf8(items[index - 1]!.route_digest, items[index]!.route_digest) > 0) return false;
+  }
+  return true;
 }
 
 function routePatternParams(routePattern: string): AstroObservedRoute["params"] {
@@ -1378,8 +1387,7 @@ function validateAstroBuildObservationContract(observation: AstroBuildObservatio
     }
     routeDigests.add(route.route_digest);
   }
-  if (canonicalJson([...observation.routes].sort((left, right) => compareUtf8(left.route_digest, right.route_digest)) as unknown as JsonValue)
-    !== canonicalJson(observation.routes as unknown as JsonValue)) {
+  if (!isSortedByRouteDigest(observation.routes)) {
     fail("web.astro_build_observation_contract_invalid");
   }
   const assetRouteDigests = new Set<string>();
@@ -1393,8 +1401,7 @@ function validateAstroBuildObservationContract(observation: AstroBuildObservatio
     }
     assetRouteDigests.add(row.route_digest);
   }
-  if (canonicalJson([...observation.route_assets].sort((left, right) => compareUtf8(left.route_digest, right.route_digest)) as unknown as JsonValue)
-    !== canonicalJson(observation.route_assets as unknown as JsonValue)) {
+  if (!isSortedByRouteDigest(observation.route_assets)) {
     fail("web.astro_build_observation_contract_invalid");
   }
   const environments = new Set<AstroEnvironment>();

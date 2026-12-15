@@ -230,6 +230,9 @@ interface IssueCollector {
 
 interface QueryCounter {
   value: number;
+  verifyCorrelation?: boolean;
+  unknownSymbolCache?: Map<number, boolean>;
+  aliasTargetCache?: Map<number, CompilerSymbol | null>;
 }
 
 interface SymbolDefinitionIndex {
@@ -847,27 +850,90 @@ function collectSources(
   return collection;
 }
 
+const SEMANTIC_BATCH_SIZE = 256;
+
+async function queryLocationsBatched<T>(
+  nodes: readonly Node[],
+  counter: QueryCounter,
+  label: string,
+  fetchBatch: (chunk: readonly Node[]) => Promise<(T | undefined)[]>,
+): Promise<(T | undefined)[]> {
+  const result: (T | undefined)[] = [];
+  for (let offset = 0; offset < nodes.length; offset += SEMANTIC_BATCH_SIZE) {
+    const chunk = nodes.slice(offset, offset + SEMANTIC_BATCH_SIZE);
+    beginTypeCheckerQuery(counter);
+    const batch = await fetchBatch(chunk);
+    if (!Array.isArray(batch) || batch.length !== chunk.length) {
+      throw new TypeCheckerContractError(`${label} batch cardinality mismatch`, counter.value);
+    }
+    result.push(...batch);
+  }
+  return result;
+}
+
+function assertSingletonBatchResponse<T>(
+  batch: (T | undefined)[],
+  label: string,
+  counter: QueryCounter,
+): T | undefined {
+  if (!Array.isArray(batch) || batch.length !== 1) {
+    throw new TypeCheckerContractError(`${label} batch cardinality mismatch`, counter.value);
+  }
+  return batch[0];
+}
+
+function itemIdOf<T extends { id: number }>(item: T | undefined): number | undefined {
+  return item === undefined ? undefined : item.id;
+}
+
+function assertCorrelatedItem<T extends { id: number }>(
+  batchItem: T | undefined,
+  singleton: T | undefined,
+  label: string,
+  counter: QueryCounter,
+): T | undefined {
+  if (itemIdOf(batchItem) !== itemIdOf(singleton)) {
+    throw new TypeCheckerContractError(`${label} request correlation mismatch`, counter.value);
+  }
+  return batchItem;
+}
+
+async function querySingleCorrelated<T extends { id: number }>(
+  node: Node,
+  counter: QueryCounter,
+  label: string,
+  fetchBatch: (chunk: readonly Node[]) => Promise<(T | undefined)[]>,
+  fetchSingle: (node: Node) => Promise<T | undefined>,
+): Promise<T | undefined> {
+  beginTypeCheckerQuery(counter);
+  const batchItem = assertSingletonBatchResponse(await fetchBatch([node]), label, counter);
+  beginTypeCheckerQuery(counter);
+  return assertCorrelatedItem(batchItem, await fetchSingle(node), label, counter);
+}
+
+async function queryLocationsCorrelated<T extends { id: number }>(
+  nodes: readonly Node[],
+  counter: QueryCounter,
+  label: string,
+  fetchBatch: (chunk: readonly Node[]) => Promise<(T | undefined)[]>,
+  fetchSingle: (node: Node) => Promise<T | undefined>,
+): Promise<(T | undefined)[]> {
+  const result: (T | undefined)[] = [];
+  for (const node of nodes) {
+    result.push(await querySingleCorrelated(node, counter, label, fetchBatch, fetchSingle));
+  }
+  return result;
+}
+
 async function querySymbols(
   checker: Checker,
   nodes: readonly Node[],
   counter: QueryCounter,
   purpose: string,
 ): Promise<(CompilerSymbol | undefined)[]> {
-  const result: (CompilerSymbol | undefined)[] = [];
-  for (const node of nodes) {
-    beginTypeCheckerQuery(counter);
-    const batch = await checker.getSymbolAtLocation([node]);
-    if (!Array.isArray(batch) || batch.length !== 1) {
-      throw new TypeCheckerContractError(`${purpose} symbol batch cardinality mismatch`, counter.value);
-    }
-    beginTypeCheckerQuery(counter);
-    const singleton = await checker.getSymbolAtLocation(node);
-    if (batch[0]?.id !== singleton?.id) {
-      throw new TypeCheckerContractError(`${purpose} symbol request correlation mismatch`, counter.value);
-    }
-    result.push(batch[0]);
-  }
-  return result;
+  const fetchBatch = (chunk: readonly Node[]): Promise<(CompilerSymbol | undefined)[]> => checker.getSymbolAtLocation(chunk);
+  if (counter.verifyCorrelation === false) return queryLocationsBatched(nodes, counter, `${purpose} symbol`, fetchBatch);
+  return queryLocationsCorrelated(nodes, counter, `${purpose} symbol`, fetchBatch, (node) => checker.getSymbolAtLocation(node));
 }
 
 async function queryTypes(
@@ -876,21 +942,22 @@ async function queryTypes(
   counter: QueryCounter,
   purpose: string,
 ): Promise<(CompilerType | undefined)[]> {
-  const result: (CompilerType | undefined)[] = [];
-  for (const node of nodes) {
-    beginTypeCheckerQuery(counter);
-    const batch = await checker.getTypeAtLocation([node]);
-    if (!Array.isArray(batch) || batch.length !== 1) {
-      throw new TypeCheckerContractError(`${purpose} type batch cardinality mismatch`, counter.value);
-    }
-    beginTypeCheckerQuery(counter);
-    const singleton = await checker.getTypeAtLocation(node);
-    if (batch[0]?.id !== singleton?.id) {
-      throw new TypeCheckerContractError(`${purpose} type request correlation mismatch`, counter.value);
-    }
-    result.push(batch[0]);
-  }
-  return result;
+  const fetchBatch = (chunk: readonly Node[]): Promise<(CompilerType | undefined)[]> => checker.getTypeAtLocation(chunk);
+  if (counter.verifyCorrelation === false) return queryLocationsBatched(nodes, counter, `${purpose} type`, fetchBatch);
+  return queryLocationsCorrelated(nodes, counter, `${purpose} type`, fetchBatch, (node) => checker.getTypeAtLocation(node));
+}
+
+async function isUnknownSymbolCached(
+  checker: Checker,
+  symbol: CompilerSymbol,
+  counter: QueryCounter,
+): Promise<boolean> {
+  const cached = counter.unknownSymbolCache?.get(symbol.id);
+  if (cached !== undefined) return cached;
+  beginTypeCheckerQuery(counter);
+  const unknown = await checker.isUnknownSymbol(symbol);
+  counter.unknownSymbolCache?.set(symbol.id, unknown);
+  return unknown;
 }
 
 function candidateResolver(candidate: Candidate): string | null {
@@ -1266,10 +1333,12 @@ async function unwrapAlias(
   counter: QueryCounter,
 ): Promise<CompilerSymbol | null> {
   if ((symbol.flags & SymbolFlags.Alias) === 0) return symbol;
+  if (counter.aliasTargetCache?.has(symbol.id)) return counter.aliasTargetCache.get(symbol.id)!;
   beginTypeCheckerQuery(counter);
   const target = await checker.getAliasedSymbol(symbol);
-  beginTypeCheckerQuery(counter);
-  return await checker.isUnknownSymbol(target) ? null : target;
+  const resolved = await isUnknownSymbolCached(checker, target, counter) ? null : target;
+  counter.aliasTargetCache?.set(symbol.id, resolved);
+  return resolved;
 }
 
 interface CandidateExportIndex {
@@ -2063,9 +2132,18 @@ export function validateTypeScriptRawDefinitionDelta(
 async function extractTypeScriptRawDefinitionDeltaUnchecked(
   checker: Checker,
   sources: readonly TypeScriptSemanticSource[],
+  options: { verifyCorrelation?: boolean } = {},
 ): Promise<TypeScriptRawDefinitionDelta> {
   const issueCollector: IssueCollector = { issues: [], truncated: false };
-  const counter: QueryCounter = { value: 0 };
+  const verifyCorrelation = options.verifyCorrelation !== false;
+  const counter: QueryCounter = verifyCorrelation
+    ? { value: 0, verifyCorrelation: true }
+    : {
+      value: 0,
+      verifyCorrelation: false,
+      unknownSymbolCache: new Map(),
+      aliasTargetCache: new Map(),
+    };
   const collection = collectSources(sources, issueCollector);
   if (collection.limitIssue !== null) {
     addIssue(issueCollector, collection.limitIssue);
@@ -2113,9 +2191,11 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
     ) continue;
     beginTypeCheckerQuery(counter);
     const aliasSymbol = await candidate.type.getAliasSymbol();
-    beginTypeCheckerQuery(counter);
-    const directSymbol = await candidate.type.getSymbol();
-    const typeSymbol = aliasSymbol ?? directSymbol;
+    let typeSymbol = aliasSymbol;
+    if (typeSymbol === undefined) {
+      beginTypeCheckerQuery(counter);
+      typeSymbol = await candidate.type.getSymbol();
+    }
     if (typeSymbol !== undefined && typeSymbol.id !== candidate.symbol.id) {
       throw new TypeCheckerContractError(
         `definition type did not correlate with its requested ${candidate.semanticKind} symbol`,
@@ -2282,8 +2362,7 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
     let symbol = heritageSymbols[index];
     const targetType = heritageTargetTypes[index];
     if (symbol !== undefined) {
-      beginTypeCheckerQuery(counter);
-      if (await checker.isUnknownSymbol(symbol)) symbol = undefined;
+      if (await isUnknownSymbolCached(checker, symbol, counter)) symbol = undefined;
     }
     const expectedName = terminalReferenceName(heritage.node.expression);
     if (symbol !== undefined && expectedName !== null && symbol.name !== expectedName) {
@@ -2512,9 +2591,10 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
 export async function extractTypeScriptRawDefinitionDelta(
   checker: Checker,
   sources: readonly TypeScriptSemanticSource[],
+  options: { verifyCorrelation?: boolean } = {},
 ): Promise<TypeScriptRawDefinitionDelta> {
   try {
-    return await extractTypeScriptRawDefinitionDeltaUnchecked(checker, sources);
+    return await extractTypeScriptRawDefinitionDeltaUnchecked(checker, sources, options);
   } catch (error) {
     if (!(error instanceof TypeCheckerContractError)) throw error;
     return {
