@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Read, Write},
 };
@@ -851,11 +852,16 @@ impl DepgraphService {
         let partial = partial_export_metadata(&snapshot_request);
         let snapshot =
             crate::service_graph::load_pinned_snapshot(&mut snapshot_request, cancellation)?;
-        let filtered = filter_snapshot(&snapshot, request.filter());
-        let mut selected = select_export_graph(filtered, request, cancellation)?;
-        if let Some(error) = export_bound_error(&selected, request) {
+        let filtered = if request.filter().is_empty() {
+            Cow::Borrowed(snapshot.as_ref())
+        } else {
+            Cow::Owned(filter_snapshot(&snapshot, request.filter()))
+        };
+        let selected = select_export_graph(filtered, request, cancellation)?;
+        if let Some(error) = export_bound_error(selected.as_ref(), request) {
             return Err(cancelled_or(error, cancellation));
         }
+        let mut selected = selected.into_owned();
         canonicalize_export_graph(&mut selected);
         let maximum = self.config().limits().max_output_bytes();
         let mut writer = BoundedOutput::new(maximum, cancellation.clone());
@@ -901,9 +907,13 @@ impl DepgraphService {
         let partial = partial_export_metadata(&snapshot_request);
         let snapshot =
             crate::service_graph::load_pinned_snapshot(&mut snapshot_request, cancellation)?;
-        let filtered = filter_snapshot(&snapshot, request.filter());
+        let filtered = if request.filter().is_empty() {
+            Cow::Borrowed(snapshot.as_ref())
+        } else {
+            Cow::Owned(filter_snapshot(&snapshot, request.filter()))
+        };
         let selected = select_export_graph(filtered, request, cancellation)?;
-        if let Some(error) = export_bound_error(&selected, request) {
+        if let Some(error) = export_bound_error(selected.as_ref(), request) {
             return Err(cancelled_or(error, cancellation));
         }
         let format = match request.format() {
@@ -913,7 +923,7 @@ impl DepgraphService {
             GraphExportFormat::Graphml => crate::ExportFormat::Graphml,
         };
         let content = export_filtered_with_partial_metadata(
-            &selected,
+            selected.as_ref(),
             format,
             &GraphQueryFilter::default(),
             partial.as_ref(),
@@ -1499,16 +1509,16 @@ fn validate_graph_filter(filter: &GraphQueryFilter) -> DepgraphServiceResult<()>
     Ok(())
 }
 
-fn select_export_graph(
-    mut snapshot: GraphSnapshot,
+fn select_export_graph<'a>(
+    snapshot: Cow<'a, GraphSnapshot>,
     request: &GraphExportRequest,
     cancellation: &CancellationToken,
-) -> DepgraphServiceResult<GraphSnapshot> {
+) -> DepgraphServiceResult<Cow<'a, GraphSnapshot>> {
     let Some(selector) = request.selector() else {
         return Ok(snapshot);
     };
     let root = crate::query::resolve_selector_bounded_cancellable(
-        &snapshot,
+        snapshot.as_ref(),
         selector,
         MAX_SHARED_ARTIFACT_WORK_ITEMS,
         &mut || cancellation.is_cancelled(),
@@ -1528,75 +1538,140 @@ fn select_export_graph(
         };
         cancelled_or(error, cancellation)
     })?;
-    let mut adjacency = BTreeMap::<String, Vec<String>>::new();
-    for (index, edge) in snapshot.edges.iter().enumerate() {
-        if index.is_multiple_of(128) {
-            check_cancelled(cancellation)?;
-        }
-        if index.saturating_mul(2) > MAX_SHARED_ARTIFACT_WORK_ITEMS {
-            return Err(artifact_work_error(None));
-        }
-        adjacency
-            .entry(edge.source.clone())
-            .or_default()
-            .push(edge.target.clone());
-        adjacency
-            .entry(edge.target.clone())
-            .or_default()
-            .push(edge.source.clone());
-    }
-    for neighbors in adjacency.values_mut() {
-        neighbors.sort();
-        neighbors.dedup();
-    }
-    let mut retained = BTreeSet::from([root.id.clone()]);
-    let mut queue = VecDeque::from([root.id]);
-    let mut work = 0_usize;
-    while let Some(node) = queue.pop_front() {
-        for next in adjacency.get(&node).into_iter().flatten() {
-            work = work.saturating_add(1);
-            if work > MAX_SHARED_ARTIFACT_WORK_ITEMS {
-                return Err(artifact_work_error(None));
-            }
-            if work.is_multiple_of(128) {
+    let retained_owned: BTreeSet<String> = {
+        let snap_ref = snapshot.as_ref();
+        let mut adjacency = BTreeMap::<&str, Vec<&str>>::new();
+        for (index, edge) in snap_ref.edges.iter().enumerate() {
+            if index.is_multiple_of(128) {
                 check_cancelled(cancellation)?;
             }
-            if retained.insert(next.clone()) {
-                if retained.len() > request.max_nodes() {
-                    return Err(DepgraphServiceError::resource_limit(
-                        DepgraphResourceLimit::ExportNodes,
-                        saturating_u64(request.max_nodes()),
-                        None,
-                    ));
+            if index.saturating_mul(2) > MAX_SHARED_ARTIFACT_WORK_ITEMS {
+                return Err(artifact_work_error(None));
+            }
+            adjacency
+                .entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+            adjacency
+                .entry(edge.target.as_str())
+                .or_default()
+                .push(edge.source.as_str());
+        }
+        for neighbors in adjacency.values_mut() {
+            neighbors.sort_unstable();
+            neighbors.dedup();
+        }
+        let mut retained = BTreeSet::from([root.id.as_str()]);
+        let mut queue = VecDeque::from([root.id.as_str()]);
+        let mut work = 0_usize;
+        while let Some(node) = queue.pop_front() {
+            for &next in adjacency.get(node).into_iter().flatten() {
+                work = work.saturating_add(1);
+                if work > MAX_SHARED_ARTIFACT_WORK_ITEMS {
+                    return Err(artifact_work_error(None));
                 }
-                queue.push_back(next.clone());
+                if work.is_multiple_of(128) {
+                    check_cancelled(cancellation)?;
+                }
+                if retained.insert(next) {
+                    if retained.len() > request.max_nodes() {
+                        return Err(DepgraphServiceError::resource_limit(
+                            DepgraphResourceLimit::ExportNodes,
+                            saturating_u64(request.max_nodes()),
+                            None,
+                        ));
+                    }
+                    queue.push_back(next);
+                }
             }
         }
+        retained.into_iter().map(str::to_owned).collect()
+    };
+    match snapshot {
+        Cow::Owned(mut owned) => {
+            owned
+                .nodes
+                .retain(|node| retained_owned.contains(node.id.as_str()));
+            owned.edges.retain(|edge| {
+                retained_owned.contains(edge.source.as_str())
+                    && retained_owned.contains(edge.target.as_str())
+            });
+            let edge_ids = owned
+                .edges
+                .iter()
+                .map(|edge| edge.id.as_str())
+                .collect::<BTreeSet<_>>();
+            let site_ids = owned
+                .edges
+                .iter()
+                .filter_map(|edge| edge.site_id.as_deref())
+                .collect::<BTreeSet<_>>();
+            owned
+                .sites
+                .retain(|site| site_ids.contains(site.id.as_str()));
+            owned.evidence.retain(|evidence| {
+                (evidence.owner_type == "edge" && edge_ids.contains(evidence.owner_id.as_str()))
+                    || (evidence.owner_type == "site"
+                        && site_ids.contains(evidence.owner_id.as_str()))
+            });
+            Ok(Cow::Owned(owned))
+        }
+        Cow::Borrowed(borrowed) => {
+            let nodes = borrowed
+                .nodes
+                .iter()
+                .filter(|node| retained_owned.contains(node.id.as_str()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let edges = borrowed
+                .edges
+                .iter()
+                .filter(|edge| {
+                    retained_owned.contains(edge.source.as_str())
+                        && retained_owned.contains(edge.target.as_str())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let edge_ids = edges
+                .iter()
+                .map(|edge| edge.id.as_str())
+                .collect::<BTreeSet<_>>();
+            let site_ids = edges
+                .iter()
+                .filter_map(|edge| edge.site_id.as_deref())
+                .collect::<BTreeSet<_>>();
+            let sites = borrowed
+                .sites
+                .iter()
+                .filter(|site| site_ids.contains(site.id.as_str()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let evidence = borrowed
+                .evidence
+                .iter()
+                .filter(|evidence| {
+                    (evidence.owner_type == "edge" && edge_ids.contains(evidence.owner_id.as_str()))
+                        || (evidence.owner_type == "site"
+                            && site_ids.contains(evidence.owner_id.as_str()))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            Ok(Cow::Owned(GraphSnapshot {
+                scan: borrowed.scan.clone(),
+                profiles: borrowed.profiles.clone(),
+                nodes,
+                sites,
+                edges,
+                evidence,
+                diagnostics: borrowed.diagnostics.clone(),
+                adapter_logs: borrowed.adapter_logs.clone(),
+                file_coverage: borrowed.file_coverage.clone(),
+                analysis_dependency_coverage: borrowed.analysis_dependency_coverage.clone(),
+                coverage: borrowed.coverage.clone(),
+                profile_matrix: borrowed.profile_matrix.clone(),
+            }))
+        }
     }
-    snapshot
-        .nodes
-        .retain(|node| retained.contains(node.id.as_str()));
-    snapshot.edges.retain(|edge| {
-        retained.contains(edge.source.as_str()) && retained.contains(edge.target.as_str())
-    });
-    let edge_ids = snapshot
-        .edges
-        .iter()
-        .map(|edge| edge.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let site_ids = snapshot
-        .edges
-        .iter()
-        .filter_map(|edge| edge.site_id.as_deref())
-        .collect::<BTreeSet<_>>();
-    snapshot
-        .sites
-        .retain(|site| site_ids.contains(site.id.as_str()));
-    snapshot.evidence.retain(|evidence| {
-        (evidence.owner_type == "edge" && edge_ids.contains(evidence.owner_id.as_str()))
-            || (evidence.owner_type == "site" && site_ids.contains(evidence.owner_id.as_str()))
-    });
-    Ok(snapshot)
 }
 
 #[derive(Serialize)]

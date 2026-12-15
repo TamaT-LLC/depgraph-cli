@@ -8,6 +8,9 @@ import {
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
   parseStaticJsonc,
+  scanTypeScriptFileOnce,
+  scanTypeScriptSyntaxTokens,
+  scanTypeScriptSyntaxTokensWithTrivia,
   type RawDependency,
 } from "../src/imports";
 import { analyzeTypeScriptProject } from "../src/typescript-compiler";
@@ -2016,4 +2019,58 @@ snapshots:
       assert.match(result.reason ?? "", new RegExp(`package_exports_conditions=${selectedCondition}`, "u"));
     }
   }
+});
+
+test("scanTypeScriptFileOnce matches skipTrivia token stream on shebangs, conflict markers, and JSX", () => {
+  const cases: ReadonlyArray<{ readonly label: string; readonly source: string; readonly jsx: boolean }> = [
+    { label: "shebang LF", source: "#!/usr/bin/env node\nimport \"./a\";\n", jsx: false },
+    { label: "shebang CRLF", source: "#!/usr/bin/env node\r\nexport const x = 1;\n", jsx: false },
+    { label: "shebang before regex", source: "#!/usr/bin/env node\n/foo\\/bar/gi;\n", jsx: false },
+    { label: "shebang JSX", source: "#!/usr/bin/env node\nimport App from \"./App\";\nexport const el = <App />;\n", jsx: true },
+    { label: "BOM before shebang", source: "\uFEFF#!/usr/bin/env node\nexport const x = 1;\n", jsx: false },
+    { label: "hash at offset 0 without bang", source: "#notShebang\nexport const x = 1;\n", jsx: false },
+    { label: "conflict marker in import", source: "import\n<<<<<<< HEAD\n\"./foo\";\n", jsx: false },
+    { label: "conflict marker in const", source: "const\n<<<<<<< HEAD\nx = 1;\n", jsx: false },
+    { label: "conflict marker equals", source: "import\n=======\n\"./foo\";\n", jsx: false },
+    { label: "conflict marker closing", source: "import\n>>>>>>> branch\n\"./foo\";\n", jsx: false },
+    { label: "conflict marker diff3", source: "import\n||||||| base\n\"./foo\";\n", jsx: false },
+    { label: "conflict marker in JSX text", source: "export const el = <div>\n<<<<<<< HEAD\n</div>;\n", jsx: true },
+    { label: "regex after conflict marker", source: "const r =\n<<<<<<< HEAD\n/abc/u;\n", jsx: false },
+    { label: "replacement character in import", source: "import \uFFFDfoo from \"./foo\";\n", jsx: false },
+    { label: "replacement character in dynamic import", source: "import(\uFFFDfoo);\n", jsx: false },
+  ];
+  for (const testCase of cases) {
+    const once = scanTypeScriptFileOnce(testCase.source, testCase.jsx);
+    const directCode = scanTypeScriptSyntaxTokens(testCase.source, testCase.jsx);
+    const directWithTrivia = scanTypeScriptSyntaxTokensWithTrivia(testCase.source, testCase.jsx);
+    assert.deepEqual(once.codeTokens, directCode, `codeTokens mismatch for ${testCase.label}`);
+    assert.deepEqual(once.withTrivia, directWithTrivia, `withTrivia mismatch for ${testCase.label}`);
+    const file = testCase.jsx ? "/repo/index.tsx" : "/repo/index.ts";
+    const rel = testCase.jsx ? "index.tsx" : "index.ts";
+    assert.deepEqual(
+      extractDependencies(file, rel, testCase.source, [], once.codeTokens),
+      extractDependencies(file, rel, testCase.source),
+      `extractDependencies mismatch for ${testCase.label}`,
+    );
+  }
+  const replacementImport = extractDependencies(
+    "/repo/replacement.ts",
+    "replacement.ts",
+    "import \uFFFDfoo from \"./foo\";\n",
+    [],
+    scanTypeScriptFileOnce("import \uFFFDfoo from \"./foo\";\n", false).codeTokens,
+  );
+  assert.ok(
+    replacementImport.parseErrors.length > 0,
+    "replacement character in import must preserve syntax parse diagnostics",
+  );
+  const conflictImport = extractDependencies(
+    "/repo/conflict.ts",
+    "conflict.ts",
+    "import\n<<<<<<< HEAD\n\"./foo\";\n",
+    [],
+    scanTypeScriptFileOnce("import\n<<<<<<< HEAD\n\"./foo\";\n", false).codeTokens,
+  );
+  assert.deepEqual(conflictImport.dependencies.map((dep) => dep.specifier), ["./foo"]);
+  assert.deepEqual(conflictImport.parseErrors, []);
 });

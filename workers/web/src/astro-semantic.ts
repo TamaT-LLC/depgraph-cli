@@ -1,5 +1,4 @@
 import path from "node:path";
-import { parse as parseAstro } from "@astrojs/compiler/sync";
 import type {
   AttributeNode,
   ComponentNode as AstroComponentNode,
@@ -17,12 +16,14 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import {
+  parseAstroCached,
   scanTypeScriptSyntaxTokens,
   type RawDependency,
   type Resolution,
   type ResolvedTarget,
   type TypeScriptSyntaxToken,
 } from "./imports";
+import { sourcePosition, sourceSpan } from "./source-positions";
 import { stableId } from "./ids";
 import type { RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
@@ -125,19 +126,11 @@ export interface AstroSemanticResult {
 }
 
 function position(source: string, offset: number): { line: number; column: number } {
-  const lines = source.slice(0, Math.max(0, Math.min(source.length, offset))).split(/\r?\n/u);
-  return { line: lines.length, column: (lines.at(-1)?.length ?? 0) + 1 };
+  return sourcePosition(source, offset);
 }
 
 function spanFor(source: string, startOffset: number, endOffset: number): Span {
-  const start = position(source, startOffset);
-  const end = position(source, Math.max(startOffset, endOffset));
-  return {
-    start_line: start.line,
-    start_column: start.column,
-    end_line: end.line,
-    end_column: end.column,
-  };
+  return sourceSpan(source, startOffset, Math.max(startOffset, endOffset));
 }
 
 function offsetForPosition(source: string, line: number, column: number): number {
@@ -163,20 +156,42 @@ function entrySpan(entry: RouteEntry): Span {
   };
 }
 
-function tagSpan(source: string, node: AstroComponentNode): Span {
+const tagSpanCache = new WeakMap<AstroComponentNode, Span>();
+
+function parseAstro(source: string, _options?: { position: true }): ReturnType<typeof parseAstroCached> {
+  return parseAstroCached(source);
+}
+
+function approximateTagOffset(source: string, node: AstroComponentNode): number {
   const point = node.position?.start;
-  const approximate = point ? offsetForPosition(source, point.line, point.column) : 0;
+  return point ? offsetForPosition(source, point.line, point.column) : 0;
+}
+
+function matchTagNameSpan(source: string, name: string, approximate: number): Span | null {
   const lineStart = source.lastIndexOf("\n", Math.max(0, approximate - 1)) + 1;
   const lineEndValue = source.indexOf("\n", approximate);
   const lineEnd = lineEndValue < 0 ? source.length : lineEndValue;
-  const escaped = node.name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   const searchStart = Math.max(lineStart, approximate - 2);
   const match = new RegExp(`<\\s*(${escaped})(?=[\\s/>])`, "u").exec(source.slice(searchStart, lineEnd));
-  if (match?.index !== undefined && match[1]) {
-    const nameOffset = searchStart + match.index + match[0].indexOf(match[1]);
-    return spanFor(source, nameOffset, nameOffset + match[1].length);
-  }
+  if (match === null || match[1] === undefined) return null;
+  const nameOffset = searchStart + match.index + match[0].indexOf(match[1]);
+  return spanFor(source, nameOffset, nameOffset + match[1].length);
+}
+
+function computeTagSpan(source: string, node: AstroComponentNode): Span {
+  const approximate = approximateTagOffset(source, node);
+  const matched = matchTagNameSpan(source, node.name, approximate);
+  if (matched !== null) return matched;
   return spanFor(source, approximate, Math.min(source.length, approximate + node.name.length));
+}
+
+function tagSpan(source: string, node: AstroComponentNode): Span {
+  const cached = tagSpanCache.get(node);
+  if (cached !== undefined) return cached;
+  const computed = computeTagSpan(source, node);
+  tagSpanCache.set(node, computed);
+  return computed;
 }
 
 function diagnosticSpan(source: string, line: number, column: number, length: number): Span {

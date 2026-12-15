@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isWithinRoot, normalizeRelative, readUtf8 } from "./fs";
+import { sourceSpan } from "./source-positions";
 import { compareUtf8, type Evidence } from "./types";
 import type { PackageRecord, Workspace } from "./workspace";
 
@@ -84,11 +85,68 @@ interface StaticRouteConfig {
   nextBasePath: string;
   astroBasePath: string;
   tanstackBasePath: string;
-  nextPageExtensions: Set<string> | null;
+  nextPageExtensions: readonly string[];
   astroPageRoots: string[];
   tanstackRouteRoots: string[];
   tanstackGeneratedFiles: string[];
   diagnostics: RouteConfigDiagnostic[];
+}
+
+interface RouteFileIndex {
+  byDir: Map<string, string[]>;
+  sortedDirs: string[];
+  generatedRouteTrees: string[];
+}
+
+const ROUTE_TREE_GEN_PATTERN = /^routeTree\.gen\.(?:ts|tsx|js|jsx)$/u;
+
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function lowerBoundDirectory(sortedDirs: readonly string[], prefix: string): number {
+  let low = 0;
+  let high = sortedDirs.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (sortedDirs[mid]! < prefix) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function buildRouteFileIndex(allFiles: readonly string[]): RouteFileIndex {
+  const byDir = new Map<string, string[]>();
+  const generatedRouteTrees: string[] = [];
+  for (const file of allFiles) {
+    const dir = path.dirname(file);
+    let bucket = byDir.get(dir);
+    if (bucket === undefined) {
+      bucket = [];
+      byDir.set(dir, bucket);
+    }
+    bucket.push(file);
+    if (ROUTE_TREE_GEN_PATTERN.test(path.basename(file))) generatedRouteTrees.push(file);
+  }
+  const sortedDirs = [...byDir.keys()].sort(compareCodeUnits);
+  return { byDir, sortedDirs, generatedRouteTrees };
+}
+
+function collectSubtreeFiles(index: RouteFileIndex, prefix: string, output: string[]): void {
+  for (let i = lowerBoundDirectory(index.sortedDirs, prefix); i < index.sortedDirs.length; i += 1) {
+    const dir = index.sortedDirs[i]!;
+    if (!dir.startsWith(prefix)) break;
+    output.push(...index.byDir.get(dir)!);
+  }
+}
+
+function filesUnderDirectory(index: RouteFileIndex, directory: string): string[] {
+  const result: string[] = [];
+  const direct = index.byDir.get(directory);
+  if (direct !== undefined) result.push(...direct);
+  const prefix = directory.endsWith(path.sep) ? directory : `${directory}${path.sep}`;
+  collectSubtreeFiles(index, prefix, result);
+  return result;
 }
 
 const NEXT_APP_FILES = new Set([
@@ -117,6 +175,7 @@ const NEXT_APP_FILES = new Set([
 // Next's built-in page extensions are JavaScript and TypeScript only. MD/MDX
 // become routes only when the project explicitly opts into those suffixes.
 const NEXT_PAGE_EXTENSIONS = new Set([".js", ".jsx", ".ts", ".tsx"]);
+const DEFAULT_SORTED_NEXT_PAGE_EXTENSIONS = [".tsx", ".jsx", ".js", ".ts"] as const;
 const NEXT_ROOT_SPECIAL_FILES = new Set(["proxy", "middleware", "instrumentation", "instrumentation-client"]);
 const ASTRO_PAGE_EXTENSIONS = new Set([".astro", ".md", ".mdx", ".html", ".js", ".ts"]);
 const TANSTACK_EXTENSIONS = new Set([".js", ".jsx", ".ts", ".tsx"]);
@@ -225,7 +284,7 @@ function safeConfiguredPath(
   return resolved;
 }
 
-async function staticRouteConfig(record: PackageRecord, allFiles: string[], workspaceRoot: string): Promise<StaticRouteConfig> {
+async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileIndex, workspaceRoot: string): Promise<StaticRouteConfig> {
   const diagnostics: RouteConfigDiagnostic[] = [];
   let nextBasePath = "";
   let astroBasePath = "";
@@ -234,7 +293,8 @@ async function staticRouteConfig(record: PackageRecord, allFiles: string[], work
   let astroPageRoots = [path.join(record.absolutePath, "src", "pages")];
   let tanstackRouteRoots = [path.join(record.absolutePath, "src", "routes"), path.join(record.absolutePath, "app", "routes")];
   let tanstackGeneratedFiles: string[] = [];
-  const configs = allFiles.filter((file) => path.dirname(file) === record.absolutePath && /^(?:next|astro|vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)));
+  const configs = (fileIndex.byDir.get(record.absolutePath) ?? [])
+    .filter((file) => /^(?:next|astro|vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)));
   for (const file of configs.sort()) {
     const rawSource = await readUtf8(workspaceRoot, file);
     const relativeFile = normalizeRelative(path.relative(workspaceRoot, file));
@@ -311,9 +371,18 @@ async function staticRouteConfig(record: PackageRecord, allFiles: string[], work
     }
   }
   if (tanstackGeneratedFiles.length === 0) {
-    tanstackGeneratedFiles = allFiles.filter((candidate) => /^routeTree\.gen\.(?:ts|tsx|js|jsx)$/u.test(path.basename(candidate)) && isWithinRoot(record.absolutePath, candidate));
+    tanstackGeneratedFiles = fileIndex.generatedRouteTrees.filter((candidate) => isWithinRoot(record.absolutePath, candidate));
   }
-  return { nextBasePath, astroBasePath, tanstackBasePath, nextPageExtensions, astroPageRoots, tanstackRouteRoots, tanstackGeneratedFiles, diagnostics };
+  return {
+    nextBasePath,
+    astroBasePath,
+    tanstackBasePath,
+    nextPageExtensions: sortedNextPageExtensions(nextPageExtensions),
+    astroPageRoots,
+    tanstackRouteRoots,
+    tanstackGeneratedFiles,
+    diagnostics,
+  };
 }
 
 function evidence(relativeFile: string, extractor: string, generated = false, detail?: string): Evidence {
@@ -379,39 +448,48 @@ function nextCodeMetadataRoute(base: string): string {
   return base;
 }
 
-function nextPageExtension(filename: string, configured: Set<string> | null): string | null {
-  const extensions = [...(configured ?? NEXT_PAGE_EXTENSIONS)]
-    .map((extension) => extension.startsWith(".") ? extension : `.${extension}`)
-    // A compound suffix such as `.page.tsx` must win over `.tsx` when both are
-    // configured, otherwise the route stem would incorrectly retain `.page`.
-    .sort((left, right) => right.length - left.length || compareUtf8(left, right));
-  return extensions.find((extension) => filename.length > extension.length && filename.endsWith(extension)) ?? null;
+function compareExtensionDescending(left: string, right: string): number {
+  return right.length - left.length || compareUtf8(left, right);
 }
 
-function discoverNext(record: PackageRecord, allFiles: string[], root: string, config: StaticRouteConfig): RouteEntry[] {
-  if (!hasDependency(record, ["next"]) && !allFiles.some((file) => /^next\.config\./u.test(path.basename(file)) && path.dirname(file) === record.absolutePath)) return [];
+function sortedNextPageExtensions(configured: Set<string> | null): readonly string[] {
+  if (configured === null) return DEFAULT_SORTED_NEXT_PAGE_EXTENSIONS;
+  // A compound suffix such as `.page.tsx` must win over `.tsx` when both are
+  // configured, otherwise the route stem would incorrectly retain `.page`.
+  return [...configured]
+    .map((extension) => extension.startsWith(".") ? extension : `.${extension}`)
+    .sort(compareExtensionDescending);
+}
+
+function nextPageExtension(filename: string, sortedExtensions: readonly string[]): string | null {
+  return sortedExtensions.find((extension) => filename.length > extension.length && filename.endsWith(extension)) ?? null;
+}
+
+function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: string, config: StaticRouteConfig): RouteEntry[] {
+  const packageRootFiles = fileIndex.byDir.get(record.absolutePath) ?? [];
+  if (!hasDependency(record, ["next"]) && !packageRootFiles.some((file) => /^next\.config\./u.test(path.basename(file)))) return [];
   const entries: RouteEntry[] = [];
-  for (const file of allFiles) {
-    const directory = path.dirname(file);
-    if (directory !== record.absolutePath && directory !== path.join(record.absolutePath, "src")) continue;
-    const filename = path.basename(file);
-    const extension = nextPageExtension(filename, config.nextPageExtensions);
-    if (extension === null) continue;
-    const base = filename.slice(0, -extension.length);
-    if (!NEXT_ROOT_SPECIAL_FILES.has(base)) continue;
-    const relativeFile = normalizeRelative(path.relative(root, file));
-    entries.push({
-      framework: "next",
-      pattern: `/_next/special/${base}`,
-      absoluteFile: file,
-      relativeFile,
-      entryKind: base,
-      generated: false,
-      evidence: evidence(relativeFile, "next-filesystem-routes", false, `convention=${base};scope=root-special;url_route=false`),
-    });
+  for (const directory of [record.absolutePath, path.join(record.absolutePath, "src")]) {
+    for (const file of fileIndex.byDir.get(directory) ?? []) {
+      const filename = path.basename(file);
+      const extension = nextPageExtension(filename, config.nextPageExtensions);
+      if (extension === null) continue;
+      const base = filename.slice(0, -extension.length);
+      if (!NEXT_ROOT_SPECIAL_FILES.has(base)) continue;
+      const relativeFile = normalizeRelative(path.relative(root, file));
+      entries.push({
+        framework: "next",
+        pattern: `/_next/special/${base}`,
+        absoluteFile: file,
+        relativeFile,
+        entryKind: base,
+        generated: false,
+        evidence: evidence(relativeFile, "next-filesystem-routes", false, `convention=${base};scope=root-special;url_route=false`),
+      });
+    }
   }
   for (const routerRoot of [path.join(record.absolutePath, "app"), path.join(record.absolutePath, "src", "app")]) {
-    for (const file of allFiles) {
+    for (const file of filesUnderDirectory(fileIndex, routerRoot)) {
       const parts = relativeUnder(routerRoot, file);
       if (!parts || parts.length === 0) continue;
       // Next App Router private folders opt the whole subtree out of routing;
@@ -440,7 +518,7 @@ function discoverNext(record: PackageRecord, allFiles: string[], root: string, c
     }
   }
   for (const routerRoot of [path.join(record.absolutePath, "pages"), path.join(record.absolutePath, "src", "pages")]) {
-    for (const file of allFiles) {
+    for (const file of filesUnderDirectory(fileIndex, routerRoot)) {
       const parts = relativeUnder(routerRoot, file);
       if (!parts || parts.length === 0) continue;
       const filename = parts.at(-1)!;
@@ -465,11 +543,12 @@ function discoverNext(record: PackageRecord, allFiles: string[], root: string, c
   return entries;
 }
 
-function discoverAstro(record: PackageRecord, allFiles: string[], root: string, config: StaticRouteConfig): RouteEntry[] {
-  if (!hasDependency(record, ["astro"]) && !allFiles.some((file) => /^astro\.config\./u.test(path.basename(file)) && path.dirname(file) === record.absolutePath)) return [];
+function discoverAstro(record: PackageRecord, fileIndex: RouteFileIndex, root: string, config: StaticRouteConfig): RouteEntry[] {
+  const packageRootFiles = fileIndex.byDir.get(record.absolutePath) ?? [];
+  if (!hasDependency(record, ["astro"]) && !packageRootFiles.some((file) => /^astro\.config\./u.test(path.basename(file)))) return [];
   const entries: RouteEntry[] = [];
   for (const pagesRoot of config.astroPageRoots) {
-    for (const file of allFiles) {
+    for (const file of filesUnderDirectory(fileIndex, pagesRoot)) {
       const parts = relativeUnder(pagesRoot, file);
       if (!parts || parts.length === 0) continue;
       const extension = path.extname(parts.at(-1)!);
@@ -515,8 +594,7 @@ function literalGeneratedRoutes(source: string, relativeFile: string): Array<{ p
   const result: Array<{ pattern: string; evidence: Evidence }> = [];
   function add(startOffset: number, endOffset: number, pattern: string, detail: string): void {
     if (!pattern.startsWith("/")) return;
-    const startLines = source.slice(0, startOffset).split(/\r?\n/u);
-    const endLines = source.slice(0, endOffset).split(/\r?\n/u);
+    const span = sourceSpan(source, startOffset, endOffset);
     result.push({
       pattern: pattern === "" ? "/" : pattern,
       evidence: {
@@ -524,10 +602,7 @@ function literalGeneratedRoutes(source: string, relativeFile: string): Array<{ p
         extractor: "tanstack-generated-route-tree",
         extractor_version: "0.1.0",
         path: relativeFile,
-        start_line: startLines.length,
-        start_column: (startLines.at(-1)?.length ?? 0) + 1,
-        end_line: endLines.length,
-        end_column: (endLines.at(-1)?.length ?? 0) + 1,
+        ...span,
         detail,
       },
     });
@@ -547,7 +622,7 @@ function literalGeneratedRoutes(source: string, relativeFile: string): Array<{ p
   return result;
 }
 
-async function discoverTanStack(record: PackageRecord, allFiles: string[], root: string, config: StaticRouteConfig): Promise<{ entries: RouteEntry[]; drift: RouteDrift | null }> {
+async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex, root: string, config: StaticRouteConfig): Promise<{ entries: RouteEntry[]; drift: RouteDrift | null }> {
   const isStart = hasDependency(record, ["@tanstack/start", "@tanstack/react-start"]);
   if (!isStart && !hasDependency(record, ["@tanstack/react-router", "@tanstack/router-core"])) return { entries: [], drift: null };
   const framework: RouteEntry["framework"] = isStart ? "tanstack-start" : "tanstack-router";
@@ -557,7 +632,11 @@ async function discoverTanStack(record: PackageRecord, allFiles: string[], root:
   const staticEvidence = new Map<string, Evidence>();
   const generatedEvidence = new Map<string, Evidence>();
   const routeRoots = config.tanstackRouteRoots;
-  for (const file of allFiles) {
+  const candidateFiles = new Set<string>();
+  for (const routeRoot of routeRoots) {
+    for (const file of filesUnderDirectory(fileIndex, routeRoot)) candidateFiles.add(file);
+  }
+  for (const file of candidateFiles) {
     if (!TANSTACK_EXTENSIONS.has(path.extname(file))) continue;
     if (path.basename(file) === "routeTree.gen.ts" || path.basename(file) === "routeTree.gen.tsx") continue;
     const rootMatch = routeRoots.map((routeRoot) => relativeUnder(routeRoot, file)).find((parts) => parts !== null);
@@ -625,12 +704,13 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[]): 
   const drifts: RouteDrift[] = [];
   const frameworks = new Set<string>();
   const configDiagnostics: RouteConfigDiagnostic[] = [];
+  const fileIndex = buildRouteFileIndex(allFiles);
   for (const record of workspace.packages) {
-    const config = await staticRouteConfig(record, allFiles, workspace.root);
+    const config = await staticRouteConfig(record, fileIndex, workspace.root);
     configDiagnostics.push(...config.diagnostics);
-    const next = discoverNext(record, allFiles, workspace.root, config);
-    const astro = discoverAstro(record, allFiles, workspace.root, config);
-    const tanstack = await discoverTanStack(record, allFiles, workspace.root, config);
+    const next = discoverNext(record, fileIndex, workspace.root, config);
+    const astro = discoverAstro(record, fileIndex, workspace.root, config);
+    const tanstack = await discoverTanStack(record, fileIndex, workspace.root, config);
     if (next.length > 0) frameworks.add("next");
     if (astro.length > 0) frameworks.add("astro");
     for (const entry of tanstack.entries) frameworks.add(entry.framework);

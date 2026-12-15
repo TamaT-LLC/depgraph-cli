@@ -520,6 +520,12 @@ where
     Ok(())
 }
 
+/// Returns whether `connection` is eligible to populate and read the process
+/// read cache right now.
+pub(crate) fn is_cacheable(connection: &Connection) -> bool {
+    read_state(connection).is_some()
+}
+
 /// Returns the kept reconstruction of `snapshot_id` when it is still current
 /// for `connection`, without reading or replacing anything otherwise.
 pub(crate) fn peek_completed_snapshot(

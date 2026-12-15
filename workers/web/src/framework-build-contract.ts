@@ -1,4 +1,5 @@
 import { canonicalJson, stableId } from "./ids";
+import { appendGroupedItem } from "./semantic-validation-utils";
 import {
   ADAPTER_VERSION,
   canonicalizeCondition,
@@ -709,6 +710,7 @@ export function validateFrameworkBuildDelta(
   }
 
   const edges = new Map<string, GraphEdge>();
+  const edgesBySite = new Map<string, GraphEdge[]>();
   for (const edge of delta.edges) {
     if (edges.has(edge.id)) throw new Error(`framework build graph repeats edge ${edge.id}`);
     const site = sites.get(edge.site_id ?? "");
@@ -741,9 +743,10 @@ export function validateFrameworkBuildDelta(
       throw new Error(`framework build edge ${edge.id} has a non-canonical stable identity`);
     }
     edges.set(edge.id, edge);
+    appendGroupedItem(edgesBySite, site.id, edge);
   }
   for (const site of sites.values()) {
-    const linked = [...edges.values()].filter((edge) => edge.site_id === site.id);
+    const linked = edgesBySite.get(site.id) ?? [];
     if (linked.length !== 1 || linked[0]?.target !== site.target_ids[0]) {
       throw new Error(`framework build site ${site.id} does not have an exact edge closure`);
     }

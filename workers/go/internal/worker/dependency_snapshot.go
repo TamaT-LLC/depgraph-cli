@@ -59,6 +59,7 @@ type goDependencySnapshotPackage struct {
 type goDependencySnapshotBuilder struct {
 	root          string
 	moduleCache   string
+	goRoot        string
 	modules       []Module
 	declarations  []goDependencyDeclaration
 	packages      map[string]goDependencySnapshotPackage
@@ -66,6 +67,9 @@ type goDependencySnapshotBuilder struct {
 	reasons       map[string]bool
 	activeReasons map[string]bool
 	fileDigests   map[string]string
+	canonDirs     *canonicalDirCache
+	vendorRoots   map[string]string
+	confinedFiles *confinedMetadataCache
 	observedBytes int64
 	hasDependency bool
 }
@@ -78,13 +82,18 @@ func (b *goDependencySnapshotBuilder) addReason(reason string) {
 }
 
 func newGoDependencySnapshotBuilder(root string, modules []Module, work WorkFile) *goDependencySnapshotBuilder {
+	cleanRoot := filepath.Clean(root)
 	builder := &goDependencySnapshotBuilder{
-		root:        filepath.Clean(root),
-		modules:     append([]Module(nil), modules...),
-		packages:    map[string]goDependencySnapshotPackage{},
-		checksums:   map[string]map[string]bool{},
-		reasons:     map[string]bool{},
-		fileDigests: map[string]string{},
+		root:          cleanRoot,
+		goRoot:        runtimeGoRoot(),
+		modules:       append([]Module(nil), modules...),
+		packages:      map[string]goDependencySnapshotPackage{},
+		checksums:     map[string]map[string]bool{},
+		reasons:       map[string]bool{},
+		fileDigests:   map[string]string{},
+		canonDirs:     newCanonicalDirCache(),
+		vendorRoots:   map[string]string{},
+		confinedFiles: newConfinedMetadataCache(cleanRoot),
 	}
 	builder.collectChecksumDeclarations(modules, work)
 	builder.collectModuleDeclarations(modules, work)
@@ -263,22 +272,37 @@ func dependencySnapshotPackages(roots []*packages.Package) []*packages.Package {
 	return result
 }
 
+func (b *goDependencySnapshotBuilder) vendorRootForModule(moduleDir string) string {
+	if cached, ok := b.vendorRoots[moduleDir]; ok {
+		return cached
+	}
+	vendorRoot := filepath.Join(moduleDir, "vendor")
+	if _, err := os.Lstat(vendorRoot); err != nil {
+		b.vendorRoots[moduleDir] = ""
+		return ""
+	}
+	canon := b.canonDirs.canonicalDir(vendorRoot)
+	b.vendorRoots[moduleDir] = canon
+	return canon
+}
+
 func (b *goDependencySnapshotBuilder) observePackage(module Module, pkg *packages.Package) {
 	files := dependencySnapshotPackageFiles(pkg)
-	vendorRoot := filepath.Join(module.Dir, "vendor")
-	if dependencySnapshotAnyFileWithin(vendorRoot, files) {
-		modulePath, version := b.vendorModuleForPackage(module, pkg.PkgPath)
-		b.observePackageFiles(pkg, "vendor:"+modulePath+"@"+version, "", "vendor", vendorRoot, files)
+	if vendorRoot := b.vendorRootForModule(module.Dir); vendorRoot != "" {
+		if b.anyFileWithinCanonicalRoot(vendorRoot, files) {
+			modulePath, version := b.vendorModuleForPackage(module, pkg.PkgPath)
+			b.observePackageFiles(pkg, "vendor:"+modulePath+"@"+version, "", "vendor", filepath.Join(module.Dir, "vendor"), files)
+			return
+		}
+	}
+	if b.isCurrentModule(module, pkg) {
 		return
 	}
-	if dependencySnapshotCurrentModule(module, pkg) {
-		return
-	}
-	if packageBelongsToModule(b.root, module, pkg) {
+	if packageBelongsToModuleCached(b.root, module, pkg, b.confinedFiles) {
 		return
 	}
 	if pkg.Module == nil {
-		if looksLikeStandardLibrary(pkg.PkgPath) || dependencySnapshotAnyFileWithin(runtimeGoRoot(), files) {
+		if looksLikeStandardLibrary(pkg.PkgPath) || (b.goRoot != "" && b.anyFileWithinCanonicalRoot(b.goRoot, files)) {
 			return
 		}
 		b.addReason("dependency-module-metadata-unavailable")
@@ -293,11 +317,11 @@ func (b *goDependencySnapshotBuilder) observePackage(module Module, pkg *package
 	replacement := ""
 	if pkg.Module.Replace != nil {
 		effective = pkg.Module.Replace
-		replacement = dependencySnapshotEffectiveReplacement(b.root, effective)
+		replacement = b.effectiveReplacement(effective)
 	}
-	base := canonicalPathForConfinement(effective.Dir)
+	base := b.canonDirs.canonicalDir(effective.Dir)
 	if base == "" && pkg.Dir != "" {
-		base = canonicalPathForConfinement(pkg.Dir)
+		base = b.canonDirs.canonicalDir(pkg.Dir)
 	}
 	source := "module-cache"
 	if base != "" && isWithinRoot(b.root, base) {
@@ -312,7 +336,7 @@ func (b *goDependencySnapshotBuilder) observePackage(module Module, pkg *package
 	b.observePackageFiles(pkg, original, replacement, source, base, files)
 }
 
-func dependencySnapshotCurrentModule(module Module, pkg *packages.Package) bool {
+func (b *goDependencySnapshotBuilder) isCurrentModule(module Module, pkg *packages.Package) bool {
 	if pkg == nil || pkg.Module == nil || pkg.Module.Path != module.Path {
 		return false
 	}
@@ -320,7 +344,33 @@ func dependencySnapshotCurrentModule(module Module, pkg *packages.Package) bool 
 	if effective.Replace != nil {
 		effective = effective.Replace
 	}
-	return canonicalPathForConfinement(effective.Dir) == canonicalPathForConfinement(module.Dir)
+	return b.canonDirs.canonicalDir(effective.Dir) == b.canonDirs.canonicalDir(module.Dir)
+}
+
+func (b *goDependencySnapshotBuilder) effectiveReplacement(module *packages.Module) string {
+	if module == nil {
+		return ""
+	}
+	if module.Version != "" {
+		return module.Path + "@" + module.Version
+	}
+	dir := b.canonDirs.canonicalDir(module.Dir)
+	if dir != "" && isWithinRoot(b.root, dir) {
+		return "repo:" + filepath.ToSlash(relativePath(b.root, dir))
+	}
+	return module.Path
+}
+
+func (b *goDependencySnapshotBuilder) anyFileWithinCanonicalRoot(canonRoot string, files []string) bool {
+	if canonRoot == "" {
+		return false
+	}
+	for _, file := range files {
+		if candidate := b.canonDirs.canonicalPath(file); candidate != "" && isWithinRoot(canonRoot, candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *goDependencySnapshotBuilder) observePackageFiles(
@@ -429,20 +479,6 @@ func dependencySnapshotModuleLocator(module *packages.Module) string {
 	return "module:" + module.Path + "@" + version
 }
 
-func dependencySnapshotEffectiveReplacement(root string, module *packages.Module) string {
-	if module == nil {
-		return ""
-	}
-	if module.Version != "" {
-		return module.Path + "@" + module.Version
-	}
-	dir := canonicalPathForConfinement(module.Dir)
-	if dir != "" && isWithinRoot(root, dir) {
-		return "repo:" + filepath.ToSlash(relativePath(root, dir))
-	}
-	return module.Path
-}
-
 func (b *goDependencySnapshotBuilder) moduleChecksums(locator string) []string {
 	locator = strings.TrimSuffix(locator, "@workspace")
 	values := b.checksums[locator]
@@ -460,7 +496,7 @@ func (b *goDependencySnapshotBuilder) fileDigest(base, path string) (string, str
 	if base == "." || !filepath.IsAbs(base) || !filepath.IsAbs(path) || !isWithinRoot(base, path) {
 		return "", "", "dependency-source-outside-module"
 	}
-	if canonicalPathForConfinement(base) != base || canonicalPathForConfinement(path) != path {
+	if b.canonDirs.canonicalDir(base) != base {
 		return "", "", "dependency-source-symlink"
 	}
 	relative, err := filepath.Rel(base, path)
@@ -470,11 +506,14 @@ func (b *goDependencySnapshotBuilder) fileDigest(base, path string) (string, str
 	if digest, ok := b.fileDigests[path]; ok {
 		return filepath.ToSlash(relative), digest, ""
 	}
+	canonPath, info, statErr := b.canonDirs.canonicalPathInfo(path)
+	if canonPath != path {
+		return "", "", "dependency-source-symlink"
+	}
 	if len(b.fileDigests) >= maxDependencySnapshotFiles {
 		return "", "", "dependency-snapshot-file-limit"
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	if statErr != nil || info == nil || !info.Mode().IsRegular() {
 		return "", "", "dependency-source-unreadable"
 	}
 	if info.Size() > maxDependencySnapshotFile || b.observedBytes+info.Size() > maxDependencySnapshotBytes {
@@ -557,9 +596,23 @@ func mergeSortedStrings(left, right []string) []string {
 func (b *goDependencySnapshotBuilder) finalize(loadStatus string) goDependencySnapshot {
 	declarations := append([]goDependencyDeclaration(nil), b.declarations...)
 	sort.SliceStable(declarations, func(left, right int) bool {
-		leftKey := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s", declarations[left].Kind, declarations[left].Owner, declarations[left].Module, declarations[left].Version, declarations[left].Replacement, declarations[left].Checksum)
-		rightKey := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s", declarations[right].Kind, declarations[right].Owner, declarations[right].Module, declarations[right].Version, declarations[right].Replacement, declarations[right].Checksum)
-		return leftKey < rightKey
+		a, c := declarations[left], declarations[right]
+		if a.Kind != c.Kind {
+			return a.Kind < c.Kind
+		}
+		if a.Owner != c.Owner {
+			return a.Owner < c.Owner
+		}
+		if a.Module != c.Module {
+			return a.Module < c.Module
+		}
+		if a.Version != c.Version {
+			return a.Version < c.Version
+		}
+		if a.Replacement != c.Replacement {
+			return a.Replacement < c.Replacement
+		}
+		return a.Checksum < c.Checksum
 	})
 	packageKeys := make([]string, 0, len(b.packages))
 	for key := range b.packages {

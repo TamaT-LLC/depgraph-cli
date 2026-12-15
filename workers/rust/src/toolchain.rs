@@ -189,19 +189,42 @@ impl RustToolchainSelection {
 /// attested digests, and only fully verified selections are cached, so a
 /// transient probe failure (for example a timeout under load) is retried.
 pub(crate) fn probe_rust_toolchain(root: &Path) -> RustToolchainSelection {
-    let key = memo::ProbeKey::capture(root);
-    if let Some(cached) = key.as_ref().and_then(memo::cached_probe)
-        && cached
+    if memo::has_cached_probes() {
+        let key = memo::ProbeKey::capture(root);
+        if let Some(cached) = key.as_ref().and_then(memo::cached_probe)
+            && cached
+                .commands()
+                .is_some_and(|commands| commands.verify_integrity().is_ok())
+        {
+            return cached;
+        }
+        let selection = probe_rust_toolchain_uncached(root);
+        if let Some(key) = key
+            && selection.kind == ToolchainSelectionKind::InstalledVerifiedBaseline
+            && selection.host_status() != ToolchainProbeStatus::Unavailable
+            && memo::ProbeKey::capture(root).as_ref() == Some(&key)
+        {
+            memo::remember_probe(key, selection.clone());
+        }
+        return selection;
+    }
+    // Cold cache (every single-shot worker process): skip the upfront
+    // `ProbeKey::capture` walk since the cache cannot hit. Snapshot only the
+    // environment and wall-clock start time before probing, then capture
+    // `ProbeKey` once afterward and memoize only if the environment is
+    // unchanged, every fingerprinted file/directory settled before the probe
+    // started, and the attested executables still match.
+    let probe_started = SystemTime::now();
+    let env_before = memo::ProbeKey::capture_environment();
+    let selection = probe_rust_toolchain_uncached(root);
+    if selection.kind == ToolchainSelectionKind::InstalledVerifiedBaseline
+        && selection.host_status() != ToolchainProbeStatus::Unavailable
+        && let Some(key) = memo::ProbeKey::capture(root)
+        && key.environment() == env_before.as_slice()
+        && key.all_settled_before(probe_started)
+        && selection
             .commands()
             .is_some_and(|commands| commands.verify_integrity().is_ok())
-    {
-        return cached;
-    }
-    let selection = probe_rust_toolchain_uncached(root);
-    if let Some(key) = key
-        && selection.kind == ToolchainSelectionKind::InstalledVerifiedBaseline
-        && selection.host_status() != ToolchainProbeStatus::Unavailable
-        && memo::ProbeKey::capture(root).as_ref() == Some(&key)
     {
         memo::remember_probe(key, selection.clone());
     }
@@ -209,8 +232,26 @@ pub(crate) fn probe_rust_toolchain(root: &Path) -> RustToolchainSelection {
 }
 
 fn probe_rust_toolchain_uncached(root: &Path) -> RustToolchainSelection {
-    let host = probe_host_toolchain(root);
-    if let Ok(installed) = probe_installed_baseline(root)
+    let (host, installed) = thread::scope(|scope| {
+        let installed_handle = scope.spawn(|| {
+            let result = probe_installed_baseline(root);
+            #[cfg(test)]
+            let child_hashes = tests::take_thread_hashes();
+            #[cfg(not(test))]
+            let child_hashes = 0usize;
+            (result, child_hashes)
+        });
+        let host = probe_host_toolchain(root);
+        let (installed, child_hashes) = installed_handle
+            .join()
+            .unwrap_or_else(|_| (Err(anyhow::anyhow!("installed baseline probe panicked")), 0));
+        #[cfg(test)]
+        tests::add_thread_hashes(child_hashes);
+        #[cfg(not(test))]
+        let _ = child_hashes;
+        (host, installed)
+    });
+    if let Ok(installed) = installed
         && installed.status() == ToolchainProbeStatus::Compatible
     {
         return RustToolchainSelection {
@@ -252,8 +293,16 @@ fn probe_installed_baseline(root: &Path) -> Result<RustToolchainProbe> {
     let rustup =
         resolve_safe_tool("rustup", root).context("rustup is unavailable on the sanitized PATH")?;
     let rustup_home = safe_rustup_home(root).context("safe Rustup home is unavailable")?;
-    let rustc = rustup_which(root, &rustup, &rustup_home, "rustc")?;
-    let cargo = rustup_which(root, &rustup, &rustup_home, "cargo")?;
+    let (rustc, cargo) = thread::scope(|scope| {
+        let cargo_handle = scope.spawn(|| rustup_which(root, &rustup, &rustup_home, "cargo"));
+        let rustc = rustup_which(root, &rustup, &rustup_home, "rustc");
+        let cargo = cargo_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("rustup which cargo panicked")));
+        (rustc, cargo)
+    });
+    let rustc = rustc?;
+    let cargo = cargo?;
     let rustc_root = verified_toolchain_root(&rustc, &rustup_home)?;
     let cargo_root = verified_toolchain_root(&cargo, &rustup_home)?;
     if rustc_root != cargo_root {
@@ -357,8 +406,31 @@ fn probe_resolved_toolchain(
     timeout: Duration,
 ) -> Result<RustToolchainProbe> {
     let neutral = neutral_environment(root)?;
-    let rustc = run_version_probe("rustc", rustc_path, root, neutral.path(), timeout)?;
-    let cargo = run_version_probe("cargo", cargo_path, root, neutral.path(), timeout)?;
+    let rustc_neutral = neutral.path().join("rustc");
+    let cargo_neutral = neutral.path().join("cargo");
+    fs::create_dir_all(&rustc_neutral).context("create neutral rustc probe directory")?;
+    fs::create_dir_all(&cargo_neutral).context("create neutral cargo probe directory")?;
+    let (rustc, cargo) = thread::scope(|scope| {
+        let cargo_handle = scope.spawn(|| {
+            let result = run_version_probe("cargo", cargo_path, root, &cargo_neutral, timeout);
+            #[cfg(test)]
+            let child_hashes = tests::take_thread_hashes();
+            #[cfg(not(test))]
+            let child_hashes = 0usize;
+            (result, child_hashes)
+        });
+        let rustc = run_version_probe("rustc", rustc_path, root, &rustc_neutral, timeout);
+        let (cargo, child_hashes) = cargo_handle
+            .join()
+            .unwrap_or_else(|_| (Err(anyhow::anyhow!("cargo version probe panicked")), 0));
+        #[cfg(test)]
+        tests::add_thread_hashes(child_hashes);
+        #[cfg(not(test))]
+        let _ = child_hashes;
+        (rustc, cargo)
+    });
+    let rustc = rustc?;
+    let cargo = cargo?;
     let commands = RustToolchainCommands {
         rustc: rustc_path
             .canonicalize()
@@ -519,7 +591,7 @@ fn parse_verbose_version(name: &str, output: &str) -> Result<ToolVersion> {
 /// probe and `cargo metadata` keep detecting mutation while only hashing an
 /// unchanged executable once per process.
 fn digest_tool(path: &Path) -> Result<String> {
-    use std::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
 
     let mut executable = fs::File::open(path).context("read tool executable for attestation")?;
     let fingerprint = executable
@@ -532,13 +604,26 @@ fn digest_tool(path: &Path) -> Result<String> {
     let started = SystemTime::now();
     #[cfg(test)]
     tests::record_hash();
-    // Stream the executable through the hasher: rustc alone is tens of MB,
-    // and reading it whole would make every scan's peak heap carry a copy.
+    // Stream the executable through the hasher with a 256 KiB buffer: rustc
+    // and cargo are tens of MB, so a larger buffer cuts read syscalls without
+    // holding the whole binary in heap.
     let mut hasher = Sha256::new();
-    io::copy(&mut executable, &mut hasher).context("read tool executable for attestation")?;
-    let mut digest = String::from("sha256:");
-    for byte in hasher.finalize() {
-        write!(&mut digest, "{byte:02x}").expect("writing a digest to String cannot fail");
+    let mut buffer = vec![0_u8; 256 * 1024];
+    loop {
+        let read = executable
+            .read(&mut buffer)
+            .context("read tool executable for attestation")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let finalized = hasher.finalize();
+    let mut digest = String::with_capacity(7 + finalized.len() * 2);
+    digest.push_str("sha256:");
+    for byte in finalized {
+        digest.push(HEX[(byte >> 4) as usize] as char);
+        digest.push(HEX[(byte & 0x0f) as usize] as char);
     }
     // Cache only bytes that provably did not change while they were read.
     if let Some(fingerprint) = fingerprint
@@ -688,7 +773,9 @@ fn bounded_output(mut command: Command, timeout: Duration, limit: usize) -> Resu
     thread::spawn(move || {
         let _ = sender.send(ProbeStream::Stderr(read_bounded(stderr, limit)));
     });
+    const POLL_BACKOFF_MS: [u64; 4] = [1, 2, 5, 10];
     let deadline = Instant::now() + timeout;
+    let mut poll_step = 0usize;
     let mut status = None;
     let mut stdout = None;
     let mut stderr = None;
@@ -734,13 +821,19 @@ fn bounded_output(mut command: Command, timeout: Duration, limit: usize) -> Resu
                 _stderr: stderr.clone(),
             });
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             process_tree.terminate();
             let _ = child.kill();
             let _ = child.wait();
             bail!("version probe exceeded its timeout");
         }
-        thread::sleep(Duration::from_millis(10));
+        let delay = Duration::from_millis(POLL_BACKOFF_MS[poll_step])
+            .min(deadline.saturating_duration_since(now));
+        if poll_step + 1 < POLL_BACKOFF_MS.len() {
+            poll_step += 1;
+        }
+        thread::sleep(delay);
     }
 }
 
@@ -762,10 +855,18 @@ mod tests {
         static HASHES: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Counts real SHA-256 passes on this thread; digests run on the calling
-    /// thread, so parallel tests cannot disturb each other's counts.
+    /// Counts real SHA-256 passes on this thread; scoped probe workers transfer
+    /// their counts back to the calling thread so parallel tests stay isolated.
     pub(super) fn record_hash() {
         HASHES.with(|hashes| hashes.set(hashes.get() + 1));
+    }
+
+    pub(super) fn take_thread_hashes() -> usize {
+        HASHES.with(|hashes| hashes.replace(0))
+    }
+
+    pub(super) fn add_thread_hashes(count: usize) {
+        HASHES.with(|hashes| hashes.set(hashes.get() + count));
     }
 
     fn hashes() -> usize {

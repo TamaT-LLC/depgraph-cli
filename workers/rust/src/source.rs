@@ -9,7 +9,9 @@ use syn::{
     visit::{self, Visit},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SourceSpan {
     pub start_line: u32,
     pub start_column: u32,
@@ -51,7 +53,7 @@ pub(crate) enum CallSyntaxKind {
     MacroBoundary,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum MacroExpansionBoundaryKind {
     Bang,
     Attribute,
@@ -222,6 +224,7 @@ pub(crate) enum Occurrence {
     ExternCrate {
         specifier: String,
         alias: Option<String>,
+        module_scope: bool,
         inline_ancestors: Vec<String>,
         condition: Condition,
         span: SourceSpan,
@@ -314,6 +317,7 @@ impl Occurrence {
                     inline_ancestors,
                     condition,
                     span,
+                    ..
                 } => (
                     specifier,
                     alias.as_deref(),
@@ -386,9 +390,33 @@ pub(crate) fn collect_occurrences(file: &syn::File) -> Vec<Occurrence> {
         inherited_conditions: Vec::new(),
         inline_modules: Vec::new(),
         type_use_frames: Vec::new(),
+        dedup_by_span: HashMap::new(),
     };
     collector.visit_file(file);
     collector.occurrences
+}
+
+enum SpanIndices {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl SpanIndices {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(index) => std::slice::from_ref(index),
+            Self::Many(indices) => indices.as_slice(),
+        }
+    }
+
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => {
+                *self = Self::Many(vec![*first, index]);
+            }
+            Self::Many(indices) => indices.push(index),
+        }
+    }
 }
 
 struct Collector {
@@ -396,6 +424,9 @@ struct Collector {
     inherited_conditions: Vec<Condition>,
     inline_modules: Vec<String>,
     type_use_frames: Vec<TypeUseFrame>,
+    /// O(1) span-bucketed index into `occurrences` for deduplicating macro,
+    /// derive, build-env, unsupported-attribute, and include occurrences.
+    dedup_by_span: HashMap<SourceSpan, SpanIndices>,
 }
 
 #[derive(Clone)]
@@ -627,6 +658,25 @@ impl Collector {
         });
     }
 
+    fn push_dedup_occurrence(&mut self, span: SourceSpan, occurrence: Occurrence) {
+        if let Some(indices) = self.dedup_by_span.get(&span)
+            && indices
+                .as_slice()
+                .iter()
+                .any(|&index| self.occurrences[index] == occurrence)
+        {
+            return;
+        }
+        let index = self.occurrences.len();
+        self.occurrences.push(occurrence);
+        match self.dedup_by_span.get_mut(&span) {
+            Some(indices) => indices.push(index),
+            None => {
+                self.dedup_by_span.insert(span, SpanIndices::One(index));
+            }
+        }
+    }
+
     fn record_macro_expansion_boundary(
         &mut self,
         specifier: String,
@@ -635,28 +685,15 @@ impl Collector {
         span: SourceSpan,
     ) {
         let condition = condition.canonicalize();
-        if self.occurrences.iter().any(|occurrence| {
-            matches!(
-                occurrence,
-                Occurrence::MacroExpansionBoundary {
-                    specifier: existing_specifier,
-                    boundary_kind: existing_kind,
-                    condition: existing_condition,
-                    span: existing_span,
-                } if existing_specifier == &specifier
-                    && *existing_kind == boundary_kind
-                    && existing_condition == &condition
-                    && *existing_span == span
-            )
-        }) {
-            return;
-        }
-        self.occurrences.push(Occurrence::MacroExpansionBoundary {
-            specifier,
-            boundary_kind,
-            condition,
+        self.push_dedup_occurrence(
             span,
-        });
+            Occurrence::MacroExpansionBoundary {
+                specifier,
+                boundary_kind,
+                condition,
+                span,
+            },
+        );
     }
 
     fn record_build_environment_macro(
@@ -668,31 +705,16 @@ impl Collector {
         span: SourceSpan,
     ) {
         let condition = condition.canonicalize();
-        if self.occurrences.iter().any(|occurrence| {
-            matches!(
-                occurrence,
-                Occurrence::BuildEnvironmentMacro {
-                    macro_name: existing_name,
-                    variable: existing_variable,
-                    raw_argument: existing_raw,
-                    condition: existing_condition,
-                    span: existing_span,
-                } if existing_name == &macro_name
-                    && existing_variable == &variable
-                    && existing_raw == &raw_argument
-                    && existing_condition == &condition
-                    && *existing_span == span
-            )
-        }) {
-            return;
-        }
-        self.occurrences.push(Occurrence::BuildEnvironmentMacro {
-            macro_name,
-            variable,
-            raw_argument,
-            condition,
+        self.push_dedup_occurrence(
             span,
-        });
+            Occurrence::BuildEnvironmentMacro {
+                macro_name,
+                variable,
+                raw_argument,
+                condition,
+                span,
+            },
+        );
     }
 
     fn record_unsupported_attribute(
@@ -703,28 +725,15 @@ impl Collector {
         span: SourceSpan,
     ) {
         let condition = condition.canonicalize();
-        if self.occurrences.iter().any(|occurrence| {
-            matches!(
-                occurrence,
-                Occurrence::UnsupportedAttribute {
-                    specifier: existing_specifier,
-                    reason: existing_reason,
-                    condition: existing_condition,
-                    span: existing_span,
-                } if existing_specifier == &specifier
-                    && existing_reason == reason
-                    && existing_condition == &condition
-                    && *existing_span == span
-            )
-        }) {
-            return;
-        }
-        self.occurrences.push(Occurrence::UnsupportedAttribute {
-            specifier,
-            reason: reason.into(),
-            condition,
+        self.push_dedup_occurrence(
             span,
-        });
+            Occurrence::UnsupportedAttribute {
+                specifier,
+                reason: reason.into(),
+                condition,
+                span,
+            },
+        );
     }
 
     fn record_unsupported_macro_arguments(
@@ -734,26 +743,14 @@ impl Collector {
         span: SourceSpan,
     ) {
         let condition = condition.canonicalize();
-        if self.occurrences.iter().any(|occurrence| {
-            matches!(
-                occurrence,
-                Occurrence::UnsupportedMacroArguments {
-                    specifier: existing_specifier,
-                    condition: existing_condition,
-                    span: existing_span,
-                } if existing_specifier == &specifier
-                    && existing_condition == &condition
-                    && *existing_span == span
-            )
-        }) {
-            return;
-        }
-        self.occurrences
-            .push(Occurrence::UnsupportedMacroArguments {
+        self.push_dedup_occurrence(
+            span,
+            Occurrence::UnsupportedMacroArguments {
                 specifier,
                 condition,
                 span,
-            });
+            },
+        );
     }
 
     fn collect_attribute_boundaries(&mut self, attributes: &[Attribute], condition: &Condition) {
@@ -982,21 +979,20 @@ impl Collector {
             let argument = syn::parse2::<syn::LitStr>(mac.tokens.clone())
                 .ok()
                 .map(|literal| literal.value());
+            let span = SourceSpan::from_span(mac.span());
             let occurrence = Occurrence::Include {
                 macro_name: macro_name.clone(),
                 argument,
                 raw_argument: mac.tokens.to_string(),
                 condition: condition.clone(),
-                span: SourceSpan::from_span(mac.span()),
+                span,
             };
-            if !self.occurrences.contains(&occurrence) {
-                self.occurrences.push(occurrence);
-            }
+            self.push_dedup_occurrence(span, occurrence);
             self.record_macro_expansion_boundary(
                 format!("{macro_name}!"),
                 MacroExpansionBoundaryKind::Bang,
                 condition,
-                SourceSpan::from_span(mac.span()),
+                span,
             );
             return;
         }
@@ -1112,6 +1108,7 @@ impl<'ast> Visit<'ast> for Collector {
         self.occurrences.push(Occurrence::ExternCrate {
             specifier: node.ident.to_string(),
             alias: node.rename.as_ref().map(|(_, alias)| alias.to_string()),
+            module_scope: self.type_use_frames.is_empty(),
             inline_ancestors: self.inline_modules.clone(),
             condition: self.condition(&node.attrs),
             span: SourceSpan::from_span(node.span()),

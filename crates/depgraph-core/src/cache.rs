@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -32,7 +33,10 @@ use crate::{
 
 mod tool_fingerprint;
 
-pub(crate) use tool_fingerprint::{ToolFingerprintMemo, ToolOutputCheck};
+pub(crate) use tool_fingerprint::{
+    FileStamp, RACY_STAMP_WINDOW, RuntimeVersionCache, ToolFingerprintMemo, ToolOutputCheck,
+    file_stamp_from_metadata,
+};
 use tool_fingerprint::{ToolKey, ToolProbe};
 
 pub const COMPILER_PRECISE_CACHE_CONTRACT_VERSION: &str =
@@ -54,10 +58,30 @@ pub(crate) struct ScanCachePlan {
     pub syntax: CacheKey,
     pub semantic: Option<CacheKey>,
     pub semantic_reject_reason: Option<&'static str>,
+    pub(crate) manifests_digest: String,
     pub(crate) go_dependency_witness: GoDependencyWitness,
     pub(crate) symlink_proofs: Vec<SymlinkProof>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PreflightFileWitness {
+    pub(crate) sha256: [u8; 32],
+    pub(crate) length: u64,
+    pub(crate) stamp: Option<FileStamp>,
+    pub(crate) is_symlink: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreflightInventorySnapshot {
+    pub(crate) paths: Vec<String>,
+    pub(crate) non_store_paths: Vec<String>,
+    pub(crate) files: HashMap<String, PreflightFileWitness>,
+    pub(crate) declarations: String,
+    pub(crate) has_symlinks: bool,
+    pub(crate) all_digest: String,
+}
+
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub(crate) enum ScanCachePreparation {
     Ready(ScanCachePlan),
@@ -98,6 +122,7 @@ struct InventoryFile {
     manifest: bool,
     generated: bool,
     symlink: Option<SymlinkObservation>,
+    before_stamp: Option<FileStamp>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -116,14 +141,16 @@ pub(crate) struct SymlinkProof {
 }
 
 #[derive(Debug)]
-struct InventoryFingerprints {
-    all: String,
-    manifests: String,
+pub(crate) struct InventoryFingerprints {
+    pub(crate) all: String,
+    pub(crate) manifests: String,
     generated: String,
     go_dependency_witness: GoDependencyWitness,
     symlink_proofs: Vec<SymlinkProof>,
+    witness: Option<PreflightInventorySnapshot>,
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_scan_cache(
     root: &Path,
     config: &Config,
@@ -131,11 +158,67 @@ pub(crate) fn prepare_scan_cache(
     store_path: Option<&Path>,
     profile_plan_id: &str,
 ) -> ScanCachePreparation {
-    let inventory = match fingerprint_inventory(root, store_path) {
-        Ok(value) => value,
-        Err(rejection) => return ScanCachePreparation::Rejected(rejection),
-    };
-    let adapter = match fingerprint_adapters(workers) {
+    prepare_scan_cache_with(
+        &ToolFingerprintMemo::disabled(),
+        ToolOutputCheck::Rerun,
+        root,
+        config,
+        workers,
+        store_path,
+        profile_plan_id,
+        None,
+        false,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_scan_cache_with(
+    memo: &ToolFingerprintMemo,
+    check: ToolOutputCheck,
+    root: &Path,
+    config: &Config,
+    workers: &[(AdapterKind, WorkerSpec)],
+    store_path: Option<&Path>,
+    profile_plan_id: &str,
+    existing_inventory: Option<&[String]>,
+    capture_witness: bool,
+) -> (ScanCachePreparation, Option<PreflightInventorySnapshot>) {
+    let mut inventory =
+        match fingerprint_inventory_inner(root, store_path, existing_inventory, capture_witness) {
+            Ok(value) => value,
+            Err(rejection) => return (ScanCachePreparation::Rejected(rejection), None),
+        };
+    let witness = inventory.witness.take();
+    let preparation = prepare_scan_cache_from_inventory(
+        memo,
+        check,
+        root,
+        config,
+        workers,
+        profile_plan_id,
+        inventory,
+    );
+    (preparation, witness)
+}
+
+pub(crate) fn fingerprint_inventory_fresh(
+    root: &Path,
+    store_path: Option<&Path>,
+) -> Result<InventoryFingerprints, CacheRejection> {
+    fingerprint_inventory_inner(root, store_path, None, false)
+}
+
+pub(crate) fn prepare_scan_cache_from_inventory(
+    memo: &ToolFingerprintMemo,
+    check: ToolOutputCheck,
+    root: &Path,
+    config: &Config,
+    workers: &[(AdapterKind, WorkerSpec)],
+    profile_plan_id: &str,
+    inventory: InventoryFingerprints,
+) -> ScanCachePreparation {
+    let adapter = match fingerprint_adapters_with(memo, workers) {
         Ok(value) => value,
         Err(()) => {
             return ScanCachePreparation::Rejected(CacheRejection::new(
@@ -158,22 +241,25 @@ pub(crate) fn prepare_scan_cache(
             syntax,
             semantic: None,
             semantic_reject_reason: Some("dependency-witness-unavailable"),
+            manifests_digest: inventory.manifests,
             go_dependency_witness: inventory.go_dependency_witness,
             symlink_proofs: inventory.symlink_proofs,
         });
     }
-    let toolchain = match fingerprint_toolchains(root, workers) {
+    let toolchain = match fingerprint_toolchains_with(memo, root, workers, check) {
         Ok(value) => value,
         Err(()) => {
             return ScanCachePreparation::Ready(ScanCachePlan {
                 syntax,
                 semantic: None,
                 semantic_reject_reason: Some("toolchain-fingerprint-unavailable"),
+                manifests_digest: inventory.manifests,
                 go_dependency_witness: inventory.go_dependency_witness,
                 symlink_proofs: inventory.symlink_proofs,
             });
         }
     };
+    let manifests_digest = inventory.manifests.clone();
     let semantic = CacheKey::new(
         CacheLayer::Semantic,
         BTreeMap::from([
@@ -206,6 +292,7 @@ pub(crate) fn prepare_scan_cache(
         syntax,
         semantic: Some(semantic),
         semantic_reject_reason: None,
+        manifests_digest,
         go_dependency_witness: inventory.go_dependency_witness,
         symlink_proofs: inventory.symlink_proofs,
     })
@@ -453,23 +540,176 @@ pub fn validate_build_cache_input(input: &BuildCacheInput, audit: &BuildAudit) -
         && audit.toolchain_version.as_deref() == Some(input.toolchain_version.as_str())
 }
 
+const PARALLEL_HASH_MIN_FILES: usize = 64;
+const PARALLEL_HASH_MAX_FILE_BYTES: u64 = 256 * 1024;
+const PARALLEL_HASH_BATCH_FILES: usize = 256;
+const PARALLEL_HASH_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+const PARALLEL_HASH_MAX_THREADS: usize = 8;
+
+struct StoreArtifactMatcher {
+    store_path: PathBuf,
+    parent: Option<PathBuf>,
+    wal_name: Option<OsString>,
+    shm_name: Option<OsString>,
+}
+
+impl StoreArtifactMatcher {
+    fn new(store_path: Option<PathBuf>) -> Option<Self> {
+        let store_path = store_path?;
+        let parent = store_path.parent().map(Path::to_path_buf);
+        let (wal_name, shm_name) = match store_path.file_name().and_then(|name| name.to_str()) {
+            Some(name) => (
+                Some(OsString::from(format!("{name}-wal"))),
+                Some(OsString::from(format!("{name}-shm"))),
+            ),
+            None => (None, None),
+        };
+        Some(Self {
+            store_path,
+            parent,
+            wal_name,
+            shm_name,
+        })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        if path == self.store_path {
+            return true;
+        }
+        let (Some(wal), Some(shm)) = (&self.wal_name, &self.shm_name) else {
+            return false;
+        };
+        path.parent() == self.parent.as_deref()
+            && path
+                .file_name()
+                .is_some_and(|name| name == wal.as_os_str() || name == shm.as_os_str())
+    }
+}
+
+fn parallel_hash_threads(item_count: usize) -> usize {
+    if item_count < PARALLEL_HASH_MIN_FILES {
+        return 1;
+    }
+    thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(PARALLEL_HASH_MAX_THREADS)
+        .min(item_count / 16)
+        .max(1)
+}
+
+struct VerifiedRegularFile {
+    bytes: Vec<u8>,
+    witness: Option<([u8; 32], Option<FileStamp>)>,
+}
+
+fn read_verified_regular_file(
+    file: &InventoryFile,
+    capture_witness: bool,
+) -> Result<VerifiedRegularFile, CacheRejection> {
+    let bytes = fs::read(&file.path)
+        .map_err(|_| CacheRejection::at_path("inventory-read-failed", &file.relative))?;
+    if bytes.len() as u64 != file.length {
+        return Err(CacheRejection::at_path(
+            "input-changed-during-fingerprint",
+            &file.relative,
+        ));
+    }
+    let observed = fs::metadata(&file.path)
+        .map_err(|_| CacheRejection::at_path("inventory-read-failed", &file.relative))?;
+    if !observed.is_file() || observed.len() != file.length {
+        return Err(CacheRejection::at_path(
+            "input-changed-during-fingerprint",
+            &file.relative,
+        ));
+    }
+    let witness = capture_witness.then(|| {
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let stamp = file
+            .before_stamp
+            .filter(|stamp| file_stamp_from_metadata(&observed, RACY_STAMP_WINDOW) == Some(*stamp));
+        (digest, stamp)
+    });
+    Ok(VerifiedRegularFile { bytes, witness })
+}
+
+fn read_regular_batch_parallel(
+    batch: &[InventoryFile],
+    capture_witness: bool,
+) -> Vec<Result<VerifiedRegularFile, CacheRejection>> {
+    let threads = parallel_hash_threads(batch.len());
+    if threads <= 1 {
+        return batch
+            .iter()
+            .map(|file| read_verified_regular_file(file, capture_witness))
+            .collect();
+    }
+    let chunk_size = batch.len().div_ceil(threads);
+    let mut results = Vec::with_capacity(batch.len());
+    thread::scope(|scope| {
+        let handles = batch
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|file| read_verified_regular_file(file, capture_witness))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            results.extend(
+                handle
+                    .join()
+                    .expect("inventory hash worker thread must not panic"),
+            );
+        }
+    });
+    results
+}
+
+#[cfg(test)]
 fn fingerprint_inventory(
     root: &Path,
     store_path: Option<&Path>,
 ) -> Result<InventoryFingerprints, CacheRejection> {
+    fingerprint_inventory_inner(root, store_path, None, false)
+}
+
+fn fingerprint_inventory_inner(
+    root: &Path,
+    store_path: Option<&Path>,
+    existing_inventory: Option<&[String]>,
+    capture_witness: bool,
+) -> Result<InventoryFingerprints, CacheRejection> {
     let root = root
         .canonicalize()
         .map_err(|_| CacheRejection::new("inventory-unavailable"))?;
-    let store_path = store_path.and_then(|path| path.canonicalize().ok());
+    let store_matcher =
+        StoreArtifactMatcher::new(store_path.and_then(|path| path.canonicalize().ok()));
     let mut files = Vec::new();
     let mut total = 0_u64;
-    let inventory = build_repository_file_inventory(&root)
-        .map_err(|_| CacheRejection::new("inventory-unavailable"))?;
-    for relative in &inventory.paths {
+    let owned_inventory;
+    let inventory_paths: &[String] = match existing_inventory {
+        Some(paths) => paths,
+        None => {
+            owned_inventory = build_repository_file_inventory(&root)
+                .map_err(|_| CacheRejection::new("inventory-unavailable"))?;
+            &owned_inventory.paths
+        }
+    };
+    let mut witness_paths = Vec::with_capacity(inventory_paths.len());
+    let mut has_symlinks = false;
+    for relative in inventory_paths {
         let path = root.join(relative);
-        if is_store_artifact(&path, store_path.as_deref()) {
+        if store_matcher
+            .as_ref()
+            .is_some_and(|matcher| matcher.matches(&path))
+        {
             continue;
         }
+        witness_paths.push(relative.clone());
         if relative.is_empty()
             || relative.starts_with('/')
             || relative.split('/').any(|component| component == "..")
@@ -479,15 +719,20 @@ fn fingerprint_inventory(
         }
         let metadata = fs::symlink_metadata(&path)
             .map_err(|_| CacheRejection::at_path("inventory-unavailable", relative))?;
-        let (content_path, length, symlink) = if metadata.file_type().is_symlink() {
+        let (content_path, length, symlink, before_stamp) = if metadata.file_type().is_symlink() {
+            has_symlinks = true;
             let observation = observe_confined_symlink(&root, &path, relative)?;
             (
                 observation.canonical_target.clone(),
                 observation.length,
                 Some(observation),
+                None,
             )
         } else if metadata.is_file() {
-            (path.clone(), metadata.len(), None)
+            let stamp = capture_witness
+                .then(|| file_stamp_from_metadata(&metadata, RACY_STAMP_WINDOW))
+                .flatten();
+            (path, metadata.len(), None, stamp)
         } else {
             return Err(CacheRejection::at_path(
                 "unsupported-filesystem-entry",
@@ -513,6 +758,7 @@ fn fingerprint_inventory(
             path: content_path,
             length,
             symlink,
+            before_stamp,
         });
     }
     files.sort_by(|left, right| left.relative.cmp(&right.relative));
@@ -524,7 +770,62 @@ fn fingerprint_inventory(
     let mut generated = Sha256::new();
     generated.update(b"depgraph-cache-generated-v1\0");
     let mut symlink_proofs = Vec::new();
-    for file in files {
+    let mut witness_files = if capture_witness {
+        HashMap::with_capacity(files.len())
+    } else {
+        HashMap::new()
+    };
+
+    let mut index = 0;
+    while index < files.len() {
+        let can_batch = files.len() >= PARALLEL_HASH_MIN_FILES
+            && files[index].symlink.is_none()
+            && files[index].length <= PARALLEL_HASH_MAX_FILE_BYTES;
+        if can_batch {
+            let start = index;
+            let mut batch_bytes = 0_u64;
+            while index < files.len()
+                && index - start < PARALLEL_HASH_BATCH_FILES
+                && files[index].symlink.is_none()
+                && files[index].length <= PARALLEL_HASH_MAX_FILE_BYTES
+                && (index == start
+                    || batch_bytes + files[index].length <= PARALLEL_HASH_BATCH_BYTES)
+            {
+                batch_bytes += files[index].length;
+                index += 1;
+            }
+            let batch = &files[start..index];
+            let outcomes = read_regular_batch_parallel(batch, capture_witness);
+            for (file, outcome) in batch.iter().zip(outcomes) {
+                let VerifiedRegularFile {
+                    bytes,
+                    witness: file_witness,
+                } = outcome?;
+                if file.relative.rsplit('/').next() != Some(".depgraph.toml") {
+                    update_inventory_entry_digest(&mut all, file, &bytes);
+                }
+                if file.manifest {
+                    update_inventory_entry_digest(&mut manifests, file, &bytes);
+                }
+                if file.generated {
+                    update_inventory_entry_digest(&mut generated, file, &bytes);
+                }
+                if let Some((sha256, stamp)) = file_witness {
+                    witness_files.insert(
+                        file.relative.clone(),
+                        PreflightFileWitness {
+                            sha256,
+                            length: file.length,
+                            stamp,
+                            is_symlink: false,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        let file = &files[index];
+        index += 1;
         let bytes = fs::read(&file.path)
             .map_err(|_| CacheRejection::at_path("inventory-read-failed", &file.relative))?;
         if bytes.len() as u64 != file.length {
@@ -534,13 +835,13 @@ fn fingerprint_inventory(
             ));
         }
         if file.relative.rsplit('/').next() != Some(".depgraph.toml") {
-            update_inventory_entry_digest(&mut all, &file, &bytes);
+            update_inventory_entry_digest(&mut all, file, &bytes);
         }
         if file.manifest {
-            update_inventory_entry_digest(&mut manifests, &file, &bytes);
+            update_inventory_entry_digest(&mut manifests, file, &bytes);
         }
         if file.generated {
-            update_inventory_entry_digest(&mut generated, &file, &bytes);
+            update_inventory_entry_digest(&mut generated, file, &bytes);
         }
         let observed = fs::metadata(&file.path)
             .map_err(|_| CacheRejection::at_path("inventory-read-failed", &file.relative))?;
@@ -552,37 +853,197 @@ fn fingerprint_inventory(
         }
         if let Some(expected) = &file.symlink {
             let link_path = root.join(&file.relative);
-            let observed = observe_confined_symlink(&root, &link_path, &file.relative)?;
-            if &observed != expected {
+            let observed_link = observe_confined_symlink(&root, &link_path, &file.relative)?;
+            if &observed_link != expected {
                 return Err(CacheRejection::at_path(
                     "symlink-input-changed-during-fingerprint",
                     &file.relative,
                 ));
             }
+            if capture_witness {
+                witness_files.insert(
+                    file.relative.clone(),
+                    PreflightFileWitness {
+                        sha256: Sha256::digest(&bytes).into(),
+                        length: file.length,
+                        stamp: None,
+                        is_symlink: true,
+                    },
+                );
+            }
             symlink_proofs.push(SymlinkProof {
-                relative: file.relative,
-                observation: observed,
+                relative: file.relative.clone(),
+                observation: observed_link,
                 content_digest: digest_bytes("symlink-target-content-v1", &bytes),
             });
+        } else if capture_witness {
+            let stamp = file.before_stamp.filter(|stamp| {
+                file_stamp_from_metadata(&observed, RACY_STAMP_WINDOW) == Some(*stamp)
+            });
+            witness_files.insert(
+                file.relative.clone(),
+                PreflightFileWitness {
+                    sha256: Sha256::digest(&bytes).into(),
+                    length: file.length,
+                    stamp,
+                    is_symlink: false,
+                },
+            );
         }
     }
-    let witness_paths = inventory
-        .paths
-        .iter()
-        .filter(|relative| !is_store_artifact(&root.join(relative), store_path.as_deref()))
-        .cloned()
-        .collect::<Vec<_>>();
     let go_dependency_witness = compute_go_dependency_witness(&root, &witness_paths);
     let declarations = crate::web_declarations::fingerprint(&root, &witness_paths)
         .map_err(|_| CacheRejection::new("external-declaration-witness-unavailable"))?;
     all.update(declarations.as_bytes());
     manifests.update(declarations.as_bytes());
+    let all_digest = finish_digest(all);
+    let manifests_digest = finish_digest(manifests);
+    let witness = capture_witness.then(|| PreflightInventorySnapshot {
+        paths: inventory_paths.to_vec(),
+        non_store_paths: witness_paths,
+        files: witness_files,
+        declarations,
+        has_symlinks,
+        all_digest: all_digest.clone(),
+    });
     Ok(InventoryFingerprints {
-        all: finish_digest(all),
-        manifests: finish_digest(manifests),
+        all: all_digest,
+        manifests: manifests_digest,
         generated: finish_digest(generated),
         go_dependency_witness,
         symlink_proofs,
+        witness,
+    })
+}
+
+/// Fast verification of repository inputs against a preflight witness for
+/// per-unit checkpoint writes. Quiet regular files whose `(dev, ino, size,
+/// mtime, ctime)` stamp still matches are verified via metadata only; files
+/// modified within `RACY_STAMP_WINDOW` or with changed stamps are verified by
+/// content hash. Falls back to full [`fingerprint_scan_inputs`] whenever
+/// symlinks are present.
+pub(crate) fn verify_inputs_against_preflight_witness(
+    root: &Path,
+    store_path: Option<&Path>,
+    witness: &PreflightInventorySnapshot,
+) -> bool {
+    if witness.has_symlinks {
+        return fingerprint_scan_inputs(root, store_path)
+            .is_ok_and(|digest| digest == witness.all_digest);
+    }
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    if !root.is_dir() {
+        return false;
+    }
+    let store_matcher = StoreArtifactMatcher::new(store_path.map(|path| {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        fs::canonicalize(&candidate).unwrap_or(candidate)
+    }));
+    let Ok(inventory) = build_repository_file_inventory(&root) else {
+        return false;
+    };
+    let mut non_store_paths = Vec::with_capacity(inventory.paths.len());
+    for relative in &inventory.paths {
+        let path = root.join(relative);
+        if store_matcher
+            .as_ref()
+            .is_some_and(|matcher| matcher.matches(&path))
+        {
+            continue;
+        }
+        non_store_paths.push(relative.as_str());
+    }
+    if non_store_paths.len() != witness.non_store_paths.len()
+        || non_store_paths
+            .iter()
+            .zip(&witness.non_store_paths)
+            .any(|(left, right)| *left != right.as_str())
+    {
+        return false;
+    }
+    let Ok(declarations) = crate::web_declarations::fingerprint(&root, &non_store_paths) else {
+        return false;
+    };
+    if declarations != witness.declarations {
+        return false;
+    }
+    let verify_slice = |slice: &[&str]| -> bool {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        for relative in slice {
+            let path = root.join(relative);
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return false;
+            }
+            if relative.rsplit('/').next() == Some(".depgraph.toml") {
+                continue;
+            }
+            let Some(expected) = witness.files.get(*relative) else {
+                return false;
+            };
+            if metadata.len() != expected.length {
+                return false;
+            }
+            if let Some(expected_stamp) = expected.stamp
+                && file_stamp_from_metadata(&metadata, RACY_STAMP_WINDOW) == Some(expected_stamp)
+            {
+                continue;
+            }
+            let Ok(mut file) = fs::File::open(&path) else {
+                return false;
+            };
+            let mut hasher = Sha256::new();
+            let mut read_total = 0_u64;
+            loop {
+                let Ok(count) = file.read(&mut buffer) else {
+                    return false;
+                };
+                if count == 0 {
+                    break;
+                }
+                read_total += count as u64;
+                if read_total > expected.length {
+                    return false;
+                }
+                hasher.update(&buffer[..count]);
+            }
+            if read_total != expected.length {
+                return false;
+            }
+            let digest: [u8; 32] = hasher.finalize().into();
+            if digest != expected.sha256 {
+                return false;
+            }
+            let Ok(observed) = fs::metadata(&path) else {
+                return false;
+            };
+            if !observed.is_file() || observed.len() != expected.length {
+                return false;
+            }
+        }
+        true
+    };
+    let threads = parallel_hash_threads(non_store_paths.len());
+    if threads <= 1 {
+        return verify_slice(&non_store_paths);
+    }
+    let chunk_size = non_store_paths.len().div_ceil(threads);
+    thread::scope(|scope| {
+        let handles = non_store_paths
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(|| verify_slice(chunk)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .all(|handle| handle.join().unwrap_or(false))
     })
 }
 
@@ -603,14 +1064,14 @@ pub(crate) fn fingerprint_scan_inputs(
     if !root.is_dir() {
         return Err(CacheRejection::new("inventory-unavailable"));
     }
-    let store_path = store_path.map(|path| {
+    let store_matcher = StoreArtifactMatcher::new(store_path.map(|path| {
         let candidate = if path.is_absolute() {
             path.to_path_buf()
         } else {
             root.join(path)
         };
         fs::canonicalize(&candidate).unwrap_or(candidate)
-    });
+    }));
     let inventory = build_repository_file_inventory(&root)
         .map_err(|_| CacheRejection::new("inventory-unavailable"))?;
     let mut files = Vec::with_capacity(inventory.paths.len());
@@ -618,7 +1079,10 @@ pub(crate) fn fingerprint_scan_inputs(
         .map_err(|_| CacheRejection::new("external-declaration-witness-unavailable"))?;
     for relative in inventory.paths {
         let path = root.join(&relative);
-        if is_store_artifact(&path, store_path.as_deref()) {
+        if store_matcher
+            .as_ref()
+            .is_some_and(|matcher| matcher.matches(&path))
+        {
             continue;
         }
         let metadata = fs::symlink_metadata(&path)
@@ -631,7 +1095,7 @@ pub(crate) fn fingerprint_scan_inputs(
                 Some(observation),
             )
         } else if metadata.is_file() {
-            (path.clone(), metadata.len(), None)
+            (path, metadata.len(), None)
         } else {
             return Err(CacheRejection::at_path(
                 "unsupported-filesystem-entry",
@@ -645,17 +1109,51 @@ pub(crate) fn fingerprint_scan_inputs(
             manifest: false,
             generated: false,
             symlink,
+            before_stamp: None,
         });
     }
     files.sort_by(|left, right| left.relative.cmp(&right.relative));
 
     let mut hasher = Sha256::new();
     hasher.update(b"depgraph-cache-inventory-v1\0");
-    for file in &files {
+    let mut stream_buffer = Vec::new();
+    let mut index = 0;
+    while index < files.len() {
+        let can_batch = files.len() >= PARALLEL_HASH_MIN_FILES
+            && files[index].symlink.is_none()
+            && files[index].length <= PARALLEL_HASH_MAX_FILE_BYTES
+            && files[index].relative.rsplit('/').next() != Some(".depgraph.toml");
+        if can_batch {
+            let start = index;
+            let mut batch_bytes = 0_u64;
+            while index < files.len()
+                && index - start < PARALLEL_HASH_BATCH_FILES
+                && files[index].symlink.is_none()
+                && files[index].length <= PARALLEL_HASH_MAX_FILE_BYTES
+                && files[index].relative.rsplit('/').next() != Some(".depgraph.toml")
+                && (index == start
+                    || batch_bytes + files[index].length <= PARALLEL_HASH_BATCH_BYTES)
+            {
+                batch_bytes += files[index].length;
+                index += 1;
+            }
+            let batch = &files[start..index];
+            let outcomes = read_regular_batch_parallel(batch, false);
+            for (file, outcome) in batch.iter().zip(outcomes) {
+                let VerifiedRegularFile { bytes, .. } = outcome?;
+                update_entry_digest(&mut hasher, &file.relative, &bytes);
+            }
+            continue;
+        }
+        let file = &files[index];
+        index += 1;
         if file.relative.rsplit('/').next() == Some(".depgraph.toml") {
             continue;
         }
-        stream_inventory_entry_digest(&mut hasher, &root, file)?;
+        if stream_buffer.is_empty() {
+            stream_buffer.resize(64 * 1024, 0);
+        }
+        stream_inventory_entry_digest(&mut hasher, &root, file, &mut stream_buffer)?;
     }
     hasher.update(declarations.as_bytes());
     Ok(finish_digest(hasher))
@@ -665,6 +1163,7 @@ fn stream_inventory_entry_digest(
     hasher: &mut Sha256,
     root: &Path,
     file: &InventoryFile,
+    buffer: &mut [u8],
 ) -> Result<(), CacheRejection> {
     if let Some(symlink) = &file.symlink {
         hasher.update(b"symlink\0");
@@ -672,7 +1171,7 @@ fn stream_inventory_entry_digest(
         hasher.update(file.relative.as_bytes());
         hasher.update((symlink.cache_identity.len() as u64).to_be_bytes());
         hasher.update(symlink.cache_identity.as_bytes());
-        stream_file_content(hasher, &file.path, file.length, &file.relative)?;
+        stream_file_content(hasher, &file.path, file.length, &file.relative, buffer)?;
         let link_path = root.join(&file.relative);
         let observed = observe_confined_symlink(root, &link_path, &file.relative)?;
         if &observed != symlink {
@@ -684,7 +1183,7 @@ fn stream_inventory_entry_digest(
     } else {
         hasher.update((file.relative.len() as u64).to_be_bytes());
         hasher.update(file.relative.as_bytes());
-        stream_file_content(hasher, &file.path, file.length, &file.relative)?;
+        stream_file_content(hasher, &file.path, file.length, &file.relative, buffer)?;
         let observed = fs::metadata(&file.path)
             .map_err(|_| CacheRejection::at_path("inventory-read-failed", &file.relative))?;
         if !observed.is_file() || observed.len() != file.length {
@@ -702,18 +1201,25 @@ fn stream_file_content(
     path: &Path,
     length: u64,
     relative: &str,
+    buffer: &mut [u8],
 ) -> Result<(), CacheRejection> {
     hasher.update(length.to_be_bytes());
-    let file = fs::File::open(path)
+    let mut file = fs::File::open(path)
         .map_err(|_| CacheRejection::at_path("inventory-read-failed", relative))?;
-    let mut reader = file.take(length);
-    io::copy(&mut reader, hasher)
-        .map_err(|_| CacheRejection::at_path("inventory-read-failed", relative))?;
-    if reader.limit() != 0 {
-        return Err(CacheRejection::at_path(
-            "input-changed-during-fingerprint",
-            relative,
-        ));
+    let mut remaining = length;
+    while remaining > 0 {
+        let to_read = remaining.min(buffer.len() as u64) as usize;
+        let count = file
+            .read(&mut buffer[..to_read])
+            .map_err(|_| CacheRejection::at_path("inventory-read-failed", relative))?;
+        if count == 0 {
+            return Err(CacheRejection::at_path(
+                "input-changed-during-fingerprint",
+                relative,
+            ));
+        }
+        hasher.update(&buffer[..count]);
+        remaining -= count as u64;
     }
     Ok(())
 }
@@ -830,6 +1336,7 @@ fn validate_symlink_proof(root: &Path, proof: &SymlinkProof) -> Result<(), Cache
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn fingerprint_adapters(workers: &[(AdapterKind, WorkerSpec)]) -> Result<String, ()> {
     fingerprint_adapters_with(&ToolFingerprintMemo::disabled(), workers)
 }
@@ -869,6 +1376,7 @@ pub(crate) fn fingerprint_adapters_with(
     Ok(finish_digest(hasher))
 }
 
+#[cfg(test)]
 pub(crate) fn fingerprint_toolchains(
     root: &Path,
     workers: &[(AdapterKind, WorkerSpec)],
@@ -1292,6 +1800,7 @@ fn bounded_cache_tool_output(
         let mut status: Option<ExitStatus> = None;
         let mut stdout = None;
         let mut stderr = None;
+        let mut poll_ms = 1_u64;
         loop {
             if status.is_none() {
                 status = child.try_wait().map_err(|_| ())?;
@@ -1318,19 +1827,26 @@ fn bounded_cache_tool_output(
             {
                 return Err(());
             }
-            if let (Some(status), Some(stdout), Some(stderr)) =
-                (status, stdout.as_ref(), stderr.as_ref())
+            if let (Some(status), Some(out), Some(err)) = (status, stdout.as_mut(), stderr.as_mut())
             {
                 return Ok(Output {
                     status,
-                    stdout: stdout.clone(),
-                    stderr: stderr.clone(),
+                    stdout: std::mem::take(out),
+                    stderr: std::mem::take(err),
                 });
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(());
             }
-            thread::sleep(Duration::from_millis(10));
+            let sleep_for =
+                Duration::from_millis(poll_ms).min(deadline.saturating_duration_since(now));
+            thread::sleep(sleep_for);
+            poll_ms = match poll_ms {
+                1 => 2,
+                2 => 5,
+                _ => 10,
+            };
         }
     })();
 
@@ -1383,25 +1899,6 @@ fn copy_safe_tool_environment(command: &mut Command, root: &Path) -> Result<(), 
         }
     }
     Ok(())
-}
-
-fn is_store_artifact(path: &Path, store_path: Option<&Path>) -> bool {
-    let Some(store_path) = store_path else {
-        return false;
-    };
-    if path == store_path {
-        return true;
-    }
-    let Some(store_name) = store_path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    path.parent() == store_path.parent()
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name == format!("{store_name}-wal") || name == format!("{store_name}-shm")
-            })
 }
 
 fn is_manifest_lock_or_config(path: &str) -> bool {
@@ -2112,5 +2609,129 @@ mod tests {
             after.all,
             fingerprint_scan_inputs(root.path(), None).unwrap()
         );
+    }
+
+    #[test]
+    fn verify_inputs_against_preflight_witness_detects_mutations_and_matches_parallel_scan_inputs()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        // Exceed PARALLEL_HASH_MIN_FILES (64) so parallel chunking runs in
+        // `fingerprint_inventory_inner`, `fingerprint_scan_inputs`, and
+        // `verify_inputs_against_preflight_witness`.
+        let file_count = PARALLEL_HASH_MIN_FILES + 16;
+        for index in 0..file_count {
+            fs::write(
+                src.join(format!("mod_{index:02}.ts")),
+                format!("export const v{index:02} = {index:02};\n"),
+            )
+            .unwrap();
+        }
+        fs::write(root.path().join(".depgraph.toml"), "schema_version = 1\n").unwrap();
+        let decl_dir = root.path().join("node_modules/pkg");
+        fs::create_dir_all(&decl_dir).unwrap();
+        fs::write(decl_dir.join("index.d.ts"), "export type X = string;\n").unwrap();
+
+        let memo = ToolFingerprintMemo::default();
+        let profile_plan = format!("profile-selection-plan:sha256:{}", "a".repeat(64));
+        let (preparation, witness) = prepare_scan_cache_with(
+            &memo,
+            ToolOutputCheck::Memoized,
+            root.path(),
+            &Config::default(),
+            &[],
+            None,
+            &profile_plan,
+            None,
+            true,
+        );
+        let ScanCachePreparation::Ready(plan) = preparation else {
+            panic!("cache plan must be ready");
+        };
+        let witness = witness.expect("capture_witness=true must return preflight witness");
+        assert!(witness.non_store_paths.len() >= PARALLEL_HASH_MIN_FILES);
+        let scan_inputs = fingerprint_scan_inputs(root.path(), None).unwrap();
+        assert_eq!(witness.all_digest, scan_inputs);
+        assert_eq!(
+            plan.syntax
+                .dimensions
+                .get("file_content")
+                .map(String::as_str),
+            Some(scan_inputs.as_str())
+        );
+        assert!(verify_inputs_against_preflight_witness(
+            root.path(),
+            None,
+            &witness
+        ));
+
+        // Regular `.depgraph.toml` content edits are excluded from `file_content`
+        // (syntax key), matching `fingerprint_scan_inputs`.
+        fs::write(
+            root.path().join(".depgraph.toml"),
+            "schema_version = 1\n# edited\n",
+        )
+        .unwrap();
+        assert!(verify_inputs_against_preflight_witness(
+            root.path(),
+            None,
+            &witness
+        ));
+
+        // Same-length content mutation of a source file must be rejected.
+        fs::write(src.join("mod_17.ts"), "export const v17 = 99;\n").unwrap();
+        assert!(!verify_inputs_against_preflight_witness(
+            root.path(),
+            None,
+            &witness
+        ));
+        fs::write(src.join("mod_17.ts"), "export const v17 = 17;\n").unwrap();
+        assert!(verify_inputs_against_preflight_witness(
+            root.path(),
+            None,
+            &witness
+        ));
+
+        // Installed `.d.ts` edit must be rejected.
+        fs::write(decl_dir.join("index.d.ts"), "export type X = number;\n").unwrap();
+        assert!(!verify_inputs_against_preflight_witness(
+            root.path(),
+            None,
+            &witness
+        ));
+        fs::write(decl_dir.join("index.d.ts"), "export type X = string;\n").unwrap();
+        assert!(verify_inputs_against_preflight_witness(
+            root.path(),
+            None,
+            &witness
+        ));
+
+        // File addition must be rejected.
+        fs::write(src.join("added.ts"), "export const extra = 1;\n").unwrap();
+        assert!(!verify_inputs_against_preflight_witness(
+            root.path(),
+            None,
+            &witness
+        ));
+        fs::remove_file(src.join("added.ts")).unwrap();
+        assert!(verify_inputs_against_preflight_witness(
+            root.path(),
+            None,
+            &witness
+        ));
+
+        // Replacing `.depgraph.toml` with a symlink fails closed.
+        #[cfg(unix)]
+        {
+            let target = root.path().join("src/mod_00.ts");
+            fs::remove_file(root.path().join(".depgraph.toml")).unwrap();
+            std::os::unix::fs::symlink(&target, root.path().join(".depgraph.toml")).unwrap();
+            assert!(!verify_inputs_against_preflight_witness(
+                root.path(),
+                None,
+                &witness
+            ));
+        }
     }
 }

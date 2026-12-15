@@ -446,7 +446,9 @@ func findManifests(root string, inventory *repositoryInventory) ([]string, []Fil
 	var manifests []string
 	var skipped []FileCompletion
 	var diagnostics []Diagnostic
-	entries, err := repositoryFileEntries(root, inventory)
+	entries, err := repositoryFileEntriesFiltered(root, inventory, func(_, base string) bool {
+		return base == "go.mod"
+	})
 	if err != nil {
 		return nil, nil, nil, err
 	}

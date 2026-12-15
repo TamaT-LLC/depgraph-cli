@@ -23,7 +23,20 @@ type repositoryInventoryDocument struct {
 }
 
 type repositoryInventory struct {
-	paths []string
+	paths   []string
+	pathSet map[string]struct{}
+}
+
+func (i *repositoryInventory) contains(relative string) bool {
+	if i == nil {
+		return true
+	}
+	if i.pathSet != nil {
+		_, ok := i.pathSet[relative]
+		return ok
+	}
+	idx := sort.SearchStrings(i.paths, relative)
+	return idx < len(i.paths) && i.paths[idx] == relative
 }
 
 type repositoryFileEntry struct {
@@ -77,7 +90,7 @@ func readRepositoryInventory(file string) (*repositoryInventory, error) {
 	}
 	paths := append([]string(nil), document.Paths...)
 	sort.Strings(paths)
-	return &repositoryInventory{paths: paths}, nil
+	return &repositoryInventory{paths: paths, pathSet: seen}, nil
 }
 
 func shouldSkipInventoryDirectory(name string) bool {
@@ -91,9 +104,16 @@ func shouldSkipInventoryDirectory(name string) bool {
 }
 
 func repositoryFileEntries(root string, inventory *repositoryInventory) ([]repositoryFileEntry, error) {
+	return repositoryFileEntriesFiltered(root, inventory, nil)
+}
+
+func repositoryFileEntriesFiltered(root string, inventory *repositoryInventory, accept func(relative, base string) bool) ([]repositoryFileEntry, error) {
 	if inventory != nil {
-		entries := make([]repositoryFileEntry, 0, len(inventory.paths))
+		entries := make([]repositoryFileEntry, 0)
 		for _, relative := range inventory.paths {
+			if accept != nil && !accept(relative, path.Base(relative)) {
+				continue
+			}
 			absolute := filepath.Join(root, filepath.FromSlash(relative))
 			info, err := os.Lstat(absolute)
 			if os.IsNotExist(err) {
@@ -122,9 +142,59 @@ func repositoryFileEntries(root string, inventory *repositoryInventory) ([]repos
 			return filepath.SkipDir
 		}
 		if !entry.IsDir() {
+			if accept != nil && !accept(relativePath(root, candidate), entry.Name()) {
+				return nil
+			}
 			entries = append(entries, repositoryFileEntry{path: candidate, entry: entry})
 		}
 		return nil
 	})
 	return entries, err
+}
+
+func pathInSkippedDirectory(relative string) bool {
+	slash := strings.LastIndexByte(relative, '/')
+	if slash < 0 {
+		return false
+	}
+	dir := relative[:slash]
+	for {
+		idx := strings.IndexByte(dir, '/')
+		if idx < 0 {
+			return shouldSkipDirectory(dir)
+		}
+		if shouldSkipDirectory(dir[:idx]) {
+			return true
+		}
+		dir = dir[idx+1:]
+	}
+}
+
+func repositoryFileEntriesForPaths(root string, inventory *repositoryInventory, requested []string) ([]repositoryFileEntry, error) {
+	entries := make([]repositoryFileEntry, 0, len(requested))
+	for _, relative := range requested {
+		if inventory != nil {
+			if !inventory.contains(relative) {
+				continue
+			}
+		} else if pathInSkippedDirectory(relative) {
+			continue
+		}
+		absolute := filepath.Join(root, filepath.FromSlash(relative))
+		info, err := os.Lstat(absolute)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("inspect repository path %s: %w", relative, err)
+		}
+		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		entries = append(entries, repositoryFileEntry{
+			path:  absolute,
+			entry: fs.FileInfoToDirEntry(info),
+		})
+	}
+	return entries, nil
 }

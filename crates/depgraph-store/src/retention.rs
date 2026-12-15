@@ -5,15 +5,16 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::{
     STORE_SCHEMA_VERSION, SnapshotRetentionOptions, SnapshotRetentionReport, Store,
-    StoreMetadataInspection, table_exists,
+    StoreMetadataInspection, configure_read_only_connection, table_exists,
 };
 
-const TEMP_TABLES: [&str; 5] = [
+const TEMP_TABLES: [&str; 6] = [
     "_gc_protected_snapshots",
     "_gc_protected_runtime_sessions",
     "_gc_protected_runtime_imports",
     "_gc_protected_build_attempts",
     "_gc_protected_scans",
+    "_gc_deleted_scans",
 ];
 
 const REQUIRED_RETENTION_TABLES: [&str; 17] = [
@@ -48,6 +49,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("failed to open SQLite store read-only {}", path.display()))?;
+        configure_read_only_connection(&connection)?;
 
         let schema_version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -673,14 +675,22 @@ fn delete_unprotected_rows(connection: &Connection) -> Result<()> {
                  WHERE ba.audit_run_id=build_audits.run_id
           );
 
+         DROP TABLE IF EXISTS temp._gc_deleted_scans;
+         CREATE TEMP TABLE _gc_deleted_scans (
+             id TEXT PRIMARY KEY
+         );
+         INSERT INTO temp._gc_deleted_scans(id)
+         SELECT id FROM scans
+          WHERE id NOT IN (SELECT id FROM temp._gc_protected_scans);
+
          DELETE FROM edges
-          WHERE scan_id NOT IN (SELECT id FROM temp._gc_protected_scans);
+          WHERE scan_id IN (SELECT id FROM temp._gc_deleted_scans);
 
          DELETE FROM sites
-          WHERE scan_id NOT IN (SELECT id FROM temp._gc_protected_scans);
+          WHERE scan_id IN (SELECT id FROM temp._gc_deleted_scans);
 
          DELETE FROM scans
-          WHERE id NOT IN (SELECT id FROM temp._gc_protected_scans);",
+          WHERE id IN (SELECT id FROM temp._gc_deleted_scans);",
     )?;
     Ok(())
 }
@@ -780,6 +790,7 @@ pub fn inspect_store_metadata_read_only(path: &Path) -> Result<StoreMetadataInsp
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("failed to open SQLite store read-only {}", path.display()))?;
+    configure_read_only_connection(&connection)?;
 
     let schema_version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1577,6 +1588,39 @@ mod tests {
         assert!(store.completed_snapshot(&f1)?.is_none());
         assert!(store.completed_snapshot(&f2)?.is_some());
         assert!(store.verify_snapshot_integrity(&n1)?.valid);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_unprotected_rows_uses_deleted_scans_index_seek_on_edges_and_sites() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.connection.execute_batch(
+            "CREATE TEMP TABLE _gc_deleted_scans (id TEXT PRIMARY KEY);
+             INSERT INTO temp._gc_deleted_scans(id) VALUES ('scan-1');",
+        )?;
+        for table in ["edges", "sites"] {
+            let plan = store
+                .connection
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN
+                     DELETE FROM {table}
+                      WHERE scan_id IN (SELECT id FROM temp._gc_deleted_scans)"
+                ))?
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                plan.iter().any(|step| {
+                    step.contains(&format!("SEARCH {table} USING ")) && step.contains("(scan_id=?)")
+                }),
+                "{table} GC delete must seek via scan_id index: {plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|step| step.contains(&format!("SCAN {table}"))),
+                "{table} GC delete must not full-scan {table}: {plan:?}"
+            );
+        }
         Ok(())
     }
 }

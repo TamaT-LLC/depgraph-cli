@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 )
 
@@ -88,5 +90,50 @@ func TestEmitIsByteDeterministic(t *testing.T) {
 	}
 	if !bytes.Equal(first.Bytes(), second.Bytes()) {
 		t.Fatal("NDJSON output is not byte deterministic")
+	}
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (f failingWriter) Write([]byte) (int, error) {
+	return 0, f.err
+}
+
+func TestEmitPropagatesFlushError(t *testing.T) {
+	wantErr := errors.New("broken pipe")
+	err := EmitFailure(failingWriter{err: wantErr}, "scan-fail", "/repo", errors.New("boom"))
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("EmitFailure error = %v, want %v", err, wantErr)
+	}
+}
+
+func TestEmitPreservesUnescapedHTMLAndExactFields(t *testing.T) {
+	result := Result{
+		Root:    "/repo/<a&b>",
+		Profile: Profile{ID: "p1", Features: []string{}, Environment: map[string]string{}, Properties: map[string]string{}},
+		Files: []FileCompletion{
+			{Path: "a.go", DiscoveredSites: 1, EmittedSites: 1},
+			{Path: "b.go", Skipped: true, Reason: "parse_error"},
+		},
+		Coverage: Coverage{Completeness: []string{}, Reasons: []string{}},
+	}
+	var out bytes.Buffer
+	if err := Emit(&out, "scan-1", result); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("lines = %d, want 6", len(lines))
+	}
+	if !strings.Contains(lines[0], `"/repo/<a&b>"`) {
+		t.Fatalf("HTML chars were escaped: %s", lines[0])
+	}
+	if strings.Contains(lines[2], `"reason"`) {
+		t.Fatalf("empty reason was not omitted: %s", lines[2])
+	}
+	if !strings.Contains(lines[3], `"reason":"parse_error"`) {
+		t.Fatalf("non-empty reason missing: %s", lines[3])
 	}
 }

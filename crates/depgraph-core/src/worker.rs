@@ -1,11 +1,14 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     future::Future,
-    io::{Cursor, Write},
+    io::{BufWriter, Cursor, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -34,6 +37,7 @@ use crate::{
     BOUNDED_QUERY_RELEASE_SMOKE_FIXTURE_PATH, BOUNDED_QUERY_RELEASE_SMOKE_QUERY,
     RUST_SYSROOT_COMPONENT_NAME, RUST_SYSROOT_COMPONENT_ROOT, RUST_SYSROOT_COMPONENT_VERSION,
     RUST_SYSROOT_LICENSE_EXPRESSION, ReleaseCompatibilityHealth,
+    cache::{RuntimeVersionCache, ToolFingerprintMemo},
     cancellation::CancellationToken,
     config::{ProfileConfig, ScanConfig},
     repository_inventory::{build_repository_file_inventory, write_repository_inventory_file},
@@ -299,13 +303,15 @@ fn select_worker_failure_kind(kinds: &[WorkerFailureKind]) -> Option<WorkerFailu
 }
 
 pub fn detect_adapters(root: &Path, _follow_symlinks: bool) -> Result<Vec<AdapterKind>> {
+    let inventory = build_repository_file_inventory(root)?;
+    Ok(detect_adapters_from_paths(&inventory.paths))
+}
+
+pub(crate) fn detect_adapters_from_paths(paths: &[String]) -> Vec<AdapterKind> {
     let mut detected = BTreeSet::new();
-    for relative in build_repository_file_inventory(root)?.paths {
-        match Path::new(&relative)
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or_default()
-        {
+    for relative in paths {
+        let name = relative.rsplit('/').next().unwrap_or(relative.as_str());
+        match name {
             "Cargo.toml" => {
                 detected.insert(AdapterKind::Rust);
             }
@@ -318,7 +324,7 @@ pub fn detect_adapters(root: &Path, _follow_symlinks: bool) -> Result<Vec<Adapte
             _ => {}
         }
     }
-    Ok(detected.into_iter().collect())
+    detected.into_iter().collect()
 }
 
 /// Set once by a packaged release executable before it locates any worker.
@@ -344,6 +350,84 @@ pub fn locate_worker(adapter: AdapterKind) -> Result<WorkerSpec> {
     locate_worker_for_executable(adapter, &executable)
 }
 
+/// Resolves all requested workers in one preflight pass, verifying a packaged
+/// release bundle at most once even when multiple adapters are active.
+pub(crate) fn locate_workers(
+    adapters: impl IntoIterator<Item = AdapterKind>,
+) -> Vec<(AdapterKind, Result<WorkerSpec>)> {
+    let adapters = adapters.into_iter().collect::<Vec<_>>();
+    if adapters.is_empty() {
+        return Vec::new();
+    }
+    let executable = match canonical_current_executable() {
+        Ok(executable) => executable,
+        Err(error) => {
+            let detail = format!("{error:#}");
+            return adapters
+                .into_iter()
+                .map(|adapter| (adapter, Err(anyhow::anyhow!("{detail}"))))
+                .collect();
+        }
+    };
+    locate_workers_for_executable_with_policy(&adapters, &executable, release_manifest_required())
+}
+
+fn locate_workers_for_executable_with_policy(
+    adapters: &[AdapterKind],
+    executable: &Path,
+    release_manifest_required: bool,
+) -> Vec<(AdapterKind, Result<WorkerSpec>)> {
+    let executable_dir = executable.parent().unwrap_or(Path::new("."));
+    if let Some(manifest_path) = release_manifest_path(executable_dir) {
+        return match locate_verified_bundled_workers_for_executable(
+            &manifest_path,
+            Some(executable),
+        )
+        .context("security policy violation: bundled release verification failed")
+        {
+            Ok(mut bundled) => adapters
+                .iter()
+                .copied()
+                .map(|adapter| {
+                    let result = bundled.remove(&adapter).with_context(|| {
+                        format!(
+                            "security policy violation: release manifest has no {} worker",
+                            adapter.name()
+                        )
+                    });
+                    (adapter, result)
+                })
+                .collect(),
+            Err(error) => {
+                let detail = format!("{error:#}");
+                adapters
+                    .iter()
+                    .copied()
+                    .map(|adapter| (adapter, Err(anyhow::anyhow!("{detail}"))))
+                    .collect()
+            }
+        };
+    }
+    if let Err(error) = deny_missing_release_manifest(release_manifest_required, executable_dir) {
+        let detail = format!("{error:#}");
+        return adapters
+            .iter()
+            .copied()
+            .map(|adapter| (adapter, Err(anyhow::anyhow!("{detail}"))))
+            .collect();
+    }
+    adapters
+        .iter()
+        .copied()
+        .map(|adapter| {
+            (
+                adapter,
+                locate_dev_worker_for_executable(adapter, executable_dir),
+            )
+        })
+        .collect()
+}
+
 fn locate_worker_for_executable(adapter: AdapterKind, executable: &Path) -> Result<WorkerSpec> {
     locate_worker_for_executable_with_policy(adapter, executable, release_manifest_required())
 }
@@ -363,7 +447,13 @@ fn locate_worker_for_executable_with_policy(
         .context("security policy violation: bundled release verification failed");
     }
     deny_missing_release_manifest(release_manifest_required, executable_dir)?;
+    locate_dev_worker_for_executable(adapter, executable_dir)
+}
 
+fn locate_dev_worker_for_executable(
+    adapter: AdapterKind,
+    executable_dir: &Path,
+) -> Result<WorkerSpec> {
     // Overrides are a development/test affordance. Packaged installations
     // always have a release manifest and therefore take the verified branch
     // above before consulting process environment.
@@ -624,6 +714,20 @@ fn locate_verified_bundled_worker_for_executable(
     manifest_path: &Path,
     expected_executable: Option<&Path>,
 ) -> Result<WorkerSpec> {
+    let mut workers =
+        locate_verified_bundled_workers_for_executable(manifest_path, expected_executable)?;
+    workers.remove(&adapter).with_context(|| {
+        format!(
+            "security policy violation: release manifest has no {} worker",
+            adapter.name()
+        )
+    })
+}
+
+fn locate_verified_bundled_workers_for_executable(
+    manifest_path: &Path,
+    expected_executable: Option<&Path>,
+) -> Result<BTreeMap<AdapterKind, WorkerSpec>> {
     let release_root = verified_release_root(manifest_path)?;
     let raw = std::fs::read_to_string(manifest_path).with_context(|| {
         format!(
@@ -930,26 +1034,29 @@ fn locate_verified_bundled_worker_for_executable(
     }
     verify_rust_worker_manifest(workers["rust"].0)?;
 
-    let (entry, artifact) = workers.get(adapter.name()).with_context(|| {
-        format!(
-            "security policy violation: release manifest has no {} worker",
-            adapter.name()
-        )
-    })?;
-    let runtime_requirement =
-        (adapter == AdapterKind::Web).then(|| WEB_RUNTIME_REQUIREMENT.to_owned());
-    let mut spec = worker_spec_from_path(adapter, artifact.clone(), runtime_requirement);
-    spec.expected_version = Some(entry.version.clone());
-    spec.release_attested = matches!(adapter, AdapterKind::Rust | AdapterKind::Web);
-    if adapter == AdapterKind::Rust {
-        spec.attested_rust_sysroot = Some(
-            release_root
-                .join(&rust_sysroot.root)
-                .canonicalize()
-                .context("security policy violation: Rust sysroot component disappeared")?,
-        );
+    let attested_rust_sysroot = release_root
+        .join(&rust_sysroot.root)
+        .canonicalize()
+        .context("security policy violation: Rust sysroot component disappeared")?;
+    let mut verified_specs = BTreeMap::new();
+    for adapter in [AdapterKind::Rust, AdapterKind::Go, AdapterKind::Web] {
+        let (entry, artifact) = workers.get(adapter.name()).with_context(|| {
+            format!(
+                "security policy violation: release manifest has no {} worker",
+                adapter.name()
+            )
+        })?;
+        let runtime_requirement =
+            (adapter == AdapterKind::Web).then(|| WEB_RUNTIME_REQUIREMENT.to_owned());
+        let mut spec = worker_spec_from_path(adapter, artifact.clone(), runtime_requirement);
+        spec.expected_version = Some(entry.version.clone());
+        spec.release_attested = matches!(adapter, AdapterKind::Rust | AdapterKind::Web);
+        if adapter == AdapterKind::Rust {
+            spec.attested_rust_sysroot = Some(attested_rust_sysroot.clone());
+        }
+        verified_specs.insert(adapter, spec);
     }
-    Ok(spec)
+    Ok(verified_specs)
 }
 
 fn verified_release_root(manifest_path: &Path) -> Result<PathBuf> {
@@ -1136,6 +1243,7 @@ fn probe_node_version_blocking(node: &Path, root: &Path) -> Result<String> {
         .spawn()
         .with_context(|| format!("failed to start {}", node.display()))?;
     let started = std::time::Instant::now();
+    let mut poll_ms = 1_u64;
     let status = loop {
         if let Some(status) = child
             .try_wait()
@@ -1143,12 +1251,19 @@ fn probe_node_version_blocking(node: &Path, root: &Path) -> Result<String> {
         {
             break status;
         }
-        if started.elapsed() > PROBE_TIMEOUT {
+        let elapsed = started.elapsed();
+        if elapsed > PROBE_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
             bail!("node --version timed out after 5 seconds");
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let sleep_for = Duration::from_millis(poll_ms).min(PROBE_TIMEOUT.saturating_sub(elapsed));
+        std::thread::sleep(sleep_for);
+        poll_ms = match poll_ms {
+            1 => 2,
+            2 => 5,
+            _ => 10,
+        };
     };
     let mut stdout = Vec::new();
     if let Some(mut pipe) = child.stdout.take() {
@@ -1346,9 +1461,21 @@ fn verify_bundled_artifact(
     if !artifact.is_file() {
         bail!("security policy violation: bundled {description} is not a regular file");
     }
-    let actual = hex::encode(Sha256::digest(std::fs::read(&artifact).with_context(
-        || format!("security policy violation: failed to read bundled {description}"),
-    )?));
+    let mut file = std::fs::File::open(&artifact).with_context(|| {
+        format!("security policy violation: failed to read bundled {description}")
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).with_context(|| {
+            format!("security policy violation: failed to read bundled {description}")
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let actual = hex::encode(hasher.finalize());
     if actual != entry.sha256 {
         bail!("security policy violation: bundled {description} checksum mismatch");
     }
@@ -1411,15 +1538,17 @@ fn runtime_tree_digest(root: &Path) -> Result<String> {
     }
     let mut digest = Sha256::new();
     digest.update(b"depgraph-runtime-tree-v2\0");
+    let mut content = Vec::new();
     for (relative, is_file, path) in entries {
         digest.update([if is_file { b'f' } else { b'd' }]);
         let relative = relative.as_bytes();
         digest.update((relative.len() as u64).to_be_bytes());
         digest.update(relative);
         if is_file {
-            let content = std::fs::read(&path)?;
+            content.clear();
+            std::fs::File::open(&path)?.read_to_end(&mut content)?;
             digest.update((content.len() as u64).to_be_bytes());
-            digest.update(content);
+            digest.update(&content);
         } else {
             digest.update(0_u64.to_be_bytes());
         }
@@ -1709,6 +1838,8 @@ pub(crate) struct WorkerUnitInput {
     /// Scan-scoped Go build cache shared by the package-scoped units of one
     /// scan.  The Go worker admits it only when it lies outside the scan root.
     pub build_cache: Option<PathBuf>,
+    /// Scan-scoped cache of verified runtime `--version` probes (e.g. `node --version`).
+    pub runtime_versions: Option<Arc<RuntimeVersionCache>>,
 }
 
 pub(crate) async fn execute_worker_unit(spec: WorkerSpec, input: WorkerUnitInput) -> WorkerOutput {
@@ -1723,6 +1854,7 @@ pub(crate) async fn execute_worker_unit(spec: WorkerSpec, input: WorkerUnitInput
             delta_request: None,
             inventory: Some(&input.inventory),
             build_cache: input.build_cache.as_deref(),
+            runtime_versions: input.runtime_versions.as_deref(),
         },
         async move {
             input.cancellation.cancelled().await;
@@ -1854,6 +1986,7 @@ where
             delta_request,
             inventory: None,
             build_cache: None,
+            runtime_versions: None,
         },
         cancellation,
     )
@@ -1864,6 +1997,7 @@ struct WorkerRequestFiles<'a> {
     delta_request: Option<&'a WorkerDeltaRequest>,
     inventory: Option<&'a Path>,
     build_cache: Option<&'a Path>,
+    runtime_versions: Option<&'a RuntimeVersionCache>,
 }
 
 async fn execute_worker_inner_with_request<F>(
@@ -1882,19 +2016,33 @@ where
     let program = resolve_worker_program(spec, root)?;
     tokio::pin!(cancellation);
     if let Some(requirement) = &spec.runtime_requirement {
-        let output = run_probe_with_signal(
-            &program,
-            &[OsString::from("--version")],
-            root,
-            cancellation.as_mut(),
-        )
-        .await?;
-        if !output.status.success() {
-            bail!("Node.js runtime version check failed");
+        let program_path = Path::new(&program);
+        if let Some(cached) = input
+            .runtime_versions
+            .and_then(|cache| cache.get(program_path))
+        {
+            verify_node_version(requirement, &cached)?;
+        } else {
+            let before = input
+                .runtime_versions
+                .and_then(|cache| cache.trusted_stamp(program_path));
+            let output = run_probe_with_signal(
+                &program,
+                &[OsString::from("--version")],
+                root,
+                cancellation.as_mut(),
+            )
+            .await?;
+            if !output.status.success() {
+                bail!("Node.js runtime version check failed");
+            }
+            let version = String::from_utf8(output.stdout)
+                .context("Node.js runtime returned a non-UTF-8 version")?;
+            verify_node_version(requirement, &version)?;
+            if let Some(cache) = input.runtime_versions {
+                cache.remember_if_unchanged(program_path, before, &version);
+            }
         }
-        let version = String::from_utf8(output.stdout)
-            .context("Node.js runtime returned a non-UTF-8 version")?;
-        verify_node_version(requirement, &version)?;
     }
 
     let neutral_cwd = neutral_working_directory(root)?;
@@ -1933,11 +2081,14 @@ where
         if request_parent.starts_with(&canonical_root) {
             bail!("security policy violation: worker delta request file is inside the scan root");
         }
-        serde_json::to_writer(file.as_file_mut(), request)
-            .context("failed to serialize worker delta request")?;
-        file.as_file_mut()
-            .flush()
-            .context("failed to flush worker delta request")?;
+        {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            serde_json::to_writer(&mut writer, request)
+                .context("failed to serialize worker delta request")?;
+            writer
+                .flush()
+                .context("failed to flush worker delta request")?;
+        }
         delta_request_file = Some(file);
     }
     let mut command = Command::new(&program);
@@ -2742,21 +2893,45 @@ pub(crate) async fn probe_worker_version_with_cancellation(
     root: &Path,
     cancellation: &CancellationToken,
 ) -> Result<String> {
+    probe_worker_version_with_cancellation_and_memo(spec, root, cancellation, None).await
+}
+
+pub(crate) async fn probe_worker_version_with_cancellation_and_memo(
+    spec: &WorkerSpec,
+    root: &Path,
+    cancellation: &CancellationToken,
+    memo: Option<&ToolFingerprintMemo>,
+) -> Result<String> {
     let program = resolve_worker_program(spec, root)?;
     if let Some(requirement) = &spec.runtime_requirement {
-        let node = run_probe_with_cancellation(
-            &program,
-            &[OsString::from("--version")],
-            root,
-            cancellation,
-        )
-        .await?;
-        if !node.status.success() {
-            bail!("Node.js runtime version check failed");
+        let runtime_versions = memo.map(ToolFingerprintMemo::runtime_version_cache);
+        let program_path = Path::new(&program);
+        if let Some(cached) = runtime_versions
+            .as_deref()
+            .and_then(|cache| cache.get(program_path))
+        {
+            verify_node_version(requirement, &cached)?;
+        } else {
+            let before = runtime_versions
+                .as_deref()
+                .and_then(|cache| cache.trusted_stamp(program_path));
+            let node = run_probe_with_cancellation(
+                &program,
+                &[OsString::from("--version")],
+                root,
+                cancellation,
+            )
+            .await?;
+            if !node.status.success() {
+                bail!("Node.js runtime version check failed");
+            }
+            let version = String::from_utf8(node.stdout)
+                .context("Node.js runtime returned a non-UTF-8 version")?;
+            verify_node_version(requirement, &version)?;
+            if let Some(cache) = runtime_versions.as_deref() {
+                cache.remember_if_unchanged(program_path, before, &version);
+            }
         }
-        let version = String::from_utf8(node.stdout)
-            .context("Node.js runtime returned a non-UTF-8 version")?;
-        verify_node_version(requirement, &version)?;
     }
     let mut arguments = spec.leading_args.clone();
     arguments.push(OsString::from("--version"));
@@ -2855,6 +3030,147 @@ pub(crate) fn replay_analysis_checkpoint(
         security_violation: false,
         peak_memory_bytes: None,
     })
+}
+
+/// Rebind and validate a verified checkpoint directly from its compact JSON
+/// payload without materializing `Vec<Value>` or re-serializing NDJSON.
+pub(crate) fn replay_analysis_checkpoint_raw(
+    raw: crate::analysis_checkpoint::RawCheckpointEvents,
+    spec: &WorkerSpec,
+    root: &Path,
+    scan_id: &str,
+    config: &ScanConfig,
+) -> Result<WorkerOutput> {
+    match raw {
+        crate::analysis_checkpoint::RawCheckpointEvents::Values(events) => {
+            replay_analysis_checkpoint(events, spec, root, scan_id, config)
+        }
+        raw @ crate::analysis_checkpoint::RawCheckpointEvents::RawArray { .. } => {
+            let line_limit = config.max_protocol_line_bytes.min(MAX_EVENT_LINE_BYTES);
+            let new_scan_id_len = json_string_byte_len(scan_id)?;
+            let mut total_bytes = 0_usize;
+            let mut budget_exceeded = false;
+            let elements = raw
+                .raw_elements()
+                .context("analysis checkpoint raw events array is malformed")?;
+            let decoded = elements.enumerate().map_while(|(index, item)| {
+                let line_number = index + 1;
+                let elem = match item {
+                    Ok(elem) => elem,
+                    Err(error) => {
+                        return Some((
+                            line_number,
+                            DecodedProtocolLine::Malformed(error.to_string()),
+                        ));
+                    }
+                };
+                let mut event: ProtocolEvent = match serde_json::from_slice(elem) {
+                    Ok(event) => event,
+                    Err(error) => {
+                        return Some((
+                            line_number,
+                            DecodedProtocolLine::Malformed(error.to_string()),
+                        ));
+                    }
+                };
+                let old_scan_id_len = match json_string_byte_len(&event.common().scan_id) {
+                    Ok(len) => len,
+                    Err(error) => {
+                        return Some((
+                            line_number,
+                            DecodedProtocolLine::Malformed(error.to_string()),
+                        ));
+                    }
+                };
+                set_protocol_event_scan_id(&mut event, scan_id);
+                let rebound_len = elem
+                    .len()
+                    .saturating_add(new_scan_id_len)
+                    .saturating_sub(old_scan_id_len);
+                total_bytes = total_bytes.saturating_add(rebound_len).saturating_add(1);
+                if total_bytes > config.max_protocol_bytes {
+                    budget_exceeded = true;
+                    return None;
+                }
+                if rebound_len > line_limit {
+                    return Some((line_number, DecodedProtocolLine::LineTooLong));
+                }
+                Some((line_number, DecodedProtocolLine::Event(event)))
+            });
+            let parsed = validate_parsed_protocol_events(
+                decoded,
+                scan_id,
+                spec.adapter.name(),
+                root,
+                line_limit,
+                spec.expected_version.as_deref(),
+                Some(spec.release_attested),
+                config.max_protocol_bytes,
+            );
+            if budget_exceeded {
+                bail!("analysis checkpoint exceeds the worker output budget");
+            }
+            if let Some(error) = parsed.error {
+                bail!("analysis checkpoint validation failed: {error}");
+            }
+            let mut exact_total = 0_usize;
+            for encoded in parsed.events.as_encoded() {
+                let len = encoded.as_json().len();
+                if len > line_limit {
+                    bail!(
+                        "analysis checkpoint validation failed: protocol line exceeds {line_limit} bytes"
+                    );
+                }
+                exact_total = exact_total.saturating_add(len).saturating_add(1);
+                if exact_total > config.max_protocol_bytes {
+                    bail!("analysis checkpoint exceeds the worker output budget");
+                }
+            }
+            Ok(WorkerOutput {
+                adapter: spec.adapter,
+                events: parsed.events,
+                stderr: String::new(),
+                stderr_truncated: false,
+                error: None,
+                failure_kind: None,
+                security_violation: false,
+                peak_memory_bytes: None,
+            })
+        }
+    }
+}
+
+fn json_string_byte_len(value: &str) -> Result<usize> {
+    if value
+        .bytes()
+        .all(|byte| byte >= 0x20 && byte != b'"' && byte != b'\\')
+    {
+        return Ok(value.len() + 2);
+    }
+    Ok(serde_json::to_string(value)?.len())
+}
+
+fn set_protocol_event_scan_id(event: &mut ProtocolEvent, scan_id: &str) {
+    let common = match event {
+        ProtocolEvent::ScanStarted(inner) => &mut inner.common,
+        ProtocolEvent::ProfileDeclared(inner) => &mut inner.common,
+        ProtocolEvent::NodeUpsert(inner) => &mut inner.common,
+        ProtocolEvent::EdgeUpsert(inner) => &mut inner.common,
+        ProtocolEvent::DependencySite(inner) => &mut inner.common,
+        ProtocolEvent::Diagnostic(inner) => &mut inner.common,
+        ProtocolEvent::FileCompleted(inner) => &mut inner.common,
+        ProtocolEvent::ProfileCompleted(inner) => &mut inner.common,
+        ProtocolEvent::ScanCompleted(inner) => &mut inner.common,
+    };
+    common.scan_id.clear();
+    common.scan_id.push_str(scan_id);
+}
+
+#[allow(clippy::large_enum_variant)]
+enum DecodedProtocolLine {
+    Event(ProtocolEvent),
+    LineTooLong,
+    Malformed(String),
 }
 
 #[derive(Debug)]
@@ -2999,9 +3315,55 @@ fn parse_events_with_expansion_limit(
     release_attested: Option<bool>,
     expansion_limit: usize,
 ) -> ParsedProtocol {
+    let line_limit = configured_line_limit.min(MAX_EVENT_LINE_BYTES);
+    let lines =
+        stdout
+            .split(|byte| *byte == b'\n')
+            .enumerate()
+            .filter_map(|(line_index, mut line)| {
+                if line.last() == Some(&b'\r') {
+                    line = &line[..line.len() - 1];
+                }
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    return None;
+                }
+                let line_number = line_index + 1;
+                if line.len() > line_limit {
+                    return Some((line_number, DecodedProtocolLine::LineTooLong));
+                }
+                match serde_json::from_slice(line) {
+                    Ok(event) => Some((line_number, DecodedProtocolLine::Event(event))),
+                    Err(error) => Some((
+                        line_number,
+                        DecodedProtocolLine::Malformed(error.to_string()),
+                    )),
+                }
+            });
+    validate_parsed_protocol_events(
+        lines,
+        expected_scan_id,
+        expected_adapter,
+        root,
+        line_limit,
+        expected_adapter_version,
+        release_attested,
+        expansion_limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_parsed_protocol_events(
+    lines: impl Iterator<Item = (usize, DecodedProtocolLine)>,
+    expected_scan_id: &str,
+    expected_adapter: &str,
+    root: &Path,
+    line_limit: usize,
+    expected_adapter_version: Option<&str>,
+    release_attested: Option<bool>,
+    expansion_limit: usize,
+) -> ParsedProtocol {
     let mut compact_evidence = requests_compact_evidence(expected_adapter)
         .then(|| CompactEvidenceDecoder::with_expansion_limit(expansion_limit));
-    let line_limit = configured_line_limit.min(MAX_EVENT_LINE_BYTES);
     let mut parse_error = None;
     let mut failure_kind = None;
     let mut security_violation = false;
@@ -3030,32 +3392,23 @@ fn parse_events_with_expansion_limit(
     let mut web_discarded_site_ids = BTreeSet::new();
     let mut saw_web_framework_semantic_delta = false;
     let mut web_framework_failure = false;
-    for (line_index, mut line) in stdout.split(|byte| *byte == b'\n').enumerate() {
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        if line.len() > line_limit {
-            parse_error = Some(format!(
-                "protocol line {} exceeds {line_limit} bytes",
-                line_index + 1
-            ));
-            failure_kind = Some(WorkerFailureKind::OutputLimit);
-            break;
-        }
-        let mut event: ProtocolEvent = match serde_json::from_slice(line) {
-            Ok(event) => event,
-            Err(error) => {
+    for (line_number, decoded) in lines {
+        let mut event = match decoded {
+            DecodedProtocolLine::Event(event) => event,
+            DecodedProtocolLine::LineTooLong => {
                 parse_error = Some(format!(
-                    "malformed NDJSON at line {}: {error}",
-                    line_index + 1
+                    "protocol line {line_number} exceeds {line_limit} bytes",
                 ));
+                failure_kind = Some(WorkerFailureKind::OutputLimit);
+                break;
+            }
+            DecodedProtocolLine::Malformed(error) => {
+                parse_error = Some(format!("malformed NDJSON at line {line_number}: {error}"));
                 failure_kind = Some(WorkerFailureKind::MalformedProtocol);
                 break;
             }
         };
+        let line_index = line_number - 1;
         // Expand the compact evidence encoding the core asked the Rust worker
         // for before any check reads the event, so every later check and the
         // store see the ordinary protocol 1.0 event (#578).

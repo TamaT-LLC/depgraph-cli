@@ -20,6 +20,8 @@ use super::{
 use crate::health::contract::CollectionDigestBuilder;
 
 const MERGE_FAN_IN: usize = 16;
+// Buffer small finding ID sets in memory before spilling sorted runs to disk.
+const IN_MEMORY_ID_LIMIT: usize = 16_384;
 // Finding IDs are already limited to 160 bytes by the service contract.
 // This also bounds a JSON-escaped ID and its selection bit when read back.
 const MAX_ID_ROW_BYTES: usize = 1024;
@@ -51,10 +53,7 @@ impl<'a> FindingCollector<'a> {
     pub(super) fn new(selection: FindingSelection<'a>) -> DepgraphServiceResult<Self> {
         Ok(Self {
             selection,
-            ids: IdRuns {
-                directory: TempDir::new().map_err(store_error)?,
-                runs: Vec::new(),
-            },
+            ids: IdRuns::new(IN_MEMORY_ID_LIMIT),
             regular: BTreeMap::new(),
             partial: BTreeMap::new(),
             counts_by_kind: BTreeMap::new(),
@@ -220,28 +219,41 @@ struct IdRun {
     count: u64,
 }
 struct IdRuns {
-    directory: TempDir,
+    in_memory_limit: usize,
+    in_memory: Vec<IdRow>,
+    directory: Option<TempDir>,
     runs: Vec<IdRun>,
 }
 
 pub(super) struct SortedFindingIds {
-    _directory: TempDir,
+    _directory: Option<TempDir>,
+    in_memory: Vec<IdRow>,
     run: Option<IdRun>,
 }
 
 impl IdRuns {
-    fn add(&mut self, mut ids: Vec<IdRow>) -> DepgraphServiceResult<()> {
-        if ids.is_empty() {
-            return Ok(());
+    fn new(in_memory_limit: usize) -> Self {
+        Self {
+            in_memory_limit,
+            in_memory: Vec::new(),
+            directory: None,
+            runs: Vec::new(),
         }
-        ids.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        if ids.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return Err(DepgraphServiceError::Integrity);
+    }
+
+    fn ensure_directory(&mut self) -> DepgraphServiceResult<&TempDir> {
+        if self.directory.is_none() {
+            self.directory = Some(TempDir::new().map_err(store_error)?);
         }
-        let mut file = NamedTempFile::new_in(self.directory.path()).map_err(store_error)?;
+        Ok(self.directory.as_ref().expect("temp directory initialized"))
+    }
+
+    fn write_sorted_run(&mut self, ids: &[IdRow]) -> DepgraphServiceResult<()> {
+        let dir_path = self.ensure_directory()?.path().to_owned();
+        let mut file = NamedTempFile::new_in(&dir_path).map_err(store_error)?;
         {
             let mut writer = BufWriter::new(file.as_file_mut());
-            for row in &ids {
+            for row in ids {
                 write_row(&mut writer, row)?;
             }
             writer.flush().map_err(store_error)?;
@@ -253,10 +265,48 @@ impl IdRuns {
         Ok(())
     }
 
+    fn add(&mut self, mut ids: Vec<IdRow>) -> DepgraphServiceResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        if ids.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(DepgraphServiceError::Integrity);
+        }
+        if self.runs.is_empty()
+            && self.in_memory.len().saturating_add(ids.len()) <= self.in_memory_limit
+        {
+            if self.in_memory.is_empty() {
+                self.in_memory = ids;
+            } else {
+                self.in_memory.extend(ids);
+                self.in_memory
+                    .sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                if self.in_memory.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                    return Err(DepgraphServiceError::Integrity);
+                }
+            }
+            return Ok(());
+        }
+        if !self.in_memory.is_empty() {
+            let buffered = std::mem::take(&mut self.in_memory);
+            self.write_sorted_run(&buffered)?;
+        }
+        self.write_sorted_run(&ids)
+    }
+
     fn finish(
         mut self,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<SortedFindingIds> {
+        if self.runs.is_empty() {
+            check_cancelled(cancellation)?;
+            return Ok(SortedFindingIds {
+                _directory: self.directory,
+                in_memory: self.in_memory,
+                run: None,
+            });
+        }
         while self.runs.len() > 1 {
             let mut previous = std::mem::take(&mut self.runs).into_iter();
             loop {
@@ -270,6 +320,7 @@ impl IdRuns {
         check_cancelled(cancellation)?;
         Ok(SortedFindingIds {
             run: self.runs.pop(),
+            in_memory: Vec::new(),
             _directory: self.directory,
         })
     }
@@ -297,7 +348,11 @@ impl IdRuns {
             }
             heads.push(row);
         }
-        let mut file = NamedTempFile::new_in(self.directory.path()).map_err(store_error)?;
+        let directory = self
+            .directory
+            .as_ref()
+            .ok_or(DepgraphServiceError::Integrity)?;
+        let mut file = NamedTempFile::new_in(directory.path()).map_err(store_error)?;
         let mut count = 0;
         {
             let mut writer = BufWriter::new(file.as_file_mut());
@@ -353,6 +408,18 @@ impl SortedFindingIds {
             if count != run.count {
                 return Err(DepgraphServiceError::Integrity);
             }
+        } else {
+            let mut last: Option<&str> = None;
+            for (id, selected) in &self.in_memory {
+                check_cancelled(cancellation)?;
+                if last.is_some_and(|last| last >= id.as_str()) {
+                    return Err(DepgraphServiceError::Integrity);
+                }
+                if *selected {
+                    digest.push(id);
+                }
+                last = Some(id.as_str());
+            }
         }
         check_cancelled(cancellation)?;
         Ok(digest.finish())
@@ -400,7 +467,9 @@ mod tests {
 
     fn runs() -> IdRuns {
         IdRuns {
-            directory: TempDir::new().unwrap(),
+            in_memory_limit: 0,
+            in_memory: Vec::new(),
+            directory: Some(TempDir::new().unwrap()),
             runs: Vec::new(),
         }
     }
@@ -512,7 +581,7 @@ mod tests {
             }
             spool.add(vec![(id, include)]).unwrap();
         }
-        let directory = spool.directory.path().to_owned();
+        let directory = spool.directory.as_ref().unwrap().path().to_owned();
         let sorted = spool.finish(&token).unwrap();
         assert_eq!(
             sorted.digest(&identity(), &token).unwrap(),
@@ -532,7 +601,7 @@ mod tests {
                 .unwrap();
         }
         spool.add(vec![("finding:00000".into(), false)]).unwrap();
-        let directory = spool.directory.path().to_owned();
+        let directory = spool.directory.as_ref().unwrap().path().to_owned();
         assert!(matches!(
             spool.finish(&CancellationToken::new()),
             Err(DepgraphServiceError::Integrity)
@@ -549,7 +618,7 @@ mod tests {
         let mut spool = runs();
         spool.add(vec![("a".into(), true)]).unwrap();
         spool.add(vec![("b".into(), true)]).unwrap();
-        let directory = spool.directory.path().to_owned();
+        let directory = spool.directory.as_ref().unwrap().path().to_owned();
         let token = CancellationToken::new();
         token.cancel();
         assert!(matches!(
@@ -576,5 +645,49 @@ mod tests {
                 Err(DepgraphServiceError::Integrity)
             ));
         }
+    }
+
+    #[test]
+    fn small_id_runs_stay_in_memory_and_spill_transparently_above_limit() {
+        let token = CancellationToken::new();
+        let mut small = IdRuns::new(16);
+        small
+            .add(vec![
+                ("finding:02".into(), true),
+                ("finding:00".into(), false),
+            ])
+            .unwrap();
+        small.add(vec![("finding:01".into(), true)]).unwrap();
+        assert!(small.directory.is_none());
+        let sorted = small.finish(&token).unwrap();
+        assert!(sorted.run.is_none());
+        assert_eq!(
+            sorted.digest(&identity(), &token).unwrap(),
+            collection_digest(&identity(), &["finding:01".into(), "finding:02".into()])
+        );
+
+        let mut dup = IdRuns::new(16);
+        dup.add(vec![("finding:01".into(), true)]).unwrap();
+        assert!(matches!(
+            dup.add(vec![("finding:01".into(), false)]),
+            Err(DepgraphServiceError::Integrity)
+        ));
+
+        let mut spilled = IdRuns::new(2);
+        spilled
+            .add(vec![
+                ("finding:03".into(), true),
+                ("finding:01".into(), false),
+            ])
+            .unwrap();
+        assert!(spilled.directory.is_none());
+        spilled.add(vec![("finding:02".into(), true)]).unwrap();
+        assert!(spilled.directory.is_some());
+        let sorted = spilled.finish(&token).unwrap();
+        assert!(sorted.run.is_some());
+        assert_eq!(
+            sorted.digest(&identity(), &token).unwrap(),
+            collection_digest(&identity(), &["finding:02".into(), "finding:03".into()])
+        );
     }
 }

@@ -165,7 +165,27 @@ export interface TypeScriptRawModuleExport {
   definitionKeys: string[];
 }
 
-export interface QueryCounter { value: number; prior: number }
+export interface TypeCheckerQuerySession {
+  readonly verifyCorrelation: boolean;
+  readonly symbolByNode: WeakMap<Node, CompilerSymbol | undefined>;
+  readonly unknownSymbolById: Map<number, boolean>;
+  readonly validatedAliasBindings: WeakSet<Node>;
+}
+
+export interface QueryCounter {
+  value: number;
+  prior: number;
+  session?: TypeCheckerQuerySession;
+}
+
+export function createTypeCheckerQuerySession(verifyCorrelation: boolean): TypeCheckerQuerySession {
+  return {
+    verifyCorrelation,
+    symbolByNode: new WeakMap(),
+    unknownSymbolById: new Map(),
+    validatedAliasBindings: new WeakSet(),
+  };
+}
 
 export interface ResolutionModeDirective {
   mode: TypeScriptResolutionMode | null;
@@ -263,6 +283,43 @@ export function beginQuery(counter: QueryCounter): void {
   counter.value += 1;
 }
 
+const BINDING_PARENT_KINDS = new Set<SyntaxKind>([
+  SyntaxKind.ImportSpecifier,
+  SyntaxKind.ImportClause,
+  SyntaxKind.NamespaceImport,
+  SyntaxKind.ImportEqualsDeclaration,
+  SyntaxKind.ExportSpecifier,
+  SyntaxKind.NamespaceExport,
+]);
+
+export async function isUnknownSymbolCached(
+  checker: Checker,
+  symbol: CompilerSymbol,
+  counter: QueryCounter,
+): Promise<boolean> {
+  const cache = counter.session?.unknownSymbolById;
+  const cached = cache?.get(symbol.id);
+  if (cached !== undefined) return cached;
+  beginQuery(counter);
+  const unknown = await checker.isUnknownSymbol(symbol);
+  cache?.set(symbol.id, unknown);
+  return unknown;
+}
+
+async function fetchSymbolUnchecked(
+  checker: Checker,
+  node: Node,
+  counter: QueryCounter,
+  session: TypeCheckerQuerySession,
+): Promise<CompilerSymbol | undefined> {
+  if (session.symbolByNode.has(node)) return session.symbolByNode.get(node);
+  beginQuery(counter);
+  const raw = await checker.getSymbolAtLocation(node);
+  const resolved = raw !== undefined && await isUnknownSymbolCached(checker, raw, counter) ? undefined : raw;
+  session.symbolByNode.set(node, resolved);
+  return resolved;
+}
+
 export async function querySymbol(
   checker: Checker,
   node: Node,
@@ -270,35 +327,39 @@ export async function querySymbol(
   purpose: string,
   allowReferencedAliasBinding = false,
 ): Promise<CompilerSymbol | undefined> {
-  beginQuery(counter);
-  const batch = await checker.getSymbolAtLocation([node]);
-  if (!Array.isArray(batch) || batch.length !== 1) {
-    throw new DependencyContractError(`${purpose} symbol batch cardinality mismatch`);
-  }
-  beginQuery(counter);
-  const singleton = await checker.getSymbolAtLocation(node);
-  if (batch[0]?.id !== singleton?.id) {
-    throw new DependencyContractError(`${purpose} symbol response correlation mismatch`);
-  }
-  const symbol = batch[0];
-  if (symbol !== undefined) {
+  const session = counter.session;
+  let symbol: CompilerSymbol | undefined;
+  if (session !== undefined && !session.verifyCorrelation) {
+    symbol = await fetchSymbolUnchecked(checker, node, counter, session);
+  } else {
     beginQuery(counter);
-    if (await checker.isUnknownSymbol(symbol)) return undefined;
+    const batch = await checker.getSymbolAtLocation([node]);
+    if (!Array.isArray(batch) || batch.length !== 1) {
+      throw new DependencyContractError(`${purpose} symbol batch cardinality mismatch`);
+    }
+    beginQuery(counter);
+    const singleton = await checker.getSymbolAtLocation(node);
+    if (batch[0]?.id !== singleton?.id) {
+      throw new DependencyContractError(`${purpose} symbol response correlation mismatch`);
+    }
+    symbol = batch[0];
+    if (symbol !== undefined) {
+      beginQuery(counter);
+      if (await checker.isUnknownSymbol(symbol)) return undefined;
+    }
   }
   if (symbol !== undefined && node.kind === SyntaxKind.Identifier) {
     const requested = (node as Identifier).text;
     if (symbol.name !== requested) {
       throw new DependencyContractError(`${purpose} symbol name did not match its requested identifier`);
     }
-    const bindingParent = new Set([
-      SyntaxKind.ImportSpecifier,
-      SyntaxKind.ImportClause,
-      SyntaxKind.NamespaceImport,
-      SyntaxKind.ImportEqualsDeclaration,
-      SyntaxKind.ExportSpecifier,
-      SyntaxKind.NamespaceExport,
-    ]).has(node.parent.kind);
-    if ((symbol.flags & SymbolFlags.Alias) !== 0 && bindingParent && !allowReferencedAliasBinding) {
+    const bindingParent = BINDING_PARENT_KINDS.has(node.parent.kind);
+    if (
+      (symbol.flags & SymbolFlags.Alias) !== 0
+      && bindingParent
+      && !allowReferencedAliasBinding
+      && !session?.validatedAliasBindings.has(node)
+    ) {
       const source = node.getSourceFile();
       const { startOffset: start, endOffset: end } = nodeSpan(node, source);
       let declaredAtRequest = false;
@@ -313,6 +374,7 @@ export async function querySymbol(
       if (!declaredAtRequest) {
         throw new DependencyContractError(`${purpose} alias symbol did not declare its requested binding`);
       }
+      session?.validatedAliasBindings.add(node);
     }
   }
   return symbol;
@@ -341,45 +403,110 @@ function bindingNameMatches(node: Node | undefined, name: string): boolean {
   return matched;
 }
 
-function directScopeDeclarationMatches(node: Node, name: string, valueNamespaceOnly: boolean): boolean {
-  if (node.kind === SyntaxKind.ImportDeclaration) {
-    if (!valueNamespaceOnly) return false;
-    const clause = (node as ImportDeclaration).importClause;
-    if (clause === undefined || clause.phaseModifier === SyntaxKind.TypeKeyword) return false;
-    if (clause.name?.text === name) return true;
-    if (clause.namedBindings?.kind === SyntaxKind.NamespaceImport) {
-      return clause.namedBindings.name.text === name;
-    }
-    return clause.namedBindings?.kind === SyntaxKind.NamedImports
-      && clause.namedBindings.elements.some((element) => !element.isTypeOnly && element.name.text === name);
+const VALUE_SCOPE_DECLARATIONS = new Set<SyntaxKind>([
+  SyntaxKind.FunctionDeclaration,
+  SyntaxKind.ClassDeclaration,
+  SyntaxKind.EnumDeclaration,
+  SyntaxKind.ModuleDeclaration,
+]);
+
+const TYPE_ONLY_SCOPE_DECLARATIONS = new Set<SyntaxKind>([
+  SyntaxKind.InterfaceDeclaration,
+  SyntaxKind.TypeAliasDeclaration,
+]);
+
+interface ScopeDeclarations {
+  value: Set<string>;
+  anyNamespace: Set<string>;
+}
+
+const scopeDeclarationsCache = new WeakMap<Node, ScopeDeclarations>();
+
+function isBindingPatternKind(kind: SyntaxKind): boolean {
+  return kind === SyntaxKind.ObjectBindingPattern || kind === SyntaxKind.ArrayBindingPattern;
+}
+
+function collectBindingNames(node: Node | undefined, target: Set<string>, alsoTarget?: Set<string>): void {
+  if (node === undefined) return;
+  if (node.kind === SyntaxKind.Identifier) {
+    const text = (node as Identifier).text;
+    target.add(text);
+    alsoTarget?.add(text);
+    return;
   }
-  if (node.kind === SyntaxKind.ImportEqualsDeclaration) {
-    const declaration = node as ImportEqualsDeclaration;
-    return valueNamespaceOnly && !declaration.isTypeOnly && declaration.name.text === name;
+  if (!isBindingPatternKind(node.kind)) return;
+  node.forEachChild((child) => {
+    collectBindingNames(child, target, alsoTarget);
+    return undefined;
+  });
+}
+
+function addNamedImportValueNames(
+  elements: readonly { readonly isTypeOnly: boolean; readonly name: Identifier }[],
+  valueNames: Set<string>,
+): void {
+  for (const element of elements) {
+    if (!element.isTypeOnly) valueNames.add(element.name.text);
   }
-  if (node.kind === SyntaxKind.VariableStatement) {
-    const declarations = (node as Node & {
-      readonly declarationList: { readonly declarations: readonly { readonly name: Node }[] };
-    }).declarationList.declarations;
-    return declarations.some((declaration) => bindingNameMatches(declaration.name, name));
+}
+
+function recordNamedBindingScopeNames(
+  namedBindings: NonNullable<ImportDeclaration["importClause"]>["namedBindings"],
+  valueNames: Set<string>,
+): void {
+  if (namedBindings === undefined) return;
+  if (namedBindings.kind === SyntaxKind.NamespaceImport) valueNames.add(namedBindings.name.text);
+  else if (namedBindings.kind === SyntaxKind.NamedImports) addNamedImportValueNames(namedBindings.elements, valueNames);
+}
+
+function recordImportScopeNames(declaration: ImportDeclaration, valueNames: Set<string>): void {
+  const clause = declaration.importClause;
+  if (clause === undefined || clause.phaseModifier === SyntaxKind.TypeKeyword) return;
+  if (clause.name !== undefined) valueNames.add(clause.name.text);
+  recordNamedBindingScopeNames(clause.namedBindings, valueNames);
+}
+
+function recordImportEqualsScopeNames(declaration: ImportEqualsDeclaration, valueNames: Set<string>): void {
+  if (!declaration.isTypeOnly) valueNames.add(declaration.name.text);
+}
+
+function recordVariableScopeNames(node: Node, scope: ScopeDeclarations): void {
+  const declarations = (node as Node & {
+    readonly declarationList: { readonly declarations: readonly { readonly name: Node }[] };
+  }).declarationList.declarations;
+  for (const declaration of declarations) {
+    collectBindingNames(declaration.name, scope.value, scope.anyNamespace);
   }
-  const declarations = valueNamespaceOnly ? new Set([
-    SyntaxKind.FunctionDeclaration,
-    SyntaxKind.ClassDeclaration,
-    SyntaxKind.EnumDeclaration,
-    SyntaxKind.ModuleDeclaration,
-  ]) : new Set([
-    SyntaxKind.FunctionDeclaration,
-    SyntaxKind.ClassDeclaration,
-    SyntaxKind.InterfaceDeclaration,
-    SyntaxKind.TypeAliasDeclaration,
-    SyntaxKind.EnumDeclaration,
-    SyntaxKind.ModuleDeclaration,
-  ]);
-  if (declarations.has(node.kind)) {
-    return bindingNameMatches((node as Node & { readonly name?: Node }).name, name);
+}
+
+function recordNamedDeclarationScopeNames(child: Node, scope: ScopeDeclarations): void {
+  const name = (child as Node & { readonly name?: Node }).name;
+  if (VALUE_SCOPE_DECLARATIONS.has(child.kind)) collectBindingNames(name, scope.value, scope.anyNamespace);
+  else if (TYPE_ONLY_SCOPE_DECLARATIONS.has(child.kind)) collectBindingNames(name, scope.anyNamespace);
+}
+
+function recordDirectScopeDeclaration(child: Node, scope: ScopeDeclarations): void {
+  if (child.kind === SyntaxKind.ImportDeclaration) {
+    recordImportScopeNames(child as ImportDeclaration, scope.value);
+  } else if (child.kind === SyntaxKind.ImportEqualsDeclaration) {
+    recordImportEqualsScopeNames(child as ImportEqualsDeclaration, scope.value);
+  } else if (child.kind === SyntaxKind.VariableStatement) {
+    recordVariableScopeNames(child, scope);
+  } else {
+    recordNamedDeclarationScopeNames(child, scope);
   }
-  return false;
+}
+
+function scopeDeclarationsFor(container: Node): ScopeDeclarations {
+  const cached = scopeDeclarationsCache.get(container);
+  if (cached !== undefined) return cached;
+  const scope: ScopeDeclarations = { value: new Set(), anyNamespace: new Set() };
+  container.forEachChild((child) => {
+    recordDirectScopeDeclaration(child, scope);
+    return undefined;
+  });
+  scopeDeclarationsCache.set(container, scope);
+  return scope;
 }
 
 export function isLexicallyShadowedBinding(node: Node, name: string, valueNamespaceOnly = false): boolean {
@@ -402,12 +529,8 @@ export function isLexicallyShadowedBinding(node: Node, name: string, valueNamesp
       || current.kind === SyntaxKind.ModuleBlock
       || current.kind === SyntaxKind.SourceFile
     ) {
-      let matched = false;
-      current.forEachChild((child) => {
-        if (directScopeDeclarationMatches(child, name, valueNamespaceOnly)) matched = true;
-        return undefined;
-      });
-      if (matched) return true;
+      const scope = scopeDeclarationsFor(current);
+      if ((valueNamespaceOnly ? scope.value : scope.anyNamespace).has(name)) return true;
     }
     if (current.kind === SyntaxKind.CatchClause) {
       const declaration = (current as Node & {

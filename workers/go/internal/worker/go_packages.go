@@ -199,19 +199,23 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 		sourceWorkPath = lexicalWorkspacePath(root, work.Path)
 	}
 	modulePreflights := make(map[string]goModulePreflight, len(inventoryModules))
+	localReplacementTargets := make(map[string][]string, len(inventoryModules))
 	for _, module := range inventoryModules {
 		if module.ManifestPath == "" {
 			continue
 		}
-		if reason := moduleUnsafeForGoPackages(root, module, knownModuleDirs); reason != "" {
-			modulePreflights[canonicalPathForConfinement(module.Dir)] = goModulePreflight{Code: "go_packages_module_confined_fallback", Reason: reason}
+		moduleDir := canonicalPathForConfinement(module.Dir)
+		reason, targets := inspectModuleForGoPackages(root, module, knownModuleDirs)
+		if reason != "" {
+			modulePreflights[moduleDir] = goModulePreflight{Code: "go_packages_module_confined_fallback", Reason: reason}
 			continue
 		}
+		localReplacementTargets[moduleDir] = targets
 		if reason := moduleSourceConfinementIssue(module, knownModuleDirs); reason != "" {
-			modulePreflights[canonicalPathForConfinement(module.Dir)] = goModulePreflight{Code: "go_packages_source_confinement", Reason: reason}
+			modulePreflights[moduleDir] = goModulePreflight{Code: "go_packages_source_confinement", Reason: reason}
 		}
 	}
-	propagateUnsafeLocalReplacements(root, inventoryModules, modulePreflights)
+	propagateUnsafeLocalReplacementsWithTargets(root, inventoryModules, modulePreflights, localReplacementTargets)
 	if !workSafe && sourceWorkPath != "" {
 		disableWorkspaceTypedLoading(root, inventoryModules, work, sourceWorkPath, modulePreflights, workReason)
 	} else if sourceWorkPath != "" {
@@ -352,6 +356,7 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 		loadedModules++
 		moduleIncomplete := false
 		moduleTypedPackages := make([]goTypedPackage, 0, len(loaded))
+		confinedCache := newConfinedMetadataCache(root)
 		sort.Slice(loaded, func(left, right int) bool {
 			if loaded[left] == nil {
 				return loaded[right] != nil
@@ -366,7 +371,7 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 			if pkg == nil {
 				continue
 			}
-			localPackage := packageBelongsToModule(root, module, pkg)
+			localPackage := packageBelongsToModuleCached(root, module, pkg, confinedCache)
 			if localPackage {
 				packageKey := module.RelativeDir + "\x00" + pkg.ID
 				packageIDs[packageKey] = true
@@ -374,21 +379,21 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 					testVariants[packageKey] = true
 				}
 				for _, file := range pkg.GoFiles {
-					if confined, ok := confinedMetadataFile(root, file); ok {
+					if confined, ok := confinedCache.resolve(file); ok {
 						activeFiles[confined] = true
 					}
 				}
 				for _, file := range pkg.CompiledGoFiles {
-					if confined, ok := confinedMetadataFile(root, file); ok {
+					if confined, ok := confinedCache.resolve(file); ok {
 						compiledFiles[confined] = true
 					}
 				}
 				for _, file := range pkg.EmbedFiles {
-					if confined, ok := confinedMetadataFile(root, file); ok {
+					if confined, ok := confinedCache.resolve(file); ok {
 						embedFiles[confined] = true
 					}
 				}
-				typedPackage, typedErr := collectGoTypedPackage(root, module, pkg)
+				typedPackage, typedErr := collectGoTypedPackageCached(root, module, pkg, confinedCache)
 				if typedErr != nil {
 					moduleIncomplete = true
 					message := fmt.Sprintf("package %q has incomplete typed data: %v", pkg.ID, typedErr)
@@ -561,6 +566,10 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 }
 
 func collectGoTypedPackage(root string, module Module, pkg *packages.Package) (goTypedPackage, error) {
+	return collectGoTypedPackageCached(root, module, pkg, nil)
+}
+
+func collectGoTypedPackageCached(root string, module Module, pkg *packages.Package, cache *confinedMetadataCache) (goTypedPackage, error) {
 	if pkg.Fset == nil {
 		return goTypedPackage{}, errors.New("file set is unavailable")
 	}
@@ -584,7 +593,13 @@ func collectGoTypedPackage(root string, module Module, pkg *packages.Package) (g
 			return goTypedPackage{}, errors.New("syntax contains a nil file")
 		}
 		position := pkg.Fset.PositionFor(syntax.Pos(), false)
-		confined, ok := confinedMetadataFile(root, position.Filename)
+		var confined string
+		var ok bool
+		if cache != nil {
+			confined, ok = cache.resolve(position.Filename)
+		} else {
+			confined, ok = confinedMetadataFile(root, position.Filename)
+		}
 		if !ok || !isWithinRoot(module.Dir, confined) {
 			return goTypedPackage{}, fmt.Errorf("syntax file %q is not confined to the module", position.Filename)
 		}
@@ -619,6 +634,10 @@ func collectGoTypedPackage(root string, module Module, pkg *packages.Package) (g
 
 func moduleSourceConfinementIssue(module Module, knownModuleDirs map[string]bool) string {
 	var issue string
+	cleanModDir := filepath.Clean(module.Dir)
+	canonModDir := canonicalPathForConfinement(cleanModDir)
+	modDirCanonical := canonModDir != "" && canonModDir == cleanModDir
+	checkNestedModules := len(knownModuleDirs) > 1
 	err := filepath.WalkDir(module.Dir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -628,8 +647,16 @@ func moduleSourceConfinementIssue(module Module, knownModuleDirs map[string]bool
 			return fs.SkipAll
 		}
 		if entry.IsDir() && path != module.Dir {
-			if knownModuleDirs[canonicalPathForConfinement(path)] {
-				return fs.SkipDir
+			if checkNestedModules {
+				// WalkDir stops on the first symlink above, so if module.Dir is
+				// already canonical, every descended directory path is canonical.
+				candidate := filepath.Clean(path)
+				if !modDirCanonical {
+					candidate = canonicalPathForConfinement(path)
+				}
+				if knownModuleDirs[candidate] {
+					return fs.SkipDir
+				}
 			}
 			if entry.Name() == ".git" || entry.Name() == ".hg" || entry.Name() == ".svn" {
 				return fs.SkipDir
@@ -872,6 +899,107 @@ func safePathListEnvironmentValues(root, key string) []string {
 		result = append(result, clean)
 	}
 	return result
+}
+
+// canonicalDirCache memoizes directory symlink resolution across confinement
+// checks so many regular files in the same directory share one EvalSymlinks
+// call while still Lstat-verifying every leaf path.
+type canonicalDirCache struct {
+	dirs map[string]string
+}
+
+func newCanonicalDirCache() *canonicalDirCache {
+	return &canonicalDirCache{dirs: map[string]string{}}
+}
+
+func (c *canonicalDirCache) canonicalDir(dir string) string {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return ""
+	}
+	clean := filepath.Clean(dir)
+	if cached, ok := c.dirs[clean]; ok {
+		return cached
+	}
+	resolved := canonicalPathForConfinement(clean)
+	c.dirs[clean] = resolved
+	return resolved
+}
+
+func (c *canonicalDirCache) canonicalPath(path string) string {
+	canon, _, _ := c.canonicalPathInfo(path)
+	return canon
+}
+
+func (c *canonicalDirCache) canonicalPathInfo(path string) (string, os.FileInfo, error) {
+	if path == "" || !filepath.IsAbs(path) {
+		return "", nil, nil
+	}
+	clean := filepath.Clean(path)
+	info, err := os.Lstat(clean)
+	if err == nil && info.Mode()&os.ModeSymlink == 0 {
+		parent := filepath.Dir(clean)
+		if parent == clean {
+			return clean, info, nil
+		}
+		if canonParent := c.canonicalDir(parent); canonParent != "" {
+			return filepath.Clean(filepath.Join(canonParent, filepath.Base(clean))), info, nil
+		}
+	} else if os.IsNotExist(err) {
+		parent := filepath.Dir(clean)
+		if parent != clean {
+			if canonParent := c.canonicalDir(parent); canonParent != "" {
+				return filepath.Clean(filepath.Join(canonParent, filepath.Base(clean))), nil, err
+			}
+		}
+	}
+	return canonicalPathForConfinement(clean), info, err
+}
+
+type confinedMetadataCache struct {
+	root          string
+	canonicalRoot string
+	dirs          *canonicalDirCache
+	files         map[string]string
+	rejected      map[string]bool
+}
+
+func newConfinedMetadataCache(root string) *confinedMetadataCache {
+	cleanRoot := filepath.Clean(root)
+	canonRoot := cleanRoot
+	if evaluated, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+		canonRoot = filepath.Clean(evaluated)
+	}
+	return &confinedMetadataCache{
+		root:          cleanRoot,
+		canonicalRoot: canonRoot,
+		dirs:          newCanonicalDirCache(),
+		files:         map[string]string{},
+		rejected:      map[string]bool{},
+	}
+}
+
+func (c *confinedMetadataCache) resolve(path string) (string, bool) {
+	if path == "" || !filepath.IsAbs(path) {
+		return "", false
+	}
+	if resolved, ok := c.files[path]; ok {
+		return resolved, true
+	}
+	if c.rejected[path] {
+		return "", false
+	}
+	canon, info, err := c.dirs.canonicalPathInfo(path)
+	if err == nil && info != nil && info.Mode().IsRegular() && canon != "" && isWithinRoot(c.canonicalRoot, canon) {
+		c.files[path] = canon
+		return canon, true
+	}
+	resolved, ok := confinedMetadataFile(c.root, path)
+	if !ok {
+		c.rejected[path] = true
+		return "", false
+	}
+	c.files[path] = resolved
+	return resolved, true
 }
 
 // canonicalPathForConfinement resolves symlinks even when the final path does
@@ -1216,57 +1344,96 @@ func isolatedGoWorkFile(root string, work WorkFile, sourceWorkPath string) (stri
 }
 
 func moduleUnsafeForGoPackages(root string, module Module, knownModuleDirs map[string]bool) string {
+	reason, _ := inspectModuleForGoPackages(root, module, knownModuleDirs)
+	return reason
+}
+
+func inspectModuleForGoPackages(root string, module Module, knownModuleDirs map[string]bool) (string, []string) {
 	resolvedManifest, err := resolveRegularFileWithinRoot(root, module.ManifestPath)
 	if err != nil {
-		return "go.mod is not a confined regular file"
+		return "go.mod is not a confined regular file", nil
 	}
 	moduleDir := canonicalPathForConfinement(module.Dir)
 	if moduleDir == "" || !isWithinRoot(root, moduleDir) || filepath.Dir(resolvedManifest) != moduleDir {
-		return "module directory is outside the scan root"
+		return "module directory is outside the scan root", nil
 	}
 	content, err := os.ReadFile(resolvedManifest)
 	if err != nil {
-		return "go.mod could not be read safely"
+		return "go.mod could not be read safely", nil
 	}
 	official, err := modfile.Parse(resolvedManifest, content, nil)
 	if err != nil || official.Module == nil {
-		return "go.mod failed official syntax validation"
+		return "go.mod failed official syntax validation", nil
 	}
 	if official.Module.Mod.Path != module.Path {
-		return "go.mod differs between the inventory and official parsers"
+		return "go.mod differs between the inventory and official parsers", nil
 	}
 	base := module
 	base.Dir = moduleDir
+	seen := map[string]bool{}
+	var localTargets []string
 	for _, replacement := range official.Replace {
 		target, local, reason := resolveLocalReplacement(root, base, Replacement{
 			OldPath: replacement.Old.Path, OldVersion: replacement.Old.Version,
 			NewPath: replacement.New.Path, NewVersion: replacement.New.Version,
 		})
 		if reason != "" {
-			return reason
+			return reason, nil
 		}
-		if local && !knownModuleDirs[target] {
-			return fmt.Sprintf("local replacement %q does not identify a discovered module", replacement.New.Path)
+		if local {
+			if !knownModuleDirs[target] {
+				return fmt.Sprintf("local replacement %q does not identify a discovered module", replacement.New.Path), nil
+			}
+			if !seen[target] {
+				seen[target] = true
+				localTargets = append(localTargets, target)
+			}
 		}
 	}
-	return ""
+	sort.Strings(localTargets)
+	return "", localTargets
 }
 
 func propagateUnsafeLocalReplacements(root string, modules []Module, preflights map[string]goModulePreflight) {
+	propagateUnsafeLocalReplacementsWithTargets(root, modules, preflights, nil)
+}
+
+func propagateUnsafeLocalReplacementsWithTargets(root string, modules []Module, preflights map[string]goModulePreflight, precomputed map[string][]string) {
+	moduleDirs := make([]string, len(modules))
+	targetsByDir := make(map[string][]string, len(modules))
+	targetErrors := make(map[string]bool)
+	for i, module := range modules {
+		dir := canonicalPathForConfinement(module.Dir)
+		moduleDirs[i] = dir
+		if preflights[dir].Reason != "" {
+			continue
+		}
+		if precomputed != nil {
+			if targets, ok := precomputed[dir]; ok {
+				targetsByDir[dir] = targets
+				continue
+			}
+		}
+		targets, err := moduleLocalReplacementTargets(root, module)
+		if err != nil {
+			targetErrors[dir] = true
+			continue
+		}
+		targetsByDir[dir] = targets
+	}
 	for changed := true; changed; {
 		changed = false
-		for _, module := range modules {
-			moduleDir := canonicalPathForConfinement(module.Dir)
+		for i := range modules {
+			moduleDir := moduleDirs[i]
 			if preflights[moduleDir].Reason != "" {
 				continue
 			}
-			targets, err := moduleLocalReplacementTargets(root, module)
-			if err != nil {
+			if targetErrors[moduleDir] {
 				preflights[moduleDir] = goModulePreflight{Code: "go_packages_module_confined_fallback", Reason: "go.mod local replacements could not be revalidated safely"}
 				changed = true
 				continue
 			}
-			for _, target := range targets {
+			for _, target := range targetsByDir[moduleDir] {
 				if targetPreflight := preflights[target]; targetPreflight.Reason != "" {
 					preflights[moduleDir] = goModulePreflight{
 						Code:   "go_packages_module_confined_fallback",
@@ -1336,20 +1503,35 @@ func moduleIsWorkspaceMember(root string, module Module, work WorkFile, sourceWo
 }
 
 func packageBelongsToModule(root string, module Module, pkg *packages.Package) bool {
+	return packageBelongsToModuleCached(root, module, pkg, nil)
+}
+
+func packageBelongsToModuleCached(root string, module Module, pkg *packages.Package, cache *confinedMetadataCache) bool {
 	if pkg.Module != nil && pkg.Module.Dir != "" {
 		dir := filepath.Clean(pkg.Module.Dir)
-		if evaluated, err := filepath.EvalSymlinks(dir); err == nil {
+		if cache != nil {
+			if evaluated := cache.dirs.canonicalDir(dir); evaluated != "" {
+				dir = evaluated
+			}
+		} else if evaluated, err := filepath.EvalSymlinks(dir); err == nil {
 			dir = filepath.Clean(evaluated)
 		}
 		if !isWithinRoot(root, dir) || dir != module.Dir {
 			return false
 		}
 	}
-	files := append([]string(nil), pkg.GoFiles...)
-	files = append(files, pkg.CompiledGoFiles...)
-	for _, file := range files {
-		if confined, ok := confinedMetadataFile(root, file); ok && isWithinRoot(module.Dir, confined) {
-			return true
+	for _, list := range [][]string{pkg.GoFiles, pkg.CompiledGoFiles} {
+		for _, file := range list {
+			var confined string
+			var ok bool
+			if cache != nil {
+				confined, ok = cache.resolve(file)
+			} else {
+				confined, ok = confinedMetadataFile(root, file)
+			}
+			if ok && isWithinRoot(module.Dir, confined) {
+				return true
+			}
 		}
 	}
 	return false

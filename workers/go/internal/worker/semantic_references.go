@@ -312,32 +312,27 @@ func (e *goSemanticExtractor) addValueReference(
 	}
 	condition = canonicalCondition(condition)
 	primary := evidence[0]
-	siteIdentity := map[string]any{
-		"condition": condition, "kind": "value_reference", "path": primary.Path,
-		"profile_id": e.state.identityProfileID(), "source": sourceID,
-		"span": goSemanticSpan(primary),
-	}
 	site := Site{
-		ID: stableIDFromValue("site", siteIdentity), Source: sourceID, Kind: "value_reference",
+		ID:     stableSemanticSiteID(condition, "value_reference", primary.Path, e.state.identityProfileID(), sourceID, primary),
+		Source: sourceID, Kind: "value_reference",
 		Specifier: specifier, ResolutionStatus: status, TargetIDs: []string{targetID},
 		ProfileID: e.state.profile.ID, Condition: condition, Precision: precision,
 		Evidence: append([]Evidence(nil), evidence...), Reason: reason,
 	}
 	if old, ok := e.state.sites[site.ID]; ok {
-		if !goSemanticEqual(old, site) {
+		if !sitesJSONEqual(old, site) {
 			e.fail("go_semantic_identity_conflict", primary.Path, "conflicting semantic value-reference site "+site.ID)
 		}
 		return
 	}
 	e.state.sites[site.ID] = site
-	edgeIdentity := map[string]any{"kind": "references", "site_id": site.ID, "target": targetID}
 	edge := Edge{
-		ID: stableIDFromValue("edge", edgeIdentity), Source: sourceID, Target: targetID,
+		ID: stableSemanticSiteEdgeID("references", site.ID, targetID), Source: sourceID, Target: targetID,
 		Kind: "references", SiteID: site.ID, Phase: "semantic", Environment: "any",
 		ResolutionStatus: status, ProfileID: e.state.profile.ID, Condition: condition,
 		Precision: precision, Generated: generated, Evidence: append([]Evidence(nil), evidence...),
 	}
-	if old, ok := e.state.edges[edge.ID]; ok && !goSemanticEqual(old, edge) {
+	if old, ok := e.state.edges[edge.ID]; ok && !edgesJSONEqual(old, edge) {
 		e.fail("go_semantic_identity_conflict", primary.Path, "conflicting semantic references edge "+edge.ID)
 		return
 	}

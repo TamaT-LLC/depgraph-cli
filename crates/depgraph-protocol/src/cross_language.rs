@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
     DependencySite, Evidence, EvidenceKind, GraphEdge, GraphNode, Phase, Precision, Profile,
-    ProtocolError, ResolutionStatus, ValidatedProtocol, canonical_json, stable_id_from_value,
+    ProtocolError, ResolutionStatus, ValidatedProtocol, stable_id_from_value, write_canonical_json,
 };
 
 pub const CROSS_LANGUAGE_CONTRACT_VERSION: &str = "cross-language-contract-v1";
@@ -374,11 +374,11 @@ pub fn cross_language_graph_digest(
     edges: &[GraphEdge],
     sites: &[DependencySite],
 ) -> Result<String, ProtocolError> {
-    validate_cross_language_graph(profiles, nodes, edges, sites)?;
     let profiles = unique_map(profiles, |profile| &profile.id, "profile")?;
     let nodes = unique_map(nodes, |node| &node.id, "node")?;
     let edges = unique_map(edges, |edge| &edge.id, "edge")?;
     let sites = unique_map(sites, |site| &site.id, "dependency site")?;
+    validate_cross_language_maps(&profiles, &nodes, &edges, &sites)?;
     Ok(stable_id_from_value(
         "cross-language-graph",
         &json!({
@@ -402,9 +402,9 @@ pub(crate) fn validate_cross_language_maps(
         .filter(|profile| profile_claims_cross_language(profile))
         .map(|profile| {
             validate_cross_language_profile(profile)?;
-            Ok((profile.id.clone(), profile))
+            Ok((profile.id.as_str(), profile))
         })
-        .collect::<Result<BTreeMap<_, _>, ProtocolError>>()?;
+        .collect::<Result<BTreeMap<&str, &Profile>, ProtocolError>>()?;
     for profile in claimed_profiles.values() {
         let identity: CrossLanguageProfileIdentity = parse_property(
             profile,
@@ -430,26 +430,32 @@ pub(crate) fn validate_cross_language_maps(
         .values()
         .filter(|node| {
             is_cross_language_node(node)
-                || node
-                    .properties
-                    .get("profile_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|profile_id| claimed_profiles.contains_key(profile_id))
+                || (!claimed_profiles.is_empty()
+                    && node
+                        .properties
+                        .get("profile_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|profile_id| claimed_profiles.contains_key(profile_id)))
         })
         .map(|node| {
             let identity = validate_cross_language_node(node, &claimed_profiles)?;
-            Ok((node.id.clone(), (node, identity)))
+            Ok((node.id.as_str(), (node, identity)))
         })
-        .collect::<Result<BTreeMap<_, _>, ProtocolError>>()?;
-    let has_cross_evidence = sites
-        .values()
-        .any(|site| site.evidence.iter().any(evidence_claims_cross_language))
-        || edges
-            .values()
-            .any(|edge| edge.evidence.iter().any(evidence_claims_cross_language));
+        .collect::<Result<BTreeMap<&str, (&GraphNode, CrossLanguageCanonicalIdentity)>, ProtocolError>>()?;
 
     if claimed_profiles.is_empty() {
-        if cross_nodes.is_empty() && !has_cross_evidence {
+        if !cross_nodes.is_empty() {
+            return invariant(
+                "cross-language nodes or evidence require a claimed cross-language profile",
+            );
+        }
+        let has_cross_evidence = sites
+            .values()
+            .any(|site| site.evidence.iter().any(evidence_claims_cross_language))
+            || edges
+                .values()
+                .any(|edge| edge.evidence.iter().any(evidence_claims_cross_language));
+        if !has_cross_evidence {
             return Ok(());
         }
         return invariant(
@@ -457,21 +463,19 @@ pub(crate) fn validate_cross_language_maps(
         );
     }
 
-    let mut cross_sites = BTreeMap::new();
+    let mut cross_sites = BTreeMap::<&str, (&DependencySite, CrossLanguageRelationKind)>::new();
     for site in sites.values() {
-        let touches_cross_node = cross_nodes.contains_key(&site.source)
-            || site
-                .target_ids
-                .iter()
-                .any(|target| cross_nodes.contains_key(target));
-        let claims_cross_language = site.evidence.iter().any(evidence_claims_cross_language);
-        if !claimed_profiles.contains_key(&site.profile_id)
-            && !touches_cross_node
-            && !claims_cross_language
-        {
-            continue;
-        }
-        if !claimed_profiles.contains_key(&site.profile_id) {
+        let in_claimed_profile = claimed_profiles.contains_key(site.profile_id.as_str());
+        if !in_claimed_profile {
+            let touches_cross_node = cross_nodes.contains_key(site.source.as_str())
+                || site
+                    .target_ids
+                    .iter()
+                    .any(|target| cross_nodes.contains_key(target.as_str()));
+            let claims_cross_language = site.evidence.iter().any(evidence_claims_cross_language);
+            if !touches_cross_node && !claims_cross_language {
+                continue;
+            }
             return invariant(format!(
                 "cross-language dependency site {} uses undeclared profile {}",
                 site.id, site.profile_id
@@ -484,21 +488,19 @@ pub(crate) fn validate_cross_language_maps(
             ))
         })?;
         validate_cross_language_site(site, relation, nodes, &cross_nodes)?;
-        cross_sites.insert(site.id.clone(), (site, relation));
+        cross_sites.insert(site.id.as_str(), (site, relation));
     }
 
-    let mut cross_edges = BTreeMap::new();
+    let mut cross_edges = BTreeMap::<&str, (&GraphEdge, CrossLanguageRelationKind)>::new();
     for edge in edges.values() {
-        let touches_cross_node =
-            cross_nodes.contains_key(&edge.source) || cross_nodes.contains_key(&edge.target);
-        let claims_cross_language = edge.evidence.iter().any(evidence_claims_cross_language);
-        if !claimed_profiles.contains_key(&edge.profile_id)
-            && !touches_cross_node
-            && !claims_cross_language
-        {
-            continue;
-        }
-        if !claimed_profiles.contains_key(&edge.profile_id) {
+        let in_claimed_profile = claimed_profiles.contains_key(edge.profile_id.as_str());
+        if !in_claimed_profile {
+            let touches_cross_node = cross_nodes.contains_key(edge.source.as_str())
+                || cross_nodes.contains_key(edge.target.as_str());
+            let claims_cross_language = edge.evidence.iter().any(evidence_claims_cross_language);
+            if !touches_cross_node && !claims_cross_language {
+                continue;
+            }
             return invariant(format!(
                 "cross-language edge {} uses undeclared profile {}",
                 edge.id, edge.profile_id
@@ -511,7 +513,7 @@ pub(crate) fn validate_cross_language_maps(
             ))
         })?;
         validate_cross_language_edge(edge, relation)?;
-        cross_edges.insert(edge.id.clone(), (edge, relation));
+        cross_edges.insert(edge.id.as_str(), (edge, relation));
     }
 
     validate_cross_language_site_edge_closure(&cross_sites, &cross_edges)?;
@@ -657,7 +659,7 @@ fn validate_ledger_shape(
 
 fn validate_cross_language_node<'a>(
     node: &'a GraphNode,
-    claimed_profiles: &BTreeMap<String, &'a Profile>,
+    claimed_profiles: &BTreeMap<&str, &'a Profile>,
 ) -> Result<CrossLanguageCanonicalIdentity, ProtocolError> {
     let kind = CrossLanguageNodeKind::parse(&node.kind).ok_or_else(|| {
         ProtocolError::Invariant(format!(
@@ -665,25 +667,20 @@ fn validate_cross_language_node<'a>(
             node.id, node.kind
         ))
     })?;
-    let value = node
-        .properties
-        .get("canonical_identity")
-        .cloned()
-        .ok_or_else(|| {
-            ProtocolError::Invariant(format!(
-                "cross-language node {} has no canonical identity",
-                node.id
-            ))
-        })?;
-    let identity: CrossLanguageCanonicalIdentity =
-        serde_json::from_value(value).map_err(|error| {
-            ProtocolError::Invariant(format!(
-                "cross-language node {} identity is invalid: {error}",
-                node.id
-            ))
-        })?;
+    let value = node.properties.get("canonical_identity").ok_or_else(|| {
+        ProtocolError::Invariant(format!(
+            "cross-language node {} has no canonical identity",
+            node.id
+        ))
+    })?;
+    let identity = CrossLanguageCanonicalIdentity::deserialize(value).map_err(|error| {
+        ProtocolError::Invariant(format!(
+            "cross-language node {} identity is invalid: {error}",
+            node.id
+        ))
+    })?;
     if identity.contract_version != CROSS_LANGUAGE_CONTRACT_VERSION
-        || !claimed_profiles.contains_key(&identity.profile_id)
+        || !claimed_profiles.contains_key(identity.profile_id.as_str())
         || !is_safe_contract_locator(&identity.repository_contract_locator)
         || !is_bounded_text(&identity.format_version, MAX_IDENTITY_CHARS)
         || !is_bounded_text(&identity.coordinate, MAX_IDENTITY_CHARS)
@@ -703,7 +700,8 @@ fn validate_cross_language_node<'a>(
         ));
     }
     let expected = cross_language_node_id(kind, &identity);
-    if node.id != expected || node.locator != format!("cross-language:{}", node.id) {
+    if node.id != expected || node.locator.strip_prefix("cross-language:") != Some(node.id.as_str())
+    {
         return invariant(format!(
             "cross-language node {} does not match its canonical identity or locator",
             node.id
@@ -716,7 +714,7 @@ fn validate_cross_language_site(
     site: &DependencySite,
     relation: CrossLanguageRelationKind,
     nodes: &BTreeMap<String, GraphNode>,
-    cross_nodes: &BTreeMap<String, (&GraphNode, CrossLanguageCanonicalIdentity)>,
+    cross_nodes: &BTreeMap<&str, (&GraphNode, CrossLanguageCanonicalIdentity)>,
 ) -> Result<(), ProtocolError> {
     let primary = cross_language_primary_evidence(site)?;
     let properties = validate_cross_language_evidence(
@@ -818,10 +816,10 @@ fn validate_cross_language_edge(
 }
 
 fn validate_cross_language_site_edge_closure(
-    sites: &BTreeMap<String, (&DependencySite, CrossLanguageRelationKind)>,
-    edges: &BTreeMap<String, (&GraphEdge, CrossLanguageRelationKind)>,
+    sites: &BTreeMap<&str, (&DependencySite, CrossLanguageRelationKind)>,
+    edges: &BTreeMap<&str, (&GraphEdge, CrossLanguageRelationKind)>,
 ) -> Result<(), ProtocolError> {
-    let mut edges_by_site = BTreeMap::<&str, Vec<&GraphEdge>>::new();
+    let mut edges_by_site = HashMap::<&str, Vec<&GraphEdge>>::with_capacity(sites.len());
     for (edge, _) in edges.values() {
         let site_id = edge.site_id.as_deref().ok_or_else(|| {
             ProtocolError::Invariant(format!(
@@ -838,32 +836,34 @@ fn validate_cross_language_site_edge_closure(
         edges_by_site.entry(site_id).or_default().push(edge);
     }
     for (site, relation) in sites.values() {
-        let site_edges = edges_by_site
+        let site_edges: &[&GraphEdge] = edges_by_site
             .get(site.id.as_str())
-            .cloned()
-            .unwrap_or_default();
+            .map_or(&[], Vec::as_slice);
         if site_edges.len() != site.target_ids.len() {
             return invariant(format!(
                 "cross-language dependency site {} edge closure is incomplete",
                 site.id
             ));
         }
-        let edge_targets = site_edges
-            .iter()
-            .map(|edge| edge.target.as_str())
-            .collect::<BTreeSet<_>>();
-        let site_targets = site
-            .target_ids
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        if edge_targets != site_targets {
+        let targets_match = match site.target_ids.as_slice() {
+            [] => true,
+            [single] => site_edges[0].target.as_str() == single.as_str(),
+            many => {
+                let edge_targets = site_edges
+                    .iter()
+                    .map(|edge| edge.target.as_str())
+                    .collect::<BTreeSet<_>>();
+                let site_targets = many.iter().map(String::as_str).collect::<BTreeSet<_>>();
+                edge_targets == site_targets
+            }
+        };
+        if !targets_match {
             return invariant(format!(
                 "cross-language dependency site {} edge targets differ from its declared targets",
                 site.id
             ));
         }
-        for edge in site_edges {
+        for &edge in site_edges {
             if edge.kind != relation.as_str()
                 || edge.source != site.source
                 || edge.profile_id != site.profile_id
@@ -883,10 +883,10 @@ fn validate_cross_language_site_edge_closure(
 }
 
 fn validate_cross_language_ledgers(
-    profiles: &BTreeMap<String, &Profile>,
-    nodes: &BTreeMap<String, (&GraphNode, CrossLanguageCanonicalIdentity)>,
-    sites: &BTreeMap<String, (&DependencySite, CrossLanguageRelationKind)>,
-    edges: &BTreeMap<String, (&GraphEdge, CrossLanguageRelationKind)>,
+    profiles: &BTreeMap<&str, &Profile>,
+    nodes: &BTreeMap<&str, (&GraphNode, CrossLanguageCanonicalIdentity)>,
+    sites: &BTreeMap<&str, (&DependencySite, CrossLanguageRelationKind)>,
+    edges: &BTreeMap<&str, (&GraphEdge, CrossLanguageRelationKind)>,
 ) -> Result<(), ProtocolError> {
     for profile in profiles.values() {
         let ledger: CrossLanguageCompletenessLedger = parse_property(
@@ -998,15 +998,21 @@ fn validate_cross_language_evidence(
         }
         reject_secret_properties(owner, &item.properties)?;
     }
-    let supporting = evidence
-        .iter()
-        .skip(1)
-        .map(|item| canonical_json(&serde_json::to_value(item).expect("evidence is serializable")))
-        .collect::<Vec<_>>();
-    if supporting.windows(2).any(|pair| pair[0] > pair[1]) {
-        return invariant(format!(
-            "{owner} supporting evidence is not canonical-JSON sorted"
-        ));
+    if evidence.len() > 2 {
+        let mut previous = Vec::new();
+        let mut current = Vec::new();
+        for (index, item) in evidence[1..].iter().enumerate() {
+            current.clear();
+            let value = serde_json::to_value(item).expect("evidence is serializable");
+            write_canonical_json(&value, &mut current)
+                .expect("writing canonical JSON to Vec cannot fail");
+            if index > 0 && previous > current {
+                return invariant(format!(
+                    "{owner} supporting evidence is not canonical-JSON sorted"
+                ));
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
     }
     Ok(properties)
 }
@@ -1167,14 +1173,14 @@ fn validate_format_ownership(
     profile_id: &str,
     source: &str,
     targets: &[String],
-    cross_nodes: &BTreeMap<String, (&GraphNode, CrossLanguageCanonicalIdentity)>,
+    cross_nodes: &BTreeMap<&str, (&GraphNode, CrossLanguageCanonicalIdentity)>,
 ) -> Result<(), ProtocolError> {
     let mut identities = Vec::new();
     if let Some((_, identity)) = cross_nodes.get(source) {
         identities.push(identity);
     }
     for target in targets {
-        if let Some((_, identity)) = cross_nodes.get(target) {
+        if let Some((_, identity)) = cross_nodes.get(target.as_str()) {
             identities.push(identity);
         }
     }
@@ -1314,13 +1320,13 @@ fn parse_property<T: for<'de> Deserialize<'de>>(
     property: &str,
     label: &str,
 ) -> Result<T, ProtocolError> {
-    let value = profile.properties.get(property).cloned().ok_or_else(|| {
+    let value = profile.properties.get(property).ok_or_else(|| {
         ProtocolError::Invariant(format!(
             "cross-language profile {} has no {label}",
             profile.id
         ))
     })?;
-    serde_json::from_value(value).map_err(|error| {
+    T::deserialize(value).map_err(|error| {
         ProtocolError::Invariant(format!(
             "cross-language profile {} {label} is invalid: {error}",
             profile.id

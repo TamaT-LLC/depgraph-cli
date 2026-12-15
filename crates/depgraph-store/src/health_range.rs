@@ -13,6 +13,7 @@
 //! [`HealthWorkBudget`], so a caller can bound each phase independently and
 //! fail fast before a range is fully resident.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
@@ -607,24 +608,7 @@ impl CountCursor<'_> {
 
 const SITE_TARGETS_TABLE: &str = "temp.health_site_targets";
 
-/// Sites projected per batch. Each batch charges its target rows to the
-/// budget before inserting them, so the projection never grows past the
-/// budget and cancellation is observed between batches.
-const SITE_TARGET_PROJECTION_BATCH: i64 = 2_048;
-
-/// Build (or reuse) the temporary `site_id -> target_id` projection for one
-/// scan. Sites store their targets as a JSON array without an index, so the
-/// projection turns per-range site fetches into index range scans.
-///
-/// Every projected row is one step of `budget`; a budget failure drops the
-/// partial projection before the error is returned. A projection that already
-/// exists for `scan_id` is reused without charging; callers that must account
-/// for its rows (the planner) do so from the reported row count.
-fn ensure_site_target_projection(
-    connection: &Connection,
-    scan_id: &str,
-    budget: &mut dyn HealthWorkBudget,
-) -> Result<SiteTargetProjection> {
+fn has_site_target_projection(connection: &Connection, scan_id: &str) -> Result<Option<u64>> {
     let existing = connection
         .query_row(
             "SELECT name FROM sqlite_temp_master WHERE type='table' AND name='health_site_targets_scan'",
@@ -643,8 +627,27 @@ fn ensure_site_target_projection(
         if let Some((current_scan, rows)) = current
             && current_scan == scan_id
         {
-            return Ok(SiteTargetProjection { rows, reused: true });
+            return Ok(Some(rows));
         }
+    }
+    Ok(None)
+}
+
+/// Build (or reuse) the temporary `site_id -> target_id` projection for one
+/// scan. Sites store their targets as a JSON array without an index, so the
+/// projection turns per-range site fetches into index range scans.
+///
+/// Every projected row is one step of `budget`; a budget failure drops the
+/// partial projection before the error is returned. A projection that already
+/// exists for `scan_id` is reused without charging; callers that must account
+/// for its rows (the planner) do so from the reported row count.
+fn ensure_site_target_projection(
+    connection: &Connection,
+    scan_id: &str,
+    budget: &mut dyn HealthWorkBudget,
+) -> Result<SiteTargetProjection> {
+    if let Some(rows) = has_site_target_projection(connection, scan_id)? {
+        return Ok(SiteTargetProjection { rows, reused: true });
     }
     connection.execute_batch(&format!(
         "DROP TABLE IF EXISTS {SITE_TARGETS_TABLE};
@@ -680,55 +683,75 @@ struct SiteTargetProjection {
     reused: bool,
 }
 
-/// Fill the projection in primary-key order, one bounded batch of sites at a
-/// time. The batch's target count is charged before its rows are inserted so
-/// an exhausted budget stops the projection without materializing the batch.
+#[derive(Deserialize)]
+struct BorrowedTargetId<'a>(#[serde(borrow)] Cow<'a, str>);
+
+/// Fill the projection in primary-key order in a single streaming pass over
+/// `sites`. Each target row is charged to `budget` before insertion so an
+/// exhausted budget fails fast and rolls back the partial projection.
 fn project_site_targets(
     connection: &Connection,
     scan_id: &str,
     budget: &mut dyn HealthWorkBudget,
 ) -> Result<u64> {
-    let mut batch_statement = connection.prepare(
-        "SELECT id, json_array_length(target_ids_json) FROM sites
-          WHERE scan_id=?1 AND id>?2 ORDER BY id LIMIT ?3",
+    let mut scan_statement = connection.prepare(
+        "SELECT id, target_ids_json FROM sites
+          WHERE scan_id=?1
+          ORDER BY id",
     )?;
     let mut insert_statement = connection.prepare(&format!(
-        "INSERT INTO {SITE_TARGETS_TABLE}(target_id, site_id)
-         SELECT CAST(target.value AS TEXT), site.id
-           FROM sites AS site, json_each(site.target_ids_json) AS target
-          WHERE site.scan_id=?1 AND site.id>?2 AND site.id<=?3"
+        "INSERT INTO {SITE_TARGETS_TABLE}(target_id, site_id) VALUES (?1, ?2)"
     ))?;
-    let mut inserted = 0_u64;
-    let mut cursor = String::new();
-    loop {
-        let mut last: Option<String> = None;
-        let mut targets = 0_u64;
-        let mut sites = 0_i64;
-        let mut rows = batch_statement.query(params![
-            scan_id,
-            cursor.as_str(),
-            SITE_TARGET_PROJECTION_BATCH
-        ])?;
+    let mut fallback_count_statement = connection.prepare("SELECT json_array_length(?1)")?;
+    let mut fallback_insert_statement = connection.prepare(&format!(
+        "INSERT INTO {SITE_TARGETS_TABLE}(target_id, site_id)
+         SELECT CAST(target.value AS TEXT), ?2
+           FROM json_each(?1) AS target"
+    ))?;
+
+    connection.execute_batch("SAVEPOINT health_project_site_targets;")?;
+    let result = (|| -> Result<u64> {
+        let mut inserted = 0_u64;
+        let mut rows = scan_statement.query([scan_id])?;
         while let Some(row) = rows.next()? {
-            last = Some(row.get::<_, String>(0)?);
-            targets += row.get::<_, Option<u64>>(1)?.unwrap_or(0);
-            sites += 1;
+            let site_id = row.get_ref(0)?.as_str()?;
+            let target_ids_json = row.get_ref(1)?.as_str()?;
+            if target_ids_json == "[]" {
+                continue;
+            }
+            if let Ok(targets) = serde_json::from_str::<Vec<BorrowedTargetId<'_>>>(target_ids_json)
+            {
+                for target in &targets {
+                    charge(budget)?;
+                    insert_statement.execute(params![target.0.as_ref(), site_id])?;
+                    inserted += 1;
+                }
+            } else {
+                let count = fallback_count_statement
+                    .query_row([target_ids_json], |row| row.get::<_, Option<u64>>(0))?
+                    .unwrap_or(0);
+                for _ in 0..count {
+                    charge(budget)?;
+                }
+                inserted +=
+                    fallback_insert_statement.execute(params![target_ids_json, site_id])? as u64;
+            }
         }
-        drop(rows);
-        let Some(last) = last else {
-            break;
-        };
-        for _ in 0..targets {
-            charge(budget)?;
+        Ok(inserted)
+    })();
+    match result {
+        Ok(inserted) => {
+            connection.execute_batch("RELEASE SAVEPOINT health_project_site_targets;")?;
+            Ok(inserted)
         }
-        inserted +=
-            insert_statement.execute(params![scan_id, cursor.as_str(), last.as_str()])? as u64;
-        cursor = last;
-        if sites < SITE_TARGET_PROJECTION_BATCH {
-            break;
+        Err(error) => {
+            let _ = connection.execute_batch(
+                "ROLLBACK TO SAVEPOINT health_project_site_targets;
+                 RELEASE SAVEPOINT health_project_site_targets;",
+            );
+            Err(error)
         }
     }
-    Ok(inserted)
 }
 
 /// Planner-side budget: counts projected rows toward `planner_rows` and polls
@@ -1155,49 +1178,37 @@ impl Store {
             stats.nodes_by_kind.insert(kind, count);
         }
         planner_check(cancelled, rows_read, planner_rows)?;
-        (
-            stats.edges,
-            stats.sites,
-            stats.targetless_sites,
-            stats.evidence,
-            stats.profiles,
-        ) = connection.query_row(
+        (stats.edges, stats.evidence) = connection.query_row(
             "SELECT (SELECT COUNT(*) FROM edges WHERE scan_id=?1),
-                        (SELECT COUNT(*) FROM sites WHERE scan_id=?1),
-                        (SELECT COUNT(*) FROM sites
-                          WHERE scan_id=?1 AND json_array_length(target_ids_json)=0),
-                        (SELECT COUNT(*) FROM evidence WHERE scan_id=?1),
-                        (SELECT COUNT(*) FROM profiles WHERE scan_id=?1)",
+                    (SELECT COUNT(*) FROM evidence WHERE scan_id=?1)",
             [scan_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        rows_read += 1;
-        stats.go_profiles = connection.query_row(
-            "SELECT COUNT(*) FROM profiles
-              WHERE scan_id=?1 AND json_extract(json, '$.language')='go'",
+        (stats.sites, stats.targetless_sites, stats.manifest_sites) = connection.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN json_array_length(target_ids_json)=0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind IN (
+                        'cargo_dependency', 'module_requirement',
+                        'package_dependency', 'package_peer_dependency',
+                        'package_optional_dependency'
+                    ) THEN 1 ELSE 0 END), 0)
+               FROM sites
+              WHERE scan_id=?1",
             [scan_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        (stats.profiles, stats.go_profiles) = connection.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN json_extract(json, '$.language')='go' THEN 1 ELSE 0 END), 0)
+               FROM profiles
+              WHERE scan_id=?1",
+            [scan_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         stats.go_module_nodes = connection.query_row(
             "SELECT COUNT(*) FROM nodes
               WHERE scan_id=?1 AND kind='module'
                 AND json_extract(properties_json, '$.language')='go'",
-            [scan_id],
-            |row| row.get(0),
-        )?;
-        stats.manifest_sites = connection.query_row(
-            "SELECT COUNT(*) FROM sites
-              WHERE scan_id=?1 AND kind IN ('cargo_dependency', 'module_requirement',
-                    'package_dependency', 'package_peer_dependency',
-                    'package_optional_dependency')",
             [scan_id],
             |row| row.get(0),
         )?;
@@ -1207,7 +1218,9 @@ impl Store {
             [scan_id],
             |row| row.get(0),
         )?;
-        rows_read += 4;
+        // Preserve exact planner row accounting (previously 1 aggregate tuple +
+        // 4 individual scalar aggregate queries).
+        rows_read += 5;
         planner_check(cancelled, rows_read, planner_rows)?;
 
         // Site targets are a JSON array without an index; project them once so
@@ -1414,6 +1427,8 @@ impl Store {
             .collect::<Vec<_>>();
         let mut go_package_edges = Vec::new();
         let mut go_candidate_sites = BTreeMap::<String, SiteRecord>::new();
+        let reuse_site_target_projection =
+            !module_ids.is_empty() && has_site_target_projection(connection, scan_id)?.is_some();
         for batch in module_ids.chunks(SQL_BATCH_SIZE) {
             let marks = placeholders(batch.len());
             let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&scan_id];
@@ -1421,7 +1436,7 @@ impl Store {
             query_edges_charged(
                 connection,
                 &format!(
-                    "SELECT {EDGE_COLUMNS} FROM edges
+                    "SELECT {EDGE_COLUMNS} FROM edges INDEXED BY edges_scan_target
                       WHERE scan_id=?1 AND target IN ({marks}) ORDER BY id"
                 ),
                 &parameters,
@@ -1429,15 +1444,29 @@ impl Store {
                 &mut go_package_edges,
             )?;
             let mut sites = Vec::new();
-            query_sites_charged(
-                connection,
-                &format!(
+            let candidate_sites_sql = if reuse_site_target_projection {
+                format!(
+                    "SELECT {SITE_COLUMNS} FROM sites AS site
+                      WHERE site.scan_id=?1 AND site.resolution_status='candidates'
+                        AND site.id IN (
+                            SELECT DISTINCT projection.site_id
+                              FROM {SITE_TARGETS_TABLE} AS projection
+                             WHERE projection.target_id IN ({marks})
+                        )
+                      ORDER BY site.id"
+                )
+            } else {
+                format!(
                     "SELECT {SITE_COLUMNS} FROM sites AS site
                       WHERE site.scan_id=?1 AND site.resolution_status='candidates'
                         AND EXISTS (SELECT 1 FROM json_each(site.target_ids_json) AS target
                                      WHERE CAST(target.value AS TEXT) IN ({marks}))
                       ORDER BY site.id"
-                ),
+                )
+            };
+            query_sites_charged(
+                connection,
+                &candidate_sites_sql,
                 &parameters,
                 &mut work,
                 &mut sites,
@@ -1561,14 +1590,7 @@ impl Store {
         let mut inbound_edges = Vec::new();
         query_edges_charged(
             connection,
-            &format!(
-                "SELECT {EDGE_COLUMNS} FROM edges AS edge
-                  WHERE edge.scan_id=?1 AND edge.target BETWEEN ?2 AND ?3
-                    AND EXISTS (SELECT 1 FROM nodes AS subject
-                                 WHERE subject.scan_id=edge.scan_id AND subject.id=edge.target
-                                   AND subject.kind IN {SUBJECT_KINDS_SQL})
-                  ORDER BY edge.id"
-            ),
+            &load_health_range_inbound_edges_sql(),
             &[&scan_id, &lo, &hi],
             &mut work,
             &mut inbound_edges,
@@ -1593,19 +1615,25 @@ impl Store {
             &mut inbound_sites,
         )?;
         let mut dynamic_site_ids = BTreeSet::new();
-        let mut statement = connection.prepare(&format!(
-            "SELECT DISTINCT item.owner_id FROM evidence AS item
-              WHERE item.scan_id=?1 AND item.owner_type='site'
-                AND item.owner_id IN ({range_site_ids})
-                AND json_extract(item.raw_json, '$.properties.occurrence_kind')='dynamic_import'
-              ORDER BY item.owner_id"
-        ))?;
-        let mut rows = statement.query(params![scan_id, lo, hi])?;
-        while let Some(row) = rows.next()? {
-            work.charge()?;
-            dynamic_site_ids.insert(row.get::<_, String>(0)?);
+        if !inbound_sites.is_empty() {
+            for batch in inbound_sites.chunks(SQL_BATCH_SIZE) {
+                let marks = placeholders(batch.len());
+                let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&scan_id];
+                parameters.extend(batch.iter().map(|site| &site.id as &dyn rusqlite::ToSql));
+                let mut statement = connection.prepare(&format!(
+                    "SELECT DISTINCT item.owner_id FROM evidence AS item
+                      WHERE item.scan_id=?1 AND item.owner_type='site'
+                        AND item.owner_id IN ({marks})
+                        AND json_extract(item.raw_json, '$.properties.occurrence_kind')='dynamic_import'
+                      ORDER BY item.owner_id"
+                ))?;
+                let mut rows = statement.query(parameters.as_slice())?;
+                while let Some(row) = rows.next()? {
+                    work.charge()?;
+                    dynamic_site_ids.insert(row.get::<_, String>(0)?);
+                }
+            }
         }
-        drop(rows);
         let work_used = work.used;
         Ok(HealthRangeInput {
             range: range.clone(),
@@ -1947,6 +1975,17 @@ pub fn resplit_health_range(
     Some((left, right))
 }
 
+fn load_health_range_inbound_edges_sql() -> String {
+    format!(
+        "SELECT {EDGE_COLUMNS} FROM edges AS edge INDEXED BY edges_scan_target
+          WHERE edge.scan_id=?1 AND edge.target BETWEEN ?2 AND ?3
+            AND EXISTS (SELECT 1 FROM nodes AS subject
+                         WHERE subject.scan_id=edge.scan_id AND subject.id=edge.target
+                           AND subject.kind IN {SUBJECT_KINDS_SQL})
+          ORDER BY edge.id"
+    )
+}
+
 /// Subject ids of one range without loading properties; used to re-split a
 /// range that overran its budget before any of its rows were retained.
 pub fn health_range_subject_ids(
@@ -1970,4 +2009,415 @@ pub fn health_range_subject_ids(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    #[test]
+    fn load_health_range_edges_query_uses_edges_scan_target_index() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let sql = load_health_range_inbound_edges_sql();
+        let plan = store
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(["scan-1", "node:a", "node:z"], |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH edge USING INDEX edges_scan_target")),
+            "expected edges_scan_target seek in plan: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.contains("sqlite_autoindex_edges_1")),
+            "unexpected primary-key scan of edges in plan: {plan:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn health_range_plan_and_loaders_work_read_only_with_single_pass_projection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store_path = temp.path().join("store.sqlite");
+        let mut store = Store::open(&store_path)?;
+        let scan_id = "scan-health-range";
+        store.start_scan(scan_id, std::path::Path::new("/repo"), false)?;
+        let events = vec![
+            json!({
+                "event": "scan_started",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 1,
+                "root": "/repo",
+                "project_code_executed": false,
+                "safe_mode": true
+            }),
+            json!({
+                "event": "profile_declared",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 2,
+                "profile": {
+                    "id": "go:default",
+                    "language": "go",
+                    "toolchain": "go 1.26",
+                    "command": "scan",
+                    "target": "linux",
+                    "features": [],
+                    "environment": {},
+                    "properties": {}
+                }
+            }),
+            json!({
+                "event": "node_upsert",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 3,
+                "node": {
+                    "id": "mod:go",
+                    "kind": "module",
+                    "locator": "example.com/mod",
+                    "display_name": "example.com/mod",
+                    "properties": { "language": "go" }
+                }
+            }),
+            json!({
+                "event": "node_upsert",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 4,
+                "node": {
+                    "id": "file:a.go",
+                    "kind": "file",
+                    "locator": "a.go",
+                    "display_name": "a.go",
+                    "properties": { "language": "go" }
+                }
+            }),
+            json!({
+                "event": "node_upsert",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 5,
+                "node": {
+                    "id": "file:b.go",
+                    "kind": "file",
+                    "locator": "b.go",
+                    "display_name": "b.go",
+                    "properties": { "language": "go" }
+                }
+            }),
+            json!({
+                "event": "node_upsert",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 6,
+                "node": {
+                    "id": "unknown:missing",
+                    "kind": "unknown_target",
+                    "locator": "missing",
+                    "display_name": "missing",
+                    "properties": {}
+                }
+            }),
+            json!({
+                "event": "dependency_site",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 7,
+                "site": {
+                    "id": "site:1",
+                    "source": "file:a.go",
+                    "kind": "import",
+                    "specifier": "./b",
+                    "resolution_status": "resolved",
+                    "target_ids": ["file:b.go"],
+                    "profile_id": "go:default",
+                    "precision": "exact",
+                    "evidence": [{
+                        "kind": "source",
+                        "extractor": "go-static",
+                        "extractor_version": "0.1.0",
+                        "path": "a.go",
+                        "start_line": 1,
+                        "start_column": 1,
+                        "end_line": 1,
+                        "end_column": 10,
+                        "detail": "dynamic import",
+                        "properties": { "occurrence_kind": "dynamic_import" }
+                    }]
+                }
+            }),
+            json!({
+                "event": "dependency_site",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 8,
+                "site": {
+                    "id": "site:go-cand",
+                    "source": "file:a.go",
+                    "kind": "module_requirement",
+                    "specifier": "example.com/mod",
+                    "resolution_status": "candidates",
+                    "target_ids": ["mod:go"],
+                    "profile_id": "go:default",
+                    "precision": "heuristic",
+                    "evidence": []
+                }
+            }),
+            json!({
+                "event": "dependency_site",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 9,
+                "site": {
+                    "id": "site:unresolved",
+                    "source": "file:b.go",
+                    "kind": "import",
+                    "specifier": "missing",
+                    "resolution_status": "unresolved",
+                    "target_ids": ["unknown:missing"],
+                    "profile_id": "go:default",
+                    "precision": "exact",
+                    "evidence": []
+                }
+            }),
+            json!({
+                "event": "edge_upsert",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 10,
+                "edge": {
+                    "id": "edge:1",
+                    "site_id": "site:1",
+                    "source": "file:a.go",
+                    "target": "file:b.go",
+                    "kind": "imports",
+                    "phase": "source",
+                    "environment": "default",
+                    "profile_id": "go:default",
+                    "resolution_status": "resolved",
+                    "precision": "exact",
+                    "generated": false,
+                    "evidence": []
+                }
+            }),
+            json!({
+                "event": "edge_upsert",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 11,
+                "edge": {
+                    "id": "edge:go-mod",
+                    "site_id": "site:go-cand",
+                    "source": "file:a.go",
+                    "target": "mod:go",
+                    "kind": "depends_on",
+                    "phase": "source",
+                    "environment": "default",
+                    "profile_id": "go:default",
+                    "resolution_status": "candidates",
+                    "precision": "heuristic",
+                    "generated": false,
+                    "evidence": []
+                }
+            }),
+            json!({
+                "event": "edge_upsert",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 12,
+                "edge": {
+                    "id": "edge:unresolved",
+                    "site_id": "site:unresolved",
+                    "source": "file:b.go",
+                    "target": "unknown:missing",
+                    "kind": "imports",
+                    "phase": "source",
+                    "environment": "default",
+                    "profile_id": "go:default",
+                    "resolution_status": "unresolved",
+                    "precision": "exact",
+                    "generated": false,
+                    "evidence": []
+                }
+            }),
+            json!({
+                "event": "file_completed",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 13,
+                "path": "a.go",
+                "discovered_sites": 2,
+                "emitted_sites": 2,
+                "skipped": false
+            }),
+            json!({
+                "event": "file_completed",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 14,
+                "path": "b.go",
+                "discovered_sites": 1,
+                "emitted_sites": 1,
+                "skipped": false
+            }),
+            json!({
+                "event": "profile_completed",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 15,
+                "profile_id": "go:default",
+                "coverage": {
+                    "profiles": 1,
+                    "files_discovered": 2,
+                    "files_analyzed": 2,
+                    "files_skipped": 0,
+                    "dependency_sites": 3,
+                    "resolved": 1,
+                    "candidates": 1,
+                    "external": 0,
+                    "unresolved": 1,
+                    "unsupported_syntax": 0,
+                    "project_code_executed": false,
+                    "completeness": ["syntax-complete"],
+                    "reasons": []
+                }
+            }),
+            json!({
+                "event": "scan_completed",
+                "protocol_version": "1.0",
+                "scan_id": scan_id,
+                "adapter": "go",
+                "adapter_version": "0.1.0",
+                "seq": 16,
+                "coverage": {
+                    "profiles": 1,
+                    "files_discovered": 2,
+                    "files_analyzed": 2,
+                    "files_skipped": 0,
+                    "dependency_sites": 3,
+                    "resolved": 1,
+                    "candidates": 1,
+                    "external": 0,
+                    "unresolved": 1,
+                    "unsupported_syntax": 0,
+                    "project_code_executed": false,
+                    "completeness": ["syntax-complete"],
+                    "reasons": []
+                }
+            }),
+        ];
+        let event_refs = events.iter().collect::<Vec<_>>();
+        store.ingest_events(&event_refs)?;
+        store.finish_scan(scan_id, "completed", None, true)?;
+        let snapshot_id = store.current_snapshot_id()?.context("current snapshot")?;
+        drop(store);
+
+        let ro = Store::open_read_only(&store_path)?;
+        let cache_size: i64 = ro
+            .connection
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))?;
+        let temp_store: i64 = ro
+            .connection
+            .query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+        assert_eq!(cache_size, -crate::STORE_READ_ONLY_CACHE_SIZE_KIB);
+        assert_eq!(temp_store, 2);
+
+        let limits = HealthRangeLimits {
+            per_range_work: 100_000,
+            max_ranges: 64,
+            planner_rows: 100_000,
+            max_resplit_depth: 4,
+        };
+        let identity =
+            ro.resolve_health_input(HealthInputSelector::CompletedSnapshot(&snapshot_id))?;
+        let plan_first = ro.health_range_plan(&identity, &limits, &mut || false)?;
+        assert_eq!(plan_first.stats.sites, 3);
+        assert_eq!(plan_first.stats.targetless_sites, 0);
+        assert_eq!(plan_first.stats.manifest_sites, 1);
+        assert_eq!(plan_first.stats.site_targets, 3);
+        assert_eq!(plan_first.stats.go_profiles, 1);
+        assert_eq!(plan_first.ranges.len(), 1);
+
+        // Reusing the projection on the same connection yields identical work & digest.
+        let plan_second = ro.health_range_plan(&identity, &limits, &mut || false)?;
+        assert_eq!(plan_first.plan_digest, plan_second.plan_digest);
+        assert_eq!(plan_first.planner_work_used, plan_second.planner_work_used);
+
+        // Global context reuses temp.health_site_targets and matches a fresh connection.
+        let mut budget_with_proj = CountingHealthWorkBudget::new(10_000);
+        let global_with_proj = ro.load_health_global_context(&plan_first, &mut budget_with_proj)?;
+        let ro_fresh = Store::open_read_only(&store_path)?;
+        let mut budget_no_proj = CountingHealthWorkBudget::new(10_000);
+        let global_no_proj =
+            ro_fresh.load_health_global_context(&plan_first, &mut budget_no_proj)?;
+        assert_eq!(
+            global_with_proj.go_candidate_sites,
+            global_no_proj.go_candidate_sites
+        );
+        assert_eq!(global_with_proj.go_candidate_sites.len(), 1);
+        assert_eq!(global_with_proj.work_used, global_no_proj.work_used);
+
+        // Range load returns inbound edge, inbound site, and dynamic_site_ids.
+        let mut range_budget = CountingHealthWorkBudget::new(10_000);
+        let range_input =
+            ro.load_health_range(&plan_first, &plan_first.ranges[0], &mut range_budget)?;
+        assert_eq!(range_input.subjects.len(), 2);
+        assert_eq!(range_input.inbound_edges.len(), 1);
+        assert_eq!(range_input.inbound_sites.len(), 1);
+        assert!(range_input.dynamic_site_ids.contains("site:1"));
+
+        // Budget exhaustion during projection rolls back cleanly without leaving temp tables.
+        let ro_budget = Store::open_read_only(&store_path)?;
+        let tight_limits = HealthRangeLimits {
+            planner_rows: 8,
+            ..limits
+        };
+        let err = ro_budget
+            .health_range_plan(&identity, &tight_limits, &mut || false)
+            .unwrap_err();
+        assert_eq!(
+            health_work_error(&err),
+            Some(HealthWorkError::ResourceExhausted)
+        );
+        assert!(has_site_target_projection(&ro_budget.connection, scan_id)?.is_none());
+        Ok(())
+    }
 }

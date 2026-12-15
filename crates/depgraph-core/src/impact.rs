@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path},
     process::{Child, Command, Stdio},
     sync::{
@@ -512,6 +512,22 @@ pub(crate) fn read_git_churn_cancellable(
     root: &Path,
     maximum_commits: u32,
     path_filters: &[String],
+    is_cancelled: impl FnMut() -> bool,
+) -> Result<GitChurn> {
+    read_git_churn_with_output_limit_cancellable(
+        root,
+        maximum_commits,
+        path_filters,
+        MAX_GIT_OUTPUT_BYTES,
+        is_cancelled,
+    )
+}
+
+fn read_git_churn_with_output_limit_cancellable(
+    root: &Path,
+    maximum_commits: u32,
+    path_filters: &[String],
+    maximum_output_bytes: usize,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<GitChurn> {
     if maximum_commits == 0 {
@@ -570,50 +586,119 @@ pub(crate) fn read_git_churn_cancellable(
 
     let mut counts_by_path = BTreeMap::<String, u64>::new();
     let mut path_occurrences = 0_usize;
-    for oid in commits {
-        check_cancelled(&mut is_cancelled)?;
-        let paths = git_bytes_cancellable(
+    if !commits.is_empty() {
+        read_git_churn_diff_tree_chunk(
             &git,
             &repository_root,
-            [
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "-z",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--ignore-submodules=none",
-                oid.as_str(),
-            ],
+            &prefix,
+            &commits,
+            maximum_output_bytes,
             &mut is_cancelled,
-        )?;
-        parse_nul_paths(&paths, &prefix, &mut is_cancelled, |path| {
-            if path_occurrences >= MAX_CHANGED_PATHS {
-                return Err(ImpactChangedSetPreprocessingExhausted {
-                    limit: crate::DepgraphResourceLimit::ChangedPaths,
-                    maximum: MAX_CHANGED_PATHS,
+            &mut |path| {
+                if path_occurrences >= MAX_CHANGED_PATHS {
+                    return Err(ImpactChangedSetPreprocessingExhausted {
+                        limit: crate::DepgraphResourceLimit::ChangedPaths,
+                        maximum: MAX_CHANGED_PATHS,
+                    }
+                    .into());
                 }
-                .into());
-            }
-            path_occurrences += 1;
-            if normalized_filters.is_empty()
-                || normalized_filters
-                    .iter()
-                    .any(|filter| path_matches_filter(&path, filter))
-            {
-                let count = counts_by_path.entry(path).or_insert(0);
-                *count = count.saturating_add(1);
-            }
-            Ok(())
-        })?;
+                path_occurrences += 1;
+                if normalized_filters.is_empty()
+                    || normalized_filters
+                        .iter()
+                        .any(|filter| path_matches_filter(&path, filter))
+                {
+                    let count = counts_by_path.entry(path).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                Ok(())
+            },
+        )?;
     }
     Ok(GitChurn {
         head,
         counts_by_path,
     })
+}
+
+fn is_input_bytes_exhausted(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ImpactChangedSetPreprocessingExhausted>()
+        .is_some_and(|exhausted| exhausted.limit == crate::DepgraphResourceLimit::InputBytes)
+}
+
+fn read_git_churn_diff_tree_chunk(
+    git: &Path,
+    repository_root: &Path,
+    prefix: &str,
+    commits: &[String],
+    maximum_output_bytes: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+    visit: &mut impl FnMut(String) -> Result<()>,
+) -> Result<()> {
+    if commits.is_empty() {
+        return Ok(());
+    }
+    check_cancelled(is_cancelled)?;
+    let stdin_len = commits.iter().map(|oid| oid.len() + 1).sum();
+    let mut commit_stdin = Vec::with_capacity(stdin_len);
+    for oid in commits {
+        commit_stdin.extend_from_slice(oid.as_bytes());
+        commit_stdin.push(b'\n');
+    }
+    let pathspec = (!prefix.is_empty()).then(|| format!(":(top,literal){prefix}"));
+    let mut args = vec![
+        "diff-tree",
+        "--stdin",
+        "--root",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+    ];
+    if let Some(pathspec) = pathspec.as_deref() {
+        args.push("--");
+        args.push(pathspec);
+    }
+    match git_bytes_with_stdin_and_limit_cancellable(
+        git,
+        repository_root,
+        args,
+        Some(commit_stdin),
+        maximum_output_bytes,
+        is_cancelled,
+    ) {
+        Ok(paths) => parse_nul_paths(&paths, prefix, is_cancelled, visit),
+        Err(error) if is_input_bytes_exhausted(&error) && commits.len() > 1 => {
+            // Preserve the per-commit output byte bound: if a batched invocation
+            // exceeds the byte cap across multiple commits, bisect until each
+            // chunk fits or a single commit genuinely exceeds the cap.
+            let mid = commits.len() / 2;
+            read_git_churn_diff_tree_chunk(
+                git,
+                repository_root,
+                prefix,
+                &commits[..mid],
+                maximum_output_bytes,
+                is_cancelled,
+                visit,
+            )?;
+            read_git_churn_diff_tree_chunk(
+                git,
+                repository_root,
+                prefix,
+                &commits[mid..],
+                maximum_output_bytes,
+                is_cancelled,
+                visit,
+            )
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn path_matches_filter(path: &str, filter: &str) -> bool {
@@ -678,6 +763,34 @@ fn git_bytes_cancellable<'a>(
     args: impl IntoIterator<Item = &'a str>,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<u8>> {
+    git_bytes_with_stdin_cancellable(git, root, args, None, is_cancelled)
+}
+
+fn git_bytes_with_stdin_cancellable<'a>(
+    git: &Path,
+    root: &Path,
+    args: impl IntoIterator<Item = &'a str>,
+    stdin_input: Option<Vec<u8>>,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<u8>> {
+    git_bytes_with_stdin_and_limit_cancellable(
+        git,
+        root,
+        args,
+        stdin_input,
+        MAX_GIT_OUTPUT_BYTES,
+        is_cancelled,
+    )
+}
+
+fn git_bytes_with_stdin_and_limit_cancellable<'a>(
+    git: &Path,
+    root: &Path,
+    args: impl IntoIterator<Item = &'a str>,
+    stdin_input: Option<Vec<u8>>,
+    maximum_output_bytes: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<u8>> {
     check_cancelled(is_cancelled)?;
     let mut command = Command::new(git);
     command
@@ -695,7 +808,11 @@ fn git_bytes_cancellable<'a>(
         .arg(root)
         .args(args)
         .env("PAGER", "cat")
-        .stdin(Stdio::null())
+        .stdin(if stdin_input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, _) in std::env::vars_os() {
@@ -710,25 +827,48 @@ fn git_bytes_cancellable<'a>(
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "cat");
-    run_bounded_child_cancellable(command, MAX_GIT_OUTPUT_BYTES, is_cancelled)
+    run_bounded_child_cancellable(command, stdin_input, maximum_output_bytes, is_cancelled)
 }
 
 fn run_bounded_child_cancellable(
     mut command: Command,
+    stdin_input: Option<Vec<u8>>,
     maximum_output_bytes: usize,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<u8>> {
     let mut child = command
         .spawn()
         .context("failed to run read-only Git query")?;
+    let stop_stdin = Arc::new(AtomicBool::new(false));
+    let stdin_writer = if let Some(input) = stdin_input {
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Git stdin pipe is unavailable");
+        };
+        let stop_flag = Arc::clone(&stop_stdin);
+        Some(thread::spawn(move || {
+            write_stdin_pipe(stdin, &input, &stop_flag)
+        }))
+    } else {
+        None
+    };
     let Some(stdout) = child.stdout.take() else {
+        stop_stdin.store(true, Ordering::Release);
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(writer) = stdin_writer {
+            let _ = writer.join();
+        }
         bail!("Git stdout pipe is unavailable");
     };
     let Some(stderr) = child.stderr.take() else {
+        stop_stdin.store(true, Ordering::Release);
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(writer) = stdin_writer {
+            let _ = writer.join();
+        }
         bail!("Git stderr pipe is unavailable");
     };
     let overflow = Arc::new(AtomicBool::new(false));
@@ -738,13 +878,16 @@ fn run_bounded_child_cancellable(
         thread::spawn(move || read_bounded_pipe(stdout, maximum_output_bytes, &stdout_overflow));
     let stderr_reader =
         thread::spawn(move || read_bounded_pipe(stderr, maximum_output_bytes, &stderr_overflow));
+    let mut poll_ms = 1_u64;
     let status = loop {
         if is_cancelled() {
-            kill_reap_and_join(&mut child, stdout_reader, stderr_reader);
+            stop_stdin.store(true, Ordering::Release);
+            kill_reap_and_join(&mut child, stdin_writer, stdout_reader, stderr_reader);
             bail!("Git changed-set query was cancelled");
         }
         if overflow.load(Ordering::Acquire) {
-            kill_reap_and_join(&mut child, stdout_reader, stderr_reader);
+            stop_stdin.store(true, Ordering::Release);
+            kill_reap_and_join(&mut child, stdin_writer, stdout_reader, stderr_reader);
             check_cancelled(is_cancelled)?;
             return Err(ImpactChangedSetPreprocessingExhausted {
                 limit: crate::DepgraphResourceLimit::InputBytes,
@@ -756,11 +899,21 @@ fn run_bounded_child_cancellable(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(_) => {
-                kill_reap_and_join(&mut child, stdout_reader, stderr_reader);
+                stop_stdin.store(true, Ordering::Release);
+                kill_reap_and_join(&mut child, stdin_writer, stdout_reader, stderr_reader);
                 bail!("failed to poll read-only Git query");
             }
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(5);
+    };
+    let stdin_result = match stdin_writer {
+        Some(writer) => Some(
+            writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("Git stdin writer failed"))?,
+        ),
+        None => None,
     };
     let stdout = stdout_reader
         .join()
@@ -781,16 +934,44 @@ fn run_bounded_child_cancellable(
     if !status.success() {
         bail!("read-only Git query failed");
     }
+    if let Some(stdin_result) = stdin_result {
+        stdin_result?;
+    }
     Ok(stdout)
+}
+
+fn write_stdin_pipe(mut pipe: impl Write, input: &[u8], stop: &AtomicBool) -> std::io::Result<()> {
+    const CHUNK_BYTES: usize = 8 * 1024;
+
+    for chunk in input.chunks(CHUNK_BYTES) {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match pipe.write_all(chunk) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::BrokenPipe
+                    || stop.load(Ordering::Acquire) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn kill_reap_and_join(
     child: &mut Child,
+    stdin_writer: Option<thread::JoinHandle<std::io::Result<()>>>,
     stdout_reader: thread::JoinHandle<std::io::Result<Vec<u8>>>,
     stderr_reader: thread::JoinHandle<std::io::Result<Vec<u8>>>,
 ) {
     let _ = child.kill();
     let _ = child.wait();
+    if let Some(writer) = stdin_writer {
+        let _ = writer.join();
+    }
     let _ = stdout_reader.join();
     let _ = stderr_reader.join();
 }
@@ -1340,17 +1521,17 @@ static CHANGED_SET_WORK_ITEMS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Default)]
-struct TraversalBudget {
-    node_ids: BTreeSet<String>,
-    edge_ids: BTreeSet<String>,
+struct TraversalBudget<'a> {
+    node_ids: BTreeSet<&'a str>,
+    edge_ids: BTreeSet<&'a str>,
     complete: bool,
     diagnostics: BTreeMap<String, ImpactDiagnostic>,
 }
 
-impl TraversalBudget {
-    fn new(root_id: &str) -> Self {
+impl<'a> TraversalBudget<'a> {
+    fn new(root_id: &'a str) -> Self {
         Self {
-            node_ids: BTreeSet::from([root_id.to_owned()]),
+            node_ids: BTreeSet::from([root_id]),
             edge_ids: BTreeSet::new(),
             complete: true,
             diagnostics: BTreeMap::new(),
@@ -1365,8 +1546,8 @@ impl TraversalBudget {
         }
     }
 
-    fn admit_edge(&mut self, edge: &EdgeRecord, filters: &ImpactFilters) -> bool {
-        if self.edge_ids.contains(&edge.id) {
+    fn admit_edge(&mut self, edge: &'a EdgeRecord, filters: &ImpactFilters) -> bool {
+        if self.edge_ids.contains(edge.id.as_str()) {
             return true;
         }
         if self.edge_ids.len() >= filters.max_edges {
@@ -1380,11 +1561,11 @@ impl TraversalBudget {
             );
             return false;
         }
-        self.edge_ids.insert(edge.id.clone());
+        self.edge_ids.insert(edge.id.as_str());
         true
     }
 
-    fn admit_node(&mut self, node_id: &str, filters: &ImpactFilters) -> bool {
+    fn admit_node(&mut self, node_id: &'a str, filters: &ImpactFilters) -> bool {
         if self.node_ids.contains(node_id) {
             return true;
         }
@@ -1399,7 +1580,7 @@ impl TraversalBudget {
             );
             return false;
         }
-        self.node_ids.insert(node_id.to_owned());
+        self.node_ids.insert(node_id);
         true
     }
 
@@ -1440,12 +1621,12 @@ pub(crate) fn impact_cancellable(
     let mut node_map = BTreeMap::new();
     for node in &snapshot.nodes {
         check_cancelled(&mut is_cancelled)?;
-        node_map.insert(node.id.clone(), node.clone());
+        node_map.insert(node.id.as_str(), node);
     }
     let mut edge_map = BTreeMap::new();
     for edge in &snapshot.edges {
         check_cancelled(&mut is_cancelled)?;
-        edge_map.insert(edge.id.clone(), edge);
+        edge_map.insert(edge.id.as_str(), edge);
     }
     let mappings = changed_set
         .map(|set| map_changed_set_cancellable(snapshot, set, &mut is_cancelled))
@@ -1459,32 +1640,27 @@ pub(crate) fn impact_cancellable(
     let mut changed_nodes = Vec::new();
     for id in &changed_ids {
         check_cancelled(&mut is_cancelled)?;
-        if let Some(node) = node_map.get(id).cloned() {
-            changed_nodes.push(node);
+        if let Some(&node) = node_map.get(id.as_str()) {
+            changed_nodes.push(node.clone());
         }
     }
-    let mut budget = TraversalBudget::new(&root.id);
+    let mut budget = TraversalBudget::new(root.id.as_str());
     let runtime_contexts =
         runtime_context_index_cancellable(snapshot, &filters, &mut is_cancelled)?;
-    let forward = adjacency_cancellable(
-        snapshot,
-        false,
-        &filters,
-        runtime_contexts.as_ref(),
-        &mut is_cancelled,
-    )?;
-    let reverse = adjacency_cancellable(
-        snapshot,
-        true,
-        &filters,
-        runtime_contexts.as_ref(),
-        &mut is_cancelled,
-    )?;
     let root_path = if changed_ids.contains(&root.id) {
         Some(Vec::new())
+    } else if changed_ids.is_empty() {
+        None
     } else {
+        let forward = adjacency_cancellable(
+            snapshot,
+            false,
+            &filters,
+            runtime_contexts.as_ref(),
+            &mut is_cancelled,
+        )?;
         shortest_path_to_changed(
-            &root.id,
+            root.id.as_str(),
             &changed_ids,
             &forward,
             &edge_map,
@@ -1496,12 +1672,24 @@ pub(crate) fn impact_cancellable(
     let root_impacted = root_path.is_some();
     let mut impacts = Vec::new();
     if let Some(root_path) = root_path {
+        let reverse = adjacency_cancellable(
+            snapshot,
+            true,
+            &filters,
+            runtime_contexts.as_ref(),
+            &mut is_cancelled,
+        )?;
         let changed_node_id = root_path
             .last()
-            .map(|edge: &EdgeRecord| edge.target.clone())
+            .map(|edge: &&EdgeRecord| edge.target.clone())
             .unwrap_or_else(|| root.id.clone());
-        let scoped =
-            reverse_path_index(&root.id, &reverse, &filters, &mut budget, &mut is_cancelled)?;
+        let scoped = reverse_path_index(
+            root.id.as_str(),
+            &reverse,
+            &filters,
+            &mut budget,
+            &mut is_cancelled,
+        )?;
         preflight_path_materialization(&scoped, root_path.len(), &node_map, &mut is_cancelled)?;
         let evidence_filter = GraphQueryFilter {
             phases: filters.phases.clone(),
@@ -1510,7 +1698,7 @@ pub(crate) fn impact_cancellable(
             environments: filters.environments.clone(),
         };
         let mut projection_edges = Vec::new();
-        for edge_id in scoped.successor.values() {
+        for &edge_id in scoped.successor.values() {
             check_cancelled(&mut is_cancelled)?;
             projection_edges.push(
                 edge_map
@@ -1519,7 +1707,7 @@ pub(crate) fn impact_cancellable(
                     .ok_or_else(|| anyhow::anyhow!("impact reverse path edge is unavailable"))?,
             );
         }
-        for edge in &root_path {
+        for &edge in &root_path {
             check_cancelled(&mut is_cancelled)?;
             projection_edges.push(edge);
         }
@@ -1532,15 +1720,15 @@ pub(crate) fn impact_cancellable(
         )?;
         for (node_id, depth) in scoped.depths {
             check_cancelled(&mut is_cancelled)?;
-            let Some(node) = node_map.get(&node_id).cloned() else {
+            let Some(&node) = node_map.get(node_id) else {
                 continue;
             };
             let path_length = depth + root_path.len();
             let mut dependency_path = Vec::with_capacity(path_length);
-            let mut current = node_id.as_str();
-            while current != root.id {
+            let mut current = node_id;
+            while current != root.id.as_str() {
                 check_cancelled(&mut is_cancelled)?;
-                let edge_id = scoped.successor.get(current).ok_or_else(|| {
+                let &edge_id = scoped.successor.get(current).ok_or_else(|| {
                     anyhow::anyhow!("impact reverse path successor is unavailable")
                 })?;
                 let edge = edge_map
@@ -1550,12 +1738,12 @@ pub(crate) fn impact_cancellable(
                 dependency_path.push(path_steps.materialize(edge, &mut is_cancelled)?);
                 current = edge.target.as_str();
             }
-            for edge in &root_path {
+            for &edge in &root_path {
                 check_cancelled(&mut is_cancelled)?;
                 dependency_path.push(path_steps.materialize(edge, &mut is_cancelled)?);
             }
             impacts.push(ImpactNode {
-                node,
+                node: node.clone(),
                 depth,
                 changed_node_id: changed_node_id.clone(),
                 dependency_path,
@@ -1601,20 +1789,20 @@ pub(crate) fn impact_changed_set_cancellable(
     let mut node_map = BTreeMap::new();
     for node in &snapshot.nodes {
         check_cancelled(&mut is_cancelled)?;
-        node_map.insert(node.id.clone(), node.clone());
+        node_map.insert(node.id.as_str(), node);
     }
     let mut edge_map = BTreeMap::new();
     for edge in &snapshot.edges {
         check_cancelled(&mut is_cancelled)?;
-        edge_map.insert(edge.id.clone(), edge);
+        edge_map.insert(edge.id.as_str(), edge);
     }
     let mappings = map_changed_set_cancellable(snapshot, changed_set, &mut is_cancelled)?;
     let changed_ids = changed_node_ids_cancellable(&mappings, &mut is_cancelled)?;
     let mut changed_nodes = Vec::new();
     for id in &changed_ids {
         check_cancelled(&mut is_cancelled)?;
-        if let Some(node) = node_map.get(id).cloned() {
-            changed_nodes.push(node);
+        if let Some(&node) = node_map.get(id.as_str()) {
+            changed_nodes.push(node.clone());
         }
     }
 
@@ -1624,10 +1812,13 @@ pub(crate) fn impact_changed_set_cancellable(
     let mut seeds = BTreeSet::new();
     for node in &changed_nodes {
         check_cancelled(&mut is_cancelled)?;
-        if !budget.admit_node(&node.id, &filters) {
+        let Some(&snapshot_node) = node_map.get(node.id.as_str()) else {
+            continue;
+        };
+        if !budget.admit_node(snapshot_node.id.as_str(), &filters) {
             break;
         }
-        seeds.insert(node.id.clone());
+        seeds.insert(snapshot_node.id.as_str());
     }
     let runtime_contexts =
         runtime_context_index_cancellable(snapshot, &filters, &mut is_cancelled)?;
@@ -1639,7 +1830,7 @@ pub(crate) fn impact_changed_set_cancellable(
         &mut is_cancelled,
     )?;
     let scoped = reverse_path_index_from_seeds(
-        seeds.iter().map(String::as_str),
+        seeds.iter().copied(),
         &reverse,
         &filters,
         &mut budget,
@@ -1647,9 +1838,9 @@ pub(crate) fn impact_changed_set_cancellable(
     )?;
     let seeds_by_path = changed_path_seeds(&mappings, &seeds, &mut is_cancelled)?;
     let mut scoped_ids = BTreeSet::new();
-    for node_id in scoped.depths.keys() {
+    for &node_id in scoped.depths.keys() {
         check_cancelled(&mut is_cancelled)?;
-        scoped_ids.insert(node_id.clone());
+        scoped_ids.insert(node_id);
     }
     let mut attribution = attribute_changed_paths_with_limit(
         &seeds_by_path,
@@ -1668,7 +1859,7 @@ pub(crate) fn impact_changed_set_cancellable(
         environments: filters.environments.clone(),
     };
     let mut projection_edges = Vec::new();
-    for edge_id in scoped.successor.values() {
+    for &edge_id in scoped.successor.values() {
         check_cancelled(&mut is_cancelled)?;
         projection_edges.push(
             edge_map
@@ -1685,14 +1876,14 @@ pub(crate) fn impact_changed_set_cancellable(
         &mut is_cancelled,
     )?;
     let mut impacts = Vec::new();
-    for (node_id, depth) in &scoped.depths {
+    for (&node_id, &depth) in &scoped.depths {
         check_cancelled(&mut is_cancelled)?;
-        let Some(node) = node_map.get(node_id).cloned() else {
+        let Some(&node) = node_map.get(node_id) else {
             continue;
         };
-        let mut dependency_path = Vec::with_capacity(*depth);
-        let mut current = node_id.as_str();
-        while let Some(edge_id) = scoped.successor.get(current) {
+        let mut dependency_path = Vec::with_capacity(depth);
+        let mut current = node_id;
+        while let Some(&edge_id) = scoped.successor.get(current) {
             check_cancelled(&mut is_cancelled)?;
             let edge = edge_map
                 .get(edge_id)
@@ -1702,8 +1893,8 @@ pub(crate) fn impact_changed_set_cancellable(
             current = edge.target.as_str();
         }
         impacts.push(ChangedSetImpactNode {
-            node,
-            depth: *depth,
+            node: node.clone(),
+            depth,
             changed_node_id: current.to_owned(),
             changed_paths: attribution.remove(node_id).unwrap_or_default(),
             dependency_path,
@@ -1781,7 +1972,7 @@ fn changed_path_label(change: &GitChange) -> Option<&str> {
 
 type KeyedDiagnostics = BTreeMap<(String, String), ImpactDiagnostic>;
 
-fn keyed_budget_diagnostics(budget: TraversalBudget) -> KeyedDiagnostics {
+fn keyed_budget_diagnostics(budget: TraversalBudget<'_>) -> KeyedDiagnostics {
     budget
         .diagnostics
         .into_values()
@@ -1830,23 +2021,23 @@ fn finalize_diagnostics(
 }
 
 /// Groups the admitted BFS sources by the changed path that mapped to them.
-fn changed_path_seeds(
-    mappings: &[ChangedNodeMapping],
-    seeds: &BTreeSet<String>,
+fn changed_path_seeds<'a>(
+    mappings: &'a [ChangedNodeMapping],
+    seeds: &BTreeSet<&str>,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut seeds_by_path = BTreeMap::<String, BTreeSet<String>>::new();
+) -> Result<BTreeMap<&'a str, BTreeSet<&'a str>>> {
+    let mut seeds_by_path = BTreeMap::<&'a str, BTreeSet<&'a str>>::new();
     for mapping in mappings {
         let Some(path) = changed_path_label(&mapping.change) else {
             continue;
         };
         for node_id in &mapping.correlated_node_ids {
             check_cancelled(is_cancelled)?;
-            if seeds.contains(node_id) {
+            if seeds.contains(node_id.as_str()) {
                 seeds_by_path
-                    .entry(path.to_owned())
+                    .entry(path)
                     .or_default()
-                    .insert(node_id.clone());
+                    .insert(node_id.as_str());
             }
         }
     }
@@ -1856,37 +2047,34 @@ fn changed_path_seeds(
 /// Lists, for every node in `scoped`, each changed path whose own reverse
 /// traversal (with the same depth bound) reaches it. Traversal stays inside
 /// `scoped`, the node set the shared multi-source BFS already admitted.
-fn attribute_changed_paths_with_limit(
-    seeds_by_path: &BTreeMap<String, BTreeSet<String>>,
-    scoped: &BTreeSet<String>,
-    reverse: &BTreeMap<String, Vec<&EdgeRecord>>,
+fn attribute_changed_paths_with_limit<'a>(
+    seeds_by_path: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    scoped: &BTreeSet<&str>,
+    reverse: &BTreeMap<&str, Vec<&'a EdgeRecord>>,
     filters: &ImpactFilters,
     maximum_work: usize,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<BTreeMap<String, Vec<String>>> {
+) -> Result<BTreeMap<&'a str, Vec<String>>> {
     let mut work = ChangedPathAttributionWork::new(maximum_work);
-    let mut reached = BTreeMap::<String, BTreeSet<&str>>::new();
-    for (path, seeds) in seeds_by_path {
+    let mut reached = BTreeMap::<&'a str, BTreeSet<&'a str>>::new();
+    for (&path, seeds) in seeds_by_path {
         let mut queue = VecDeque::new();
         let mut seen = BTreeSet::new();
-        for seed in seeds {
+        for &seed in seeds {
             work.step(is_cancelled)?;
-            if scoped.contains(seed) && seen.insert(seed.as_str()) {
-                queue.push_back((seed.as_str(), 0_usize));
+            if scoped.contains(seed) && seen.insert(seed) {
+                queue.push_back((seed, 0_usize));
             }
         }
         while let Some((node_id, depth)) = queue.pop_front() {
             work.step(is_cancelled)?;
-            reached
-                .entry(node_id.to_owned())
-                .or_default()
-                .insert(path.as_str());
+            reached.entry(node_id).or_default().insert(path);
             if filters.depth.is_some_and(|limit| depth >= limit) {
                 continue;
             }
             for edge in reverse.get(node_id).into_iter().flatten() {
                 work.step(is_cancelled)?;
-                if scoped.contains(&edge.source) && seen.insert(edge.source.as_str()) {
+                if scoped.contains(edge.source.as_str()) && seen.insert(edge.source.as_str()) {
                     queue.push_back((edge.source.as_str(), depth + 1));
                 }
             }
@@ -1939,7 +2127,7 @@ fn adjacency_cancellable<'a>(
     filters: &ImpactFilters,
     runtime_contexts: Option<&BTreeMap<String, RuntimeEdgeContext>>,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<BTreeMap<String, Vec<&'a EdgeRecord>>> {
+) -> Result<BTreeMap<&'a str, Vec<&'a EdgeRecord>>> {
     adjacency_with_limit(
         snapshot,
         reverse,
@@ -1957,9 +2145,9 @@ fn adjacency_with_limit<'a>(
     runtime_contexts: Option<&BTreeMap<String, RuntimeEdgeContext>>,
     maximum_work: usize,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<BTreeMap<String, Vec<&'a EdgeRecord>>> {
+) -> Result<BTreeMap<&'a str, Vec<&'a EdgeRecord>>> {
     let mut work = ImpactAdjacencyWork::new(maximum_work);
-    let mut ordered = BTreeMap::<String, BTreeMap<(String, String), &EdgeRecord>>::new();
+    let mut ordered = BTreeMap::<&'a str, BTreeMap<(&'a str, &'a str), &'a EdgeRecord>>::new();
     for edge in &snapshot.edges {
         work.step(is_cancelled)?;
         #[cfg(test)]
@@ -1968,12 +2156,20 @@ fn adjacency_with_limit<'a>(
             continue;
         }
         work.step(is_cancelled)?;
-        let key = if reverse { &edge.target } else { &edge.source };
-        let next = if reverse { &edge.source } else { &edge.target };
+        let key = if reverse {
+            edge.target.as_str()
+        } else {
+            edge.source.as_str()
+        };
+        let next = if reverse {
+            edge.source.as_str()
+        } else {
+            edge.target.as_str()
+        };
         ordered
-            .entry(key.clone())
+            .entry(key)
             .or_default()
-            .insert((next.clone(), edge.id.clone()), edge);
+            .insert((next, edge.id.as_str()), edge);
         #[cfg(test)]
         IMPACT_ADJACENCY_INSERT_VISITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -2290,39 +2486,41 @@ static RUNTIME_CONTEXT_WORK_ITEMS: std::sync::atomic::AtomicUsize =
 static RUNTIME_CONTEXT_OUTPUT_VALUE_VISITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-fn shortest_path_to_changed(
-    root_id: &str,
+fn shortest_path_to_changed<'a>(
+    root_id: &'a str,
     changed_ids: &BTreeSet<String>,
-    adjacency: &BTreeMap<String, Vec<&EdgeRecord>>,
-    edge_map: &BTreeMap<String, &EdgeRecord>,
+    adjacency: &BTreeMap<&'a str, Vec<&'a EdgeRecord>>,
+    edge_map: &BTreeMap<&'a str, &'a EdgeRecord>,
     filters: &ImpactFilters,
-    budget: &mut TraversalBudget,
+    budget: &mut TraversalBudget<'a>,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<Option<Vec<EdgeRecord>>> {
+) -> Result<Option<Vec<&'a EdgeRecord>>> {
     if changed_ids.is_empty() {
         return Ok(None);
     }
-    let mut queue = VecDeque::from([root_id.to_owned()]);
-    let mut seen = BTreeSet::from([root_id.to_owned()]);
-    let mut predecessor = BTreeMap::<String, String>::new();
+    let mut queue = VecDeque::from([root_id]);
+    let mut seen = BTreeSet::from([root_id]);
+    let mut predecessor = BTreeMap::<&'a str, &'a str>::new();
     let mut found = None;
     'search: while let Some(node_id) = queue.pop_front() {
         check_cancelled(is_cancelled)?;
-        for edge in adjacency.get(&node_id).into_iter().flatten() {
+        for &edge in adjacency.get(node_id).into_iter().flatten() {
             check_cancelled(is_cancelled)?;
             if !budget.admit_edge(edge, filters) {
                 break 'search;
             }
-            if !seen.contains(&edge.target) && !budget.admit_node(&edge.target, filters) {
+            if !seen.contains(edge.target.as_str())
+                && !budget.admit_node(edge.target.as_str(), filters)
+            {
                 break 'search;
             }
-            if seen.insert(edge.target.clone()) {
-                predecessor.insert(edge.target.clone(), edge.id.clone());
+            if seen.insert(edge.target.as_str()) {
+                predecessor.insert(edge.target.as_str(), edge.id.as_str());
                 if changed_ids.contains(&edge.target) {
-                    found = Some(edge.target.clone());
+                    found = Some(edge.target.as_str());
                     break 'search;
                 }
-                queue.push_back(edge.target.clone());
+                queue.push_back(edge.target.as_str());
             }
         }
     }
@@ -2339,52 +2537,52 @@ fn shortest_path_to_changed(
             }
             .into());
         }
-        let Some(edge_id) = predecessor.get(&current) else {
+        let Some(&edge_id) = predecessor.get(current) else {
             return Ok(None);
         };
-        let Some(edge) = edge_map.get(edge_id).copied() else {
+        let Some(&edge) = edge_map.get(edge_id) else {
             return Ok(None);
         };
-        reversed.push(edge.clone());
-        current = edge.source.clone();
+        reversed.push(edge);
+        current = edge.source.as_str();
     }
     reversed.reverse();
     Ok(Some(reversed))
 }
 
-struct ReversePathIndex {
-    successor: BTreeMap<String, String>,
-    depths: BTreeMap<String, usize>,
+struct ReversePathIndex<'a> {
+    successor: BTreeMap<&'a str, &'a str>,
+    depths: BTreeMap<&'a str, usize>,
 }
 
-fn reverse_path_index(
-    root_id: &str,
-    adjacency: &BTreeMap<String, Vec<&EdgeRecord>>,
+fn reverse_path_index<'a>(
+    root_id: &'a str,
+    adjacency: &BTreeMap<&'a str, Vec<&'a EdgeRecord>>,
     filters: &ImpactFilters,
-    budget: &mut TraversalBudget,
+    budget: &mut TraversalBudget<'a>,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<ReversePathIndex> {
+) -> Result<ReversePathIndex<'a>> {
     reverse_path_index_from_seeds([root_id], adjacency, filters, budget, is_cancelled)
 }
 
 /// Multi-source reverse BFS: every seed starts at depth 0, so each reached
 /// node records the distance to, and a successor chain toward, its nearest
 /// seed. Seeds must already be admitted to `budget`.
-fn reverse_path_index_from_seeds<'s>(
-    seeds: impl IntoIterator<Item = &'s str>,
-    adjacency: &BTreeMap<String, Vec<&EdgeRecord>>,
+fn reverse_path_index_from_seeds<'a>(
+    seeds: impl IntoIterator<Item = &'a str>,
+    adjacency: &BTreeMap<&'a str, Vec<&'a EdgeRecord>>,
     filters: &ImpactFilters,
-    budget: &mut TraversalBudget,
+    budget: &mut TraversalBudget<'a>,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<ReversePathIndex> {
+) -> Result<ReversePathIndex<'a>> {
     let mut queue = VecDeque::new();
     let mut seen = BTreeSet::new();
-    let mut successor = BTreeMap::<String, String>::new();
+    let mut successor = BTreeMap::<&'a str, &'a str>::new();
     let mut depths = BTreeMap::new();
     for seed in seeds {
-        if seen.insert(seed.to_owned()) {
-            depths.insert(seed.to_owned(), 0_usize);
-            queue.push_back((seed.to_owned(), 0_usize));
+        if seen.insert(seed) {
+            depths.insert(seed, 0_usize);
+            queue.push_back((seed, 0_usize));
         }
     }
     'search: while let Some((node_id, depth)) = queue.pop_front() {
@@ -2392,18 +2590,20 @@ fn reverse_path_index_from_seeds<'s>(
         if filters.depth.is_some_and(|limit| depth >= limit) {
             continue;
         }
-        for edge in adjacency.get(&node_id).into_iter().flatten() {
+        for &edge in adjacency.get(node_id).into_iter().flatten() {
             check_cancelled(is_cancelled)?;
             if !budget.admit_edge(edge, filters) {
                 break 'search;
             }
-            if !seen.contains(&edge.source) && !budget.admit_node(&edge.source, filters) {
+            if !seen.contains(edge.source.as_str())
+                && !budget.admit_node(edge.source.as_str(), filters)
+            {
                 break 'search;
             }
-            if seen.insert(edge.source.clone()) {
-                successor.insert(edge.source.clone(), edge.id.clone());
-                depths.insert(edge.source.clone(), depth + 1);
-                queue.push_back((edge.source.clone(), depth + 1));
+            if seen.insert(edge.source.as_str()) {
+                successor.insert(edge.source.as_str(), edge.id.as_str());
+                depths.insert(edge.source.as_str(), depth + 1);
+                queue.push_back((edge.source.as_str(), depth + 1));
             }
         }
     }
@@ -2413,9 +2613,9 @@ fn reverse_path_index_from_seeds<'s>(
 }
 
 fn preflight_path_materialization(
-    paths: &ReversePathIndex,
+    paths: &ReversePathIndex<'_>,
     suffix_length: usize,
-    nodes: &BTreeMap<String, NodeRecord>,
+    nodes: &BTreeMap<&str, &NodeRecord>,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<()> {
     let mut cumulative_steps = 0_usize;
@@ -2703,7 +2903,7 @@ mod tests {
             .stderr(Stdio::piped());
 
         let started = Instant::now();
-        let error = run_bounded_child_cancellable(command, 64, &mut || false)
+        let error = run_bounded_child_cancellable(command, None, 64, &mut || false)
             .expect_err("unbounded helper output must fail closed");
         assert!(is_resource_exhausted(&error));
         assert_eq!(
@@ -4091,12 +4291,11 @@ mod tests {
         let filters = unbounded_filters()?;
         let reverse = adjacency_cancellable(&snapshot, true, &filters, None, &mut || false)?;
         let seeds = BTreeMap::from([
-            ("src/a.ts".to_owned(), BTreeSet::from(["a".to_owned()])),
-            ("src/b.ts".to_owned(), BTreeSet::from(["b".to_owned()])),
+            ("src/a.ts", BTreeSet::from(["a"])),
+            ("src/b.ts", BTreeSet::from(["b"])),
         ]);
         let scoped = ["a", "b", "c", "d", "e", "f", "g"]
             .into_iter()
-            .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         let attribution = attribute_changed_paths_with_limit(
             &seeds,
@@ -4113,6 +4312,127 @@ mod tests {
             })
             .unwrap_err();
         assert!(is_resource_exhausted(&error), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_git_churn_matches_per_commit_semantics_for_root_merge_empty_and_subdir() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        run_git(root, &["init", "-b", "main"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test User"]);
+
+        fs::create_dir_all(root.join("pkg/src"))?;
+        fs::write(root.join("pkg/src/a.rs"), "fn a() {}\n")?;
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "root commit"]);
+
+        run_git(root, &["commit", "--allow-empty", "-m", "empty commit"]);
+
+        run_git(root, &["checkout", "-b", "side"]);
+        fs::write(root.join("pkg/src/b.rs"), "fn b() {}\n")?;
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "side commit"]);
+
+        run_git(root, &["checkout", "main"]);
+        fs::write(root.join("pkg/src/c.rs"), "fn c() {}\n")?;
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "main commit"]);
+
+        run_git(root, &["merge", "--no-ff", "side", "-m", "merge side"]);
+
+        fs::write(root.join("pkg/src/a.rs"), "fn a() { let _ = 1; }\n")?;
+        fs::write(root.join("outside.txt"), "x\n")?;
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "update a and outside"]);
+
+        let head = run_git(root, &["rev-parse", "HEAD"]).to_ascii_lowercase();
+        let churn = read_git_churn_cancellable(root, 20, &[], || false)?;
+        assert_eq!(churn.head, head);
+        assert_eq!(
+            churn.counts_by_path,
+            BTreeMap::from([
+                ("outside.txt".to_owned(), 1),
+                ("pkg/src/a.rs".to_owned(), 2),
+                ("pkg/src/b.rs".to_owned(), 1),
+                ("pkg/src/c.rs".to_owned(), 1),
+            ])
+        );
+
+        let subdir_churn = read_git_churn_cancellable(&root.join("pkg"), 20, &[], || false)?;
+        assert_eq!(
+            subdir_churn.counts_by_path,
+            BTreeMap::from([
+                ("src/a.rs".to_owned(), 2),
+                ("src/b.rs".to_owned(), 1),
+                ("src/c.rs".to_owned(), 1),
+            ])
+        );
+
+        let filtered =
+            read_git_churn_cancellable(root, 20, &["pkg/src/a.rs".to_owned()], || false)?;
+        assert_eq!(
+            filtered.counts_by_path,
+            BTreeMap::from([("pkg/src/a.rs".to_owned(), 2)])
+        );
+
+        let cancelled = read_git_churn_cancellable(root, 20, &[], || true)
+            .expect_err("cancelled churn query must fail");
+        assert!(cancelled.to_string().contains("cancel"), "{cancelled:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_git_churn_bisects_when_combined_output_exceeds_per_commit_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        run_git(root, &["init", "-b", "main"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test User"]);
+
+        fs::create_dir_all(root.join("pkg/src"))?;
+        fs::create_dir_all(root.join("other"))?;
+        for idx in 0..4 {
+            fs::write(
+                root.join(format!("pkg/src/file_{idx}.rs")),
+                format!("// {idx}\n"),
+            )?;
+            fs::write(
+                root.join(format!(
+                    "other/very_long_outside_file_name_{idx:02}_padding.txt"
+                )),
+                format!("{idx}\n"),
+            )?;
+            run_git(root, &["add", "."]);
+            run_git(root, &["commit", "-m", &format!("commit {idx}")]);
+        }
+
+        // Each commit under `pkg/` emits `"pkg/src/file_X.rs\0"` (18 bytes), so 4 commits
+        // combined emit 72 bytes (> 32), while each single commit fits under 32 bytes.
+        // Without the `:(top,literal)pkg/` pathspec, each commit would also emit the 51-byte
+        // `other/...` path and fail even after bisecting to a single commit.
+        let subdir =
+            read_git_churn_with_output_limit_cancellable(&root.join("pkg"), 20, &[], 32, || false)?;
+        assert_eq!(
+            subdir.counts_by_path,
+            BTreeMap::from([
+                ("src/file_0.rs".to_owned(), 1),
+                ("src/file_1.rs".to_owned(), 1),
+                ("src/file_2.rs".to_owned(), 1),
+                ("src/file_3.rs".to_owned(), 1),
+            ])
+        );
+
+        // When a single commit genuinely exceeds the per-commit byte cap, it must fail
+        // with `InputBytes` resource exhaustion rather than looping forever.
+        let single_overflow =
+            read_git_churn_with_output_limit_cancellable(&root.join("pkg"), 20, &[], 10, || false)
+                .expect_err("single commit exceeding output cap must fail");
+        assert!(
+            is_input_bytes_exhausted(&single_overflow),
+            "{single_overflow:#}"
+        );
         Ok(())
     }
 }

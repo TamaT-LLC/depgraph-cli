@@ -1,4 +1,5 @@
 import path from "node:path";
+import { nodeSourceSpan as spanFor } from "./source-positions";
 import {
   isArrayLiteralExpression,
   isArrowFunction,
@@ -118,22 +119,6 @@ export interface TanStackRouterSemanticInput {
 export interface TanStackRouterSemanticResult {
   delta: FrameworkSemanticDelta;
   diagnostics: Array<Omit<Diagnostic, "id">>;
-}
-
-function position(source: string, offset: number): { line: number; column: number } {
-  const lines = source.slice(0, Math.max(0, Math.min(source.length, offset))).split(/\r?\n/u);
-  return { line: lines.length, column: (lines.at(-1)?.length ?? 0) + 1 };
-}
-
-function spanFor(source: string, node: Node): Span {
-  const start = position(source, node.getStart());
-  const end = position(source, node.getEnd());
-  return {
-    start_line: start.line,
-    start_column: start.column,
-    end_line: end.line,
-    end_column: end.column,
-  };
 }
 
 function evidence(

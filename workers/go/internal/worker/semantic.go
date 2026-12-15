@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/token"
 	"go/types"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // goSemanticExtractor translates the retained go/packages type universes into
@@ -38,13 +41,46 @@ type goSemanticExtractor struct {
 	// referenceNodeIDs and referenceNamedTypes describe in-repo dependencies
 	// loaded without syntax by the package-scope loader; see
 	// semantic_reference.go.
-	referenceNodeIDs    map[string]bool
-	referenceNamedTypes map[string]goSemanticNamedType
+	referenceNodeIDs        map[string]bool
+	referenceNamedTypes     map[string]goSemanticNamedType
+	referencePackagesByPath map[string][]*goSemanticReferenceContext
+	declaredReferencePaths  map[string]bool
+	referenceNodeLocs       map[string]goReferenceNodeLocationRef
+	referenceLocationCache  map[string]map[string]goSemanticSourceSpanKey
+	namedTypeRecords        map[string]goSemanticNamedTypeEntry
+	externalTypeIDs         map[goExternalTypeKey]string
+	externalSymbolIDs       map[goExternalSymbolKey]string
+	moduleNodesByLocator    map[string][]string
+	failDiagnosticKeys      map[goFailDiagnosticKey]struct{}
+}
+
+type goSemanticNamedTypeEntry struct {
+	contextIndex int
+	record       goSemanticNamedType
+}
+
+type goExternalTypeKey struct {
+	resolver    string
+	displayName string
+}
+
+type goExternalSymbolKey struct {
+	resolver    string
+	displayName string
+	symbolKind  string
+}
+
+type goFailDiagnosticKey struct {
+	code    string
+	path    string
+	message string
 }
 
 type goSemanticPackage struct {
 	extractor        *goSemanticExtractor
+	contextIndex     int
 	typed            goTypedPackage
+	cachedModuleDir  string
 	files            []goTypedFile
 	universeFiles    []goTypedFile
 	packageLocator   string
@@ -59,12 +95,16 @@ type goSemanticPackage struct {
 	namedTypes       []goSemanticNamedType
 	namedTypeIDs     map[string]bool
 	extends          []goSemanticExtends
+	fileConditions   map[string]Condition
+	fileGenerated    map[string]bool
 }
 
 type goSemanticNamedType struct {
 	nodeID        string
 	named         *types.Named
 	interfaceType *types.Interface
+	context       *goSemanticPackage
+	imported      bool
 	moduleDir     string
 	packagePath   string
 	evidence      []Evidence
@@ -82,29 +122,49 @@ type goSemanticExtends struct {
 
 func (s *scannerState) extractGoSemanticGraph(sources []*sourceFile) {
 	extractor := &goSemanticExtractor{
-		state:                 s,
-		sources:               make(map[string]*sourceFile, len(sources)),
-		typeNodesByResolver:   map[string][]string{},
-		symbolNodesByResolver: map[string][]string{},
-		nodeResolvers:         map[string]string{},
-		symbolOrigins:         map[string][]goSemanticSymbolOrigin{},
-		typeOrigins:           map[string][]goSemanticSymbolOrigin{},
-		typeNodesByObject:     map[types.Object]string{},
-		symbolNodesByObject:   map[types.Object]string{},
-		symbolNodesBySyntax:   map[ast.Node]string{},
-		closureNodesBySpan:    map[goSemanticSourceSpanKey]string{},
-		functionInstances:     map[string][]string{},
-		symbolVariants:        map[string]map[string]bool{},
-		diagnosticIDs:         map[string]bool{},
-		complete:              true,
-		beforeSites:           make(map[string]bool, len(s.sites)),
-		referenceNodeIDs:      map[string]bool{},
-		referenceNamedTypes:   map[string]goSemanticNamedType{},
+		state:                   s,
+		sources:                 make(map[string]*sourceFile, len(sources)),
+		typeNodesByResolver:     map[string][]string{},
+		symbolNodesByResolver:   map[string][]string{},
+		nodeResolvers:           map[string]string{},
+		symbolOrigins:           map[string][]goSemanticSymbolOrigin{},
+		typeOrigins:             map[string][]goSemanticSymbolOrigin{},
+		typeNodesByObject:       map[types.Object]string{},
+		symbolNodesByObject:     map[types.Object]string{},
+		symbolNodesBySyntax:     map[ast.Node]string{},
+		closureNodesBySpan:      map[goSemanticSourceSpanKey]string{},
+		functionInstances:       map[string][]string{},
+		symbolVariants:          map[string]map[string]bool{},
+		diagnosticIDs:           map[string]bool{},
+		complete:                true,
+		beforeSites:             make(map[string]bool, len(s.sites)),
+		referenceNodeIDs:        map[string]bool{},
+		referenceNamedTypes:     map[string]goSemanticNamedType{},
+		referencePackagesByPath: map[string][]*goSemanticReferenceContext{},
+		declaredReferencePaths:  map[string]bool{},
+		referenceNodeLocs:       map[string]goReferenceNodeLocationRef{},
+		referenceLocationCache:  map[string]map[string]goSemanticSourceSpanKey{},
+		namedTypeRecords:        map[string]goSemanticNamedTypeEntry{},
+		externalTypeIDs:         map[goExternalTypeKey]string{},
+		externalSymbolIDs:       map[goExternalSymbolKey]string{},
+		moduleNodesByLocator:    map[string][]string{},
+		failDiagnosticKeys:      make(map[goFailDiagnosticKey]struct{}, len(s.diagnostics)),
+	}
+	for id, node := range s.nodes {
+		if node.Kind == "module" {
+			extractor.moduleNodesByLocator[node.Locator] = append(extractor.moduleNodesByLocator[node.Locator], id)
+		}
+	}
+	for locator := range extractor.moduleNodesByLocator {
+		sort.Strings(extractor.moduleNodesByLocator[locator])
 	}
 	for _, diagnostic := range s.diagnostics {
 		if diagnostic.ID != "" {
 			extractor.diagnosticIDs[diagnostic.ID] = true
 		}
+		extractor.failDiagnosticKeys[goFailDiagnosticKey{
+			code: diagnostic.Code, path: diagnostic.Path, message: diagnostic.Message,
+		}] = struct{}{}
 	}
 	for _, source := range sources {
 		extractor.sources[source.RelPath] = source
@@ -116,6 +176,7 @@ func (s *scannerState) extractGoSemanticGraph(sources []*sourceFile) {
 	for _, typed := range s.goPackages.TypedPackages {
 		context := extractor.newPackage(typed)
 		if len(context.files) > 0 {
+			context.contextIndex = len(extractor.contexts)
 			extractor.contexts = append(extractor.contexts, context)
 		}
 	}
@@ -192,6 +253,7 @@ func (e *goSemanticExtractor) newPackage(typed goTypedPackage) *goSemanticPackag
 	context := &goSemanticPackage{
 		extractor:        e,
 		typed:            typed,
+		cachedModuleDir:  filepath.Clean(filepath.Join(e.state.root, filepath.FromSlash(typed.ModuleRelativeDir))),
 		packageLocator:   goSemanticPackageLocator(typed),
 		parents:          map[ast.Node]ast.Node{},
 		owners:           map[ast.Node]string{},
@@ -201,6 +263,8 @@ func (e *goSemanticExtractor) newPackage(typed goTypedPackage) *goSemanticPackag
 		callInitializers: map[*ast.ValueSpec]string{},
 		typeSpecNodes:    map[*ast.TypeSpec]string{},
 		namedTypeIDs:     map[string]bool{},
+		fileConditions:   map[string]Condition{},
+		fileGenerated:    map[string]bool{},
 	}
 	context.packageNodeID = e.packageNodeID(typed)
 	for _, file := range typed.Files {
@@ -226,25 +290,30 @@ func (e *goSemanticExtractor) newPackage(typed goTypedPackage) *goSemanticPackag
 // canonical node/site IDs still coalesce repeated normal-package syntax.
 func (p *goSemanticPackage) recordUniverseNamedTypes() {
 	for _, file := range p.universeFiles {
-		ast.Inspect(file.Syntax, func(node ast.Node) bool {
-			spec, ok := node.(*ast.TypeSpec)
-			if !ok || spec.Name == nil {
-				return true
+		for _, decl := range file.Syntax.Decls {
+			genDecl, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
 			}
-			object, ok := p.typed.TypesInfo.Defs[spec.Name].(*types.TypeName)
-			if !ok || object.Parent() != p.typed.Types.Scope() || object.Pkg() == nil {
-				return true
+			for _, rawSpec := range genDecl.Specs {
+				spec, ok := rawSpec.(*ast.TypeSpec)
+				if !ok || spec.Name == nil {
+					continue
+				}
+				object, ok := p.typed.TypesInfo.Defs[spec.Name].(*types.TypeName)
+				if !ok || object.Parent() != p.typed.Types.Scope() || object.Pkg() == nil {
+					continue
+				}
+				resolver := object.Pkg().Path() + "." + object.Name()
+				nodeID := p.visibleTypeNode(resolver, object.Pkg().Path())
+				if nodeID == "" {
+					continue
+				}
+				p.objectNodes[object] = nodeID
+				p.objectResolvers[object] = resolver
+				p.recordNamedType(nodeID, object, spec.Name, file)
 			}
-			resolver := object.Pkg().Path() + "." + object.Name()
-			nodeID := p.visibleTypeNode(resolver, object.Pkg().Path())
-			if nodeID == "" {
-				return true
-			}
-			p.objectNodes[object] = nodeID
-			p.objectResolvers[object] = resolver
-			p.recordNamedType(nodeID, object, spec.Name, file)
-			return true
-		})
+		}
 	}
 }
 
@@ -259,6 +328,7 @@ func (p *goSemanticPackage) recordImportedInterfaces() {
 		if imported == nil || imported.Scope() == nil {
 			continue
 		}
+		p.ensureReferencePackagesForImport(imported.Path())
 		names := imported.Scope().Names()
 		sort.Strings(names)
 		for _, name := range names {
@@ -296,6 +366,7 @@ func (p *goSemanticPackage) recordImportedInterfaces() {
 			p.namedTypeIDs[nodeID] = true
 			p.namedTypes = append(p.namedTypes, goSemanticNamedType{
 				nodeID: nodeID, named: named, interfaceType: interfaceType.Complete(),
+				context: p, imported: true,
 				moduleDir: moduleDir, packagePath: packagePath,
 				evidence:  append([]Evidence(nil), reference.evidence...),
 				condition: reference.condition, generated: reference.generated,
@@ -304,13 +375,15 @@ func (p *goSemanticPackage) recordImportedInterfaces() {
 	}
 }
 
+func (e *goSemanticExtractor) indexNamedTypeRecord(contextIndex int, record goSemanticNamedType) {
+	if existing, ok := e.namedTypeRecords[record.nodeID]; !ok || contextIndex < existing.contextIndex {
+		e.namedTypeRecords[record.nodeID] = goSemanticNamedTypeEntry{contextIndex: contextIndex, record: record}
+	}
+}
+
 func (e *goSemanticExtractor) namedTypeRecord(nodeID string) (goSemanticNamedType, bool) {
-	for _, context := range e.contexts {
-		for _, record := range context.namedTypes {
-			if record.nodeID == nodeID {
-				return record, true
-			}
-		}
+	if entry, ok := e.namedTypeRecords[nodeID]; ok {
+		return entry.record, true
 	}
 	if record, ok := e.referenceNamedTypes[nodeID]; ok {
 		return record, true
@@ -319,31 +392,40 @@ func (e *goSemanticExtractor) namedTypeRecord(nodeID string) (goSemanticNamedTyp
 }
 
 func (e *goSemanticExtractor) packageNodeID(pkg goTypedPackage) string {
-	wants := map[string]bool{"go-package:" + pkg.PkgPath: true}
-	if pkg.ForTest != "" {
-		wants["go-package:"+pkg.ForTest] = true
+	primaryLocator := "go-package:" + pkg.PkgPath
+	secondaryLocator := ""
+	if pkg.ForTest != "" && pkg.ForTest != pkg.PkgPath {
+		secondaryLocator = "go-package:" + pkg.ForTest
 	}
 	moduleRelativeDir := cleanSlash(pkg.ModuleRelativeDir)
 	expectedManifest := cleanSlash(filepath.Join(moduleRelativeDir, "go.mod"))
 	var exact []string
 	var fallback []string
-	for id, node := range e.state.nodes {
-		if node.Kind != "module" || !wants[node.Locator] {
-			continue
-		}
-		fallback = append(fallback, id)
-		if manifest, ok := node.Properties["manifest_path"].(string); ok && cleanSlash(manifest) == expectedManifest {
-			exact = append(exact, id)
+	collect := func(locator string) {
+		for _, id := range e.moduleNodesByLocator[locator] {
+			node := e.state.nodes[id]
+			fallback = append(fallback, id)
+			if manifest, ok := node.Properties["manifest_path"].(string); ok && cleanSlash(manifest) == expectedManifest {
+				exact = append(exact, id)
+			}
 		}
 	}
+	collect(primaryLocator)
+	if secondaryLocator != "" {
+		collect(secondaryLocator)
+	}
 	if len(exact) > 0 {
-		sort.Strings(exact)
+		if len(exact) > 1 {
+			sort.Strings(exact)
+		}
 		return exact[0]
 	}
 	if len(fallback) == 0 {
 		return e.state.workspaceNodeID
 	}
-	sort.Strings(fallback)
+	if len(fallback) > 1 {
+		sort.Strings(fallback)
+	}
 	return fallback[0]
 }
 
@@ -408,19 +490,22 @@ func (p *goSemanticPackage) visibleTypeNode(resolver, importPath string) string 
 	if importPath == "" {
 		importPath = goSemanticResolverPackagePath(resolver)
 	}
-	resolvers := []string{resolver}
+	p.ensureReferencePackagesForImport(importPath)
+	if resolverPkg := goSemanticResolverPackagePath(resolver); resolverPkg != "" && resolverPkg != importPath {
+		p.ensureReferencePackagesForImport(resolverPkg)
+	}
+	for _, nodeID := range p.extractor.typeNodesByResolver[resolver] {
+		if p.typeNodeVisible(nodeID, importPath) {
+			return nodeID
+		}
+	}
 	sourceDir := p.moduleDir()
 	if _, rewritten, replaced := p.extractor.state.moduleResolution.replacementImport(sourceDir, importPath); replaced {
 		if rewrittenResolver := goSemanticRewriteResolver(resolver, importPath, rewritten); rewrittenResolver != resolver {
-			resolvers = append(resolvers, rewrittenResolver)
-		}
-	}
-	for _, candidate := range resolvers {
-		nodeIDs := append([]string(nil), p.extractor.typeNodesByResolver[candidate]...)
-		sort.Strings(nodeIDs)
-		for _, nodeID := range nodeIDs {
-			if p.typeNodeVisible(nodeID, importPath) {
-				return nodeID
+			for _, nodeID := range p.extractor.typeNodesByResolver[rewrittenResolver] {
+				if p.typeNodeVisible(nodeID, importPath) {
+					return nodeID
+				}
 			}
 		}
 	}
@@ -470,24 +555,29 @@ func goSemanticParentMap(root ast.Node) map[ast.Node]ast.Node {
 
 func (p *goSemanticPackage) declarePackageTypes() {
 	for _, file := range p.files {
-		ast.Inspect(file.Syntax, func(node ast.Node) bool {
-			spec, ok := node.(*ast.TypeSpec)
-			if !ok || spec.Name == nil {
-				return true
+		for _, decl := range file.Syntax.Decls {
+			genDecl, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
 			}
-			object, ok := p.typed.TypesInfo.Defs[spec.Name].(*types.TypeName)
-			if !ok || object.Parent() != p.typed.Types.Scope() {
-				return true
+			for _, rawSpec := range genDecl.Specs {
+				spec, ok := rawSpec.(*ast.TypeSpec)
+				if !ok || spec.Name == nil {
+					continue
+				}
+				object, ok := p.typed.TypesInfo.Defs[spec.Name].(*types.TypeName)
+				if !ok || object.Parent() != p.typed.Types.Scope() {
+					continue
+				}
+				nodeID := p.ensureType(object, spec.Name, file, p.packageNodeID, "")
+				if nodeID == "" {
+					continue
+				}
+				p.owners[spec] = nodeID
+				p.typeSpecNodes[spec] = nodeID
+				p.recordNamedType(nodeID, object, spec.Name, file)
 			}
-			nodeID := p.ensureType(object, spec.Name, file, p.packageNodeID, "")
-			if nodeID == "" {
-				return true
-			}
-			p.owners[spec] = nodeID
-			p.typeSpecNodes[spec] = nodeID
-			p.recordNamedType(nodeID, object, spec.Name, file)
-			return true
-		})
+		}
 	}
 }
 
@@ -495,14 +585,14 @@ func (p *goSemanticPackage) declareObjects() {
 	// Functions first establish owners for parameters, local definitions, and
 	// local type declarations.
 	for _, file := range p.files {
-		ast.Inspect(file.Syntax, func(node ast.Node) bool {
-			declaration, ok := node.(*ast.FuncDecl)
+		for _, decl := range file.Syntax.Decls {
+			declaration, ok := decl.(*ast.FuncDecl)
 			if !ok || declaration.Name == nil {
-				return true
+				continue
 			}
 			object, ok := p.typed.TypesInfo.Defs[declaration.Name].(*types.Func)
 			if !ok {
-				return true
+				continue
 			}
 			ownerID, resolver := p.methodOwner(object)
 			declaredBy := p.packageNodeID
@@ -514,8 +604,7 @@ func (p *goSemanticPackage) declareObjects() {
 				p.owners[declaration] = nodeID
 				p.extractor.symbolNodesBySyntax[declaration] = nodeID
 			}
-			return true
-		})
+		}
 	}
 
 	// A local named type needs its enclosing function node, now available.
@@ -1065,7 +1154,7 @@ func (p *goSemanticPackage) recordNamedType(nodeID string, object *types.TypeNam
 		packagePath = object.Pkg().Path()
 	}
 	record := goSemanticNamedType{
-		nodeID: nodeID, named: named, moduleDir: moduleDir, packagePath: packagePath,
+		nodeID: nodeID, named: named, context: p, moduleDir: moduleDir, packagePath: packagePath,
 		evidence:  p.evidence(file, identifier, object.Name(), nil),
 		condition: p.condition(file.Path), generated: p.generated(file.Path),
 	}
@@ -1074,6 +1163,7 @@ func (p *goSemanticPackage) recordNamedType(nodeID string, object *types.TypeNam
 	}
 	p.namedTypeIDs[nodeID] = true
 	p.namedTypes = append(p.namedTypes, record)
+	p.extractor.indexNamedTypeRecord(p.contextIndex, record)
 }
 
 func (p *goSemanticPackage) recordExtends(sourceID string, expression ast.Expr, file goTypedFile) {
@@ -1115,52 +1205,496 @@ func (p *goSemanticPackage) emitExtends() {
 	}
 }
 
-func (e *goSemanticExtractor) emitImplements() {
-	var namedTypes []goSemanticNamedType
-	for _, context := range e.contexts {
-		namedTypes = append(namedTypes, context.namedTypes...)
+type goImplementsConcrete struct {
+	record         goSemanticNamedType
+	variant        string
+	fileSet        *token.FileSet
+	forTest        string
+	wholeProgram   bool
+	special        bool
+	ptrType        types.Type
+	valMS          *types.MethodSet
+	ptrMS          *types.MethodSet
+	valMethodNames map[string]struct{}
+	ptrMethodNames map[string]struct{}
+	allMethodNames map[string]struct{}
+	valMethodCount int
+	ptrMethodCount int
+	maxMethodCount int
+	valSigsBuilt   bool
+	valSigs        map[string]struct{}
+	ptrSigsBuilt   bool
+	ptrSigs        map[string]struct{}
+}
+
+type goImplementsContract struct {
+	record       goSemanticNamedType
+	variant      string
+	byContext    map[*goSemanticPackage]*types.Interface
+	byWholeLoad  map[*token.FileSet]*types.Interface
+	isMethodSet  bool
+	numMethods   int
+	methodIDs    []string
+	sigsBuilt    bool
+	hasTypeParam bool
+	sigs         []string
+}
+
+func (c *goImplementsConcrete) hasAllValMethods(required []string) bool {
+	if len(required) == 0 {
+		return true
 	}
-	for _, concrete := range namedTypes {
-		for _, contract := range namedTypes {
-			if contract.interfaceType == nil || concrete.nodeID == contract.nodeID {
-				continue
+	if c.valMethodCount < len(required) {
+		return false
+	}
+	for _, id := range required {
+		if _, ok := c.valMethodNames[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *goImplementsConcrete) hasAllPtrMethods(required []string) bool {
+	if len(required) == 0 {
+		return true
+	}
+	if c.ptrMethodCount < len(required) {
+		return false
+	}
+	for _, id := range required {
+		if _, ok := c.ptrMethodNames[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *goImplementsConcrete) hasAllAnyMethods(required []string) bool {
+	if len(required) == 0 {
+		return true
+	}
+	if c.maxMethodCount < len(required) {
+		return false
+	}
+	for _, id := range required {
+		if _, ok := c.allMethodNames[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *goImplementsConcrete) valSignatureSet() map[string]struct{} {
+	if !c.valSigsBuilt {
+		c.valSigs = goSemanticMethodSetSignatures(c.valMS)
+		c.valSigsBuilt = true
+	}
+	return c.valSigs
+}
+
+func (c *goImplementsConcrete) ptrSignatureSet() map[string]struct{} {
+	if !c.ptrSigsBuilt {
+		c.ptrSigs = goSemanticMethodSetSignatures(c.ptrMS)
+		c.ptrSigsBuilt = true
+	}
+	return c.ptrSigs
+}
+
+func (c *goImplementsContract) signatureList() ([]string, bool) {
+	if !c.sigsBuilt {
+		c.sigsBuilt = true
+		iface := c.record.interfaceType
+		sigs := make([]string, 0, iface.NumMethods())
+		for index := 0; index < iface.NumMethods(); index++ {
+			method := iface.Method(index)
+			if goSemanticContainsTypeParameter(method.Type(), map[types.Type]bool{}) {
+				c.hasTypeParam = true
+				return nil, false
 			}
-			// A repository may contain multiple module instances with the same
-			// module and package paths. Their go/types universes are independent;
-			// do not infer an implements edge between sibling instances unless the
-			// module-resolution model says the contract is directly visible.
-			if concrete.moduleDir != "" && contract.moduleDir != "" &&
-				!e.semanticModulesVisible(concrete.moduleDir, contract.moduleDir) {
-				continue
-			}
+			sigs = append(sigs, goSemanticMemberIdentity(method)+":"+goSemanticTypeShape(method.Type()))
+		}
+		c.sigs = sigs
+	}
+	if c.hasTypeParam {
+		return nil, false
+	}
+	return c.sigs, true
+}
+
+func goSemanticMethodSetSignatures(methodSet *types.MethodSet) map[string]struct{} {
+	if methodSet == nil || methodSet.Len() == 0 {
+		return nil
+	}
+	available := make(map[string]struct{}, methodSet.Len())
+	for index := 0; index < methodSet.Len(); index++ {
+		method, ok := methodSet.At(index).Obj().(*types.Func)
+		if !ok {
+			continue
+		}
+		// The path/name resolver used by this cross-universe fallback cannot
+		// prove that type parameters from two lexical scopes correspond. Keep
+		// those comparisons on the native go/types path, where object identity
+		// is available, instead of risking a false exact edge.
+		if goSemanticContainsTypeParameter(method.Type(), map[types.Type]bool{}) {
+			continue
+		}
+		available[goSemanticMemberIdentity(method)+":"+goSemanticTypeShape(method.Type())] = struct{}{}
+	}
+	return available
+}
+
+func goSemanticTypeHasInvalidUnderlying(t types.Type) bool {
+	if t == nil {
+		return true
+	}
+	u := t.Underlying()
+	if basic, ok := u.(*types.Basic); ok && basic.Kind() == types.Invalid {
+		return true
+	}
+	if ptr, ok := u.(*types.Pointer); ok {
+		if basic, ok := ptr.Elem().Underlying().(*types.Basic); ok && basic.Kind() == types.Invalid {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *goSemanticExtractor) emitImplements() {
+	type concreteDedupKey struct {
+		nodeID       string
+		named        *types.Named
+		moduleDir    string
+		conditionKey string
+		generated    bool
+		path         string
+		startLine    int
+		startCol     int
+		endLine      int
+		endCol       int
+	}
+	type contractDedupKey struct {
+		nodeID       string
+		moduleDir    string
+		conditionKey string
+		generated    bool
+	}
+	type modulePairKey struct {
+		left  string
+		right string
+	}
+
+	var msetCache typeutil.MethodSetCache
+	seenConcretes := map[concreteDedupKey]struct{}{}
+	seenContracts := map[contractDedupKey]*goImplementsContract{}
+	var concretes []*goImplementsConcrete
+	var contracts []*goImplementsContract
+	var specialConcretes []int
+	concretesByMethod := map[string][]int{}
+
+	for _, context := range e.contexts {
+		fileSet := context.typed.FileSet
+		forTest := context.typed.ForTest
+		wholeProgram := context.typed.SSAInput.programScope() == goSSAProgramScopeWholeProgram
+		for _, record := range context.namedTypes {
 			// go/types deliberately leaves Implements behavior unspecified for
 			// uninstantiated generic named types. Emitting an exact relation for
 			// their origins would also make the result depend on type-parameter
 			// spelling. Concrete instances are recorded separately and are safe
 			// to compare after substitution.
-			if goSemanticUninstantiatedGeneric(concrete.named) || goSemanticUninstantiatedGeneric(contract.named) {
+			if goSemanticUninstantiatedGeneric(record.named) {
 				continue
 			}
-			if !goSemanticVariantsCompatible(concrete.condition, contract.condition) {
+			condKey := canonicalConditionKey(record.condition)
+			variant := goSemanticConditionValue(record.condition, "go.package_variant")
+
+			if record.interfaceType != nil {
+				cKey := contractDedupKey{
+					nodeID:       record.nodeID,
+					moduleDir:    record.moduleDir,
+					conditionKey: condKey,
+					generated:    record.generated,
+				}
+				contract, exists := seenContracts[cKey]
+				if !exists {
+					iface := record.interfaceType.Complete()
+					numMethods := iface.NumMethods()
+					var methodIDs []string
+					if numMethods > 0 {
+						methodIDs = make([]string, numMethods)
+						for i := 0; i < numMethods; i++ {
+							methodIDs[i] = goSemanticMemberIdentity(iface.Method(i))
+						}
+					}
+					contract = &goImplementsContract{
+						record:      record,
+						variant:     variant,
+						byContext:   map[*goSemanticPackage]*types.Interface{},
+						byWholeLoad: map[*token.FileSet]*types.Interface{},
+						isMethodSet: iface.IsMethodSet(),
+						numMethods:  numMethods,
+						methodIDs:   methodIDs,
+					}
+					contract.record.interfaceType = iface
+					seenContracts[cKey] = contract
+					contracts = append(contracts, contract)
+				}
+				if _, ok := contract.byContext[context]; !ok {
+					contract.byContext[context] = record.interfaceType.Complete()
+				}
+				if wholeProgram && forTest == "" && fileSet != nil {
+					if _, ok := contract.byWholeLoad[fileSet]; !ok {
+						contract.byWholeLoad[fileSet] = record.interfaceType.Complete()
+					}
+				}
+			}
+
+			// A record with no evidence cannot emit an edge in addRelation, and
+			// an interface copied by recordImportedInterfaces either has empty
+			// evidence (reference package) or is already owned by its declaring
+			// context (which emits concrete implements edges for it). Keep
+			// non-method-set imported interfaces (type-set constraints) so
+			// cross-module constraint-to-constraint implements remains native.
+			if len(record.evidence) == 0 || (record.imported && (record.interfaceType == nil || record.interfaceType.IsMethodSet())) {
 				continue
 			}
-			implemented := goSemanticTypeImplements(concrete.named, contract.interfaceType)
-			pointerOnly := false
-			if !implemented && concrete.interfaceType == nil {
-				implemented = goSemanticTypeImplements(types.NewPointer(concrete.named), contract.interfaceType)
-				pointerOnly = implemented
+			primary := record.evidence[0]
+			k := concreteDedupKey{
+				nodeID:       record.nodeID,
+				named:        record.named,
+				moduleDir:    record.moduleDir,
+				conditionKey: condKey,
+				generated:    record.generated,
+				path:         primary.Path,
+				startLine:    primary.StartLine,
+				startCol:     primary.StartColumn,
+				endLine:      primary.EndLine,
+				endCol:       primary.EndColumn,
 			}
-			if !implemented {
+			if _, dup := seenConcretes[k]; dup {
 				continue
 			}
-			evidence := append([]Evidence(nil), concrete.evidence...)
-			if len(evidence) > 0 {
-				evidence[0].Properties = map[string]any{"algorithm": "go-method-set", "pointer_receiver": pointerOnly}
+			seenConcretes[k] = struct{}{}
+
+			special := goSemanticTypeHasInvalidUnderlying(record.named) ||
+				(record.interfaceType != nil && !record.interfaceType.IsMethodSet())
+			valMS := msetCache.MethodSet(record.named)
+			var valMethodNames map[string]struct{}
+			valCount := valMS.Len()
+			if valCount > 0 {
+				valMethodNames = make(map[string]struct{}, valCount)
+				for i := 0; i < valCount; i++ {
+					if method, ok := valMS.At(i).Obj().(*types.Func); ok {
+						valMethodNames[goSemanticMemberIdentity(method)] = struct{}{}
+					}
+				}
 			}
-			condition := combineConditions(concrete.condition, contract.condition)
-			e.addRelation("implements", concrete.nodeID, contract.nodeID, condition, evidence, concrete.generated || contract.generated)
+			var ptrType types.Type
+			var ptrMS *types.MethodSet
+			var ptrMethodNames map[string]struct{}
+			ptrCount := 0
+			if record.interfaceType == nil {
+				ptrType = types.NewPointer(record.named)
+				ptrMS = msetCache.MethodSet(ptrType)
+				ptrCount = ptrMS.Len()
+				if ptrCount > 0 {
+					if ptrCount == valCount {
+						// Fast path: when *T has the same method count as T,
+						// every method of T is in *T, so the name sets are identical.
+						ptrMethodNames = valMethodNames
+					} else {
+						ptrMethodNames = make(map[string]struct{}, ptrCount)
+						for i := 0; i < ptrCount; i++ {
+							if method, ok := ptrMS.At(i).Obj().(*types.Func); ok {
+								ptrMethodNames[goSemanticMemberIdentity(method)] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+			maxCount := valCount
+			if ptrCount > maxCount {
+				maxCount = ptrCount
+			}
+			var allMethodNames map[string]struct{}
+			if len(ptrMethodNames) == 0 {
+				allMethodNames = valMethodNames
+			} else if len(valMethodNames) == 0 || ptrCount >= valCount {
+				allMethodNames = ptrMethodNames
+				if len(valMethodNames) > 0 && len(ptrMethodNames) != len(valMethodNames) {
+					// Check whether all val methods are in ptrMethodNames (always true for
+					// ordinary named types, verify for safety).
+					missing := false
+					for name := range valMethodNames {
+						if _, ok := ptrMethodNames[name]; !ok {
+							missing = true
+							break
+						}
+					}
+					if missing {
+						allMethodNames = make(map[string]struct{}, len(valMethodNames)+len(ptrMethodNames))
+						for name := range ptrMethodNames {
+							allMethodNames[name] = struct{}{}
+						}
+						for name := range valMethodNames {
+							allMethodNames[name] = struct{}{}
+						}
+					}
+				}
+			} else {
+				allMethodNames = make(map[string]struct{}, len(valMethodNames)+len(ptrMethodNames))
+				for name := range valMethodNames {
+					allMethodNames[name] = struct{}{}
+				}
+				for name := range ptrMethodNames {
+					allMethodNames[name] = struct{}{}
+				}
+			}
+
+			concreteIndex := len(concretes)
+			concretes = append(concretes, &goImplementsConcrete{
+				record:         record,
+				variant:        variant,
+				fileSet:        fileSet,
+				forTest:        forTest,
+				wholeProgram:   wholeProgram,
+				special:        special,
+				ptrType:        ptrType,
+				valMS:          valMS,
+				ptrMS:          ptrMS,
+				valMethodNames: valMethodNames,
+				ptrMethodNames: ptrMethodNames,
+				allMethodNames: allMethodNames,
+				valMethodCount: valCount,
+				ptrMethodCount: ptrCount,
+				maxMethodCount: maxCount,
+			})
+			if special {
+				specialConcretes = append(specialConcretes, concreteIndex)
+			} else {
+				for methodID := range allMethodNames {
+					concretesByMethod[methodID] = append(concretesByMethod[methodID], concreteIndex)
+				}
+			}
 		}
 	}
+
+	if len(concretes) == 0 || len(contracts) == 0 {
+		return
+	}
+
+	visCache := map[modulePairKey]bool{}
+	modulesVisible := func(leftDir, rightDir string) bool {
+		if leftDir == "" || rightDir == "" {
+			return true
+		}
+		key := modulePairKey{left: leftDir, right: rightDir}
+		if visible, ok := visCache[key]; ok {
+			return visible
+		}
+		visible := e.semanticModulesVisible(leftDir, rightDir)
+		visCache[key] = visible
+		return visible
+	}
+
+	checkPair := func(concrete *goImplementsConcrete, contract *goImplementsContract) {
+		if concrete.record.nodeID == contract.record.nodeID {
+			return
+		}
+		if !concrete.special && contract.numMethods > 0 && !concrete.hasAllAnyMethods(contract.methodIDs) {
+			return
+		}
+		if concrete.variant != "" && contract.variant != "" && concrete.variant != contract.variant {
+			return
+		}
+		// A repository may contain multiple module instances with the same
+		// module and package paths. Their go/types universes are independent;
+		// do not infer an implements edge between sibling instances unless the
+		// module-resolution model says the contract is directly visible.
+		if !modulesVisible(concrete.record.moduleDir, contract.record.moduleDir) {
+			return
+		}
+
+		iface := contract.record.interfaceType
+		sameUniverse := false
+		if ctxIface := contract.byContext[concrete.record.context]; ctxIface != nil {
+			iface = ctxIface
+			sameUniverse = true
+		} else if concrete.wholeProgram && concrete.forTest == "" && concrete.fileSet != nil {
+			if loadIface := contract.byWholeLoad[concrete.fileSet]; loadIface != nil {
+				iface = loadIface
+				sameUniverse = true
+			}
+		}
+
+		implemented := false
+		if concrete.special || contract.numMethods == 0 || concrete.hasAllValMethods(contract.methodIDs) {
+			implemented = types.Implements(concrete.record.named, iface)
+			if !implemented && !sameUniverse && contract.isMethodSet {
+				implemented = goSemanticCrossUniverseMatch(concrete.valSignatureSet(), contract)
+			}
+		}
+		pointerOnly := false
+		if !implemented && concrete.record.interfaceType == nil {
+			if concrete.special || contract.numMethods == 0 || concrete.hasAllPtrMethods(contract.methodIDs) {
+				implemented = types.Implements(concrete.ptrType, iface)
+				if !implemented && !sameUniverse && contract.isMethodSet {
+					implemented = goSemanticCrossUniverseMatch(concrete.ptrSignatureSet(), contract)
+				}
+				pointerOnly = implemented
+			}
+		}
+		if !implemented {
+			return
+		}
+		evidence := append([]Evidence(nil), concrete.record.evidence...)
+		if len(evidence) > 0 {
+			evidence[0].Properties = map[string]any{"algorithm": "go-method-set", "pointer_receiver": pointerOnly}
+		}
+		condition := combineConditions(concrete.record.condition, contract.record.condition)
+		e.addRelation("implements", concrete.record.nodeID, contract.record.nodeID, condition, evidence, concrete.record.generated || contract.record.generated)
+	}
+
+	for _, contract := range contracts {
+		if contract.numMethods == 0 {
+			for _, concrete := range concretes {
+				checkPair(concrete, contract)
+			}
+			continue
+		}
+		for _, ci := range specialConcretes {
+			checkPair(concretes[ci], contract)
+		}
+		rarest := concretesByMethod[contract.methodIDs[0]]
+		for i := 1; i < len(contract.methodIDs) && len(rarest) > 0; i++ {
+			list := concretesByMethod[contract.methodIDs[i]]
+			if len(list) < len(rarest) {
+				rarest = list
+			}
+		}
+		for _, ci := range rarest {
+			checkPair(concretes[ci], contract)
+		}
+	}
+}
+
+func goSemanticCrossUniverseMatch(available map[string]struct{}, contract *goImplementsContract) bool {
+	if contract.numMethods == 0 {
+		return true
+	}
+	if len(available) < contract.numMethods {
+		return false
+	}
+	sigs, ok := contract.signatureList()
+	if !ok {
+		return false
+	}
+	for _, sig := range sigs {
+		if _, exists := available[sig]; !exists {
+			return false
+		}
+	}
+	return true
 }
 
 // semanticModulesVisible includes local replacement targets in addition to
@@ -1192,43 +1726,6 @@ func goSemanticUninstantiatedGeneric(named *types.Named) bool {
 		return false
 	}
 	return named.TypeArgs() == nil || named.TypeArgs().Len() == 0
-}
-
-func goSemanticTypeImplements(concrete types.Type, contract *types.Interface) bool {
-	if types.Implements(concrete, contract) {
-		return true
-	}
-	contract = contract.Complete()
-	if !contract.IsMethodSet() {
-		return false
-	}
-	available := map[string]bool{}
-	methodSet := types.NewMethodSet(concrete)
-	for index := 0; index < methodSet.Len(); index++ {
-		method, ok := methodSet.At(index).Obj().(*types.Func)
-		if !ok {
-			continue
-		}
-		// The path/name resolver used by this cross-universe fallback cannot
-		// prove that type parameters from two lexical scopes correspond. Keep
-		// those comparisons on the native go/types path above, where object
-		// identity is available, instead of risking a false exact edge.
-		if goSemanticContainsTypeParameter(method.Type(), map[types.Type]bool{}) {
-			continue
-		}
-		available[goSemanticMemberIdentity(method)+":"+goSemanticTypeShape(method.Type())] = true
-	}
-	for index := 0; index < contract.NumMethods(); index++ {
-		method := contract.Method(index)
-		if goSemanticContainsTypeParameter(method.Type(), map[types.Type]bool{}) {
-			return false
-		}
-		key := goSemanticMemberIdentity(method) + ":" + goSemanticTypeShape(method.Type())
-		if !available[key] {
-			return false
-		}
-	}
-	return true
 }
 
 func goSemanticContainsTypeParameter(value types.Type, seen map[types.Type]bool) bool {
@@ -1300,12 +1797,6 @@ func goSemanticContainsTypeParameter(value types.Type, seen map[types.Type]bool)
 		}
 	}
 	return false
-}
-
-func goSemanticVariantsCompatible(left, right Condition) bool {
-	leftVariant := goSemanticConditionValue(left, "go.package_variant")
-	rightVariant := goSemanticConditionValue(right, "go.package_variant")
-	return leftVariant == "" || rightVariant == "" || leftVariant == rightVariant
 }
 
 func goSemanticConditionValue(condition Condition, key string) string {
@@ -1430,6 +1921,10 @@ func goSemanticResolverName(resolver string) string {
 }
 
 func (e *goSemanticExtractor) ensureExternalType(resolver, displayName string) string {
+	key := goExternalTypeKey{resolver: resolver, displayName: displayName}
+	if cached, ok := e.externalTypeIDs[key]; ok {
+		return cached
+	}
 	identity := map[string]any{"language": "go", "resolver_identity": resolver, "target_kind": "type"}
 	targetID := stableIDFromValue("external_system", identity)
 	nodeValue := Node{
@@ -1440,6 +1935,7 @@ func (e *goSemanticExtractor) ensureExternalType(resolver, displayName string) s
 	if !e.addNode(nodeValue, "") {
 		return ""
 	}
+	e.externalTypeIDs[key] = targetID
 	return targetID
 }
 
@@ -1543,6 +2039,7 @@ func (p *goSemanticPackage) emitInstance(file goTypedFile, identifier *ast.Ident
 	}
 	// An instance has no declaration of its own: it points at the generic
 	// declaration it instantiates, like the origin node does (#596).
+	p.extractor.ensureSingleReferenceNodeLocation(originNodeID)
 	if sourcePath, ok := originNode.Properties["source_path"]; ok {
 		properties["source_path"] = sourcePath
 		properties["source_span"] = originNode.Properties["source_span"]
@@ -1588,7 +2085,7 @@ func (p *goSemanticPackage) recordInstanceNamedType(nodeID string, value types.T
 		packagePath = origins[0].packagePath
 	}
 	record := goSemanticNamedType{
-		nodeID: nodeID, named: named, moduleDir: moduleDir, packagePath: packagePath,
+		nodeID: nodeID, named: named, context: p, moduleDir: moduleDir, packagePath: packagePath,
 		evidence:  append([]Evidence(nil), evidence...),
 		condition: p.condition(path), generated: p.generated(path),
 	}
@@ -1597,6 +2094,7 @@ func (p *goSemanticPackage) recordInstanceNamedType(nodeID string, value types.T
 	}
 	p.namedTypeIDs[nodeID] = true
 	p.namedTypes = append(p.namedTypes, record)
+	p.extractor.indexNamedTypeRecord(p.contextIndex, record)
 }
 
 func (p *goSemanticPackage) typeArgumentIdentity(value types.Type) string {
@@ -1760,25 +2258,34 @@ func (p *goSemanticPackage) nearestOwner(node ast.Node) string {
 }
 
 func (p *goSemanticPackage) condition(path string) Condition {
+	if cached, ok := p.fileConditions[path]; ok {
+		return cached
+	}
 	condition := AlwaysCondition()
 	if source := p.extractor.sources[path]; source != nil {
 		condition = canonicalCondition(source.Condition)
 	}
-	if p.typed.ForTest == "" {
-		return condition
+	if p.typed.ForTest != "" {
+		variant := "external_test"
+		if p.typed.PkgPath == p.typed.ForTest {
+			variant = "internal_test"
+		}
+		condition = combineConditions(condition, Condition{Op: "eq", Key: "go.package_variant", Value: variant})
 	}
-	variant := "external_test"
-	if p.typed.PkgPath == p.typed.ForTest {
-		variant = "internal_test"
-	}
-	return combineConditions(condition, Condition{Op: "eq", Key: "go.package_variant", Value: variant})
+	p.fileConditions[path] = condition
+	return condition
 }
 
 func (p *goSemanticPackage) generated(path string) bool {
-	if source := p.extractor.sources[path]; source != nil {
-		return source.Generated
+	if cached, ok := p.fileGenerated[path]; ok {
+		return cached
 	}
-	return false
+	generated := false
+	if source := p.extractor.sources[path]; source != nil {
+		generated = source.Generated
+	}
+	p.fileGenerated[path] = generated
+	return generated
 }
 
 func (p *goSemanticPackage) evidence(file goTypedFile, node ast.Node, detail string, properties map[string]any) []Evidence {
@@ -1795,10 +2302,15 @@ func (p *goSemanticPackage) evidence(file goTypedFile, node ast.Node, detail str
 }
 
 func (e *goSemanticExtractor) addNode(node Node, path string) bool {
+	if _, exists := e.state.nodes[node.ID]; exists {
+		e.ensureSingleReferenceNodeLocation(node.ID)
+	}
 	if err := addNode(e.state.nodes, node); err != nil {
 		e.fail("go_semantic_identity_conflict", path, err.Error())
 		return false
 	}
+	// A target context now owns this node, so reference pruning must not drop it.
+	delete(e.referenceNodeIDs, node.ID)
 	return true
 }
 
@@ -1841,18 +2353,14 @@ func (e *goSemanticExtractor) addRelation(kind, sourceID, targetID string, condi
 	}
 	condition = canonicalCondition(condition)
 	primary := evidence[0]
-	identity := map[string]any{
-		"condition": condition, "kind": kind, "profile_id": e.state.identityProfileID(),
-		"source": sourceID, "target": targetID, "path": primary.Path,
-		"span": goSemanticSpan(primary),
-	}
 	edge := Edge{
-		ID: stableIDFromValue("edge", identity), Source: sourceID, Target: targetID, Kind: kind,
+		ID:     stableSemanticRelationEdgeID(condition, kind, primary.Path, e.state.identityProfileID(), sourceID, primary, targetID),
+		Source: sourceID, Target: targetID, Kind: kind,
 		Phase: "semantic", Environment: "any", ResolutionStatus: "resolved",
 		ProfileID: e.state.profile.ID, Condition: condition, Precision: "exact",
 		Generated: generated, Evidence: append([]Evidence(nil), evidence...),
 	}
-	if old, ok := e.state.edges[edge.ID]; ok && !goSemanticEqual(old, edge) {
+	if old, ok := e.state.edges[edge.ID]; ok && !edgesJSONEqual(old, edge) {
 		e.fail("go_semantic_identity_conflict", primary.Path, "conflicting semantic edge "+edge.ID)
 		return
 	}
@@ -1865,32 +2373,27 @@ func (e *goSemanticExtractor) addTypeUse(sourceID, targetID, specifier, status, 
 	}
 	condition = canonicalCondition(condition)
 	primary := evidence[0]
-	siteIdentity := map[string]any{
-		"condition": condition, "kind": "type_use", "path": primary.Path,
-		"profile_id": e.state.identityProfileID(), "source": sourceID,
-		"span": goSemanticSpan(primary),
-	}
 	site := Site{
-		ID: stableIDFromValue("site", siteIdentity), Source: sourceID, Kind: "type_use",
+		ID:     stableSemanticSiteID(condition, "type_use", primary.Path, e.state.identityProfileID(), sourceID, primary),
+		Source: sourceID, Kind: "type_use",
 		Specifier: specifier, ResolutionStatus: status, TargetIDs: []string{targetID},
 		ProfileID: e.state.profile.ID, Condition: condition, Precision: precision,
 		Evidence: append([]Evidence(nil), evidence...),
 	}
 	if old, ok := e.state.sites[site.ID]; ok {
-		if !goSemanticEqual(old, site) {
+		if !sitesJSONEqual(old, site) {
 			e.fail("go_semantic_identity_conflict", primary.Path, "conflicting semantic site "+site.ID)
 		}
 		return
 	}
 	e.state.sites[site.ID] = site
-	edgeIdentity := map[string]any{"kind": "type_uses", "site_id": site.ID, "target": targetID}
 	edge := Edge{
-		ID: stableIDFromValue("edge", edgeIdentity), Source: sourceID, Target: targetID,
+		ID: stableSemanticSiteEdgeID("type_uses", site.ID, targetID), Source: sourceID, Target: targetID,
 		Kind: "type_uses", SiteID: site.ID, Phase: "semantic", Environment: "any",
 		ResolutionStatus: status, ProfileID: e.state.profile.ID, Condition: condition,
 		Precision: precision, Generated: generated, Evidence: append([]Evidence(nil), evidence...),
 	}
-	if old, ok := e.state.edges[edge.ID]; ok && !goSemanticEqual(old, edge) {
+	if old, ok := e.state.edges[edge.ID]; ok && !edgesJSONEqual(old, edge) {
 		e.fail("go_semantic_identity_conflict", primary.Path, "conflicting semantic edge "+edge.ID)
 		return
 	}
@@ -1937,6 +2440,24 @@ func (e *goSemanticExtractor) registerClosureSourceSpan(nodeID string, evidence 
 }
 
 func goSemanticEqual(left, right any) bool {
+	switch l := left.(type) {
+	case Edge:
+		if r, ok := right.(Edge); ok {
+			return edgesJSONEqual(l, r)
+		}
+	case Site:
+		if r, ok := right.(Site); ok {
+			return sitesJSONEqual(l, r)
+		}
+	case Node:
+		if r, ok := right.(Node); ok {
+			return nodesJSONEqual(l, r)
+		}
+	case Condition:
+		if r, ok := right.(Condition); ok {
+			return conditionsJSONEqual(l, r)
+		}
+	}
 	leftJSON, leftErr := json.Marshal(left)
 	rightJSON, rightErr := json.Marshal(right)
 	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
@@ -1978,11 +2499,11 @@ func (e *goSemanticExtractor) accountSemanticSites() {
 
 func (e *goSemanticExtractor) fail(code, path, message string) {
 	e.complete = false
-	for _, diagnostic := range e.state.diagnostics {
-		if diagnostic.Code == code && diagnostic.Path == path && diagnostic.Message == message {
-			return
-		}
+	key := goFailDiagnosticKey{code: code, path: path, message: message}
+	if _, exists := e.failDiagnosticKeys[key]; exists {
+		return
 	}
+	e.failDiagnosticKeys[key] = struct{}{}
 	e.state.diagnostics = append(e.state.diagnostics, Diagnostic{
 		Code: code, Severity: "warning", Message: message, ProfileID: e.state.profile.ID,
 		Path: path, Recoverable: true,

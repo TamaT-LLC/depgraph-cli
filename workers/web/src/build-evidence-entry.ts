@@ -28,6 +28,7 @@ import {
   type TanStackRouterBuildProvenance,
 } from "./tanstack-router-build-observer";
 import type { GraphEdge, GraphNode, JsonValue, ProtocolEvent } from "./types";
+import { writeNdjsonEvents } from "./worker-exit";
 
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 
@@ -169,8 +170,7 @@ async function main(): Promise<void> {
     chunks.push(bytes);
   }
   const input = parseInput(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-  const encoded = convert(input).map((event) => JSON.stringify(event)).join("\n");
-  process.stdout.write(`${encoded}\n`);
+  await writeNdjsonEvents(convert(input));
 }
 
 main().catch(() => {

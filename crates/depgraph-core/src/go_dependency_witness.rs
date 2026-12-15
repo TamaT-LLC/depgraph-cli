@@ -270,14 +270,13 @@ impl<'a> SourceReader<'a> {
                     continue;
                 };
                 let prefix = vendor_source_prefix(&owner, module);
-                let source_paths = self
+                let start = self
                     .paths
+                    .partition_point(|path| path.as_str() < prefix.as_str());
+                let source_paths = self.paths[start..]
                     .iter()
-                    .filter(|path| {
-                        path.starts_with(&prefix)
-                            && path.ends_with(".go")
-                            && valid_relative_path(path)
-                    })
+                    .take_while(|path| path.starts_with(&prefix))
+                    .filter(|path| path.ends_with(".go") && valid_relative_path(path))
                     .cloned()
                     .collect::<Vec<_>>();
                 if source_paths.is_empty() {
@@ -334,16 +333,17 @@ impl<'a> SourceReader<'a> {
                 return None;
             }
         };
-        let text = match String::from_utf8(bytes.clone()) {
+        let text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(_) => {
                 self.reasons.insert("dependency-input-not-utf8".to_owned());
                 return None;
             }
         };
+        let digest = digest_bytes(text.as_bytes());
         self.inputs.push(WitnessInput {
             path: relative.to_owned(),
-            digest: digest_bytes(&bytes),
+            digest,
         });
         Some(text)
     }

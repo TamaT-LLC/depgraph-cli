@@ -11,3 +11,19 @@ export function stringValue(value: JsonValue | undefined, field: string): string
   if (typeof value !== "string" || value.length === 0) throw new Error(`${field} must be a non-empty string`);
   return value;
 }
+
+export function appendGroupedItem<K, V>(groups: Map<K, V[]>, key: K, value: V): void {
+  const list = groups.get(key);
+  if (list === undefined) groups.set(key, [value]);
+  else list.push(value);
+}
+
+export function mergeConsistentRecord<T extends { readonly id: string }>(
+  target: Map<string, T>,
+  record: T,
+  conflictMessage: string,
+): void {
+  const existing = target.get(record.id);
+  if (existing && JSON.stringify(existing) !== JSON.stringify(record)) throw new Error(conflictMessage);
+  target.set(record.id, existing ?? record);
+}

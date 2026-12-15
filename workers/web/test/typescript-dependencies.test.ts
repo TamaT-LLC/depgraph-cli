@@ -1222,4 +1222,80 @@ test("validateTypeScriptRawDependencyDelta preserves phased validation and final
     delta.calls[0]!.targets = [];
     delta.calls[0]!.key = "noncanonical-call-key";
   }, /raw call site has no target or unaligned target conditions/u);
+
+  // Duplicate call spans from different owners must be rejected (verifying Set.has + Set.add).
+  reject((delta) => {
+    const first = delta.calls[0]!;
+    const duplicate = structuredClone(first);
+    const otherSource = first.source.kind === "module_initializer"
+      ? { kind: "definition" as const, key: fixture.definitions.definitions[0]!.key }
+      : { kind: "module_initializer" as const, relativePath: first.evidence.relativePath };
+    duplicate.source = otherSource;
+    duplicate.key = `site:${JSON.stringify([
+      duplicate.source,
+      "call",
+      duplicate.evidence.relativePath,
+      duplicate.evidence.startOffset,
+      duplicate.evidence.endOffset,
+    ])}`;
+    delta.calls.push(duplicate);
+    delta.calls.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+  }, /raw call occurrence is duplicated/u);
+});
+
+test("prewarm bucket merging does not overflow the V8 call stack on >120k nodes", async () => {
+  const repeatedCalls = Array.from({ length: 45_000 }, () => "a.b();").join("\n");
+  const sources = {
+    "src/big.ts": `const a = { b(): void {} };\nexport function run(): void {\n${repeatedCalls}\n}\n`,
+  };
+  await withDependencyProject(sources, "prewarm-large-file", async ({ inputs }) => {
+    let prewarmedSymbolNodes = 0;
+    const stubChecker = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          if (prop === "getSymbolAtLocation") {
+            return async (arg: unknown) => {
+              if (Array.isArray(arg)) {
+                prewarmedSymbolNodes += arg.length;
+                return arg.map(() => undefined);
+              }
+              return undefined;
+            };
+          }
+          if (prop === "getTypeAtLocation") {
+            return async (arg: unknown) => (Array.isArray(arg) ? arg.map(() => undefined) : undefined);
+          }
+          if (prop === "getExportsOfModule" || prop === "getPropertiesOfType" || prop === "getSignaturesOfType") {
+            return async () => [];
+          }
+          return async () => undefined;
+        },
+      },
+    ) as unknown as Checker;
+    const emptyDefinitions: TypeScriptRawDefinitionDelta = {
+      definitions: [],
+      relations: [],
+      issues: [],
+      typeCheckerQueries: 0,
+    };
+    const delta = await extractTypeScriptRawDependencyDelta(
+      stubChecker,
+      inputs,
+      emptyDefinitions,
+      0,
+      undefined,
+      { verifyCorrelation: false, deferValidation: true },
+    );
+    assert.deepEqual(
+      delta.issues.filter((entry) => entry.fatal),
+      [],
+      `unexpected fatal issues: ${JSON.stringify(delta.issues)}`,
+    );
+    assert.ok(
+      prewarmedSymbolNodes >= 135_000,
+      `expected >= 135000 prewarmed symbol nodes, got ${prewarmedSymbolNodes}`,
+    );
+    assert.ok(delta.calls.length >= 45_000, `expected >= 45000 calls, got ${delta.calls.length}`);
+  });
 });

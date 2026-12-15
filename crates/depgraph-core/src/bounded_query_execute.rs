@@ -1,13 +1,17 @@
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    io,
+    ops::Range,
     time::{Duration, Instant},
 };
 
-use depgraph_protocol::{canonical_json, stable_id_from_value};
+use depgraph_protocol::stable_id_from_value;
 use depgraph_store::{EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, SiteRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::bounded_query_plan::bounded_query_snapshot_id;
 use crate::bounded_query_type::TypedQuantifierPredicate;
@@ -85,11 +89,153 @@ impl std::error::Error for BoundedQueryExecutionError {}
 
 pub type BoundedQueryExecutionResult<T> = Result<T, BoundedQueryExecutionError>;
 
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CountingWriter(u64);
+
+impl io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(usize_u64(buf.len()));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_canonical_json_value(value: &Value, writer: &mut impl io::Write) -> io::Result<()> {
+    match value {
+        Value::Object(map) => {
+            writer.write_all(b"{")?;
+            let mut entries = map.iter().collect::<Vec<_>>();
+            entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            for (index, (key, child)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *writer, key).map_err(io::Error::other)?;
+                writer.write_all(b":")?;
+                write_canonical_json_value(child, writer)?;
+            }
+            writer.write_all(b"}")
+        }
+        Value::Array(items) => write_canonical_json_slice(items, writer),
+        other => serde_json::to_writer(writer, other).map_err(io::Error::other),
+    }
+}
+
+fn write_canonical_json_slice(values: &[Value], writer: &mut impl io::Write) -> io::Result<()> {
+    writer.write_all(b"[")?;
+    for (index, item) in values.iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b",")?;
+        }
+        write_canonical_json_value(item, writer)?;
+    }
+    writer.write_all(b"]")
+}
+
+fn canonical_json_slice_string(values: &[Value]) -> String {
+    let mut bytes = Vec::new();
+    write_canonical_json_slice(values, &mut bytes)
+        .expect("canonical JSON serialization to Vec cannot fail");
+    String::from_utf8(bytes).expect("serde_json always emits valid UTF-8")
+}
+
+fn canonical_json_value_string(value: &Value) -> String {
+    let mut bytes = Vec::new();
+    write_canonical_json_value(value, &mut bytes)
+        .expect("canonical JSON serialization to Vec cannot fail");
+    String::from_utf8(bytes).expect("serde_json always emits valid UTF-8")
+}
+
 pub fn bounded_query_result_digest(result: &BoundedQueryResult) -> String {
-    let mut payload =
-        serde_json::to_value(result).expect("bounded query result serialization cannot fail");
-    payload["result_digest"] = Value::String(String::new());
-    stable_id_from_value("bounded-query-result", &payload)
+    // Exhaustively destructure `BoundedQueryResult` and `BoundedQueryExecutionMetrics`
+    // so adding a field fails to compile until it is included in the digest.
+    let BoundedQueryResult {
+        schema_version,
+        contract_version,
+        plan_digest,
+        snapshot_id,
+        graph_digest,
+        complete,
+        rows,
+        metrics:
+            BoundedQueryExecutionMetrics {
+                source_node_tests,
+                traversal_states,
+                edge_tests,
+                site_tests,
+                evidence_tests,
+                result_rows,
+                serialized_output_bytes,
+                working_memory_bytes,
+            },
+        result_digest: _,
+    } = result;
+    // Keys match `canonical_json(&serde_json::to_value(result))` with
+    // `result_digest` cleared, emitted in sorted key order without cloning rows.
+    let mut hasher = Sha256::new();
+    let mut writer = Sha256Writer(&mut hasher);
+    io::Write::write_all(&mut writer, b"{\"complete\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, complete).expect("bool serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"contract_version\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, contract_version).expect("string serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"graph_digest\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, graph_digest).expect("string serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"metrics\":{\"edge_tests\":")
+        .expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, edge_tests).expect("u64 serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"evidence_tests\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, evidence_tests).expect("u64 serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"result_rows\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, result_rows).expect("u64 serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"serialized_output_bytes\":")
+        .expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, serialized_output_bytes)
+        .expect("u64 serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"site_tests\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, site_tests).expect("u64 serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"source_node_tests\":")
+        .expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, source_node_tests).expect("u64 serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"traversal_states\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, traversal_states).expect("u64 serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"working_memory_bytes\":")
+        .expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, working_memory_bytes)
+        .expect("u64 serialization cannot fail");
+    io::Write::write_all(&mut writer, b"},\"plan_digest\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, plan_digest).expect("string serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"result_digest\":\"\",\"rows\":[")
+        .expect("hasher write cannot fail");
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            io::Write::write_all(&mut writer, b",").expect("hasher write cannot fail");
+        }
+        write_canonical_json_slice(row, &mut writer).expect("row serialization cannot fail");
+    }
+    io::Write::write_all(&mut writer, b"],\"schema_version\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, schema_version).expect("string serialization cannot fail");
+    io::Write::write_all(&mut writer, b",\"snapshot_id\":").expect("hasher write cannot fail");
+    serde_json::to_writer(&mut writer, snapshot_id).expect("string serialization cannot fail");
+    io::Write::write_all(&mut writer, b"}").expect("hasher write cannot fail");
+    format!(
+        "bounded-query-result:sha256:{}",
+        hex::encode(hasher.finalize())
+    )
 }
 
 pub fn execute_bounded_query(
@@ -200,8 +346,13 @@ struct Executor<'a> {
     nodes: BTreeMap<&'a str, &'a NodeRecord>,
     edges: BTreeMap<&'a str, &'a EdgeRecord>,
     sites: BTreeMap<&'a str, &'a SiteRecord>,
-    evidence: BTreeMap<(&'a str, &'a str), Vec<&'a EvidenceRecord>>,
-    adjacency: BTreeMap<&'a str, Vec<&'a EdgeRecord>>,
+    evidence_records: Vec<&'a EvidenceRecord>,
+    evidence_ranges: BTreeMap<(&'a str, &'a str), Range<usize>>,
+    adjacency_edges: Vec<&'a EdgeRecord>,
+    adjacency_ranges: BTreeMap<&'a str, Range<usize>>,
+    static_index_memory: u64,
+    projects_full_path: bool,
+    projects_path_id: bool,
     some_predicates: Vec<&'a TypedQuantifierPredicate>,
     metrics: BoundedQueryExecutionMetrics,
     staged: RowStager,
@@ -271,21 +422,26 @@ impl<'a> Executor<'a> {
                 ));
             }
         }
-        let mut evidence = BTreeMap::<(&str, &str), Vec<&EvidenceRecord>>::new();
+        let mut evidence_grouped = BTreeMap::<(&str, &str), Vec<&EvidenceRecord>>::new();
         for item in &snapshot.evidence {
             construction_guard(started, cancellation, options.limits.deadline_milliseconds)?;
-            evidence
+            evidence_grouped
                 .entry((item.owner_type.as_str(), item.owner_id.as_str()))
                 .or_default()
                 .push(item);
         }
-        for records in evidence.values_mut() {
+        let mut evidence_records = Vec::with_capacity(snapshot.evidence.len());
+        let mut evidence_ranges = BTreeMap::new();
+        for (key, mut records) in evidence_grouped {
             records.sort_by(evidence_order);
+            let start = evidence_records.len();
+            evidence_records.extend(records);
+            evidence_ranges.insert(key, start..evidence_records.len());
         }
 
         let direction = query.ast.match_clause.relationship.direction;
         let mut edges = BTreeMap::new();
-        let mut adjacency = BTreeMap::<&str, Vec<&EdgeRecord>>::new();
+        let mut adjacency_grouped = BTreeMap::<&str, Vec<&EdgeRecord>>::new();
         for edge in &snapshot.edges {
             construction_guard(started, cancellation, options.limits.deadline_milliseconds)?;
             if !kinds.contains(edge.kind.as_str()) {
@@ -301,15 +457,58 @@ impl<'a> Executor<'a> {
                 QueryDirection::Forward => edge.source.as_str(),
                 QueryDirection::Reverse => edge.target.as_str(),
             };
-            adjacency.entry(node).or_default().push(edge);
+            adjacency_grouped.entry(node).or_default().push(edge);
         }
-        for outgoing in adjacency.values_mut() {
+        let mut adjacency_edges = Vec::with_capacity(edges.len());
+        let mut adjacency_ranges = BTreeMap::new();
+        for (node, mut outgoing) in adjacency_grouped {
             outgoing.sort_by(|left, right| {
                 left.id.cmp(&right.id).then_with(|| {
                     traversed_node_id(left, direction).cmp(traversed_node_id(right, direction))
                 })
             });
+            let start = adjacency_edges.len();
+            adjacency_edges.extend(outgoing);
+            adjacency_ranges.insert(node, start..adjacency_edges.len());
         }
+
+        let static_index_memory = usize_u64(adjacency_edges.len())
+            .saturating_mul(EXECUTION_ADJACENCY_EDGE_BYTES)
+            .saturating_add(
+                usize_u64(nodes.len())
+                    .saturating_mul(EXECUTION_NODE_INDEX_BYTES)
+                    .saturating_add(
+                        usize_u64(sites.len()).saturating_mul(EXECUTION_SITE_INDEX_BYTES),
+                    )
+                    .saturating_add(
+                        usize_u64(evidence_records.len())
+                            .saturating_mul(EXECUTION_EVIDENCE_INDEX_BYTES),
+                    ),
+            );
+        let projects_full_path = query
+            .ast
+            .return_clause
+            .projections
+            .iter()
+            .any(|projection| {
+                matches!(
+                    projection,
+                    TypedProjection::Binding(binding) if binding.entity_type == EntityType::Path
+                )
+            });
+        let projects_path_id = projects_full_path
+            || query
+                .ast
+                .return_clause
+                .projections
+                .iter()
+                .any(|projection| {
+                    matches!(
+                        projection,
+                        TypedProjection::Field(field)
+                            if field.entity_type == EntityType::Path && field.field == "id"
+                    )
+                });
 
         let mut some_predicates = Vec::new();
         if let Some(expression) = query.ast.where_clause.as_ref() {
@@ -326,8 +525,13 @@ impl<'a> Executor<'a> {
             nodes,
             edges,
             sites,
-            evidence,
-            adjacency,
+            evidence_records,
+            evidence_ranges,
+            adjacency_edges,
+            adjacency_ranges,
+            static_index_memory,
+            projects_full_path,
+            projects_path_id,
             some_predicates,
             metrics: BoundedQueryExecutionMetrics {
                 source_node_tests: 0,
@@ -352,8 +556,8 @@ impl<'a> Executor<'a> {
         }
         self.guard()?;
 
-        let rows = self.staged.rows();
-        let serialized_output_bytes = serialized_rows_bytes(&rows);
+        let serialized_output_bytes = self.staged.serialized_bytes();
+        let rows = self.staged.take_rows();
         self.check_resource(
             "result_rows",
             usize_u64(rows.len()),
@@ -524,12 +728,13 @@ impl<'a> Executor<'a> {
                     .node_ids
                     .last()
                     .expect("bounded query witness always has a node");
-                let outgoing = self
-                    .adjacency
+                let outgoing_range = self
+                    .adjacency_ranges
                     .get(current_id.as_str())
                     .cloned()
-                    .unwrap_or_default();
-                for edge in outgoing {
+                    .unwrap_or(0..0);
+                for edge_index in outgoing_range {
+                    let edge = self.adjacency_edges[edge_index];
                     self.increment_edge_tests()?;
                     if witness.used_edges.contains(&edge.id) {
                         continue;
@@ -591,15 +796,15 @@ impl<'a> Executor<'a> {
         if let Some(site) = new_site {
             candidate.site_ids.insert(site.id.clone());
         }
-        let edge_evidence = self
-            .evidence
+        let edge_evidence_range = self
+            .evidence_ranges
             .get(&("edge", edge.id.as_str()))
             .cloned()
-            .unwrap_or_default();
-        let site_evidence = new_site
-            .and_then(|site| self.evidence.get(&("site", site.id.as_str())))
+            .unwrap_or(0..0);
+        let site_evidence_range = new_site
+            .and_then(|site| self.evidence_ranges.get(&("site", site.id.as_str())))
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or(0..0);
 
         for index in 0..self.some_predicates.len() {
             let bit = 1_u64 << index;
@@ -618,7 +823,11 @@ impl<'a> Executor<'a> {
                 }
                 EntityType::Evidence => {
                     let mut matched = false;
-                    for evidence in edge_evidence.iter().chain(site_evidence.iter()) {
+                    for ev_index in edge_evidence_range
+                        .clone()
+                        .chain(site_evidence_range.clone())
+                    {
+                        let evidence = self.evidence_records[ev_index];
                         self.increment_evidence_tests()?;
                         if evaluate_entity_expression(
                             &predicate.expression,
@@ -663,24 +872,45 @@ impl<'a> Executor<'a> {
         target: &NodeRecord,
         witness: &Witness,
     ) -> BoundedQueryExecutionResult<Vec<Value>> {
-        let path = self.path_value(source, target, witness)?;
+        let path_id = if self.projects_path_id {
+            Some(self.path_id(source, target, witness))
+        } else {
+            None
+        };
+        let path = if self.projects_full_path {
+            Some(
+                self.path_value(
+                    path_id
+                        .as_deref()
+                        .expect("full path projection computes path_id"),
+                    witness,
+                )?,
+            )
+        } else {
+            None
+        };
         self.query
             .ast
             .return_clause
             .projections
             .iter()
-            .map(|projection| project_value(projection, self.query, source, target, witness, &path))
+            .map(|projection| {
+                project_value(
+                    projection,
+                    self.query,
+                    source,
+                    target,
+                    witness,
+                    path_id.as_deref(),
+                    path.as_ref(),
+                )
+            })
             .collect()
     }
 
-    fn path_value(
-        &self,
-        source: &NodeRecord,
-        target: &NodeRecord,
-        witness: &Witness,
-    ) -> BoundedQueryExecutionResult<Value> {
+    fn path_id(&self, source: &NodeRecord, target: &NodeRecord, witness: &Witness) -> String {
         let direction = direction_name(self.query.ast.match_clause.relationship.direction);
-        let path_id = stable_id_from_value(
+        stable_id_from_value(
             "query-path",
             &json!({
                 "contract_version": BOUNDED_QUERY_CONTRACT_VERSION,
@@ -690,7 +920,11 @@ impl<'a> Executor<'a> {
                 "target_id": target.id,
                 "edge_ids": witness.edge_ids,
             }),
-        );
+        )
+    }
+
+    fn path_value(&self, path_id: &str, witness: &Witness) -> BoundedQueryExecutionResult<Value> {
+        let direction = direction_name(self.query.ast.match_clause.relationship.direction);
         let nodes = witness
             .node_ids
             .iter()
@@ -731,22 +965,14 @@ impl<'a> Executor<'a> {
             .collect::<Vec<_>>();
         let mut path_evidence = Vec::new();
         for edge_id in &witness.edge_ids {
-            path_evidence.extend(
-                self.evidence
-                    .get(&("edge", edge_id.as_str()))
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            );
+            if let Some(range) = self.evidence_ranges.get(&("edge", edge_id.as_str())) {
+                path_evidence.extend(self.evidence_records[range.clone()].iter().copied());
+            }
         }
         for site_id in &witness.site_ids {
-            path_evidence.extend(
-                self.evidence
-                    .get(&("site", site_id.as_str()))
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            );
+            if let Some(range) = self.evidence_ranges.get(&("site", site_id.as_str())) {
+                path_evidence.extend(self.evidence_records[range.clone()].iter().copied());
+            }
         }
         path_evidence.sort_by(evidence_order);
         path_evidence.dedup_by(|left, right| evidence_order(left, right) == Ordering::Equal);
@@ -830,22 +1056,12 @@ impl<'a> Executor<'a> {
     }
 
     fn refresh_memory(&mut self) -> BoundedQueryExecutionResult<()> {
-        let adjacency = u64::try_from(self.adjacency.values().map(Vec::len).sum::<usize>())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(EXECUTION_ADJACENCY_EDGE_BYTES);
-        let indexes = usize_u64(self.nodes.len())
-            .saturating_mul(EXECUTION_NODE_INDEX_BYTES)
-            .saturating_add(usize_u64(self.sites.len()).saturating_mul(EXECUTION_SITE_INDEX_BYTES))
-            .saturating_add(
-                usize_u64(self.evidence.values().map(Vec::len).sum::<usize>())
-                    .saturating_mul(EXECUTION_EVIDENCE_INDEX_BYTES),
-            );
         let states = self
             .metrics
             .traversal_states
             .saturating_mul(EXECUTION_STATE_BYTES);
-        self.metrics.working_memory_bytes = adjacency
-            .saturating_add(indexes)
+        self.metrics.working_memory_bytes = self
+            .static_index_memory
             .saturating_add(states)
             .saturating_add(self.metrics.serialized_output_bytes);
         self.check_resource(
@@ -999,34 +1215,141 @@ fn evaluate_entity_expression(expression: &TypedEntityExpression, entity: Entity
     }
 }
 
+enum ScalarFieldValue<'a> {
+    Str(Cow<'a, str>),
+    Unsigned(u64),
+    Bool(bool),
+    Null,
+}
+
+impl ScalarFieldValue<'_> {
+    fn equals_literal(&self, literal: &Literal) -> bool {
+        match (self, literal) {
+            (Self::Str(left), Literal::String(right)) => left.as_ref() == right.as_str(),
+            (Self::Unsigned(left), Literal::Unsigned(right)) => left == right,
+            (Self::Bool(left), Literal::Boolean(right)) => left == right,
+            (Self::Null, Literal::Null) => true,
+            _ => false,
+        }
+    }
+
+    fn order_against_literal(&self, literal: &Literal) -> Option<Ordering> {
+        match (self, literal) {
+            (Self::Str(left), Literal::String(right)) => {
+                Some(left.as_bytes().cmp(right.as_bytes()))
+            }
+            (Self::Unsigned(left), Literal::Unsigned(right)) => Some(left.cmp(right)),
+            _ => None,
+        }
+    }
+}
+
+fn entity_scalar_field<'a>(entity: EntityView<'a>, field: &str) -> Option<ScalarFieldValue<'a>> {
+    match entity {
+        EntityView::Node(node) => match field {
+            "id" => Some(ScalarFieldValue::Str(Cow::Borrowed(&node.id))),
+            "kind" => Some(ScalarFieldValue::Str(Cow::Borrowed(&node.kind))),
+            "locator" => Some(ScalarFieldValue::Str(Cow::Borrowed(&node.locator))),
+            "display_name" => Some(ScalarFieldValue::Str(Cow::Borrowed(&node.display_name))),
+            _ => None,
+        },
+        EntityView::Path {
+            id,
+            depth,
+            direction,
+        } => match field {
+            "id" => Some(match id {
+                Some(id) => ScalarFieldValue::Str(Cow::Borrowed(id)),
+                None => ScalarFieldValue::Null,
+            }),
+            "depth" => Some(ScalarFieldValue::Unsigned(depth)),
+            "direction" => Some(ScalarFieldValue::Str(Cow::Borrowed(direction))),
+            _ => None,
+        },
+        EntityView::Edge(edge) => match field {
+            "id" => Some(ScalarFieldValue::Str(Cow::Borrowed(&edge.id))),
+            "kind" => Some(ScalarFieldValue::Str(Cow::Borrowed(&edge.kind))),
+            "phase" => Some(ScalarFieldValue::Str(Cow::Borrowed(&edge.phase))),
+            "environment" => Some(ScalarFieldValue::Str(Cow::Borrowed(&edge.environment))),
+            "profile_id" => Some(ScalarFieldValue::Str(Cow::Borrowed(&edge.profile_id))),
+            "resolution_status" => Some(ScalarFieldValue::Str(Cow::Borrowed(
+                &edge.resolution_status,
+            ))),
+            "precision" => Some(ScalarFieldValue::Str(Cow::Borrowed(&edge.precision))),
+            "condition" => Some(ScalarFieldValue::Str(Cow::Owned(render_condition(
+                &edge.condition,
+            )))),
+            "generated" => Some(ScalarFieldValue::Bool(edge.generated)),
+            _ => None,
+        },
+        EntityView::Site(site) => match field {
+            "id" => Some(ScalarFieldValue::Str(Cow::Borrowed(&site.id))),
+            "kind" => Some(ScalarFieldValue::Str(Cow::Borrowed(&site.kind))),
+            "specifier" => Some(match site.specifier.as_deref() {
+                Some(value) => ScalarFieldValue::Str(Cow::Borrowed(value)),
+                None => ScalarFieldValue::Null,
+            }),
+            "profile_id" => Some(ScalarFieldValue::Str(Cow::Borrowed(&site.profile_id))),
+            "resolution_status" => Some(ScalarFieldValue::Str(Cow::Borrowed(
+                &site.resolution_status,
+            ))),
+            "precision" => Some(ScalarFieldValue::Str(Cow::Borrowed(&site.precision))),
+            "condition" => Some(ScalarFieldValue::Str(Cow::Owned(render_condition(
+                &site.condition,
+            )))),
+            "reason" => Some(match site.reason.as_deref() {
+                Some(value) => ScalarFieldValue::Str(Cow::Borrowed(value)),
+                None => ScalarFieldValue::Null,
+            }),
+            _ => None,
+        },
+        EntityView::Evidence(evidence) => match field {
+            "owner_type" => Some(ScalarFieldValue::Str(Cow::Borrowed(&evidence.owner_type))),
+            "kind" => Some(ScalarFieldValue::Str(Cow::Borrowed(&evidence.kind))),
+            "extractor" => Some(ScalarFieldValue::Str(Cow::Borrowed(&evidence.extractor))),
+            "extractor_version" => Some(ScalarFieldValue::Str(Cow::Borrowed(
+                &evidence.extractor_version,
+            ))),
+            "path" => Some(ScalarFieldValue::Str(Cow::Borrowed(&evidence.path))),
+            "start_line" => Some(ScalarFieldValue::Unsigned(evidence.start_line)),
+            "start_column" => Some(ScalarFieldValue::Unsigned(evidence.start_column)),
+            "end_line" => Some(ScalarFieldValue::Unsigned(evidence.end_line)),
+            "end_column" => Some(ScalarFieldValue::Unsigned(evidence.end_column)),
+            "ordinal" => u64::try_from(evidence.ordinal)
+                .ok()
+                .map(ScalarFieldValue::Unsigned),
+            _ => None,
+        },
+    }
+}
+
 fn evaluate_scalar_predicate(predicate: &TypedScalarPredicate, entity: EntityView<'_>) -> bool {
-    let Some(left) = entity_field_value(entity, &predicate.field.field) else {
+    let Some(left) = entity_scalar_field(entity, &predicate.field.field) else {
         return false;
     };
     match &predicate.operator {
-        ScalarOperator::Equal(literal) => left == literal_value(literal),
-        ScalarOperator::NotEqual(literal) => left != literal_value(literal),
+        ScalarOperator::Equal(literal) => left.equals_literal(literal),
+        ScalarOperator::NotEqual(literal) => !left.equals_literal(literal),
         ScalarOperator::Less(literal) => {
-            scalar_order(&left, &literal_value(literal)) == Some(Ordering::Less)
+            left.order_against_literal(literal) == Some(Ordering::Less)
         }
         ScalarOperator::LessOrEqual(literal) => matches!(
-            scalar_order(&left, &literal_value(literal)),
+            left.order_against_literal(literal),
             Some(Ordering::Less | Ordering::Equal)
         ),
         ScalarOperator::Greater(literal) => {
-            scalar_order(&left, &literal_value(literal)) == Some(Ordering::Greater)
+            left.order_against_literal(literal) == Some(Ordering::Greater)
         }
         ScalarOperator::GreaterOrEqual(literal) => matches!(
-            scalar_order(&left, &literal_value(literal)),
+            left.order_against_literal(literal),
             Some(Ordering::Greater | Ordering::Equal)
         ),
-        ScalarOperator::StartsWith(Literal::String(prefix)) => left
-            .as_str()
-            .is_some_and(|value| value.as_bytes().starts_with(prefix.as_bytes())),
+        ScalarOperator::StartsWith(Literal::String(prefix)) => matches!(
+            left,
+            ScalarFieldValue::Str(value) if value.as_bytes().starts_with(prefix.as_bytes())
+        ),
         ScalarOperator::StartsWith(_) => false,
-        ScalarOperator::In(literals) => literals
-            .iter()
-            .any(|literal| left == literal_value(literal)),
+        ScalarOperator::In(literals) => literals.iter().any(|literal| left.equals_literal(literal)),
     }
 }
 
@@ -1085,23 +1408,6 @@ fn entity_field_value(entity: EntityView<'_>, field: &str) -> Option<Value> {
             "ordinal" => u64::try_from(evidence.ordinal).ok().map(Value::from),
             _ => None,
         },
-    }
-}
-
-fn literal_value(literal: &Literal) -> Value {
-    match literal {
-        Literal::String(value) => json!(value),
-        Literal::Unsigned(value) => json!(value),
-        Literal::Boolean(value) => json!(value),
-        Literal::Null => Value::Null,
-    }
-}
-
-fn scalar_order(left: &Value, right: &Value) -> Option<Ordering> {
-    match (left, right) {
-        (Value::String(left), Value::String(right)) => Some(left.as_bytes().cmp(right.as_bytes())),
-        (Value::Number(left), Value::Number(right)) => Some(left.as_u64()?.cmp(&right.as_u64()?)),
-        _ => None,
     }
 }
 
@@ -1169,7 +1475,8 @@ fn project_value(
     source: &NodeRecord,
     target: &NodeRecord,
     witness: &Witness,
-    path: &Value,
+    path_id: Option<&str>,
+    path: Option<&Value>,
 ) -> BoundedQueryExecutionResult<Value> {
     match projection {
         TypedProjection::Binding(binding) => match binding.entity_type {
@@ -1180,7 +1487,9 @@ fn project_value(
                     Ok(closed_node_value(target))
                 }
             }
-            EntityType::Path => Ok(path.clone()),
+            EntityType::Path => Ok(path
+                .expect("full path projection requires path value")
+                .clone()),
             _ => Err(execution_error(
                 "query_execution_contract_mismatch",
                 "projection contains a non-top-level binding",
@@ -1196,7 +1505,7 @@ fn project_value(
                     }
                 }
                 EntityType::Path => EntityView::Path {
-                    id: path.get("id").and_then(Value::as_str),
+                    id: path_id,
                     depth: usize_u64(witness.edge_ids.len()),
                     direction: direction_name(query.ast.match_clause.relationship.direction),
                 },
@@ -1269,97 +1578,209 @@ fn closed_evidence_value(evidence: &EvidenceRecord) -> Value {
 }
 
 struct RowStager {
-    projections: Vec<TypedProjection>,
-    order_by: Vec<crate::TypedOrderItem>,
+    order_columns: Vec<(usize, SortDirection)>,
     distinct: bool,
     limit: usize,
-    rows: Vec<Vec<Value>>,
+    entries: BTreeMap<RowOrderKey, Vec<(Vec<Value>, u64)>>,
+    len: usize,
+    total_row_bytes: u64,
 }
+
+#[derive(Clone, Debug)]
+enum OrderKeyAtom {
+    Null,
+    String(String),
+    Number(serde_json::Number),
+    Bool(bool),
+    Other(String),
+}
+
+impl OrderKeyAtom {
+    fn from_value(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::String(value) => Self::String(value.clone()),
+            Value::Number(value) => Self::Number(value.clone()),
+            Value::Bool(value) => Self::Bool(*value),
+            other => Self::Other(canonical_json_value_string(other)),
+        }
+    }
+
+    fn canonical_string(&self) -> Cow<'_, str> {
+        match self {
+            Self::Null => Cow::Borrowed("null"),
+            Self::String(value) => Cow::Owned(
+                serde_json::to_string(value).expect("string JSON serialization cannot fail"),
+            ),
+            Self::Number(value) => Cow::Owned(value.to_string()),
+            Self::Bool(true) => Cow::Borrowed("true"),
+            Self::Bool(false) => Cow::Borrowed("false"),
+            Self::Other(canonical) => Cow::Borrowed(canonical),
+        }
+    }
+
+    fn cmp_directed(&self, other: &Self, direction: SortDirection) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => return Ordering::Equal,
+            (Self::Null, _) => return Ordering::Less,
+            (_, Self::Null) => return Ordering::Greater,
+            _ => {}
+        }
+        let ordering = match (self, other) {
+            (Self::String(left), Self::String(right)) => left.as_bytes().cmp(right.as_bytes()),
+            (Self::Number(left), Self::Number(right)) => left.as_u64().cmp(&right.as_u64()),
+            (Self::Bool(left), Self::Bool(right)) => left.cmp(right),
+            (Self::Other(left), Self::Other(right)) => left.as_bytes().cmp(right.as_bytes()),
+            (left, right) => left
+                .canonical_string()
+                .as_bytes()
+                .cmp(right.canonical_string().as_bytes()),
+        };
+        match direction {
+            SortDirection::Ascending => ordering,
+            SortDirection::Descending => ordering.reverse(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RowOrderKey {
+    order_values: Vec<(OrderKeyAtom, SortDirection)>,
+    canonical_row: String,
+}
+
+impl RowOrderKey {
+    fn new(row: &[Value], order_columns: &[(usize, SortDirection)]) -> Self {
+        let order_values = order_columns
+            .iter()
+            .map(|&(index, direction)| (OrderKeyAtom::from_value(&row[index]), direction))
+            .collect();
+        let canonical_row = canonical_json_slice_string(row);
+        Self {
+            order_values,
+            canonical_row,
+        }
+    }
+}
+
+impl Ord for RowOrderKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for ((left, direction), (right, _)) in
+            self.order_values.iter().zip(other.order_values.iter())
+        {
+            let ordering = left.cmp_directed(right, *direction);
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        self.canonical_row
+            .as_bytes()
+            .cmp(other.canonical_row.as_bytes())
+    }
+}
+
+impl PartialOrd for RowOrderKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RowOrderKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RowOrderKey {}
 
 impl RowStager {
     fn new(query: &TypedQuery) -> Self {
+        let projections = &query.ast.return_clause.projections;
+        let order_columns = query
+            .ast
+            .order_by
+            .iter()
+            .filter_map(|item| {
+                projections
+                    .iter()
+                    .position(|projection| projection == &item.projection)
+                    .map(|index| (index, item.direction))
+            })
+            .collect();
         Self {
-            projections: query.ast.return_clause.projections.clone(),
-            order_by: query.ast.order_by.clone(),
+            order_columns,
             distinct: query.ast.return_clause.distinct,
             limit: usize::try_from(query.ast.limit).unwrap_or(usize::MAX),
-            rows: Vec::new(),
+            entries: BTreeMap::new(),
+            len: 0,
+            total_row_bytes: 0,
         }
     }
 
     fn insert(&mut self, row: Vec<Value>) {
-        if self.distinct && self.rows.iter().any(|existing| existing == &row) {
+        if self.limit == 0 {
             return;
         }
-        self.rows.push(row);
-        let projections = &self.projections;
-        let order_by = &self.order_by;
-        self.rows
-            .sort_by(|left, right| row_order(left, right, projections, order_by));
-        if self.rows.len() > self.limit {
-            self.rows.truncate(self.limit);
+        let key = RowOrderKey::new(&row, &self.order_columns);
+        if self.len >= self.limit
+            && let Some((last_key, _)) = self.entries.last_key_value()
+            && key > *last_key
+        {
+            return;
+        }
+        if self.distinct
+            && let Some(bucket) = self.entries.get(&key)
+            && bucket.iter().any(|(existing, _)| existing == &row)
+        {
+            return;
+        }
+        let row_bytes = serialized_row_bytes(&row);
+        self.entries.entry(key).or_default().push((row, row_bytes));
+        self.len += 1;
+        self.total_row_bytes = self.total_row_bytes.saturating_add(row_bytes);
+        while self.len > self.limit {
+            if let Some(mut last) = self.entries.last_entry() {
+                if let Some((_, evicted_bytes)) = last.get_mut().pop() {
+                    self.len -= 1;
+                    self.total_row_bytes = self.total_row_bytes.saturating_sub(evicted_bytes);
+                }
+                if last.get().is_empty() {
+                    last.remove();
+                }
+            } else {
+                break;
+            }
         }
     }
 
     fn len(&self) -> usize {
-        self.rows.len()
+        self.len
     }
 
     fn serialized_bytes(&self) -> u64 {
-        serialized_rows_bytes(&self.rows)
+        2_u64
+            .saturating_add(self.total_row_bytes)
+            .saturating_add(usize_u64(self.len.saturating_sub(1)))
     }
 
-    fn rows(&self) -> Vec<Vec<Value>> {
-        self.rows.clone()
-    }
-}
-
-fn row_order(
-    left: &[Value],
-    right: &[Value],
-    projections: &[TypedProjection],
-    order_by: &[crate::TypedOrderItem],
-) -> Ordering {
-    if order_by.is_empty() {
-        return canonical_json(&json!(left))
-            .as_bytes()
-            .cmp(canonical_json(&json!(right)).as_bytes());
-    }
-    for item in order_by {
-        let Some(index) = projections
-            .iter()
-            .position(|projection| projection == &item.projection)
-        else {
-            continue;
-        };
-        let ordering = ordered_value(&left[index], &right[index], item.direction);
-        if ordering != Ordering::Equal {
-            return ordering;
+    fn take_rows(&mut self) -> Vec<Vec<Value>> {
+        let mut rows = Vec::with_capacity(self.len);
+        let entries = std::mem::take(&mut self.entries);
+        self.len = 0;
+        self.total_row_bytes = 0;
+        for bucket in entries.into_values() {
+            for (row, _) in bucket {
+                rows.push(row);
+            }
         }
+        rows
     }
-    canonical_json(&json!(left))
-        .as_bytes()
-        .cmp(canonical_json(&json!(right)).as_bytes())
 }
 
-fn ordered_value(left: &Value, right: &Value, direction: SortDirection) -> Ordering {
-    match (left.is_null(), right.is_null()) {
-        (true, false) => return Ordering::Less,
-        (false, true) => return Ordering::Greater,
-        _ => {}
-    }
-    let ordering = match (left, right) {
-        (Value::String(left), Value::String(right)) => left.as_bytes().cmp(right.as_bytes()),
-        (Value::Number(left), Value::Number(right)) => left.as_u64().cmp(&right.as_u64()),
-        (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
-        _ => canonical_json(left)
-            .as_bytes()
-            .cmp(canonical_json(right).as_bytes()),
-    };
-    match direction {
-        SortDirection::Ascending => ordering,
-        SortDirection::Descending => ordering.reverse(),
-    }
+fn serialized_row_bytes(row: &[Value]) -> u64 {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, row).expect("bounded query row serialization cannot fail");
+    counter.0
 }
 
 fn witness_order(left: &Witness, right: &Witness) -> Ordering {
@@ -1395,15 +1816,6 @@ fn evidence_order(left: &&EvidenceRecord, right: &&EvidenceRecord) -> Ordering {
         .then(left.end_column.cmp(&right.end_column))
         .then(left.extractor.cmp(&right.extractor))
         .then(left.extractor_version.cmp(&right.extractor_version))
-}
-
-fn serialized_rows_bytes(rows: &[Vec<Value>]) -> u64 {
-    u64::try_from(
-        serde_json::to_vec(rows)
-            .expect("bounded query rows serialization cannot fail")
-            .len(),
-    )
-    .unwrap_or(u64::MAX)
 }
 
 fn cancellation_check(cancellation: &CancellationToken) -> BoundedQueryExecutionResult<()> {
@@ -1466,6 +1878,25 @@ fn execution_error(code: &'static str, message: &'static str) -> BoundedQueryExe
 
 fn usize_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+fn row_order(
+    left: &[Value],
+    right: &[Value],
+    projections: &[TypedProjection],
+    order_by: &[crate::TypedOrderItem],
+) -> Ordering {
+    let order_columns: Vec<(usize, SortDirection)> = order_by
+        .iter()
+        .filter_map(|item| {
+            projections
+                .iter()
+                .position(|projection| projection == &item.projection)
+                .map(|index| (index, item.direction))
+        })
+        .collect();
+    RowOrderKey::new(left, &order_columns).cmp(&RowOrderKey::new(right, &order_columns))
 }
 
 #[cfg(test)]
@@ -1772,6 +2203,15 @@ mod tests {
         assert_eq!(first.plan_digest, second.plan_digest);
         assert_eq!(first.result_digest, second.result_digest);
         assert_eq!(first.result_digest, bounded_query_result_digest(&first));
+        let mut cleared = first.clone();
+        cleared.result_digest.clear();
+        assert_eq!(
+            first.result_digest,
+            depgraph_protocol::stable_id_from_value(
+                "bounded-query-result",
+                &serde_json::to_value(&cleared).expect("result serializes to Value"),
+            )
+        );
         assert_eq!(first.rows[0][0]["id"], second.rows[0][0]["id"]);
     }
 

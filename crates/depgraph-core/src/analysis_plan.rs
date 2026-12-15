@@ -6,9 +6,9 @@
 //! discovery and the execution/checkpoint layers.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File},
-    io::{BufReader, Read},
+    io::Read,
     path::{Component, Path},
 };
 
@@ -287,7 +287,7 @@ pub struct AnalysisPlan {
 
 impl AnalysisPlan {
     pub fn canonicalize(&self) -> Result<Self> {
-        canonicalize_plan(self.clone())
+        canonicalize_plan(self.clone(), false)
     }
 
     pub fn digest(&self) -> Result<String> {
@@ -520,7 +520,7 @@ pub fn discover_analysis_plan(
     config: &Config,
     input: &AnalysisPlanInput,
 ) -> Result<AnalysisPlan> {
-    discover_analysis_plan_with_exclusions(root, config, input, &BTreeSet::new())
+    discover_analysis_plan_with_exclusions(root, config, input, &BTreeSet::new(), None)
 }
 
 fn discover_analysis_plan_with_exclusions(
@@ -528,6 +528,7 @@ fn discover_analysis_plan_with_exclusions(
     config: &Config,
     input: &AnalysisPlanInput,
     excluded_paths: &BTreeSet<String>,
+    preflight: Option<&crate::cache::PreflightInventorySnapshot>,
 ) -> Result<AnalysisPlan> {
     let canonical_root = root
         .canonicalize()
@@ -536,20 +537,39 @@ fn discover_analysis_plan_with_exclusions(
         bail!("analysis plan repository root must be a directory");
     }
     let input = input.canonicalized()?;
-    let inventory = build_repository_file_inventory(&canonical_root)?;
+    let owned_inventory;
+    let inventory_paths: &[String] = match preflight {
+        Some(snapshot) => &snapshot.paths,
+        None => {
+            owned_inventory = build_repository_file_inventory(&canonical_root)?;
+            &owned_inventory.paths
+        }
+    };
     let mut files = BTreeMap::<String, FileKind>::new();
-    for path in inventory.paths {
-        if excluded_paths.contains(&path) {
+    for path in inventory_paths {
+        if excluded_paths.contains(path) {
             continue;
         }
-        let kind = classify_file(&path);
+        let kind = classify_file(path);
         if kind != FileKind::Other {
-            files.insert(path, kind);
+            files.insert(path.clone(), kind);
         }
     }
     let mut digests = BTreeMap::new();
+    let mut read_buffer = Vec::new();
     for path in files.keys() {
-        digests.insert(path.clone(), hash_repository_file(&canonical_root, path)?);
+        let digest = if let Some(witness) = preflight
+            .and_then(|snapshot| snapshot.files.get(path))
+            .filter(|witness| !witness.is_symlink)
+        {
+            format!("sha256:{}", hex::encode(witness.sha256))
+        } else {
+            if read_buffer.is_empty() {
+                read_buffer.resize(64 * 1024, 0);
+            }
+            hash_repository_file(&canonical_root, path, &mut read_buffer)?
+        };
+        digests.insert(path.clone(), digest);
     }
 
     let manifest_paths = files
@@ -677,7 +697,10 @@ fn discover_analysis_plan_with_exclusions(
         .filter(|(_, kind)| kind.is_config())
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
-    let declarations = crate::web_declarations::fingerprint(&canonical_root, files.keys())?;
+    let declarations = match preflight {
+        Some(snapshot) => snapshot.declarations.clone(),
+        None => crate::web_declarations::fingerprint(&canonical_root, files.keys())?,
+    };
     let (fingerprints, input_fingerprint) = global_fingerprints(
         &files,
         &digests,
@@ -734,8 +757,7 @@ fn discover_analysis_plan_with_exclusions(
     plan.dependency_groups
         .sort_by(|left, right| left.id.cmp(&right.id));
     plan.limitations.sort();
-    plan.plan_id = plan_id(&plan);
-    plan.canonicalize()
+    canonicalize_plan(plan, true)
 }
 
 /// Compatibility convenience for the scheduler. The store path is accepted
@@ -744,6 +766,15 @@ pub fn plan_analysis_units(
     root: &Path,
     config: &Config,
     store_path: Option<&Path>,
+) -> Result<AnalysisPlan> {
+    plan_analysis_units_with_preflight(root, config, store_path, None)
+}
+
+pub(crate) fn plan_analysis_units_with_preflight(
+    root: &Path,
+    config: &Config,
+    store_path: Option<&Path>,
+    preflight: Option<&crate::cache::PreflightInventorySnapshot>,
 ) -> Result<AnalysisPlan> {
     let canonical_root = root
         .canonicalize()
@@ -757,6 +788,7 @@ pub fn plan_analysis_units(
         config,
         &AnalysisPlanInput::new(std::iter::empty::<String>(), "depgraph-analysis-plan-v1"),
         &excluded_paths,
+        preflight,
     )
 }
 
@@ -2500,6 +2532,7 @@ fn add_static_source_imports(
     context: &SourceImportPlanContext<'_>,
 ) -> Result<()> {
     let web_inputs = web_resolution::WebInputs::discover(root, files, units, context.web)?;
+    let executable_index = ExecutableUnitIndex::new(units);
     let mut used_configs = BTreeMap::<String, BTreeSet<String>>::new();
     for (path, kind) in files {
         if !kind.is_source() {
@@ -2508,7 +2541,7 @@ fn add_static_source_imports(
         let Some(adapter) = kind.adapter() else {
             continue;
         };
-        let Some(owner) = most_specific_executable(path, adapter, units) else {
+        let Some(owner) = executable_index.lookup(path, adapter) else {
             continue;
         };
         let owner_id = owner.id.clone();
@@ -2615,6 +2648,77 @@ fn add_static_source_imports(
         }
     }
     Ok(())
+}
+
+struct ExecutableUnitIndex<'a> {
+    rust: HashMap<&'a str, &'a AnalysisUnit>,
+    go: HashMap<&'a str, &'a AnalysisUnit>,
+    web: HashMap<&'a str, &'a AnalysisUnit>,
+}
+
+impl<'a> ExecutableUnitIndex<'a> {
+    fn new(units: &'a [AnalysisUnit]) -> Self {
+        let mut index = Self {
+            rust: HashMap::new(),
+            go: HashMap::new(),
+            web: HashMap::new(),
+        };
+        for unit in units.iter().filter(|unit| unit.is_executable()) {
+            let map = match unit.adapter {
+                AnalysisAdapter::Rust => &mut index.rust,
+                AnalysisAdapter::Go => &mut index.go,
+                AnalysisAdapter::Web => &mut index.web,
+            };
+            map.entry(unit.unit_root.as_str())
+                .and_modify(|current| {
+                    if unit.id < current.id {
+                        *current = unit;
+                    }
+                })
+                .or_insert(unit);
+        }
+        index
+    }
+
+    fn lookup(&self, path: &str, adapter: AnalysisAdapter) -> Option<&'a AnalysisUnit> {
+        let map = match adapter {
+            AnalysisAdapter::Rust => &self.rust,
+            AnalysisAdapter::Go => &self.go,
+            AnalysisAdapter::Web => &self.web,
+        };
+        if map.is_empty() {
+            return None;
+        }
+        if path.len() >= 2
+            && let Some(&unit) = map.get(path)
+        {
+            return Some(unit);
+        }
+        for (slash, _) in path.rmatch_indices('/') {
+            let prefix = &path[..slash];
+            if prefix.len() >= 2
+                && let Some(&unit) = map.get(prefix)
+            {
+                return Some(unit);
+            }
+        }
+        let len1_prefix = if path.len() == 1 {
+            Some(path)
+        } else if path.as_bytes().get(1) == Some(&b'/') {
+            Some(&path[..1])
+        } else {
+            None
+        };
+        let root_match = map.get(REPOSITORY_ROOT).copied();
+        let prefix_match = len1_prefix
+            .filter(|prefix| *prefix != REPOSITORY_ROOT)
+            .and_then(|prefix| map.get(prefix).copied());
+        match (prefix_match, root_match) {
+            (Some(_), Some(_)) => None,
+            (Some(unit), None) | (None, Some(unit)) => Some(unit),
+            (None, None) => None,
+        }
+    }
 }
 
 fn most_specific_executable<'a>(
@@ -2921,27 +3025,27 @@ fn finalize_units(
         .filter(|(_, kind)| kind.is_config())
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
-    let source_owners = files
-        .iter()
-        .filter_map(|(path, kind)| {
+    let mut sources_by_unit = HashMap::<String, Vec<String>>::new();
+    {
+        let executable_index = ExecutableUnitIndex::new(units);
+        for (path, kind) in files {
             if !kind.is_source() {
-                return None;
+                continue;
             }
-            let adapter = kind.adapter()?;
-            Some((
-                path.clone(),
-                most_specific_executable(path, adapter, units).map(|unit| unit.id.clone()),
-            ))
-        })
-        .collect::<BTreeMap<_, _>>();
+            let Some(adapter) = kind.adapter() else {
+                continue;
+            };
+            if let Some(owner) = executable_index.lookup(path, adapter) {
+                sources_by_unit
+                    .entry(owner.id.clone())
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+    }
     for unit in units.iter_mut() {
         if unit.is_executable() {
-            unit.source_paths = source_owners
-                .iter()
-                .filter_map(|(path, owner)| {
-                    (owner.as_deref() == Some(unit.id.as_str())).then_some(path.clone())
-                })
-                .collect();
+            unit.source_paths = sources_by_unit.remove(&unit.id).unwrap_or_default();
         }
         unit.manifest_paths.sort();
         unit.manifest_paths.dedup();
@@ -2999,66 +3103,93 @@ fn finalize_units(
     }
 
     let adapter_fingerprints = adapter_fingerprints(units);
-    let by_id = units
+    let unit_index_by_id = units
         .iter()
-        .map(|unit| (unit.id.clone(), unit.clone()))
-        .collect::<BTreeMap<_, _>>();
-    for unit in units.iter_mut() {
+        .enumerate()
+        .map(|(index, unit)| (unit.id.clone(), index))
+        .collect::<HashMap<_, _>>();
+    let input_deps: Vec<Vec<usize>> = units
+        .iter()
+        .map(|unit| {
+            input_dependency_ids(unit)
+                .filter_map(|target_id| unit_index_by_id.get(target_id).copied())
+                .collect()
+        })
+        .collect();
+    let closure_signatures_by_unit: Vec<Value> = units
+        .iter()
+        .map(|target| {
+            json!({
+                "id": target.id,
+                "source": target.source_fingerprint,
+                "manifest": target.manifest_fingerprint,
+                "config": target.config_fingerprint,
+                "profile": target.profile_fingerprint,
+                "analyzer": target.analyzer_fingerprint,
+                "references": target.dependency_references,
+                "unknown": target.unknown_dependencies,
+            })
+        })
+        .collect();
+    let mut dep_fingerprints = Vec::with_capacity(units.len());
+    for (unit_index, unit) in units.iter().enumerate() {
         let mut dependency_payload = json!({
             "unit_id": unit.id,
             "references": unit.dependency_references,
         });
-        let mut closure = BTreeSet::new();
-        let mut queue = VecDeque::from_iter(input_dependency_ids(unit).cloned());
-        while let Some(target_id) = queue.pop_front() {
-            if !closure.insert(target_id.clone()) {
+        let mut closure_indices = BTreeSet::new();
+        let mut queue = VecDeque::from_iter(input_deps[unit_index].iter().copied());
+        while let Some(target_idx) = queue.pop_front() {
+            if !closure_indices.insert(target_idx) {
                 continue;
             }
-            if let Some(target) = by_id.get(&target_id) {
-                queue.extend(input_dependency_ids(target).cloned());
-            }
+            queue.extend(input_deps[target_idx].iter().copied());
         }
-        let closure_signatures = closure
-            .iter()
-            .filter_map(|target_id| by_id.get(target_id))
-            .map(|target| {
-                json!({
-                    "id": target.id,
-                    "source": target.source_fingerprint,
-                    "manifest": target.manifest_fingerprint,
-                    "config": target.config_fingerprint,
-                    "profile": target.profile_fingerprint,
-                    "analyzer": target.analyzer_fingerprint,
-                    "references": target.dependency_references,
-                    "unknown": target.unknown_dependencies,
-                })
-            })
+        let mut closure_pairs: Vec<(&str, usize)> = closure_indices
+            .into_iter()
+            .map(|target_idx| (units[target_idx].id.as_str(), target_idx))
+            .collect();
+        closure_pairs.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let closure_signatures = closure_pairs
+            .into_iter()
+            .map(|(_, target_idx)| closure_signatures_by_unit[target_idx].clone())
             .collect::<Vec<_>>();
         dependency_payload["transitive_dependencies"] = Value::Array(closure_signatures);
         if unit.unknown_dependencies {
             dependency_payload["adapter_fingerprint"] = json!(adapter_fingerprints[&unit.adapter]);
         }
-        unit.dependency_fingerprint = sha256_digest(canonical_json(&dependency_payload));
-        unit.input_fingerprint = sha256_digest(canonical_json(&json!({
+        let dependency_fingerprint = sha256_digest(canonical_json(&dependency_payload));
+        let input_fingerprint = sha256_digest(canonical_json(&json!({
             "contract_version": ANALYSIS_PLAN_CONTRACT_VERSION,
             "source_fingerprint": unit.source_fingerprint,
             "manifest_fingerprint": unit.manifest_fingerprint,
             "config_fingerprint": unit.config_fingerprint,
             "profile_fingerprint": unit.profile_fingerprint,
             "analyzer_fingerprint": unit.analyzer_fingerprint,
-            "dependency_fingerprint": unit.dependency_fingerprint,
+            "dependency_fingerprint": dependency_fingerprint,
         })));
+        dep_fingerprints.push((dependency_fingerprint, input_fingerprint));
     }
-    let dependencies_by_id = units
-        .iter()
-        .map(|unit| (unit.id.clone(), unit.dependency_ids.clone()))
-        .collect::<BTreeMap<_, _>>();
+    for (unit, (dependency_fingerprint, input_fingerprint)) in
+        units.iter_mut().zip(dep_fingerprints)
+    {
+        unit.dependency_fingerprint = dependency_fingerprint;
+        unit.input_fingerprint = input_fingerprint;
+    }
+    let mut dependents_by_id = BTreeMap::<String, BTreeSet<String>>::new();
+    for unit in units.iter() {
+        for dependency_id in &unit.dependency_ids {
+            dependents_by_id
+                .entry(dependency_id.clone())
+                .or_default()
+                .insert(unit.id.clone());
+        }
+    }
     for unit in units.iter_mut() {
-        unit.dependent_ids = dependencies_by_id
-            .iter()
-            .filter(|(_, dependencies)| dependencies.iter().any(|id| id == &unit.id))
-            .map(|(id, _)| id.clone())
-            .collect();
+        unit.dependent_ids = dependents_by_id
+            .remove(&unit.id)
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default();
     }
     Ok(())
 }
@@ -3183,13 +3314,20 @@ fn dependency_groups(units: &[AnalysisUnit]) -> Result<Vec<AnalysisDependencyGro
                     .is_some_and(|id| adjacency[id].iter().any(|target| target == id))
         })
         .collect::<Vec<_>>();
-    let mut groups = Vec::<AnalysisDependencyGroup>::new();
+    let group_ids = components
+        .iter()
+        .zip(&cyclic_components)
+        .map(|(component, &cyclic)| {
+            stable_id_from_value(
+                "analysis-dependency-group",
+                &json!({"unit_ids": component, "cyclic": cyclic}),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut groups = Vec::<AnalysisDependencyGroup>::with_capacity(components.len());
     for (component_index, component) in components.iter().enumerate() {
         let cyclic = cyclic_components[component_index];
-        let id = stable_id_from_value(
-            "analysis-dependency-group",
-            &json!({"unit_ids": component, "cyclic": cyclic}),
-        );
+        let id = group_ids[component_index].clone();
         let mut outgoing = BTreeSet::new();
         for unit_id in component {
             for target in &adjacency[unit_id] {
@@ -3200,15 +3338,7 @@ fn dependency_groups(units: &[AnalysisUnit]) -> Result<Vec<AnalysisDependencyGro
         }
         let mut outgoing_group_ids = outgoing
             .into_iter()
-            .map(|index| {
-                stable_id_from_value(
-                    "analysis-dependency-group",
-                    &json!({
-                        "unit_ids": components[index],
-                        "cyclic": cyclic_components[index]
-                    }),
-                )
-            })
+            .map(|index| group_ids[index].clone())
             .collect::<Vec<_>>();
         outgoing_group_ids.sort();
         groups.push(AnalysisDependencyGroup {
@@ -3266,7 +3396,7 @@ fn dfs_component(
     }
 }
 
-fn canonicalize_plan(mut plan: AnalysisPlan) -> Result<AnalysisPlan> {
+fn canonicalize_plan(mut plan: AnalysisPlan, assign_plan_id: bool) -> Result<AnalysisPlan> {
     if plan.contract_version != ANALYSIS_PLAN_CONTRACT_VERSION {
         bail!("unsupported analysis plan contract version");
     }
@@ -3280,7 +3410,9 @@ fn canonicalize_plan(mut plan: AnalysisPlan) -> Result<AnalysisPlan> {
     )?;
     validate_sha256("analysis plan inventory_digest", &plan.inventory_digest)?;
     validate_sha256("analysis plan input_fingerprint", &plan.input_fingerprint)?;
-    validate_id("analysis plan plan_id", &plan.plan_id, "analysis-plan")?;
+    if !assign_plan_id {
+        validate_id("analysis plan plan_id", &plan.plan_id, "analysis-plan")?;
+    }
     validate_sha256("analysis plan input_digest", &plan.input_digest)?;
     if plan.input_digest != plan.input_fingerprint {
         bail!("analysis plan input_digest must equal input_fingerprint");
@@ -3436,7 +3568,10 @@ fn canonicalize_plan(mut plan: AnalysisPlan) -> Result<AnalysisPlan> {
     plan.limitations.sort();
     plan.limitations.dedup();
     let expected_plan_id = plan_id(&plan);
-    if plan.plan_id != expected_plan_id {
+    if assign_plan_id {
+        plan.plan_id = expected_plan_id;
+        validate_id("analysis plan plan_id", &plan.plan_id, "analysis-plan")?;
+    } else if plan.plan_id != expected_plan_id {
         bail!("analysis plan plan_id does not match its canonical contents");
     }
     Ok(plan)
@@ -3650,7 +3785,7 @@ fn fingerprint_paths(digests: &BTreeMap<String, String>, paths: &[String]) -> St
     sha256_digest(canonical_json(&Value::Array(records)))
 }
 
-fn hash_repository_file(root: &Path, relative: &str) -> Result<String> {
+fn hash_repository_file(root: &Path, relative: &str, buffer: &mut [u8]) -> Result<String> {
     let absolute = root.join(relative);
     let metadata = fs::symlink_metadata(&absolute)
         .with_context(|| format!("failed to inspect analysis input {relative}"))?;
@@ -3667,14 +3802,12 @@ fn hash_repository_file(root: &Path, relative: &str) -> Result<String> {
     if !metadata.is_file() {
         return Ok(sha256_digest("non-file"));
     }
-    let file = File::open(&absolute)
+    let mut file = File::open(&absolute)
         .with_context(|| format!("failed to read analysis input {relative}"))?;
-    let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let count = reader
-            .read(&mut buffer)
+        let count = file
+            .read(buffer)
             .with_context(|| format!("failed to hash analysis input {relative}"))?;
         if count == 0 {
             break;
@@ -3811,7 +3944,8 @@ fn relative_path_from_manifest(manifest_path: &str, target_path: &str) -> Option
         return Some(target_dir.to_owned());
     }
     target_dir
-        .strip_prefix(&(base.to_owned() + "/"))
+        .strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('/'))
         .map(str::to_owned)
 }
 
@@ -3850,7 +3984,11 @@ fn is_local_specifier(value: &str) -> bool {
 }
 
 fn is_within(path: &str, root: &str) -> bool {
-    root == REPOSITORY_ROOT || path == root || path.starts_with(&(root.to_owned() + "/"))
+    root == REPOSITORY_ROOT
+        || path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn glob_matches(pattern: &str, value: &str) -> bool {
@@ -4775,5 +4913,90 @@ catalog: {}
             assert_ne!(unit.input_fingerprint, changed.input_fingerprint);
         }
         Ok(())
+    }
+
+    #[test]
+    fn executable_unit_index_matches_most_specific_executable() {
+        let make_unit = |id: &str, adapter: AnalysisAdapter, root: &str| AnalysisUnit {
+            id: id.to_owned(),
+            adapter,
+            role: AnalysisUnitRole::Executable,
+            kind: AnalysisUnitKind::WebProject,
+            locator: id.to_owned(),
+            unit_root: root.to_owned(),
+            manifest_paths: Vec::new(),
+            source_paths: Vec::new(),
+            config_paths: Vec::new(),
+            profile_scope: AnalysisProfileScope {
+                definition_ids: Vec::new(),
+                scoped_ids: Vec::new(),
+                fingerprint: String::new(),
+            },
+            source_fingerprint: String::new(),
+            manifest_fingerprint: String::new(),
+            config_fingerprint: String::new(),
+            profile_fingerprint: String::new(),
+            analyzer_fingerprint: String::new(),
+            dependency_fingerprint: String::new(),
+            input_fingerprint: String::new(),
+            dependency_ids: Vec::new(),
+            dependent_ids: Vec::new(),
+            dependency_references: Vec::new(),
+            unknown_dependencies: false,
+        };
+        let units = vec![
+            make_unit("web:root-z", AnalysisAdapter::Web, "."),
+            make_unit("web:root-a", AnalysisAdapter::Web, "."),
+            make_unit("web:single-char", AnalysisAdapter::Web, "a"),
+            make_unit("web:app", AnalysisAdapter::Web, "apps/web"),
+            make_unit("web:app-admin", AnalysisAdapter::Web, "apps/web-admin"),
+            make_unit("web:app-nested", AnalysisAdapter::Web, "apps/web/nested"),
+            make_unit("go:single-char", AnalysisAdapter::Go, "g"),
+        ];
+        let index = ExecutableUnitIndex::new(&units);
+        let paths = [
+            "index.ts",
+            "a/file.ts",
+            "a",
+            "ab/file.ts",
+            "apps/web/index.ts",
+            "apps/web",
+            "apps/web-admin/index.ts",
+            "apps/web/nested/page.ts",
+            "g/main.go",
+            ".",
+        ];
+        assert_eq!(paths.len(), 10);
+        for path in paths {
+            for adapter in [
+                AnalysisAdapter::Web,
+                AnalysisAdapter::Go,
+                AnalysisAdapter::Rust,
+            ] {
+                let indexed = index.lookup(path, adapter).map(|unit| unit.id.as_str());
+                let reference =
+                    most_specific_executable(path, adapter, &units).map(|unit| unit.id.as_str());
+                assert_eq!(
+                    indexed, reference,
+                    "mismatch for path={path:?} adapter={adapter:?}"
+                );
+            }
+        }
+        // Specifically confirm length-1 root vs "." ambiguity yields None.
+        assert_eq!(index.lookup("a/file.ts", AnalysisAdapter::Web), None);
+        // Confirm same-root tie-breaking chooses lexicographically smaller id.
+        assert_eq!(
+            index
+                .lookup("index.ts", AnalysisAdapter::Web)
+                .map(|u| u.id.as_str()),
+            Some("web:root-a")
+        );
+        // Confirm single-char root without "." returns that unit.
+        assert_eq!(
+            index
+                .lookup("g/main.go", AnalysisAdapter::Go)
+                .map(|u| u.id.as_str()),
+            Some("go:single-char")
+        );
     }
 }

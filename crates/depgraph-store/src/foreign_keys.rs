@@ -37,6 +37,13 @@ pub(crate) fn count_violations(connection: &Connection) -> Result<u64> {
     Ok(violations)
 }
 
+struct CoveringCheck {
+    phase: Option<&'static str>,
+    fast_parent_check_sql: Option<String>,
+    fallback_parent_check_sql: String,
+    composite_edges_check_sql: Option<String>,
+}
+
 fn count_violations_in_transaction(connection: &Connection) -> Result<u64> {
     debug_assert!(!connection.is_autocommit());
     let tables = connection
@@ -50,20 +57,30 @@ fn count_violations_in_transaction(connection: &Connection) -> Result<u64> {
     drop(connection.prepare("PRAGMA main.foreign_key_check")?);
 
     let mut violations = 0_u64;
+    let mut other_covering_checks = Vec::new();
     let mut native_tables = Vec::new();
     for table in tables {
-        if let Some((phase, sql)) = covering_check(connection, &table)? {
-            let count = crate::profiling::run(phase, || {
-                Ok(connection.query_row(&sql, [], |row| row.get::<_, u64>(0))?)
-            })?;
-            violations = violations
-                .checked_add(count)
-                .context("foreign key violation count overflowed")?;
+        if let Some(check) = covering_check(connection, &table)? {
+            if let Some(phase) = check.phase {
+                let count =
+                    crate::profiling::run(phase, || run_covering_check(connection, &check))?;
+                violations = violations
+                    .checked_add(count)
+                    .context("foreign key violation count overflowed")?;
+            } else {
+                other_covering_checks.push(check);
+            }
         } else {
             native_tables.push(table);
         }
     }
     crate::profiling::run("store-foreign-key-other", || {
+        for check in &other_covering_checks {
+            let count = run_covering_check(connection, check)?;
+            violations = violations
+                .checked_add(count)
+                .context("foreign key violation count overflowed")?;
+        }
         for table in native_tables {
             let count = connection.query_row(
                 "SELECT COUNT(*) FROM pragma_foreign_key_check(?1, 'main')",
@@ -78,16 +95,79 @@ fn count_violations_in_transaction(connection: &Connection) -> Result<u64> {
     })
 }
 
-fn covering_check(connection: &Connection, table: &str) -> Result<Option<(&'static str, String)>> {
-    let phase = match table {
-        "nodes" => "store-foreign-key-nodes",
-        "sites" => "store-foreign-key-sites",
-        "edges" => "store-foreign-key-edges",
-        "evidence" => "store-foreign-key-evidence",
+fn run_covering_check(connection: &Connection, check: &CoveringCheck) -> Result<u64> {
+    let parent_violations = if let Some(fast_sql) = &check.fast_parent_check_sql {
+        let has_violation_or_non_text: bool =
+            connection.query_row(fast_sql, [], |row| row.get(0))?;
+        if has_violation_or_non_text {
+            connection.query_row(&check.fallback_parent_check_sql, [], |row| {
+                row.get::<_, u64>(0)
+            })?
+        } else {
+            0
+        }
+    } else {
+        connection.query_row(&check.fallback_parent_check_sql, [], |row| {
+            row.get::<_, u64>(0)
+        })?
+    };
+    let edge_violations = if let Some(composite_sql) = &check.composite_edges_check_sql {
+        connection.query_row(composite_sql, [], |row| row.get::<_, u64>(0))?
+    } else {
+        0
+    };
+    parent_violations
+        .checked_add(edge_violations)
+        .context("foreign key violation count overflowed")
+}
+
+fn covering_check(connection: &Connection, table: &str) -> Result<Option<CoveringCheck>> {
+    let (phase, child_col, parent_table, parent_col, include_edges_site_fk) = match table {
+        "nodes" => (
+            Some("store-foreign-key-nodes"),
+            "scan_id",
+            "scans",
+            "id",
+            false,
+        ),
+        "sites" => (
+            Some("store-foreign-key-sites"),
+            "scan_id",
+            "scans",
+            "id",
+            false,
+        ),
+        "edges" => (
+            Some("store-foreign-key-edges"),
+            "scan_id",
+            "scans",
+            "id",
+            true,
+        ),
+        "evidence" => (
+            Some("store-foreign-key-evidence"),
+            "scan_id",
+            "scans",
+            "id",
+            false,
+        ),
+        "diagnostics"
+        | "file_coverage"
+        | "analysis_unit_ledger"
+        | "analysis_scan_metadata"
+        | "profiles"
+        | "profile_coverage"
+        | "coverage"
+        | "adapter_logs" => (None, "scan_id", "scans", "id", false),
+        "runtime_nodes"
+        | "runtime_sites"
+        | "runtime_edges"
+        | "runtime_evidence"
+        | "runtime_diagnostics" => (None, "session_id", "runtime_sessions", "id", false),
         _ => return Ok(None),
     };
-    let mut expected = vec![ForeignKey::new("scans", &[("scan_id", "id")])];
-    if table == "edges" {
+    let mut expected = vec![ForeignKey::new(parent_table, &[(child_col, parent_col)])];
+    if include_edges_site_fk {
         expected.push(ForeignKey::new(
             "sites",
             &[("scan_id", "scan_id"), ("site_id", "id")],
@@ -95,38 +175,122 @@ fn covering_check(connection: &Connection, table: &str) -> Result<Option<(&'stat
     }
     expected.sort();
     if foreign_keys(connection, table)? != expected
-        || !has_text_columns(connection, "scans", &["id"])?
-        || (table == "edges" && !has_text_columns(connection, "sites", &["scan_id", "id"])?)
+        || !has_text_columns(connection, parent_table, &[parent_col])?
+        || (include_edges_site_fk && !has_text_columns(connection, "sites", &["scan_id", "id"])?)
     {
         return Ok(None);
     }
 
-    // Only the fixed table names above reach this interpolation. Unary +
+    // Only the fixed table/column names above reach this interpolation. Unary +
     // removes the CHILD column's affinity without changing its value: foreign
     // keys always apply the parent's affinity and collation. Plain parent=child
     // would incorrectly let a NUMERIC child match a TEXT parent such as '001'.
-    let scan_check = format!(
+    let fallback_parent_check_sql = format!(
         "SELECT COUNT(*) FROM main.\"{table}\" AS child
-          WHERE +child.scan_id IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM main.scans AS parent
-                             WHERE parent.id=+child.scan_id)"
+          WHERE +child.\"{child_col}\" IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM main.\"{parent_table}\" AS parent
+                             WHERE parent.\"{parent_col}\"=+child.\"{child_col}\")"
     );
-    let sql = if table == "edges" {
+
+    // When the child column has TEXT affinity and a non-partial BINARY ASC
+    // leading index, a recursive loose index scan visits each distinct key in
+    // O(K log N) instead of scanning all N rows. Any non-TEXT storage class
+    // (such as a BLOB stored in a TEXT column) or missing parent triggers the
+    // exact fallback COUNT(*) above so violation counts remain identical.
+    let fast_parent_check_sql = if has_text_columns(connection, table, &[child_col])?
+        && has_binary_asc_leading_index(connection, table, child_col)?
+    {
+        Some(format!(
+            "WITH RECURSIVE distinct_scans(scan_id) AS (
+                 SELECT (
+                     SELECT child.\"{child_col}\"
+                       FROM main.\"{table}\" AS child
+                      WHERE child.\"{child_col}\" IS NOT NULL
+                      ORDER BY child.\"{child_col}\" COLLATE BINARY ASC
+                      LIMIT 1
+                 )
+                 UNION ALL
+                 SELECT (
+                     SELECT child.\"{child_col}\"
+                       FROM main.\"{table}\" AS child
+                      WHERE child.\"{child_col}\" COLLATE BINARY > distinct_scans.scan_id
+                      ORDER BY child.\"{child_col}\" COLLATE BINARY ASC
+                      LIMIT 1
+                 )
+                   FROM distinct_scans
+                  WHERE distinct_scans.scan_id IS NOT NULL
+             )
+             SELECT EXISTS(
+                 SELECT 1
+                   FROM distinct_scans
+                  WHERE scan_id IS NOT NULL
+                    AND (
+                        typeof(scan_id) != 'text'
+                        OR NOT EXISTS (
+                            SELECT 1
+                              FROM main.\"{parent_table}\" AS parent
+                             WHERE parent.\"{parent_col}\"=+distinct_scans.scan_id
+                        )
+                    )
+             )"
+        ))
+    } else {
+        None
+    };
+
+    let composite_edges_check_sql = include_edges_site_fk.then(|| {
         // Each violated constraint counts separately. A row with a missing
         // scan and a missing site contributes two, just like foreign_key_check.
-        format!(
-            "SELECT ({scan_check}) + (
-                SELECT COUNT(*) FROM main.edges AS child
-                 WHERE +child.scan_id IS NOT NULL AND +child.site_id IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM main.sites AS parent
-                                    WHERE parent.scan_id=+child.scan_id
-                                      AND parent.id=+child.site_id)
-             )"
-        )
-    } else {
-        scan_check
-    };
-    Ok(Some((phase, sql)))
+        "SELECT COUNT(*) FROM main.edges AS child
+          WHERE +child.scan_id IS NOT NULL AND +child.site_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM main.sites AS parent
+                             WHERE parent.scan_id=+child.scan_id
+                               AND parent.id=+child.site_id)"
+            .to_owned()
+    });
+
+    Ok(Some(CoveringCheck {
+        phase,
+        fast_parent_check_sql,
+        fallback_parent_check_sql,
+        composite_edges_check_sql,
+    }))
+}
+
+fn has_binary_asc_leading_index(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool> {
+    let mut index_stmt =
+        connection.prepare("SELECT name FROM pragma_index_list(?1, 'main') WHERE partial = 0")?;
+    let index_names = index_stmt
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut info_stmt = connection.prepare(
+        "SELECT cid, name, desc, coll, key
+           FROM pragma_index_xinfo(?1, 'main')
+          WHERE seqno = 0",
+    )?;
+    for index_name in index_names {
+        let mut rows = info_stmt.query([&index_name])?;
+        if let Some(row) = rows.next()? {
+            let cid: i64 = row.get(0)?;
+            let name: Option<String> = row.get(1)?;
+            let desc: i64 = row.get(2)?;
+            let coll: String = row.get(3)?;
+            let key: i64 = row.get(4)?;
+            if cid >= 0
+                && name.as_deref() == Some(column)
+                && desc == 0
+                && coll == "BINARY"
+                && key == 1
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn foreign_keys(connection: &Connection, table: &str) -> Result<Vec<ForeignKey>> {
@@ -201,32 +365,129 @@ mod tests {
     #[test]
     fn graph_checks_use_covering_indexes_on_the_store_schema() -> Result<()> {
         let store = Store::open_in_memory()?;
-        for table in ["nodes", "sites", "edges", "evidence"] {
-            let (_, sql) = covering_check(&store.connection, table)?.unwrap();
-            let plan = store
+        for table in [
+            "nodes",
+            "sites",
+            "edges",
+            "evidence",
+            "diagnostics",
+            "file_coverage",
+            "analysis_unit_ledger",
+            "runtime_nodes",
+            "runtime_sites",
+            "runtime_edges",
+            "runtime_evidence",
+            "runtime_diagnostics",
+        ] {
+            let check = covering_check(&store.connection, table)?.expect("covering check");
+            let fast_sql = check
+                .fast_parent_check_sql
+                .as_deref()
+                .expect("loose index scan fast path");
+            let fast_plan = store
                 .connection
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .prepare(&format!("EXPLAIN QUERY PLAN {fast_sql}"))?
                 .query_map([], |row| row.get::<_, String>(3))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let child_scans = plan
+            let child_searches = fast_plan
                 .iter()
-                .filter(|step| step.starts_with("SCAN child"))
+                .filter(|step| step.contains("child") && step.contains("COVERING INDEX"))
                 .collect::<Vec<_>>();
-            assert_eq!(child_scans.len(), if table == "edges" { 2 } else { 1 });
+            assert_eq!(child_searches.len(), 2, "{table} fast plan: {fast_plan:?}");
             assert!(
-                child_scans
+                !fast_plan
                     .iter()
-                    .all(|step| step.contains("COVERING INDEX")),
-                "{table}: {plan:?}"
+                    .any(|step| step.starts_with("SCAN child") && !step.contains("COVERING INDEX")),
+                "{table} fast plan must not scan child table: {fast_plan:?}"
             );
             assert!(
-                plan.iter()
-                    .filter(|step| step.starts_with("SEARCH parent"))
-                    .all(|step| step.contains("COVERING INDEX")),
-                "{table}: {plan:?}"
+                fast_plan.iter().any(
+                    |step| step.starts_with("SEARCH parent") && step.contains("COVERING INDEX")
+                ),
+                "{table} fast plan missing parent covering search: {fast_plan:?}"
             );
+
+            let fallback_plan = store
+                .connection
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    check.fallback_parent_check_sql
+                ))?
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                fallback_plan
+                    .iter()
+                    .any(|step| step.starts_with("SCAN child") && step.contains("COVERING INDEX")),
+                "{table} fallback plan: {fallback_plan:?}"
+            );
+            assert!(
+                fallback_plan.iter().any(
+                    |step| step.starts_with("SEARCH parent") && step.contains("COVERING INDEX")
+                ),
+                "{table} fallback plan: {fallback_plan:?}"
+            );
+
+            if table == "edges" {
+                let composite_sql = check
+                    .composite_edges_check_sql
+                    .as_deref()
+                    .expect("edges composite check");
+                let composite_plan = store
+                    .connection
+                    .prepare(&format!("EXPLAIN QUERY PLAN {composite_sql}"))?
+                    .query_map([], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert!(
+                    composite_plan.iter().any(|step| {
+                        step.starts_with("SCAN child") && step.contains("COVERING INDEX")
+                    }),
+                    "{table} composite plan: {composite_plan:?}"
+                );
+                assert!(
+                    composite_plan.iter().any(|step| {
+                        step.starts_with("SEARCH parent") && step.contains("COVERING INDEX")
+                    }),
+                    "{table} composite plan: {composite_plan:?}"
+                );
+            }
         }
         assert_same_count(&store.connection, 0)
+    }
+
+    #[test]
+    fn loose_index_scan_matches_native_for_indexed_non_text_blobs_and_violations() -> Result<()> {
+        let connection = corruptible_fixture()?;
+        connection.execute_batch(
+            "CREATE TABLE scans(id TEXT PRIMARY KEY);
+             CREATE TABLE nodes(scan_id TEXT REFERENCES scans(id), id TEXT, PRIMARY KEY(scan_id, id));
+             INSERT INTO scans VALUES('scan-a'),('scan-b');
+             INSERT INTO nodes VALUES('scan-a','n1'),('scan-a','n2'),('scan-b','n3');",
+        )?;
+        let check = covering_check(&connection, "nodes")?.expect("covering check");
+        assert!(check.fast_parent_check_sql.is_some());
+        assert_same_count(&connection, 0)?;
+
+        // BLOB stored in TEXT column must trigger fallback and match native_count.
+        connection.execute(
+            "INSERT INTO nodes VALUES(?1, 'blob-1')",
+            [Value::Blob(b"scan-a".to_vec())],
+        )?;
+        assert_same_count(&connection, 1)?;
+
+        // Matching BLOB in parent scans makes it valid (still via fallback -> 0).
+        connection.execute(
+            "INSERT INTO scans VALUES(?1)",
+            [Value::Blob(b"scan-a".to_vec())],
+        )?;
+        assert_same_count(&connection, 0)?;
+
+        // Multiple rows with a missing TEXT scan_id must return exact total row count.
+        connection.execute_batch(
+            "INSERT INTO nodes VALUES('missing-z','m1'),('missing-z','m2'),('missing-0','m3');",
+        )?;
+        assert_same_count(&connection, 3)?;
+        Ok(())
     }
 
     #[test]

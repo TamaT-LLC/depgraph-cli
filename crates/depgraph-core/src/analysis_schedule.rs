@@ -1,9 +1,10 @@
 //! Bind static discovery to an explicitly negotiated worker capability.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsString,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -16,25 +17,28 @@ use crate::{
     analysis_execution::{AnalysisExecutionContext, AnalysisInputValidation, AnalysisWorkItem},
     analysis_plan::{
         AnalysisAdapter, AnalysisPlan, AnalysisUnit, AnalysisUnitKind, path_belongs_to_adapter,
-        plan_analysis_units, source_path_belongs_to_adapter,
+        plan_analysis_units, plan_analysis_units_with_preflight, source_path_belongs_to_adapter,
     },
     analysis_split::{
         AnalysisAdapterBoundary, AnalysisSplitBudget, AnalysisSplitInput, AnalysisSplitPlan,
         AnalysisStage, measure_source_sizes, plan_analysis_split,
     },
     cache::{
-        ScanCachePreparation, ToolOutputCheck, fingerprint_adapters_with, fingerprint_scan_inputs,
-        fingerprint_toolchains_with, prepare_scan_cache,
+        PreflightInventorySnapshot, ScanCachePreparation, ToolOutputCheck,
+        fingerprint_adapters_with, fingerprint_scan_inputs, fingerprint_toolchains_with,
+        prepare_scan_cache_with, verify_inputs_against_preflight_witness,
     },
     repository_inventory::build_repository_file_inventory,
     scan::ScanCacheMode,
     worker::{
-        AdapterKind, WorkerSpec, probe_worker_version_with_cancellation, worker_capabilities,
+        AdapterKind, WorkerSpec, probe_worker_version_with_cancellation_and_memo,
+        worker_capabilities,
     },
 };
 
 pub(crate) struct AnalysisSchedule {
     pub plan: Option<AnalysisPlan>,
+    pub plan_matches_preflight_inventory: bool,
     /// The pre-split decision for every source-batch adapter: ownership and
     /// loader scopes, estimates, split reasons, and the parallelism decision.
     /// `None` when no worker negotiated source batches.
@@ -207,14 +211,24 @@ fn source_batch_work_items(
 /// the whole schedule; the postflight check deliberately recomputes it.
 pub(crate) struct AnalysisInputProof {
     expected_content_digest: String,
-    preflight_content_digest: OnceLock<Option<String>>,
+    preflight_witness: Option<PreflightInventorySnapshot>,
+    preflight_reuse_valid: OnceLock<bool>,
 }
 
 impl AnalysisInputProof {
+    #[cfg(test)]
     fn new(expected_content_digest: String) -> Self {
+        Self::from_parts(expected_content_digest, None)
+    }
+
+    fn from_parts(
+        expected_content_digest: String,
+        preflight_witness: Option<PreflightInventorySnapshot>,
+    ) -> Self {
         Self {
             expected_content_digest,
-            preflight_content_digest: OnceLock::new(),
+            preflight_witness,
+            preflight_reuse_valid: OnceLock::new(),
         }
     }
 
@@ -226,10 +240,9 @@ impl AnalysisInputProof {
     /// reused. All units share the result to avoid hashing the repository once
     /// per queued item.
     pub(crate) fn matches_before_reuse(&self, root: &Path, store_path: Option<&Path>) -> bool {
-        self.preflight_content_digest
-            .get_or_init(|| fingerprint_scan_inputs(root, store_path).ok())
-            .as_deref()
-            == Some(self.expected_content_digest.as_str())
+        *self
+            .preflight_reuse_valid
+            .get_or_init(|| self.matches_checkpoint_write(root, store_path))
     }
 
     /// Recompute the witness at the publication boundary. This is separate
@@ -244,7 +257,11 @@ impl AnalysisInputProof {
     /// witness. This must not use the pre-reuse memo because a worker can
     /// observe a different input set after that memo was populated.
     pub(crate) fn matches_checkpoint_write(&self, root: &Path, store_path: Option<&Path>) -> bool {
-        self.matches_postflight(root, store_path)
+        if let Some(witness) = self.preflight_witness.as_ref() {
+            verify_inputs_against_preflight_witness(root, store_path, witness)
+        } else {
+            self.matches_postflight(root, store_path)
+        }
     }
 }
 
@@ -264,15 +281,22 @@ fn go_syntax_checkpoint_input_digest(content_digest: &str, unit_digest: &str) ->
 
 /// Bind discovered units to worker capabilities and verified checkpoint inputs.
 /// Reuse admission probes while retaining execution and input fingerprint checks.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_analysis_schedule(
     context: &AnalysisExecutionContext<'_>,
     workers: Vec<(AdapterKind, WorkerSpec)>,
     store_path: Option<&Path>,
     profile_plan_id: &str,
     initial_content_digest: Option<String>,
+    preflight_inventory: Option<PreflightInventorySnapshot>,
     probed_capabilities: &BTreeMap<AdapterKind, Vec<String>>,
 ) -> Result<AnalysisSchedule> {
-    let plan = match plan_analysis_units(context.root, context.config, store_path) {
+    let plan = match plan_analysis_units_with_preflight(
+        context.root,
+        context.config,
+        store_path,
+        preflight_inventory.as_ref(),
+    ) {
         Ok(plan) => Some(plan),
         Err(error) => {
             // Discovery is an optimization boundary. Existing adapters still
@@ -281,8 +305,10 @@ pub(crate) async fn prepare_analysis_schedule(
             None
         }
     };
+    let plan_matches_preflight_inventory = plan.is_some() && preflight_inventory.is_some();
     let mut input_proof = None;
     let mut batch_inventory = None;
+    let mut batch_file_cache: Option<BatchFileDigestCache> = None;
     let mut scheduled = Vec::new();
     for (adapter, spec) in workers {
         let mut work = Vec::new();
@@ -295,24 +321,28 @@ pub(crate) async fn prepare_analysis_schedule(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let capabilities = if matches!(adapter, AdapterKind::Go | AdapterKind::Web)
-            && !units.is_empty()
-        {
-            // The whole-snapshot cache admission may already have made
-            // this exact handshake. Input and execution fingerprints are
-            // still checked before reuse, checkpoint writes and promotion.
-            if let Some(capabilities) = probed_capabilities.get(&adapter) {
-                capabilities.clone()
-            } else {
-                probe_worker_version_with_cancellation(&spec, context.root, context.cancellation)
+        let capabilities =
+            if matches!(adapter, AdapterKind::Go | AdapterKind::Web) && !units.is_empty() {
+                // The whole-snapshot cache admission may already have made
+                // this exact handshake. Input and execution fingerprints are
+                // still checked before reuse, checkpoint writes and promotion.
+                if let Some(capabilities) = probed_capabilities.get(&adapter) {
+                    capabilities.clone()
+                } else {
+                    probe_worker_version_with_cancellation_and_memo(
+                        &spec,
+                        context.root,
+                        context.cancellation,
+                        Some(context.tool_fingerprints),
+                    )
                     .await
                     .ok()
                     .map(|version| worker_capabilities(&version))
                     .unwrap_or_default()
-            }
-        } else {
-            Vec::new()
-        };
+                }
+            } else {
+                Vec::new()
+            };
         let supports_batches = capabilities
             .iter()
             .any(|capability| capability == "analysis-source-batch-v1");
@@ -332,16 +362,22 @@ pub(crate) async fn prepare_analysis_schedule(
         let supports_units = capability_supports_units
             && {
                 if input_proof.is_none() {
-                    input_proof = initial_content_digest
-                    .clone()
-                    .or_else(|| match fingerprint_scan_inputs(context.root, store_path) {
-                        Ok(digest) => Some(digest),
-                        Err(error) => {
-                            tracing::warn!(%error, "analysis input proof unavailable; using repository worker fallback");
-                            None
+                    let digest = initial_content_digest.clone().or_else(|| {
+                        match fingerprint_scan_inputs(context.root, store_path) {
+                            Ok(digest) => Some(digest),
+                            Err(error) => {
+                                tracing::warn!(%error, "analysis input proof unavailable; using repository worker fallback");
+                                None
+                            }
                         }
-                    })
-                    .map(|digest| Arc::new(AnalysisInputProof::new(digest)));
+                    });
+                    input_proof = digest.map(|digest| {
+                        let matching_witness = preflight_inventory
+                            .as_ref()
+                            .filter(|witness| witness.all_digest == digest)
+                            .cloned();
+                        Arc::new(AnalysisInputProof::from_parts(digest, matching_witness))
+                    });
                 }
                 input_proof.is_some()
             };
@@ -352,13 +388,21 @@ pub(crate) async fn prepare_analysis_schedule(
         let cache = if context.cache_mode == ScanCacheMode::Enabled
             && !(supports_units && supports_batches)
         {
-            match prepare_scan_cache(
+            match prepare_scan_cache_with(
+                context.tool_fingerprints,
+                ToolOutputCheck::Memoized,
                 context.root,
                 context.config,
                 &[(adapter, spec.clone())],
                 store_path,
                 profile_plan_id,
-            ) {
+                preflight_inventory
+                    .as_ref()
+                    .map(|witness| witness.paths.as_slice()),
+                false,
+            )
+            .0
+            {
                 ScanCachePreparation::Ready(plan) => Some(plan),
                 ScanCachePreparation::Rejected(_) => None,
             }
@@ -390,17 +434,46 @@ pub(crate) async fn prepare_analysis_schedule(
         }
         if supports_batches {
             let plan = plan.as_ref().expect("unit capability requires a plan");
-            if batch_inventory.is_none() {
-                batch_inventory = Some(build_repository_file_inventory(context.root)?);
+            let inventory: &[String] = if let Some(witness) = preflight_inventory.as_ref() {
+                &witness.paths
+            } else {
+                if batch_inventory.is_none() {
+                    batch_inventory = Some(build_repository_file_inventory(context.root)?);
+                }
+                &batch_inventory
+                    .as_ref()
+                    .expect("batch inventory initialized")
+                    .paths
+            };
+            if batch_file_cache.is_none() {
+                batch_file_cache = Some(BatchFileDigestCache::new(
+                    context.root,
+                    store_path,
+                    preflight_inventory.as_ref(),
+                )?);
             }
-            let inventory = &batch_inventory
-                .as_ref()
-                .expect("batch inventory initialized")
-                .paths;
+            let file_cache = batch_file_cache
+                .as_mut()
+                .expect("batch file cache initialized");
+            let adapter_kind = analysis_adapter(adapter);
+            let owner_index = UnitOwnerIndex::new(plan, adapter_kind);
+            let mut auxiliary_by_unit =
+                collect_auxiliary_paths_by_unit(plan, adapter_kind, inventory, &owner_index);
             let batch_contexts = units
                 .iter()
                 .map(|unit| {
-                    prepare_source_batch_context(context.root, plan, unit, inventory, store_path)
+                    let auxiliary_paths = auxiliary_by_unit
+                        .remove(unit.id.as_str())
+                        .unwrap_or_default();
+                    prepare_source_batch_context_indexed(
+                        context.root,
+                        plan,
+                        unit,
+                        inventory,
+                        &owner_index,
+                        file_cache,
+                        auxiliary_paths,
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             scheduled.push(ScheduledAdapter::SourceBatches(Box::new(
@@ -613,6 +686,7 @@ pub(crate) async fn prepare_analysis_schedule(
     }
     Ok(AnalysisSchedule {
         plan,
+        plan_matches_preflight_inventory,
         split_plan,
         work,
         execution_unit_ids,
@@ -735,6 +809,7 @@ fn source_batch_requests(
     )
 }
 
+#[cfg(test)]
 fn prepare_source_batch_context(
     root: &Path,
     plan: &AnalysisPlan,
@@ -742,8 +817,35 @@ fn prepare_source_batch_context(
     inventory: &[String],
     store_path: Option<&Path>,
 ) -> Result<SourceBatchContext> {
+    let owner_index = UnitOwnerIndex::new(plan, unit.adapter);
+    let mut file_cache = BatchFileDigestCache::new(root, store_path, None)?;
+    let mut auxiliary_by_unit =
+        collect_auxiliary_paths_by_unit(plan, unit.adapter, inventory, &owner_index);
+    let auxiliary_paths = auxiliary_by_unit
+        .remove(unit.id.as_str())
+        .unwrap_or_default();
+    prepare_source_batch_context_indexed(
+        root,
+        plan,
+        unit,
+        inventory,
+        &owner_index,
+        &mut file_cache,
+        auxiliary_paths,
+    )
+}
+
+fn prepare_source_batch_context_indexed(
+    root: &Path,
+    plan: &AnalysisPlan,
+    unit: &AnalysisUnit,
+    inventory: &[String],
+    owner_index: &UnitOwnerIndex<'_>,
+    file_cache: &mut BatchFileDigestCache,
+    auxiliary_paths: Vec<String>,
+) -> Result<SourceBatchContext> {
     let (context_fingerprint, source_context_paths, dependency_witness_paths) =
-        batch_context_fingerprint(root, plan, unit, inventory, store_path)?;
+        batch_context_fingerprint_indexed(plan, unit, inventory, owner_index, file_cache)?;
     // Compiler inputs outside the repository need their own content proof.
     // Go's conservative witness permits local/workspace/vendor dependencies
     // and declines reuse for unproved module-cache inputs. Web's compiler host
@@ -764,36 +866,6 @@ fn prepare_source_batch_context(
     } else {
         (context_fingerprint, true)
     };
-    let auxiliary_paths = inventory
-        .iter()
-        .filter(|path| {
-            let relevant = if unit.adapter.as_str() == "go" {
-                path.ends_with(".s")
-                    || path.ends_with(".S")
-                    || path.as_str() == "go.mod"
-                    || path.ends_with("/go.mod")
-                    // The repository-root go.work is read from the scan root
-                    // by every Go unit, but the worker contract only permits
-                    // it as an owned auxiliary for a repository-root unit.
-                    // Member units still retain it in manifest_paths for
-                    // invalidation; do not pass that fingerprint input as an
-                    // auxiliary file they cannot own.
-                    || (path.as_str() == "go.work" && unit.unit_root == ".")
-            } else {
-                plan.units.iter().any(|candidate| {
-                    candidate.adapter == unit.adapter
-                        && (candidate.manifest_paths.contains(path)
-                            || (unit.adapter == AnalysisAdapter::Web
-                                && is_web_route_config_path(path)
-                                && candidate.config_paths.contains(path)))
-                })
-            };
-            relevant
-                && auxiliary_owner(plan, unit.adapter, path)
-                    .is_some_and(|owner| owner.id == unit.id)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
     Ok(SourceBatchContext {
         context_fingerprint,
         semantic_reusable,
@@ -802,17 +874,75 @@ fn prepare_source_batch_context(
     })
 }
 
+fn collect_auxiliary_paths_by_unit<'a>(
+    plan: &'a AnalysisPlan,
+    adapter: AnalysisAdapter,
+    inventory: &[String],
+    owner_index: &UnitOwnerIndex<'a>,
+) -> HashMap<&'a str, Vec<String>> {
+    let mut by_unit = HashMap::<&'a str, Vec<String>>::new();
+    if adapter == AnalysisAdapter::Go {
+        for path in inventory {
+            let relevant = path.ends_with(".s")
+                || path.ends_with(".S")
+                || path.as_str() == "go.mod"
+                || path.ends_with("/go.mod")
+                || path.as_str() == "go.work";
+            if !relevant {
+                continue;
+            }
+            if let Some(owner) = owner_index.owner(path) {
+                // The repository-root go.work is read from the scan root
+                // by every Go unit, but the worker contract only permits
+                // it as an owned auxiliary for a repository-root unit.
+                if path.as_str() == "go.work" && owner.unit_root != "." {
+                    continue;
+                }
+                by_unit
+                    .entry(owner.id.as_str())
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+        return by_unit;
+    }
+    let mut relevant_paths = std::collections::HashSet::<&str>::new();
+    for candidate in &plan.units {
+        if candidate.adapter != adapter {
+            continue;
+        }
+        for manifest in &candidate.manifest_paths {
+            relevant_paths.insert(manifest.as_str());
+        }
+        if adapter == AnalysisAdapter::Web {
+            for config in &candidate.config_paths {
+                if is_web_route_config_path(config) {
+                    relevant_paths.insert(config.as_str());
+                }
+            }
+        }
+    }
+    for path in inventory {
+        if !relevant_paths.contains(path.as_str()) {
+            continue;
+        }
+        if let Some(owner) = owner_index.owner(path) {
+            by_unit
+                .entry(owner.id.as_str())
+                .or_default()
+                .push(path.clone());
+        }
+    }
+    by_unit
+}
+
 fn is_web_route_config_path(path: &str) -> bool {
-    Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            ["vite", "tanstack", "router"].iter().any(|kind| {
-                ["js", "jsx", "ts", "tsx", "mjs", "cjs"]
-                    .iter()
-                    .any(|extension| name == format!("{kind}.config.{extension}"))
-            })
-        })
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some((stem, extension)) = name.rsplit_once(".config.") else {
+        return false;
+    };
+    matches!(stem, "vite" | "tanstack" | "router")
+        && matches!(extension, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs")
 }
 
 fn source_batch_auxiliary_paths(
@@ -894,38 +1024,215 @@ fn source_batch_requests_for_stage(
         .collect()
 }
 
-fn auxiliary_owner<'a>(
-    plan: &'a AnalysisPlan,
-    adapter: crate::analysis_plan::AnalysisAdapter,
-    path: &str,
-) -> Option<&'a AnalysisUnit> {
-    let candidates = plan
-        .executable_units()
-        .into_iter()
-        .filter(|unit| unit.adapter == adapter)
-        .collect::<Vec<_>>();
-    candidates
-        .iter()
-        .copied()
-        .filter(|unit| unit.unit_root == "." || path.starts_with(&format!("{}/", unit.unit_root)))
-        .max_by_key(|unit| unit.unit_root.len())
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .find(|unit| unit.manifest_paths.iter().any(|manifest| manifest == path))
+struct UnitOwnerIndex<'a> {
+    units_by_id: HashMap<&'a str, &'a AnalysisUnit>,
+    by_root: HashMap<&'a str, (usize, &'a AnalysisUnit)>,
+    by_manifest: HashMap<&'a str, &'a AnalysisUnit>,
+}
+
+impl<'a> UnitOwnerIndex<'a> {
+    fn new(plan: &'a AnalysisPlan, adapter: AnalysisAdapter) -> Self {
+        let units_by_id = plan
+            .units
+            .iter()
+            .map(|unit| (unit.id.as_str(), unit))
+            .collect();
+        let mut by_root = HashMap::new();
+        let mut by_manifest = HashMap::new();
+        for (candidate_index, unit) in plan
+            .executable_units()
+            .into_iter()
+            .filter(|unit| unit.adapter == adapter)
+            .enumerate()
+        {
+            // `max_by_key` breaks ties in favor of the LAST candidate in order.
+            by_root.insert(unit.unit_root.as_str(), (candidate_index, unit));
+            // `.find(...)` breaks ties in favor of the FIRST matching candidate.
+            for manifest in &unit.manifest_paths {
+                by_manifest.entry(manifest.as_str()).or_insert(unit);
+            }
+        }
+        Self {
+            units_by_id,
+            by_root,
+            by_manifest,
+        }
+    }
+
+    fn unit(&self, id: &str) -> Option<&'a AnalysisUnit> {
+        self.units_by_id.get(id).copied()
+    }
+
+    fn owner(&self, path: &str) -> Option<&'a AnalysisUnit> {
+        for (slash, _) in path.rmatch_indices('/') {
+            let prefix = &path[..slash];
+            if prefix.len() >= 2
+                && let Some(&(_, unit)) = self.by_root.get(prefix)
+            {
+                return Some(unit);
+            }
+        }
+        let len1 = (path.as_bytes().get(1) == Some(&b'/'))
+            .then(|| &path[..1])
+            .filter(|prefix| *prefix != ".")
+            .and_then(|prefix| self.by_root.get(prefix).copied());
+        let root = self.by_root.get(".").copied();
+        match (len1, root) {
+            (Some((left_idx, left)), Some((right_idx, right))) => {
+                Some(if right_idx > left_idx { right } else { left })
+            }
+            (Some((_, unit)), None) | (None, Some((_, unit))) => Some(unit),
+            (None, None) => self.by_manifest.get(path).copied(),
+        }
+    }
+
+    /// Equivalent to `owner(&format!("{unit_root}/_"))` without allocating.
+    fn owner_of_unit_root(&self, unit_root: &str) -> Option<&'a AnalysisUnit> {
+        if unit_root.len() >= 2
+            && let Some(&(_, unit)) = self.by_root.get(unit_root)
+        {
+            return Some(unit);
+        }
+        for (slash, _) in unit_root.rmatch_indices('/') {
+            let prefix = &unit_root[..slash];
+            if prefix.len() >= 2
+                && let Some(&(_, unit)) = self.by_root.get(prefix)
+            {
+                return Some(unit);
+            }
+        }
+        let len1 = if unit_root.len() == 1 {
+            Some(unit_root)
+        } else if unit_root.as_bytes().get(1) == Some(&b'/') {
+            Some(&unit_root[..1])
+        } else {
+            None
+        }
+        .filter(|prefix| *prefix != ".")
+        .and_then(|prefix| self.by_root.get(prefix).copied());
+        let root = self.by_root.get(".").copied();
+        match (len1, root) {
+            (Some((left_idx, left)), Some((right_idx, right))) => {
+                Some(if right_idx > left_idx { right } else { left })
+            }
+            (Some((_, unit)), None) | (None, Some((_, unit))) => Some(unit),
+            (None, None) => None,
+        }
+    }
+}
+
+struct BatchFileDigestCache {
+    root: PathBuf,
+    canonical_root: PathBuf,
+    store_path: Option<PathBuf>,
+    store_wal: Option<OsString>,
+    store_shm: Option<OsString>,
+    digests: HashMap<String, Option<[u8; 32]>>,
+    buffer: Vec<u8>,
+}
+
+impl BatchFileDigestCache {
+    fn new(
+        root: &Path,
+        store_path: Option<&Path>,
+        preflight: Option<&PreflightInventorySnapshot>,
+    ) -> Result<Self> {
+        let canonical_root = root.canonicalize()?;
+        let (store_path, store_wal, store_shm) = match store_path {
+            Some(store) => (
+                Some(store.to_path_buf()),
+                Some(OsString::from(format!("{}-wal", store.display()))),
+                Some(OsString::from(format!("{}-shm", store.display()))),
+            ),
+            None => (None, None, None),
+        };
+        let mut digests = HashMap::new();
+        if let Some(witness) = preflight {
+            digests.reserve(witness.files.len());
+            let mut confined_parents = HashMap::<&str, bool>::new();
+            confined_parents.insert("", true);
+            for (path, file) in &witness.files {
+                if file.is_symlink || path == ".." || path.starts_with('/') {
+                    continue;
+                }
+                let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let parent_confined = *confined_parents.entry(parent).or_insert_with(|| {
+                    canonical_root
+                        .join(parent)
+                        .canonicalize()
+                        .is_ok_and(|dir| dir.starts_with(&canonical_root))
+                });
+                if parent_confined {
+                    digests.insert(path.clone(), Some(file.sha256));
+                }
+            }
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            canonical_root,
+            store_path,
+            store_wal,
+            store_shm,
+            digests,
+            buffer: Vec::new(),
         })
+    }
+
+    fn is_store_artifact(&self, absolute: &Path) -> bool {
+        let Some(store) = self.store_path.as_deref() else {
+            return false;
+        };
+        absolute == store
+            || self
+                .store_wal
+                .as_deref()
+                .is_some_and(|wal| absolute.as_os_str() == wal)
+            || self
+                .store_shm
+                .as_deref()
+                .is_some_and(|shm| absolute.as_os_str() == shm)
+    }
+
+    fn digest_for(&mut self, relative: &str) -> Result<Option<[u8; 32]>> {
+        if let Some(&cached) = self.digests.get(relative) {
+            return Ok(cached);
+        }
+        let absolute = self.root.join(relative);
+        let canonical = absolute.canonicalize()?;
+        if !canonical.starts_with(&self.canonical_root) {
+            anyhow::bail!("analysis context escapes repository root");
+        }
+        if !canonical.is_file() {
+            self.digests.insert(relative.to_owned(), None);
+            return Ok(None);
+        }
+        let mut file = std::fs::File::open(canonical)?;
+        let mut content = Sha256::new();
+        if self.buffer.is_empty() {
+            self.buffer.resize(64 * 1024, 0);
+        }
+        loop {
+            let count = file.read(&mut self.buffer)?;
+            if count == 0 {
+                break;
+            }
+            content.update(&self.buffer[..count]);
+        }
+        let digest: [u8; 32] = content.finalize().into();
+        self.digests.insert(relative.to_owned(), Some(digest));
+        Ok(Some(digest))
+    }
 }
 
 /// Bind syntax reuse to the logical unit and its dependency context, including
 /// assembly, embedded assets and unclassified inputs. An unrelated module can
 /// change without discarding an otherwise valid unit checkpoint.
-fn batch_context_fingerprint(
-    root: &Path,
+fn batch_context_fingerprint_indexed(
     plan: &AnalysisPlan,
     unit: &AnalysisUnit,
     inventory: &[String],
-    store_path: Option<&Path>,
+    owner_index: &UnitOwnerIndex<'_>,
+    file_cache: &mut BatchFileDigestCache,
 ) -> Result<(String, Vec<String>, Vec<String>)> {
     // Keep the worker's compiler context separate from the conservative
     // fingerprint context. An unknown dependency invalidates every same
@@ -933,24 +1240,23 @@ fn batch_context_fingerprint(
     // module belongs in the worker's local module closure. Passing that
     // conservative superset as Go context_paths makes the worker reject the
     // request before it can emit the owned source graph.
-    let mut worker_ids = BTreeSet::from([unit.id.clone()]);
+    let mut worker_ids = BTreeSet::from([unit.id.as_str()]);
     let mut pending = crate::analysis_plan::input_dependency_ids(unit)
-        .cloned()
+        .map(String::as_str)
         .collect::<Vec<_>>();
     while let Some(id) = pending.pop() {
-        if worker_ids.insert(id.clone())
-            && let Some(dependency) = plan.unit(&id)
+        if worker_ids.insert(id)
+            && let Some(dependency) = owner_index.unit(id)
         {
-            pending.extend(crate::analysis_plan::input_dependency_ids(dependency).cloned());
+            pending
+                .extend(crate::analysis_plan::input_dependency_ids(dependency).map(String::as_str));
         }
     }
     let owned_contexts = worker_ids
         .iter()
-        .filter_map(|id| plan.unit(id))
-        .filter_map(|dependency| {
-            auxiliary_owner(plan, unit.adapter, &format!("{}/_", dependency.unit_root))
-        })
-        .map(|owner| owner.id.clone())
+        .filter_map(|id| owner_index.unit(id))
+        .filter_map(|dependency| owner_index.owner_of_unit_root(&dependency.unit_root))
+        .map(|owner| owner.id.as_str())
         .collect::<Vec<_>>();
     worker_ids.extend(owned_contexts);
     let mut fingerprint_ids = worker_ids.clone();
@@ -959,60 +1265,43 @@ fn batch_context_fingerprint(
             plan.units
                 .iter()
                 .filter(|candidate| candidate.adapter == unit.adapter)
-                .map(|candidate| candidate.id.clone()),
+                .map(|candidate| candidate.id.as_str()),
         );
     }
     let mut digest = Sha256::new();
     digest.update(b"depgraph-unit-context-v2\0");
     digest.update(unit.input_fingerprint.as_bytes());
-    let canonical_root = root.canonicalize()?;
     let mut worker_context_paths = Vec::new();
     let mut dependency_witness_paths = Vec::new();
+    let has_store_path = file_cache.store_path.is_some();
     for path in inventory {
-        let absolute = root.join(path);
-        if store_path.is_some_and(|store| {
-            absolute == store
-                || absolute.as_os_str() == format!("{}-wal", store.display()).as_str()
-                || absolute.as_os_str() == format!("{}-shm", store.display()).as_str()
-        }) {
-            continue;
+        if has_store_path {
+            let absolute = file_cache.root.join(path);
+            if file_cache.is_store_artifact(&absolute) {
+                continue;
+            }
         }
-        let fingerprint_owned = path_belongs_to_adapter(path, unit.adapter)
-            && auxiliary_owner(plan, unit.adapter, path)
-                .is_some_and(|owner| fingerprint_ids.contains(&owner.id));
+        let belongs = path_belongs_to_adapter(path, unit.adapter);
+        let owner = belongs.then(|| owner_index.owner(path)).flatten();
+        let fingerprint_owned =
+            owner.is_some_and(|owner| fingerprint_ids.contains(owner.id.as_str()));
         if !fingerprint_owned
-            && !unit.manifest_paths.contains(path)
-            && !unit.config_paths.contains(path)
+            && unit.manifest_paths.binary_search(path).is_err()
+            && unit.config_paths.binary_search(path).is_err()
         {
             continue;
         }
-        let canonical = absolute.canonicalize()?;
-        if !canonical.starts_with(&canonical_root) {
-            anyhow::bail!("analysis context escapes repository root");
-        }
-        if !canonical.is_file() {
+        let Some(file_digest) = file_cache.digest_for(path)? else {
             continue;
-        }
+        };
         dependency_witness_paths.push(path.clone());
-        let worker_owned = path_belongs_to_adapter(path, unit.adapter)
-            && auxiliary_owner(plan, unit.adapter, path)
-                .is_some_and(|owner| worker_ids.contains(&owner.id));
+        let worker_owned = owner.is_some_and(|owner| worker_ids.contains(owner.id.as_str()));
         if worker_owned && source_path_belongs_to_adapter(path, unit.adapter) {
             worker_context_paths.push(path.clone());
         }
         digest.update((path.len() as u64).to_le_bytes());
         digest.update(path.as_bytes());
-        let mut file = std::fs::File::open(canonical)?;
-        let mut content = Sha256::new();
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            content.update(&buffer[..count]);
-        }
-        digest.update(content.finalize());
+        digest.update(file_digest);
     }
     Ok((
         format!("{:x}", digest.finalize()),
@@ -1045,7 +1334,8 @@ fn go_module_scopes_cover_packages(plan: &AnalysisPlan) -> bool {
                     || package.unit_root == module.unit_root
                     || package
                         .unit_root
-                        .starts_with(&format!("{}/", module.unit_root))
+                        .strip_prefix(&module.unit_root)
+                        .is_some_and(|rest| rest.starts_with('/'))
             })
         })
 }
@@ -1156,8 +1446,25 @@ fn validate_work_inputs_with_execution_digest(
             })
         });
     }
-    matches!(prepare_scan_cache(context.root, context.config, &[(item.spec.adapter, item.spec.clone())], store_path, profile_plan_id),
-        ScanCachePreparation::Ready(observed) if observed.semantic.as_ref().is_some_and(|cache| cache.key == key.input_digest))
+    matches!(
+        prepare_scan_cache_with(
+            context.tool_fingerprints,
+            check,
+            context.root,
+            context.config,
+            &[(item.spec.adapter, item.spec.clone())],
+            store_path,
+            profile_plan_id,
+            None,
+            false,
+        )
+        .0,
+        ScanCachePreparation::Ready(observed)
+            if observed
+                .semantic
+                .as_ref()
+                .is_some_and(|cache| cache.key == key.input_digest)
+    )
 }
 
 fn execution_digest(
@@ -1205,7 +1512,9 @@ fn root_digest(root: &Path) -> String {
 mod tests {
     use super::*;
     use crate::analysis_split::ANALYSIS_LOADER_SCOPE_CAPABILITY;
-    use crate::cache::{ToolFingerprintMemo, fingerprint_adapters, fingerprint_toolchains};
+    use crate::cache::{
+        ToolFingerprintMemo, fingerprint_adapters, fingerprint_toolchains, prepare_scan_cache,
+    };
     use serde_json::Value;
 
     #[test]
@@ -2618,6 +2927,157 @@ mod tests {
             outcome.replacement_execution_unit_ids.contains(id)
                 && item.checkpoint_key.as_ref() != Some(&sibling_key)
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn unit_owner_index_matches_reference_owner_selection() -> Result<()> {
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("a/sub"))?;
+        fs::create_dir_all(root.path().join("apps/web"))?;
+        fs::create_dir_all(root.path().join("apps/web-admin"))?;
+        fs::write(root.path().join("package.json"), r#"{"name":"root"}"#)?;
+        fs::write(root.path().join("index.ts"), "export const r = 1;\n")?;
+        fs::write(root.path().join("a/package.json"), r#"{"name":"a"}"#)?;
+        fs::write(root.path().join("a/sub/f.ts"), "export const a = 1;\n")?;
+        fs::write(
+            root.path().join("apps/web/package.json"),
+            r#"{"name":"web"}"#,
+        )?;
+        fs::write(
+            root.path().join("apps/web/main.ts"),
+            "export const w = 1;\n",
+        )?;
+        fs::write(
+            root.path().join("apps/web-admin/package.json"),
+            r#"{"name":"web-admin"}"#,
+        )?;
+        fs::write(
+            root.path().join("apps/web-admin/main.ts"),
+            "export const wa = 1;\n",
+        )?;
+
+        let plan = plan_analysis_units(root.path(), &crate::Config::default(), None)?;
+        let index = UnitOwnerIndex::new(&plan, AnalysisAdapter::Web);
+        let reference_owner = |path: &str| {
+            plan.executable_units()
+                .into_iter()
+                .filter(|unit| {
+                    unit.adapter == AnalysisAdapter::Web
+                        && (unit.unit_root == "."
+                            || path.starts_with(&format!("{}/", unit.unit_root)))
+                })
+                .max_by_key(|unit| unit.unit_root.len())
+                .or_else(|| {
+                    plan.executable_units().into_iter().find(|unit| {
+                        unit.adapter == AnalysisAdapter::Web
+                            && unit.manifest_paths.iter().any(|manifest| manifest == path)
+                    })
+                })
+        };
+        let probes = [
+            "index.ts",
+            "a",
+            "a/sub/f.ts",
+            "ab/other.ts",
+            "apps/web",
+            "apps/web/main.ts",
+            "apps/web-admin/main.ts",
+            "package.json",
+        ];
+        assert_eq!(probes.len(), 8);
+        for probe in probes {
+            assert_eq!(
+                index.owner(probe).map(|u| u.id.as_str()),
+                reference_owner(probe).map(|u| u.id.as_str()),
+                "owner mismatch for {probe:?}"
+            );
+        }
+        // A unit owns only paths strictly below its root (`"{unit_root}/..."`),
+        // so `path == unit_root` (without trailing `/`) must fall back to the
+        // root unit `.`.
+        assert_eq!(
+            index.owner("apps/web").map(|u| u.unit_root.as_str()),
+            Some(".")
+        );
+        assert_eq!(index.owner("a").map(|u| u.unit_root.as_str()), Some("."));
+        let executable = plan.executable_units();
+        assert_eq!(executable.len(), 4);
+        for unit in executable {
+            assert_eq!(
+                index
+                    .owner_of_unit_root(&unit.unit_root)
+                    .map(|u| u.id.as_str()),
+                index
+                    .owner(&format!("{}/_", unit.unit_root))
+                    .map(|u| u.id.as_str()),
+                "owner_of_unit_root mismatch for {:?}",
+                unit.unit_root
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_file_digest_cache_rejects_seeded_file_under_escaping_parent_symlink() -> Result<()> {
+        use crate::cache::PreflightFileWitness;
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("escape.ts"), "export const x = 1;\n")?;
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked_dir"))?;
+        fs::create_dir_all(root.path().join("src"))?;
+        fs::write(root.path().join("src/inside.ts"), "export const y = 2;\n")?;
+
+        let mut files = HashMap::new();
+        // Leaf `linked_dir/escape.ts` is a regular file (`is_symlink: false`),
+        // but its parent directory `linked_dir` escapes `root`.
+        files.insert(
+            "linked_dir/escape.ts".to_owned(),
+            PreflightFileWitness {
+                sha256: [1_u8; 32],
+                length: 20,
+                stamp: None,
+                is_symlink: false,
+            },
+        );
+        files.insert(
+            "src/inside.ts".to_owned(),
+            PreflightFileWitness {
+                sha256: [2_u8; 32],
+                length: 20,
+                stamp: None,
+                is_symlink: false,
+            },
+        );
+        let witness = PreflightInventorySnapshot {
+            paths: vec![
+                "linked_dir/escape.ts".to_owned(),
+                "src/inside.ts".to_owned(),
+            ],
+            non_store_paths: vec![
+                "linked_dir/escape.ts".to_owned(),
+                "src/inside.ts".to_owned(),
+            ],
+            files,
+            declarations: String::new(),
+            has_symlinks: false,
+            all_digest: String::new(),
+        };
+
+        let mut cache = BatchFileDigestCache::new(root.path(), None, Some(&witness))?;
+        assert_eq!(cache.digest_for("src/inside.ts")?, Some([2_u8; 32]));
+        let err = cache
+            .digest_for("linked_dir/escape.ts")
+            .expect_err("file under escaping parent symlink must fail closed");
+        assert!(
+            err.to_string()
+                .contains("analysis context escapes repository root")
+        );
         Ok(())
     }
 }

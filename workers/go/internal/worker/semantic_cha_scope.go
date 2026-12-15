@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"go/token"
 	"go/types"
 
 	"golang.org/x/tools/go/callgraph"
@@ -24,6 +25,15 @@ import (
 // non-generic named type of every non-syntactic package. Only the targets have
 // bodies, so only they contribute call sites; everything else is a callee.
 func goPackageScopeCallGraph(program *ssa.Program) *callgraph.Graph {
+	return goPackageScopeCallGraphForKeys(program, nil, nil, nil)
+}
+
+func goPackageScopeCallGraphForKeys(
+	program *ssa.Program,
+	input *goSSAInput,
+	pendingKeys map[goSSACallKey]struct{},
+	pendingPkgs map[*types.Package]struct{},
+) *callgraph.Graph {
 	functions := ssautil.AllFunctions(program)
 	for _, pkg := range program.AllPackages() {
 		if pkg == nil || goSSAPackageIsSyntactic(pkg) {
@@ -45,6 +55,37 @@ func goPackageScopeCallGraph(program *ssa.Program) *callgraph.Graph {
 	callees := goPackageScopeCallees(functions)
 	graph := callgraph.New(nil)
 	for function := range functions {
+		isSynthetic := function.Syntax() == nil && !goSSAFunctionIsPackageInit(function)
+		if pendingKeys != nil && !isSynthetic {
+			callerTypes := goSSAFunctionPackage(function)
+			if callerTypes == nil {
+				continue
+			}
+			if _, ok := pendingPkgs[callerTypes]; !ok {
+				continue
+			}
+			node := graph.CreateNode(function)
+			for _, block := range function.Blocks {
+				for _, instruction := range block.Instrs {
+					site, ok := instruction.(ssa.CallInstruction)
+					if !ok || site.Common().Pos() == token.NoPos {
+						continue
+					}
+					key := goSSACallKey{input: input, callerTypes: callerTypes, position: site.Common().Pos()}
+					if _, wanted := pendingKeys[key]; !wanted {
+						continue
+					}
+					if callee := site.Common().StaticCallee(); callee != nil {
+						callgraph.AddEdge(node, site, graph.CreateNode(callee))
+						continue
+					}
+					for _, callee := range callees(site) {
+						callgraph.AddEdge(node, site, graph.CreateNode(callee))
+					}
+				}
+			}
+			continue
+		}
 		node := graph.CreateNode(function)
 		for _, block := range function.Blocks {
 			for _, instruction := range block.Instrs {

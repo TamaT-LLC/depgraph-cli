@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    io::Write,
+    io::{BufWriter, Write},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -25,7 +25,7 @@ use crate::{
     scan::ScanCacheMode,
     worker::{
         AdapterKind, WorkerEvents, WorkerOutput, WorkerSpec, WorkerUnitInput, execute_worker_unit,
-        replay_analysis_checkpoint,
+        replay_analysis_checkpoint_raw,
     },
 };
 
@@ -599,8 +599,9 @@ where
         config,
         cache_mode,
         cancellation,
-        tool_fingerprints: _,
+        tool_fingerprints,
     } = *context;
+    let runtime_versions = tool_fingerprints.runtime_version_cache();
     let checkpoints = if cache_mode == ScanCacheMode::Enabled {
         store.database_path().and_then(|path| {
             match UnitCheckpointStore::open(&path, config.scan.max_protocol_bytes) {
@@ -613,6 +614,24 @@ where
         })
     } else {
         None
+    };
+    struct CheckpointPruneGuard<'a> {
+        checkpoints: Option<&'a UnitCheckpointStore>,
+        dirty: bool,
+    }
+    impl Drop for CheckpointPruneGuard<'_> {
+        fn drop(&mut self) {
+            if self.dirty
+                && let Some(checkpoints) = self.checkpoints
+                && let Err(error) = checkpoints.prune()
+            {
+                tracing::warn!(%error, "analysis checkpoint directory could not be pruned");
+            }
+        }
+    }
+    let mut prune_guard = CheckpointPruneGuard {
+        checkpoints: checkpoints.as_ref(),
+        dirty: false,
     };
     let budget = AnalysisBudget::start(config.scan.total_budget_seconds, clock);
     let prerequisites = stage_prerequisites(&work)?;
@@ -647,9 +666,7 @@ where
         stop_reason: None,
     };
     publish_progress(&progress);
-    let repository_inventory = crate::repository_inventory::write_repository_inventory_file(root)?;
-    let inventory_bytes = Arc::new(std::fs::read(repository_inventory.path())?);
-    drop(repository_inventory);
+    let mut inventory_bytes: Option<Arc<Vec<u8>>> = None;
     let mut pending = work.into_iter().enumerate().collect::<VecDeque<_>>();
     let mut running = JoinSet::new();
     let mut running_units = BTreeMap::new();
@@ -677,9 +694,13 @@ where
             if complete
                 && !cancellation.is_cancelled()
                 && let (Some(checkpoints), Some(staged)) = (&checkpoints, staged)
-                && let Err(error) = checkpoints.commit(staged)
             {
-                tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
+                match checkpoints.commit_without_prune(staged) {
+                    Ok(()) => prune_guard.dirty = true,
+                    Err(error) => {
+                        tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
+                    }
+                }
             }
             if !complete && progress.units[next_ingest].failure_reason.is_none() {
                 progress.units[next_ingest].failure_reason = Some("ingestion-failed".to_owned());
@@ -723,10 +744,15 @@ where
                 && package_semantic_checkpoint_bound(&item)
                 && validate_inputs(&item, AnalysisInputValidation::Reuse)
             {
-                let cached = checkpoints.read(key).ok().flatten().and_then(|events| {
-                    let output =
-                        replay_analysis_checkpoint(events, &item.spec, root, scan_id, &config.scan)
-                            .ok()?;
+                let cached = checkpoints.read_raw(key).ok().flatten().and_then(|raw| {
+                    let output = replay_analysis_checkpoint_raw(
+                        raw,
+                        &item.spec,
+                        root,
+                        scan_id,
+                        &config.scan,
+                    )
+                    .ok()?;
                     validate_unit_output(&item, &output).ok()?;
                     output_semantic_checkpoint_complete(item.request.as_ref(), &output)
                         .then_some(output)
@@ -740,12 +766,22 @@ where
             started.insert(index, clock.now());
             publish_unit_progress(&progress, index);
             tracing::info!(unit_id = item.unit_id, "analysis unit started");
+            let inventory_bytes = match inventory_bytes.as_ref() {
+                Some(bytes) => Arc::clone(bytes),
+                None => {
+                    let bytes = Arc::new(
+                        crate::repository_inventory::serialize_repository_inventory(root)?,
+                    );
+                    inventory_bytes = Some(Arc::clone(&bytes));
+                    bytes
+                }
+            };
             let root = root.to_path_buf();
             let scan_id = scan_id.to_owned();
             let scan_config = config.scan.clone();
             let profiles = config.profiles.clone();
             let cancellation = cancellation.clone();
-            let inventory_bytes = inventory_bytes.clone();
+            let runtime_versions = Arc::clone(&runtime_versions);
             let build_cache = (item.spec.adapter == AdapterKind::Go
                 && reference_bindings[index].is_some())
             .then(|| build_cache.as_ref().map(|cache| cache.path().to_path_buf()))
@@ -781,8 +817,11 @@ where
                                 "security policy violation: analysis request is inside scan root"
                             );
                         }
-                        serde_json::to_writer(file.as_file_mut(), request)?;
-                        file.as_file_mut().flush()?;
+                        {
+                            let mut writer = BufWriter::new(file.as_file_mut());
+                            serde_json::to_writer(&mut writer, request)?;
+                            writer.flush()?;
+                        }
                         spec.leading_args.push("--analysis-unit".into());
                         spec.leading_args.push(file.path().as_os_str().to_owned());
                         Ok(file)
@@ -802,6 +841,7 @@ where
                                 cancellation,
                                 inventory,
                                 build_cache,
+                                runtime_versions: Some(runtime_versions),
                             },
                         )
                         .await;
@@ -870,14 +910,14 @@ where
         };
         // Serialize without publishing. A protocol-valid stream can still be
         // rejected by the Store's cross-unit integrity and coverage checks.
-        let staged = if output.error.is_none()
+        let staged = if let (Some(checkpoints), Some(key)) = (&checkpoints, &item.checkpoint_key)
+            && output.error.is_none()
             && output_semantic_checkpoint_complete(item.request.as_ref(), &output)
             && !cancellation.is_cancelled()
             && package_semantic_checkpoint_bound(&item)
             && validate_inputs(&item, AnalysisInputValidation::CheckpointWrite)
-            && let (Some(checkpoints), Some(key)) = (&checkpoints, &item.checkpoint_key)
         {
-            match checkpoints.stage(key, &output.events.to_values()) {
+            match checkpoints.stage_encoded(key, &output.events) {
                 Ok(staged) => staged,
                 Err(error) => {
                     tracing::warn!(unit_id = item.unit_id, %error, "analysis unit checkpoint could not be staged");

@@ -805,96 +805,157 @@ fn validate_snapshot_values_bounded(
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<()> {
+    let mut pending = Vec::with_capacity(16);
     for profile in &snapshot.profiles {
         work.step(is_cancelled)?;
         if let Some(value) = &profile.toolchain {
-            validate_json_value_bounded(value, description, work, is_cancelled)?;
+            validate_json_value_bounded_with_buf(
+                value,
+                description,
+                MAX_SNAPSHOT_JSON_DEPTH,
+                &mut pending,
+                work,
+                is_cancelled,
+            )?;
         }
-        validate_json_value_bounded(&profile.environment, description, work, is_cancelled)?;
-        validate_json_value_bounded(&profile.properties, description, work, is_cancelled)?;
+        validate_json_value_bounded_with_buf(
+            &profile.environment,
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
+        validate_json_value_bounded_with_buf(
+            &profile.properties,
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
     }
     for node in &snapshot.nodes {
         work.step(is_cancelled)?;
-        validate_json_value_bounded(&node.properties, description, work, is_cancelled)?;
+        validate_json_value_bounded_with_buf(
+            &node.properties,
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
     }
     for site in &snapshot.sites {
         work.step(is_cancelled)?;
-        validate_json_condition_value_bounded(&site.condition, description, work, is_cancelled)?;
+        validate_json_value_bounded_with_buf(
+            &site.condition,
+            description,
+            MAX_EDGE_CONDITION_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
     }
     for edge in &snapshot.edges {
         work.step(is_cancelled)?;
-        validate_json_condition_value_bounded(&edge.condition, description, work, is_cancelled)?;
+        validate_json_value_bounded_with_buf(
+            &edge.condition,
+            description,
+            MAX_EDGE_CONDITION_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
     }
     for evidence in &snapshot.evidence {
         work.step(is_cancelled)?;
-        validate_json_value_bounded(&evidence.properties, description, work, is_cancelled)?;
+        validate_json_value_bounded_with_buf(
+            &evidence.properties,
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
     }
     for diagnostic in &snapshot.diagnostics {
         work.step(is_cancelled)?;
-        validate_json_value_bounded(&diagnostic.properties, description, work, is_cancelled)?;
+        validate_json_value_bounded_with_buf(
+            &diagnostic.properties,
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
     }
     for entry in &snapshot.profile_matrix.entries {
         work.step(is_cancelled)?;
-        validate_json_value_bounded(&entry.condition_union, description, work, is_cancelled)?;
+        validate_json_value_bounded_with_buf(
+            &entry.condition_union,
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
     }
     for correlation in &snapshot.profile_matrix.correlations {
         work.step(is_cancelled)?;
-        validate_json_value_bounded(
+        validate_json_value_bounded_with_buf(
             &correlation.condition_union,
             description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
             work,
             is_cancelled,
         )?;
         for value in correlation.conditions_by_phase.values() {
             work.step(is_cancelled)?;
-            validate_json_value_bounded(value, description, work, is_cancelled)?;
+            validate_json_value_bounded_with_buf(
+                value,
+                description,
+                MAX_SNAPSHOT_JSON_DEPTH,
+                &mut pending,
+                work,
+                is_cancelled,
+            )?;
         }
     }
     Ok(())
 }
 
-fn validate_json_value_bounded(
-    value: &Value,
-    description: &str,
-    work: &mut PolicyEvaluationWork,
-    is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<()> {
-    validate_json_value_bounded_at_depth(
-        value,
-        description,
-        MAX_SNAPSHOT_JSON_DEPTH,
-        work,
-        is_cancelled,
-    )
-}
-
-fn validate_json_condition_value_bounded(
-    value: &Value,
-    description: &str,
-    work: &mut PolicyEvaluationWork,
-    is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<()> {
-    // Each aggregate operator contributes one JSON object and one
-    // `conditions` array before its child. An `in` leaf contributes one
-    // additional `values` array before its primitive value, so a logical
-    // depth-16 condition can reach raw JSON depth 34.
-    validate_json_value_bounded_at_depth(
-        value,
-        description,
-        MAX_EDGE_CONDITION_JSON_DEPTH,
-        work,
-        is_cancelled,
-    )
-}
-
-fn validate_json_value_bounded_at_depth(
-    value: &Value,
+fn validate_json_value_bounded_with_buf<'a>(
+    value: &'a Value,
     description: &str,
     maximum_depth: usize,
+    pending: &mut Vec<(&'a Value, usize)>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<()> {
-    let mut pending = vec![(value, 0_usize)];
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            work.step(is_cancelled)?;
+            return Ok(());
+        }
+        Value::String(text) => {
+            work.step(is_cancelled)?;
+            work.steps(text.len() / 64, is_cancelled)?;
+            return Ok(());
+        }
+        Value::Array(values) if values.is_empty() => {
+            work.step(is_cancelled)?;
+            return Ok(());
+        }
+        Value::Object(values) if values.is_empty() => {
+            work.step(is_cancelled)?;
+            return Ok(());
+        }
+        _ => {}
+    }
+    pending.clear();
+    pending.push((value, 0_usize));
     while let Some((value, depth)) = pending.pop() {
         work.step(is_cancelled)?;
         if depth > maximum_depth {
@@ -2166,15 +2227,13 @@ fn evaluate_public_api_impact_bounded(
                 source.id.len().saturating_mul(2).saturating_add(1),
                 is_cancelled,
             )?;
-            let mut visited = BTreeSet::new();
-            let source_id = source.id.clone();
-            visited.insert(source_id.clone());
-            let mut predecessor: HashMap<String, &AdmittedEdge<'_>> = HashMap::new();
-            let mut queue = VecDeque::new();
-            queue.push_back(source_id);
+            let source_id = source.id.as_str();
+            let mut visited = BTreeSet::from([source_id]);
+            let mut predecessor: HashMap<&str, &AdmittedEdge<'_>> = HashMap::new();
+            let mut queue = VecDeque::from([source_id]);
             while let Some(current) = queue.pop_front() {
                 work.step(is_cancelled)?;
-                if let Some(outgoing) = adjacency.get(current.as_str()) {
+                if let Some(outgoing) = adjacency.get(current) {
                     for item in outgoing {
                         work.step(is_cancelled)?;
                         let target_id = item.edge.target.as_str();
@@ -2186,9 +2245,6 @@ fn evaluate_public_api_impact_bounded(
                             is_cancelled,
                         )?;
                         if !visited.contains(target_id) {
-                            // The target is owned by each of the visited,
-                            // predecessor, and queue collections. Charge all
-                            // three copies before allocating any of them.
                             work.steps(target_id.len().saturating_mul(3), is_cancelled)?;
                             charge_ordered_collection_work(
                                 predecessor.len(),
@@ -2196,15 +2252,14 @@ fn evaluate_public_api_impact_bounded(
                                 work,
                                 is_cancelled,
                             )?;
-                            let target_id = target_id.to_owned();
-                            visited.insert(target_id.clone());
-                            predecessor.insert(target_id.clone(), item);
+                            visited.insert(target_id);
+                            predecessor.insert(target_id, item);
                             queue.push_back(target_id);
                         }
                     }
                 }
             }
-            if !visited.contains(&before.id) {
+            if !visited.contains(before.id.as_str()) {
                 continue;
             }
             let path_edges =
@@ -2600,18 +2655,19 @@ fn evaluate_public_api_impact(
     for (profile_id, edges) in by_profile {
         let adjacency = adjacency(&edges);
         for source in sources {
-            let mut visited = BTreeSet::from([source.id.clone()]);
-            let mut predecessor: HashMap<String, &AdmittedEdge<'_>> = HashMap::new();
-            let mut queue = VecDeque::from([source.id.clone()]);
+            let mut visited = BTreeSet::from([source.id.as_str()]);
+            let mut predecessor: HashMap<&str, &AdmittedEdge<'_>> = HashMap::new();
+            let mut queue = VecDeque::from([source.id.as_str()]);
             while let Some(current) = queue.pop_front() {
-                for item in adjacency.get(current.as_str()).into_iter().flatten() {
-                    if visited.insert(item.edge.target.clone()) {
-                        predecessor.insert(item.edge.target.clone(), item);
-                        queue.push_back(item.edge.target.clone());
+                for item in adjacency.get(current).into_iter().flatten() {
+                    let target = item.edge.target.as_str();
+                    if visited.insert(target) {
+                        predecessor.insert(target, item);
+                        queue.push_back(target);
                     }
                 }
             }
-            if !visited.contains(&before.id) {
+            if !visited.contains(before.id.as_str()) {
                 continue;
             }
             let path_edges = reconstruct_path(&source.id, &before.id, &predecessor)?;
@@ -3528,7 +3584,6 @@ fn evaluate_runtime_boundary<'a>(
     let mut output = BTreeMap::new();
     for (profile_id, edges) in by_profile {
         work.step(is_cancelled)?;
-        let adjacency = adjacency_bounded(&edges, work, is_cancelled)?;
         let mut boundaries: Vec<AdmittedEdge<'_>> = Vec::new();
         for item in &edges {
             work.step(is_cancelled)?;
@@ -3544,6 +3599,10 @@ fn evaluate_runtime_boundary<'a>(
                 }
             }
         }
+        if boundaries.is_empty() {
+            continue;
+        }
+        let adjacency = adjacency_bounded(&edges, work, is_cancelled)?;
 
         for source in sources {
             work.step(is_cancelled)?;
@@ -3551,13 +3610,13 @@ fn evaluate_runtime_boundary<'a>(
                 source.id.len().saturating_mul(2).saturating_add(1),
                 is_cancelled,
             )?;
-            let source_id = source.id.clone();
-            let mut visited = BTreeSet::from([source_id.clone()]);
-            let mut predecessor: HashMap<String, &AdmittedEdge<'_>> = HashMap::new();
+            let source_id = source.id.as_str();
+            let mut visited = BTreeSet::from([source_id]);
+            let mut predecessor: HashMap<&str, &AdmittedEdge<'_>> = HashMap::new();
             let mut queue = VecDeque::from([source_id]);
             while let Some(current) = queue.pop_front() {
                 work.step(is_cancelled)?;
-                for item in adjacency.get(current.as_str()).into_iter().flatten() {
+                for item in adjacency.get(current).into_iter().flatten() {
                     work.step(is_cancelled)?;
                     let target_id = item.edge.target.as_str();
                     work.steps(target_id.len().saturating_add(1), is_cancelled)?;
@@ -3575,9 +3634,8 @@ fn evaluate_runtime_boundary<'a>(
                             work,
                             is_cancelled,
                         )?;
-                        let target_id = target_id.to_owned();
-                        visited.insert(target_id.clone());
-                        predecessor.insert(target_id.clone(), item);
+                        visited.insert(target_id);
+                        predecessor.insert(target_id, item);
                         queue.push_back(target_id);
                     }
                 }
@@ -3587,7 +3645,7 @@ fn evaluate_runtime_boundary<'a>(
                 work.step(is_cancelled)?;
                 let mut path_edges = if source.id == boundary.edge.source {
                     Vec::new()
-                } else if visited.contains(&boundary.edge.source) {
+                } else if visited.contains(boundary.edge.source.as_str()) {
                     reconstruct_path_bounded(
                         &source.id,
                         &boundary.edge.source,
@@ -3984,6 +4042,23 @@ fn evaluate_cycles_bounded(
     for (profile_id, edges) in by_profile {
         work.step(is_cancelled)?;
         let detected_cycles = cycle_rings_bounded(nodes, &edges, level, work, is_cancelled)?;
+        if detected_cycles.is_empty() {
+            continue;
+        }
+        let mut min_edge_by_pair =
+            HashMap::<(&str, &str), &AdmittedEdge<'_>>::with_capacity(edges.len());
+        for item in &edges {
+            work.step(is_cancelled)?;
+            let key = (item.edge.source.as_str(), item.edge.target.as_str());
+            min_edge_by_pair
+                .entry(key)
+                .and_modify(|current| {
+                    if item.edge.id < current.edge.id {
+                        *current = item;
+                    }
+                })
+                .or_insert(item);
+        }
         for cycle in detected_cycles {
             work.step(is_cancelled)?;
             let ring = &cycle[..cycle.len() - 1];
@@ -4027,22 +4102,15 @@ fn evaluate_cycles_bounded(
             let mut path_edges = Vec::new();
             for pair in node_path.windows(2) {
                 work.step(is_cancelled)?;
-                let mut selected: Option<&AdmittedEdge<'_>> = None;
-                for item in &edges {
-                    work.step(is_cancelled)?;
-                    if item.edge.source == pair[0]
-                        && item.edge.target == pair[1]
-                        && selected.is_none_or(|current| item.edge.id < current.edge.id)
-                    {
-                        selected = Some(item);
-                    }
-                }
-                let item = selected.with_context(|| {
-                    format!(
-                        "cycle query returned a step without an admitted edge: {} -> {}",
-                        pair[0], pair[1]
-                    )
-                })?;
+                let item = min_edge_by_pair
+                    .get(&(pair[0].as_str(), pair[1].as_str()))
+                    .copied()
+                    .with_context(|| {
+                        format!(
+                            "cycle query returned a step without an admitted edge: {} -> {}",
+                            pair[0], pair[1]
+                        )
+                    })?;
                 work.step(is_cancelled)?;
                 path.push(path_step_bounded(item.edge, work, is_cancelled)?);
                 path_edges.push(item);
@@ -4108,15 +4176,15 @@ fn evaluate_depth_bounded(
                 source.id.len().saturating_mul(2).saturating_add(1),
                 is_cancelled,
             )?;
-            let source_id = source.id.clone();
-            let mut distance = BTreeMap::from([(source_id.clone(), 0_u64)]);
-            let mut predecessor: HashMap<String, &AdmittedEdge<'_>> = HashMap::new();
+            let source_id = source.id.as_str();
+            let mut distance: HashMap<&str, u64> = HashMap::from([(source_id, 0_u64)]);
+            let mut predecessor: HashMap<&str, &AdmittedEdge<'_>> = HashMap::new();
             let mut queue = VecDeque::from([source_id]);
             while let Some(current) = queue.pop_front() {
                 work.step(is_cancelled)?;
                 work.steps(current.len().saturating_add(1), is_cancelled)?;
-                let next_distance = distance[&current] + 1;
-                for edge in adjacency.get(current.as_str()).into_iter().flatten() {
+                let next_distance = distance[current] + 1;
+                for edge in adjacency.get(current).into_iter().flatten() {
                     work.step(is_cancelled)?;
                     let target_id = edge.edge.target.as_str();
                     work.steps(target_id.len().saturating_add(1), is_cancelled)?;
@@ -4127,8 +4195,6 @@ fn evaluate_depth_bounded(
                         is_cancelled,
                     )?;
                     if !distance.contains_key(target_id) {
-                        // Distance, predecessor, and queue each own a copy of
-                        // the discovered node ID. Charge before cloning.
                         work.steps(target_id.len().saturating_mul(3), is_cancelled)?;
                         charge_ordered_collection_work(
                             predecessor.len(),
@@ -4136,9 +4202,8 @@ fn evaluate_depth_bounded(
                             work,
                             is_cancelled,
                         )?;
-                        let target_id = target_id.to_owned();
-                        distance.insert(target_id.clone(), next_distance);
-                        predecessor.insert(target_id.clone(), edge);
+                        distance.insert(target_id, next_distance);
+                        predecessor.insert(target_id, edge);
                         queue.push_back(target_id);
                     }
                 }
@@ -4146,7 +4211,7 @@ fn evaluate_depth_bounded(
 
             for target in targets {
                 work.step(is_cancelled)?;
-                let Some(&actual) = distance.get(&target.id) else {
+                let Some(&actual) = distance.get(target.id.as_str()) else {
                     continue;
                 };
                 if actual <= max {
@@ -4546,7 +4611,7 @@ fn adjacency_bounded<'a>(
 fn reconstruct_path<'a>(
     source: &str,
     target: &str,
-    predecessor: &HashMap<String, &'a AdmittedEdge<'a>>,
+    predecessor: &HashMap<&str, &'a AdmittedEdge<'a>>,
 ) -> Result<Vec<&'a AdmittedEdge<'a>>> {
     let mut work = PolicyEvaluationWork::new(usize::MAX);
     reconstruct_path_bounded(source, target, predecessor, &mut work, &mut || false)
@@ -4555,7 +4620,7 @@ fn reconstruct_path<'a>(
 fn reconstruct_path_bounded<'a>(
     source: &str,
     target: &str,
-    predecessor: &HashMap<String, &'a AdmittedEdge<'a>>,
+    predecessor: &HashMap<&str, &'a AdmittedEdge<'a>>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<&'a AdmittedEdge<'a>>> {
@@ -5475,13 +5540,19 @@ fn literal_prefix_matches_bounded(
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<bool> {
-    for (expected, actual) in pattern.bytes().zip(value.bytes()) {
-        work.step(is_cancelled)?;
-        if expected != actual {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let pat = pattern.as_bytes();
+    let val = value.as_bytes();
+    let compare_len = pat.len().min(val.len());
+    let mismatch = pat[..compare_len]
+        .iter()
+        .zip(&val[..compare_len])
+        .position(|(expected, actual)| expected != actual);
+    let checked = match mismatch {
+        Some(index) => index + 1,
+        None => compare_len,
+    };
+    work.steps(checked.div_ceil(64), is_cancelled)?;
+    Ok(mismatch.is_none())
 }
 
 #[allow(dead_code)]
@@ -5538,53 +5609,153 @@ fn glob_matches_bounded(
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<bool> {
-    let mut pattern_chars = Vec::new();
-    for character in pattern.chars() {
-        work.step(is_cancelled)?;
-        pattern_chars.push(character);
+    // Fast paths for the overwhelmingly common policy patterns, charging work
+    // proportional to pattern + value length so huge locators still respect
+    // both work limits and cancellation polling.
+    if pattern == "**" {
+        work.steps(
+            pattern
+                .len()
+                .saturating_add(value.len())
+                .div_ceil(64)
+                .max(1),
+            is_cancelled,
+        )?;
+        return Ok(true);
     }
-    let mut value_chars = Vec::new();
-    for character in value.chars() {
-        work.step(is_cancelled)?;
-        value_chars.push(character);
+    if pattern == "*" {
+        work.steps(
+            pattern
+                .len()
+                .saturating_add(value.len())
+                .div_ceil(64)
+                .max(1),
+            is_cancelled,
+        )?;
+        return Ok(!value.contains('/'));
+    }
+    if !pattern.contains(['*', '?']) {
+        work.steps(
+            pattern
+                .len()
+                .saturating_add(value.len())
+                .div_ceil(64)
+                .max(1),
+            is_cancelled,
+        )?;
+        return Ok(pattern == value);
+    }
+    if let Some(prefix) = pattern.strip_suffix("**")
+        && !prefix.contains(['*', '?'])
+    {
+        work.steps(
+            pattern
+                .len()
+                .saturating_add(value.len())
+                .div_ceil(64)
+                .max(1),
+            is_cancelled,
+        )?;
+        return Ok(value.starts_with(prefix));
     }
 
-    let mut pending = vec![(0_usize, 0_usize)];
-    let mut visited = HashMap::new();
-    while let Some((pattern_index, value_index)) = pending.pop() {
-        work.step(is_cancelled)?;
-        if visited.insert((pattern_index, value_index), true).is_some() {
-            continue;
-        }
-        if pattern_index == pattern_chars.len() {
-            if value_index == value_chars.len() {
-                return Ok(true);
-            }
-            continue;
-        }
-
-        if pattern_chars[pattern_index] == '*' {
-            let double = pattern_chars.get(pattern_index + 1) == Some(&'*');
-            let next_pattern = pattern_index + usize::from(double) + 1;
-            work.step(is_cancelled)?;
-            pending.push((next_pattern, value_index));
-            if double && pattern_chars.get(next_pattern) == Some(&'/') {
-                work.step(is_cancelled)?;
-                pending.push((next_pattern + 1, value_index));
-            }
-            if value_index < value_chars.len() && (double || value_chars[value_index] != '/') {
-                work.step(is_cancelled)?;
-                pending.push((pattern_index, value_index + 1));
-            }
-        } else if value_index < value_chars.len()
-            && ((pattern_chars[pattern_index] == '?' && value_chars[value_index] != '/')
-                || pattern_chars[pattern_index] == value_chars[value_index])
-        {
-            work.step(is_cancelled)?;
-            pending.push((pattern_index + 1, value_index + 1));
-        }
+    if pattern.is_ascii() && value.is_ascii() {
+        return glob_nfa_bounded(
+            pattern.as_bytes(),
+            value.as_bytes(),
+            b'*',
+            b'?',
+            b'/',
+            work,
+            is_cancelled,
+        );
     }
-    Ok(false)
+    work.steps(pattern.len().div_ceil(64).max(1), is_cancelled)?;
+    let pattern_chars: Vec<char> = pattern.chars().collect();
+    work.steps(value.len().div_ceil(64).max(1), is_cancelled)?;
+    let value_chars: Vec<char> = value.chars().collect();
+    glob_nfa_bounded(
+        &pattern_chars,
+        &value_chars,
+        '*',
+        '?',
+        '/',
+        work,
+        is_cancelled,
+    )
+}
+
+fn glob_nfa_bounded<T: Copy + Eq>(
+    pattern: &[T],
+    value: &[T],
+    star: T,
+    question: T,
+    slash: T,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<bool> {
+    let m = pattern.len();
+    work.steps(
+        m.saturating_add(value.len()).div_ceil(64).max(1),
+        is_cancelled,
+    )?;
+
+    let mut stack_curr = [false; 128];
+    let mut stack_next = [false; 128];
+    let mut heap_curr = Vec::new();
+    let mut heap_next = Vec::new();
+    let (curr, next): (&mut [bool], &mut [bool]) = if m < 128 {
+        (&mut stack_curr[..=m], &mut stack_next[..=m])
+    } else {
+        heap_curr.resize(m + 1, false);
+        heap_next.resize(m + 1, false);
+        (&mut heap_curr[..], &mut heap_next[..])
+    };
+
+    let apply_epsilon = |state: &mut [bool]| {
+        for pi in 0..m {
+            if state[pi] && pattern[pi] == star {
+                let double = pi + 1 < m && pattern[pi + 1] == star;
+                let next_pattern = pi + usize::from(double) + 1;
+                state[next_pattern] = true;
+                if double && next_pattern < m && pattern[next_pattern] == slash {
+                    state[next_pattern + 1] = true;
+                }
+            }
+        }
+    };
+
+    curr[0] = true;
+    apply_epsilon(curr);
+
+    let per_char_work = m.div_ceil(64).max(1);
+    for &ch in value {
+        work.steps(per_char_work, is_cancelled)?;
+        next.fill(false);
+        let mut any = false;
+        for pi in 0..m {
+            if !curr[pi] {
+                continue;
+            }
+            if pattern[pi] == star {
+                let double = pi + 1 < m && pattern[pi + 1] == star;
+                if double || ch != slash {
+                    next[pi] = true;
+                    any = true;
+                }
+            } else if (pattern[pi] == question && ch != slash) || pattern[pi] == ch {
+                next[pi + 1] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return Ok(false);
+        }
+        apply_epsilon(next);
+        curr.copy_from_slice(next);
+    }
+
+    Ok(curr[m])
 }
 
 fn is_edge_intrinsic_context_key(key: &str) -> bool {
@@ -5916,6 +6087,27 @@ fn parse_condition_bounded(
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<PolicyCondition> {
+    if let Some(object) = value.as_object()
+        && object.len() == 2
+        && let Some(Value::Array(children)) = object.get("conditions")
+        && children.is_empty()
+    {
+        match object.get("op").and_then(Value::as_str) {
+            Some("all") => {
+                work.steps(3, is_cancelled)?;
+                return Ok(PolicyCondition::All {
+                    conditions: Vec::new(),
+                });
+            }
+            Some("any") => {
+                work.steps(3, is_cancelled)?;
+                return Ok(PolicyCondition::Any {
+                    conditions: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+    }
     let mut frames = vec![ConditionParseFrame::Visit { value, depth: 0 }];
     let mut values = Vec::new();
 
@@ -9362,11 +9554,29 @@ mod tests {
             ("src/**/index.?s", "src/index.ts", true),
             ("src/*/index.ts", "src/ui/deep/index.ts", false),
             ("src/*/index.ts", "src/ui/index.ts", true),
+            ("**", "", true),
+            ("**", "a/b/c", true),
+            ("*", "abc", true),
+            ("*", "a/b", false),
+            ("src/**", "src/a/b", true),
+            ("src/**", "src/", true),
+            ("src/**", "src", false),
+            ("**/index.ts", "index.ts", true),
+            ("**/index.ts", "a/b/index.ts", true),
+            ("a/**/**/b", "a/b", true),
+            ("a/**/**/b", "a/x/y/b", true),
+            ("a?c", "a/c", false),
+            ("a?c", "abc", true),
+            ("pkg/**/日本語/*.rs", "pkg/日本語/lib.rs", true),
+            ("pkg/**/日本語/*.rs", "pkg/sub/日本語/lib.rs", true),
         ] {
             let mut work = PolicyEvaluationWork::new(10_000);
+            let actual = glob_matches_bounded(pattern, value, &mut work, &mut || false)?;
+            assert_eq!(actual, expected, "pattern={pattern:?} value={value:?}");
             assert_eq!(
-                glob_matches_bounded(pattern, value, &mut work, &mut || false)?,
-                expected
+                actual,
+                glob_matches(pattern, value),
+                "nfa diverged from reference on pattern={pattern:?} value={value:?}"
             );
         }
 

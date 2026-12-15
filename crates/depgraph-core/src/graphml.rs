@@ -1,11 +1,14 @@
-use std::{collections::BTreeMap, io::Write};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    io::{self, BufWriter, Write},
+};
 
 use anyhow::{Context, Result, bail};
+use depgraph_protocol::Condition;
 use depgraph_store::{EvidenceRecord, GraphSnapshot, ProfileRecord, SiteRecord};
-use serde::Serialize;
-use serde_json::{Map, Value};
-
-use crate::query::render_condition;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const GRAPHML_SCHEMA_VERSION: &str = "1.0";
 const XML_TEXT_BUFFER_BYTES: usize = 8 * 1024;
@@ -179,25 +182,6 @@ const KEYS: &[Key] = &[
     },
 ];
 
-#[derive(Serialize)]
-struct EvidenceReference<'a> {
-    owner_type: &'a str,
-    owner_id: &'a str,
-    ordinal: i64,
-}
-
-#[derive(Serialize)]
-struct SiteEnvelope<'a> {
-    record: &'a SiteRecord,
-    evidence_refs: Vec<EvidenceReference<'a>>,
-}
-
-#[derive(Serialize)]
-struct EvidenceEnvelope<'a> {
-    reference: EvidenceReference<'a>,
-    record: &'a EvidenceRecord,
-}
-
 pub(crate) fn write_graphml<W: Write>(snapshot: &GraphSnapshot, writer: &mut W) -> Result<()> {
     let mut profiles = snapshot.profiles.iter().collect::<Vec<_>>();
     profiles.sort_by(|left, right| left.id.cmp(&right.id));
@@ -245,45 +229,81 @@ pub(crate) fn write_graphml<W: Write>(snapshot: &GraphSnapshot, writer: &mut W) 
     edges.sort_by(|left, right| left.id.cmp(&right.id));
     ensure_unique_ids("edge", edges.iter().map(|edge| edge.id.as_str()))?;
 
-    writeln!(writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+    let mut buffered = BufWriter::with_capacity(XML_TEXT_BUFFER_BYTES, writer);
+    let mut xml_buf = String::with_capacity(XML_TEXT_BUFFER_BYTES);
+    let mut json_buf = Vec::<u8>::with_capacity(1024);
+
+    writeln!(buffered, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
     writeln!(
-        writer,
+        buffered,
         "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\""
     )?;
     writeln!(
-        writer,
+        buffered,
         "         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
     )?;
     writeln!(
-        writer,
+        buffered,
         "         xsi:schemaLocation=\"http://graphml.graphdrawing.org/xmlns http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd\">"
     )?;
-    write_keys(writer)?;
-    writeln!(writer, "  <graph id=\"depgraph\" edgedefault=\"directed\">")?;
-    write_data(writer, "g_schema_version", GRAPHML_SCHEMA_VERSION, 4)?;
-    write_profiles(writer, &profiles)?;
-    write_sites(writer, &sites, &evidence_ordinals)?;
-    write_evidence(writer, &evidence)?;
+    write_keys(&mut buffered, &mut xml_buf)?;
+    writeln!(
+        buffered,
+        "  <graph id=\"depgraph\" edgedefault=\"directed\">"
+    )?;
+    write_data(
+        &mut buffered,
+        &mut xml_buf,
+        "g_schema_version",
+        GRAPHML_SCHEMA_VERSION,
+        4,
+    )?;
+    write_profiles(&mut buffered, &mut xml_buf, &mut json_buf, &profiles)?;
+    write_sites(
+        &mut buffered,
+        &mut xml_buf,
+        &mut json_buf,
+        &sites,
+        &evidence_ordinals,
+    )?;
+    write_evidence(&mut buffered, &mut xml_buf, &mut json_buf, &evidence)?;
 
     for (index, node) in nodes.iter().enumerate() {
-        writeln!(writer, "    <node id=\"n{index}\">")?;
-        write_data(writer, "n_stable_id", &node.id, 6)?;
-        write_data(writer, "n_kind", &node.kind, 6)?;
-        write_data(writer, "n_locator", &node.locator, 6)?;
-        write_data(writer, "n_display_name", &node.display_name, 6)?;
+        writeln!(buffered, "    <node id=\"n{index}\">")?;
+        write_data(&mut buffered, &mut xml_buf, "n_stable_id", &node.id, 6)?;
+        write_data(&mut buffered, &mut xml_buf, "n_kind", &node.kind, 6)?;
+        write_data(&mut buffered, &mut xml_buf, "n_locator", &node.locator, 6)?;
         write_data(
-            writer,
+            &mut buffered,
+            &mut xml_buf,
+            "n_display_name",
+            &node.display_name,
+            6,
+        )?;
+        json_buf.clear();
+        write_canonical_json_value(&node.properties, &mut json_buf)
+            .context("failed to render canonical GraphML JSON property")?;
+        let properties_json =
+            std::str::from_utf8(&json_buf).expect("serde_json always emits valid UTF-8");
+        write_data(
+            &mut buffered,
+            &mut xml_buf,
             "n_properties_json",
-            &canonical_json(&node.properties)?,
+            properties_json,
             6,
         )?;
+        json_buf.clear();
+        write_evidence_refs_json(&mut json_buf, &evidence_ordinals, "node", &node.id)?;
+        let refs_json =
+            std::str::from_utf8(&json_buf).expect("serde_json always emits valid UTF-8");
         write_data(
-            writer,
+            &mut buffered,
+            &mut xml_buf,
             "n_evidence_refs_json",
-            &evidence_references_json(&evidence_ordinals, "node", &node.id)?,
+            refs_json,
             6,
         )?;
-        writeln!(writer, "    </node>")?;
+        writeln!(buffered, "    </node>")?;
     }
 
     for (index, edge) in edges.iter().enumerate() {
@@ -300,53 +320,109 @@ pub(crate) fn write_graphml<W: Write>(snapshot: &GraphSnapshot, writer: &mut W) 
             )
         })?;
         writeln!(
-            writer,
+            buffered,
             "    <edge id=\"e{index}\" source=\"n{source}\" target=\"n{target}\">"
         )?;
-        write_data(writer, "e_stable_id", &edge.id, 6)?;
+        write_data(&mut buffered, &mut xml_buf, "e_stable_id", &edge.id, 6)?;
         if let Some(site_id) = &edge.site_id {
-            write_data(writer, "e_site_id", site_id, 6)?;
+            write_data(&mut buffered, &mut xml_buf, "e_site_id", site_id, 6)?;
         }
-        write_data(writer, "e_kind", &edge.kind, 6)?;
-        write_data(writer, "e_phase", &edge.phase, 6)?;
-        write_data(writer, "e_environment", &edge.environment, 6)?;
-        write_data(writer, "e_profile_id", &edge.profile_id, 6)?;
-        write_data(writer, "e_resolution_status", &edge.resolution_status, 6)?;
-        write_data(writer, "e_precision", &edge.precision, 6)?;
-        let canonical_condition = canonicalize_json(edge.condition.clone());
+        write_data(&mut buffered, &mut xml_buf, "e_kind", &edge.kind, 6)?;
+        write_data(&mut buffered, &mut xml_buf, "e_phase", &edge.phase, 6)?;
         write_data(
-            writer,
+            &mut buffered,
+            &mut xml_buf,
+            "e_environment",
+            &edge.environment,
+            6,
+        )?;
+        write_data(
+            &mut buffered,
+            &mut xml_buf,
+            "e_profile_id",
+            &edge.profile_id,
+            6,
+        )?;
+        write_data(
+            &mut buffered,
+            &mut xml_buf,
+            "e_resolution_status",
+            &edge.resolution_status,
+            6,
+        )?;
+        write_data(
+            &mut buffered,
+            &mut xml_buf,
+            "e_precision",
+            &edge.precision,
+            6,
+        )?;
+        json_buf.clear();
+        write_canonical_json_value(&edge.condition, &mut json_buf)
+            .context("failed to render canonical GraphML JSON property")?;
+        let condition_json =
+            std::str::from_utf8(&json_buf).expect("serde_json always emits valid UTF-8");
+        write_data(
+            &mut buffered,
+            &mut xml_buf,
             "e_condition_json",
-            &canonical_json(&canonical_condition)?,
+            condition_json,
             6,
         )?;
+        let condition_text = render_condition_fast(&edge.condition, condition_json);
         write_data(
-            writer,
+            &mut buffered,
+            &mut xml_buf,
             "e_condition_text",
-            &render_condition(&canonical_condition),
+            condition_text.as_ref(),
             6,
         )?;
         write_data(
-            writer,
+            &mut buffered,
+            &mut xml_buf,
             "e_generated",
             if edge.generated { "true" } else { "false" },
             6,
         )?;
+        json_buf.clear();
+        write_evidence_refs_json(&mut json_buf, &evidence_ordinals, "edge", &edge.id)?;
+        let refs_json =
+            std::str::from_utf8(&json_buf).expect("serde_json always emits valid UTF-8");
         write_data(
-            writer,
+            &mut buffered,
+            &mut xml_buf,
             "e_evidence_refs_json",
-            &evidence_references_json(&evidence_ordinals, "edge", &edge.id)?,
+            refs_json,
             6,
         )?;
-        writeln!(writer, "    </edge>")?;
+        writeln!(buffered, "    </edge>")?;
     }
 
-    writeln!(writer, "  </graph>")?;
-    writeln!(writer, "</graphml>")?;
+    writeln!(buffered, "  </graph>")?;
+    writeln!(buffered, "</graphml>")?;
+    buffered.flush()?;
     Ok(())
 }
 
-fn write_keys<W: Write>(writer: &mut W) -> Result<()> {
+fn render_condition_fast<'a>(condition: &Value, canonical_json_str: &'a str) -> Cow<'a, str> {
+    if let Value::Object(map) = condition
+        && map.len() == 2
+        && let Some(Value::Array(items)) = map.get("conditions")
+        && items.is_empty()
+    {
+        match map.get("op").and_then(Value::as_str) {
+            Some("all") => return Cow::Borrowed("true"),
+            Some("any") => return Cow::Borrowed("false"),
+            _ => {}
+        }
+    }
+    match Condition::deserialize(condition) {
+        Ok(parsed) => Cow::Owned(parsed.render()),
+        Err(_) => Cow::Borrowed(canonical_json_str),
+    }
+}
+
+fn write_keys<W: Write>(writer: &mut W, xml_buf: &mut String) -> Result<()> {
     for key in KEYS {
         if let Some(description) = key.description {
             writeln!(
@@ -355,7 +431,7 @@ fn write_keys<W: Write>(writer: &mut W) -> Result<()> {
                 key.id, key.target, key.name, key.value_type
             )?;
             write!(writer, "    <desc>")?;
-            write_xml_text(writer, description)?;
+            write_xml_text_with_buf(writer, description, xml_buf)?;
             writeln!(writer, "</desc>")?;
             writeln!(writer, "  </key>")?;
         } else {
@@ -369,77 +445,76 @@ fn write_keys<W: Write>(writer: &mut W) -> Result<()> {
     Ok(())
 }
 
-fn write_profiles<W: Write>(writer: &mut W, profiles: &[&ProfileRecord]) -> Result<()> {
-    write!(writer, "    <data key=\"g_profiles_json\">")?;
-    write_json_array_start(writer)?;
+fn write_profiles<W: Write>(
+    writer: &mut W,
+    xml_buf: &mut String,
+    json_buf: &mut Vec<u8>,
+    profiles: &[&ProfileRecord],
+) -> Result<()> {
+    write!(writer, "    <data key=\"g_profiles_json\">[")?;
     for (index, profile) in profiles.iter().enumerate() {
-        write_json_array_record(writer, index, *profile)?;
+        if index != 0 {
+            writer.write_all(b",")?;
+        }
+        json_buf.clear();
+        write_canonical_json_serializable(*profile, json_buf)?;
+        let encoded = std::str::from_utf8(json_buf).expect("serde_json always emits valid UTF-8");
+        write_xml_text_with_buf(writer, encoded, xml_buf)?;
     }
-    write_json_array_end(writer)?;
-    writeln!(writer, "</data>")?;
+    writeln!(writer, "]</data>")?;
     Ok(())
 }
 
 fn write_sites<W: Write>(
     writer: &mut W,
+    xml_buf: &mut String,
+    json_buf: &mut Vec<u8>,
     sites: &[&SiteRecord],
     evidence_ordinals: &BTreeMap<(&str, &str), Vec<i64>>,
 ) -> Result<()> {
-    write!(writer, "    <data key=\"g_sites_json\">")?;
-    write_json_array_start(writer)?;
+    write!(writer, "    <data key=\"g_sites_json\">[")?;
     for (index, site) in sites.iter().enumerate() {
-        let envelope = SiteEnvelope {
-            record: site,
-            evidence_refs: evidence_references(evidence_ordinals, "site", &site.id),
-        };
-        write_json_array_record(writer, index, &envelope)?;
+        if index != 0 {
+            writer.write_all(b",")?;
+        }
+        json_buf.clear();
+        write_site_envelope_json(json_buf, site, evidence_ordinals)?;
+        let encoded = std::str::from_utf8(json_buf).expect("serde_json always emits valid UTF-8");
+        write_xml_text_with_buf(writer, encoded, xml_buf)?;
     }
-    write_json_array_end(writer)?;
-    writeln!(writer, "</data>")?;
+    writeln!(writer, "]</data>")?;
     Ok(())
 }
 
-fn write_evidence<W: Write>(writer: &mut W, evidence: &[&EvidenceRecord]) -> Result<()> {
-    write!(writer, "    <data key=\"g_evidence_json\">")?;
-    write_json_array_start(writer)?;
-    for (index, record) in evidence.iter().enumerate() {
-        let envelope = EvidenceEnvelope {
-            reference: EvidenceReference {
-                owner_type: &record.owner_type,
-                owner_id: &record.owner_id,
-                ordinal: record.ordinal,
-            },
-            record,
-        };
-        write_json_array_record(writer, index, &envelope)?;
-    }
-    write_json_array_end(writer)?;
-    writeln!(writer, "</data>")?;
-    Ok(())
-}
-
-fn write_json_array_start<W: Write>(writer: &mut W) -> Result<()> {
-    write_xml_text(writer, "[")
-}
-
-fn write_json_array_record<W: Write, T: Serialize>(
+fn write_evidence<W: Write>(
     writer: &mut W,
-    index: usize,
-    record: &T,
+    xml_buf: &mut String,
+    json_buf: &mut Vec<u8>,
+    evidence: &[&EvidenceRecord],
 ) -> Result<()> {
-    if index != 0 {
-        write_xml_text(writer, ",")?;
+    write!(writer, "    <data key=\"g_evidence_json\">[")?;
+    for (index, record) in evidence.iter().enumerate() {
+        if index != 0 {
+            writer.write_all(b",")?;
+        }
+        json_buf.clear();
+        write_evidence_envelope_json(json_buf, record)?;
+        let encoded = std::str::from_utf8(json_buf).expect("serde_json always emits valid UTF-8");
+        write_xml_text_with_buf(writer, encoded, xml_buf)?;
     }
-    write_xml_text(writer, &canonical_json(record)?)
+    writeln!(writer, "]</data>")?;
+    Ok(())
 }
 
-fn write_json_array_end<W: Write>(writer: &mut W) -> Result<()> {
-    write_xml_text(writer, "]")
-}
-
-fn write_data<W: Write>(writer: &mut W, key: &str, value: &str, indentation: usize) -> Result<()> {
+fn write_data<W: Write>(
+    writer: &mut W,
+    xml_buf: &mut String,
+    key: &str,
+    value: &str,
+    indentation: usize,
+) -> Result<()> {
     write!(writer, "{:indentation$}<data key=\"{key}\">", "")?;
-    write_xml_text(writer, value)?;
+    write_xml_text_with_buf(writer, value, xml_buf)?;
     writeln!(writer, "</data>")?;
     Ok(())
 }
@@ -461,56 +536,147 @@ fn evidence_reference_ordinals<'a>(
     ordinals
 }
 
-fn evidence_references<'a>(
-    evidence_ordinals: &BTreeMap<(&str, &str), Vec<i64>>,
-    owner_type: &'a str,
-    owner_id: &'a str,
-) -> Vec<EvidenceReference<'a>> {
-    evidence_ordinals
-        .get(&(owner_type, owner_id))
-        .into_iter()
-        .flatten()
-        .map(|ordinal| EvidenceReference {
-            owner_type,
-            owner_id,
-            ordinal: *ordinal,
-        })
-        .collect()
+fn write_evidence_ref_json(
+    out: &mut Vec<u8>,
+    owner_type: &str,
+    owner_id: &str,
+    ordinal: i64,
+) -> Result<()> {
+    out.extend_from_slice(b"{\"ordinal\":");
+    serde_json::to_writer(&mut *out, &ordinal)?;
+    out.extend_from_slice(b",\"owner_id\":");
+    serde_json::to_writer(&mut *out, owner_id)?;
+    out.extend_from_slice(b",\"owner_type\":");
+    serde_json::to_writer(&mut *out, owner_type)?;
+    out.push(b'}');
+    Ok(())
 }
 
-fn evidence_references_json(
+fn write_evidence_refs_json(
+    out: &mut Vec<u8>,
     evidence_ordinals: &BTreeMap<(&str, &str), Vec<i64>>,
     owner_type: &str,
     owner_id: &str,
-) -> Result<String> {
-    canonical_json(&evidence_references(
-        evidence_ordinals,
-        owner_type,
-        owner_id,
-    ))
+) -> Result<()> {
+    out.push(b'[');
+    if let Some(ordinals) = evidence_ordinals.get(&(owner_type, owner_id)) {
+        for (index, &ordinal) in ordinals.iter().enumerate() {
+            if index != 0 {
+                out.push(b',');
+            }
+            write_evidence_ref_json(out, owner_type, owner_id, ordinal)?;
+        }
+    }
+    out.push(b']');
+    Ok(())
 }
 
-fn canonical_json<T: Serialize>(value: &T) -> Result<String> {
+fn write_site_envelope_json(
+    out: &mut Vec<u8>,
+    site: &SiteRecord,
+    evidence_ordinals: &BTreeMap<(&str, &str), Vec<i64>>,
+) -> Result<()> {
+    // Keys emitted in exact canonical ASCII alphabetical order:
+    // envelope: evidence_refs, record
+    // SiteRecord: condition, id, kind, precision, profile_id, reason, resolution_status, source, specifier, target_ids
+    out.extend_from_slice(b"{\"evidence_refs\":");
+    write_evidence_refs_json(out, evidence_ordinals, "site", &site.id)?;
+    out.extend_from_slice(b",\"record\":{\"condition\":");
+    write_canonical_json_value(&site.condition, out)
+        .context("failed to render canonical GraphML JSON property")?;
+    out.extend_from_slice(b",\"id\":");
+    serde_json::to_writer(&mut *out, &site.id)?;
+    out.extend_from_slice(b",\"kind\":");
+    serde_json::to_writer(&mut *out, &site.kind)?;
+    out.extend_from_slice(b",\"precision\":");
+    serde_json::to_writer(&mut *out, &site.precision)?;
+    out.extend_from_slice(b",\"profile_id\":");
+    serde_json::to_writer(&mut *out, &site.profile_id)?;
+    out.extend_from_slice(b",\"reason\":");
+    serde_json::to_writer(&mut *out, &site.reason)?;
+    out.extend_from_slice(b",\"resolution_status\":");
+    serde_json::to_writer(&mut *out, &site.resolution_status)?;
+    out.extend_from_slice(b",\"source\":");
+    serde_json::to_writer(&mut *out, &site.source)?;
+    out.extend_from_slice(b",\"specifier\":");
+    serde_json::to_writer(&mut *out, &site.specifier)?;
+    out.extend_from_slice(b",\"target_ids\":");
+    serde_json::to_writer(&mut *out, &site.target_ids)?;
+    out.extend_from_slice(b"}}");
+    Ok(())
+}
+
+fn write_evidence_envelope_json(out: &mut Vec<u8>, record: &EvidenceRecord) -> Result<()> {
+    // Keys emitted in exact canonical ASCII alphabetical order:
+    // envelope: record, reference
+    // EvidenceRecord: detail, end_column, end_line, extractor, extractor_version, kind, ordinal,
+    //                 owner_id, owner_type, path, properties, start_column, start_line
+    out.extend_from_slice(b"{\"record\":{\"detail\":");
+    serde_json::to_writer(&mut *out, &record.detail)?;
+    out.extend_from_slice(b",\"end_column\":");
+    serde_json::to_writer(&mut *out, &record.end_column)?;
+    out.extend_from_slice(b",\"end_line\":");
+    serde_json::to_writer(&mut *out, &record.end_line)?;
+    out.extend_from_slice(b",\"extractor\":");
+    serde_json::to_writer(&mut *out, &record.extractor)?;
+    out.extend_from_slice(b",\"extractor_version\":");
+    serde_json::to_writer(&mut *out, &record.extractor_version)?;
+    out.extend_from_slice(b",\"kind\":");
+    serde_json::to_writer(&mut *out, &record.kind)?;
+    out.extend_from_slice(b",\"ordinal\":");
+    serde_json::to_writer(&mut *out, &record.ordinal)?;
+    out.extend_from_slice(b",\"owner_id\":");
+    serde_json::to_writer(&mut *out, &record.owner_id)?;
+    out.extend_from_slice(b",\"owner_type\":");
+    serde_json::to_writer(&mut *out, &record.owner_type)?;
+    out.extend_from_slice(b",\"path\":");
+    serde_json::to_writer(&mut *out, &record.path)?;
+    out.extend_from_slice(b",\"properties\":");
+    write_canonical_json_value(&record.properties, out)
+        .context("failed to render canonical GraphML JSON property")?;
+    out.extend_from_slice(b",\"start_column\":");
+    serde_json::to_writer(&mut *out, &record.start_column)?;
+    out.extend_from_slice(b",\"start_line\":");
+    serde_json::to_writer(&mut *out, &record.start_line)?;
+    out.extend_from_slice(b"},\"reference\":");
+    write_evidence_ref_json(out, &record.owner_type, &record.owner_id, record.ordinal)?;
+    out.push(b'}');
+    Ok(())
+}
+
+fn write_canonical_json_serializable<T: Serialize>(value: &T, out: &mut Vec<u8>) -> Result<()> {
     let value = serde_json::to_value(value).context("failed to encode GraphML JSON property")?;
-    serde_json::to_string(&canonicalize_json(value))
+    write_canonical_json_value(&value, out)
         .context("failed to render canonical GraphML JSON property")
 }
 
-fn canonicalize_json(value: Value) -> Value {
+fn write_canonical_json_value(value: &Value, writer: &mut impl Write) -> io::Result<()> {
     match value {
-        Value::Array(values) => Value::Array(values.into_iter().map(canonicalize_json).collect()),
-        Value::Object(values) => {
-            let mut keys = values.keys().cloned().collect::<Vec<_>>();
-            keys.sort();
-            let mut canonical = Map::new();
-            for key in keys {
-                if let Some(value) = values.get(&key) {
-                    canonical.insert(key, canonicalize_json(value.clone()));
+        Value::Array(values) => {
+            writer.write_all(b"[")?;
+            for (index, child) in values.iter().enumerate() {
+                if index != 0 {
+                    writer.write_all(b",")?;
                 }
+                write_canonical_json_value(child, writer)?;
             }
-            Value::Object(canonical)
+            writer.write_all(b"]")
         }
-        scalar => scalar,
+        Value::Object(values) => {
+            writer.write_all(b"{")?;
+            let mut entries = values.iter().collect::<Vec<_>>();
+            entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            for (index, (key, child)) in entries.into_iter().enumerate() {
+                if index != 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *writer, key).map_err(io::Error::other)?;
+                writer.write_all(b":")?;
+                write_canonical_json_value(child, writer)?;
+            }
+            writer.write_all(b"}")
+        }
+        scalar => serde_json::to_writer(writer, scalar).map_err(io::Error::other),
     }
 }
 
@@ -546,9 +712,59 @@ fn ensure_unique_evidence_references(evidence: &[&EvidenceRecord]) -> Result<()>
     Ok(())
 }
 
-fn write_xml_text<W: Write>(writer: &mut W, value: &str) -> Result<()> {
-    let mut buffer = String::with_capacity(XML_TEXT_BUFFER_BYTES);
-    for character in value.chars() {
+fn is_safe_xml_ascii(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | 0x20..=0x7E)
+        && !matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\'')
+}
+
+fn flush_xml_buf<W: Write>(writer: &mut W, buffer: &mut String) -> Result<()> {
+    if !buffer.is_empty() {
+        writer.write_all(buffer.as_bytes())?;
+        buffer.clear();
+    }
+    Ok(())
+}
+
+fn push_xml_chunk<W: Write>(writer: &mut W, buffer: &mut String, chunk: &str) -> Result<()> {
+    if chunk.len() > XML_TEXT_BUFFER_BYTES {
+        flush_xml_buf(writer, buffer)?;
+        for part in chunk.as_bytes().chunks(XML_TEXT_BUFFER_BYTES) {
+            writer.write_all(part)?;
+        }
+        return Ok(());
+    }
+    if buffer.len() + chunk.len() > XML_TEXT_BUFFER_BYTES {
+        flush_xml_buf(writer, buffer)?;
+    }
+    buffer.push_str(chunk);
+    if buffer.len() == XML_TEXT_BUFFER_BYTES {
+        flush_xml_buf(writer, buffer)?;
+    }
+    Ok(())
+}
+
+fn write_xml_text_with_buf<W: Write>(
+    writer: &mut W,
+    value: &str,
+    buffer: &mut String,
+) -> Result<()> {
+    buffer.clear();
+    let bytes = value.as_bytes();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        let safe_start = index;
+        while index < bytes.len() && is_safe_xml_ascii(bytes[index]) {
+            index += 1;
+        }
+        if index > safe_start {
+            push_xml_chunk(writer, buffer, &value[safe_start..index])?;
+            if index >= bytes.len() {
+                break;
+            }
+        }
+        let rest = &value[index..];
+        let character = rest.chars().next().expect("index < bytes.len()");
+        index += character.len_utf8();
         if !is_valid_xml_character(character) {
             bail!(
                 "GraphML export cannot encode XML 1.0 control character U+{:04X}",
@@ -564,26 +780,18 @@ fn write_xml_text<W: Write>(writer: &mut W, value: &str) -> Result<()> {
             '\r' => "&#13;",
             _ => {
                 if buffer.len() + character.len_utf8() > XML_TEXT_BUFFER_BYTES {
-                    writer.write_all(buffer.as_bytes())?;
-                    buffer.clear();
+                    flush_xml_buf(writer, buffer)?;
                 }
                 buffer.push(character);
                 if buffer.len() == XML_TEXT_BUFFER_BYTES {
-                    writer.write_all(buffer.as_bytes())?;
-                    buffer.clear();
+                    flush_xml_buf(writer, buffer)?;
                 }
                 continue;
             }
         };
-        if buffer.len() + escaped.len() > XML_TEXT_BUFFER_BYTES {
-            writer.write_all(buffer.as_bytes())?;
-            buffer.clear();
-        }
-        buffer.push_str(escaped);
+        push_xml_chunk(writer, buffer, escaped)?;
     }
-    if !buffer.is_empty() {
-        writer.write_all(buffer.as_bytes())?;
-    }
+    flush_xml_buf(writer, buffer)?;
     Ok(())
 }
 

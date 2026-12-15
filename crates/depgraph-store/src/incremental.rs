@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
@@ -518,7 +518,8 @@ impl Store {
         let ownership = load_owned_records(&tx, scan_id, scope)?;
         delete_owned_records(&tx, scan_id, scope, &ownership)?;
         let mut completed_events = 0_usize;
-        let mut evidence_owners = HashSet::new();
+        let mut next_diagnostic_ordinal = None;
+        let mut node_scope_cache = HashMap::new();
         for event in replacement_events {
             if required_str(event, "scan_id")? != scan_id {
                 bail!("incremental replacement event targets another scan");
@@ -527,8 +528,8 @@ impl Store {
             if event_type == "scan_completed" {
                 completed_events += 1;
             }
-            ensure_event_is_scoped(&tx, scan_id, scope, event)?;
-            ingest_event_in_transaction(&tx, event, false, &mut evidence_owners)?;
+            ensure_event_is_scoped(&tx, scan_id, scope, event, &mut node_scope_cache)?;
+            ingest_event_in_transaction(&tx, event, &mut next_diagnostic_ordinal)?;
         }
         if completed_events != 1 {
             bail!("incremental replacement requires exactly one scan_completed event");
@@ -858,7 +859,7 @@ fn load_effective_file_node(
         if record.source_kind != "scan" {
             return Ok(None);
         }
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT raw_json FROM nodes
               WHERE scan_id=?1 AND kind='file'
                 AND json_extract(properties_json, '$.path')=?2
@@ -1280,19 +1281,21 @@ fn apply_delta_mutations(
     scan_id: &str,
     delta: &ValidatedDelta,
 ) -> Result<()> {
-    for key in &delta.evidence_deletes {
-        let changed = tx.execute(
+    if !delta.evidence_deletes.is_empty() {
+        let mut statement = tx.prepare_cached(
             "DELETE FROM evidence
               WHERE scan_id=?1 AND owner_type=?2 AND owner_id=?3 AND ordinal=?4",
-            params![
+        )?;
+        for key in &delta.evidence_deletes {
+            let changed = statement.execute(params![
                 scan_id,
                 evidence_owner_name(key.owner_type),
                 key.owner_id,
                 key.ordinal
-            ],
-        )?;
-        if changed != 1 {
-            bail!("delta evidence delete did not match its validated base record");
+            ])?;
+            if changed != 1 {
+                bail!("delta evidence delete did not match its validated base record");
+            }
         }
     }
     delete_delta_ids(tx, "edges", scan_id, &delta.edge_deletes)?;
@@ -1303,10 +1306,10 @@ fn apply_delta_mutations(
         insert_node(tx, scan_id, &serde_json::to_value(node)?)?;
     }
     for site in delta.site_upserts.values() {
-        upsert_site_row(tx, scan_id, &serde_json::to_value(site)?)?;
+        upsert_site_row(tx, scan_id, &site.id, &serde_json::to_value(site)?)?;
     }
     for edge in delta.edge_upserts.values() {
-        upsert_edge_row(tx, scan_id, &serde_json::to_value(edge)?)?;
+        upsert_edge_row(tx, scan_id, &edge.id, &serde_json::to_value(edge)?)?;
     }
     for (key, evidence) in &delta.evidence_upserts {
         upsert_delta_evidence(tx, scan_id, key, evidence)?;
@@ -1320,10 +1323,8 @@ fn apply_delta_mutations(
     if let Some(DeltaCoverage::Aggregate { value }) =
         delta.coverage_upserts.get(&DeltaCoverageKey::Aggregate)
     {
-        tx.execute(
-            "UPDATE scans SET project_code_executed=?2 WHERE id=?1",
-            params![scan_id, value.project_code_executed],
-        )?;
+        tx.prepare_cached("UPDATE scans SET project_code_executed=?2 WHERE id=?1")?
+            .execute(params![scan_id, value.project_code_executed])?;
     }
     Ok(())
 }
@@ -1334,14 +1335,18 @@ fn delete_delta_ids(
     scan_id: &str,
     ids: &BTreeSet<String>,
 ) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     let sql = match table {
         "nodes" => "DELETE FROM nodes WHERE scan_id=?1 AND id=?2",
         "sites" => "DELETE FROM sites WHERE scan_id=?1 AND id=?2",
         "edges" => "DELETE FROM edges WHERE scan_id=?1 AND id=?2",
         _ => unreachable!("delta deletion uses fixed graph tables"),
     };
+    let mut statement = tx.prepare_cached(sql)?;
     for id in ids {
-        if tx.execute(sql, params![scan_id, id])? != 1 {
+        if statement.execute(params![scan_id, id])? != 1 {
             bail!("delta {table} delete did not match its validated base record");
         }
     }
@@ -1363,7 +1368,7 @@ fn upsert_delta_evidence(
     evidence: &Evidence,
 ) -> Result<()> {
     let raw = serde_json::to_value(evidence)?;
-    tx.execute(
+    let mut statement = tx.prepare_cached(
         "INSERT INTO evidence(
             scan_id, owner_type, owner_id, ordinal, kind, extractor,
             extractor_version, path, start_line, start_column, end_line,
@@ -1375,22 +1380,22 @@ fn upsert_delta_evidence(
             start_line=excluded.start_line, start_column=excluded.start_column,
             end_line=excluded.end_line, end_column=excluded.end_column,
             raw_json=excluded.raw_json",
-        params![
-            scan_id,
-            evidence_owner_name(key.owner_type),
-            key.owner_id,
-            key.ordinal,
-            raw.get("kind").and_then(Value::as_str).unwrap_or("source"),
-            evidence.extractor,
-            evidence.extractor_version,
-            evidence.path.as_deref().unwrap_or(""),
-            evidence.start_line.unwrap_or(1),
-            evidence.start_column.unwrap_or(1),
-            evidence.end_line.unwrap_or(1),
-            evidence.end_column.unwrap_or(1),
-            serde_json::to_string(evidence)?,
-        ],
     )?;
+    statement.execute(params![
+        scan_id,
+        evidence_owner_name(key.owner_type),
+        key.owner_id,
+        key.ordinal,
+        raw.get("kind").and_then(Value::as_str).unwrap_or("source"),
+        evidence.extractor,
+        evidence.extractor_version,
+        evidence.path.as_deref().unwrap_or(""),
+        evidence.start_line.unwrap_or(1),
+        evidence.start_column.unwrap_or(1),
+        evidence.end_line.unwrap_or(1),
+        evidence.end_column.unwrap_or(1),
+        serde_json::to_string(evidence)?,
+    ])?;
     Ok(())
 }
 
@@ -1400,17 +1405,17 @@ fn delete_delta_coverage(
     key: &DeltaCoverageKey,
 ) -> Result<()> {
     let changed = match key {
-        DeltaCoverageKey::Aggregate => {
-            tx.execute("DELETE FROM coverage WHERE scan_id=?1", [scan_id])?
-        }
-        DeltaCoverageKey::Profile { profile_id } => tx.execute(
-            "DELETE FROM profile_coverage WHERE scan_id=?1 AND profile_id=?2",
-            params![scan_id, profile_id],
-        )?,
-        DeltaCoverageKey::File { adapter, path } => tx.execute(
-            "DELETE FROM file_coverage WHERE scan_id=?1 AND adapter=?2 AND path=?3",
-            params![scan_id, adapter, path],
-        )?,
+        DeltaCoverageKey::Aggregate => tx
+            .prepare_cached("DELETE FROM coverage WHERE scan_id=?1")?
+            .execute([scan_id])?,
+        DeltaCoverageKey::Profile { profile_id } => tx
+            .prepare_cached("DELETE FROM profile_coverage WHERE scan_id=?1 AND profile_id=?2")?
+            .execute(params![scan_id, profile_id])?,
+        DeltaCoverageKey::File { adapter, path } => tx
+            .prepare_cached(
+                "DELETE FROM file_coverage WHERE scan_id=?1 AND adapter=?2 AND path=?3",
+            )?
+            .execute(params![scan_id, adapter, path])?,
     };
     if changed != 1 {
         bail!("delta coverage delete did not match its validated base record");
@@ -1425,26 +1430,26 @@ fn upsert_delta_coverage(
 ) -> Result<()> {
     match coverage {
         DeltaCoverage::Aggregate { value } => {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO coverage(scan_id, json) VALUES (?1, ?2)
                  ON CONFLICT(scan_id) DO UPDATE SET json=excluded.json",
-                params![scan_id, serde_json::to_string(value)?],
-            )?;
+            )?
+            .execute(params![scan_id, serde_json::to_string(value)?])?;
         }
         DeltaCoverage::Profile { profile_id, value } => {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO profile_coverage(scan_id, profile_id, json)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(scan_id, profile_id) DO UPDATE SET json=excluded.json",
-                params![scan_id, profile_id, serde_json::to_string(value)?],
-            )?;
+            )?
+            .execute(params![scan_id, profile_id, serde_json::to_string(value)?])?;
         }
         DeltaCoverage::File {
             adapter,
             path,
             value,
         } => {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO file_coverage(
                     scan_id, path, discovered_sites, emitted_sites, skipped_sites,
                     skipped, reason, adapter
@@ -1454,17 +1459,17 @@ fn upsert_delta_coverage(
                     emitted_sites=excluded.emitted_sites,
                     skipped_sites=excluded.skipped_sites,
                     skipped=excluded.skipped, reason=excluded.reason",
-                params![
-                    scan_id,
-                    path,
-                    value.discovered_sites,
-                    value.emitted_sites,
-                    value.skipped_sites,
-                    value.skipped,
-                    value.reason,
-                    adapter,
-                ],
-            )?;
+            )?
+            .execute(params![
+                scan_id,
+                path,
+                value.discovered_sites,
+                value.emitted_sites,
+                value.skipped_sites,
+                value.skipped,
+                value.reason,
+                adapter,
+            ])?;
         }
     }
     Ok(())
@@ -1621,48 +1626,82 @@ fn delete_owned_records(
     scope: &IncrementalReplacementScope,
     owned: &OwnedRecords,
 ) -> Result<()> {
-    for (owner_type, ids) in [
-        ("node", &owned.nodes),
-        ("edge", &owned.edges),
-        ("site", &owned.sites),
-        ("diagnostic", &owned.diagnostics),
-    ] {
-        for id in ids {
-            tx.execute(
-                "DELETE FROM evidence WHERE scan_id=?1 AND owner_type=?2 AND owner_id=?3",
-                params![scan_id, owner_type, id],
-            )?;
+    {
+        let mut evidence_delete = tx.prepare_cached(
+            "DELETE FROM evidence WHERE scan_id=?1 AND owner_type=?2 AND owner_id=?3",
+        )?;
+        for (owner_type, ids) in [
+            ("node", &owned.nodes),
+            ("edge", &owned.edges),
+            ("site", &owned.sites),
+            ("diagnostic", &owned.diagnostics),
+        ] {
+            for id in ids {
+                evidence_delete.execute(params![scan_id, owner_type, id])?;
+            }
         }
     }
     delete_ids(tx, "edges", scan_id, &owned.edges)?;
     delete_ids(tx, "sites", scan_id, &owned.sites)?;
     delete_ids(tx, "diagnostics", scan_id, &owned.diagnostics)?;
     delete_ids(tx, "nodes", scan_id, &owned.nodes)?;
-    for path in &scope.paths {
-        tx.execute(
-            "DELETE FROM file_coverage WHERE scan_id=?1 AND path=?2",
-            params![scan_id, path],
-        )?;
+    if !scope.paths.is_empty() {
+        // Seek the composite PK `(scan_id, adapter, path)` instead of scanning
+        // every file_coverage row of `scan_id` per path. A loose index scan
+        // finds every distinct adapter present in `file_coverage` for this scan
+        // in O(K log F) seeks (including any adapter outside `scope.adapters`),
+        // preserving exact `WHERE scan_id=?1 AND path=?2` deletion semantics.
+        let adapters: Vec<String> = {
+            let mut adapter_stmt = tx.prepare_cached(
+                "WITH RECURSIVE fc_adapters(adapter) AS (
+                     SELECT MIN(adapter) FROM file_coverage WHERE scan_id=?1
+                     UNION ALL
+                     SELECT (
+                         SELECT MIN(fc.adapter) FROM file_coverage AS fc
+                          WHERE fc.scan_id=?1 AND fc.adapter > fc_adapters.adapter
+                     )
+                       FROM fc_adapters
+                      WHERE fc_adapters.adapter IS NOT NULL
+                 )
+                 SELECT adapter FROM fc_adapters WHERE adapter IS NOT NULL",
+            )?;
+            adapter_stmt
+                .query_map([scan_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !adapters.is_empty() {
+            let mut file_coverage_delete = tx.prepare_cached(
+                "DELETE FROM file_coverage WHERE scan_id=?1 AND adapter=?2 AND path=?3",
+            )?;
+            for adapter in &adapters {
+                for path in &scope.paths {
+                    file_coverage_delete.execute(params![scan_id, adapter, path])?;
+                }
+            }
+        }
     }
-    for profile_id in &scope.profile_ids {
-        tx.execute(
-            "DELETE FROM profile_coverage WHERE scan_id=?1 AND profile_id=?2",
-            params![scan_id, profile_id],
-        )?;
+    if !scope.profile_ids.is_empty() {
+        let mut statement =
+            tx.prepare_cached("DELETE FROM profile_coverage WHERE scan_id=?1 AND profile_id=?2")?;
+        for profile_id in &scope.profile_ids {
+            statement.execute(params![scan_id, profile_id])?;
+        }
     }
-    for profile_id in &scope.replanned_profile_ids {
-        tx.execute(
-            "DELETE FROM profiles WHERE scan_id=?1 AND id=?2",
-            params![scan_id, profile_id],
-        )?;
+    if !scope.replanned_profile_ids.is_empty() {
+        let mut statement = tx.prepare_cached("DELETE FROM profiles WHERE scan_id=?1 AND id=?2")?;
+        for profile_id in &scope.replanned_profile_ids {
+            statement.execute(params![scan_id, profile_id])?;
+        }
     }
-    for adapter in &scope.adapters {
-        tx.execute(
-            "DELETE FROM adapter_logs WHERE scan_id=?1 AND adapter=?2",
-            params![scan_id, adapter],
-        )?;
+    if !scope.adapters.is_empty() {
+        let mut statement =
+            tx.prepare_cached("DELETE FROM adapter_logs WHERE scan_id=?1 AND adapter=?2")?;
+        for adapter in &scope.adapters {
+            statement.execute(params![scan_id, adapter])?;
+        }
     }
-    tx.execute("DELETE FROM coverage WHERE scan_id=?1", [scan_id])?;
+    tx.prepare_cached("DELETE FROM coverage WHERE scan_id=?1")?
+        .execute([scan_id])?;
     Ok(())
 }
 
@@ -1672,6 +1711,9 @@ fn delete_ids(
     scan_id: &str,
     ids: &BTreeSet<String>,
 ) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     let sql = match table {
         "nodes" => "DELETE FROM nodes WHERE scan_id=?1 AND id=?2",
         "sites" => "DELETE FROM sites WHERE scan_id=?1 AND id=?2",
@@ -1679,10 +1721,17 @@ fn delete_ids(
         "diagnostics" => "DELETE FROM diagnostics WHERE scan_id=?1 AND id=?2",
         _ => unreachable!("incremental deletion uses fixed table names"),
     };
+    let mut statement = tx.prepare_cached(sql)?;
     for id in ids {
-        tx.execute(sql, params![scan_id, id])?;
+        statement.execute(params![scan_id, id])?;
     }
     Ok(())
+}
+
+fn contains_sorted(values: &[String], needle: &str) -> bool {
+    values
+        .binary_search_by(|item| item.as_str().cmp(needle))
+        .is_ok()
 }
 
 fn ensure_event_is_scoped(
@@ -1690,6 +1739,7 @@ fn ensure_event_is_scoped(
     scan_id: &str,
     scope: &IncrementalReplacementScope,
     event: &Value,
+    node_scope_cache: &mut HashMap<String, bool>,
 ) -> Result<()> {
     let event_type = required_str(event, "event")?;
     let adapter = event
@@ -1698,7 +1748,7 @@ fn ensure_event_is_scoped(
         .unwrap_or("unknown");
     if !matches!(event_type, "scan_started" | "scan_completed")
         && adapter != "core"
-        && scope.adapters.binary_search(&adapter.to_owned()).is_err()
+        && !contains_sorted(&scope.adapters, adapter)
     {
         bail!("incremental replacement event adapter is outside the replacement scope");
     }
@@ -1708,11 +1758,7 @@ fn ensure_event_is_scoped(
                 .get("profile")
                 .context("profile_declared is missing profile")?;
             let id = required_str(profile, "id")?;
-            if scope
-                .replanned_profile_ids
-                .binary_search(&id.to_owned())
-                .is_err()
-            {
+            if !contains_sorted(&scope.replanned_profile_ids, id) {
                 let existing = ensure_existing_value_is_unchanged(
                     tx, "profiles", "json", scan_id, id, profile,
                 )?;
@@ -1723,16 +1769,14 @@ fn ensure_event_is_scoped(
         }
         "node_upsert" => {
             let node = event.get("node").context("node_upsert is missing node")?;
-            let existing = ensure_existing_value_is_unchanged(
-                tx,
-                "nodes",
-                "raw_json",
-                scan_id,
-                required_str(node, "id")?,
-                node,
-            )?;
-            if !existing && !node_is_scoped(scope, node)? {
-                bail!("incremental replacement introduced an out-of-scope node");
+            let id = required_str(node, "id")?;
+            let existing =
+                ensure_existing_value_is_unchanged(tx, "nodes", "raw_json", scan_id, id, node)?;
+            if !existing {
+                if !node_is_scoped(scope, node)? {
+                    bail!("incremental replacement introduced an out-of-scope node");
+                }
+                node_scope_cache.insert(id.to_owned(), true);
             }
         }
         "dependency_site" => {
@@ -1747,7 +1791,7 @@ fn ensure_event_is_scoped(
                 required_str(site, "id")?,
                 site,
             )?;
-            if !existing && !site_is_scoped(tx, scan_id, scope, site)? {
+            if !existing && !site_is_scoped(tx, scan_id, scope, site, node_scope_cache)? {
                 bail!("incremental replacement introduced an out-of-scope dependency site");
             }
         }
@@ -1761,7 +1805,7 @@ fn ensure_event_is_scoped(
                 required_str(edge, "id")?,
                 edge,
             )?;
-            if !existing && !edge_is_scoped(tx, scan_id, scope, edge)? {
+            if !existing && !edge_is_scoped(tx, scan_id, scope, edge, node_scope_cache)? {
                 bail!("incremental replacement introduced an out-of-scope edge");
             }
         }
@@ -1790,17 +1834,13 @@ fn ensure_event_is_scoped(
         }
         "file_completed" => {
             let path = required_str(event, "path")?;
-            if scope.paths.binary_search(&path.to_owned()).is_err() {
+            if !contains_sorted(&scope.paths, path) {
                 bail!("incremental file coverage is outside the replacement scope");
             }
         }
         "profile_completed" => {
             let profile_id = required_str(event, "profile_id")?;
-            if scope
-                .profile_ids
-                .binary_search(&profile_id.to_owned())
-                .is_err()
-            {
+            if !contains_sorted(&scope.profile_ids, profile_id) {
                 bail!("incremental profile coverage is outside the replacement scope");
             }
         }
@@ -1829,7 +1869,8 @@ fn ensure_existing_value_is_unchanged(
         _ => unreachable!("incremental upsert checks use fixed table and column names"),
     };
     let existing = tx
-        .query_row(sql, params![scan_id, id], |row| row.get::<_, String>(0))
+        .prepare_cached(sql)?
+        .query_row(params![scan_id, id], |row| row.get::<_, String>(0))
         .optional()?;
     if let Some(existing) = existing {
         let mut existing: Value = serde_json::from_str(&existing)?;
@@ -1851,15 +1892,8 @@ fn node_is_scoped(scope: &IncrementalReplacementScope, node: &Value) -> Result<b
     let kind = required_str(node, "kind")?;
     let locator = required_str(node, "locator")?;
     let properties = node.get("properties").unwrap_or(&Value::Null);
-    Ok(scope
-        .artifact_node_ids
-        .binary_search(&id.to_owned())
-        .is_ok()
-        || (kind == "package_instance"
-            && scope
-                .package_locators
-                .binary_search(&locator.to_owned())
-                .is_ok())
+    Ok(contains_sorted(&scope.artifact_node_ids, id)
+        || (kind == "package_instance" && contains_sorted(&scope.package_locators, locator))
         || has_named_value(
             properties,
             &[
@@ -1880,16 +1914,19 @@ fn site_is_scoped(
     scan_id: &str,
     scope: &IncrementalReplacementScope,
     site: &Value,
+    node_scope_cache: &mut HashMap<String, bool>,
 ) -> Result<bool> {
     let profile_id = required_str(site, "profile_id")?;
-    if scope
-        .replanned_profile_ids
-        .binary_search(&profile_id.to_owned())
-        .is_ok()
-    {
+    if contains_sorted(&scope.replanned_profile_ids, profile_id) {
         return Ok(true);
     }
-    stored_node_is_scoped(tx, scan_id, scope, required_str(site, "source")?)
+    stored_node_is_scoped(
+        tx,
+        scan_id,
+        scope,
+        required_str(site, "source")?,
+        node_scope_cache,
+    )
 }
 
 fn edge_is_scoped(
@@ -1897,14 +1934,24 @@ fn edge_is_scoped(
     scan_id: &str,
     scope: &IncrementalReplacementScope,
     edge: &Value,
+    node_scope_cache: &mut HashMap<String, bool>,
 ) -> Result<bool> {
     let profile_id = required_str(edge, "profile_id")?;
-    if scope
-        .replanned_profile_ids
-        .binary_search(&profile_id.to_owned())
-        .is_ok()
-        || stored_node_is_scoped(tx, scan_id, scope, required_str(edge, "source")?)?
-        || stored_node_is_scoped(tx, scan_id, scope, required_str(edge, "target")?)?
+    if contains_sorted(&scope.replanned_profile_ids, profile_id)
+        || stored_node_is_scoped(
+            tx,
+            scan_id,
+            scope,
+            required_str(edge, "source")?,
+            node_scope_cache,
+        )?
+        || stored_node_is_scoped(
+            tx,
+            scan_id,
+            scope,
+            required_str(edge, "target")?,
+            node_scope_cache,
+        )?
     {
         return Ok(true);
     }
@@ -1912,15 +1959,12 @@ fn edge_is_scoped(
         return Ok(false);
     };
     let raw = tx
-        .query_row(
-            "SELECT raw_json FROM sites WHERE scan_id=?1 AND id=?2",
-            params![scan_id, site_id],
-            |row| row.get::<_, String>(0),
-        )
+        .prepare_cached("SELECT raw_json FROM sites WHERE scan_id=?1 AND id=?2")?
+        .query_row(params![scan_id, site_id], |row| row.get::<_, String>(0))
         .optional()?;
     raw.map(|raw| serde_json::from_str::<Value>(&raw))
         .transpose()?
-        .map(|site| site_is_scoped(tx, scan_id, scope, &site))
+        .map(|site| site_is_scoped(tx, scan_id, scope, &site, node_scope_cache))
         .transpose()
         .map(Option::unwrap_or_default)
 }
@@ -1930,26 +1974,30 @@ fn stored_node_is_scoped(
     scan_id: &str,
     scope: &IncrementalReplacementScope,
     node_id: &str,
+    node_scope_cache: &mut HashMap<String, bool>,
 ) -> Result<bool> {
+    if let Some(&cached) = node_scope_cache.get(node_id) {
+        return Ok(cached);
+    }
     let raw = tx
-        .query_row(
-            "SELECT raw_json FROM nodes WHERE scan_id=?1 AND id=?2",
-            params![scan_id, node_id],
-            |row| row.get::<_, String>(0),
-        )
+        .prepare_cached("SELECT raw_json FROM nodes WHERE scan_id=?1 AND id=?2")?
+        .query_row(params![scan_id, node_id], |row| row.get::<_, String>(0))
         .optional()?;
-    raw.map(|raw| serde_json::from_str::<Value>(&raw))
+    let scoped = raw
+        .map(|raw| serde_json::from_str::<Value>(&raw))
         .transpose()?
         .map(|node| node_is_scoped(scope, &node))
-        .transpose()
-        .map(Option::unwrap_or_default)
+        .transpose()?
+        .unwrap_or(false);
+    node_scope_cache.insert(node_id.to_owned(), scoped);
+    Ok(scoped)
 }
 
 fn diagnostic_is_scoped(scope: &IncrementalReplacementScope, diagnostic: &Value) -> bool {
     diagnostic
         .get("path")
         .and_then(Value::as_str)
-        .is_some_and(|path| scope.paths.binary_search(&path.to_owned()).is_ok())
+        .is_some_and(|path| contains_sorted(&scope.paths, path))
         || has_named_value(diagnostic, &["profile_id"], &scope.replanned_profile_ids)
 }
 
@@ -1959,7 +2007,7 @@ fn has_named_value(value: &Value, keys: &[&str], candidates: &[String]) -> bool 
             (keys.contains(&key.as_str())
                 && value
                     .as_str()
-                    .is_some_and(|value| candidates.binary_search(&value.to_owned()).is_ok()))
+                    .is_some_and(|value| contains_sorted(candidates, value)))
                 || has_named_value(value, keys, candidates)
         }),
         Value::Array(values) => values

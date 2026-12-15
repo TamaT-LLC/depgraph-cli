@@ -25,6 +25,7 @@ use ra_ap_ide_db::{
 };
 use ra_ap_vfs::AbsPathBuf;
 use serde::Serialize;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,12 +36,345 @@ use std::{
 use syn::{Attribute, Expr, ExprLit, Lit, Meta, Token, punctuated::Punctuated, visit::Visit as _};
 use triomphe::Arc;
 
+/// Pre-extracted cfg predicates and crate-root sysroot attributes collected
+/// during the initial `syn::parse_file` pass so HIR project model construction
+/// never re-parses repository source files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HirSyntaxFacts {
+    Parsed {
+        cfg_items: Vec<CfgValidationItem>,
+        sysroot: CrateRootSysrootFacts,
+    },
+    ParseError,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CfgPredicate {
+    Flag(String),
+    KeyValue { key: String, value: String },
+    All(Vec<CfgPredicate>),
+    Any(Vec<CfgPredicate>),
+    Not(Box<CfgPredicate>),
+    Invalid(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CfgValidationItem {
+    Cfg(CfgPredicate),
+    CfgAttr {
+        predicate: CfgPredicate,
+        nested: Vec<CfgValidationItem>,
+    },
+    Invalid(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CrateRootSysrootFacts {
+    crate_attrs: Vec<SysrootCrateAttr>,
+    sysroot_extern_crates: Vec<SysrootExternCrate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SysrootCrateAttr {
+    NoStd,
+    NoCore,
+    CfgAttr {
+        predicate: CfgPredicate,
+        nested: Vec<SysrootCrateAttr>,
+    },
+    Invalid(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SysrootExternCrate {
+    name: String,
+    cfg_checks: Vec<ExternCrateCfgAttr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExternCrateCfgAttr {
+    Cfg(CfgPredicate),
+    CfgAttr {
+        predicate: CfgPredicate,
+        nested: Vec<ExternCrateCfgAttr>,
+    },
+    Invalid(String),
+}
+
+impl HirSyntaxFacts {
+    pub(crate) fn extract(syntax: &syn::File) -> Self {
+        let mut cfg_collector = CfgValidationCollector { items: Vec::new() };
+        cfg_collector.visit_file(syntax);
+
+        let mut crate_attrs = Vec::new();
+        for attribute in &syntax.attrs {
+            if let Some(attr) = parse_sysroot_crate_attr(&attribute.meta) {
+                crate_attrs.push(attr);
+            }
+        }
+        let mut sysroot_extern_crates = Vec::new();
+        for item in &syntax.items {
+            let syn::Item::ExternCrate(extern_crate) = item else {
+                continue;
+            };
+            let name = extern_crate.ident.to_string();
+            if matches!(name.as_str(), "alloc" | "core" | "std") {
+                let cfg_checks = extern_crate
+                    .attrs
+                    .iter()
+                    .filter_map(|attribute| parse_extern_crate_cfg_attr(&attribute.meta))
+                    .collect();
+                sysroot_extern_crates.push(SysrootExternCrate { name, cfg_checks });
+            }
+        }
+
+        Self::Parsed {
+            cfg_items: cfg_collector.items,
+            sysroot: CrateRootSysrootFacts {
+                crate_attrs,
+                sysroot_extern_crates,
+            },
+        }
+    }
+
+    fn parse_str(text: &str) -> Self {
+        match syn::parse_file(text) {
+            Ok(syntax) => Self::extract(&syntax),
+            Err(_) => Self::ParseError,
+        }
+    }
+}
+
+struct CfgValidationCollector {
+    items: Vec<CfgValidationItem>,
+}
+
+impl syn::visit::Visit<'_> for CfgValidationCollector {
+    fn visit_attribute(&mut self, attribute: &Attribute) {
+        if attribute.path().is_ident("cfg") {
+            let item = match attribute.meta.require_list() {
+                Ok(list) => parse_cfg_tokens_item("cfg", list.tokens.clone()),
+                Err(_) => CfgValidationItem::Invalid("source cfg attribute is malformed".into()),
+            };
+            self.items.push(item);
+        } else if attribute.path().is_ident("cfg_attr") {
+            let item = match attribute.meta.require_list() {
+                Ok(list) => parse_cfg_tokens_item("cfg_attr", list.tokens.clone()),
+                Err(_) => {
+                    CfgValidationItem::Invalid("source cfg_attr attribute is malformed".into())
+                }
+            };
+            self.items.push(item);
+        }
+        syn::visit::visit_attribute(self, attribute);
+    }
+
+    fn visit_macro(&mut self, mac: &syn::Macro) {
+        if mac.path.is_ident("cfg") {
+            self.items
+                .push(parse_cfg_tokens_item("cfg", mac.tokens.clone()));
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+fn parse_cfg_tokens_item(name: &str, tokens: TokenStream) -> CfgValidationItem {
+    if name == "cfg" {
+        return match syn::parse2::<Meta>(tokens) {
+            Ok(meta) => CfgValidationItem::Cfg(parse_cfg_predicate(&meta)),
+            Err(_) => CfgValidationItem::Invalid("source cfg predicate is malformed".into()),
+        };
+    }
+    let nested =
+        match syn::parse::Parser::parse2(Punctuated::<Meta, Token![,]>::parse_terminated, tokens) {
+            Ok(nested) => nested,
+            Err(_) => {
+                return CfgValidationItem::Invalid("source cfg_attr predicate is malformed".into());
+            }
+        };
+    if nested.len() < 2 {
+        return CfgValidationItem::Invalid(
+            "source cfg_attr attribute requires a predicate and attribute".into(),
+        );
+    }
+    let predicate = parse_cfg_predicate(nested.first().expect("length checked"));
+    let nested_items = nested
+        .iter()
+        .skip(1)
+        .filter_map(parse_nested_cfg_validation_item)
+        .collect();
+    CfgValidationItem::CfgAttr {
+        predicate,
+        nested: nested_items,
+    }
+}
+
+fn parse_nested_cfg_validation_item(meta: &Meta) -> Option<CfgValidationItem> {
+    let Meta::List(list) = meta else {
+        return None;
+    };
+    if list.path.is_ident("cfg") {
+        return Some(match list.parse_args::<Meta>() {
+            Ok(predicate) => CfgValidationItem::Cfg(parse_cfg_predicate(&predicate)),
+            Err(_) => CfgValidationItem::Invalid("nested source cfg attribute is malformed".into()),
+        });
+    }
+    if list.path.is_ident("cfg_attr") {
+        let nested = match list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+            Ok(nested) => nested,
+            Err(_) => {
+                return Some(CfgValidationItem::Invalid(
+                    "nested source cfg_attr attribute is malformed".into(),
+                ));
+            }
+        };
+        if nested.len() < 2 {
+            return Some(CfgValidationItem::Invalid(
+                "nested source cfg_attr attribute requires a predicate and attribute".into(),
+            ));
+        }
+        let predicate = parse_cfg_predicate(nested.first().expect("length checked"));
+        let nested_items = nested
+            .iter()
+            .skip(1)
+            .filter_map(parse_nested_cfg_validation_item)
+            .collect();
+        return Some(CfgValidationItem::CfgAttr {
+            predicate,
+            nested: nested_items,
+        });
+    }
+    None
+}
+
+fn parse_sysroot_crate_attr(meta: &Meta) -> Option<SysrootCrateAttr> {
+    if meta.path().is_ident("no_core") {
+        return Some(SysrootCrateAttr::NoCore);
+    }
+    if meta.path().is_ident("no_std") {
+        return Some(SysrootCrateAttr::NoStd);
+    }
+    let Meta::List(list) = meta else {
+        return None;
+    };
+    if !list.path.is_ident("cfg_attr") {
+        return None;
+    }
+    let nested = match list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+        Ok(nested) => nested,
+        Err(_) => {
+            return Some(SysrootCrateAttr::Invalid(
+                "crate-level cfg_attr predicate is malformed".into(),
+            ));
+        }
+    };
+    if nested.len() < 2 {
+        return Some(SysrootCrateAttr::Invalid(
+            "crate-level cfg_attr requires a predicate and attribute".into(),
+        ));
+    }
+    let predicate = parse_cfg_predicate(nested.first().expect("length checked"));
+    let nested_attrs = nested
+        .iter()
+        .skip(1)
+        .filter_map(parse_sysroot_crate_attr)
+        .collect();
+    Some(SysrootCrateAttr::CfgAttr {
+        predicate,
+        nested: nested_attrs,
+    })
+}
+
+fn parse_extern_crate_cfg_attr(meta: &Meta) -> Option<ExternCrateCfgAttr> {
+    let Meta::List(list) = meta else {
+        return None;
+    };
+    if list.path.is_ident("cfg") {
+        return Some(match list.parse_args::<Meta>() {
+            Ok(predicate) => ExternCrateCfgAttr::Cfg(parse_cfg_predicate(&predicate)),
+            Err(_) => ExternCrateCfgAttr::Invalid("extern crate cfg predicate is malformed".into()),
+        });
+    }
+    if !list.path.is_ident("cfg_attr") {
+        return None;
+    }
+    let nested = match list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+        Ok(nested) => nested,
+        Err(_) => {
+            return Some(ExternCrateCfgAttr::Invalid(
+                "extern crate cfg_attr predicate is malformed".into(),
+            ));
+        }
+    };
+    if nested.len() < 2 {
+        return Some(ExternCrateCfgAttr::Invalid(
+            "extern crate cfg_attr requires a predicate and attribute".into(),
+        ));
+    }
+    let predicate = parse_cfg_predicate(nested.first().expect("length checked"));
+    let nested_attrs = nested
+        .iter()
+        .skip(1)
+        .filter_map(parse_extern_crate_cfg_attr)
+        .collect();
+    Some(ExternCrateCfgAttr::CfgAttr {
+        predicate,
+        nested: nested_attrs,
+    })
+}
+
+fn parse_cfg_predicate(meta: &Meta) -> CfgPredicate {
+    match meta {
+        Meta::Path(path) => match path.get_ident() {
+            Some(ident) => CfgPredicate::Flag(ident.to_string()),
+            None => CfgPredicate::Invalid("qualified cfg paths are not supported".into()),
+        },
+        Meta::NameValue(name_value) => {
+            let Some(key) = name_value.path.get_ident().map(ToString::to_string) else {
+                return CfgPredicate::Invalid("qualified cfg keys are not supported".into());
+            };
+            let Expr::Lit(ExprLit {
+                lit: Lit::Str(value),
+                ..
+            }) = &name_value.value
+            else {
+                return CfgPredicate::Invalid("cfg values must be string literals".into());
+            };
+            CfgPredicate::KeyValue {
+                key,
+                value: value.value(),
+            }
+        }
+        Meta::List(list) => {
+            let Some(operator) = list.path.get_ident().map(ToString::to_string) else {
+                return CfgPredicate::Invalid("qualified cfg operators are not supported".into());
+            };
+            let Ok(nested) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            else {
+                return CfgPredicate::Invalid(format!(
+                    "cfg operator {operator} has malformed arguments"
+                ));
+            };
+            match operator.as_str() {
+                "all" => CfgPredicate::All(nested.iter().map(parse_cfg_predicate).collect()),
+                "any" => CfgPredicate::Any(nested.iter().map(parse_cfg_predicate).collect()),
+                "not" if nested.len() == 1 => {
+                    CfgPredicate::Not(Box::new(parse_cfg_predicate(&nested[0])))
+                }
+                "not" => CfgPredicate::Invalid("cfg not() requires exactly one argument".into()),
+                _ => CfgPredicate::Invalid(format!("cfg operator {operator} is not supported")),
+            }
+        }
+    }
+}
+
 /// Source text read once through the scanner's confined inventory path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InventorySource {
     pub rel_path: String,
     pub package_index: Option<usize>,
     pub text: String,
+    pub syntax_facts: Option<HirSyntaxFacts>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -83,6 +417,7 @@ pub(crate) struct VfsFileSnapshot {
     pub file_id: u32,
     pub path: String,
     pub bytes: usize,
+    #[cfg(test)]
     pub sha256: String,
 }
 
@@ -329,6 +664,7 @@ type BuiltVfs = (
     Vec<VfsFileSnapshot>,
     BTreeMap<String, FileId>,
     BTreeMap<String, FileId>,
+    Vec<usize>,
 );
 
 /// Builds an atomic, inventory-only rust-analyzer database.
@@ -346,10 +682,27 @@ pub(crate) fn build_safe_project_model(
     build_safe_project_model_with_sysroot(packages, inventory, None, profile, neutral_cwd)
 }
 
+#[cfg(test)]
 pub(crate) fn build_safe_project_model_with_sysroot(
     packages: &[Package],
     inventory: &[InventorySource],
     sysroot: Option<&AttestedSysroot>,
+    profile: &HirProjectProfile,
+    neutral_cwd: &Path,
+) -> std::result::Result<SafeProjectModel, ProjectModelError> {
+    build_safe_project_model_with_sysroot_owned(
+        packages,
+        inventory.to_vec(),
+        sysroot.cloned(),
+        profile,
+        neutral_cwd,
+    )
+}
+
+pub(crate) fn build_safe_project_model_with_sysroot_owned(
+    packages: &[Package],
+    mut inventory: Vec<InventorySource>,
+    sysroot: Option<AttestedSysroot>,
     profile: &HirProjectProfile,
     _neutral_cwd: &Path,
 ) -> std::result::Result<SafeProjectModel, ProjectModelError> {
@@ -411,6 +764,7 @@ pub(crate) fn build_safe_project_model_with_sysroot(
         items: packages.len() as u64,
         bytes: 0,
     }];
+    let has_sysroot = sysroot.is_some();
     let vfs_started = Instant::now();
     let (
         file_set,
@@ -419,8 +773,9 @@ pub(crate) fn build_safe_project_model_with_sysroot(
         file_snapshots,
         files_by_path,
         sysroot_files_by_path,
+        admitted_inventory_indices,
     ) = build_vfs(
-        inventory,
+        &mut inventory,
         sysroot,
         packages.len(),
         &forbidden_roots,
@@ -504,8 +859,13 @@ pub(crate) fn build_safe_project_model_with_sysroot(
                 && package.workspace_member
                 && matches!(target.kind.as_str(), "example" | "test" | "bench");
             let key = crate_key(package, target);
+            let root_file_index = root_file_id.index() as usize;
+            let inventory_index = admitted_inventory_indices[root_file_index];
+            let root_file_raw = file_snapshots[root_file_index].file_id;
+            debug_assert_eq!(file_snapshots[root_file_index].path, target.src_path);
             let sysroot_dependencies = crate_sysroot_dependencies(
-                inventory,
+                &mut inventory[inventory_index],
+                &file_text[root_file_index].1,
                 package_index,
                 &target.src_path,
                 &target_cfg,
@@ -517,12 +877,7 @@ pub(crate) fn build_safe_project_model_with_sysroot(
                 key: key.clone(),
                 target: target.clone(),
                 root_file_id,
-                root_file_raw: files_by_path
-                    .iter()
-                    .find_map(|(path, id)| (*id == root_file_id).then_some(path))
-                    .and_then(|path| file_snapshots.iter().find(|file| &file.path == path))
-                    .map(|file| file.file_id)
-                    .expect("file snapshot and map are built together"),
+                root_file_raw,
                 edition,
                 cfg: target_cfg.ra_options(features, test),
                 cfg_snapshot: target_cfg.snapshot(features, test),
@@ -536,7 +891,8 @@ pub(crate) fn build_safe_project_model_with_sysroot(
                 && target.test
             {
                 let sysroot_dependencies = crate_sysroot_dependencies(
-                    inventory,
+                    &mut inventory[inventory_index],
+                    &file_text[root_file_index].1,
                     package_index,
                     &target.src_path,
                     &target_cfg,
@@ -548,12 +904,7 @@ pub(crate) fn build_safe_project_model_with_sysroot(
                     key: format!("{key}#unit-test"),
                     target: target.clone(),
                     root_file_id,
-                    root_file_raw: files_by_path
-                        .iter()
-                        .find_map(|(path, id)| (*id == root_file_id).then_some(path))
-                        .and_then(|path| file_snapshots.iter().find(|file| &file.path == path))
-                        .map(|file| file.file_id)
-                        .expect("file snapshot and map are built together"),
+                    root_file_raw,
                     edition,
                     cfg: target_cfg.ra_options(features, true),
                     cfg_snapshot: target_cfg.snapshot(features, true),
@@ -579,7 +930,9 @@ pub(crate) fn build_safe_project_model_with_sysroot(
             .insert(krate.test);
     }
     validate_inventory_cfg(
-        inventory,
+        &mut inventory,
+        &files_by_path,
+        &file_text,
         &forbidden_roots,
         &excluded_packages,
         &package_features,
@@ -597,7 +950,7 @@ pub(crate) fn build_safe_project_model_with_sysroot(
     });
     let mut sysroot_builder_ids = BTreeMap::new();
     let mut sysroot_crates = Vec::new();
-    if sysroot.is_some() {
+    if has_sysroot {
         let empty_features = BTreeSet::new();
         let cfg = target_cfg.ra_options(&empty_features, false);
         for (name, origin, dependencies) in [
@@ -620,11 +973,11 @@ pub(crate) fn build_safe_project_model_with_sysroot(
                     )
                 })?;
             let snapshot_path = format!("rust-sysroot/{root_path}");
-            let root_file_raw = file_snapshots
-                .iter()
-                .find(|file| file.path == snapshot_path)
-                .map(|file| file.file_id)
-                .expect("sysroot file snapshot and map are built together");
+            let root_file_raw = file_snapshots[root_file_id.index() as usize].file_id;
+            debug_assert_eq!(
+                file_snapshots[root_file_id.index() as usize].path,
+                snapshot_path
+            );
             let builder_id = graph.add_crate_root(
                 root_file_id,
                 Edition::Edition2024,
@@ -796,7 +1149,7 @@ pub(crate) fn build_safe_project_model_with_sysroot(
             });
         }
         dependencies_by_crate.insert(krate.key.clone(), dependencies);
-        if sysroot.is_none() {
+        if !has_sysroot {
             for name in &krate.sysroot_dependencies {
                 externals.push(ExternalCrateSnapshot {
                     from_crate: krate.key.clone(),
@@ -846,14 +1199,14 @@ pub(crate) fn build_safe_project_model_with_sysroot(
         issues.push(ProjectModelIssue {
             code: "RUST_HIR_EXTERNAL_DEFINITION_UNAVAILABLE".into(),
             path: None,
-            reason: if sysroot.is_some() {
+            reason: if has_sysroot {
                 "external dependency definitions were not loaded".into()
             } else {
                 "external crate definitions and sysroot source were not loaded".into()
             },
         });
     }
-    if sysroot.is_none() {
+    if !has_sysroot {
         issues.push(ProjectModelIssue {
             code: "RUST_HIR_SYSROOT_UNAVAILABLE".into(),
             path: None,
@@ -869,7 +1222,7 @@ pub(crate) fn build_safe_project_model_with_sysroot(
             let package = &packages[krate.package_index];
             let mut dependencies: Vec<_> =
                 dependencies_by_crate[&krate.key].iter().cloned().collect();
-            if sysroot.is_some() {
+            if has_sysroot {
                 dependencies.extend(krate.sysroot_dependencies.iter().map(|name| {
                     CrateDependencySnapshot {
                         name: name.clone(),
@@ -971,33 +1324,34 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 fn crate_sysroot_dependencies(
-    inventory: &[InventorySource],
+    source: &mut InventorySource,
+    source_text: &str,
     package_index: usize,
     root_path: &str,
     target_cfg: &TargetCfg,
     features: &BTreeSet<String>,
     test: bool,
 ) -> std::result::Result<BTreeSet<String>, ProjectModelError> {
-    let source = inventory
-        .iter()
-        .find(|source| source.package_index == Some(package_index) && source.rel_path == root_path)
-        .ok_or_else(|| {
-            ProjectModelError::incomplete(
-                Some(root_path),
-                "Cargo target crate root is missing from the admitted source inventory",
-            )
-        })?;
-    let syntax = syn::parse_file(&source.text).map_err(|_| {
-        ProjectModelError::incomplete(
+    if source.package_index != Some(package_index) || source.rel_path != root_path {
+        return Err(ProjectModelError::incomplete(
+            Some(root_path),
+            "Cargo target crate root is missing from the admitted source inventory",
+        ));
+    }
+    let facts = source
+        .syntax_facts
+        .get_or_insert_with(|| HirSyntaxFacts::parse_str(source_text));
+    let HirSyntaxFacts::Parsed { sysroot, .. } = facts else {
+        return Err(ProjectModelError::incomplete(
             Some(root_path),
             "Rust crate root attributes could not be safely inventoried",
-        )
-    })?;
+        ));
+    };
     let mut no_std = false;
     let mut no_core = false;
-    for attribute in &syntax.attrs {
-        apply_sysroot_crate_attribute(
-            &attribute.meta,
+    for attribute in &sysroot.crate_attrs {
+        apply_sysroot_crate_attr(
+            attribute,
             target_cfg,
             features,
             test,
@@ -1017,121 +1371,89 @@ fn crate_sysroot_dependencies(
     if !no_std {
         dependencies.insert("std".into());
     }
-    for item in &syntax.items {
-        let syn::Item::ExternCrate(extern_crate) = item else {
-            continue;
-        };
-        let name = extern_crate.ident.to_string();
-        if matches!(name.as_str(), "alloc" | "core" | "std")
-            && cfg_attributes_are_active(&extern_crate.attrs, target_cfg, features, test)
-                .map_err(|reason| ProjectModelError::unsupported(Some(root_path), reason))?
+    for extern_crate in &sysroot.sysroot_extern_crates {
+        if extern_crate_cfg_attrs_are_active(&extern_crate.cfg_checks, target_cfg, features, test)
+            .map_err(|reason| ProjectModelError::unsupported(Some(root_path), reason))?
         {
-            dependencies.insert(name);
+            dependencies.insert(extern_crate.name.clone());
         }
     }
     Ok(dependencies)
 }
 
-fn apply_sysroot_crate_attribute(
-    meta: &Meta,
+fn apply_sysroot_crate_attr(
+    attr: &SysrootCrateAttr,
     target_cfg: &TargetCfg,
     features: &BTreeSet<String>,
     test: bool,
     no_std: &mut bool,
     no_core: &mut bool,
 ) -> std::result::Result<(), String> {
-    if meta.path().is_ident("no_core") {
-        *no_core = true;
-        return Ok(());
-    }
-    if meta.path().is_ident("no_std") {
-        *no_std = true;
-        return Ok(());
-    }
-    let Meta::List(list) = meta else {
-        return Ok(());
-    };
-    if !list.path.is_ident("cfg_attr") {
-        return Ok(());
-    }
-    let nested = list
-        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        .map_err(|_| "crate-level cfg_attr predicate is malformed".to_owned())?;
-    if nested.len() < 2 {
-        return Err("crate-level cfg_attr requires a predicate and attribute".into());
-    }
-    if evaluate_cfg_meta(
-        nested.first().expect("length checked"),
-        target_cfg,
-        features,
-        test,
-    )? {
-        for nested_attribute in nested.iter().skip(1) {
-            apply_sysroot_crate_attribute(
-                nested_attribute,
-                target_cfg,
-                features,
-                test,
-                no_std,
-                no_core,
-            )?;
+    match attr {
+        SysrootCrateAttr::NoCore => {
+            *no_core = true;
+            Ok(())
+        }
+        SysrootCrateAttr::NoStd => {
+            *no_std = true;
+            Ok(())
+        }
+        SysrootCrateAttr::Invalid(reason) => Err(reason.clone()),
+        SysrootCrateAttr::CfgAttr { predicate, nested } => {
+            if evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
+                for nested_attribute in nested {
+                    apply_sysroot_crate_attr(
+                        nested_attribute,
+                        target_cfg,
+                        features,
+                        test,
+                        no_std,
+                        no_core,
+                    )?;
+                }
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
-fn cfg_attributes_are_active(
-    attributes: &[Attribute],
+fn extern_crate_cfg_attrs_are_active(
+    attrs: &[ExternCrateCfgAttr],
     target_cfg: &TargetCfg,
     features: &BTreeSet<String>,
     test: bool,
 ) -> std::result::Result<bool, String> {
-    for attribute in attributes {
-        if !cfg_meta_is_active(&attribute.meta, target_cfg, features, test)? {
+    for attr in attrs {
+        if !extern_crate_cfg_attr_is_active(attr, target_cfg, features, test)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn cfg_meta_is_active(
-    meta: &Meta,
+fn extern_crate_cfg_attr_is_active(
+    attr: &ExternCrateCfgAttr,
     target_cfg: &TargetCfg,
     features: &BTreeSet<String>,
     test: bool,
 ) -> std::result::Result<bool, String> {
-    let Meta::List(list) = meta else {
-        return Ok(true);
-    };
-    if list.path.is_ident("cfg") {
-        let predicate = list
-            .parse_args::<Meta>()
-            .map_err(|_| "extern crate cfg predicate is malformed".to_owned())?;
-        return evaluate_cfg_meta(&predicate, target_cfg, features, test);
-    }
-    if !list.path.is_ident("cfg_attr") {
-        return Ok(true);
-    }
-    let nested = list
-        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        .map_err(|_| "extern crate cfg_attr predicate is malformed".to_owned())?;
-    if nested.len() < 2 {
-        return Err("extern crate cfg_attr requires a predicate and attribute".into());
-    }
-    if !evaluate_cfg_meta(
-        nested.first().expect("length checked"),
-        target_cfg,
-        features,
-        test,
-    )? {
-        return Ok(true);
-    }
-    for nested_attribute in nested.iter().skip(1) {
-        if !cfg_meta_is_active(nested_attribute, target_cfg, features, test)? {
-            return Ok(false);
+    match attr {
+        ExternCrateCfgAttr::Cfg(predicate) => {
+            evaluate_cfg_predicate(predicate, target_cfg, features, test)
+        }
+        ExternCrateCfgAttr::Invalid(reason) => Err(reason.clone()),
+        ExternCrateCfgAttr::CfgAttr { predicate, nested } => {
+            if !evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
+                return Ok(true);
+            }
+            for nested_attribute in nested {
+                if !extern_crate_cfg_attr_is_active(nested_attribute, target_cfg, features, test)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
     }
-    Ok(true)
 }
 
 fn inert_proc_macro_cwd() -> Arc<AbsPathBuf> {
@@ -1143,15 +1465,27 @@ fn inert_proc_macro_cwd() -> Arc<AbsPathBuf> {
     Arc::new(AbsPathBuf::try_from(path).expect("fixed proc-macro sentinel path is absolute"))
 }
 
+#[cfg(test)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
 fn build_vfs(
-    inventory: &[InventorySource],
-    sysroot: Option<&AttestedSysroot>,
+    inventory: &mut [InventorySource],
+    sysroot: Option<AttestedSysroot>,
     package_count: usize,
     forbidden_roots: &BTreeSet<String>,
     excluded_packages: &BTreeSet<usize>,
 ) -> std::result::Result<BuiltVfs, ProjectModelError> {
     let mut admitted = BTreeMap::new();
-    for source in inventory {
+    for (inventory_index, source) in inventory.iter_mut().enumerate() {
         validate_inventory_path(&source.rel_path)?;
         let Some(package_index) = source.package_index else {
             continue;
@@ -1168,8 +1502,9 @@ fn build_vfs(
         if forbidden_roots.contains(&source.rel_path) {
             continue;
         }
+        let text = std::mem::take(&mut source.text);
         if admitted
-            .insert(source.rel_path.clone(), source.text.clone())
+            .insert(source.rel_path.clone(), (inventory_index, text))
             .is_some()
         {
             return Err(ProjectModelError::incomplete(
@@ -1179,11 +1514,12 @@ fn build_vfs(
         }
     }
     let mut file_set = FileSet::default();
-    let sysroot_file_count = sysroot.map_or(0, |sysroot| sysroot.files.len());
+    let sysroot_file_count = sysroot.as_ref().map_or(0, |sysroot| sysroot.files.len());
     let mut file_text = Vec::with_capacity(admitted.len() + sysroot_file_count);
     let mut snapshots = Vec::with_capacity(admitted.len() + sysroot_file_count);
+    let mut admitted_inventory_indices = Vec::with_capacity(admitted.len());
     let mut files_by_path = BTreeMap::new();
-    for (index, (path, text)) in admitted.into_iter().enumerate() {
+    for (index, (path, (inventory_index, text))) in admitted.into_iter().enumerate() {
         let raw = u32::try_from(index).map_err(|_| {
             ProjectModelError::incomplete(None, "source inventory contains too many files")
         })?;
@@ -1196,11 +1532,10 @@ fn build_vfs(
             file_id: raw,
             path: path.clone(),
             bytes: text.len(),
-            sha256: Sha256::digest(text.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            #[cfg(test)]
+            sha256: sha256_hex(text.as_bytes()),
         });
+        admitted_inventory_indices.push(inventory_index);
         files_by_path.insert(path, file_id);
         file_text.push((file_id, text));
     }
@@ -1210,7 +1545,7 @@ fn build_vfs(
         let offset = u32::try_from(snapshots.len()).map_err(|_| {
             ProjectModelError::incomplete(None, "source inventory contains too many files")
         })?;
-        for (index, source) in sysroot.files.iter().enumerate() {
+        for (index, source) in sysroot.files.into_iter().enumerate() {
             validate_inventory_path(&source.rel_path)?;
             let index = u32::try_from(index).map_err(|_| {
                 ProjectModelError::incomplete(None, "sysroot inventory contains too many files")
@@ -1227,10 +1562,8 @@ fn build_vfs(
                 file_id: raw,
                 path: format!("rust-sysroot/{}", source.rel_path),
                 bytes: source.text.len(),
-                sha256: Sha256::digest(source.text.as_bytes())
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect(),
+                #[cfg(test)]
+                sha256: sha256_hex(source.text.as_bytes()),
             });
             if sysroot_files_by_path
                 .insert(source.rel_path.clone(), file_id)
@@ -1241,7 +1574,7 @@ fn build_vfs(
                     "sysroot inventory contains a duplicate path",
                 ));
             }
-            file_text.push((file_id, source.text.clone()));
+            file_text.push((file_id, source.text));
         }
     }
     Ok((
@@ -1251,6 +1584,7 @@ fn build_vfs(
         snapshots,
         files_by_path,
         sysroot_files_by_path,
+        admitted_inventory_indices,
     ))
 }
 
@@ -1591,8 +1925,11 @@ fn requested_for_package(package: &Package, requested: &[String]) -> Vec<String>
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_inventory_cfg(
-    inventory: &[InventorySource],
+    inventory: &mut [InventorySource],
+    files_by_path: &BTreeMap<String, FileId>,
+    file_text: &[(FileId, String)],
     forbidden_roots: &BTreeSet<String>,
     excluded_packages: &BTreeSet<usize>,
     package_features: &[BTreeSet<String>],
@@ -1610,137 +1947,89 @@ fn validate_inventory_cfg(
         let Some(contexts) = test_contexts.get(&package_index) else {
             continue;
         };
-        let syntax = syn::parse_file(&source.text).map_err(|_| {
-            ProjectModelError::incomplete(
+        let facts = source.syntax_facts.get_or_insert_with(|| {
+            let text = files_by_path
+                .get(&source.rel_path)
+                .map(|file_id| file_text[file_id.index() as usize].1.as_str())
+                .unwrap_or(source.text.as_str());
+            HirSyntaxFacts::parse_str(text)
+        });
+        let HirSyntaxFacts::Parsed { cfg_items, .. } = facts else {
+            return Err(ProjectModelError::incomplete(
                 Some(&source.rel_path),
                 "Rust source cfg could not be safely inventoried",
-            )
-        })?;
+            ));
+        };
+        if cfg_items.is_empty() {
+            continue;
+        }
+        let features = &package_features[package_index];
         for test in contexts {
-            let mut validator = CfgAttributeValidator {
-                target_cfg,
-                features: &package_features[package_index],
-                test: *test,
-                error: None,
-            };
-            validator.visit_file(&syntax);
-            if let Some(reason) = validator.error {
-                return Err(ProjectModelError::unsupported(
-                    Some(&source.rel_path),
-                    reason,
-                ));
+            for item in cfg_items.iter() {
+                if let Err(reason) = validate_cfg_item(item, target_cfg, features, *test) {
+                    return Err(ProjectModelError::unsupported(
+                        Some(&source.rel_path),
+                        reason,
+                    ));
+                }
             }
         }
     }
     Ok(())
 }
 
-struct CfgAttributeValidator<'a> {
-    target_cfg: &'a TargetCfg,
-    features: &'a BTreeSet<String>,
+fn validate_cfg_item(
+    item: &CfgValidationItem,
+    target_cfg: &TargetCfg,
+    features: &BTreeSet<String>,
     test: bool,
-    error: Option<String>,
-}
-
-impl CfgAttributeValidator<'_> {
-    fn validate_attribute(&mut self, attribute: &Attribute) -> std::result::Result<(), String> {
-        if attribute.path().is_ident("cfg") {
-            let tokens = attribute
-                .meta
-                .require_list()
-                .map_err(|_| "source cfg attribute is malformed".to_owned())?
-                .tokens
-                .clone();
-            self.validate_cfg_tokens("cfg", tokens)?;
-        } else if attribute.path().is_ident("cfg_attr") {
-            let tokens = attribute
-                .meta
-                .require_list()
-                .map_err(|_| "source cfg_attr attribute is malformed".to_owned())?
-                .tokens
-                .clone();
-            self.validate_cfg_tokens("cfg_attr", tokens)?;
+) -> std::result::Result<(), String> {
+    match item {
+        CfgValidationItem::Cfg(predicate) => {
+            evaluate_cfg_predicate(predicate, target_cfg, features, test)?;
+            Ok(())
         }
-        Ok(())
-    }
-
-    fn validate_cfg_tokens(
-        &mut self,
-        name: &str,
-        tokens: TokenStream,
-    ) -> std::result::Result<(), String> {
-        if name == "cfg" {
-            let meta = syn::parse2::<Meta>(tokens)
-                .map_err(|_| "source cfg predicate is malformed".to_owned())?;
-            evaluate_cfg_meta(&meta, self.target_cfg, self.features, self.test)?;
-            return Ok(());
-        }
-        let nested =
-            syn::parse::Parser::parse2(Punctuated::<Meta, Token![,]>::parse_terminated, tokens)
-                .map_err(|_| "source cfg_attr predicate is malformed".to_owned())?;
-        if nested.len() < 2 {
-            return Err("source cfg_attr attribute requires a predicate and attribute".into());
-        }
-        let predicate = nested.first().expect("length checked");
-        if evaluate_cfg_meta(predicate, self.target_cfg, self.features, self.test)? {
-            for nested_attribute in nested.iter().skip(1) {
-                self.validate_nested_meta(nested_attribute)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_nested_meta(&mut self, meta: &Meta) -> std::result::Result<(), String> {
-        let Meta::List(list) = meta else {
-            return Ok(());
-        };
-        if list.path.is_ident("cfg") {
-            let predicate = list
-                .parse_args::<Meta>()
-                .map_err(|_| "nested source cfg attribute is malformed".to_owned())?;
-            evaluate_cfg_meta(&predicate, self.target_cfg, self.features, self.test)?;
-        } else if list.path.is_ident("cfg_attr") {
-            let nested = list
-                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                .map_err(|_| "nested source cfg_attr attribute is malformed".to_owned())?;
-            if nested.len() < 2 {
-                return Err(
-                    "nested source cfg_attr attribute requires a predicate and attribute".into(),
-                );
-            }
-            let predicate = nested.first().expect("length checked");
-            if evaluate_cfg_meta(predicate, self.target_cfg, self.features, self.test)? {
-                for nested_attribute in nested.iter().skip(1) {
-                    self.validate_nested_meta(nested_attribute)?;
+        CfgValidationItem::CfgAttr { predicate, nested } => {
+            if evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
+                for nested_item in nested {
+                    validate_cfg_item(nested_item, target_cfg, features, test)?;
                 }
             }
+            Ok(())
         }
-        Ok(())
+        CfgValidationItem::Invalid(reason) => Err(reason.clone()),
     }
 }
 
-impl syn::visit::Visit<'_> for CfgAttributeValidator<'_> {
-    fn visit_attribute(&mut self, attribute: &Attribute) {
-        if self.error.is_none()
-            && let Err(error) = self.validate_attribute(attribute)
-        {
-            self.error = Some(error);
+fn evaluate_cfg_predicate(
+    predicate: &CfgPredicate,
+    target_cfg: &TargetCfg,
+    features: &BTreeSet<String>,
+    test: bool,
+) -> std::result::Result<bool, String> {
+    match predicate {
+        CfgPredicate::Flag(key) => target_cfg.has_flag(key, test),
+        CfgPredicate::KeyValue { key, value } => target_cfg.has_value(key, value, features),
+        CfgPredicate::All(predicates) => {
+            for predicate in predicates {
+                if !evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
-        if self.error.is_none() {
-            syn::visit::visit_attribute(self, attribute);
+        CfgPredicate::Any(predicates) => {
+            for predicate in predicates {
+                if evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
-    }
-
-    fn visit_macro(&mut self, mac: &syn::Macro) {
-        if self.error.is_none()
-            && mac.path.is_ident("cfg")
-            && let Err(error) = self.validate_cfg_tokens("cfg", mac.tokens.clone())
-        {
-            self.error = Some(error);
-        }
-        if self.error.is_none() {
-            syn::visit::visit_macro(self, mac);
-        }
+        CfgPredicate::Not(predicate) => Ok(!evaluate_cfg_predicate(
+            predicate, target_cfg, features, test,
+        )?),
+        CfgPredicate::Invalid(reason) => Err(reason.clone()),
     }
 }
 
@@ -2125,6 +2414,7 @@ mod tests {
             rel_path: path.into(),
             package_index,
             text: text.into(),
+            syntax_facts: None,
         }
     }
 
@@ -3238,5 +3528,101 @@ mod tests {
         .unwrap();
         assert_eq!(duplicate.kind, ProjectModelErrorKind::Incomplete);
         assert!(duplicate.reason.contains("duplicate"));
+    }
+
+    #[test]
+    fn pre_extracted_syntax_facts_match_raw_parse_for_cfg_and_sysroot() {
+        let (packages, base_inventory) = fixture();
+        let with_facts = |inventory: &[InventorySource]| -> Vec<InventorySource> {
+            inventory
+                .iter()
+                .map(|source| {
+                    let mut cloned = source.clone();
+                    cloned.syntax_facts = Some(HirSyntaxFacts::parse_str(&cloned.text));
+                    cloned
+                })
+                .collect()
+        };
+        let profile = HirProjectProfile {
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            mode: HirProjectMode::Test,
+            requested_features: vec!["app/fancy".into()],
+        };
+        let neutral = tempfile::tempdir().unwrap();
+        let sysroot = attested_sysroot_fixture();
+
+        let from_raw = build_safe_project_model_with_sysroot(
+            &packages,
+            &base_inventory,
+            Some(&sysroot),
+            &profile,
+            neutral.path(),
+        )
+        .expect("raw model");
+        let from_facts = build_safe_project_model_with_sysroot(
+            &packages,
+            &with_facts(&base_inventory),
+            Some(&sysroot),
+            &profile,
+            neutral.path(),
+        )
+        .expect("pre-extracted model");
+        assert_eq!(from_raw.snapshot(), from_facts.snapshot());
+
+        // Pre-extracted facts must preserve `#![cfg_attr(unix, no_std)]` + `extern crate alloc`,
+        // inactive cfg short-circuiting, and fail-closed rejection of custom cfg / `no_core`.
+        let mut no_std_inv = base_inventory.clone();
+        no_std_inv
+            .iter_mut()
+            .find(|source| source.rel_path == "app/src/lib.rs")
+            .expect("app lib")
+            .text = "#![cfg_attr(unix, no_std)]\nextern crate alloc;\n#[cfg_attr(windows, cfg(custom_win_cfg))]\npub fn enabled() {}\n".into();
+        let no_std_model = build_safe_project_model_with_sysroot(
+            &packages,
+            &with_facts(&no_std_inv),
+            Some(&sysroot),
+            &HirProjectProfile {
+                target_triple: "x86_64-unknown-linux-gnu".into(),
+                mode: HirProjectMode::Check,
+                requested_features: Vec::new(),
+            },
+            neutral.path(),
+        )
+        .expect("pre-extracted no_std model");
+        let app_crate = no_std_model
+            .snapshot()
+            .crates
+            .iter()
+            .find(|krate| krate.target_name == "app_lib")
+            .expect("app_lib crate");
+        let sysroot_deps: Vec<_> = app_crate
+            .dependencies
+            .iter()
+            .filter(|dep| dep.crate_key.starts_with("rust-sysroot#"))
+            .map(|dep| dep.name.as_str())
+            .collect();
+        assert_eq!(sysroot_deps, ["alloc", "core"]);
+
+        let mut custom_cfg_inv = base_inventory;
+        custom_cfg_inv
+            .iter_mut()
+            .find(|source| source.rel_path == "app/src/lib.rs")
+            .expect("app lib")
+            .text
+            .push_str("const _: bool = cfg!(pre_extracted_custom);\n");
+        let err = build_safe_project_model(
+            &packages,
+            &with_facts(&custom_cfg_inv),
+            &HirProjectProfile {
+                target_triple: "x86_64-unknown-linux-gnu".into(),
+                mode: HirProjectMode::Check,
+                requested_features: Vec::new(),
+            },
+            neutral.path(),
+        )
+        .err()
+        .expect("custom cfg! must fail closed with pre-extracted facts");
+        assert_eq!(err.kind, ProjectModelErrorKind::UnsupportedInput);
+        assert!(err.reason.contains("pre_extracted_custom"));
     }
 }

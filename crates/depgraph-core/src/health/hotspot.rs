@@ -3,10 +3,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use depgraph_store::{GraphSnapshot, NodeRecord};
 use serde_json::json;
 
-use super::contract::BASIS_POINTS_MAX;
+use super::contract::{
+    BASIS_POINTS_MAX, Confidence, HEALTH_ANALYZER_VERSION, apply_confidence_guards, finding_id,
+};
 use super::{
     BlockerKind, FindingBlocker, FindingIdentity, FindingKind, HealthFinding, Remediation,
-    SourceLocation, finish_finding, rank_normalize_basis_points,
+    SourceLocation, rank_normalize_basis_points,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,6 +198,31 @@ pub fn score_hotspots_cancellable(
     availability: HotspotLayerAvailability,
     maximum_subjects: usize,
     maximum_work: usize,
+    is_cancelled: impl FnMut() -> bool,
+) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
+    score_hotspots_filtered_cancellable(
+        snapshot,
+        weights,
+        churn,
+        runtime,
+        availability,
+        maximum_subjects,
+        maximum_work,
+        |_, _| true,
+        is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_hotspots_filtered_cancellable(
+    snapshot: &GraphSnapshot,
+    weights: HotspotWeights,
+    churn: &BTreeMap<String, u64>,
+    runtime: &BTreeMap<String, u64>,
+    availability: HotspotLayerAvailability,
+    maximum_subjects: usize,
+    maximum_work: usize,
+    mut keep_subject: impl FnMut(&str, Option<&str>) -> bool,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
     weights
@@ -287,23 +314,34 @@ pub fn score_hotspots_cancellable(
             .cmp(&left.1.total)
             .then_with(|| left.0.id.cmp(&right.0.id))
     });
-    let mut findings = Vec::with_capacity(scored.len());
+    let mut blockers_template = Vec::new();
+    if !availability.churn {
+        blockers_template.push(FindingBlocker {
+            kind: BlockerKind::ChurnUnavailable,
+            detail: "git churn was not available; layer contributed 0".to_owned(),
+        });
+    }
+    if !availability.runtime {
+        blockers_template.push(FindingBlocker {
+            kind: BlockerKind::RuntimeNotObserved,
+            detail: "runtime observation was not available; layer contributed 0".to_owned(),
+        });
+    }
+    let confidence =
+        apply_confidence_guards(false, false, &blockers_template).min(Confidence::Probable);
+    let weights_value = json!(weights.as_map());
+    let remediation_template = Remediation {
+        kind: "use-health-hotspots".to_owned(),
+        detail: "inspect layer evidence before treating rank as a deletion signal".to_owned(),
+    };
+    let mut findings = Vec::new();
     for (node, scores, raw) in scored {
         work.step(&mut is_cancelled)?;
-        let mut blockers = Vec::new();
-        if !availability.churn {
-            blockers.push(FindingBlocker {
-                kind: BlockerKind::ChurnUnavailable,
-                detail: "git churn was not available; layer contributed 0".to_owned(),
-            });
+        let path = node_path(node);
+        if !keep_subject(node.kind.as_str(), path.as_deref()) {
+            continue;
         }
-        if !availability.runtime {
-            blockers.push(FindingBlocker {
-                kind: BlockerKind::RuntimeNotObserved,
-                detail: "runtime observation was not available; layer contributed 0".to_owned(),
-            });
-        }
-        let location = node_path(node).map(|path| SourceLocation {
+        let location = path.map(|path| SourceLocation {
             path,
             start_line: super::unused::span_position(node, "start_line"),
             start_column: super::unused::span_position(node, "start_column"),
@@ -343,19 +381,25 @@ pub fn score_hotspots_cancellable(
             },
             total: scores.total,
         };
-        let mut finding = finish_finding(
-            FindingIdentity {
-                kind: FindingKind::Hotspot,
-                subject_id: node.id.clone(),
-                profile_scope: None,
-                witness_key: json!({
-                    "subject_id": node.id,
-                    "weights": weights.as_map()
-                }),
-            },
-            node.kind.clone(),
+        let identity = FindingIdentity {
+            kind: FindingKind::Hotspot,
+            subject_id: node.id.clone(),
+            profile_scope: None,
+            witness_key: json!({
+                "subject_id": node.id,
+                "weights": weights_value,
+            }),
+        };
+        let mut finding = HealthFinding {
+            id: finding_id(&identity),
+            kind: FindingKind::Hotspot,
+            severity: FindingKind::Hotspot.default_severity(),
+            confidence,
+            subject_id: identity.subject_id,
+            subject_kind: node.kind.clone(),
             location,
-            format!(
+            profile_scope: None,
+            reason: format!(
                 "hotspot score {}; normalized-bp fan-in={} fan-out={} reverse-impact={} git-churn={} runtime={}; raw fan-in={} fan-out={} reverse-impact={} git-churn={} runtime={}",
                 scores.total,
                 scores.fan_in,
@@ -369,18 +413,14 @@ pub fn score_hotspots_cancellable(
                 raw[3],
                 raw[4],
             ),
-            blockers,
-            Vec::new(),
-            vec![Remediation {
-                kind: "use-health-hotspots".to_owned(),
-                detail: "inspect layer evidence before treating rank as a deletion signal"
-                    .to_owned(),
-            }],
-            Vec::new(),
-            false,
-            false,
-        );
-        finding.hotspot_scores = Some(hotspot_scores);
+            hotspot_scores: Some(hotspot_scores),
+            blockers: blockers_template.clone(),
+            evidence: Vec::new(),
+            remediations: vec![remediation_template.clone()],
+            suppressions: Vec::new(),
+            analyzer_version: HEALTH_ANALYZER_VERSION.to_owned(),
+            fingerprint: String::new(),
+        };
         finding.fingerprint = super::finding_fingerprint(&finding);
         findings.push(finding);
     }

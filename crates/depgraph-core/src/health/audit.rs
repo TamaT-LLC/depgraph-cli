@@ -388,21 +388,26 @@ fn canonical_cycle_rotation_bounded(
     if cycle.is_empty() {
         return Ok(Vec::new());
     }
-    let mut best = Vec::with_capacity(cycle.len());
-    for node_id in cycle {
+    let len = cycle.len();
+    let mut best_start = 0_usize;
+    for start in 1..len {
         budget.step(is_cancelled)?;
-        best.push(node_id.clone());
-    }
-    for start in 1..cycle.len() {
-        budget.step(is_cancelled)?;
-        let mut candidate = Vec::with_capacity(cycle.len());
-        for offset in 0..cycle.len() {
+        for offset in 0..len {
             budget.step(is_cancelled)?;
-            candidate.push(cycle[(start + offset) % cycle.len()].clone());
+            match cycle[(start + offset) % len].cmp(&cycle[(best_start + offset) % len]) {
+                std::cmp::Ordering::Less => {
+                    best_start = start;
+                    break;
+                }
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Equal => {}
+            }
         }
-        if candidate < best {
-            best = candidate;
-        }
+    }
+    let mut best = Vec::with_capacity(len);
+    for offset in 0..len {
+        budget.step(is_cancelled)?;
+        best.push(cycle[(best_start + offset) % len].clone());
     }
     Ok(best)
 }

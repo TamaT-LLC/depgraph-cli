@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use depgraph_protocol::{
     Condition, EvidenceKind, Phase, Precision, ProtocolEvent, ResolutionStatus, ValidatedProtocol,
@@ -2388,13 +2388,23 @@ pub(crate) fn validate_web_definition_graph(
         .values()
         .map(|(package_id, _)| package_id.as_str())
         .collect::<BTreeSet<_>>();
-    let semantic_dependency_edges = protocol
-        .edges
-        .values()
-        .filter(|edge| {
-            edge.phase == Phase::Semantic && is_web_semantic_dependency_edge_kind(&edge.kind)
-        })
-        .collect::<Vec<_>>();
+    let mut semantic_dependency_edges = Vec::new();
+    let mut semantic_dependency_edges_by_site =
+        HashMap::<&str, Vec<&depgraph_protocol::GraphEdge>>::new();
+    for edge in protocol.edges.values().filter(|edge| {
+        edge.phase == Phase::Semantic && is_web_semantic_dependency_edge_kind(&edge.kind)
+    }) {
+        semantic_dependency_edges.push(edge);
+        if let Some(site_id) = edge.site_id.as_deref() {
+            semantic_dependency_edges_by_site
+                .entry(site_id)
+                .or_default()
+                .push(edge);
+        }
+    }
+    let mut logical_profile_ids = HashMap::<&str, String>::new();
+    let mut unknown_target_ids = HashMap::<String, String>::new();
+    let mut external_target_checks = HashMap::<&str, bool>::new();
     let mut semantic_sites_by_profile = std::collections::BTreeMap::<&str, usize>::new();
     let mut semantic_call_sites_by_profile = std::collections::BTreeMap::<&str, usize>::new();
     for site in protocol.sites.values().filter(|site| {
@@ -2420,13 +2430,24 @@ pub(crate) fn validate_web_definition_graph(
             ));
         }
         let logical_profile_id =
-            depgraph_protocol::semantic_identity_profile_id(&site.profile_id, &protocol.profiles)
-                .map_err(|error| {
-                format!(
-                    "Web semantic dependency site {} has an invalid profile identity: {error}",
-                    site.id
+            if let Some(cached) = logical_profile_ids.get(site.profile_id.as_str()) {
+                cached.as_str()
+            } else {
+                let computed = depgraph_protocol::semantic_identity_profile_id(
+                    &site.profile_id,
+                    &protocol.profiles,
                 )
-            })?;
+                .map_err(|error| {
+                    format!(
+                        "Web semantic dependency site {} has an invalid profile identity: {error}",
+                        site.id
+                    )
+                })?;
+                logical_profile_ids
+                    .entry(site.profile_id.as_str())
+                    .or_insert(computed)
+                    .as_str()
+            };
         let expected_edge_kind = web_semantic_edge_kind_for_site(&site.kind, site.resolution_status).ok_or_else(|| {
             format!(
                 "Web cumulative semantic profile emitted forbidden semantic dependency site kind {:?}",
@@ -2950,56 +2971,65 @@ pub(crate) fn validate_web_definition_graph(
                     }
                 }
                 ResolutionStatus::External => {
-                    let canonical_identity = target
-                        .properties
-                        .get("canonical_identity")
-                        .and_then(Value::as_object);
-                    let canonical_identity_is_valid = canonical_identity.is_some_and(|identity| {
-                        web_json_object_has_exact_fields(
-                            identity,
-                            &["language", "compiler_version", "locator"],
-                        ) && identity.get("language").and_then(Value::as_str) == Some("typescript")
-                            && identity.get("compiler_version").and_then(Value::as_str)
-                                == Some(TYPESCRIPT_COMPILER_VERSION)
-                            && identity.get("locator").and_then(Value::as_str).is_some_and(
-                                |locator| {
-                                    !locator.is_empty()
-                                        && locator.encode_utf16().count()
-                                            <= TYPESCRIPT_MAX_TYPE_DESCRIPTOR_CHARS
-                                },
-                            )
-                    });
-                    let expected_external_id = canonical_identity.map(|identity| {
-                        depgraph_protocol::stable_id_from_value(
-                            "external",
-                            &Value::Object(identity.clone()),
-                        )
-                    });
-                    let external_locator = canonical_identity
-                        .and_then(|identity| identity.get("locator"))
-                        .and_then(Value::as_str);
-                    let expected_locator = external_locator.map(|locator| {
-                        format!(
-                            "external://typescript/{}",
-                            javascript_encode_uri_component(locator)
-                        )
-                    });
-                    if target.kind != "external_system"
-                        || target.properties.get("workspace").and_then(Value::as_bool) == Some(true)
-                        || target.properties.get("external").and_then(Value::as_bool) != Some(true)
-                        || target.properties.get("language").and_then(Value::as_str)
-                            != Some("typescript")
+                    let target_shape_ok = *external_target_checks
+                        .entry(target.id.as_str())
+                        .or_insert_with(|| {
+                            let canonical_identity = target
+                                .properties
+                                .get("canonical_identity")
+                                .and_then(Value::as_object);
+                            let canonical_identity_is_valid =
+                                canonical_identity.is_some_and(|identity| {
+                                    web_json_object_has_exact_fields(
+                                        identity,
+                                        &["language", "compiler_version", "locator"],
+                                    ) && identity.get("language").and_then(Value::as_str)
+                                        == Some("typescript")
+                                        && identity.get("compiler_version").and_then(Value::as_str)
+                                            == Some(TYPESCRIPT_COMPILER_VERSION)
+                                        && identity
+                                            .get("locator")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|locator| {
+                                                !locator.is_empty()
+                                                    && locator.encode_utf16().count()
+                                                        <= TYPESCRIPT_MAX_TYPE_DESCRIPTOR_CHARS
+                                            })
+                                });
+                            if !canonical_identity_is_valid {
+                                return false;
+                            }
+                            let identity = canonical_identity.expect("validated above");
+                            let expected_external_id = depgraph_protocol::stable_id_from_value(
+                                "external",
+                                &Value::Object(identity.clone()),
+                            );
+                            let external_locator = identity.get("locator").and_then(Value::as_str);
+                            let expected_locator = external_locator.map(|locator| {
+                                format!(
+                                    "external://typescript/{}",
+                                    javascript_encode_uri_component(locator)
+                                )
+                            });
+                            target.kind == "external_system"
+                                && target.properties.get("workspace").and_then(Value::as_bool)
+                                    != Some(true)
+                                && target.properties.get("external").and_then(Value::as_bool)
+                                    == Some(true)
+                                && target.properties.get("language").and_then(Value::as_str)
+                                    == Some("typescript")
+                                && target
+                                    .properties
+                                    .get("compiler_version")
+                                    .and_then(Value::as_str)
+                                    == Some(TYPESCRIPT_COMPILER_VERSION)
+                                && expected_external_id == target.id
+                                && expected_locator.as_deref() == Some(target.locator.as_str())
+                                && external_locator == target.display_name.as_deref()
+                        });
+                    if !target_shape_ok
                         || target.properties.get("profile_id").and_then(Value::as_str)
                             != Some(site.profile_id.as_str())
-                        || target
-                            .properties
-                            .get("compiler_version")
-                            .and_then(Value::as_str)
-                            != Some(TYPESCRIPT_COMPILER_VERSION)
-                        || !canonical_identity_is_valid
-                        || expected_external_id.as_deref() != Some(target.id.as_str())
-                        || expected_locator.as_deref() != Some(target.locator.as_str())
-                        || external_locator != target.display_name.as_deref()
                     {
                         return Err(format!(
                             "Web semantic external site {} must target its canonical profile-scoped TypeScript external_system sentinel",
@@ -3014,17 +3044,21 @@ pub(crate) fn validate_web_definition_graph(
                             site.id
                         )
                     })?;
-                    let expected_unknown_id = depgraph_protocol::stable_id_from_value(
-                        "unknown",
-                        &serde_json::json!({
-                            "repository": repository_identity,
-                            "profile": logical_profile_id,
-                            "language": "web",
-                            "identity": "unresolved_dependency_target",
-                        }),
-                    );
+                    let expected_unknown_id = unknown_target_ids
+                        .entry(logical_profile_id.to_owned())
+                        .or_insert_with(|| {
+                            depgraph_protocol::stable_id_from_value(
+                                "unknown",
+                                &serde_json::json!({
+                                    "repository": repository_identity,
+                                    "profile": logical_profile_id,
+                                    "language": "web",
+                                    "identity": "unresolved_dependency_target",
+                                }),
+                            )
+                        });
                     if target.kind != "unknown_target"
-                        || target.id != expected_unknown_id
+                        || target.id != *expected_unknown_id
                         || target.locator != "unknown://web/unresolved-dependency"
                         || target.display_name.as_deref() != Some("Unresolved web dependency")
                         || target.properties.len() != 2
@@ -3068,11 +3102,10 @@ pub(crate) fn validate_web_definition_graph(
             ));
         }
 
-        let linked_edges = semantic_dependency_edges
-            .iter()
-            .copied()
-            .filter(|edge| edge.site_id.as_deref() == Some(site.id.as_str()))
-            .collect::<Vec<_>>();
+        let linked_edges: &[&depgraph_protocol::GraphEdge] = semantic_dependency_edges_by_site
+            .get(site.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if linked_edges.len() != site.target_ids.len() {
             return Err(format!(
                 "Web semantic dependency site {} has {} targets but {} semantic dependency edges",
@@ -3106,7 +3139,7 @@ pub(crate) fn validate_web_definition_graph(
                 ));
             }
         }
-        for edge in linked_edges {
+        for &edge in linked_edges {
             if edge.kind != expected_edge_kind
                 || edge.source != site.source
                 || edge.profile_id != site.profile_id

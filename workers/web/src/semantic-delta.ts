@@ -1,6 +1,6 @@
 import path from "node:path";
 import { stableId } from "./ids";
-import { objectValue, stringValue } from "./semantic-validation-utils";
+import { mergeConsistentRecord, objectValue, stringValue } from "./semantic-validation-utils";
 import { compareUtf8, type GraphEdge, type GraphNode, type JsonValue } from "./types";
 
 const DEFINITION_RELATIONS = new Set(["declares", "extends", "implements", "instantiates"]);
@@ -199,17 +199,13 @@ export function mergeTypeScriptDefinitionDelta(
       }
       deltaResolvers.set(resolver, node.id);
     }
-    const existing = nodes.get(node.id);
-    if (existing && JSON.stringify(existing) !== JSON.stringify(node)) throw new Error(`semantic delta conflicts with node ${node.id}`);
-    nodes.set(node.id, existing ?? node);
+    mergeConsistentRecord(nodes, node, `semantic delta conflicts with node ${node.id}`);
   }
   const deltaEdgeIds = new Set<string>();
   for (const edge of [...delta.edges].sort((left, right) => compareUtf8(left.id, right.id))) {
     if (deltaEdgeIds.has(edge.id)) throw new Error(`definition delta repeats edge ${edge.id}`);
     deltaEdgeIds.add(edge.id);
-    const existing = edges.get(edge.id);
-    if (existing && JSON.stringify(existing) !== JSON.stringify(edge)) throw new Error(`semantic delta conflicts with edge ${edge.id}`);
-    edges.set(edge.id, existing ?? edge);
+    mergeConsistentRecord(edges, edge, `semantic delta conflicts with edge ${edge.id}`);
   }
   for (const edge of delta.edges) validateSemanticEdge(edge, nodes, options);
 

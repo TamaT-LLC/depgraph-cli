@@ -127,6 +127,8 @@ export interface TypeScriptAnalysisOptions {
   astSelectionTruncated?: boolean;
   /** Syntax units defer semantic graph extraction to their semantic stage. */
   stage?: "syntax" | "semantic";
+  /** Caller validates the refined dependency delta once after module refinement. */
+  deferDependencyValidation?: boolean;
 }
 
 /**
@@ -301,35 +303,52 @@ export interface TypeScriptLifecycleTestResult {
  * compiler. Release scans reach this point after the core has verified the
  * component's whole-tree digest; source scans use the build-produced copy.
  */
+async function loadStandardLibraryEntry(
+  root: string,
+  rootKey: string,
+  name: string,
+): Promise<{ resolved: string; size: number; text: string }> {
+  const candidate = path.join(root, name);
+  const resolved = await realpath(candidate);
+  if (pathKey(path.dirname(resolved)) !== rootKey) {
+    throw new Error(`bundled TypeScript standard library escaped its component root: ${candidate}`);
+  }
+  const metadata = await stat(resolved);
+  if (!metadata.isFile()) throw new Error(`bundled TypeScript standard library entry is not a file: ${candidate}`);
+  const text = await readFile(resolved, "utf8");
+  return { resolved, size: metadata.size, text };
+}
+
 async function loadBundledStandardLibrary(
   compiler: string,
   standardLibraryRoot = path.dirname(compiler),
 ): Promise<BundledStandardLibrary> {
   const root = await realpath(standardLibraryRoot);
+  const rootKey = pathKey(root);
   const entries = (await readdir(root, { withFileTypes: true }))
     .filter((entry) => /^lib(?:\.[a-z0-9_-]+)*\.d\.ts$/iu.test(entry.name))
     .sort((left, right) => compareUtf8(left.name, right.name));
   if (entries.length === 0) {
     throw new Error(`bundled TypeScript ${TYPESCRIPT_COMPILER_VERSION} standard library is missing beside ${compiler}`);
   }
-  const files = new Map<string, string>();
-  let totalBytes = 0;
   for (const entry of entries) {
     if (!entry.isFile() || entry.isSymbolicLink()) {
       throw new Error(`bundled TypeScript standard library entry is not a regular file: ${path.join(root, entry.name)}`);
     }
-    const candidate = path.join(root, entry.name);
-    const resolved = await realpath(candidate);
-    if (pathKey(path.dirname(resolved)) !== pathKey(root)) {
-      throw new Error(`bundled TypeScript standard library escaped its component root: ${candidate}`);
+  }
+  const files = new Map<string, string>();
+  let totalBytes = 0;
+  const batchSize = 32;
+  for (let offset = 0; offset < entries.length; offset += batchSize) {
+    const batch = entries.slice(offset, offset + batchSize);
+    const loaded = await Promise.all(batch.map((entry) => loadStandardLibraryEntry(root, rootKey, entry.name)));
+    for (const item of loaded) {
+      totalBytes += item.size;
+      if (totalBytes > MAX_STANDARD_LIBRARY_BYTES) {
+        throw new Error(`bundled TypeScript standard library exceeds ${MAX_STANDARD_LIBRARY_BYTES} bytes`);
+      }
+      files.set(item.resolved, item.text);
     }
-    const metadata = await stat(resolved);
-    if (!metadata.isFile()) throw new Error(`bundled TypeScript standard library entry is not a file: ${candidate}`);
-    totalBytes += metadata.size;
-    if (totalBytes > MAX_STANDARD_LIBRARY_BYTES) {
-      throw new Error(`bundled TypeScript standard library exceeds ${MAX_STANDARD_LIBRARY_BYTES} bytes`);
-    }
-    files.set(resolved, await readFile(resolved, "utf8"));
   }
   for (const required of ["lib.esnext.full.d.ts", "lib.es5.d.ts"]) {
     if (![...files.keys()].some((file) => path.basename(file) === required)) {
@@ -366,17 +385,19 @@ function virtualFileSystem(files: ReadonlyMap<string, string>): FileSystem {
     addDirectory(directories, directory);
     directories.get(pathKey(directory))!.files.add(path.basename(absolute));
   }
+  const sortedEntries = new Map<string, FileSystemEntries>();
+  for (const [key, entry] of directories) {
+    sortedEntries.set(key, {
+      files: [...entry.files].sort(),
+      directories: [...entry.directories].sort(),
+    });
+  }
+  const emptyEntries: FileSystemEntries = { files: [], directories: [] };
   return {
     readFile: (fileName): string | null => content.get(pathKey(fileName)) ?? null,
     fileExists: (fileName): boolean => content.has(pathKey(fileName)),
     directoryExists: (directoryName): boolean => directories.has(pathKey(directoryName)),
-    getAccessibleEntries: (directoryName): FileSystemEntries => {
-      const entry = directories.get(pathKey(directoryName));
-      return {
-        files: entry ? [...entry.files].sort() : [],
-        directories: entry ? [...entry.directories].sort() : [],
-      };
-    },
+    getAccessibleEntries: (directoryName): FileSystemEntries => sortedEntries.get(pathKey(directoryName)) ?? emptyEntries,
     // Returning a value for every request prevents fallback to the native
     // filesystem while retaining the compiler's normal lexical path rules.
     realpath: (fileName): string => path.normalize(path.resolve(fileName)),
@@ -486,14 +507,24 @@ function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRan
     });
   };
   visit(sourceFile);
-  return ranges
-    .filter((range) => range.endOffset > range.startOffset)
-    .filter((range, index, all) => all.findIndex((candidate) => (
-      candidate.startOffset === range.startOffset
-      && candidate.endOffset === range.endOffset
-      && candidate.syntax === range.syntax
-    )) === index)
-    .sort((left, right) => left.startOffset - right.startOffset || left.endOffset - right.endOffset || compareUtf8(left.syntax, right.syntax));
+  return deduplicateTypeOnlyRanges(ranges);
+}
+
+function compareTypeOnlyRanges(left: TypeOnlyDependencyRange, right: TypeOnlyDependencyRange): number {
+  return left.startOffset - right.startOffset || left.endOffset - right.endOffset || compareUtf8(left.syntax, right.syntax);
+}
+
+function deduplicateTypeOnlyRanges(ranges: readonly TypeOnlyDependencyRange[]): TypeOnlyDependencyRange[] {
+  const seen = new Set<string>();
+  const unique: TypeOnlyDependencyRange[] = [];
+  for (const range of ranges) {
+    if (range.endOffset <= range.startOffset) continue;
+    const key = `${range.startOffset}:${range.endOffset}:${range.syntax}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(range);
+  }
+  return unique.sort(compareTypeOnlyRanges);
 }
 
 function compilerProcess(api: API): ChildProcess | undefined {
@@ -880,6 +911,7 @@ async function analyzeTypeScriptProjectInner(
           typeCheckerQueries: 0,
         };
       }
+      const pendingAstEntries: Array<{ virtualPath: string; relativePath: string }> = [];
       for (const virtualPath of virtualToRelative.keys()) {
         const relativePath = virtualToRelative.get(virtualPath)!;
         if (!actualRoots.has(virtualPath)) throw new Error(`TypeScript native project analysis omitted ${relativePath}`);
@@ -888,33 +920,42 @@ async function analyzeTypeScriptProjectInner(
         // node-count guard necessarily runs after getSourceFile because the
         // async compiler API transfers each syntax tree as one remote object.
         if (definitionSourceLimitExceeded) continue;
-        const sourceFile = await project.program.getSourceFile(virtualPath);
-        if (sourceFile === undefined) throw new Error(`TypeScript native project analysis could not read AST for ${relativePath}`);
-        const inventorySource = sources.get(relativePath);
-        const sourceMismatches = [
-          ...(inventorySource === undefined ? ["missing-inventory"] : []),
-          ...(pathKey(String(sourceFile.path)).toLowerCase() !== virtualPath.toLowerCase() ? ["path"] : []),
-          ...(pathKey(sourceFile.fileName) !== virtualPath ? ["fileName"] : []),
-          ...(sourceFile.text !== inventorySource ? ["text"] : []),
-        ];
-        if (sourceMismatches.length > 0) {
-          throw new Error(`TypeScript native project analysis returned an AST that disagrees with the confined inventory (${sourceMismatches.join(",")}) for ${relativePath}`);
-        }
-        sourceFiles.set(relativePath, sourceFile);
-        if (options.frameworkConfigPaths?.has(relativePath)) result.frameworkConfigSourceFiles.set(relativePath, sourceFile);
-        if (options.sourcePaths === undefined || options.sourcePaths.has(relativePath)) {
-          result.semanticSourceFiles.set(relativePath, sourceFile);
-        }
-        result.importTypeModuleSpans.set(relativePath, []);
-        result.nonLiteralModuleSpans.set(relativePath, []);
-        result.moduleCallSpans.set(relativePath, []);
-        result.typeUseSpans.set(relativePath, []);
-        result.callSpans.set(relativePath, []);
-        // The definition slice needs every inventory AST. Import-type ranges
-        // remain an independent lexical refinement and can avoid traversing a
-        // second time when the source has no possible import token.
-        if ((sources.get(relativePath) ?? "").includes("import")) {
-          result.typeOnlyDependencyRanges.set(relativePath, typeOnlyDependencyRanges(sourceFile));
+        pendingAstEntries.push({ virtualPath, relativePath });
+      }
+      const astBatchSize = 64;
+      for (let offset = 0; offset < pendingAstEntries.length; offset += astBatchSize) {
+        const batch = pendingAstEntries.slice(offset, offset + astBatchSize);
+        const fetched = await Promise.all(batch.map((entry) => project.program.getSourceFile(entry.virtualPath)));
+        for (let index = 0; index < batch.length; index += 1) {
+          const { virtualPath, relativePath } = batch[index]!;
+          const sourceFile = fetched[index];
+          if (sourceFile === undefined) throw new Error(`TypeScript native project analysis could not read AST for ${relativePath}`);
+          const inventorySource = sources.get(relativePath);
+          const sourceMismatches = [
+            ...(inventorySource === undefined ? ["missing-inventory"] : []),
+            ...(pathKey(String(sourceFile.path)).toLowerCase() !== virtualPath.toLowerCase() ? ["path"] : []),
+            ...(pathKey(sourceFile.fileName) !== virtualPath ? ["fileName"] : []),
+            ...(sourceFile.text !== inventorySource ? ["text"] : []),
+          ];
+          if (sourceMismatches.length > 0) {
+            throw new Error(`TypeScript native project analysis returned an AST that disagrees with the confined inventory (${sourceMismatches.join(",")}) for ${relativePath}`);
+          }
+          sourceFiles.set(relativePath, sourceFile);
+          if (options.frameworkConfigPaths?.has(relativePath)) result.frameworkConfigSourceFiles.set(relativePath, sourceFile);
+          if (options.sourcePaths === undefined || options.sourcePaths.has(relativePath)) {
+            result.semanticSourceFiles.set(relativePath, sourceFile);
+          }
+          result.importTypeModuleSpans.set(relativePath, []);
+          result.nonLiteralModuleSpans.set(relativePath, []);
+          result.moduleCallSpans.set(relativePath, []);
+          result.typeUseSpans.set(relativePath, []);
+          result.callSpans.set(relativePath, []);
+          // The definition slice needs every inventory AST. Import-type ranges
+          // remain an independent lexical refinement and can avoid traversing a
+          // second time when the source has no possible import token.
+          if ((sources.get(relativePath) ?? "").includes("import")) {
+            result.typeOnlyDependencyRanges.set(relativePath, typeOnlyDependencyRanges(sourceFile));
+          }
         }
       }
       const internalRootKey = pathKey(internalRoot);
@@ -935,6 +976,10 @@ async function analyzeTypeScriptProjectInner(
       if (!loadedStandardLibraryFiles.some((file) => path.basename(file) === "lib.esnext.full.d.ts")) {
         throw new Error(`TypeScript native project analysis did not load bundled lib.esnext.full.d.ts from ${standardLibrary.root}`);
       }
+      let retainedSourceBytes = 0;
+      for (const relativePath of sourceFiles.keys()) {
+        retainedSourceBytes += Buffer.byteLength(sources.get(relativePath)!, "utf8");
+      }
       progress.complete("typescript_ast_transfer", {
         program_files: programFiles.length,
         context_source_files: sources.size,
@@ -942,21 +987,12 @@ async function analyzeTypeScriptProjectInner(
         requested_source_files: requestedAstPaths.size,
         requested_source_bytes: requestedAstBytes,
         source_files: sourceFiles.size,
-        source_bytes: [...sourceFiles.keys()].reduce(
-          (total, relativePath) => total + Buffer.byteLength(sources.get(relativePath)!, "utf8"),
-          0,
-        ),
+        source_bytes: retainedSourceBytes,
         ast_retained_source_files: sourceFiles.size,
-        ast_retained_source_bytes: [...sourceFiles.keys()].reduce(
-          (total, relativePath) => total + Buffer.byteLength(sources.get(relativePath)!, "utf8"),
-          0,
-        ),
+        ast_retained_source_bytes: retainedSourceBytes,
       });
       result.astRetainedSourceFiles = sourceFiles.size;
-      result.astRetainedSourceBytes = [...sourceFiles.keys()].reduce(
-        (total, relativePath) => total + Buffer.byteLength(sources.get(relativePath)!, "utf8"),
-        0,
-      );
+      result.astRetainedSourceBytes = retainedSourceBytes;
       progress.start("typescript_syntax_diagnostics", { source_files: sources.size });
       const syntacticallyInvalidPaths = new Set<string>();
       for (const diagnostic of await project.program.getSyntacticDiagnostics()) {
@@ -1007,6 +1043,7 @@ async function analyzeTypeScriptProjectInner(
         result.definitionGraph = await extractTypeScriptRawDefinitionDelta(
           project.checker,
           definitionSources,
+          { verifyCorrelation: false },
         );
         const definitionSourcePaths = new Set(definitionSources.map((source) => source.relativePath));
         if ([...syntacticallyInvalidPaths].some((relativePath) => !definitionSourcePaths.has(relativePath))) {
@@ -1041,7 +1078,12 @@ async function analyzeTypeScriptProjectInner(
             result.definitionGraph,
             result.definitionGraph.typeCheckerQueries,
             result,
-            { ...options, externalDeclarationTargets },
+            {
+              ...options,
+              externalDeclarationTargets,
+              verifyCorrelation: false,
+              ...(options.deferDependencyValidation === undefined ? {} : { deferValidation: options.deferDependencyValidation }),
+            },
           );
           progress.complete("typescript_dependency_graph", {
             dependency_sites: result.dependencyGraph.sites.length,
@@ -1063,11 +1105,14 @@ async function analyzeTypeScriptProjectInner(
         + result.dependencyGraph.typeCheckerQueries
         + dependencyValidationQueryBudget.value;
       progress.start("typescript_semantic_diagnostics", { source_files: sources.size });
-      const diagnostics = (options.stage === "syntax" ? [] : [
-        ...await project.program.getProgramDiagnostics(),
-        ...await project.program.getGlobalDiagnostics(),
-        ...await project.program.getSemanticDiagnostics(),
-      ]).map((diagnostic) => semanticDiagnostic(
+      const rawDiagnostics = options.stage === "syntax"
+        ? []
+        : (await Promise.all([
+          project.program.getProgramDiagnostics(),
+          project.program.getGlobalDiagnostics(),
+          project.program.getSemanticDiagnostics(),
+        ])).flat();
+      const diagnostics = rawDiagnostics.map((diagnostic) => semanticDiagnostic(
         diagnostic,
         sources,
         virtualToRelative,

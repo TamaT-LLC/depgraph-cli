@@ -10,17 +10,19 @@
 //! the crate's test module call across the module boundary are
 //! `pub(crate)`.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     LEGACY_RUNTIME_IMPORT_OWNER_PREFIX, LEGACY_SCAN_OPERATION_CANDIDATE_PREFIX,
     LegacyRuntimeImportCandidate, LegacyScanOperationCandidate, STORE_CACHE_SIZE_KIB,
-    STORE_PAGE_SIZE_BYTES, STORE_SCHEMA_VERSION, ScanHealthProvenance, Store,
-    backfill_completed_snapshot_seals, backfill_completed_snapshot_seals_v1,
-    backfill_completed_snapshot_seals_v2, backfill_completed_snapshots,
-    legacy_runtime_import_owner_id, legacy_scan_operation_candidate_id,
-    load_scan_operation_recovery_binding_from, validate_internal_scan_operation_binding,
+    STORE_PAGE_SIZE_BYTES, STORE_SCHEMA_VERSION, STORE_STATEMENT_CACHE_CAPACITY,
+    ScanHealthProvenance, ScanOperationRecoveryBinding, Store, backfill_completed_snapshot_seals,
+    backfill_completed_snapshot_seals_v1, backfill_completed_snapshot_seals_v2,
+    backfill_completed_snapshots, legacy_runtime_import_owner_id,
+    legacy_scan_operation_candidate_id, validate_internal_scan_operation_binding,
     validate_legacy_scan_operation_candidate,
 };
 
@@ -91,6 +93,8 @@ impl Store {
         )?;
         self.connection
             .pragma_update(None, "cache_size", -STORE_CACHE_SIZE_KIB)?;
+        self.connection
+            .set_prepared_statement_cache_capacity(STORE_STATEMENT_CACHE_CAPACITY);
         if current > STORE_SCHEMA_VERSION {
             bail!("store schema {current} is newer than supported schema {STORE_SCHEMA_VERSION}");
         }
@@ -1631,19 +1635,24 @@ pub(crate) fn validate_scan_operation_staging_schema_and_rows(
         "scans",
         "id",
     )?;
-    let owner_count: u64 =
-        connection.query_row("SELECT COUNT(*) FROM scan_operation_staging", [], |row| {
-            row.get(0)
-        })?;
+    let has_owner_rows: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scan_operation_staging)",
+        [],
+        |row| row.get(0),
+    )?;
+    let scans_columns = table_columns(connection, "scans")?;
     let has_full_parent_schema = table_exists(connection, "snapshot_sources")?
-        && table_has_column(connection, "scans", "status")?
-        && table_has_column(connection, "scans", "strict")?
-        && table_has_column(connection, "scans", "parent_snapshot_id")?
-        && table_has_column(connection, "scans", "mutation_count")?;
+        && scans_columns.contains("status")
+        && scans_columns.contains("strict")
+        && scans_columns.contains("parent_snapshot_id")
+        && scans_columns.contains("mutation_count");
     if !has_full_parent_schema {
-        if owner_count != 0 {
+        if has_owner_rows {
             bail!("scan operation staging exists without its complete parent schema");
         }
+        return Ok(());
+    }
+    if !has_owner_rows {
         return Ok(());
     }
     let invalid_rows: u64 = connection.query_row(
@@ -1682,31 +1691,60 @@ pub(crate) fn validate_scan_operation_staging_schema_and_rows(
     if invalid_rows != 0 {
         bail!("scan operation staging contains {invalid_rows} inconsistent ownership rows");
     }
-    let operation_ids = connection
-        .prepare(
-            "SELECT substr(CAST(operation_id AS BLOB), 1, 513)
-               FROM scan_operation_staging
-              ORDER BY operation_id COLLATE BINARY",
-        )?
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for operation_id in operation_ids {
-        let operation_id = String::from_utf8(operation_id)
+    let mut statement = connection.prepare(
+        "SELECT substr(CAST(owner.operation_id AS BLOB), 1, 513),
+                owner.scan_id,
+                owner.repository_binding_digest,
+                owner.configuration_digest,
+                owner.strict,
+                owner.cache_enabled,
+                owner.base_snapshot_id,
+                owner.validated_mutation_count,
+                owner.prospective_snapshot_id,
+                owner.result_digest,
+                owner.decision_authorization_digest,
+                scan.root,
+                scan.status,
+                scan.strict,
+                scan.parent_snapshot_id,
+                scan.mutation_count,
+                source.snapshot_id
+           FROM scan_operation_staging AS owner
+           JOIN scans AS scan ON scan.id=owner.scan_id
+           LEFT JOIN snapshot_sources AS source
+             ON source.source_kind='scan'
+            AND source.source_attempt_id=owner.scan_id
+          ORDER BY owner.operation_id COLLATE BINARY",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let operation_id = String::from_utf8(row.get::<_, Vec<u8>>(0)?)
             .context("scan operation staging operation ID is not valid UTF-8")?;
-        let binding = load_scan_operation_recovery_binding_from(connection, &operation_id)?;
+        let binding = ScanOperationRecoveryBinding {
+            operation_id: operation_id.clone(),
+            scan_id: row.get(1)?,
+            repository_binding_digest: row.get(2)?,
+            configuration_digest: row.get(3)?,
+            strict: row.get(4)?,
+            cache_enabled: row.get(5)?,
+            base_snapshot_id: row.get(6)?,
+            validated_mutation_count: row.get(7)?,
+            prospective_snapshot_id: row.get(8)?,
+            result_digest: row.get(9)?,
+            decision_authorization_digest: row.get(10)?,
+            root: row.get(11)?,
+            status: row.get(12)?,
+            scan_strict: row.get(13)?,
+            parent_snapshot_id: row.get(14)?,
+            mutation_count: row.get(15)?,
+        };
+        let source_snapshot_id: Option<String> = row.get(16)?;
         if operation_id.starts_with(LEGACY_SCAN_OPERATION_CANDIDATE_PREFIX) {
             validate_legacy_scan_operation_candidate(&binding)?;
         } else {
             validate_internal_scan_operation_binding(&binding)?;
             if binding.status == "completed" {
-                let snapshot_id = connection
-                    .query_row(
-                        "SELECT snapshot_id FROM snapshot_sources
-                          WHERE source_kind='scan' AND source_attempt_id=?1",
-                        [&binding.scan_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?
+                let snapshot_id = source_snapshot_id
                     .context("completed operation-owned scan has no snapshot source")?;
                 if binding.validated_mutation_count.is_none()
                     || binding.result_digest.is_none()
@@ -1724,12 +1762,13 @@ fn validate_health_provenance_schema_and_rows(connection: &Connection) -> Result
     if !table_exists(connection, "scans")? {
         return Ok(());
     }
+    let scans_columns = table_columns(connection, "scans")?;
     for column in [
         "health_policy_config_digest",
         "health_analyzer_version",
         "health_finding_contract_version",
     ] {
-        if !table_has_column(connection, "scans", column)? {
+        if !scans_columns.contains(column) {
             bail!("store schema 18 is missing scans.{column}");
         }
     }
@@ -1828,6 +1867,14 @@ pub(crate) fn validate_store_foreign_keys(connection: &Connection, version: i64)
         bail!("store schema {version} migration left {violations} foreign key violations");
     }
     Ok(())
+}
+
+pub(crate) fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(columns)
 }
 
 pub(crate) fn table_has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {

@@ -4,6 +4,7 @@ import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { isFile, isWithinRoot, normalizeRelative, readJson, readUtf8, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   canonicalizeCondition,
@@ -110,12 +111,42 @@ function maskOutside(source: string, start: number, end: number): string {
   return `${source.slice(0, start).replace(/[^\r\n]/gu, " ")}${source.slice(start, end)}${source.slice(end).replace(/[^\r\n]/gu, " ")}`;
 }
 
+type AstroParseOutcome = { ok: true; value: ReturnType<typeof parseAstro> } | { ok: false; error: unknown };
+
+const ASTRO_PARSE_CACHE_LIMIT = 256;
+const astroParseCache = new Map<string, AstroParseOutcome>();
+
+function unwrapAstroParseOutcome(outcome: AstroParseOutcome): ReturnType<typeof parseAstro> {
+  if (outcome.ok) return outcome.value;
+  throw outcome.error;
+}
+
+function storeAstroParseOutcome(source: string, outcome: AstroParseOutcome): AstroParseOutcome {
+  if (astroParseCache.size >= ASTRO_PARSE_CACHE_LIMIT) astroParseCache.clear();
+  astroParseCache.set(source, outcome);
+  return outcome;
+}
+
+function computeAstroParseOutcome(source: string): AstroParseOutcome {
+  try {
+    return { ok: true, value: parseAstro(source, { position: true }) };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+export function parseAstroCached(source: string): ReturnType<typeof parseAstro> {
+  const cached = astroParseCache.get(source);
+  if (cached !== undefined) return unwrapAstroParseOutcome(cached);
+  return unwrapAstroParseOutcome(storeAstroParseOutcome(source, computeAstroParseOutcome(source)));
+}
+
 function prepareSource(absoluteFile: string, source: string): PreparedSource {
   if (path.extname(absoluteFile).toLowerCase() !== ".astro") {
     return { input: source, extractor: "typescript-static", extractorVersion: "7.0.2" };
   }
   try {
-    const parsed = parseAstro(source, { position: true });
+    const parsed = parseAstroCached(source);
     const errors = parsed.diagnostics.filter((diagnostic) => diagnostic.severity === 1);
     if (errors.length > 0) throw new Error(errors.map((diagnostic) => diagnostic.text).join("; "));
     const frontmatter = parsed.ast.children.find((node) => node.type === "frontmatter");
@@ -152,12 +183,6 @@ export interface TypeScriptSyntaxToken {
 
 type Token = TypeScriptSyntaxToken;
 
-function lineAndColumn(source: string, offset: number): { line: number; column: number } {
-  const prefix = source.slice(0, Math.max(0, offset));
-  const lines = prefix.split(/\r?\n/u);
-  return { line: lines.length, column: (lines.at(-1)?.length ?? 0) + 1 };
-}
-
 function span(
   source: string,
   startOffset: number,
@@ -167,17 +192,12 @@ function span(
   extractorVersion = "7.0.2",
   detail?: string,
 ): Evidence {
-  const start = lineAndColumn(source, startOffset);
-  const end = lineAndColumn(source, endOffset);
   return {
     kind: "source",
     extractor,
     extractor_version: extractorVersion,
     path: relativePath,
-    start_line: start.line,
-    start_column: start.column,
-    end_line: end.line,
-    end_column: end.column,
+    ...sourceSpan(source, startOffset, endOffset),
     ...(detail ? { detail } : {}),
   };
 }
@@ -268,17 +288,48 @@ function looksLikeGenericTsxConstruct(source: string, offset: number, previous: 
   return startsGenericArrowParameters(scanner, first);
 }
 
+const JSX_OPEN_TAG_STICKY = /<([$_\p{ID_Start}][$_\p{ID_Continue}.:-]*|>)/yu;
+const JSX_CLOSE_TAG_STICKY = /<\/[$_\p{ID_Start}][$_\p{ID_Continue}.:-]*\s*>/yu;
+const JSX_CLOSE_ANGLE_STICKY = /\s*>/yu;
+const UNICODE_WHITESPACE = /\s/u;
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13);
+}
+
+function isWhitespaceCodeUnit(source: string, index: number): boolean {
+  const code = source.charCodeAt(index);
+  return code < 0x80 ? isAsciiWhitespace(code) : UNICODE_WHITESPACE.test(source[index]!);
+}
+
+function isSelfClosingJsxTag(source: string, offset: number, tagEnd: number): boolean {
+  let cursor = tagEnd - 1;
+  while (cursor >= offset && isWhitespaceCodeUnit(source, cursor)) cursor -= 1;
+  return cursor >= offset && source.charCodeAt(cursor) === 47;
+}
+
+function hasMatchingJsxClosingTag(source: string, searchFrom: number, tagName: string): boolean {
+  const needle = `</${tagName}`;
+  let position = source.indexOf(needle, searchFrom);
+  while (position >= 0) {
+    JSX_CLOSE_ANGLE_STICKY.lastIndex = position + needle.length;
+    if (JSX_CLOSE_ANGLE_STICKY.test(source)) return true;
+    position = source.indexOf(needle, position + 1);
+  }
+  return false;
+}
+
 function looksLikeNamedJsxElementStart(source: string, offset: number, tagName: string): boolean {
   const tagEnd = source.indexOf(">", offset + tagName.length + 1);
   if (tagEnd < 0) return false;
-  if (/\/\s*$/u.test(source.slice(offset, tagEnd))) return true;
+  if (isSelfClosingJsxTag(source, offset, tagEnd)) return true;
   // Match the entire tag name: `<T>` must not consume a later `</Text>`.
-  const escapedTagName = tagName.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  return new RegExp(`</${escapedTagName}\\s*>`, "u").test(source.slice(tagEnd + 1));
+  return hasMatchingJsxClosingTag(source, tagEnd + 1, tagName);
 }
 
 function looksLikeJsxElementStart(source: string, offset: number, previous?: Token, propertyName = false): boolean {
-  const match = source.slice(offset).match(/^<([$_\p{ID_Start}][$_\p{ID_Continue}.:-]*|>)/u);
+  JSX_OPEN_TAG_STICKY.lastIndex = offset;
+  const match = JSX_OPEN_TAG_STICKY.exec(source);
   if (!match?.[1]) return false;
   if (match[1] === ">") return source.indexOf("</>", offset + 2) >= 0;
   if (looksLikeGenericTsxConstruct(source, offset, previous, propertyName)) return false;
@@ -286,15 +337,16 @@ function looksLikeJsxElementStart(source: string, offset: number, previous?: Tok
 }
 
 function looksLikeJsxClosingElement(source: string, offset: number): boolean {
-  const remainder = source.slice(offset);
-  if (remainder.startsWith("</>")) return true;
-  return /^<\/[$_\p{ID_Start}][$_\p{ID_Continue}.:-]*\s*>/u.test(remainder);
+  if (source.startsWith("</>", offset)) return true;
+  JSX_CLOSE_TAG_STICKY.lastIndex = offset;
+  return JSX_CLOSE_TAG_STICKY.test(source);
 }
 
 function scanTokens(
   source: string,
   languageVariant: LanguageVariant,
   skipTrivia = true,
+  codeTokensOut?: Token[],
 ): Token[] {
   const scanner = createScanner(skipTrivia, languageVariant, source);
   const tokens: Token[] = [];
@@ -344,6 +396,7 @@ function scanTokens(
         scannerError: `TypeScript scanner made no progress at offset ${recoveryStart}; skipped one code point`,
       };
       tokens.push(recoveryToken);
+      codeTokensOut?.push(recoveryToken);
       previousSignificantToken = recoveryToken;
       scanner.resetTokenState(recoveryEnd);
       consumedOffset = recoveryEnd;
@@ -360,12 +413,8 @@ function scanTokens(
     const previousToken = previousSignificantToken;
     const previousTokenIsPropertyName = previousSignificantTokenIsPropertyName;
     tokens.push(token);
-    if (
-      kind !== SyntaxKind.WhitespaceTrivia
-      && kind !== SyntaxKind.NewLineTrivia
-      && kind !== SyntaxKind.SingleLineCommentTrivia
-      && kind !== SyntaxKind.MultiLineCommentTrivia
-    ) {
+    if (isSignificantTokenInMode(modeAtScan, token)) {
+      codeTokensOut?.push(token);
       previousSignificantTokenIsPropertyName = followsPropertyAccess(previousSignificantToken);
       previousSignificantToken = token;
     }
@@ -397,7 +446,7 @@ function scanTokens(
           jsxExpressions.push({ returnMode: "tag", depth: 1 });
           jsxMode = "code";
         } else if (kind === SyntaxKind.GreaterThanToken) {
-          const selfClosing = tokens.at(-2)?.kind === SyntaxKind.SlashToken;
+          const selfClosing = previousToken?.kind === SyntaxKind.SlashToken;
           if (jsxClosingTag) jsxDepth = Math.max(0, jsxDepth - 1);
           else if (!selfClosing) jsxDepth += 1;
           jsxClosingTag = false;
@@ -423,6 +472,40 @@ function scanTokens(
     }
   }
   return tokens;
+}
+
+export interface ScannedTypeScriptFile {
+  readonly withTrivia: readonly TypeScriptSyntaxToken[];
+  readonly codeTokens: readonly TypeScriptSyntaxToken[];
+}
+
+// NonTextFileMarkerTrivia is returned by TypeScript's scanner even when
+// skipTrivia=true, so it must stay out of TRIVIA_SYNTAX_KINDS for token parity.
+const TRIVIA_SYNTAX_KINDS: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.WhitespaceTrivia,
+  SyntaxKind.NewLineTrivia,
+  SyntaxKind.SingleLineCommentTrivia,
+  SyntaxKind.MultiLineCommentTrivia,
+  SyntaxKind.ConflictMarkerTrivia,
+]);
+
+function isLeadingShebangToken(token: Token): boolean {
+  return token.kind === SyntaxKind.Unknown && token.start === 0 && token.text.startsWith("#!");
+}
+
+function isSkippedTriviaToken(token: Token): boolean {
+  return TRIVIA_SYNTAX_KINDS.has(token.kind) || isLeadingShebangToken(token);
+}
+
+function isSignificantTokenInMode(modeAtScan: "code" | "tag" | "text", token: Token): boolean {
+  return modeAtScan === "text" || !isSkippedTriviaToken(token);
+}
+
+/** Single-pass scan producing both full trivia tokens and non-trivia code tokens. */
+export function scanTypeScriptFileOnce(source: string, jsx = false): ScannedTypeScriptFile {
+  const codeTokens: TypeScriptSyntaxToken[] = [];
+  const withTrivia = scanTokens(source, jsx ? LanguageVariant.JSX : LanguageVariant.Standard, false, codeTokens);
+  return { withTrivia, codeTokens };
 }
 
 /** Shared context-aware tokenization for source attestation consumers. */
@@ -464,12 +547,17 @@ function quotedCommentValues(comment: string): string[] {
  * All code strings and quoted comment/JSDoc strings are retained so an
  * unresolved foreign type reference cannot be hidden by another owner's hint.
  */
-export function extractPotentialTypeScriptModuleSpecifiers(absoluteFile: string, source: string): string[] {
+export function extractPotentialTypeScriptModuleSpecifiers(
+  absoluteFile: string,
+  source: string,
+  preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
+): string[] {
   const languageVariant = [".tsx", ".jsx"].includes(path.extname(absoluteFile).toLowerCase())
     ? LanguageVariant.JSX
     : LanguageVariant.Standard;
   const specifiers = new Set<string>();
-  for (const token of scanTokens(source, languageVariant, false)) {
+  const tokens = preScannedTokensWithTrivia ?? scanTokens(source, languageVariant, false);
+  for (const token of tokens) {
     if (token.kind === SyntaxKind.StringLiteral || token.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
       specifiers.add(token.value);
     } else if (token.kind === SyntaxKind.SingleLineCommentTrivia || token.kind === SyntaxKind.MultiLineCommentTrivia) {
@@ -483,7 +571,7 @@ function isStringToken(token: Token | undefined): token is Token {
   return token?.kind === SyntaxKind.StringLiteral || token?.kind === SyntaxKind.NoSubstitutionTemplateLiteral;
 }
 
-function matchingParen(tokens: Token[], openIndex: number): number | null {
+function matchingParen(tokens: readonly Token[], openIndex: number): number | null {
   let depth = 0;
   for (let index = openIndex; index < tokens.length; index += 1) {
     if (tokens[index]!.kind === SyntaxKind.OpenParenToken) depth += 1;
@@ -495,16 +583,16 @@ function matchingParen(tokens: Token[], openIndex: number): number | null {
   return null;
 }
 
-function isMemberName(tokens: Token[], index: number): boolean {
+function isMemberName(tokens: readonly Token[], index: number): boolean {
   const previous = tokens[index - 1]?.kind;
   return previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken;
 }
 
-function isMethodDeclaration(tokens: Token[], closeParen: number | null): boolean {
+function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null): boolean {
   return closeParen !== null && tokens[closeParen + 1]?.kind === SyntaxKind.OpenBraceToken;
 }
 
-function namedBindingsAreEntirelyTypeOnly(tokens: Token[], declarationIndex: number, fromIndex: number): boolean {
+function namedBindingsAreEntirelyTypeOnly(tokens: readonly Token[], declarationIndex: number, fromIndex: number): boolean {
   const open = declarationIndex + 1;
   if (tokens[open]?.kind !== SyntaxKind.OpenBraceToken) return false;
   let segmentStart = open + 1;
@@ -554,7 +642,7 @@ function containingTypeOnlyRange(
  * structure used by import/export declarations and call expressions; scanner
  * diagnostics are added below as well.
  */
-function typescriptParseDiagnostics(tokens: Token[], source: string, relativePath: string, prepared: PreparedSource): Array<{ message: string; evidence: Evidence }> {
+function typescriptParseDiagnostics(tokens: readonly Token[], source: string, relativePath: string, prepared: PreparedSource): Array<{ message: string; evidence: Evidence }> {
   const diagnostics: Array<{ message: string; evidence: Evidence }> = [];
   const add = (message: string, token: Token): void => {
     diagnostics.push({
@@ -666,6 +754,7 @@ export function extractDependencies(
   relativePath: string,
   source: string,
   parserTypeOnlyRanges: readonly TypeOnlyDependencyRange[] = [],
+  preScannedTokens?: readonly TypeScriptSyntaxToken[],
 ): {
   dependencies: RawDependency[];
   parseErrors: Array<{ message: string; evidence: Evidence }>;
@@ -678,7 +767,9 @@ export function extractDependencies(
   // contains JSX-like markup. Native TSX/JSX files must use the JSX lexical
   // variant so closing tags and JSX tokens are not reinterpreted as JS.
   const languageVariant = extension === ".tsx" || extension === ".jsx" ? LanguageVariant.JSX : LanguageVariant.Standard;
-  const tokens = scanTokens(input, languageVariant);
+  const tokens = preScannedTokens !== undefined && extension !== ".astro"
+    ? preScannedTokens
+    : scanTokens(input, languageVariant);
   const dependencies: RawDependency[] = [];
   const matchedTypeOnlyRanges = new Set<number>();
   function add(
@@ -1798,6 +1889,147 @@ function externalDeclarationLocator(selection: PackageInstallSelection, version:
   return locked.length === 1 ? locked[0]!.locator : `${manager}:${packageName}@${version}`;
 }
 
+async function hasLexicalPackageBoundary(packageDirectory: string): Promise<boolean> {
+  try {
+    await lstat(packageDirectory);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
+async function resolveConfinedPackageDir(root: string, packageDirectory: string): Promise<string | null> {
+  const resolved = await resolveWithinRoot(root, packageDirectory);
+  if (resolved === null) return null;
+  const isDir = await stat(resolved).then((entry) => entry.isDirectory(), () => false);
+  return isDir ? resolved : null;
+}
+
+async function loadExternalPackageManifestAt(
+  root: string,
+  resolvedPackageDirectory: string,
+): Promise<ExternalPackageManifest | null> {
+  const resolvedManifest = await resolveWithinRoot(root, path.join(resolvedPackageDirectory, "package.json"));
+  const manifest = resolvedManifest === null ? {} : await readJson(root, resolvedManifest);
+  if (manifest === null) return null;
+  // A physical directory without a manifest version cannot be correlated to an
+  // arbitrary lock entry. Keep the version unknown so every selected lock
+  // instance remains a candidate.
+  const version = typeof manifest.version === "string" ? manifest.version : null;
+  return { root: resolvedPackageDirectory, manifest, version };
+}
+
+async function probePackageAtNodeModules(
+  root: string,
+  hasNodeModules: boolean,
+  directory: string,
+  packageName: string,
+): Promise<{ lexicalBoundary: boolean; record: ExternalPackageManifest | null }> {
+  if (!hasNodeModules) return { lexicalBoundary: false, record: null };
+  const packageDirectory = path.join(directory, "node_modules", packageName);
+  if (!await hasLexicalPackageBoundary(packageDirectory)) return { lexicalBoundary: false, record: null };
+  const resolvedDir = await resolveConfinedPackageDir(root, packageDirectory);
+  if (resolvedDir === null) return { lexicalBoundary: true, record: null };
+  return { lexicalBoundary: true, record: await loadExternalPackageManifestAt(root, resolvedDir) };
+}
+
+function memoizeRootTarget(
+  targetCache: Map<string, Promise<string | null>>,
+  target: string,
+  compute: () => Promise<string | null>,
+): Promise<string | null> {
+  const existing = targetCache.get(target);
+  if (existing !== undefined) return existing;
+  const pending = compute();
+  targetCache.set(target, pending);
+  return pending;
+}
+
+function missingExternalTargetReason(exportsDefined: boolean): string {
+  return exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found";
+}
+
+function unavailableExternalTargetReason(
+  resolvedCount: number,
+  exportsDefined: boolean,
+): string {
+  return resolvedCount > 0 ? "package_export_target_partially_unavailable" : missingExternalTargetReason(exportsDefined);
+}
+
+function externalPackageReason(
+  selectionReason: string | null,
+  exportsDefined: boolean,
+  fileCount: number,
+  resolvedCount: number,
+  targetCount: number,
+): string | null {
+  if (selectionReason !== null) return selectionReason;
+  if (fileCount === 0) return missingExternalTargetReason(exportsDefined);
+  return resolvedCount < targetCount ? "package_export_target_partially_unavailable" : null;
+}
+
+function isEmptyFailedSelection(selection: Awaited<ReturnType<typeof packageEntrySelection>>): boolean {
+  return selection.reason !== null && selection.targets.length === 0;
+}
+
+async function resolveSelectedExternalTargets(
+  selection: Awaited<ReturnType<typeof packageEntrySelection>>,
+  resolveRootTarget: (target: string) => Promise<string | null>,
+): Promise<PackageFileTargets> {
+  if (isEmptyFailedSelection(selection)) {
+    return { files: [], targetDeclarations: [], conditionNames: [], reason: selection.reason };
+  }
+  const files = new Set<string>();
+  const resolvedDeclarations: ConditionalStringTarget[] = [];
+  for (const target of selection.targets) {
+    const resolved = await resolveRootTarget(target.value);
+    if (resolved === null) continue;
+    files.add(resolved);
+    resolvedDeclarations.push(target);
+  }
+  return finalizeExternalPackageTargets(selection, files, resolvedDeclarations);
+}
+
+function finalizeExternalPackageTargets(
+  selection: Awaited<ReturnType<typeof packageEntrySelection>>,
+  files: ReadonlySet<string>,
+  resolvedDeclarations: ConditionalStringTarget[],
+): PackageFileTargets {
+  if (resolvedDeclarations.length < selection.targets.length) {
+    return {
+      files: [],
+      targetDeclarations: [],
+      conditionNames: [],
+      reason: unavailableExternalTargetReason(resolvedDeclarations.length, selection.exportsDefined),
+    };
+  }
+  const condition = conditionForTargets(resolvedDeclarations);
+  return {
+    files: [...files].sort(compareUtf8),
+    targetDeclarations: resolvedDeclarations,
+    ...(condition ? { condition } : {}),
+    conditionNames: [...new Set(resolvedDeclarations.flatMap((target) => target.conditions))].sort(compareUtf8),
+    reason: externalPackageReason(
+      selection.reason,
+      selection.exportsDefined,
+      files.size,
+      resolvedDeclarations.length,
+      selection.targets.length,
+    ),
+  };
+}
+
+function buildResolveCacheKey(
+  dependency: RawDependency,
+  sourceDir: string,
+  owner: PackageRecord,
+): string {
+  const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
+  const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
+  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}`;
+}
+
 export class ModuleResolver {
   readonly #root: string;
   readonly #workspace: Workspace;
@@ -1811,6 +2043,12 @@ export class ModuleResolver {
   readonly #sourceOwnerIds: Set<string>;
   readonly #externalPackages = new Map<string, Promise<ExternalPackageManifest[]>>();
   readonly #externalPackageBoundaries = new Set<string>();
+  readonly #externalPackageFilesCache = new Map<string, Promise<PackageFileTargets>>();
+  readonly #nodeModulesDirExists = new Map<string, Promise<boolean>>();
+  readonly #nodeModulesPackageProbe = new Map<string, Promise<{ lexicalBoundary: boolean; record: ExternalPackageManifest | null }>>();
+  readonly #confinedFileCache = new Map<string, Promise<string | null>>();
+  readonly #parsedJsoncConfigs = new Map<string, Promise<Record<string, unknown> | null>>();
+  readonly #resolveCache = new Map<string, Promise<Resolution>>();
   readonly #declarationIssues = new Map<string, ResolverIssue>();
   readonly #directoryPackageEntries = new Map<string, string[]>();
   readonly issues: ResolverIssue[] = [];
@@ -1835,12 +2073,28 @@ export class ModuleResolver {
   }
 
   async #loadDirectoryPackageEntries(): Promise<void> {
+    const knownManifests = new Map<string, Record<string, unknown>>();
+    for (const record of this.#workspace.packages) {
+      if (record.manager !== "synthetic") {
+        knownManifests.set(path.resolve(record.absolutePath, "package.json"), record.manifest);
+      }
+    }
     const manifests = [...this.#fileSet]
       .filter((file) => path.basename(file) === "package.json")
       .sort(compareUtf8);
+    const missing = manifests.filter((file) => !knownManifests.has(file));
+    const batchSize = 32;
+    for (let offset = 0; offset < missing.length; offset += batchSize) {
+      const batch = missing.slice(offset, offset + batchSize);
+      const loaded = await Promise.all(batch.map((file) => readJson(this.#root, file)));
+      for (let index = 0; index < batch.length; index += 1) {
+        const parsed = loaded[index];
+        if (parsed !== null && parsed !== undefined) knownManifests.set(batch[index]!, parsed);
+      }
+    }
     for (const manifestPath of manifests) {
-      const manifest = await readJson(this.#root, manifestPath);
-      if (manifest === null) continue;
+      const manifest = knownManifests.get(manifestPath);
+      if (manifest === undefined) continue;
       const directory = path.dirname(manifestPath);
       const entries: string[] = [];
       for (const field of ["typings", "types", "main"] as const) {
@@ -1956,44 +2210,50 @@ export class ModuleResolver {
       ) continue;
       if (!paths.has(pattern)) paths.set(pattern, [...replacements]);
     }
-    const requestsBySpecifier = new Map<string, Set<string>>();
-    for (const request of requests) {
-      const sourceFile = path.resolve(request.sourceFile);
-      if (
-        request.specifier === ""
-        || request.specifier.includes("*")
-        || request.specifier.startsWith(".")
-        || request.specifier.startsWith("/")
-        || request.specifier.startsWith("node:")
-        || isBuiltin(request.specifier)
-        || !this.#fileSet.has(sourceFile)
-        || !isWithinRoot(this.#root, sourceFile)
-      ) continue;
-      const sources = requestsBySpecifier.get(request.specifier) ?? new Set<string>();
-      sources.add(sourceFile);
-      requestsBySpecifier.set(request.specifier, sources);
-    }
-    for (const [specifier, sourceFiles] of [...requestsBySpecifier].sort(([left], [right]) => compareUtf8(left, right))) {
-      let sharedTarget: string | null = null;
-      let safe = true;
-      for (const sourceFile of sourceFiles) {
-        const owner = owningPackage(this.#workspace, sourceFile);
-        const aliasTargets = this.#resolveAlias(specifier, owner, false);
-        if (aliasTargets === null || aliasTargets.length !== 1) {
-          safe = false;
-          break;
-        }
-        const target = normalizeRelative(path.relative(this.#root, aliasTargets[0]!));
-        if (sharedTarget !== null && target !== sharedTarget) {
-          safe = false;
-          break;
-        }
-        sharedTarget = target;
+    if (this.#aliasRules.size > 0 && requests.length > 0) {
+      const requestsBySpecifier = new Map<string, Set<string>>();
+      for (const request of requests) {
+        const sourceFile = path.resolve(request.sourceFile);
+        if (
+          request.specifier === ""
+          || request.specifier.includes("*")
+          || request.specifier.startsWith(".")
+          || request.specifier.startsWith("/")
+          || request.specifier.startsWith("node:")
+          || isBuiltin(request.specifier)
+          || !this.#fileSet.has(sourceFile)
+          || !isWithinRoot(this.#root, sourceFile)
+        ) continue;
+        const sources = requestsBySpecifier.get(request.specifier) ?? new Set<string>();
+        sources.add(sourceFile);
+        requestsBySpecifier.set(request.specifier, sources);
       }
-      // Exact, observed request hints cannot affect a different specifier.
-      // Admit one only when every source occurrence's owner-aware alias proof
-      // selects the same repository file; otherwise retain fail-closed paths.
-      if (safe && sharedTarget !== null) paths.set(specifier, [sharedTarget]);
+      for (const [specifier, sourceFiles] of [...requestsBySpecifier].sort(([left], [right]) => compareUtf8(left, right))) {
+        let sharedTarget: string | null = null;
+        let safe = true;
+        for (const sourceFile of sourceFiles) {
+          const owner = owningPackage(this.#workspace, sourceFile);
+          if (!this.#aliasRules.has(owner.id)) {
+            safe = false;
+            break;
+          }
+          const aliasTargets = this.#resolveAlias(specifier, owner, false);
+          if (aliasTargets === null || aliasTargets.length !== 1) {
+            safe = false;
+            break;
+          }
+          const target = normalizeRelative(path.relative(this.#root, aliasTargets[0]!));
+          if (sharedTarget !== null && target !== sharedTarget) {
+            safe = false;
+            break;
+          }
+          sharedTarget = target;
+        }
+        // Exact, observed request hints cannot affect a different specifier.
+        // Admit one only when every source occurrence's owner-aware alias proof
+        // selects the same repository file; otherwise retain fail-closed paths.
+        if (safe && sharedTarget !== null) paths.set(specifier, [sharedTarget]);
+      }
     }
     return {
       configFiles: this.#staticConfigFiles.size,
@@ -2097,8 +2357,12 @@ export class ModuleResolver {
       return [];
     }
     seen.add(absolute);
-    const source = await readUtf8(this.#root, absolute);
-    const config = source === null ? null : parseStaticJsonc(source);
+    let configPromise = this.#parsedJsoncConfigs.get(absolute);
+    if (configPromise === undefined) {
+      configPromise = readUtf8(this.#root, absolute).then((source) => (source === null ? null : parseStaticJsonc(source)));
+      this.#parsedJsoncConfigs.set(absolute, configPromise);
+    }
+    const config = await configPromise;
     if (config === null) {
       this.issues.push({ path: relative, reason: "config is not valid static JSONC" });
       return [];
@@ -2323,6 +2587,45 @@ export class ModuleResolver {
     };
   }
 
+  #hasNodeModulesDirectory(directory: string): Promise<boolean> {
+    let cached = this.#nodeModulesDirExists.get(directory);
+    if (cached === undefined) {
+      cached = lstat(path.join(directory, "node_modules")).then(
+        () => true,
+        (error: NodeJS.ErrnoException) => error.code !== "ENOENT" && error.code !== "ENOTDIR",
+      );
+      this.#nodeModulesDirExists.set(directory, cached);
+    }
+    return cached;
+  }
+
+  #probeNodeModulesPackage(
+    directory: string,
+    packageName: string,
+  ): Promise<{ lexicalBoundary: boolean; record: ExternalPackageManifest | null }> {
+    const cacheKey = `${directory}\0${packageName}`;
+    let cached = this.#nodeModulesPackageProbe.get(cacheKey);
+    if (cached === undefined) {
+      cached = this.#hasNodeModulesDirectory(directory).then((hasDir) => (
+        probePackageAtNodeModules(this.#root, hasDir, directory, packageName)
+      ));
+      this.#nodeModulesPackageProbe.set(cacheKey, cached);
+    }
+    return cached;
+  }
+
+  #resolveConfinedFile(candidate: string): Promise<string | null> {
+    let cached = this.#confinedFileCache.get(candidate);
+    if (cached === undefined) {
+      cached = resolveWithinRoot(this.#root, candidate).then(async (resolved) => {
+        if (resolved === null) return null;
+        return await stat(resolved).then((entry) => (entry.isFile() ? resolved : null), () => null);
+      });
+      this.#confinedFileCache.set(candidate, cached);
+    }
+    return cached;
+  }
+
   async #loadExternalPackages(
     packageName: string,
     lookup: { key: string; startDirectory: string },
@@ -2335,36 +2638,16 @@ export class ModuleResolver {
       let directory = lookup.startDirectory;
       for (;;) {
         if (!isWithinRoot(this.#root, directory)) break;
-        const packageDirectory = path.join(directory, "node_modules", packageName);
-        let lexicalBoundary = false;
-        try {
-          await lstat(packageDirectory);
-          lexicalBoundary = true;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT" && code !== "ENOTDIR") lexicalBoundary = true;
-        }
-        if (lexicalBoundary) this.#externalPackageBoundaries.add(key);
-        const resolvedPackageDirectory = await resolveWithinRoot(this.#root, packageDirectory);
-        const directoryExists = resolvedPackageDirectory !== null
-          && await stat(resolvedPackageDirectory).then((entry) => entry.isDirectory(), () => false);
-        if (directoryExists) {
-          const manifestPath = path.join(resolvedPackageDirectory, "package.json");
-          const resolvedManifest = await resolveWithinRoot(this.#root, manifestPath);
-          const manifest = resolvedManifest === null ? {} : await readJson(this.#root, resolvedManifest);
-          if (manifest !== null) {
-            // A physical directory without a manifest version cannot be
-            // correlated to an arbitrary lock entry. Keep the version
-            // unknown so every selected lock instance remains a candidate.
-            const version = typeof manifest.version === "string" ? manifest.version : null;
-            records.push({ root: resolvedPackageDirectory, manifest, version });
-          }
+        const probed = await this.#probeNodeModulesPackage(directory, packageName);
+        if (probed.lexicalBoundary) this.#externalPackageBoundaries.add(key);
+        if (probed.record !== null) {
+          records.push(probed.record);
           // Bare package lookup is bound to the nearest package boundary. A
           // blocked/missing export there must never fall through to a second
           // installation of the same name higher in the ancestor chain.
           break;
         }
-        if (lexicalBoundary) break;
+        if (probed.lexicalBoundary) break;
         if (directory === this.#root) break;
         const parent = path.dirname(directory);
         if (parent === directory) break;
@@ -2382,6 +2665,22 @@ export class ModuleResolver {
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
   ): Promise<PackageFileTargets> {
+    const cacheKey = `${record.root}\0${subpath}\0${typeOnly ? "1" : "0"}\0${moduleKind}`;
+    let cached = this.#externalPackageFilesCache.get(cacheKey);
+    if (cached === undefined) {
+      cached = this.#computeExternalPackageFiles(record, subpath, typeOnly, moduleKind);
+      this.#externalPackageFilesCache.set(cacheKey, cached);
+    }
+    return cached;
+  }
+
+  async #computeExternalPackageFiles(
+    record: ExternalPackageManifest,
+    subpath: string,
+    typeOnly: boolean,
+    moduleKind: ModuleResolutionKind,
+  ): Promise<PackageFileTargets> {
+    const targetCache = new Map<string, Promise<string | null>>();
     const resolveTarget = async (
       target: string,
       seen: ReadonlySet<string> = new Set(),
@@ -2393,8 +2692,8 @@ export class ModuleResolver {
       nextSeen.add(base);
       for (const candidate of fileBaseCandidates(base, false, !typeOnly, typeOnly)) {
         if (!isWithinRoot(record.root, candidate)) continue;
-        const resolved = await resolveWithinRoot(this.#root, candidate);
-        if (resolved !== null && isWithinRoot(record.root, resolved) && await isFile(this.#root, resolved)) return resolved;
+        const resolved = await this.#resolveConfinedFile(candidate);
+        if (resolved !== null && isWithinRoot(record.root, resolved)) return resolved;
       }
       if (path.extname(base) !== "") return null;
       const manifestPath = await resolveWithinRoot(this.#root, path.join(base, "package.json"));
@@ -2412,49 +2711,22 @@ export class ModuleResolver {
       const directCount = fileBaseCandidates(base, false, !typeOnly, typeOnly).length;
       for (const candidate of fileBaseCandidates(base, true, !typeOnly, typeOnly).slice(directCount)) {
         if (!isWithinRoot(record.root, candidate)) continue;
-        const resolved = await resolveWithinRoot(this.#root, candidate);
-        if (resolved !== null && isWithinRoot(record.root, resolved) && await isFile(this.#root, resolved)) return resolved;
+        const resolved = await this.#resolveConfinedFile(candidate);
+        if (resolved !== null && isWithinRoot(record.root, resolved)) return resolved;
       }
       return null;
     };
+    const resolveRootTarget = (target: string): Promise<string | null> => (
+      memoizeRootTarget(targetCache, target, () => resolveTarget(target))
+    );
     const selection = await packageEntrySelection(
       record.manifest,
       subpath,
       typeOnly,
       moduleKind,
-      async (target) => await resolveTarget(target) !== null,
+      async (target) => await resolveRootTarget(target) !== null,
     );
-    if (selection.reason !== null && selection.targets.length === 0) {
-      return { files: [], targetDeclarations: [], conditionNames: [], reason: selection.reason };
-    }
-    const files = new Set<string>();
-    const resolvedDeclarations: ConditionalStringTarget[] = [];
-    for (const target of selection.targets) {
-      const resolved = await resolveTarget(target.value);
-      if (resolved === null) continue;
-      files.add(resolved);
-      resolvedDeclarations.push(target);
-    }
-    if (resolvedDeclarations.length < selection.targets.length) {
-      return {
-        files: [],
-        targetDeclarations: [],
-        conditionNames: [],
-        reason: resolvedDeclarations.length > 0
-          ? "package_export_target_partially_unavailable"
-          : selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found",
-      };
-    }
-    const condition = conditionForTargets(resolvedDeclarations);
-    return {
-      files: [...files].sort(compareUtf8),
-      targetDeclarations: resolvedDeclarations,
-      ...(condition ? { condition } : {}),
-      conditionNames: [...new Set(resolvedDeclarations.flatMap((target) => target.conditions))].sort(compareUtf8),
-      reason: selection.reason ?? (files.size === 0
-        ? selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found"
-        : resolvedDeclarations.length < selection.targets.length ? "package_export_target_partially_unavailable" : null),
-    };
+    return resolveSelectedExternalTargets(selection, resolveRootTarget);
   }
 
   #declarationOwner(specifier: string, sourceFile: string): PackageRecord | null {
@@ -2798,16 +3070,17 @@ export class ModuleResolver {
     };
   }
 
-  async resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
-    return await this.#resolve(
-      dependency,
-      sourceFile,
-      owner,
-      new Set(),
-      0,
-      false,
-      path.dirname(path.resolve(sourceFile)),
-    );
+  resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+    if (!dependency.literal) {
+      return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
+    }
+    const sourceDir = path.dirname(path.resolve(sourceFile));
+    const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner);
+    const cached = this.#resolveCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, false, sourceDir);
+    this.#resolveCache.set(cacheKey, pending);
+    return pending;
   }
 
   async #resolve(
