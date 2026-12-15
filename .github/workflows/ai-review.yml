@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
 
       - name: Run AI Code Review
-        uses: TamaT-LLC/ai-code-review@f7d06ac137f817e540d81eecbc3c115ed0c9df24 # v1
+        uses: TamaT-LLC/ai-code-review@527ad64ada1f53d23e7dd60b82b94a5bf0907df6 # v1
         with:
           anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
