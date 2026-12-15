@@ -1,13 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    io,
+};
 
 use anyhow::{Context, Result, bail};
-use depgraph_protocol::{Condition, canonical_json, stable_id_from_value};
+#[cfg(test)]
+use depgraph_protocol::canonical_json;
+use depgraph_protocol::{Condition, stable_id_from_value};
 use depgraph_store::{
     DiagnosticRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, GraphTopology, NodeRecord,
     PhaseCoverageRecord, ProfileCorrelationRecord, ProfileMatrixRecord, SiteRecord,
     phase_coverage_for_effective_profile, runtime_context_for_edge,
 };
-use petgraph::{algo::tarjan_scc, graph::DiGraph};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -388,36 +392,49 @@ where
     }
 
     let maximum_count = request.max_items.min(items.len() - offset);
-    let mut maximum_page = build_interactive_query_page(
-        items,
+    let mut item_prefix_bytes = Vec::with_capacity(maximum_count + 1);
+    item_prefix_bytes.push(0_usize);
+    let mut running_bytes = 0_usize;
+    for item in &items[offset..offset + maximum_count] {
+        let item_len = canonical_serialized_len(item)?;
+        running_bytes = running_bytes.saturating_add(item_len);
+        item_prefix_bytes.push(running_bytes);
+    }
+    let items_delta = |count: usize| -> usize {
+        if count == 0 {
+            0
+        } else {
+            item_prefix_bytes[count].saturating_add(count - 1)
+        }
+    };
+
+    let maximum_bytes = measure_interactive_query_page_bytes(
+        items.len(),
         &summary,
         &request,
         &context_digest,
         offset,
         maximum_count,
         false,
-    );
-    stabilize_serialized_output_bytes(&mut maximum_page)?;
-    let maximum_fits = usize::try_from(maximum_page.serialized_output_bytes).unwrap_or(usize::MAX)
-        <= request.max_bytes;
+        items_delta(maximum_count),
+    )?;
+    let maximum_fits = usize::try_from(maximum_bytes).unwrap_or(usize::MAX) <= request.max_bytes;
     let mut low = if maximum_fits { maximum_count } else { 0 };
     if !maximum_fits {
         let mut high = maximum_count.saturating_sub(1);
         while low < high {
             let count = low + (high - low).div_ceil(2);
-            let mut page = build_interactive_query_page(
-                items,
+            let bytes = measure_interactive_query_page_bytes(
+                items.len(),
                 &summary,
                 &request,
                 &context_digest,
                 offset,
                 count,
                 false,
-            );
-            stabilize_serialized_output_bytes(&mut page)?;
-            if usize::try_from(page.serialized_output_bytes).unwrap_or(usize::MAX)
-                <= request.max_bytes
-            {
+                items_delta(count),
+            )?;
+            if usize::try_from(bytes).unwrap_or(usize::MAX) <= request.max_bytes {
                 low = count;
             } else {
                 high = count - 1;
@@ -426,6 +443,21 @@ where
     }
 
     let remaining_item_exceeds_budget = low == 0 && offset < items.len();
+    let final_bytes = measure_interactive_query_page_bytes(
+        items.len(),
+        &summary,
+        &request,
+        &context_digest,
+        offset,
+        low,
+        remaining_item_exceeds_budget,
+        items_delta(low),
+    )?;
+    if usize::try_from(final_bytes).unwrap_or(usize::MAX) > request.max_bytes {
+        bail!(
+            "interactive query max-bytes is too small for the bounded summary metadata; increase --max-bytes"
+        );
+    }
     let mut page = build_interactive_query_page(
         items,
         &summary,
@@ -435,30 +467,153 @@ where
         low,
         remaining_item_exceeds_budget,
     );
-    stabilize_serialized_output_bytes(&mut page)?;
-    if usize::try_from(page.serialized_output_bytes).unwrap_or(usize::MAX) > request.max_bytes {
-        bail!(
-            "interactive query max-bytes is too small for the bounded summary metadata; increase --max-bytes"
-        );
-    }
+    page.serialized_output_bytes = final_bytes;
     Ok(page)
 }
 
-fn build_interactive_query_page<T>(
-    items: &[T],
+#[derive(Serialize)]
+struct InteractiveQueryPageEnvelopeRef<'a> {
+    schema_version: &'static str,
+    contract_version: &'static str,
+    command: &'a str,
+    scan_id: &'a str,
+    snapshot_id: &'a str,
+    complete: bool,
+    returned_items: u64,
+    total_items: u64,
+    traversed_items: u64,
+    serialized_output_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<&'a NodeRecord>,
+    summary: &'a InteractiveQuerySummary,
+    diagnostics: &'a [QueryPageDiagnostic],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<&'a str>,
+    items: &'static [()],
+}
+
+struct CountingWriter(usize);
+
+impl io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_canonical_json_value(value: &Value, writer: &mut impl io::Write) -> io::Result<()> {
+    match value {
+        Value::Object(map) => {
+            writer.write_all(b"{")?;
+            let mut entries = map.iter().collect::<Vec<_>>();
+            entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            for (index, (key, child)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *writer, key).map_err(io::Error::other)?;
+                writer.write_all(b":")?;
+                write_canonical_json_value(child, writer)?;
+            }
+            writer.write_all(b"}")
+        }
+        Value::Array(items) => {
+            writer.write_all(b"[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                write_canonical_json_value(item, writer)?;
+            }
+            writer.write_all(b"]")
+        }
+        other => serde_json::to_writer(writer, other).map_err(io::Error::other),
+    }
+}
+
+fn canonical_serialized_len<T: Serialize>(value: &T) -> Result<usize> {
+    let encoded = serde_json::to_value(value)?;
+    let mut counter = CountingWriter(0);
+    write_canonical_json_value(&encoded, &mut counter)?;
+    Ok(counter.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_interactive_query_page_bytes(
+    total_len: usize,
     summary: &InteractiveQuerySummary,
     request: &InteractiveQueryPageRequest<'_>,
     context_digest: &str,
     offset: usize,
     count: usize,
     remaining_item_exceeds_budget: bool,
-) -> InteractiveQueryPage<T>
-where
-    T: Clone,
-{
+    items_delta: usize,
+) -> Result<u64> {
     let page_end = offset + count;
-    let output_truncated = page_end < items.len();
+    let output_truncated = page_end < total_len;
     let complete = request.traversal_complete && !output_truncated;
+    let diagnostics = interactive_page_diagnostics(
+        request,
+        offset,
+        count,
+        output_truncated,
+        remaining_item_exceeds_budget,
+    );
+    let next_cursor = (output_truncated && !remaining_item_exceeds_budget)
+        .then(|| encode_interactive_query_cursor(context_digest, page_end));
+    let base_envelope = InteractiveQueryPageEnvelopeRef {
+        schema_version: "1.0",
+        contract_version: INTERACTIVE_QUERY_PAGE_CONTRACT_VERSION,
+        command: request.command,
+        scan_id: request.scan_id,
+        snapshot_id: request.snapshot_id,
+        complete,
+        returned_items: count.try_into().unwrap_or(u64::MAX),
+        total_items: summary.total_items,
+        traversed_items: request.traversed_items,
+        serialized_output_bytes: 0,
+        root: request.root,
+        summary,
+        diagnostics: &diagnostics,
+        next_cursor: next_cursor.as_deref(),
+        items: &[],
+    };
+    // With serialized_output_bytes == 0 (1 digit), compute the base length once
+    // and adjust only for the decimal digit count of serialized_output_bytes.
+    let base_len_with_zero = canonical_serialized_len(&base_envelope)?.saturating_add(items_delta);
+    let mut serialized_output_bytes = 0_u64;
+    for _ in 0..8 {
+        let digits = decimal_digits(serialized_output_bytes);
+        let length = base_len_with_zero.saturating_sub(1).saturating_add(digits);
+        let length = length.try_into().unwrap_or(u64::MAX);
+        if serialized_output_bytes == length {
+            return Ok(length);
+        }
+        serialized_output_bytes = length;
+    }
+    bail!("interactive query output byte accounting did not converge")
+}
+
+fn decimal_digits(mut value: u64) -> usize {
+    let mut digits = 1_usize;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn interactive_page_diagnostics(
+    request: &InteractiveQueryPageRequest<'_>,
+    offset: usize,
+    count: usize,
+    output_truncated: bool,
+    remaining_item_exceeds_budget: bool,
+) -> Vec<QueryPageDiagnostic> {
     let mut diagnostics = request.diagnostics.clone();
     if remaining_item_exceeds_budget {
         diagnostics.push(QueryPageDiagnostic {
@@ -485,6 +640,31 @@ where
             .then(left.message.cmp(&right.message))
     });
     diagnostics.dedup();
+    diagnostics
+}
+
+fn build_interactive_query_page<T>(
+    items: &[T],
+    summary: &InteractiveQuerySummary,
+    request: &InteractiveQueryPageRequest<'_>,
+    context_digest: &str,
+    offset: usize,
+    count: usize,
+    remaining_item_exceeds_budget: bool,
+) -> InteractiveQueryPage<T>
+where
+    T: Clone,
+{
+    let page_end = offset + count;
+    let output_truncated = page_end < items.len();
+    let complete = request.traversal_complete && !output_truncated;
+    let diagnostics = interactive_page_diagnostics(
+        request,
+        offset,
+        count,
+        output_truncated,
+        remaining_item_exceeds_budget,
+    );
     let next_cursor = (output_truncated && !remaining_item_exceeds_budget)
         .then(|| encode_interactive_query_cursor(context_digest, page_end));
     InteractiveQueryPage {
@@ -504,24 +684,6 @@ where
         next_cursor,
         items: items[offset..page_end].to_vec(),
     }
-}
-
-fn serialized_page_len<T: Serialize>(page: &InteractiveQueryPage<T>) -> Result<usize> {
-    Ok(canonical_json(&serde_json::to_value(page)?).len())
-}
-
-fn stabilize_serialized_output_bytes<T: Serialize>(
-    page: &mut InteractiveQueryPage<T>,
-) -> Result<()> {
-    for _ in 0..8 {
-        let length = serialized_page_len(page)?;
-        let length = length.try_into().unwrap_or(u64::MAX);
-        if page.serialized_output_bytes == length {
-            return Ok(());
-        }
-        page.serialized_output_bytes = length;
-    }
-    bail!("interactive query output byte accounting did not converge")
 }
 
 fn encode_interactive_query_cursor(context_digest: &str, offset: usize) -> String {
@@ -1120,59 +1282,109 @@ pub(crate) fn traverse_bounded_filtered_cancellable_with_adjacency_limit(
         MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
         &mut is_cancelled,
     )?;
-    let (adjacency, adjacency_complete) = adjacency_cancellable(
-        snapshot,
-        reverse,
-        filter,
-        edge_kinds,
-        max_adjacency_inspection,
-        &mut is_cancelled,
-    )?;
-    let mut queue = VecDeque::from([root.id.clone()]);
-    let mut visited = BTreeSet::from([root.id.clone()]);
-    let mut selected_edges = BTreeMap::new();
+    let mut visited = BTreeSet::from([root.id.as_str()]);
+    let mut selected_edges = BTreeMap::<&str, &EdgeRecord>::new();
     let mut traversed_edges = 0_usize;
-    let mut complete = adjacency_complete;
-
-    'traversal: while let Some(node_id) = queue.pop_front() {
+    let (adjacency_complete, mut complete) = if !transitive {
+        let mut direct_edges = BTreeMap::<(&str, &str), &EdgeRecord>::new();
+        let mut adj_complete = true;
+        for (inspected_edges, edge) in snapshot.edges.iter().enumerate() {
+            if is_cancelled() {
+                bail!("dependency traversal was cancelled");
+            }
+            if inspected_edges >= max_adjacency_inspection {
+                adj_complete = false;
+                break;
+            }
+            let (key, next) = if reverse {
+                (edge.target.as_str(), edge.source.as_str())
+            } else {
+                (edge.source.as_str(), edge.target.as_str())
+            };
+            if key != root.id.as_str()
+                || !edge_kinds.allows(&edge.kind)
+                || !filter.matches_edge(snapshot, edge)
+            {
+                continue;
+            }
+            direct_edges.insert((next, edge.id.as_str()), edge);
+        }
         if is_cancelled() {
             bail!("dependency traversal was cancelled");
         }
-        if let Some(edges) = adjacency.get(node_id.as_str()) {
-            for edge in edges.values() {
-                if is_cancelled() {
-                    bail!("dependency traversal was cancelled");
-                }
-                if traversed_edges >= max_traversal {
-                    complete = false;
-                    break 'traversal;
-                }
-                traversed_edges += 1;
-                selected_edges.insert(edge.id.clone(), *edge);
-                let next = if reverse { &edge.source } else { &edge.target };
-                if visited.insert(next.clone()) && transitive {
-                    queue.push_back(next.clone());
+        let mut comp = adj_complete;
+        for edge in direct_edges.into_values() {
+            if is_cancelled() {
+                bail!("dependency traversal was cancelled");
+            }
+            if traversed_edges >= max_traversal {
+                comp = false;
+                break;
+            }
+            traversed_edges += 1;
+            selected_edges.insert(edge.id.as_str(), edge);
+            let next = if reverse {
+                edge.source.as_str()
+            } else {
+                edge.target.as_str()
+            };
+            visited.insert(next);
+        }
+        (adj_complete, comp)
+    } else {
+        let (adjacency, adj_complete) = adjacency_cancellable(
+            snapshot,
+            reverse,
+            filter,
+            edge_kinds,
+            max_adjacency_inspection,
+            &mut is_cancelled,
+        )?;
+        let mut queue = VecDeque::from([root.id.as_str()]);
+        let mut comp = adj_complete;
+        'traversal: while let Some(node_id) = queue.pop_front() {
+            if is_cancelled() {
+                bail!("dependency traversal was cancelled");
+            }
+            if let Some(edges) = adjacency.get(node_id) {
+                for &edge in edges.values() {
+                    if is_cancelled() {
+                        bail!("dependency traversal was cancelled");
+                    }
+                    if traversed_edges >= max_traversal {
+                        comp = false;
+                        break 'traversal;
+                    }
+                    traversed_edges += 1;
+                    selected_edges.insert(edge.id.as_str(), edge);
+                    let next = if reverse {
+                        edge.source.as_str()
+                    } else {
+                        edge.target.as_str()
+                    };
+                    if visited.insert(next) {
+                        queue.push_back(next);
+                    }
                 }
             }
         }
-        if !transitive {
-            break;
-        }
-    }
+        (adj_complete, comp)
+    };
+    let _ = &mut complete;
 
     let mut node_work = SelectorWork::new(MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS);
     let mut selected_nodes = BTreeMap::new();
     for node in &snapshot.nodes {
         node_work.step(&mut is_cancelled)?;
-        if node.id != root.id && visited.contains(&node.id) {
+        if node.id != root.id && visited.contains(node.id.as_str()) {
             node_work.step(&mut is_cancelled)?;
-            selected_nodes.insert(node.id.clone(), node.clone());
+            selected_nodes.insert(node.id.as_str(), node);
         }
     }
     let mut nodes = Vec::with_capacity(selected_nodes.len());
     for node in selected_nodes.into_values() {
         node_work.step(&mut is_cancelled)?;
-        nodes.push(node);
+        nodes.push(node.clone());
     }
     let mut materializer = PathStepMaterializer::new(
         snapshot,
@@ -1338,96 +1550,176 @@ fn cycles_from_parts<'a>(
     edges: impl IntoIterator<Item = (&'a str, &'a str)>,
     level: CycleLevel,
 ) -> Vec<CycleResult> {
-    let allowed: BTreeSet<_> = nodes
+    let target_kind = level.node_kind();
+    let mut id_list: Vec<&'a str> = nodes
         .into_iter()
-        .filter(|(_, kind)| *kind == level.node_kind())
+        .filter(|(_, kind)| *kind == target_kind)
         .map(|(id, _)| id)
         .collect();
-    let mut graph = DiGraph::<String, ()>::new();
-    let mut indexes = BTreeMap::new();
-    for id in &allowed {
-        indexes.insert(*id, graph.add_node((*id).to_owned()));
+    id_list.sort_unstable();
+    id_list.dedup();
+    let vertex_count = id_list.len();
+    if vertex_count == 0 {
+        return Vec::new();
     }
-    let mut adjacency: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut id_to_index = HashMap::<&'a str, u32>::with_capacity(vertex_count);
+    for (index, &id) in id_list.iter().enumerate() {
+        id_to_index.insert(id, u32::try_from(index).expect("vertex count fits u32"));
+    }
+
+    let mut adj = vec![Vec::<u32>::new(); vertex_count];
+    let mut rev = vec![Vec::<u32>::new(); vertex_count];
     for (source, target) in edges {
-        if allowed.contains(source) && allowed.contains(target) {
-            graph.add_edge(indexes[source], indexes[target], ());
-            adjacency
-                .entry(source.to_owned())
-                .or_default()
-                .push(target.to_owned());
+        if let (Some(&src), Some(&dst)) = (id_to_index.get(source), id_to_index.get(target)) {
+            adj[src as usize].push(dst);
+            rev[dst as usize].push(src);
         }
     }
-    for targets in adjacency.values_mut() {
-        targets.sort();
-        targets.dedup();
+    for neighbors in &mut adj {
+        neighbors.sort_unstable();
+        neighbors.dedup();
     }
-    let mut results = Vec::new();
-    for component in tarjan_scc(&graph) {
-        let mut ids: Vec<_> = component
-            .iter()
-            .map(|index| graph[*index].clone())
-            .collect();
-        ids.sort();
-        let self_loop = ids.len() == 1
-            && adjacency
-                .get(&ids[0])
-                .is_some_and(|targets| targets.contains(&ids[0]));
-        if ids.len() < 2 && !self_loop {
+    for neighbors in &mut rev {
+        neighbors.sort_unstable();
+        neighbors.dedup();
+    }
+
+    // Kosaraju SCC on dense 0..V indices (already sorted in lex order).
+    let mut seen = vec![false; vertex_count];
+    let mut finish = Vec::with_capacity(vertex_count);
+    let mut dfs_stack = Vec::<(u32, usize)>::new();
+    for start in 0..vertex_count as u32 {
+        if seen[start as usize] {
             continue;
         }
-        let component_set: BTreeSet<_> = ids.iter().cloned().collect();
-        let cycle =
-            representative_cycle(&ids[0], &component_set, &adjacency).unwrap_or_else(|| {
-                let mut fallback = ids.clone();
-                fallback.push(ids[0].clone());
-                fallback
-            });
-        results.push(CycleResult {
-            level: level.node_kind().to_owned(),
-            node_ids: cycle,
-        });
+        seen[start as usize] = true;
+        dfs_stack.push((start, 0));
+        while let Some((node, cursor)) = dfs_stack.last_mut() {
+            let neighbors = &adj[*node as usize];
+            if *cursor < neighbors.len() {
+                let next = neighbors[*cursor];
+                *cursor += 1;
+                if !seen[next as usize] {
+                    seen[next as usize] = true;
+                    dfs_stack.push((next, 0));
+                }
+            } else {
+                let (node, _) = dfs_stack.pop().expect("stack non-empty");
+                finish.push(node);
+            }
+        }
     }
-    results.sort_by(|left, right| left.node_ids.cmp(&right.node_ids));
-    results
+
+    let mut assigned = vec![false; vertex_count];
+    let mut rev_stack = Vec::<u32>::new();
+    let mut in_component = vec![0_u32; vertex_count];
+    let mut predecessor = vec![0_u32; vertex_count];
+    let mut pred_stamp = vec![0_u32; vertex_count];
+    let mut queue = VecDeque::<u32>::new();
+    let mut stamp = 0_u32;
+    let mut cycles_dense = Vec::<Vec<u32>>::new();
+
+    while let Some(start) = finish.pop() {
+        if assigned[start as usize] {
+            continue;
+        }
+        assigned[start as usize] = true;
+        let mut component = Vec::new();
+        rev_stack.push(start);
+        while let Some(node) = rev_stack.pop() {
+            component.push(node);
+            for &next in &rev[node as usize] {
+                if !assigned[next as usize] {
+                    assigned[next as usize] = true;
+                    rev_stack.push(next);
+                }
+            }
+        }
+        component.sort_unstable();
+        let min_node = component[0];
+        let self_loop =
+            component.len() == 1 && adj[min_node as usize].binary_search(&min_node).is_ok();
+        if component.len() < 2 && !self_loop {
+            continue;
+        }
+        stamp += 1;
+        for &node in &component {
+            in_component[node as usize] = stamp;
+        }
+        let cycle = representative_cycle_dense(
+            min_node,
+            stamp,
+            &in_component,
+            &adj,
+            &mut queue,
+            &mut predecessor,
+            &mut pred_stamp,
+        )
+        .unwrap_or_else(|| {
+            let mut fallback = component;
+            fallback.push(min_node);
+            fallback
+        });
+        cycles_dense.push(cycle);
+    }
+
+    cycles_dense.sort_unstable();
+    cycles_dense
+        .into_iter()
+        .map(|cycle| CycleResult {
+            level: target_kind.to_owned(),
+            node_ids: cycle
+                .into_iter()
+                .map(|index| id_list[index as usize].to_owned())
+                .collect(),
+        })
+        .collect()
 }
 
-fn representative_cycle(
-    start: &str,
-    component: &BTreeSet<String>,
-    adjacency: &BTreeMap<String, Vec<String>>,
-) -> Option<Vec<String>> {
-    let mut queue = VecDeque::new();
-    let mut predecessor: HashMap<String, String> = HashMap::new();
-    for next in adjacency.get(start).into_iter().flatten() {
-        if !component.contains(next) {
+fn representative_cycle_dense(
+    start: u32,
+    stamp: u32,
+    in_component: &[u32],
+    adjacency: &[Vec<u32>],
+    queue: &mut VecDeque<u32>,
+    predecessor: &mut [u32],
+    pred_stamp: &mut [u32],
+) -> Option<Vec<u32>> {
+    queue.clear();
+    for &next in &adjacency[start as usize] {
+        if in_component[next as usize] != stamp {
             continue;
         }
         if next == start {
-            return Some(vec![start.to_owned(), start.to_owned()]);
+            return Some(vec![start, start]);
         }
-        predecessor.insert(next.clone(), start.to_owned());
-        queue.push_back(next.clone());
+        predecessor[next as usize] = start;
+        pred_stamp[next as usize] = stamp;
+        queue.push_back(next);
     }
     while let Some(node) = queue.pop_front() {
-        for next in adjacency.get(&node).into_iter().flatten() {
-            if !component.contains(next) {
+        for &next in &adjacency[node as usize] {
+            if in_component[next as usize] != stamp {
                 continue;
             }
             if next == start {
-                let mut path = vec![node.clone()];
+                let mut path = vec![node];
                 let mut current = node;
                 while current != start {
-                    current = predecessor.get(&current)?.clone();
-                    path.push(current.clone());
+                    if pred_stamp[current as usize] != stamp {
+                        return None;
+                    }
+                    current = predecessor[current as usize];
+                    path.push(current);
                 }
                 path.reverse();
-                path.push(start.to_owned());
+                path.push(start);
                 return Some(path);
             }
-            if !predecessor.contains_key(next) {
-                predecessor.insert(next.clone(), node.clone());
-                queue.push_back(next.clone());
+            if pred_stamp[next as usize] != stamp {
+                predecessor[next as usize] = node;
+                pred_stamp[next as usize] = stamp;
+                queue.push_back(next);
             }
         }
     }
@@ -1435,43 +1727,52 @@ fn representative_cycle(
 }
 
 pub fn unresolved(snapshot: &GraphSnapshot) -> Vec<UnresolvedResult> {
-    let evidence = snapshot
-        .evidence
-        .iter()
-        .filter(|item| item.owner_type == "site")
-        .fold(
-            BTreeMap::<String, Vec<EvidenceRecord>>::new(),
-            |mut map, item| {
-                map.entry(item.owner_id.clone())
-                    .or_default()
-                    .push(item.clone());
-                map
-            },
-        );
-    let phases = snapshot.edges.iter().fold(
-        BTreeMap::<String, BTreeSet<String>>::new(),
-        |mut map, edge| {
-            if let Some(site_id) = &edge.site_id {
-                map.entry(site_id.clone())
-                    .or_default()
-                    .insert(edge.phase.clone());
-            }
-            map
-        },
-    );
-    let correlations = site_correlation_map(&snapshot.profile_matrix);
-    snapshot
+    let unresolved_sites: Vec<&SiteRecord> = snapshot
         .sites
         .iter()
         .filter(|site| site.resolution_status == "unresolved")
+        .collect();
+    if unresolved_sites.is_empty() {
+        return Vec::new();
+    }
+    let unresolved_ids: HashSet<&str> = unresolved_sites
+        .iter()
+        .map(|site| site.id.as_str())
+        .collect();
+    let mut evidence = HashMap::<&str, Vec<&EvidenceRecord>>::new();
+    for item in &snapshot.evidence {
+        if item.owner_type == "site" && unresolved_ids.contains(item.owner_id.as_str()) {
+            evidence
+                .entry(item.owner_id.as_str())
+                .or_default()
+                .push(item);
+        }
+    }
+    let mut phases = HashMap::<&str, BTreeSet<&str>>::new();
+    for edge in &snapshot.edges {
+        if let Some(site_id) = edge.site_id.as_deref()
+            && unresolved_ids.contains(site_id)
+        {
+            phases
+                .entry(site_id)
+                .or_default()
+                .insert(edge.phase.as_str());
+        }
+    }
+    let correlations = site_correlation_map(&snapshot.profile_matrix);
+    unresolved_sites
+        .into_iter()
         .map(|site| {
             let correlation = correlations.get(site.id.as_str()).copied();
             UnresolvedResult {
                 site: site.clone(),
-                evidence: evidence.get(&site.id).cloned().unwrap_or_default(),
+                evidence: evidence
+                    .get(site.id.as_str())
+                    .map(|records| records.iter().map(|record| (*record).clone()).collect())
+                    .unwrap_or_default(),
                 phases: phases
-                    .get(&site.id)
-                    .map(|values| values.iter().cloned().collect())
+                    .get(site.id.as_str())
+                    .map(|values| values.iter().map(|value| (*value).to_owned()).collect())
                     .unwrap_or_default(),
                 effective_profile_id: correlation
                     .map(|correlation| correlation.effective_profile_id.clone()),
@@ -1629,7 +1930,7 @@ impl QueryPostprocessingWork {
 
 #[derive(Debug)]
 struct PathStepProjection<'a> {
-    evidence: BTreeMap<&'a str, Vec<EvidenceRecord>>,
+    evidence: BTreeMap<&'a str, Vec<&'a EvidenceRecord>>,
     correlations: BTreeMap<&'a str, &'a ProfileCorrelationRecord>,
     phase_coverage: BTreeMap<&'a str, &'a BTreeMap<String, PhaseCoverageRecord>>,
 }
@@ -1662,8 +1963,7 @@ impl<'a> PathStepProjection<'a> {
             records.push(item);
         }
 
-        let mut evidence = BTreeMap::new();
-        for (owner_id, records) in &mut evidence_refs {
+        for records in evidence_refs.values_mut() {
             work.step(
                 QueryPostprocessingStage::EvidenceOwnerFinalization,
                 is_cancelled,
@@ -1673,13 +1973,11 @@ impl<'a> PathStepProjection<'a> {
                 QueryPostprocessingStage::EvidenceOwnerFinalization,
                 is_cancelled,
             )?;
-            let mut cloned = Vec::with_capacity(records.len());
-            for record in records {
+            for _ in records.iter() {
                 work.step(QueryPostprocessingStage::EvidenceClone, is_cancelled)?;
-                cloned.push((*record).clone());
             }
-            evidence.insert(*owner_id, cloned);
         }
+        let evidence = evidence_refs;
 
         let mut correlations = BTreeMap::new();
         let mut effective_profile_ids = BTreeSet::new();
@@ -1744,7 +2042,7 @@ impl<'a> PathStepProjection<'a> {
         if let Some(evidence) = evidence {
             for record in evidence {
                 work.step(QueryPostprocessingStage::EvidenceClone, is_cancelled)?;
-                cloned_evidence.push(record.clone());
+                cloned_evidence.push((*record).clone());
             }
         }
 
@@ -1941,7 +2239,18 @@ fn site_correlation_map(matrix: &ProfileMatrixRecord) -> BTreeMap<&str, &Profile
 }
 
 pub fn render_condition(value: &serde_json::Value) -> String {
-    serde_json::from_value::<Condition>(value.clone())
+    if let Value::Object(map) = value
+        && map.len() == 2
+        && let Some(Value::Array(items)) = map.get("conditions")
+        && items.is_empty()
+    {
+        match map.get("op").and_then(Value::as_str) {
+            Some("all") => return "true".to_owned(),
+            Some("any") => return "false".to_owned(),
+            _ => {}
+        }
+    }
+    Condition::deserialize(value)
         .map(|condition| condition.render())
         .unwrap_or_else(|_| value.to_string())
 }

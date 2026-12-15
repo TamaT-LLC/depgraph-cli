@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use depgraph_protocol::Condition;
 use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, SiteRecord};
+use serde::Deserialize as _;
 
 use super::{
     BlockerKind, FindingBlocker, FindingEvidenceRef, FindingIdentity, FindingKind, HealthFinding,
@@ -88,6 +89,61 @@ fn analyze_subject<'a>(
             usage.push(*edge);
         }
     }
+    let is_go_subject = node
+        .properties
+        .get("language")
+        .and_then(serde_json::Value::as_str)
+        == Some("go");
+    let applicable = applicable_profiles(index, node, budget, is_cancelled)?;
+    let mut usage_profiles = BTreeSet::new();
+    for edge in &usage {
+        budget.step(is_cancelled)?;
+        let profile_id = if is_go_subject {
+            go_profile_representative(&index.go_profile_representatives, edge.profile_id.as_str())
+        } else {
+            edge.profile_id.as_str()
+        };
+        usage_profiles.insert(profile_id);
+    }
+    if kind == FindingKind::UnusedFile && is_go_subject {
+        // The Go worker's import edge targets the package/module node, not an
+        // arbitrary source file.  An exact package import therefore accounts
+        // for every source file in that package for the matching profile.
+        if let Some(package_profiles) = local.go_file_usage_profiles.get(node.id.as_str()) {
+            usage_profiles.extend(package_profiles.iter().copied());
+        }
+        // A Go main package is selected by the build as an entry surface even
+        // when no repository edge points at its source file. The index has
+        // already evaluated each file's build condition for each real Go
+        // profile, so an inactive file cannot make this entry treatment hide
+        // an UnusedFile finding.
+        let is_go_test = node
+            .properties
+            .get("test")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if !is_go_test
+            && local.go_main_file_ids.contains(node.id.as_str())
+            && let Some(active_profiles) = local.go_file_active_profiles.get(node.id.as_str())
+        {
+            usage_profiles.extend(active_profiles.iter().copied());
+        }
+    }
+    let mut unused_across_profiles = true;
+    // Usage is sparse in the common case. Scan the profiles that actually
+    // supplied definite usage evidence instead of visiting every applicable
+    // profile, while still rejecting usage from missing profile records.
+    for profile_id in &usage_profiles {
+        budget.step(is_cancelled)?;
+        if index.profiles_by_id.contains_key(profile_id) && applicable.contains(profile_id) {
+            unused_across_profiles = false;
+            break;
+        }
+    }
+    if !unused_across_profiles {
+        return Ok(None);
+    }
+
     let mut blockers = Vec::new();
     collect_surface_blockers(node, &mut blockers);
     collect_edge_blockers(&incoming_usage, &mut blockers, budget, is_cancelled)?;
@@ -101,12 +157,6 @@ fn analyze_subject<'a>(
                     .to_owned(),
         });
     }
-    let is_go_subject = node
-        .properties
-        .get("language")
-        .and_then(serde_json::Value::as_str)
-        == Some("go");
-    let applicable = applicable_profiles(index, node, budget, is_cancelled)?;
     if applicable.is_empty() {
         let detail = node
             .properties
@@ -143,39 +193,7 @@ fn analyze_subject<'a>(
             is_cancelled,
         )?;
     }
-    let mut usage_profiles = BTreeSet::new();
-    for edge in &usage {
-        budget.step(is_cancelled)?;
-        let profile_id = if is_go_subject {
-            go_profile_representative(&index.go_profile_representatives, edge.profile_id.as_str())
-        } else {
-            edge.profile_id.as_str()
-        };
-        usage_profiles.insert(profile_id);
-    }
     if kind == FindingKind::UnusedFile && is_go_subject {
-        // The Go worker's import edge targets the package/module node, not an
-        // arbitrary source file.  An exact package import therefore accounts
-        // for every source file in that package for the matching profile.
-        if let Some(package_profiles) = local.go_file_usage_profiles.get(node.id.as_str()) {
-            usage_profiles.extend(package_profiles.iter().copied());
-        }
-        // A Go main package is selected by the build as an entry surface even
-        // when no repository edge points at its source file. The index has
-        // already evaluated each file's build condition for each real Go
-        // profile, so an inactive file cannot make this entry treatment hide
-        // an UnusedFile finding.
-        let is_go_test = node
-            .properties
-            .get("test")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        if !is_go_test
-            && local.go_main_file_ids.contains(node.id.as_str())
-            && let Some(active_profiles) = local.go_file_active_profiles.get(node.id.as_str())
-        {
-            usage_profiles.extend(active_profiles.iter().copied());
-        }
         blockers.extend(
             local
                 .go_file_blockers
@@ -184,20 +202,6 @@ fn analyze_subject<'a>(
                 .flatten()
                 .cloned(),
         );
-    }
-    let mut unused_across_profiles = true;
-    // Usage is sparse in the common case. Scan the profiles that actually
-    // supplied definite usage evidence instead of visiting every applicable
-    // profile, while still rejecting usage from missing profile records.
-    for profile_id in &usage_profiles {
-        budget.step(is_cancelled)?;
-        if index.profiles_by_id.contains_key(profile_id) && applicable.contains(profile_id) {
-            unused_across_profiles = false;
-            break;
-        }
-    }
-    if !unused_across_profiles {
-        return Ok(None);
     }
     if usage.is_empty() && applicable.is_empty() && incoming.is_empty() {
         // Keep isolated subjects; they are unused unless blocked.
@@ -1544,14 +1548,38 @@ fn combine_go_condition_states(states: Vec<GoConditionState>) -> GoConditionStat
 }
 
 fn parse_go_condition(value: &serde_json::Value) -> Option<Condition> {
-    if value.as_object().is_some_and(|object| object.is_empty()) {
-        Some(Condition::default())
-    } else {
-        serde_json::from_value(value.clone()).ok()
+    if let Some(object) = value.as_object() {
+        if object.is_empty() {
+            return Some(Condition::default());
+        }
+        if object.len() == 2
+            && object.get("op").and_then(serde_json::Value::as_str) == Some("all")
+            && object
+                .get("conditions")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            return Some(Condition::default());
+        }
     }
+    Condition::deserialize(value).ok()
 }
 
 fn go_condition_is_always(value: &serde_json::Value) -> bool {
+    if let Some(object) = value.as_object() {
+        if object.is_empty() {
+            return true;
+        }
+        if object.len() == 2
+            && object.get("op").and_then(serde_json::Value::as_str) == Some("all")
+            && object
+                .get("conditions")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            return true;
+        }
+    }
     matches!(
         parse_go_condition(value),
         Some(Condition::All { conditions }) if conditions.is_empty()

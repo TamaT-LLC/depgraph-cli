@@ -1,6 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io,
+};
 
-use depgraph_store::{EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, SiteRecord};
+use depgraph_store::GraphSnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -189,6 +193,140 @@ impl std::error::Error for BoundedQueryPlanningError {}
 
 pub type BoundedQueryPlanningResult<T> = Result<T, BoundedQueryPlanningError>;
 
+#[derive(Serialize)]
+struct ClosedNodeRef<'a> {
+    id: &'a str,
+    kind: &'a str,
+    locator: &'a str,
+    display_name: &'a str,
+}
+
+#[derive(Serialize)]
+struct ClosedEdgeRef<'a> {
+    id: &'a str,
+    kind: &'a str,
+    phase: &'a str,
+    environment: &'a str,
+    profile_id: &'a str,
+    resolution_status: &'a str,
+    precision: &'a str,
+    condition: &'a str,
+    generated: bool,
+    source: &'a str,
+    target: &'a str,
+    site_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ClosedSiteRef<'a> {
+    id: &'a str,
+    kind: &'a str,
+    specifier: Option<&'a str>,
+    profile_id: &'a str,
+    resolution_status: &'a str,
+    precision: &'a str,
+    condition: &'a str,
+    reason: Option<&'a str>,
+    source: &'a str,
+    target_ids: &'a [&'a str],
+}
+
+#[derive(Serialize)]
+struct ClosedEvidenceRef<'a> {
+    owner_type: &'a str,
+    owner_id: &'a str,
+    ordinal: i64,
+    kind: &'a str,
+    extractor: &'a str,
+    extractor_version: &'a str,
+    path: &'a str,
+    start_line: u64,
+    start_column: u64,
+    end_line: u64,
+    end_column: u64,
+}
+
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CountingWriter(u64);
+
+impl io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(usize_u64(buf.len()));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_str_bytes(value: &str) -> u64 {
+    if !value
+        .bytes()
+        .any(|byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+    {
+        return usize_u64(value.len()).saturating_add(2);
+    }
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value)
+        .expect("closed bounded query string serialization cannot fail");
+    counter.0
+}
+
+fn json_opt_str_bytes(value: Option<&str>) -> u64 {
+    match value {
+        Some(value) => json_str_bytes(value),
+        None => 4,
+    }
+}
+
+fn json_u64_bytes(mut value: u64) -> u64 {
+    let mut digits = 1_u64;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn json_i64_bytes(value: i64) -> u64 {
+    if value < 0 {
+        json_u64_bytes(value.unsigned_abs()).saturating_add(1)
+    } else {
+        json_u64_bytes(value.cast_unsigned())
+    }
+}
+
+fn json_bool_bytes(value: bool) -> u64 {
+    if value { 4 } else { 5 }
+}
+
+fn hash_sorted_arena(hasher: &mut Sha256, arena: &[u8], spans: &mut [(usize, usize)]) {
+    spans.sort_unstable_by(|left, right| arena[left.0..left.1].cmp(&arena[right.0..right.1]));
+    for (index, &(start, end)) in spans.iter().enumerate() {
+        if index > 0 {
+            hasher.update(b",");
+        }
+        hasher.update(&arena[start..end]);
+    }
+}
+
+fn format_sha256(namespace: &str, hasher: Sha256) -> String {
+    format!("{namespace}:sha256:{}", hex::encode(hasher.finalize()))
+}
+
 /// Computes the portable graph digest used by bounded-query planning.
 ///
 /// Only the closed query-visible graph is included. Scan roots, checkout
@@ -196,28 +334,127 @@ pub type BoundedQueryPlanningResult<T> = Result<T, BoundedQueryPlanningError>;
 /// are deliberately excluded.
 #[must_use]
 pub fn bounded_query_graph_digest(snapshot: &GraphSnapshot) -> String {
-    let mut nodes = snapshot.nodes.iter().map(closed_node).collect::<Vec<_>>();
-    let mut edges = snapshot.edges.iter().map(closed_edge).collect::<Vec<_>>();
-    let mut sites = snapshot.sites.iter().map(closed_site).collect::<Vec<_>>();
-    let mut evidence = snapshot
-        .evidence
-        .iter()
-        .map(closed_evidence)
-        .collect::<Vec<_>>();
-    sort_values(&mut nodes);
-    sort_values(&mut edges);
-    sort_values(&mut sites);
-    sort_values(&mut evidence);
-    digest_json(
-        "bounded-query-graph",
-        &json!({
-            "schema": BOUNDED_QUERY_STATISTICS_VERSION,
-            "nodes": nodes,
-            "edges": edges,
-            "sites": sites,
-            "evidence": evidence,
-        }),
+    let mut hasher = Sha256::new();
+    let mut arena = Vec::<u8>::new();
+    let mut spans = Vec::<(usize, usize)>::new();
+    let mut target_ids_buf = Vec::<&str>::new();
+
+    hasher.update(b"{\"schema\":");
+    serde_json::to_writer(
+        &mut Sha256Writer(&mut hasher),
+        BOUNDED_QUERY_STATISTICS_VERSION,
     )
+    .expect("bounded query schema serialization cannot fail");
+
+    hasher.update(b",\"nodes\":[");
+    arena.clear();
+    spans.clear();
+    spans.reserve(snapshot.nodes.len());
+    for node in &snapshot.nodes {
+        let start = arena.len();
+        serde_json::to_writer(
+            &mut arena,
+            &ClosedNodeRef {
+                id: &node.id,
+                kind: &node.kind,
+                locator: &node.locator,
+                display_name: &node.display_name,
+            },
+        )
+        .expect("closed bounded query node serialization cannot fail");
+        spans.push((start, arena.len()));
+    }
+    hash_sorted_arena(&mut hasher, &arena, &mut spans);
+
+    hasher.update(b"],\"edges\":[");
+    arena.clear();
+    spans.clear();
+    spans.reserve(snapshot.edges.len());
+    for edge in &snapshot.edges {
+        let condition = canonical_condition_cow(&edge.condition);
+        let start = arena.len();
+        serde_json::to_writer(
+            &mut arena,
+            &ClosedEdgeRef {
+                id: &edge.id,
+                kind: &edge.kind,
+                phase: &edge.phase,
+                environment: &edge.environment,
+                profile_id: &edge.profile_id,
+                resolution_status: &edge.resolution_status,
+                precision: &edge.precision,
+                condition: condition.as_ref(),
+                generated: edge.generated,
+                source: &edge.source,
+                target: &edge.target,
+                site_id: edge.site_id.as_deref(),
+            },
+        )
+        .expect("closed bounded query edge serialization cannot fail");
+        spans.push((start, arena.len()));
+    }
+    hash_sorted_arena(&mut hasher, &arena, &mut spans);
+
+    hasher.update(b"],\"sites\":[");
+    arena.clear();
+    spans.clear();
+    spans.reserve(snapshot.sites.len());
+    for site in &snapshot.sites {
+        let condition = canonical_condition_cow(&site.condition);
+        target_ids_buf.clear();
+        target_ids_buf.extend(site.target_ids.iter().map(String::as_str));
+        target_ids_buf.sort_unstable();
+        target_ids_buf.dedup();
+        let start = arena.len();
+        serde_json::to_writer(
+            &mut arena,
+            &ClosedSiteRef {
+                id: &site.id,
+                kind: &site.kind,
+                specifier: site.specifier.as_deref(),
+                profile_id: &site.profile_id,
+                resolution_status: &site.resolution_status,
+                precision: &site.precision,
+                condition: condition.as_ref(),
+                reason: site.reason.as_deref(),
+                source: &site.source,
+                target_ids: &target_ids_buf,
+            },
+        )
+        .expect("closed bounded query site serialization cannot fail");
+        spans.push((start, arena.len()));
+    }
+    hash_sorted_arena(&mut hasher, &arena, &mut spans);
+
+    hasher.update(b"],\"evidence\":[");
+    arena.clear();
+    spans.clear();
+    spans.reserve(snapshot.evidence.len());
+    for evidence in &snapshot.evidence {
+        let start = arena.len();
+        serde_json::to_writer(
+            &mut arena,
+            &ClosedEvidenceRef {
+                owner_type: &evidence.owner_type,
+                owner_id: &evidence.owner_id,
+                ordinal: evidence.ordinal,
+                kind: &evidence.kind,
+                extractor: &evidence.extractor,
+                extractor_version: &evidence.extractor_version,
+                path: &evidence.path,
+                start_line: evidence.start_line,
+                start_column: evidence.start_column,
+                end_line: evidence.end_line,
+                end_column: evidence.end_column,
+            },
+        )
+        .expect("closed bounded query evidence serialization cannot fail");
+        spans.push((start, arena.len()));
+    }
+    hash_sorted_arena(&mut hasher, &arena, &mut spans);
+    hasher.update(b"]}");
+
+    format_sha256("bounded-query-graph", hasher)
 }
 
 #[must_use]
@@ -225,7 +462,310 @@ pub fn collect_bounded_query_statistics(
     _snapshot_id: &str,
     snapshot: &GraphSnapshot,
 ) -> SnapshotCardinalityStatistics {
-    let graph_digest = bounded_query_graph_digest(snapshot);
+    let mut hasher = Sha256::new();
+    let mut arena = Vec::<u8>::new();
+    let mut spans = Vec::<(usize, usize)>::new();
+    let mut target_ids_buf = Vec::<&str>::new();
+
+    hasher.update(b"{\"schema\":");
+    serde_json::to_writer(
+        &mut Sha256Writer(&mut hasher),
+        BOUNDED_QUERY_STATISTICS_VERSION,
+    )
+    .expect("bounded query schema serialization cannot fail");
+
+    // Nodes pass: digest + kind counts + field/entity byte bounds
+    let mut nodes_by_kind_ref = HashMap::<&str, u64>::new();
+    let mut node_id_max = 0_u64;
+    let mut node_kind_max = 0_u64;
+    let mut node_locator_max = 0_u64;
+    let mut node_display_name_max = 0_u64;
+    let mut node_entity_max = 0_u64;
+
+    hasher.update(b",\"nodes\":[");
+    arena.clear();
+    spans.clear();
+    spans.reserve(snapshot.nodes.len());
+    for node in &snapshot.nodes {
+        *nodes_by_kind_ref.entry(node.kind.as_str()).or_default() += 1;
+        node_id_max = node_id_max.max(json_str_bytes(&node.id));
+        node_kind_max = node_kind_max.max(json_str_bytes(&node.kind));
+        node_locator_max = node_locator_max.max(json_str_bytes(&node.locator));
+        node_display_name_max = node_display_name_max.max(json_str_bytes(&node.display_name));
+
+        let start = arena.len();
+        serde_json::to_writer(
+            &mut arena,
+            &ClosedNodeRef {
+                id: &node.id,
+                kind: &node.kind,
+                locator: &node.locator,
+                display_name: &node.display_name,
+            },
+        )
+        .expect("closed bounded query node serialization cannot fail");
+        let end = arena.len();
+        node_entity_max = node_entity_max.max(usize_u64(end - start));
+        spans.push((start, end));
+    }
+    hash_sorted_arena(&mut hasher, &arena, &mut spans);
+
+    // Edges pass: digest + counts + forward/reverse degrees + field/entity byte bounds
+    let mut edges_by_kind_ref = HashMap::<&str, u64>::new();
+    let mut edges_by_profile_ref = HashMap::<&str, u64>::new();
+    let mut edges_by_phase_ref = HashMap::<&str, u64>::new();
+    let mut forward_degrees = HashMap::<(&str, &str), u64>::new();
+    let mut reverse_degrees = HashMap::<(&str, &str), u64>::new();
+    let mut edge_id_max = 0_u64;
+    let mut edge_kind_max = 0_u64;
+    let mut edge_phase_max = 0_u64;
+    let mut edge_environment_max = 0_u64;
+    let mut edge_profile_id_max = 0_u64;
+    let mut edge_resolution_status_max = 0_u64;
+    let mut edge_precision_max = 0_u64;
+    let mut edge_condition_max = 0_u64;
+    let mut edge_generated_max = 0_u64;
+    let mut edge_entity_max = 0_u64;
+
+    hasher.update(b"],\"edges\":[");
+    arena.clear();
+    spans.clear();
+    spans.reserve(snapshot.edges.len());
+    for edge in &snapshot.edges {
+        let kind = edge.kind.as_str();
+        *edges_by_kind_ref.entry(kind).or_default() += 1;
+        *edges_by_profile_ref
+            .entry(edge.profile_id.as_str())
+            .or_default() += 1;
+        *edges_by_phase_ref.entry(edge.phase.as_str()).or_default() += 1;
+        *forward_degrees
+            .entry((edge.source.as_str(), kind))
+            .or_default() += 1;
+        *reverse_degrees
+            .entry((edge.target.as_str(), kind))
+            .or_default() += 1;
+
+        let condition = canonical_condition_cow(&edge.condition);
+        edge_id_max = edge_id_max.max(json_str_bytes(&edge.id));
+        edge_kind_max = edge_kind_max.max(json_str_bytes(&edge.kind));
+        edge_phase_max = edge_phase_max.max(json_str_bytes(&edge.phase));
+        edge_environment_max = edge_environment_max.max(json_str_bytes(&edge.environment));
+        edge_profile_id_max = edge_profile_id_max.max(json_str_bytes(&edge.profile_id));
+        edge_resolution_status_max =
+            edge_resolution_status_max.max(json_str_bytes(&edge.resolution_status));
+        edge_precision_max = edge_precision_max.max(json_str_bytes(&edge.precision));
+        edge_condition_max = edge_condition_max.max(json_str_bytes(condition.as_ref()));
+        edge_generated_max = edge_generated_max.max(json_bool_bytes(edge.generated));
+
+        let start = arena.len();
+        serde_json::to_writer(
+            &mut arena,
+            &ClosedEdgeRef {
+                id: &edge.id,
+                kind: &edge.kind,
+                phase: &edge.phase,
+                environment: &edge.environment,
+                profile_id: &edge.profile_id,
+                resolution_status: &edge.resolution_status,
+                precision: &edge.precision,
+                condition: condition.as_ref(),
+                generated: edge.generated,
+                source: &edge.source,
+                target: &edge.target,
+                site_id: edge.site_id.as_deref(),
+            },
+        )
+        .expect("closed bounded query edge serialization cannot fail");
+        let end = arena.len();
+        edge_entity_max = edge_entity_max.max(usize_u64(end - start));
+        spans.push((start, end));
+    }
+    hash_sorted_arena(&mut hasher, &arena, &mut spans);
+
+    // Sites pass: digest + counts + field/entity byte bounds
+    let mut sites_by_kind_ref = HashMap::<&str, u64>::new();
+    let mut sites_by_profile_ref = HashMap::<&str, u64>::new();
+    let mut site_id_max = 4_u64;
+    let mut site_kind_max = 4_u64;
+    let mut site_specifier_max = 4_u64;
+    let mut site_profile_id_max = 4_u64;
+    let mut site_resolution_status_max = 4_u64;
+    let mut site_precision_max = 4_u64;
+    let mut site_condition_max = 4_u64;
+    let mut site_reason_max = 4_u64;
+    let mut site_entity_max = 4_u64;
+
+    hasher.update(b"],\"sites\":[");
+    arena.clear();
+    spans.clear();
+    spans.reserve(snapshot.sites.len());
+    for site in &snapshot.sites {
+        *sites_by_kind_ref.entry(site.kind.as_str()).or_default() += 1;
+        *sites_by_profile_ref
+            .entry(site.profile_id.as_str())
+            .or_default() += 1;
+
+        let condition = canonical_condition_cow(&site.condition);
+        site_id_max = site_id_max.max(json_str_bytes(&site.id));
+        site_kind_max = site_kind_max.max(json_str_bytes(&site.kind));
+        site_specifier_max = site_specifier_max.max(json_opt_str_bytes(site.specifier.as_deref()));
+        site_profile_id_max = site_profile_id_max.max(json_str_bytes(&site.profile_id));
+        site_resolution_status_max =
+            site_resolution_status_max.max(json_str_bytes(&site.resolution_status));
+        site_precision_max = site_precision_max.max(json_str_bytes(&site.precision));
+        site_condition_max = site_condition_max.max(json_str_bytes(condition.as_ref()));
+        site_reason_max = site_reason_max.max(json_opt_str_bytes(site.reason.as_deref()));
+
+        target_ids_buf.clear();
+        target_ids_buf.extend(site.target_ids.iter().map(String::as_str));
+        target_ids_buf.sort_unstable();
+        target_ids_buf.dedup();
+
+        let start = arena.len();
+        serde_json::to_writer(
+            &mut arena,
+            &ClosedSiteRef {
+                id: &site.id,
+                kind: &site.kind,
+                specifier: site.specifier.as_deref(),
+                profile_id: &site.profile_id,
+                resolution_status: &site.resolution_status,
+                precision: &site.precision,
+                condition: condition.as_ref(),
+                reason: site.reason.as_deref(),
+                source: &site.source,
+                target_ids: &target_ids_buf,
+            },
+        )
+        .expect("closed bounded query site serialization cannot fail");
+        let end = arena.len();
+        site_entity_max = site_entity_max.max(usize_u64(end - start));
+        spans.push((start, end));
+    }
+    hash_sorted_arena(&mut hasher, &arena, &mut spans);
+
+    // Evidence pass: digest + kind counts + per-owner maxima + field/entity byte bounds
+    let mut evidence_by_kind_ref = HashMap::<&str, u64>::new();
+    let mut edge_evidence_counts = HashMap::<&str, u64>::new();
+    let mut site_evidence_counts = HashMap::<&str, u64>::new();
+    let mut ev_owner_type_max = 0_u64;
+    let mut ev_kind_max = 0_u64;
+    let mut ev_extractor_max = 0_u64;
+    let mut ev_extractor_version_max = 0_u64;
+    let mut ev_path_max = 0_u64;
+    let mut ev_start_line_max = 0_u64;
+    let mut ev_start_column_max = 0_u64;
+    let mut ev_end_line_max = 0_u64;
+    let mut ev_end_column_max = 0_u64;
+    let mut ev_ordinal_max = 0_u64;
+    let mut ev_entity_max = 0_u64;
+
+    hasher.update(b"],\"evidence\":[");
+    arena.clear();
+    spans.clear();
+    spans.reserve(snapshot.evidence.len());
+    for evidence in &snapshot.evidence {
+        *evidence_by_kind_ref
+            .entry(evidence.kind.as_str())
+            .or_default() += 1;
+        match evidence.owner_type.as_str() {
+            "edge" => {
+                *edge_evidence_counts
+                    .entry(evidence.owner_id.as_str())
+                    .or_default() += 1;
+            }
+            "site" => {
+                *site_evidence_counts
+                    .entry(evidence.owner_id.as_str())
+                    .or_default() += 1;
+            }
+            _ => {}
+        }
+
+        ev_owner_type_max = ev_owner_type_max.max(json_str_bytes(&evidence.owner_type));
+        ev_kind_max = ev_kind_max.max(json_str_bytes(&evidence.kind));
+        ev_extractor_max = ev_extractor_max.max(json_str_bytes(&evidence.extractor));
+        ev_extractor_version_max =
+            ev_extractor_version_max.max(json_str_bytes(&evidence.extractor_version));
+        ev_path_max = ev_path_max.max(json_str_bytes(&evidence.path));
+        ev_start_line_max = ev_start_line_max.max(json_u64_bytes(evidence.start_line));
+        ev_start_column_max = ev_start_column_max.max(json_u64_bytes(evidence.start_column));
+        ev_end_line_max = ev_end_line_max.max(json_u64_bytes(evidence.end_line));
+        ev_end_column_max = ev_end_column_max.max(json_u64_bytes(evidence.end_column));
+        ev_ordinal_max = ev_ordinal_max.max(json_i64_bytes(evidence.ordinal));
+
+        let start = arena.len();
+        serde_json::to_writer(
+            &mut arena,
+            &ClosedEvidenceRef {
+                owner_type: &evidence.owner_type,
+                owner_id: &evidence.owner_id,
+                ordinal: evidence.ordinal,
+                kind: &evidence.kind,
+                extractor: &evidence.extractor,
+                extractor_version: &evidence.extractor_version,
+                path: &evidence.path,
+                start_line: evidence.start_line,
+                start_column: evidence.start_column,
+                end_line: evidence.end_line,
+                end_column: evidence.end_column,
+            },
+        )
+        .expect("closed bounded query evidence serialization cannot fail");
+        let end = arena.len();
+        ev_entity_max = ev_entity_max.max(usize_u64(end - start));
+        spans.push((start, end));
+    }
+    hash_sorted_arena(&mut hasher, &arena, &mut spans);
+    hasher.update(b"]}");
+
+    let graph_digest = format_sha256("bounded-query-graph", hasher);
+    let closed_field_byte_bounds = ClosedFieldByteBounds {
+        node: BTreeMap::from([
+            ("display_name".to_owned(), node_display_name_max),
+            ("id".to_owned(), node_id_max),
+            ("kind".to_owned(), node_kind_max),
+            ("locator".to_owned(), node_locator_max),
+        ]),
+        edge: BTreeMap::from([
+            ("condition".to_owned(), edge_condition_max),
+            ("environment".to_owned(), edge_environment_max),
+            ("generated".to_owned(), edge_generated_max),
+            ("id".to_owned(), edge_id_max),
+            ("kind".to_owned(), edge_kind_max),
+            ("phase".to_owned(), edge_phase_max),
+            ("precision".to_owned(), edge_precision_max),
+            ("profile_id".to_owned(), edge_profile_id_max),
+            ("resolution_status".to_owned(), edge_resolution_status_max),
+        ]),
+        site: BTreeMap::from([
+            ("condition".to_owned(), site_condition_max),
+            ("id".to_owned(), site_id_max),
+            ("kind".to_owned(), site_kind_max),
+            ("precision".to_owned(), site_precision_max),
+            ("profile_id".to_owned(), site_profile_id_max),
+            ("reason".to_owned(), site_reason_max),
+            ("resolution_status".to_owned(), site_resolution_status_max),
+            ("specifier".to_owned(), site_specifier_max),
+        ]),
+        evidence: BTreeMap::from([
+            ("end_column".to_owned(), ev_end_column_max),
+            ("end_line".to_owned(), ev_end_line_max),
+            ("extractor".to_owned(), ev_extractor_max),
+            ("extractor_version".to_owned(), ev_extractor_version_max),
+            ("kind".to_owned(), ev_kind_max),
+            ("ordinal".to_owned(), ev_ordinal_max),
+            ("owner_type".to_owned(), ev_owner_type_max),
+            ("path".to_owned(), ev_path_max),
+            ("start_column".to_owned(), ev_start_column_max),
+            ("start_line".to_owned(), ev_start_line_max),
+        ]),
+        node_entity: node_entity_max,
+        edge_entity: edge_entity_max,
+        site_entity: site_entity_max,
+        evidence_entity: ev_entity_max,
+    };
+
     let mut statistics = SnapshotCardinalityStatistics {
         statistics_version: BOUNDED_QUERY_STATISTICS_VERSION.to_owned(),
         snapshot_id: bounded_query_snapshot_id(&graph_digest),
@@ -235,28 +775,38 @@ pub fn collect_bounded_query_statistics(
         edge_count: usize_u64(snapshot.edges.len()),
         site_count: usize_u64(snapshot.sites.len()),
         evidence_count: usize_u64(snapshot.evidence.len()),
-        nodes_by_kind: counts(snapshot.nodes.iter().map(|item| item.kind.as_str())),
-        edges_by_kind: counts(snapshot.edges.iter().map(|item| item.kind.as_str())),
-        edges_by_profile: counts(snapshot.edges.iter().map(|item| item.profile_id.as_str())),
-        edges_by_phase: counts(snapshot.edges.iter().map(|item| item.phase.as_str())),
-        maximum_forward_degree_by_kind: maximum_degree_cardinalities(
-            &snapshot.edges,
-            QueryDirection::Forward,
-        ),
-        maximum_reverse_degree_by_kind: maximum_degree_cardinalities(
-            &snapshot.edges,
-            QueryDirection::Reverse,
-        ),
-        sites_by_kind: counts(snapshot.sites.iter().map(|item| item.kind.as_str())),
-        sites_by_profile: counts(snapshot.sites.iter().map(|item| item.profile_id.as_str())),
-        evidence_by_kind: counts(snapshot.evidence.iter().map(|item| item.kind.as_str())),
-        max_evidence_per_edge: maximum_evidence_per_owner(&snapshot.evidence, "edge"),
-        max_evidence_per_site: maximum_evidence_per_owner(&snapshot.evidence, "site"),
-        closed_field_byte_bounds: closed_field_byte_bounds(snapshot),
+        nodes_by_kind: to_owned_btree(nodes_by_kind_ref),
+        edges_by_kind: to_owned_btree(edges_by_kind_ref),
+        edges_by_profile: to_owned_btree(edges_by_profile_ref),
+        edges_by_phase: to_owned_btree(edges_by_phase_ref),
+        maximum_forward_degree_by_kind: maximum_by_kind(forward_degrees),
+        maximum_reverse_degree_by_kind: maximum_by_kind(reverse_degrees),
+        sites_by_kind: to_owned_btree(sites_by_kind_ref),
+        sites_by_profile: to_owned_btree(sites_by_profile_ref),
+        evidence_by_kind: to_owned_btree(evidence_by_kind_ref),
+        max_evidence_per_edge: edge_evidence_counts.values().copied().max().unwrap_or(0),
+        max_evidence_per_site: site_evidence_counts.values().copied().max().unwrap_or(0),
+        closed_field_byte_bounds,
         metadata_digest: String::new(),
     };
     statistics.metadata_digest = statistics_digest(&statistics);
     statistics
+}
+
+fn to_owned_btree(counts: HashMap<&str, u64>) -> BTreeMap<String, u64> {
+    counts
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+}
+
+fn maximum_by_kind(degrees: HashMap<(&str, &str), u64>) -> BTreeMap<String, u64> {
+    let mut maximums = HashMap::<&str, u64>::new();
+    for ((_, kind), count) in degrees {
+        let maximum = maximums.entry(kind).or_default();
+        *maximum = (*maximum).max(count);
+    }
+    to_owned_btree(maximums)
 }
 
 pub fn plan_bounded_query(
@@ -482,11 +1032,43 @@ fn plan_bounded_query_from_verified_statistics(
 
 #[must_use]
 pub fn bounded_query_plan_digest(plan: &BoundedQueryPlan) -> String {
-    let mut payload = plan.clone();
-    payload.plan_digest.clear();
-    digest_json(
+    #[derive(Serialize)]
+    struct PlanDigestRef<'a> {
+        schema_version: &'a str,
+        contract_version: &'a str,
+        limit_version: &'a str,
+        typed_ast_digest: &'a str,
+        snapshot_id: &'a str,
+        graph_digest: &'a str,
+        redacted_typed_ast_shape: &'a Value,
+        snapshot_statistics: &'a SnapshotCardinalityStatistics,
+        cardinality_inputs: &'a QueryCardinalityInputs,
+        operators: &'a [BoundedQueryOperatorPlan],
+        bounds: &'a BoundedQueryResourceBounds,
+        limits: &'a BoundedQueryLimits,
+        admitted: bool,
+        reasons: &'a [QueryAdmissionReason],
+        plan_digest: &'static str,
+    }
+    digest_serializable(
         "bounded-query-plan",
-        &serde_json::to_value(payload).expect("bounded query plan serialization cannot fail"),
+        &PlanDigestRef {
+            schema_version: &plan.schema_version,
+            contract_version: &plan.contract_version,
+            limit_version: &plan.limit_version,
+            typed_ast_digest: &plan.typed_ast_digest,
+            snapshot_id: &plan.snapshot_id,
+            graph_digest: &plan.graph_digest,
+            redacted_typed_ast_shape: &plan.redacted_typed_ast_shape,
+            snapshot_statistics: &plan.snapshot_statistics,
+            cardinality_inputs: &plan.cardinality_inputs,
+            operators: &plan.operators,
+            bounds: &plan.bounds,
+            limits: &plan.limits,
+            admitted: plan.admitted,
+            reasons: &plan.reasons,
+            plan_digest: "",
+        },
     )
 }
 
@@ -553,11 +1135,55 @@ pub(crate) fn bounded_query_snapshot_id(graph_digest: &str) -> String {
 }
 
 fn statistics_digest(statistics: &SnapshotCardinalityStatistics) -> String {
-    let mut payload = statistics.clone();
-    payload.metadata_digest.clear();
-    digest_json(
+    #[derive(Serialize)]
+    struct StatisticsDigestRef<'a> {
+        statistics_version: &'a str,
+        snapshot_id: &'a str,
+        graph_digest: &'a str,
+        node_count: u64,
+        profile_count: u64,
+        edge_count: u64,
+        site_count: u64,
+        evidence_count: u64,
+        nodes_by_kind: &'a BTreeMap<String, u64>,
+        edges_by_kind: &'a BTreeMap<String, u64>,
+        edges_by_profile: &'a BTreeMap<String, u64>,
+        edges_by_phase: &'a BTreeMap<String, u64>,
+        maximum_forward_degree_by_kind: &'a BTreeMap<String, u64>,
+        maximum_reverse_degree_by_kind: &'a BTreeMap<String, u64>,
+        sites_by_kind: &'a BTreeMap<String, u64>,
+        sites_by_profile: &'a BTreeMap<String, u64>,
+        evidence_by_kind: &'a BTreeMap<String, u64>,
+        max_evidence_per_edge: u64,
+        max_evidence_per_site: u64,
+        closed_field_byte_bounds: &'a ClosedFieldByteBounds,
+        metadata_digest: &'static str,
+    }
+    digest_serializable(
         "bounded-query-statistics",
-        &serde_json::to_value(payload).expect("bounded query statistics serialization cannot fail"),
+        &StatisticsDigestRef {
+            statistics_version: &statistics.statistics_version,
+            snapshot_id: &statistics.snapshot_id,
+            graph_digest: &statistics.graph_digest,
+            node_count: statistics.node_count,
+            profile_count: statistics.profile_count,
+            edge_count: statistics.edge_count,
+            site_count: statistics.site_count,
+            evidence_count: statistics.evidence_count,
+            nodes_by_kind: &statistics.nodes_by_kind,
+            edges_by_kind: &statistics.edges_by_kind,
+            edges_by_profile: &statistics.edges_by_profile,
+            edges_by_phase: &statistics.edges_by_phase,
+            maximum_forward_degree_by_kind: &statistics.maximum_forward_degree_by_kind,
+            maximum_reverse_degree_by_kind: &statistics.maximum_reverse_degree_by_kind,
+            sites_by_kind: &statistics.sites_by_kind,
+            sites_by_profile: &statistics.sites_by_profile,
+            evidence_by_kind: &statistics.evidence_by_kind,
+            max_evidence_per_edge: statistics.max_evidence_per_edge,
+            max_evidence_per_site: statistics.max_evidence_per_site,
+            closed_field_byte_bounds: &statistics.closed_field_byte_bounds,
+            metadata_digest: "",
+        },
     )
 }
 
@@ -894,176 +1520,19 @@ fn quantifier_counts(expression: Option<&TypedExpression>) -> (u64, u64, u64) {
     }
 }
 
-fn maximum_degree_cardinalities(
-    edges: &[EdgeRecord],
-    direction: QueryDirection,
-) -> BTreeMap<String, u64> {
-    let mut cardinalities = BTreeMap::<String, BTreeMap<String, u64>>::new();
-    for edge in edges {
-        let node = match direction {
-            QueryDirection::Forward => &edge.source,
-            QueryDirection::Reverse => &edge.target,
-        };
-        *cardinalities
-            .entry(node.clone())
-            .or_default()
-            .entry(edge.kind.clone())
-            .or_default() += 1;
-    }
-    let mut maximums = BTreeMap::<String, u64>::new();
-    for by_kind in cardinalities.into_values() {
-        for (kind, count) in by_kind {
-            let maximum = maximums.entry(kind).or_default();
-            *maximum = (*maximum).max(count);
+fn canonical_condition_cow(condition: &Value) -> Cow<'static, str> {
+    if let Value::Object(map) = condition
+        && map.len() == 2
+        && let Some(Value::Array(items)) = map.get("conditions")
+        && items.is_empty()
+    {
+        match map.get("op").and_then(Value::as_str) {
+            Some("all") => return Cow::Borrowed("true"),
+            Some("any") => return Cow::Borrowed("false"),
+            _ => {}
         }
     }
-    maximums
-}
-
-fn closed_field_byte_bounds(snapshot: &GraphSnapshot) -> ClosedFieldByteBounds {
-    let node_values = snapshot.nodes.iter().map(closed_node).collect::<Vec<_>>();
-    let edge_values = snapshot.edges.iter().map(closed_edge).collect::<Vec<_>>();
-    let site_values = snapshot.sites.iter().map(closed_site).collect::<Vec<_>>();
-    let evidence_values = snapshot
-        .evidence
-        .iter()
-        .map(closed_evidence)
-        .collect::<Vec<_>>();
-    ClosedFieldByteBounds {
-        node: field_bounds(
-            &node_values,
-            &["id", "kind", "locator", "display_name"],
-            false,
-        ),
-        edge: field_bounds(
-            &edge_values,
-            &[
-                "id",
-                "kind",
-                "phase",
-                "environment",
-                "profile_id",
-                "resolution_status",
-                "precision",
-                "condition",
-                "generated",
-            ],
-            false,
-        ),
-        site: field_bounds(
-            &site_values,
-            &[
-                "id",
-                "kind",
-                "specifier",
-                "profile_id",
-                "resolution_status",
-                "precision",
-                "condition",
-                "reason",
-            ],
-            true,
-        ),
-        evidence: field_bounds(
-            &evidence_values,
-            &[
-                "owner_type",
-                "kind",
-                "extractor",
-                "extractor_version",
-                "path",
-                "start_line",
-                "start_column",
-                "end_line",
-                "end_column",
-                "ordinal",
-            ],
-            false,
-        ),
-        node_entity: maximum_json_bytes(&node_values),
-        edge_entity: maximum_json_bytes(&edge_values),
-        site_entity: maximum_json_bytes(&site_values).max(4),
-        evidence_entity: maximum_json_bytes(&evidence_values),
-    }
-}
-
-fn field_bounds(values: &[Value], fields: &[&str], nullable: bool) -> BTreeMap<String, u64> {
-    fields
-        .iter()
-        .map(|field| {
-            let mut maximum = if nullable { 4 } else { 0 };
-            for value in values {
-                if let Some(field_value) = value.get(field) {
-                    maximum = maximum.max(json_bytes(field_value));
-                }
-            }
-            ((*field).to_owned(), maximum)
-        })
-        .collect()
-}
-
-fn closed_node(node: &NodeRecord) -> Value {
-    json!({
-        "id": node.id,
-        "kind": node.kind,
-        "locator": node.locator,
-        "display_name": node.display_name,
-    })
-}
-
-fn closed_edge(edge: &EdgeRecord) -> Value {
-    json!({
-        "id": edge.id,
-        "kind": edge.kind,
-        "phase": edge.phase,
-        "environment": edge.environment,
-        "profile_id": edge.profile_id,
-        "resolution_status": edge.resolution_status,
-        "precision": edge.precision,
-        "condition": canonical_condition(&edge.condition),
-        "generated": edge.generated,
-        "source": edge.source,
-        "target": edge.target,
-        "site_id": edge.site_id,
-    })
-}
-
-fn closed_site(site: &SiteRecord) -> Value {
-    let mut target_ids = site.target_ids.clone();
-    target_ids.sort();
-    target_ids.dedup();
-    json!({
-        "id": site.id,
-        "kind": site.kind,
-        "specifier": site.specifier,
-        "profile_id": site.profile_id,
-        "resolution_status": site.resolution_status,
-        "precision": site.precision,
-        "condition": canonical_condition(&site.condition),
-        "reason": site.reason,
-        "source": site.source,
-        "target_ids": target_ids,
-    })
-}
-
-fn closed_evidence(evidence: &EvidenceRecord) -> Value {
-    json!({
-        "owner_type": evidence.owner_type,
-        "owner_id": evidence.owner_id,
-        "ordinal": evidence.ordinal,
-        "kind": evidence.kind,
-        "extractor": evidence.extractor,
-        "extractor_version": evidence.extractor_version,
-        "path": evidence.path,
-        "start_line": evidence.start_line,
-        "start_column": evidence.start_column,
-        "end_line": evidence.end_line,
-        "end_column": evidence.end_column,
-    })
-}
-
-fn canonical_condition(condition: &Value) -> String {
-    crate::render_condition(&canonicalize_json(condition))
+    Cow::Owned(crate::render_condition(&canonicalize_json(condition)))
 }
 
 fn canonicalize_json(value: &Value) -> Value {
@@ -1080,14 +1549,6 @@ fn canonicalize_json(value: &Value) -> Value {
         Value::Array(values) => Value::Array(values.iter().map(canonicalize_json).collect()),
         value => value.clone(),
     }
-}
-
-fn maximum_evidence_per_owner(evidence: &[EvidenceRecord], owner_type: &str) -> u64 {
-    let mut counts = BTreeMap::<&str, u64>::new();
-    for item in evidence.iter().filter(|item| item.owner_type == owner_type) {
-        *counts.entry(item.owner_id.as_str()).or_default() += 1;
-    }
-    counts.values().copied().max().unwrap_or(0)
 }
 
 fn redact_string_literals(value: &mut Value) {
@@ -1150,31 +1611,15 @@ fn operator(
     }
 }
 
-fn counts<'a>(items: impl Iterator<Item = &'a str>) -> BTreeMap<String, u64> {
-    let mut counts = BTreeMap::new();
-    for item in items {
-        *counts.entry(item.to_owned()).or_default() += 1;
-    }
-    counts
-}
-
-fn maximum_json_bytes(values: &[Value]) -> u64 {
-    values.iter().map(json_bytes).max().unwrap_or(0)
-}
-
 fn json_bytes(value: &Value) -> u64 {
-    usize_u64(
-        serde_json::to_vec(value)
-            .expect("closed bounded query field serialization cannot fail")
-            .len(),
-    )
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value)
+        .expect("closed bounded query field serialization cannot fail");
+    counter.0
 }
 
 fn stable_id_json_byte_bound(namespace: &str) -> u64 {
-    json_bytes(&Value::String(format!(
-        "{namespace}:sha256:{}",
-        "0".repeat(64)
-    )))
+    json_str_bytes(&format!("{namespace}:sha256:{}", "0".repeat(64)))
 }
 
 fn heterogeneous_json_array_byte_bound(item_count: u64, item_bytes: u64) -> u64 {
@@ -1188,27 +1633,16 @@ fn uniform_json_array_byte_bound(item_count: u64, item_byte_bound: u64) -> u64 {
 fn json_object_byte_bound(fields: &[(&str, u64)]) -> u64 {
     let members = fields
         .iter()
-        .map(|(key, value_bytes)| {
-            add(
-                add(json_bytes(&Value::String((*key).to_owned())), 1),
-                *value_bytes,
-            )
-        })
+        .map(|(key, value_bytes)| add(add(json_str_bytes(key), 1), *value_bytes))
         .fold(0, add);
     add(add(2, members), usize_u64(fields.len()).saturating_sub(1))
 }
 
-fn sort_values(values: &mut [Value]) {
-    values.sort_by_cached_key(|value| {
-        serde_json::to_vec(value).expect("closed bounded query graph serialization cannot fail")
-    });
-}
-
-fn digest_json(namespace: &str, value: &Value) -> String {
-    digest_bytes(
-        namespace,
-        &serde_json::to_vec(value).expect("canonical bounded query serialization cannot fail"),
-    )
+fn digest_serializable(namespace: &str, value: &impl Serialize) -> String {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut Sha256Writer(&mut hasher), value)
+        .expect("canonical bounded query serialization cannot fail");
+    format_sha256(namespace, hasher)
 }
 
 fn digest_bytes(namespace: &str, bytes: &[u8]) -> String {
@@ -1240,6 +1674,70 @@ fn usize_u64(value: usize) -> u64 {
 
 fn planning_error(code: &'static str, message: &'static str) -> BoundedQueryPlanningError {
     BoundedQueryPlanningError { code, message }
+}
+
+#[cfg(test)]
+fn closed_node(node: &depgraph_store::NodeRecord) -> Value {
+    json!({
+        "id": node.id,
+        "kind": node.kind,
+        "locator": node.locator,
+        "display_name": node.display_name,
+    })
+}
+
+#[cfg(test)]
+fn closed_edge(edge: &depgraph_store::EdgeRecord) -> Value {
+    json!({
+        "id": edge.id,
+        "kind": edge.kind,
+        "phase": edge.phase,
+        "environment": edge.environment,
+        "profile_id": edge.profile_id,
+        "resolution_status": edge.resolution_status,
+        "precision": edge.precision,
+        "condition": canonical_condition_cow(&edge.condition).into_owned(),
+        "generated": edge.generated,
+        "source": edge.source,
+        "target": edge.target,
+        "site_id": edge.site_id,
+    })
+}
+
+#[cfg(test)]
+fn closed_site(site: &depgraph_store::SiteRecord) -> Value {
+    let mut target_ids = site.target_ids.clone();
+    target_ids.sort();
+    target_ids.dedup();
+    json!({
+        "id": site.id,
+        "kind": site.kind,
+        "specifier": site.specifier,
+        "profile_id": site.profile_id,
+        "resolution_status": site.resolution_status,
+        "precision": site.precision,
+        "condition": canonical_condition_cow(&site.condition).into_owned(),
+        "reason": site.reason,
+        "source": site.source,
+        "target_ids": target_ids,
+    })
+}
+
+#[cfg(test)]
+fn closed_evidence(evidence: &depgraph_store::EvidenceRecord) -> Value {
+    json!({
+        "owner_type": evidence.owner_type,
+        "owner_id": evidence.owner_id,
+        "ordinal": evidence.ordinal,
+        "kind": evidence.kind,
+        "extractor": evidence.extractor,
+        "extractor_version": evidence.extractor_version,
+        "path": evidence.path,
+        "start_line": evidence.start_line,
+        "start_column": evidence.start_column,
+        "end_line": evidence.end_line,
+        "end_column": evidence.end_column,
+    })
 }
 
 #[cfg(test)]
@@ -1639,5 +2137,18 @@ mod tests {
         let plan = plan_bounded_query(&typed, "snapshot:stable", &snapshot(false)).unwrap();
         assert_eq!(plan.graph_digest, fixture.graph_digest);
         assert_eq!(plan.plan_digest, fixture.plan_digest);
+    }
+
+    #[test]
+    fn json_str_bytes_matches_serde_json_for_ascii_and_utf8() {
+        for byte in 0_u8..=127 {
+            let sample = format!("pre{}post", char::from(byte));
+            let expected = serde_json::to_vec(&sample).unwrap().len() as u64;
+            assert_eq!(super::json_str_bytes(&sample), expected, "byte={byte}");
+        }
+        for sample in ["", "日本語/パス", "quote\"slash\\ctrl\n\t\r", "emoji 🚀"] {
+            let expected = serde_json::to_vec(sample).unwrap().len() as u64;
+            assert_eq!(super::json_str_bytes(sample), expected, "sample={sample:?}");
+        }
     }
 }

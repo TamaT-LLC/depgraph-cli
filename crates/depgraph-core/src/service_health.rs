@@ -31,13 +31,14 @@ use crate::{
         analyze_changed_code_with_boundary_ids_cancellable, analyze_dependencies_cancellable,
         analyze_unused_cancellable, collection_digest,
         contract::collection_digest_with_policy,
-        finding_fingerprint, is_hotspot_subject_kind,
+        finding_fingerprint,
+        hotspot::score_hotspots_filtered_cancellable,
+        is_hotspot_subject_kind,
         range_checkpoint::HealthRangeCheckpointStore,
         ranged::{
             HealthRangeDiagnostics, RangeOrder, RangedHealthError, RangedUnusedOptions,
             analyze_dependencies_ranged, analyze_unused_ranged_to, load_dependency_projection,
         },
-        score_hotspots_cancellable,
     },
     impact::{
         GitChangedSet, is_resource_exhausted, map_changed_set_cancellable,
@@ -576,14 +577,14 @@ impl HealthHotspotsRequest {
         &self.node_kinds
     }
 
-    fn keeps(&self, finding: &HealthFinding) -> bool {
+    fn keeps_subject(&self, subject_kind: &str, path: Option<&str>) -> bool {
         let kind_matches =
-            self.node_kinds.is_empty() || self.node_kinds.contains(&finding.subject_kind);
+            self.node_kinds.is_empty() || self.node_kinds.iter().any(|kind| kind == subject_kind);
         let path_matches = self.path_prefixes.is_empty()
-            || finding.location.as_ref().is_some_and(|location| {
+            || path.is_some_and(|path| {
                 self.path_prefixes
                     .iter()
-                    .any(|prefix| path_has_directory_prefix(&location.path, prefix))
+                    .any(|prefix| path_has_directory_prefix(path, prefix))
             });
         kind_matches && path_matches
     }
@@ -1012,7 +1013,9 @@ impl DepgraphService {
             churn: churn_ok,
             runtime: !runtime.is_empty(),
         };
-        let findings = score_hotspots_cancellable(
+        // Filter only after the complete ranking is scored so normalized
+        // layers, IDs, and fingerprints do not depend on the filter.
+        let findings = score_hotspots_filtered_cancellable(
             &snapshot,
             request.weights,
             &churn,
@@ -1020,6 +1023,7 @@ impl DepgraphService {
             availability,
             MAX_HOTSPOT_SUBJECTS,
             MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS,
+            |subject_kind, path| request.keeps_subject(subject_kind, path),
             || cancellation.is_cancelled(),
         )
         .map_err(|error| match error {
@@ -1036,15 +1040,7 @@ impl DepgraphService {
                 None,
             ),
         })?;
-        // Filter only after the complete ranking is scored so normalized
-        // layers, IDs, and fingerprints do not depend on the filter.
-        let findings = bound_findings_to(
-            findings
-                .into_iter()
-                .filter(|finding| request.keeps(finding))
-                .collect(),
-            MAX_HOTSPOT_SUBJECTS,
-        )?;
+        let findings = bound_findings_to(findings, MAX_HOTSPOT_SUBJECTS)?;
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }

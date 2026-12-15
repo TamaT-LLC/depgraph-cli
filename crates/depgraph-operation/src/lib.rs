@@ -23,10 +23,12 @@ pub use runner::{
 };
 
 use std::{
+    cell::RefCell,
     fmt,
     fs::{File, OpenOptions},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -437,13 +439,26 @@ fn capability_digest(capabilities: &[AgentCapability]) -> Result<JournalDigest, 
     Ok(JournalDigest::sha256(bytes))
 }
 
-/// Canonical, size-bounded normalized input retained for durable execution.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CanonicalInput {
+#[derive(Debug)]
+struct CanonicalInputInner {
     encoded: String,
     value: Value,
+}
+
+/// Canonical, size-bounded normalized input retained for durable execution.
+#[derive(Clone, Debug)]
+pub struct CanonicalInput {
+    inner: Arc<CanonicalInputInner>,
     digest: JournalDigest,
 }
+
+impl PartialEq for CanonicalInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest && self.inner.encoded == other.inner.encoded
+    }
+}
+
+impl Eq for CanonicalInput {}
 
 impl CanonicalInput {
     pub fn new(value: &Value) -> Result<Self, JournalError> {
@@ -454,20 +469,19 @@ impl CanonicalInput {
         let value = serde_json::from_str(&encoded).map_err(|_| JournalError::InvalidArgument)?;
         let digest = JournalDigest::sha256(encoded.as_bytes());
         Ok(Self {
-            encoded,
-            value,
+            inner: Arc::new(CanonicalInputInner { encoded, value }),
             digest,
         })
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.encoded
+        &self.inner.encoded
     }
 
     #[must_use]
-    pub const fn value(&self) -> &Value {
-        &self.value
+    pub fn value(&self) -> &Value {
+        &self.inner.value
     }
 
     #[must_use]
@@ -476,21 +490,43 @@ impl CanonicalInput {
     }
 
     fn from_database(encoded: String, stored_digest: Vec<u8>) -> Result<Self, JournalError> {
+        Self::from_database_cached(encoded, stored_digest, None)
+    }
+
+    fn from_database_cached(
+        encoded: String,
+        stored_digest: Vec<u8>,
+        cache: Option<&RefCell<Option<Self>>>,
+    ) -> Result<Self, JournalError> {
         if encoded.len() > MAX_OPERATION_INPUT_BYTES {
+            return Err(JournalError::IntegrityFailure);
+        }
+        let expected_digest = JournalDigest::from_database(stored_digest)?;
+        if let Some(cache) = cache
+            && let Some(cached) = cache.borrow().as_ref()
+            && cached.digest == expected_digest
+            && cached.as_str() == encoded.as_str()
+        {
+            return Ok(cached.clone());
+        }
+        let digest = JournalDigest::sha256(encoded.as_bytes());
+        if digest != expected_digest {
             return Err(JournalError::IntegrityFailure);
         }
         let value = serde_json::from_str(&encoded).map_err(|_| JournalError::IntegrityFailure)?;
         let canonical =
             canonical_json_string(&value).map_err(|_| JournalError::IntegrityFailure)?;
-        let digest = JournalDigest::sha256(encoded.as_bytes());
-        if canonical != encoded || digest != JournalDigest::from_database(stored_digest)? {
+        if canonical != encoded {
             return Err(JournalError::IntegrityFailure);
         }
-        Ok(Self {
-            encoded,
-            value,
+        let input = Self {
+            inner: Arc::new(CanonicalInputInner { encoded, value }),
             digest,
-        })
+        };
+        if let Some(cache) = cache {
+            *cache.borrow_mut() = Some(input.clone());
+        }
+        Ok(input)
     }
 }
 
@@ -1299,6 +1335,7 @@ pub struct OperationJournal {
     enabled_capabilities: CapabilitySet,
     repository_root_seal: RepositoryRootSeal,
     has_retention_anchor: bool,
+    verified_input: RefCell<Option<CanonicalInput>>,
 }
 
 pub(crate) struct RunnerPurgeGuard {
@@ -1506,6 +1543,7 @@ impl OperationJournal {
             enabled_capabilities,
             repository_root_seal: root_seal.clone(),
             has_retention_anchor: version >= RETENTION_ANCHOR_JOURNAL_SCHEMA_VERSION,
+            verified_input: RefCell::new(None),
         };
         journal.validate_supported_read_only()?;
         if !root_seal.matches_live_root() {
@@ -1554,6 +1592,7 @@ impl OperationJournal {
             enabled_capabilities,
             repository_root_seal,
             has_retention_anchor: true,
+            verified_input: RefCell::new(None),
         };
         journal.initialize_schema()?;
         journal.validate()?;
@@ -1814,7 +1853,13 @@ impl OperationJournal {
         self.validate_transaction_root(&transaction)?;
         let now_ms = now_ms();
         validate_timestamp(now_ms)?;
-        let record = load_record_or_tombstone(&transaction, repository_id, operation_id, now_ms)?;
+        let record = load_record_or_tombstone(
+            &transaction,
+            repository_id,
+            operation_id,
+            now_ms,
+            Some(&self.verified_input),
+        )?;
         self.validate_record_repository(&record)?;
         commit_authorized(transaction, &self.repository_root_seal)?;
         Ok(record)
@@ -1832,7 +1877,13 @@ impl OperationJournal {
         self.validate_requested_repository(repository_id)?;
         let transaction = self.connection.unchecked_transaction()?;
         self.validate_transaction_root(&transaction)?;
-        let record = load_record_or_tombstone(&transaction, repository_id, operation_id, now_ms)?;
+        let record = load_record_or_tombstone(
+            &transaction,
+            repository_id,
+            operation_id,
+            now_ms,
+            Some(&self.verified_input),
+        )?;
         self.validate_record_repository(&record)?;
         validate_enabled_capabilities(&self.enabled_capabilities, &record)?;
         let raw = select_handoff_by_id(&transaction, operation_id.as_str())?
@@ -2273,17 +2324,31 @@ impl OperationJournal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_transaction_root(&transaction, &root_seal)?;
-        let record = load_active_record(&transaction, repository_id, operation_id, now_ms)?;
+        let mut record = load_active_record_with_cache(
+            &transaction,
+            repository_id,
+            operation_id,
+            now_ms,
+            Some(&self.verified_input),
+        )?;
         validate_enabled_capabilities(&enabled_capabilities, &record)?;
         validate_update_time(&record, now_ms)?;
         validate_lease_window(&record, now_ms, lease_expires_at_ms)?;
         validate_active_lease(&record, token_digest, now_ms)?;
-        transaction.execute(
+        let updated = transaction.execute(
             "UPDATE operations SET lease_expires_at_ms = ?1, updated_at_ms = ?2
              WHERE operation_id = ?3",
             params![lease_expires_at_ms, now_ms, operation_id.as_str()],
         )?;
-        let record = select_validated_by_id(&transaction, operation_id)?;
+        if updated != 1 {
+            return Err(JournalError::IntegrityFailure);
+        }
+        record
+            .lease
+            .as_mut()
+            .ok_or(JournalError::IntegrityFailure)?
+            .expires_at_ms = lease_expires_at_ms;
+        record.updated_at_ms = now_ms;
         commit_authorized(transaction, &root_seal)?;
         Ok(record)
     }
@@ -2304,7 +2369,13 @@ impl OperationJournal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_transaction_root(&transaction, &root_seal)?;
-        let record = load_active_record(&transaction, repository_id, operation_id, now_ms)?;
+        let mut record = load_active_record_with_cache(
+            &transaction,
+            repository_id,
+            operation_id,
+            now_ms,
+            Some(&self.verified_input),
+        )?;
         validate_enabled_capabilities(&enabled_capabilities, &record)?;
         validate_update_time(&record, now_ms)?;
         validate_before_deadline(&record, now_ms)?;
@@ -2312,14 +2383,18 @@ impl OperationJournal {
             return Err(JournalError::InvalidTransition);
         }
         validate_lease_token(&record, token_digest)?;
-        transaction.execute(
+        let updated = transaction.execute(
             "UPDATE operations
              SET lease_owner = NULL, lease_token_digest = NULL,
                  lease_expires_at_ms = NULL, updated_at_ms = ?1
              WHERE operation_id = ?2",
             params![now_ms, operation_id.as_str()],
         )?;
-        let record = select_validated_by_id(&transaction, operation_id)?;
+        if updated != 1 {
+            return Err(JournalError::IntegrityFailure);
+        }
+        record.lease = None;
+        record.updated_at_ms = now_ms;
         commit_authorized(transaction, &root_seal)?;
         Ok(record)
     }
@@ -2341,7 +2416,13 @@ impl OperationJournal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_transaction_root(&transaction, &root_seal)?;
-        let record = load_active_record(&transaction, repository_id, operation_id, now_ms)?;
+        let mut record = load_active_record_with_cache(
+            &transaction,
+            repository_id,
+            operation_id,
+            now_ms,
+            Some(&self.verified_input),
+        )?;
         validate_enabled_capabilities(&enabled_capabilities, &record)?;
         validate_update_time(&record, now_ms)?;
         validate_before_deadline(&record, now_ms)?;
@@ -2362,7 +2443,7 @@ impl OperationJournal {
         {
             return Err(JournalError::InvalidArgument);
         }
-        transaction.execute(
+        let updated = transaction.execute(
             "UPDATE operations
              SET progress_completed = ?1, updated_at_ms = ?2, progress_total = ?4
              WHERE operation_id = ?3",
@@ -2373,7 +2454,11 @@ impl OperationJournal {
                 u64_to_i64(progress.total_units)?,
             ],
         )?;
-        let record = select_validated_by_id(&transaction, operation_id)?;
+        if updated != 1 {
+            return Err(JournalError::IntegrityFailure);
+        }
+        record.progress = progress;
+        record.updated_at_ms = now_ms;
         commit_authorized(transaction, &root_seal)?;
         Ok(record)
     }
@@ -4507,9 +4592,19 @@ fn load_active_record(
     operation_id: &OperationId,
     now_ms: i64,
 ) -> Result<OperationRecord, JournalError> {
+    load_active_record_with_cache(connection, repository_id, operation_id, now_ms, None)
+}
+
+fn load_active_record_with_cache(
+    connection: &Connection,
+    repository_id: &LogicalRepositoryId,
+    operation_id: &OperationId,
+    now_ms: i64,
+    input_cache: Option<&RefCell<Option<CanonicalInput>>>,
+) -> Result<OperationRecord, JournalError> {
     let raw =
         select_operation_by_id(connection, operation_id.as_str())?.ok_or(JournalError::NotFound)?;
-    let record = validated_record(connection, raw)?;
+    let record = validated_record_with_cache(connection, raw, input_cache)?;
     validate_record_not_from_future(&record, now_ms)?;
     if &record.repository_id != repository_id {
         return Err(JournalError::IntegrityFailure);
@@ -4590,9 +4685,10 @@ fn load_record_or_tombstone(
     repository_id: &LogicalRepositoryId,
     operation_id: &OperationId,
     now_ms: i64,
+    input_cache: Option<&RefCell<Option<CanonicalInput>>>,
 ) -> Result<OperationRecord, JournalError> {
     if let Some(raw) = select_operation_by_id(connection, operation_id.as_str())? {
-        let record = validated_record(connection, raw)?;
+        let record = validated_record_with_cache(connection, raw, input_cache)?;
         validate_record_not_from_future(&record, now_ms)?;
         if &record.repository_id != repository_id {
             return Err(JournalError::IntegrityFailure);
@@ -4894,15 +4990,13 @@ fn completion_intent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Compl
     })?;
     let handoff_encoded: String = row.get(5)?;
     let handoff_stored_digest: Vec<u8> = row.get(6)?;
-    let handoff_input = CanonicalInput::from_database(handoff_encoded, handoff_stored_digest)
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                6,
-                rusqlite::types::Type::Blob,
-                Box::new(error),
-            )
-        })?;
-    if handoff_kind != kind || handoff_input != normalized_input {
+    let handoff_digest = JournalDigest::from_database(handoff_stored_digest).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Blob, Box::new(error))
+    })?;
+    if handoff_kind != kind
+        || handoff_digest != normalized_input.digest()
+        || handoff_encoded != normalized_input.as_str()
+    {
         return Err(rusqlite::Error::FromSqlConversionFailure(
             6,
             rusqlite::types::Type::Blob,
@@ -5036,15 +5130,29 @@ fn validated_record(
     connection: &Connection,
     raw: RawOperation,
 ) -> Result<OperationRecord, JournalError> {
+    validated_record_with_cache(connection, raw, None)
+}
+
+fn validated_record_with_cache(
+    connection: &Connection,
+    raw: RawOperation,
+    input_cache: Option<&RefCell<Option<CanonicalInput>>>,
+) -> Result<OperationRecord, JournalError> {
     let raw_handoff = select_handoff_by_id(connection, &raw.operation_id)?
         .ok_or(JournalError::IntegrityFailure)?;
-    let record = decode_operation(raw)?;
-    let handoff = decode_handoff(raw_handoff)?;
-    validate_operation_handoff(&record, &handoff)?;
+    let record = decode_operation_with_cache(raw, input_cache)?;
+    validate_operation_handoff_raw(&record, raw_handoff)?;
     Ok(record)
 }
 
 fn decode_operation(raw: RawOperation) -> Result<OperationRecord, JournalError> {
+    decode_operation_with_cache(raw, None)
+}
+
+fn decode_operation_with_cache(
+    raw: RawOperation,
+    input_cache: Option<&RefCell<Option<CanonicalInput>>>,
+) -> Result<OperationRecord, JournalError> {
     let operation_id =
         OperationId::parse(&raw.operation_id).map_err(|_| JournalError::IntegrityFailure)?;
     validate_operation_id(&operation_id)?;
@@ -5062,7 +5170,8 @@ fn decode_operation(raw: RawOperation) -> Result<OperationRecord, JournalError> 
     {
         return Err(JournalError::IntegrityFailure);
     }
-    let normalized_input = CanonicalInput::from_database(raw.input_json, raw.input_digest)?;
+    let normalized_input =
+        CanonicalInput::from_database_cached(raw.input_json, raw.input_digest, input_cache)?;
     let input_digest = normalized_input.digest();
     let idempotency_key_digest = JournalDigest::from_database(raw.idempotency_key_digest)?;
     let status = OperationStatus::parse(&raw.status)?;
@@ -5264,6 +5373,56 @@ fn decode_handoff(raw: RawHandoff) -> Result<RunnerHandoff, JournalError> {
         claimed_at_ms: raw.claimed_at_ms,
         completed_at_ms: raw.completed_at_ms,
     })
+}
+
+fn validate_operation_handoff_raw(
+    operation: &OperationRecord,
+    raw: RawHandoff,
+) -> Result<(), JournalError> {
+    let operation_id =
+        OperationId::parse(&raw.operation_id).map_err(|_| JournalError::IntegrityFailure)?;
+    validate_operation_id(&operation_id)?;
+    let operation_kind =
+        OperationKind::parse(&raw.operation_kind).map_err(|_| JournalError::IntegrityFailure)?;
+    let payload_digest = JournalDigest::from_database(raw.payload_digest)?;
+    validate_timestamp(raw.enqueued_at_ms).map_err(|_| JournalError::IntegrityFailure)?;
+    if raw
+        .claimed_at_ms
+        .is_some_and(|claimed_at_ms| claimed_at_ms < raw.enqueued_at_ms)
+        || raw.completed_at_ms.is_some_and(|completed_at_ms| {
+            completed_at_ms < raw.enqueued_at_ms
+                || raw
+                    .claimed_at_ms
+                    .is_some_and(|claimed_at_ms| completed_at_ms < claimed_at_ms)
+        })
+    {
+        return Err(JournalError::IntegrityFailure);
+    }
+    if operation_id != operation.operation_id
+        || operation_kind != operation.kind
+        || payload_digest != operation.input_digest
+        || raw.payload_json != operation.normalized_input.as_str()
+        || raw.enqueued_at_ms != operation.created_at_ms
+        || raw
+            .claimed_at_ms
+            .is_some_and(|claimed_at_ms| claimed_at_ms > operation.updated_at_ms)
+        || raw.completed_at_ms != operation.terminal_at_ms
+        || (operation.status == OperationStatus::Queued && raw.claimed_at_ms.is_some())
+        || (operation.status == OperationStatus::Running && raw.claimed_at_ms.is_none())
+        || (operation.lease.is_some() && raw.claimed_at_ms.is_none())
+        || (matches!(
+            operation.status,
+            OperationStatus::Completed | OperationStatus::Cancelled
+        ) && raw.claimed_at_ms.is_none())
+        || (operation.status == OperationStatus::Failed
+            && raw.claimed_at_ms.is_none()
+            && (operation.terminal_at_ms != Some(operation.execution_deadline_ms)
+                || operation.error.as_ref().map(CanonicalJson::as_str)
+                    != Some(DEADLINE_EXCEEDED_ERROR_JSON)))
+    {
+        return Err(JournalError::IntegrityFailure);
+    }
+    Ok(())
 }
 
 fn validate_operation_handoff(

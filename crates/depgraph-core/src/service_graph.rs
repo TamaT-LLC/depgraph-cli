@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    ops::Bound::{Excluded, Unbounded},
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use depgraph_store::{
     EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, PhaseCoverageRecord,
@@ -1174,57 +1171,72 @@ fn cycles_bounded_with_budget(
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> DepgraphServiceResult<Vec<CycleResult>> {
     let mut work = CycleWork::new(scan_maximum, request.max_traversal(), is_cancelled);
-    let mut allowed = BTreeSet::new();
+    let target_kind = request.level().node_kind();
+    let mut id_list = Vec::<&str>::new();
     for node in &snapshot.nodes {
         work.scan(CycleWorkPhase::Preprocessing)?;
-        if node.kind == request.level().node_kind() {
-            allowed.insert(node.id.clone());
+        if node.kind == target_kind {
+            id_list.push(node.id.as_str());
         }
     }
-    let mut adjacency = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut reverse = BTreeMap::<String, BTreeSet<String>>::new();
-    for edge in &snapshot.edges {
-        work.scan(CycleWorkPhase::Preprocessing)?;
-        if allowed.contains(&edge.source) && allowed.contains(&edge.target) {
-            work.scan(CycleWorkPhase::Preprocessing)?;
-            adjacency
-                .entry(edge.source.clone())
-                .or_default()
-                .insert(edge.target.clone());
-            #[cfg(test)]
-            CYCLE_ADJACENCY_INSERT_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            work.scan(CycleWorkPhase::Preprocessing)?;
-            reverse
-                .entry(edge.target.clone())
-                .or_default()
-                .insert(edge.source.clone());
-            #[cfg(test)]
-            CYCLE_ADJACENCY_INSERT_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+    id_list.sort_unstable();
+    id_list.dedup();
+    let vertex_count = id_list.len();
+    let mut id_to_index = HashMap::<&str, u32>::with_capacity(vertex_count);
+    for (index, &id) in id_list.iter().enumerate() {
+        id_to_index.insert(
+            id,
+            u32::try_from(index).map_err(|_| DepgraphServiceError::ResourceExhausted)?,
+        );
     }
 
-    let mut seen = BTreeSet::new();
-    let mut finish = Vec::with_capacity(allowed.len());
-    for start in &allowed {
+    let mut adjacency = vec![Vec::<u32>::new(); vertex_count];
+    let mut reverse = vec![Vec::<u32>::new(); vertex_count];
+    for edge in &snapshot.edges {
+        work.scan(CycleWorkPhase::Preprocessing)?;
+        if let (Some(&src), Some(&dst)) = (
+            id_to_index.get(edge.source.as_str()),
+            id_to_index.get(edge.target.as_str()),
+        ) {
+            work.scan(CycleWorkPhase::Preprocessing)?;
+            adjacency[src as usize].push(dst);
+            #[cfg(test)]
+            CYCLE_ADJACENCY_INSERT_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            work.scan(CycleWorkPhase::Preprocessing)?;
+            reverse[dst as usize].push(src);
+            #[cfg(test)]
+            CYCLE_ADJACENCY_INSERT_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    for targets in &mut adjacency {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    for sources in &mut reverse {
+        sources.sort_unstable();
+        sources.dedup();
+    }
+
+    let mut seen = vec![false; vertex_count];
+    let mut finish = Vec::with_capacity(vertex_count);
+    let mut stack = Vec::<(u32, usize)>::new();
+    for start in 0..vertex_count as u32 {
         work.scan(CycleWorkPhase::Traversal)?;
-        if !seen.insert(start.clone()) {
+        if seen[start as usize] {
             continue;
         }
-        let mut stack = vec![(start.clone(), None::<String>)];
-        while let Some((node, previous)) = stack.last_mut() {
-            let next = adjacency
-                .get(node)
-                .and_then(|targets| match previous.as_ref() {
-                    Some(previous) => targets
-                        .range((Excluded(previous.clone()), Unbounded))
-                        .next(),
-                    None => targets.first(),
-                });
-            if let Some(next) = next.cloned() {
+        seen[start as usize] = true;
+        stack.clear();
+        stack.push((start, 0));
+        while let Some((node, cursor)) = stack.last_mut() {
+            let targets = &adjacency[*node as usize];
+            if *cursor < targets.len() {
+                let next = targets[*cursor];
+                *cursor += 1;
                 work.edge(CycleWorkPhase::Traversal)?;
-                *previous = Some(next.clone());
-                if seen.insert(next.clone()) {
-                    stack.push((next, None));
+                if !seen[next as usize] {
+                    seen[next as usize] = true;
+                    stack.push((next, 0));
                 }
             } else {
                 work.scan(CycleWorkPhase::Traversal)?;
@@ -1234,118 +1246,151 @@ fn cycles_bounded_with_budget(
         }
     }
 
-    let mut assigned = BTreeSet::new();
-    let mut components = Vec::<BTreeSet<String>>::new();
+    let mut assigned = vec![false; vertex_count];
+    let mut components = Vec::<Vec<u32>>::new();
+    let mut rev_stack = Vec::<u32>::new();
     while let Some(start) = finish.pop() {
         work.scan(CycleWorkPhase::Traversal)?;
-        if !assigned.insert(start.clone()) {
+        if assigned[start as usize] {
             continue;
         }
-        let mut component = BTreeSet::new();
-        let mut stack = vec![start];
-        while let Some(node) = stack.pop() {
+        assigned[start as usize] = true;
+        let mut component = Vec::new();
+        rev_stack.clear();
+        rev_stack.push(start);
+        while let Some(node) = rev_stack.pop() {
             work.scan(CycleWorkPhase::Traversal)?;
-            component.insert(node.clone());
+            component.push(node);
             #[cfg(test)]
             CYCLE_COMPONENT_INSERT_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            for next in reverse.get(&node).into_iter().flatten().rev() {
+            for &next in reverse[node as usize].iter().rev() {
                 work.edge(CycleWorkPhase::Traversal)?;
-                if assigned.insert(next.clone()) {
-                    stack.push(next.clone());
+                if !assigned[next as usize] {
+                    assigned[next as usize] = true;
+                    rev_stack.push(next);
                 }
             }
         }
         components.push(component);
     }
 
-    let mut ordered_results = BTreeMap::<Vec<String>, String>::new();
+    let mut in_component = vec![0_u32; vertex_count];
+    let mut predecessor = vec![0_u32; vertex_count];
+    let mut pred_stamp = vec![0_u32; vertex_count];
+    let mut queue = VecDeque::<u32>::new();
+    let mut stamp = 0_u32;
+    let mut ordered_results = BTreeSet::<Vec<u32>>::new();
     for component in components {
         work.scan(CycleWorkPhase::Finalization)?;
-        let start = component.first().ok_or(DepgraphServiceError::Integrity)?;
-        let self_loop = component.len() == 1
-            && adjacency
-                .get(start)
-                .is_some_and(|targets| targets.contains(start));
+        let &start = component
+            .iter()
+            .min()
+            .ok_or(DepgraphServiceError::Integrity)?;
+        let self_loop =
+            component.len() == 1 && adjacency[start as usize].binary_search(&start).is_ok();
         if component.len() < 2 && !self_loop {
             continue;
         }
-        let node_ids = representative_cycle_bounded(start, &component, &adjacency, &mut work)?
-            .ok_or(DepgraphServiceError::Integrity)?;
+        stamp += 1;
+        for &node in &component {
+            in_component[node as usize] = stamp;
+        }
+        let node_ids = representative_cycle_bounded(
+            start,
+            stamp,
+            &in_component,
+            &adjacency,
+            &mut queue,
+            &mut predecessor,
+            &mut pred_stamp,
+            &mut work,
+        )?
+        .ok_or(DepgraphServiceError::Integrity)?;
         if node_ids.len() > MAX_CYCLE_NODE_IDS {
             return Err(DepgraphServiceError::ResourceExhausted);
         }
         work.scan(CycleWorkPhase::Finalization)?;
-        ordered_results
-            .entry(node_ids)
-            .or_insert_with(|| request.level().node_kind().to_owned());
+        ordered_results.insert(node_ids);
     }
     work.finish()?;
     let mut results = Vec::with_capacity(ordered_results.len());
-    for (node_ids, level) in ordered_results {
+    for node_ids in ordered_results {
         work.scan(CycleWorkPhase::Finalization)?;
-        results.push(CycleResult { level, node_ids });
+        results.push(CycleResult {
+            level: target_kind.to_owned(),
+            node_ids: node_ids
+                .into_iter()
+                .map(|index| id_list[index as usize].to_owned())
+                .collect(),
+        });
         #[cfg(test)]
         CYCLE_RESULT_MATERIALIZATION_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(results)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn representative_cycle_bounded(
-    start: &str,
-    component: &BTreeSet<String>,
-    adjacency: &BTreeMap<String, BTreeSet<String>>,
+    start: u32,
+    stamp: u32,
+    in_component: &[u32],
+    adjacency: &[Vec<u32>],
+    queue: &mut VecDeque<u32>,
+    predecessor: &mut [u32],
+    pred_stamp: &mut [u32],
     work: &mut CycleWork<'_>,
-) -> DepgraphServiceResult<Option<Vec<String>>> {
-    let mut queue = VecDeque::new();
-    let mut predecessor = HashMap::<String, String>::new();
-    for next in adjacency.get(start).into_iter().flatten() {
+) -> DepgraphServiceResult<Option<Vec<u32>>> {
+    queue.clear();
+    for &next in &adjacency[start as usize] {
         work.edge(CycleWorkPhase::Finalization)?;
-        if !component.contains(next) {
+        if in_component[next as usize] != stamp {
             continue;
         }
         if next == start {
             let mut cycle = Vec::with_capacity(2);
             for _ in 0..2 {
                 work.scan(CycleWorkPhase::Finalization)?;
-                cycle.push(start.to_owned());
+                cycle.push(start);
             }
             return Ok(Some(cycle));
         }
-        predecessor.insert(next.clone(), start.to_owned());
-        queue.push_back(next.clone());
+        predecessor[next as usize] = start;
+        pred_stamp[next as usize] = stamp;
+        queue.push_back(next);
     }
     while let Some(node) = queue.pop_front() {
         work.scan(CycleWorkPhase::Finalization)?;
-        for next in adjacency.get(&node).into_iter().flatten() {
+        for &next in &adjacency[node as usize] {
             work.edge(CycleWorkPhase::Finalization)?;
-            if !component.contains(next) {
+            if in_component[next as usize] != stamp {
                 continue;
             }
             if next == start {
-                let mut path = vec![node.clone()];
+                let mut path = vec![node];
                 let mut current = node;
                 while current != start {
                     work.scan(CycleWorkPhase::Finalization)?;
                     if path.len() >= MAX_CYCLE_NODE_IDS - 1 {
                         return Err(DepgraphServiceError::ResourceExhausted);
                     }
-                    current = predecessor
-                        .get(&current)
-                        .ok_or(DepgraphServiceError::Integrity)?
-                        .clone();
-                    path.push(current.clone());
+                    if pred_stamp[current as usize] != stamp {
+                        return Err(DepgraphServiceError::Integrity);
+                    }
+                    current = predecessor[current as usize];
+                    path.push(current);
                 }
                 path.reverse();
                 if path.len() >= MAX_CYCLE_NODE_IDS {
                     return Err(DepgraphServiceError::ResourceExhausted);
                 }
                 work.scan(CycleWorkPhase::Finalization)?;
-                path.push(start.to_owned());
+                path.push(start);
                 return Ok(Some(path));
             }
-            if !predecessor.contains_key(next) {
-                predecessor.insert(next.clone(), node.clone());
-                queue.push_back(next.clone());
+            if pred_stamp[next as usize] != stamp {
+                predecessor[next as usize] = node;
+                pred_stamp[next as usize] = stamp;
+                queue.push_back(next);
             }
         }
     }
@@ -1509,15 +1554,37 @@ fn unresolved_bounded_with_budget(
 ) -> DepgraphServiceResult<Vec<UnresolvedResult>> {
     let maximum = scan_maximum;
     let mut work = 0;
-    let mut evidence = BTreeMap::<String, Vec<EvidenceRecord>>::new();
+
+    // Identify unresolved sites first so we only retain `&EvidenceRecord`s for
+    // matching unresolved sites while still checking per-site bounds across the
+    // full snapshot for exact limit parity.
+    let mut selected = Vec::new();
+    let mut selected_ids = HashSet::<&str>::new();
+    for site in &snapshot.sites {
+        phase_step(&mut work, maximum, is_cancelled)?;
+        if site.resolution_status != "unresolved"
+            || (!request.kinds().is_empty() && request.kinds().binary_search(&site.kind).is_err())
+        {
+            continue;
+        }
+        selected_ids.insert(site.id.as_str());
+        selected.push(site);
+    }
+
+    let mut site_evidence_counts = HashMap::<&str, usize>::new();
+    let mut evidence = BTreeMap::<&str, Vec<&EvidenceRecord>>::new();
     for item in &snapshot.evidence {
         phase_step(&mut work, maximum, is_cancelled)?;
         if item.owner_type == "site" {
-            let records = evidence.entry(item.owner_id.clone()).or_default();
-            if records.len() >= MAX_UNRESOLVED_EVIDENCE_PER_SITE {
+            let owner_id = item.owner_id.as_str();
+            let count = site_evidence_counts.entry(owner_id).or_default();
+            if *count >= MAX_UNRESOLVED_EVIDENCE_PER_SITE {
                 return Err(DepgraphServiceError::ResourceExhausted);
             }
-            records.push(item.clone());
+            *count += 1;
+            if selected_ids.contains(owner_id) {
+                evidence.entry(owner_id).or_default().push(item);
+            }
         }
     }
     for records in evidence.values_mut() {
@@ -1533,25 +1600,26 @@ fn unresolved_bounded_with_budget(
                 .then(left.start_column.cmp(&right.start_column))
         });
     }
-    let mut phases = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut phases = HashMap::<&str, Vec<&str>>::new();
     for edge in &snapshot.edges {
         phase_step(&mut work, maximum, is_cancelled)?;
-        if let Some(site_id) = &edge.site_id {
-            let site_phases = phases.entry(site_id.clone()).or_default();
-            if !site_phases.contains(edge.phase.as_str()) {
+        if let Some(site_id) = edge.site_id.as_deref() {
+            let site_phases = phases.entry(site_id).or_default();
+            let phase = edge.phase.as_str();
+            if !site_phases.contains(&phase) {
                 if site_phases.len() >= MAX_UNRESOLVED_PHASES {
                     return Err(DepgraphServiceError::ResourceExhausted);
                 }
-                site_phases.insert(edge.phase.clone());
+                site_phases.push(phase);
             }
         }
     }
-    let mut correlations = BTreeMap::<String, &ProfileCorrelationRecord>::new();
+    let mut correlations = HashMap::<&str, &ProfileCorrelationRecord>::new();
     for correlation in &snapshot.profile_matrix.correlations {
         phase_step(&mut work, maximum, is_cancelled)?;
         for site_id in correlation.site_ids_by_phase.values().flatten() {
             phase_step(&mut work, maximum, is_cancelled)?;
-            if correlations.insert(site_id.clone(), correlation).is_some() {
+            if correlations.insert(site_id.as_str(), correlation).is_some() {
                 return Err(DepgraphServiceError::Integrity);
             }
         }
@@ -1563,19 +1631,12 @@ fn unresolved_bounded_with_budget(
         is_cancelled,
     )?;
 
-    let mut selected = Vec::new();
-    for site in &snapshot.sites {
-        phase_step(&mut work, maximum, is_cancelled)?;
-        if site.resolution_status != "unresolved"
-            || (!request.kinds().is_empty() && request.kinds().binary_search(&site.kind).is_err())
-        {
-            continue;
-        }
+    for site in &selected {
         if site.target_ids.len() > MAX_UNRESOLVED_TARGETS_PER_SITE {
             return Err(DepgraphServiceError::ResourceExhausted);
         }
-        selected.push(site);
     }
+
     // Only the sites the caller returns count against max_traversal: a paged
     // listing returns at most one page of them, and an unpaged one all of
     // them. Every match is still selected, ordered, and materialized for the
@@ -1595,17 +1656,23 @@ fn unresolved_bounded_with_budget(
     let mut finalization = UnresolvedFinalization::new(&mut work, maximum, is_cancelled);
     let mut ordered_items = BTreeMap::new();
     for site in selected {
-        let correlation = correlations.get(&site.id).copied();
+        let correlation = correlations.get(site.id.as_str()).copied();
+        let site_evidence = evidence
+            .remove(site.id.as_str())
+            .map(|records| records.into_iter().cloned().collect())
+            .unwrap_or_default();
+        let mut site_phases = phases.remove(site.id.as_str()).unwrap_or_default();
+        site_phases.sort_unstable();
         let result = unresolved_result(
             site,
-            evidence.remove(&site.id).unwrap_or_default(),
-            phases.remove(&site.id).unwrap_or_default(),
+            site_evidence,
+            site_phases,
             correlation,
             &phase_coverage,
             &mut finalization,
         )?;
         finalization.step()?;
-        if ordered_items.insert(site.id.clone(), result).is_some() {
+        if ordered_items.insert(site.id.as_str(), result).is_some() {
             return Err(DepgraphServiceError::Integrity);
         }
         #[cfg(test)]
@@ -1625,7 +1692,7 @@ fn unresolved_bounded_with_budget(
 fn unresolved_result(
     site: &SiteRecord,
     evidence: Vec<EvidenceRecord>,
-    phases: BTreeSet<String>,
+    phases: Vec<&str>,
     correlation: Option<&ProfileCorrelationRecord>,
     phase_coverage: &BTreeMap<&str, &BTreeMap<String, PhaseCoverageRecord>>,
     finalization: &mut UnresolvedFinalization<'_>,
@@ -1647,7 +1714,7 @@ fn unresolved_result(
     Ok(UnresolvedResult {
         site: site.clone(),
         evidence,
-        phases: phases.into_iter().collect(),
+        phases: phases.into_iter().map(str::to_owned).collect(),
         effective_profile_id: correlation.map(|item| item.effective_profile_id.clone()),
         correlation_status: correlation.map(|item| item.status.clone()),
         observed_difference_reasons,

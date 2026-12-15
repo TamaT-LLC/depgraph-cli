@@ -1,7 +1,16 @@
-use std::{collections::BTreeMap, io};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write as _},
+};
 
 use anyhow::Result;
-use depgraph_store::{GraphSnapshot, refresh_profile_matrix_view};
+use depgraph_store::{
+    CoverageRecord, DiagnosticRecord, EdgeRecord, EvidenceRecord, FileCoverageRecord,
+    GraphSnapshot, NodeRecord, ProfileMatrixRecord, ProfileRecord, SiteRecord,
+    refresh_profile_matrix_view,
+};
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value;
 
 use crate::query::{GraphQueryFilter, render_condition};
@@ -124,67 +133,82 @@ pub fn filter_snapshot(snapshot: &GraphSnapshot, filter: &GraphQueryFilter) -> G
     if filter.is_empty() {
         return snapshot.clone();
     }
-    let mut filtered = snapshot.clone();
-    filtered
+    let edges = snapshot
         .edges
-        .retain(|edge| filter.matches_edge(snapshot, edge));
-    let edge_ids = filtered
-        .edges
+        .iter()
+        .filter(|edge| filter.matches_edge(snapshot, edge))
+        .cloned()
+        .collect::<Vec<_>>();
+    let edge_ids = edges
         .iter()
         .map(|edge| edge.id.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let site_ids = filtered
-        .edges
+        .collect::<BTreeSet<_>>();
+    let site_ids = edges
         .iter()
         .filter_map(|edge| edge.site_id.as_deref())
-        .collect::<std::collections::BTreeSet<_>>();
-    let node_ids = filtered
-        .edges
+        .collect::<BTreeSet<_>>();
+    let node_ids = edges
         .iter()
         .flat_map(|edge| [edge.source.as_str(), edge.target.as_str()])
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut profile_ids = filtered
-        .edges
+        .collect::<BTreeSet<_>>();
+    let mut profile_ids = edges
         .iter()
-        .map(|edge| edge.profile_id.clone())
-        .collect::<std::collections::BTreeSet<_>>();
+        .map(|edge| edge.profile_id.as_str())
+        .collect::<BTreeSet<_>>();
     loop {
+        let before = profile_ids.len();
         let parents = snapshot
             .profiles
             .iter()
-            .filter(|profile| profile_ids.contains(&profile.id))
+            .filter(|profile| profile_ids.contains(profile.id.as_str()))
             .filter_map(|profile| {
                 profile
                     .properties
                     .get("parent_profile_id")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
             })
             .collect::<Vec<_>>();
-        let before = profile_ids.len();
         profile_ids.extend(parents);
         if profile_ids.len() == before {
             break;
         }
     }
-    filtered
+    let nodes = snapshot
         .nodes
-        .retain(|node| node_ids.contains(node.id.as_str()));
-    filtered
+        .iter()
+        .filter(|node| node_ids.contains(node.id.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let sites = snapshot
         .sites
-        .retain(|site| site_ids.contains(site.id.as_str()));
-    filtered
+        .iter()
+        .filter(|site| site_ids.contains(site.id.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let profiles = snapshot
         .profiles
-        .retain(|profile| profile_ids.contains(&profile.id));
-    filtered.evidence.retain(|evidence| {
-        ((evidence.owner_type == "edge" && edge_ids.contains(evidence.owner_id.as_str()))
-            || (evidence.owner_type == "site" && site_ids.contains(evidence.owner_id.as_str())))
-            && filter.matches_evidence(evidence)
-    });
-    filtered
+        .iter()
+        .filter(|profile| profile_ids.contains(profile.id.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let evidence = snapshot
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            ((evidence.owner_type == "edge" && edge_ids.contains(evidence.owner_id.as_str()))
+                || (evidence.owner_type == "site" && site_ids.contains(evidence.owner_id.as_str())))
+                && filter.matches_evidence(evidence)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let diagnostics = snapshot
         .diagnostics
-        .retain(|diagnostic| filter.matches_diagnostic(diagnostic));
-    filtered.coverage.profiles = filtered.profiles.len() as u64;
+        .iter()
+        .filter(|diagnostic| filter.matches_diagnostic(diagnostic))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut coverage = snapshot.coverage.clone();
+    coverage.profiles = profiles.len() as u64;
     if snapshot.profiles.iter().any(|profile| {
         profile
             .properties
@@ -196,15 +220,14 @@ pub fn filter_snapshot(snapshot: &GraphSnapshot, filter: &GraphQueryFilter) -> G
                     "depgraph-analysis-unit-v1" | "depgraph-analysis-unit-v2"
                 )
             })
-    }) && (filtered.profiles.len() != snapshot.profiles.len()
-        || filtered.edges.len() != snapshot.edges.len())
+    }) && (profiles.len() != snapshot.profiles.len() || edges.len() != snapshot.edges.len())
     {
         // A whole-unit stage join is not evidence of completeness for a
         // projection containing only one stage. Keep the selected profiles'
         // own coverage as the upper bound for a filtered export.
-        filtered.coverage.completeness.retain(|level| {
-            !filtered.profiles.is_empty()
-                && filtered.profiles.iter().all(|profile| {
+        coverage.completeness.retain(|level| {
+            !profiles.is_empty()
+                && profiles.iter().all(|profile| {
                     profile
                         .coverage
                         .as_ref()
@@ -212,29 +235,158 @@ pub fn filter_snapshot(snapshot: &GraphSnapshot, filter: &GraphQueryFilter) -> G
                 })
         });
     }
-    filtered.coverage.dependency_sites = filtered.sites.len() as u64;
-    filtered.coverage.resolved = filtered
-        .sites
+    coverage.dependency_sites = sites.len() as u64;
+    coverage.resolved = sites
         .iter()
         .filter(|site| site.resolution_status == "resolved")
         .count() as u64;
-    filtered.coverage.candidates = filtered
-        .sites
+    coverage.candidates = sites
         .iter()
         .filter(|site| site.resolution_status == "candidates")
         .count() as u64;
-    filtered.coverage.external = filtered
-        .sites
+    coverage.external = sites
         .iter()
         .filter(|site| site.resolution_status == "external")
         .count() as u64;
-    filtered.coverage.unresolved = filtered
-        .sites
+    coverage.unresolved = sites
         .iter()
         .filter(|site| site.resolution_status == "unresolved")
         .count() as u64;
+    let mut filtered = GraphSnapshot {
+        scan: snapshot.scan.clone(),
+        profiles,
+        nodes,
+        sites,
+        edges,
+        evidence,
+        diagnostics,
+        adapter_logs: snapshot.adapter_logs.clone(),
+        file_coverage: snapshot.file_coverage.clone(),
+        analysis_dependency_coverage: snapshot.analysis_dependency_coverage.clone(),
+        coverage,
+        profile_matrix: snapshot.profile_matrix.clone(),
+    };
     refresh_profile_matrix_view(&mut filtered);
     filtered
+}
+
+fn render_condition_cow(condition: &Value) -> Cow<'static, str> {
+    if let Value::Object(map) = condition
+        && map.len() == 2
+        && let Some(Value::Array(items)) = map.get("conditions")
+        && items.is_empty()
+    {
+        match map.get("op").and_then(Value::as_str) {
+            Some("all") => return Cow::Borrowed("true"),
+            Some("any") => return Cow::Borrowed("false"),
+            _ => {}
+        }
+    }
+    Cow::Owned(render_condition(condition))
+}
+
+#[derive(Serialize)]
+struct ExportSiteRef<'a> {
+    id: &'a str,
+    source: &'a str,
+    kind: &'a str,
+    specifier: &'a Option<String>,
+    profile_id: &'a str,
+    resolution_status: &'a str,
+    precision: &'a str,
+    condition: &'a Value,
+    target_ids: &'a [String],
+    reason: &'a Option<String>,
+    condition_text: Cow<'static, str>,
+}
+
+struct ExportSiteSlice<'a>(&'a [SiteRecord]);
+
+impl Serialize for ExportSiteSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for site in self.0 {
+            seq.serialize_element(&ExportSiteRef {
+                id: &site.id,
+                source: &site.source,
+                kind: &site.kind,
+                specifier: &site.specifier,
+                profile_id: &site.profile_id,
+                resolution_status: &site.resolution_status,
+                precision: &site.precision,
+                condition: &site.condition,
+                target_ids: &site.target_ids,
+                reason: &site.reason,
+                condition_text: render_condition_cow(&site.condition),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct ExportEdgeRef<'a> {
+    id: &'a str,
+    site_id: &'a Option<String>,
+    source: &'a str,
+    target: &'a str,
+    kind: &'a str,
+    phase: &'a str,
+    environment: &'a str,
+    profile_id: &'a str,
+    resolution_status: &'a str,
+    precision: &'a str,
+    condition: &'a Value,
+    generated: bool,
+    condition_text: Cow<'static, str>,
+}
+
+struct ExportEdgeSlice<'a>(&'a [EdgeRecord]);
+
+impl Serialize for ExportEdgeSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for edge in self.0 {
+            seq.serialize_element(&ExportEdgeRef {
+                id: &edge.id,
+                site_id: &edge.site_id,
+                source: &edge.source,
+                target: &edge.target,
+                kind: &edge.kind,
+                phase: &edge.phase,
+                environment: &edge.environment,
+                profile_id: &edge.profile_id,
+                resolution_status: &edge.resolution_status,
+                precision: &edge.precision,
+                condition: &edge.condition,
+                generated: edge.generated,
+                condition_text: render_condition_cow(&edge.condition),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct JsonExportGraphRef<'a> {
+    profiles: &'a [ProfileRecord],
+    nodes: &'a [NodeRecord],
+    sites: ExportSiteSlice<'a>,
+    edges: ExportEdgeSlice<'a>,
+    evidence: &'a [EvidenceRecord],
+    diagnostics: &'a [DiagnosticRecord],
+    file_coverage: &'a [FileCoverageRecord],
+    coverage: &'a CoverageRecord,
+    profile_matrix: &'a ProfileMatrixRecord,
+}
+
+#[derive(Serialize)]
+struct JsonExportEnvelope<'a> {
+    schema_version: &'static str,
+    command: &'static str,
+    graph: JsonExportGraphRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial: Option<&'a Value>,
 }
 
 fn export_json(snapshot: &GraphSnapshot) -> Result<String> {
@@ -252,52 +404,28 @@ fn write_json_with_partial_metadata<W: io::Write>(
     writer: &mut W,
     partial: Option<&Value>,
 ) -> Result<()> {
-    let mut sites = serde_json::to_value(&snapshot.sites)?;
-    for site in sites.as_array_mut().into_iter().flatten() {
-        if let Some(object) = site.as_object_mut()
-            && let Some(condition) = object.get("condition")
-        {
-            object.insert(
-                "condition_text".to_owned(),
-                serde_json::Value::String(render_condition(condition)),
-            );
-        }
-    }
-    let mut edges = serde_json::to_value(&snapshot.edges)?;
-    for edge in edges.as_array_mut().into_iter().flatten() {
-        if let Some(object) = edge.as_object_mut()
-            && let Some(condition) = object.get("condition")
-        {
-            object.insert(
-                "condition_text".to_owned(),
-                serde_json::Value::String(render_condition(condition)),
-            );
-        }
-    }
     // Attempt identity, timestamps, absolute checkout roots, and worker logs
     // deliberately stay in `doctor`/the evidence store. This content envelope
     // is reproducible across scans of the same repository state.
-    let mut value = serde_json::json!({
-        "schema_version":"1.0",
-        "command":"export",
-        "graph":{
-            "profiles":snapshot.profiles,
-            "nodes":snapshot.nodes,
-            "sites":sites,
-            "edges":edges,
-            "evidence":snapshot.evidence,
-            "diagnostics":snapshot.diagnostics,
-            "file_coverage":snapshot.file_coverage,
-            "coverage":snapshot.coverage,
-            "profile_matrix":snapshot.profile_matrix,
-        }
-    });
-    if let Some(partial) = partial
-        && let Some(object) = value.as_object_mut()
-    {
-        object.insert("partial".to_owned(), partial.clone());
-    }
-    serde_json::to_writer_pretty(writer, &value)?;
+    let envelope = JsonExportEnvelope {
+        schema_version: "1.0",
+        command: "export",
+        graph: JsonExportGraphRef {
+            profiles: &snapshot.profiles,
+            nodes: &snapshot.nodes,
+            sites: ExportSiteSlice(&snapshot.sites),
+            edges: ExportEdgeSlice(&snapshot.edges),
+            evidence: &snapshot.evidence,
+            diagnostics: &snapshot.diagnostics,
+            file_coverage: &snapshot.file_coverage,
+            coverage: &snapshot.coverage,
+            profile_matrix: &snapshot.profile_matrix,
+        },
+        partial,
+    };
+    let mut buffered = io::BufWriter::with_capacity(64 * 1024, writer);
+    serde_json::to_writer_pretty(&mut buffered, &envelope)?;
+    buffered.flush()?;
     Ok(())
 }
 
