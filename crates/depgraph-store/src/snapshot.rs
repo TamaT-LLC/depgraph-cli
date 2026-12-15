@@ -23,10 +23,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     BuildGraphDelta, COMPLETED_SNAPSHOT_SEAL_VERSION, CompletedSnapshotRecord, GraphSnapshot,
-    LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION, ProfileMatrixRecord, ProfileRecord, ScanRecord,
-    incremental, load_adapter_logs, load_diagnostics, load_edges, load_evidence,
-    load_file_coverage, load_nodes, load_profiles, load_sites, merge_build_delta,
-    observed_coverage,
+    LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION, LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2,
+    ProfileMatrixRecord, ProfileRecord, ScanRecord, incremental, load_adapter_logs,
+    load_diagnostics, load_edges, load_evidence, load_file_coverage, load_nodes, load_profiles,
+    load_sites, merge_build_delta, observed_coverage,
     profile_matrix::{
         is_profile_matrix_diagnostic, refresh_profile_matrix, refresh_profile_matrix_for_identity,
     },
@@ -180,7 +180,7 @@ pub(crate) struct SnapshotSource<'a> {
     pub(crate) created_at: &'a str,
 }
 
-const SNAPSHOT_SEAL_CLOSURE_CTE: &str = "
+const SNAPSHOT_SEAL_CLOSURE_CTE_LEGACY: &str = "
 WITH RECURSIVE snapshot_closure(id) AS (
     SELECT ?1
     UNION
@@ -188,6 +188,34 @@ WITH RECURSIVE snapshot_closure(id) AS (
       FROM completed_snapshots AS snapshot
       JOIN snapshot_closure AS child ON child.id=snapshot.id
      WHERE snapshot.parent_snapshot_id IS NOT NULL
+)";
+
+const SNAPSHOT_SEAL_CLOSURE_CTE: &str = "
+WITH RECURSIVE
+snapshot_seal_records(id, parent_snapshot_id, follow_parent) AS (
+    SELECT snapshot.id, snapshot.parent_snapshot_id,
+           CASE
+               WHEN snapshot.source_kind IN ('build', 'runtime') THEN 1
+               WHEN snapshot.build_attempt_id IS NULL
+                AND snapshot.runtime_session_set_json='[]'
+                AND scan.parent_snapshot_id IS NOT NULL
+                AND (SELECT COUNT(*) FROM profiles WHERE scan_id=snapshot.scan_id)=0
+                AND (SELECT COUNT(*) FROM incremental_deltas
+                      WHERE scan_id=snapshot.scan_id AND status='applied')=1
+               THEN 1
+               ELSE 0
+           END
+      FROM completed_snapshots AS snapshot
+      LEFT JOIN scans AS scan ON scan.id=snapshot.scan_id
+),
+snapshot_closure(id) AS (
+    SELECT ?1
+    UNION
+    SELECT parent.id
+      FROM snapshot_closure AS child
+      JOIN snapshot_seal_records AS child_rec ON child_rec.id=child.id
+      JOIN snapshot_seal_records AS parent ON parent.id=child_rec.parent_snapshot_id
+     WHERE child_rec.follow_parent=1
 )";
 
 const SNAPSHOT_SEAL_RUNTIME_CTES: &str = ",
@@ -226,11 +254,12 @@ impl SnapshotSealHasher {
         &mut self,
         connection: &Connection,
         snapshot_id: &str,
+        closure_cte: &str,
         domain: &str,
         suffix: &str,
     ) -> Result<()> {
         crate::profiling::run(&format!("store-snapshot-seal-{domain}"), || {
-            self.write_query_rows(connection, snapshot_id, domain, suffix)
+            self.write_query_rows(connection, snapshot_id, closure_cte, domain, suffix)
         })
     }
 
@@ -238,11 +267,12 @@ impl SnapshotSealHasher {
         &mut self,
         connection: &Connection,
         snapshot_id: &str,
+        closure_cte: &str,
         domain: &str,
         suffix: &str,
     ) -> Result<()> {
         self.write_bytes(domain.as_bytes());
-        let sql = format!("{SNAPSHOT_SEAL_CLOSURE_CTE}{suffix}");
+        let sql = format!("{closure_cte}{suffix}");
         let mut statement = connection.prepare(&sql)?;
         let column_count = statement.column_count();
         let mut rows = statement.query([snapshot_id])?;
@@ -286,12 +316,17 @@ impl SnapshotSealHasher {
     }
 }
 
-fn completed_snapshot_storage_seal_with_version(
+pub(crate) fn completed_snapshot_storage_seal_with_version(
     connection: &Connection,
     snapshot_id: &str,
     version: i64,
     include_health_provenance: bool,
 ) -> Result<String> {
+    let closure_cte = if version >= COMPLETED_SNAPSHOT_SEAL_VERSION {
+        SNAPSHOT_SEAL_CLOSURE_CTE
+    } else {
+        SNAPSHOT_SEAL_CLOSURE_CTE_LEGACY
+    };
     let mut hasher = SnapshotSealHasher::new(snapshot_id, version);
     let scan_suffix = if include_health_provenance {
         "
@@ -508,7 +543,7 @@ SELECT attempt.id, attempt.base_scan_id, attempt.base_snapshot_id,
  ORDER BY attempt.id COLLATE BINARY",
         ),
     ] {
-        hasher.write_query(connection, snapshot_id, domain, suffix)?;
+        hasher.write_query(connection, snapshot_id, closure_cte, domain, suffix)?;
     }
 
     // Analysis-unit evidence was added after the original v2 seal.  Include
@@ -519,7 +554,7 @@ SELECT attempt.id, attempt.base_scan_id, attempt.base_snapshot_id,
     if table_exists(connection, "analysis_scan_metadata")?
         && connection.query_row(
             &format!(
-                "{SNAPSHOT_SEAL_CLOSURE_CTE}
+                "{closure_cte}
 SELECT EXISTS(
                     SELECT 1 FROM analysis_scan_metadata AS metadata
                      WHERE metadata.scan_id IN (
@@ -536,6 +571,7 @@ SELECT EXISTS(
         hasher.write_query(
             connection,
             snapshot_id,
+            closure_cte,
             "analysis_scan_metadata",
             "
 SELECT metadata.scan_id, metadata.contract_version, metadata.plan_id,
@@ -551,6 +587,7 @@ SELECT metadata.scan_id, metadata.contract_version, metadata.plan_id,
         hasher.write_query(
             connection,
             snapshot_id,
+            closure_cte,
             "analysis_unit_ledger",
             "
 SELECT ledger.scan_id, ledger.contract_version, ledger.unit_id,
@@ -637,7 +674,7 @@ SELECT diagnostic.session_id, diagnostic.ordinal, diagnostic.id,
         ),
     ] {
         let suffix = format!("{SNAPSHOT_SEAL_RUNTIME_CTES}{suffix}");
-        hasher.write_query(connection, snapshot_id, domain, &suffix)?;
+        hasher.write_query(connection, snapshot_id, closure_cte, domain, &suffix)?;
     }
     Ok(hasher.finish())
 }
@@ -651,6 +688,34 @@ fn completed_snapshot_storage_seal(connection: &Connection, snapshot_id: &str) -
         COMPLETED_SNAPSHOT_SEAL_VERSION,
         true,
     )
+}
+
+pub(crate) fn verify_completed_snapshot_seal_v2(
+    connection: &Connection,
+    snapshot_id: &str,
+) -> Result<()> {
+    let expected = connection
+        .query_row(
+            "SELECT seal_sha256 FROM completed_snapshot_seals
+              WHERE snapshot_id=?1 AND seal_version=?2",
+            params![snapshot_id, LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .with_context(|| format!("completed snapshot {snapshot_id} has no v2 storage seal"))?;
+    let Some(expected) = expected else {
+        bail!("completed snapshot {snapshot_id} has no v2 storage seal");
+    };
+    let observed = completed_snapshot_storage_seal_with_version(
+        connection,
+        snapshot_id,
+        LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2,
+        true,
+    )?;
+    if observed != expected {
+        bail!("completed snapshot {snapshot_id} v2 storage seal mismatch");
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_completed_snapshot_seal_v1(
@@ -686,7 +751,7 @@ fn validate_completed_snapshot_for_seal(connection: &Connection, snapshot_id: &s
         .with_context(|| format!("completed snapshot {snapshot_id} was not found"))?;
     load_completed_snapshot_from_connection(connection, snapshot_id)
         .with_context(|| format!("completed snapshot {snapshot_id} failed canonical validation"))?;
-    let (observed_id, observed_profiles) = completed_snapshot_identity(
+    let (observed_id, observed_profiles) = completed_snapshot_identity_allowing_pruned_parent(
         connection,
         &record.scan_id,
         record.build_attempt_id.as_deref(),
@@ -822,6 +887,14 @@ pub(crate) fn backfill_completed_snapshot_seals(connection: &Connection) -> Resu
     )
 }
 
+pub(crate) fn backfill_completed_snapshot_seals_v2(connection: &Connection) -> Result<()> {
+    backfill_completed_snapshot_seals_with_version(
+        connection,
+        LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2,
+        true,
+    )
+}
+
 pub(crate) fn backfill_completed_snapshot_seals_v1(connection: &Connection) -> Result<()> {
     let existing_version = connection
         .query_row(
@@ -831,11 +904,14 @@ pub(crate) fn backfill_completed_snapshot_seals_v1(connection: &Connection) -> R
         )
         .optional()?
         .flatten();
-    if existing_version == Some(COMPLETED_SNAPSHOT_SEAL_VERSION) {
+    if matches!(
+        existing_version,
+        Some(LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2) | Some(COMPLETED_SNAPSHOT_SEAL_VERSION)
+    ) {
         // A test or an interrupted upgrade can reopen a database whose rows
-        // already use the v2 seal while its user_version still advertises an
-        // older schema.  Do not attempt to insert v1 rows into the v2 CHECK
-        // constraint; the v18 step will authenticate them in place.
+        // already use a newer seal while its user_version still advertises an
+        // older schema.  Do not attempt to insert v1 rows into the newer CHECK
+        // constraint; the later step will authenticate them in place.
         return Ok(());
     }
     if existing_version.is_some_and(|version| version != LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION) {
@@ -1036,15 +1112,20 @@ pub(crate) fn load_completed_snapshot_from_connection(
             return Ok(snapshot);
         }
 
-        let parent_record = record
-            .parent_snapshot_id
-            .as_deref()
-            .map(|parent_id| {
-                load_completed_snapshot_record(connection, parent_id)?
-                    .with_context(|| format!("parent completed snapshot {parent_id} was not found"))
-            })
-            .transpose()?;
         let layered = matches!(record.source_kind.as_str(), "build" | "runtime");
+        let parent_record = if layered {
+            record
+                .parent_snapshot_id
+                .as_deref()
+                .map(|parent_id| {
+                    load_completed_snapshot_record(connection, parent_id)?.with_context(|| {
+                        format!("parent completed snapshot {parent_id} was not found")
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let mut snapshot = if layered {
             if let Some(parent_id) = record.parent_snapshot_id.as_deref() {
                 load_inner(connection, parent_id, visited)?
@@ -1236,6 +1317,45 @@ pub(crate) fn completed_snapshot_identity(
     parent_snapshot_id: Option<&str>,
     source_revision: Option<&str>,
 ) -> Result<(String, Vec<String>)> {
+    completed_snapshot_identity_with_parent_policy(
+        connection,
+        scan_id,
+        build_attempt_id,
+        runtime_session_ids,
+        parent_snapshot_id,
+        source_revision,
+        false,
+    )
+}
+
+pub(crate) fn completed_snapshot_identity_allowing_pruned_parent(
+    connection: &Connection,
+    scan_id: &str,
+    build_attempt_id: Option<&str>,
+    runtime_session_ids: &[String],
+    parent_snapshot_id: Option<&str>,
+    source_revision: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+    completed_snapshot_identity_with_parent_policy(
+        connection,
+        scan_id,
+        build_attempt_id,
+        runtime_session_ids,
+        parent_snapshot_id,
+        source_revision,
+        true,
+    )
+}
+
+fn completed_snapshot_identity_with_parent_policy(
+    connection: &Connection,
+    scan_id: &str,
+    build_attempt_id: Option<&str>,
+    runtime_session_ids: &[String],
+    parent_snapshot_id: Option<&str>,
+    source_revision: Option<&str>,
+    allow_pruned_unlayered_parent: bool,
+) -> Result<(String, Vec<String>)> {
     if build_attempt_id.is_none()
         && runtime_session_ids.is_empty()
         && incremental::scan_is_semantic_noop_overlay(connection, scan_id)?
@@ -1248,12 +1368,16 @@ pub(crate) fn completed_snapshot_identity(
         );
     }
     let layered = build_attempt_id.is_some() || !runtime_session_ids.is_empty();
-    let parent_record = parent_snapshot_id
-        .map(|parent_id| {
-            load_completed_snapshot_record(connection, parent_id)?
-                .with_context(|| format!("parent completed snapshot {parent_id} was not found"))
-        })
-        .transpose()?;
+    let parent_record = if layered || !allow_pruned_unlayered_parent {
+        parent_snapshot_id
+            .map(|parent_id| {
+                load_completed_snapshot_record(connection, parent_id)?
+                    .with_context(|| format!("parent completed snapshot {parent_id} was not found"))
+            })
+            .transpose()?
+    } else {
+        None
+    };
     if !layered {
         match streamed_scan_identity(connection, scan_id, parent_snapshot_id, source_revision) {
             Ok(identity) => return Ok(identity),

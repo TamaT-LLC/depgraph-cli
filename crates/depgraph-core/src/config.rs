@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use crate::policy::PolicyConfig;
 
 pub const CONFIG_FILE: &str = ".depgraph.toml";
+pub const STORE_DIR_ENV: &str = "DEPGRAPH_STORE_DIR";
+pub const DEFAULT_RETAIN_ANONYMOUS_SNAPSHOTS: usize = 5;
+pub const DEFAULT_AUTO_VACUUM_FREELIST_PERCENT: u8 = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,9 +20,18 @@ pub struct Config {
     pub scan: ScanConfig,
     pub daemon: DaemonConfig,
     pub build: BuildConfig,
+    pub store: StoreConfig,
     pub strict: StrictConfig,
     pub profiles: ProfileConfig,
     pub policy: PolicyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StoreConfig {
+    pub auto_prune_on_scan: bool,
+    pub retain_anonymous_snapshots: usize,
+    pub auto_vacuum_freelist_percent: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,9 +95,20 @@ impl Default for Config {
             scan: ScanConfig::default(),
             daemon: DaemonConfig::default(),
             build: BuildConfig::default(),
+            store: StoreConfig::default(),
             strict: StrictConfig::default(),
             profiles: ProfileConfig::default(),
             policy: PolicyConfig::default(),
+        }
+    }
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            auto_prune_on_scan: true,
+            retain_anonymous_snapshots: DEFAULT_RETAIN_ANONYMOUS_SNAPSHOTS,
+            auto_vacuum_freelist_percent: DEFAULT_AUTO_VACUUM_FREELIST_PERCENT,
         }
     }
 }
@@ -249,6 +272,12 @@ impl Config {
         if !matches!(self.profiles.go_call_graph.as_str(), "rta-cha" | "vta") {
             bail!("profiles.go_call_graph must be rta-cha or vta");
         }
+        if self.store.retain_anonymous_snapshots > 10_000 {
+            bail!("store.retain_anonymous_snapshots must be at most 10000");
+        }
+        if self.store.auto_vacuum_freelist_percent > 100 {
+            bail!("store.auto_vacuum_freelist_percent must be between 0 and 100");
+        }
         self.policy.validate()?;
         Ok(())
     }
@@ -302,15 +331,36 @@ pub fn init_config(root: &Path, force: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn default_store_path(root: &Path) -> Result<PathBuf> {
-    let identity = repository_identity(root);
+pub fn default_store_base_dir() -> Result<PathBuf> {
+    if let Some(override_dir) = std::env::var_os(STORE_DIR_ENV)
+        && !override_dir.is_empty()
+    {
+        return resolve_store_base_dir_override(Path::new(&override_dir));
+    }
     let project_dirs = ProjectDirs::from("com", "TamaT", "depgraph")
         .context("could not determine the operating system cache directory")?;
-    Ok(project_dirs
-        .cache_dir()
-        .join("repositories")
-        .join(identity)
-        .join("graph.db"))
+    Ok(project_dirs.cache_dir().to_path_buf())
+}
+
+fn resolve_store_base_dir_override(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        bail!("{STORE_DIR_ENV} must not be empty");
+    }
+    std::path::absolute(path)
+        .with_context(|| format!("failed to resolve {STORE_DIR_ENV} path {}", path.display()))
+}
+
+pub fn default_repositories_store_dir() -> Result<PathBuf> {
+    Ok(default_store_base_dir()?.join("repositories"))
+}
+
+pub fn default_store_path(root: &Path) -> Result<PathBuf> {
+    default_store_path_in_repositories_dir(&default_repositories_store_dir()?, root)
+}
+
+fn default_store_path_in_repositories_dir(repositories_dir: &Path, root: &Path) -> Result<PathBuf> {
+    let identity = repository_identity(root);
+    Ok(repositories_dir.join(identity).join("graph.db"))
 }
 
 pub fn repository_identity(root: &Path) -> String {
@@ -336,6 +386,15 @@ mod tests {
         assert_eq!(parsed.scan.max_context_source_bytes, 64 * 1024 * 1024);
         assert_eq!(parsed.daemon.debounce_milliseconds, 200);
         assert!(parsed.build.ignored_paths.is_empty());
+        assert!(parsed.store.auto_prune_on_scan);
+        assert_eq!(
+            parsed.store.retain_anonymous_snapshots,
+            DEFAULT_RETAIN_ANONYMOUS_SNAPSHOTS
+        );
+        assert_eq!(
+            parsed.store.auto_vacuum_freelist_percent,
+            DEFAULT_AUTO_VACUUM_FREELIST_PERCENT
+        );
         assert_eq!(parsed.strict.max_unresolved, 0);
         assert_eq!(parsed.profiles.rust_mode, "check");
         assert_eq!(parsed.profiles.go_call_graph, "rta-cha");
@@ -413,6 +472,9 @@ mod tests {
             "schema_version = 1\n[build]\nunknown = true\n",
             "schema_version = 1\n[build]\nignored_paths = ['../outside']\n",
             "schema_version = 1\n[build]\nignored_paths = ['vendor', 'vendor']\n",
+            "schema_version = 1\n[store]\nunknown = true\n",
+            "schema_version = 1\n[store]\nretain_anonymous_snapshots = 10001\n",
+            "schema_version = 1\n[store]\nauto_vacuum_freelist_percent = 101\n",
             "schema_version = 1\n[profiles]\nrust_mode = 'release'\n",
             "schema_version = 1\n[profiles]\ngo_call_graph = 'pta'\n",
             "schema_version = 1\n[policy]\nschema_version = '2.0'\n",
@@ -458,6 +520,23 @@ mod tests {
             !std::fs::symlink_metadata(root.path().join(CONFIG_FILE))?
                 .file_type()
                 .is_symlink()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn store_base_dir_override_resolves_repositories_graph_db_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = resolve_store_base_dir_override(temp.path())?;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo)?;
+        let store_path = default_store_path_in_repositories_dir(&base.join("repositories"), &repo)?;
+        let expected_identity = repository_identity(&repo);
+        assert_eq!(
+            store_path,
+            base.join("repositories")
+                .join(expected_identity)
+                .join("graph.db")
         );
         Ok(())
     }

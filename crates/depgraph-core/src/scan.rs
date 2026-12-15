@@ -39,7 +39,7 @@ use crate::{
         prepare_scan_cache, validate_scan_cache_hit_inputs,
     },
     cancellation::CancellationToken,
-    config::Config,
+    config::{Config, StoreConfig},
     health::{
         HEALTH_ANALYZER_VERSION, HEALTH_FINDING_CONTRACT_VERSION, health_policy_config_digest,
     },
@@ -132,6 +132,7 @@ pub(crate) struct DeferredScanOperation<'a> {
 pub(crate) struct PendingScanPromotion {
     validation: ValidatedScan,
     cache_plan: Option<ScanCachePlan>,
+    store_config: StoreConfig,
 }
 
 impl PendingScanPromotion {
@@ -154,6 +155,7 @@ impl PendingScanPromotion {
                 "completed scan cache population failed"
             );
         }
+        apply_auto_store_retention(store, &self.store_config, &outcome.scan_id);
         match store.cache_events_for_scan(&outcome.scan_id) {
             Ok(cache_events) => outcome.cache_events = cache_events,
             Err(error) => tracing::warn!(
@@ -2120,6 +2122,7 @@ fn complete_scan_with_mode(
         *promotion.pending = Some(PendingScanPromotion {
             validation,
             cache_plan: cache_plan.cloned(),
+            store_config: config.store.clone(),
         });
         return Ok(outcome);
     }
@@ -2139,6 +2142,7 @@ fn complete_scan_with_mode(
             "completed scan cache population failed"
         );
     }
+    apply_auto_store_retention(store, &config.store, scan_id);
     match store.cache_events_for_scan(scan_id) {
         Ok(cache_events) => outcome.cache_events = cache_events,
         Err(error) => tracing::warn!(
@@ -2178,6 +2182,58 @@ fn store_completed_scan_cache(
         completed,
     )?;
     Ok(())
+}
+
+fn apply_auto_store_retention(store: &mut Store, store_config: &StoreConfig, scan_id: &str) {
+    if !store_config.auto_prune_on_scan {
+        return;
+    }
+    let vacuum = if store_config.auto_vacuum_freelist_percent == 0 {
+        depgraph_store::RetentionVacuumMode::None
+    } else {
+        depgraph_store::RetentionVacuumMode::Auto {
+            min_freelist_percent: store_config.auto_vacuum_freelist_percent,
+        }
+    };
+    let options = depgraph_store::SnapshotRetentionOptions {
+        keep_recent_anonymous: store_config.retain_anonymous_snapshots,
+        // Keep unreferenced terminal/cancelled scan attempts during scan auto-retention
+        // so durable operation runners and diagnostics can inspect prior attempts;
+        // explicit `store prune` collects them.
+        prune_unreferenced_attempts: false,
+        // Preserve user-imported runtime observation sessions unless explicitly
+        // requested via `depgraph store prune --include-runtime`.
+        include_runtime_sessions: false,
+        dry_run: false,
+        vacuum,
+    };
+    match store.prune_anonymous_snapshots(options) {
+        Ok(report) => {
+            if let Some(vacuum_error) = report.vacuum_error.as_deref() {
+                tracing::warn!(
+                    scan_id,
+                    snapshots_deleted = report.snapshots_deleted,
+                    vacuum_error,
+                    "completed scan retention cleanup succeeded but SQLite vacuum failed"
+                );
+            } else if report.snapshots_deleted > 0 || report.vacuum_executed != "none" {
+                tracing::info!(
+                    scan_id,
+                    snapshots_deleted = report.snapshots_deleted,
+                    scans_deleted = report.scans_deleted,
+                    vacuum_executed = %report.vacuum_executed,
+                    "completed scan retention cleanup"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                scan_id,
+                error = %error,
+                "completed scan retention cleanup failed"
+            );
+        }
+    }
 }
 
 fn record_cache_rejection(store: &Store, scan_id: &str, reason: &str) -> Result<()> {
