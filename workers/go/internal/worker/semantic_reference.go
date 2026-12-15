@@ -199,14 +199,10 @@ func (c *goSemanticReferenceContext) declareType(object *types.TypeName, resolve
 			"type_kind": typeKind, "canonical_identity": identity,
 		},
 	}
-	if !c.extractor.addNode(nodeValue, "") {
+	if !c.addReferenceNode(nodeValue, object.Name()) {
 		return ""
 	}
 	extractor := c.extractor
-	extractor.referenceNodeIDs[nodeID] = true
-	if _, hasLoc := extractor.referenceNodeLocs[nodeID]; !hasLoc {
-		extractor.referenceNodeLocs[nodeID] = goReferenceNodeLocationRef{ctx: c, key: object.Name()}
-	}
 	extractor.typeNodesByObject[object] = nodeID
 	extractor.nodeResolvers[nodeID] = resolver
 	extractor.registerResolver(extractor.typeNodesByResolver, resolver, nodeID, "")
@@ -284,19 +280,74 @@ func (c *goSemanticReferenceContext) declareSymbol(object types.Object, symbolKi
 			"symbol_kind": symbolKind, "canonical_identity": identity,
 		},
 	}
-	if !c.extractor.addNode(nodeValue, "") {
+	if !c.addReferenceNode(nodeValue, locationKey) {
 		return ""
 	}
 	extractor := c.extractor
-	extractor.referenceNodeIDs[nodeID] = true
-	if _, hasLoc := extractor.referenceNodeLocs[nodeID]; !hasLoc {
-		extractor.referenceNodeLocs[nodeID] = goReferenceNodeLocationRef{ctx: c, key: locationKey}
-	}
 	extractor.symbolNodesByObject[object] = nodeID
 	extractor.nodeResolvers[nodeID] = resolver
 	extractor.registerResolver(extractor.symbolNodesByResolver, resolver, nodeID, "")
 	extractor.registerSymbolOrigin(nodeID, c.stub)
 	return nodeID
+}
+
+// addReferenceNode inserts or reconciles a lazily located reference node.
+// When nodeValue.ID is new, it is stored without source_path/source_span and
+// queued in referenceNodeLocs for post-pruning resolution. When it collides
+// with another pending reference node (e.g. a package and its test-recompiled
+// variant), both are compared without prematurely mutating the existing entry
+// when their source file sets and keys match, or both are resolved before
+// comparison otherwise. When it collides with an already-located or target-owned
+// node, nodeValue's location is resolved first and target ownership is preserved.
+func (c *goSemanticReferenceContext) addReferenceNode(nodeValue Node, locationKey string) bool {
+	e := c.extractor
+	old, exists := e.state.nodes[nodeValue.ID]
+	if !exists {
+		e.state.nodes[nodeValue.ID] = nodeValue
+		e.referenceNodeIDs[nodeValue.ID] = true
+		e.referenceNodeLocs[nodeValue.ID] = goReferenceNodeLocationRef{ctx: c, key: locationKey}
+		return true
+	}
+	if existingRef, pending := e.referenceNodeLocs[nodeValue.ID]; pending {
+		if existingRef.key == locationKey &&
+			existingRef.ctx != nil &&
+			sameStringSlice(existingRef.ctx.reference.CompiledGoFiles, c.reference.CompiledGoFiles) {
+			if !nodesJSONEqual(old, nodeValue) {
+				e.fail("go_semantic_identity_conflict", "", "conflicting node identity "+nodeValue.ID)
+				return false
+			}
+			return true
+		}
+		e.ensureSingleReferenceNodeLocation(nodeValue.ID)
+	}
+	c.applySingleLocation(nodeValue.Properties, locationKey)
+	if err := addNode(e.state.nodes, nodeValue); err != nil {
+		e.fail("go_semantic_identity_conflict", "", err.Error())
+		return false
+	}
+	return true
+}
+
+func (c *goSemanticReferenceContext) applySingleLocation(properties map[string]any, key string) {
+	locations := goReferenceDeclarationLocationsForKeys(
+		c.extractor.state.root,
+		c.reference.CompiledGoFiles,
+		map[string]struct{}{key: {}},
+		c.extractor.state.confinedFiles,
+	)
+	applyGoReferenceLocation(properties, locations, key)
+}
+
+func sameStringSlice(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // pruneReferenceNodes drops reference identities that no retained site or

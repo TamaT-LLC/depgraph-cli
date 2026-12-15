@@ -1,6 +1,13 @@
 package worker
 
 import (
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -175,5 +182,148 @@ func TestGoReferenceDeclarationLocationsDropAmbiguousKeys(t *testing.T) {
 	}
 	if len(filtered) != 1 {
 		t.Fatalf("filtered location count = %d, want 1 (%+v)", len(filtered), filtered)
+	}
+}
+
+func typeCheckTestPackage(t *testing.T, pkgPath string, files map[string]string) *types.Package {
+	t.Helper()
+	fset := token.NewFileSet()
+	var parsed []*ast.File
+	for name, src := range files {
+		file, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		parsed = append(parsed, file)
+	}
+	cfg := types.Config{Importer: importer.Default()}
+	pkg, err := cfg.Check(pkgPath, fset, parsed, nil)
+	if err != nil {
+		t.Fatalf("type-check %s: %v", pkgPath, err)
+	}
+	return pkg
+}
+
+func TestGoReferenceNodeCollisionBetweenVariantsAndTargetOwnership(t *testing.T) {
+	const modPath = "example.com/refcoll"
+	const pkgPath = modPath + "/q"
+	root := goLoaderTestFixture(t, map[string]string{
+		"go.mod":       "module " + modPath + "\n\ngo 1.26.1\n",
+		"q/q.go":       "package q\n\ntype Item struct{ Value int }\n\nfunc Shared() int { return 1 }\n",
+		"q/q_extra.go": "package q\n\nfunc Extra() int { return 2 }\n",
+	})
+	qFile := filepath.Join(root, "q", "q.go")
+	qExtra := filepath.Join(root, "q", "q_extra.go")
+	qBytes, err := os.ReadFile(qFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraBytes, err := os.ReadFile(qExtra)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pkgNormal := typeCheckTestPackage(t, pkgPath, map[string]string{qFile: string(qBytes)})
+	pkgTestVariantSameFiles := typeCheckTestPackage(t, pkgPath, map[string]string{qFile: string(qBytes)})
+	pkgTestVariantExtraFiles := typeCheckTestPackage(t, pkgPath, map[string]string{
+		qFile:  string(qBytes),
+		qExtra: string(extraBytes),
+	})
+
+	newExtractor := func(refs []goReferencePackage) *goSemanticExtractor {
+		state := &scannerState{
+			root:          root,
+			confinedFiles: newConfinedMetadataCache(root),
+			nodes:         map[string]Node{},
+			sites:         map[string]Site{},
+			edges:         map[string]Edge{},
+			goPackages: goPackagesInventory{
+				ReferencePackages: refs,
+			},
+		}
+		return &goSemanticExtractor{
+			state:                   state,
+			typeNodesByResolver:     map[string][]string{},
+			symbolNodesByResolver:   map[string][]string{},
+			nodeResolvers:           map[string]string{},
+			symbolOrigins:           map[string][]goSemanticSymbolOrigin{},
+			typeOrigins:             map[string][]goSemanticSymbolOrigin{},
+			typeNodesByObject:       map[types.Object]string{},
+			symbolNodesByObject:     map[types.Object]string{},
+			referenceNodeIDs:        map[string]bool{},
+			referenceNamedTypes:     map[string]goSemanticNamedType{},
+			referencePackagesByPath: map[string][]*goSemanticReferenceContext{},
+			declaredReferencePaths:  map[string]bool{},
+			referenceNodeLocs:       map[string]goReferenceNodeLocationRef{},
+			failDiagnosticKeys:      map[goFailDiagnosticKey]struct{}{},
+			complete:                true,
+		}
+	}
+
+	// Case (a): Two ReferencePackages share PkgPath & ModuleRelativeDir (both same
+	// and distinct CompiledGoFiles sets). Neither should trigger a conflict, and
+	// surviving nodes must carry exact source_path/source_span after pruning.
+	extA := newExtractor([]goReferencePackage{
+		{ModulePath: modPath, ModuleRelativeDir: ".", ID: pkgPath, PkgPath: pkgPath, Name: "q", Types: pkgNormal, CompiledGoFiles: []string{qFile}},
+		{ModulePath: modPath, ModuleRelativeDir: ".", ID: pkgPath + " [p.test]", PkgPath: pkgPath, Name: "q", Types: pkgTestVariantSameFiles, CompiledGoFiles: []string{qFile}},
+		{ModulePath: modPath, ModuleRelativeDir: ".", ID: pkgPath + " [r.test]", PkgPath: pkgPath, Name: "q", Types: pkgTestVariantExtraFiles, CompiledGoFiles: []string{qFile, qExtra}},
+	})
+	extA.registerReferencePackages()
+	extA.ensureReferencePackageDeclared(pkgPath)
+	if !extA.complete || len(extA.state.diagnostics) != 0 {
+		t.Fatalf("case (a) unexpected conflict/diagnostics: complete=%v diags=%+v", extA.complete, extA.state.diagnostics)
+	}
+	sharedIDs := extA.symbolNodesByResolver[pkgPath+".Shared"]
+	if len(sharedIDs) != 1 {
+		t.Fatalf("case (a) Shared node IDs = %v, want 1", sharedIDs)
+	}
+	sharedID := sharedIDs[0]
+	// Mark Shared as referenced so pruneReferenceNodes retains and locates it.
+	extA.state.edges["keep-shared"] = Edge{ID: "keep-shared", Source: "caller", Target: sharedID}
+	extA.pruneReferenceNodes()
+	sharedNode, ok := extA.state.nodes[sharedID]
+	if !ok {
+		t.Fatalf("case (a) surviving Shared node %s was pruned", sharedID)
+	}
+	if sharedNode.Properties["source_path"] != "q/q.go" || sharedNode.Properties["source_span"] == nil {
+		t.Fatalf("case (a) surviving Shared node lacks location: %+v", sharedNode.Properties)
+	}
+
+	// Case (b1): Target package already declared Shared (located, unreferenced),
+	// then a lazy reference variant declares Shared. Must not conflict AND
+	// pruneReferenceNodes must not delete the target-owned node.
+	extB1 := newExtractor([]goReferencePackage{
+		{ModulePath: modPath, ModuleRelativeDir: ".", ID: pkgPath + " [p.test]", PkgPath: pkgPath, Name: "q", Types: pkgTestVariantSameFiles, CompiledGoFiles: []string{qFile}},
+	})
+	if !extB1.addNode(sharedNode, "q/q.go") {
+		t.Fatalf("case (b1) target addNode failed: %+v", extB1.state.diagnostics)
+	}
+	extB1.registerReferencePackages()
+	extB1.ensureReferencePackageDeclared(pkgPath)
+	if !extB1.complete || len(extB1.state.diagnostics) != 0 {
+		t.Fatalf("case (b1) unexpected conflict/diagnostics: complete=%v diags=%+v", extB1.complete, extB1.state.diagnostics)
+	}
+	extB1.pruneReferenceNodes()
+	if _, survives := extB1.state.nodes[sharedID]; !survives {
+		t.Fatalf("case (b1) target-owned Shared node %s was wrongly pruned", sharedID)
+	}
+
+	// Case (b2): Reference package declares Shared first (unlocated), then target
+	// package declares Shared (located, unreferenced). Must not conflict AND
+	// pruneReferenceNodes must not delete the target-owned node.
+	extB2 := newExtractor([]goReferencePackage{
+		{ModulePath: modPath, ModuleRelativeDir: ".", ID: pkgPath + " [p.test]", PkgPath: pkgPath, Name: "q", Types: pkgTestVariantSameFiles, CompiledGoFiles: []string{qFile}},
+	})
+	extB2.registerReferencePackages()
+	extB2.ensureReferencePackageDeclared(pkgPath)
+	if !extB2.addNode(sharedNode, "q/q.go") {
+		t.Fatalf("case (b2) target addNode failed: %+v", extB2.state.diagnostics)
+	}
+	if !extB2.complete || len(extB2.state.diagnostics) != 0 {
+		t.Fatalf("case (b2) unexpected conflict/diagnostics: complete=%v diags=%+v", extB2.complete, extB2.state.diagnostics)
+	}
+	extB2.pruneReferenceNodes()
+	if _, survives := extB2.state.nodes[sharedID]; !survives {
+		t.Fatalf("case (b2) target-owned Shared node %s was wrongly pruned", sharedID)
 	}
 }

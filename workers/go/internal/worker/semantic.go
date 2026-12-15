@@ -2307,6 +2307,8 @@ func (e *goSemanticExtractor) addNode(node Node, path string) bool {
 		e.fail("go_semantic_identity_conflict", path, err.Error())
 		return false
 	}
+	// A target context now owns this node, so reference pruning must not drop it.
+	delete(e.referenceNodeIDs, node.ID)
 	return true
 }
 

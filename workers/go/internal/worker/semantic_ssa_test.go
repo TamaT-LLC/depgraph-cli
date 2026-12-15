@@ -1081,3 +1081,84 @@ func TestGoSSAResolveNonWrapperTargetsPreservesLeavesAndBreaksCycles(t *testing.
 		t.Fatalf("resolveNonWrapperTargets(pure cycle) = %v, want empty", gotCycle)
 	}
 }
+
+func TestGoSSAPackageScopeResolvesStaticCalleeFunctionValueDispatch(t *testing.T) {
+	const module = "example.com/fnval"
+	root := goLoaderTestFixture(t, map[string]string{
+		"go.mod": "module " + module + "\n\ngo 1.26.1\n",
+		"dep/dep.go": `package dep
+
+func Helper() int { return 42 }
+`,
+		"use/use.go": `package use
+
+import "example.com/fnval/dep"
+
+func CallViaVar() int {
+	fn := dep.Helper
+	cl := func() int { return 7 }
+	return fn() + cl()
+}
+`,
+	})
+	request := AnalysisUnitRequest{
+		ContractVersion:    AnalysisUnitContractVersion,
+		UnitID:             "analysis-unit:fnval",
+		Adapter:            AdapterName,
+		UnitRoot:           ".",
+		SourcePaths:        []string{"use/use.go"},
+		Stage:              AnalysisUnitStageSemantic,
+		ContextPaths:       []string{"dep/dep.go", "use/use.go"},
+		ChunkID:            "use",
+		ChunkCount:         1,
+		ContextFingerprint: "fnval-context",
+	}
+	if err := request.Validate(); err != nil {
+		t.Fatalf("request.Validate() error = %v", err)
+	}
+	scoped, err := scanWithOptions(root, nil, &request, nil, scanOptions{
+		loaderMode:    goLoaderModePackage,
+		loaderTargets: []goLoaderTargetSpec{{Dir: "use"}},
+	})
+	if err != nil {
+		t.Fatalf("package-scope scan error = %v", err)
+	}
+	if !containsString(scoped.Coverage.Completeness, "semantic-complete") {
+		t.Fatalf("package-scope completeness = %v, diagnostics = %+v", scoped.Coverage.Completeness, scoped.Diagnostics)
+	}
+
+	caller := semanticFindNamedNode(t, scoped, "symbol", "function", module+"/use.CallViaVar")
+	helper := semanticFindNamedNode(t, scoped, "symbol", "function", module+"/dep.Helper")
+	var closureID string
+	for _, node := range scoped.Nodes {
+		if node.Kind == "symbol" && node.Properties["symbol_kind"] == "closure" {
+			closureID = node.ID
+			break
+		}
+	}
+	if closureID == "" {
+		t.Fatalf("expected closure node in scoped graph")
+	}
+
+	var resolvedFnSite, resolvedClSite int
+	for _, site := range scoped.Sites {
+		if site.Kind != "call" || site.Source != caller.ID {
+			continue
+		}
+		switch site.Specifier {
+		case "fn":
+			resolvedFnSite++
+			if site.ResolutionStatus != "candidates" || !reflect.DeepEqual(site.TargetIDs, []string{helper.ID}) {
+				t.Fatalf("fn() site = status:%q targets:%v, want candidates [%s]", site.ResolutionStatus, site.TargetIDs, helper.ID)
+			}
+		case "cl":
+			resolvedClSite++
+			if site.ResolutionStatus != "candidates" || !reflect.DeepEqual(site.TargetIDs, []string{closureID}) {
+				t.Fatalf("cl() site = status:%q targets:%v, want candidates [%s]", site.ResolutionStatus, site.TargetIDs, closureID)
+			}
+		}
+	}
+	if resolvedFnSite != 1 || resolvedClSite != 1 {
+		t.Fatalf("expected 1 fn() and 1 cl() call site, got fn=%d cl=%d (sites=%+v)", resolvedFnSite, resolvedClSite, scoped.Sites)
+	}
+}

@@ -68,11 +68,15 @@ func goPackageScopeCallGraphForKeys(
 			for _, block := range function.Blocks {
 				for _, instruction := range block.Instrs {
 					site, ok := instruction.(ssa.CallInstruction)
-					if !ok || site.Common().Pos() == token.NoPos || site.Common().StaticCallee() != nil {
+					if !ok || site.Common().Pos() == token.NoPos {
 						continue
 					}
 					key := goSSACallKey{input: input, callerTypes: callerTypes, position: site.Common().Pos()}
 					if _, wanted := pendingKeys[key]; !wanted {
+						continue
+					}
+					if callee := site.Common().StaticCallee(); callee != nil {
+						callgraph.AddEdge(node, site, graph.CreateNode(callee))
 						continue
 					}
 					for _, callee := range callees(site) {
