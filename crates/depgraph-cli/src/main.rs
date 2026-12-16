@@ -56,7 +56,7 @@ const IMPACT_SELECTOR_REQUIRED: &str =
 const CHANGED_PATH_UNMAPPED_DIAGNOSTIC: &str = "changed_path_unmapped";
 
 use agent_config::{AgentConfigRequest, generate as generate_agent_config};
-use mcp_setup::{McpHost, McpScope, McpWorkflowRequest};
+use mcp_setup::{McpHost, McpScope, McpWorkflowRequest, StateRetention};
 use snapshot_diff::render_service_human_diff;
 
 const RESOLVE_LONG_HELP: &str = "\
@@ -1321,10 +1321,14 @@ async fn run(cli: Cli) -> Result<u8> {
                         "repository state files removed: {}",
                         output.removed_state_files
                     );
-                    if output.state_retained_for_other_hosts {
-                        println!(
+                    match output.state_retention {
+                        StateRetention::NotRetained => {}
+                        StateRetention::OtherEntryRemains => println!(
                             "repository state was retained because another scoped host entry remains"
-                        );
+                        ),
+                        StateRetention::InspectionFailed => println!(
+                            "repository state was retained because another host configuration could not be inspected; fix it and rerun uninstall"
+                        ),
                     }
                     println!("shared verified artifacts were retained");
                 }

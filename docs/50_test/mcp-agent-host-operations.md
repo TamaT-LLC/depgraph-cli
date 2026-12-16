@@ -100,9 +100,13 @@ mutation, runner, scan, daemon, or Store writer is active. The operation runner
 acquires its exclusion before its first journal open. Missing state directories
 and persistent lock sentinels are created first, closing the race before initial
 Store or journal creation. With both state guards held, it removes only that
-host/scope entry. State remains only when another entry has the complete owned
+host/scope entry. State remains when another entry has the complete owned
 launch tuple for the same root and Store and the invoking CLI version and host
-target. A past-release or same-named unrelated entry does not count. Removing
+target, or conservatively (with a stderr warning) when another host's
+configuration path cannot be safely inspected (for example, a symlinked
+directory or malformed file); fixing that configuration and rerunning the same
+`uninstall` command removes the retained state. A readable past-release or
+same-named unrelated entry does not count. Removing
 the last current owned entry deletes the exact Store/journal/SQLite/daemon
 sidecar family. Empty writer and runner lock sentinels remain in place so
 cleanup never unlinks a coordination inode; the shared artifact cache is

@@ -215,6 +215,13 @@ pub(crate) struct McpStatusOutput {
     pub(crate) tool_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StateRetention {
+    NotRetained,
+    OtherEntryRemains,
+    InspectionFailed,
+}
+
 pub(crate) struct McpUninstallOutput {
     pub(crate) root: PathBuf,
     pub(crate) store: PathBuf,
@@ -222,7 +229,7 @@ pub(crate) struct McpUninstallOutput {
     pub(crate) server_name: String,
     pub(crate) config_changed: bool,
     pub(crate) removed_state_files: usize,
-    pub(crate) state_retained_for_other_hosts: bool,
+    pub(crate) state_retention: StateRetention,
 }
 
 pub(crate) fn setup(
@@ -358,12 +365,12 @@ pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutp
     let config_path = request
         .host
         .config_path(request.scope, binding.config.canonical_root())?;
-    let state_retained_for_other_hosts = other_configuration_exists(
+    let state_retention = inspect_other_configurations(
         request.host,
         request.scope,
         &binding.config,
         &layout.cache_base,
-    )?;
+    );
     let config_changed = remove_host_configuration(
         request.host,
         request.scope,
@@ -375,10 +382,10 @@ pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutp
     if !binding.config.repository_root_seal().matches_live_root() {
         security_bail("repository root changed before repository state cleanup")?;
     }
-    let removed_state_files = if state_retained_for_other_hosts {
-        0
-    } else {
+    let removed_state_files = if state_retention == StateRetention::NotRetained {
         remove_repository_state(&binding.config)?
+    } else {
+        0
     };
     Ok(McpUninstallOutput {
         root: binding.config.canonical_root().to_path_buf(),
@@ -387,7 +394,7 @@ pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutp
         server_name,
         config_changed,
         removed_state_files,
-        state_retained_for_other_hosts,
+        state_retention,
     })
 }
 
@@ -2365,12 +2372,12 @@ fn preflight_host_ownership(
     Ok(())
 }
 
-fn other_configuration_exists(
+fn inspect_other_configurations(
     removed_host: McpHost,
     removed_scope: McpScope,
     binding: &DepgraphServiceConfig,
     managed_cache_base: &Path,
-) -> Result<bool> {
+) -> StateRetention {
     let user_root = match McpScope::User.configuration_root(binding.canonical_root()) {
         Ok(home) => Some(home),
         Err(error) => {
@@ -2378,32 +2385,34 @@ fn other_configuration_exists(
                 "warning: cannot inspect user-scoped MCP configurations; repository state is retained: {}",
                 bounded_line(&format!("{error:#}"), MAX_SAFE_SCAN_ERROR_BYTES)
             );
-            return Ok(true);
+            None
         }
     };
-    Ok(other_configuration_exists_in_roots(
+    inspect_other_configurations_in_roots(
         removed_host,
         removed_scope,
         binding,
         managed_cache_base,
         user_root.as_deref(),
-    ))
+    )
 }
 
-fn other_configuration_exists_in_roots(
+fn inspect_other_configurations_in_roots(
     removed_host: McpHost,
     removed_scope: McpScope,
     binding: &DepgraphServiceConfig,
     managed_cache_base: &Path,
     user_root: Option<&Path>,
-) -> bool {
+) -> StateRetention {
     let root = binding.canonical_root();
+    let mut inspection_failed = false;
     for scope in McpScope::ALL {
         let config_root = match scope {
             McpScope::Project => root,
             McpScope::User => {
                 let Some(home) = user_root else {
-                    return true;
+                    inspection_failed = true;
+                    continue;
                 };
                 home
             }
@@ -2416,7 +2425,8 @@ fn other_configuration_exists_in_roots(
                     scope.as_str(),
                     bounded_line(&format!("{error:#}"), MAX_SAFE_SCAN_ERROR_BYTES)
                 );
-                return true;
+                inspection_failed = true;
+                continue;
             }
         };
         for host in McpHost::ALL {
@@ -2441,7 +2451,7 @@ fn other_configuration_exists_in_roots(
                 });
             match contains {
                 Ok(false) => {}
-                Ok(true) => return true,
+                Ok(true) => return StateRetention::OtherEntryRemains,
                 Err(error) => {
                     eprintln!(
                         "warning: cannot inspect {}-scoped {} MCP configuration; repository state is retained: {}",
@@ -2449,12 +2459,16 @@ fn other_configuration_exists_in_roots(
                         host.display_name(),
                         bounded_line(&format!("{error:#}"), MAX_SAFE_SCAN_ERROR_BYTES)
                     );
-                    return true;
+                    inspection_failed = true;
                 }
             }
         }
     }
-    false
+    if inspection_failed {
+        StateRetention::InspectionFailed
+    } else {
+        StateRetention::NotRetained
+    }
 }
 
 fn configuration_contains_current_owned_binding(
@@ -4137,13 +4151,16 @@ mod tests {
             let installed = codex_entry(state.path(), repository.path(), &store);
             fs::write(&codex_config, &installed).unwrap();
 
-            assert!(other_configuration_exists_in_roots(
-                McpHost::Codex,
-                McpScope::Project,
-                &binding,
-                state.path(),
-                Some(user_home.path()),
-            ));
+            assert_eq!(
+                inspect_other_configurations_in_roots(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    &binding,
+                    state.path(),
+                    Some(user_home.path()),
+                ),
+                StateRetention::InspectionFailed
+            );
             assert!(
                 remove_host_configuration(
                     McpHost::Codex,
@@ -4166,7 +4183,8 @@ mod tests {
         }
 
         // Case 2: `.agents/mcp_config.json` contains non-standard JSONC / invalid JSON.
-        // Inspecting other hosts must not fail uninstall and must retain repository state.
+        // Inspecting other hosts must not fail uninstall and must report `InspectionFailed`,
+        // unless another valid host genuinely still holds an owned entry (`OtherEntryRemains`).
         {
             let repository = git_repository();
             let user_home = tempfile::tempdir().unwrap();
@@ -4182,13 +4200,50 @@ mod tests {
             let store = state.path().join("graph.db");
             let binding = read_binding(repository.path(), &store);
 
-            assert!(other_configuration_exists_in_roots(
-                McpHost::Codex,
+            assert_eq!(
+                inspect_other_configurations_in_roots(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    &binding,
+                    state.path(),
+                    Some(user_home.path()),
+                ),
+                StateRetention::InspectionFailed
+            );
+
+            // When Cursor also holds a valid current owned entry, `OtherEntryRemains` wins.
+            let (cursor_name, cursor_config) = host_entry(
+                McpHost::Cursor,
                 McpScope::Project,
-                &binding,
                 state.path(),
-                Some(user_home.path()),
-            ));
+                binding.canonical_root(),
+                binding.store_path(),
+            );
+            let cursor_path = McpHost::Cursor
+                .config_path(McpScope::Project, binding.canonical_root())
+                .unwrap();
+            assert!(
+                install_host_configuration(
+                    McpHost::Cursor,
+                    McpScope::Project,
+                    &cursor_name,
+                    &binding,
+                    &cursor_path,
+                    state.path(),
+                    &cursor_config,
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                inspect_other_configurations_in_roots(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    &binding,
+                    state.path(),
+                    Some(user_home.path()),
+                ),
+                StateRetention::OtherEntryRemains
+            );
         }
 
         // Case 3: When all other project and user host paths are clean and absent, state is not retained.
@@ -4199,13 +4254,16 @@ mod tests {
             let store = state.path().join("graph.db");
             let binding = read_binding(repository.path(), &store);
 
-            assert!(!other_configuration_exists_in_roots(
-                McpHost::Codex,
-                McpScope::Project,
-                &binding,
-                state.path(),
-                Some(user_home.path()),
-            ));
+            assert_eq!(
+                inspect_other_configurations_in_roots(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    &binding,
+                    state.path(),
+                    Some(user_home.path()),
+                ),
+                StateRetention::NotRetained
+            );
         }
     }
 
