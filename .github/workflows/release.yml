@@ -594,7 +594,7 @@ jobs:
 
           "$binary" mcp status --host codex --root "$repository"
 
-          for host in claude cursor grok; do
+          for host in claude cursor grok antigravity; do
             project_setup="$("$binary" mcp setup --host "$host" --root "$repository")"
             printf '%s\n' "$project_setup"
             grep -Fq 'artifacts: 6 reused, 0 downloaded' <<<"$project_setup"
@@ -602,7 +602,7 @@ jobs:
             "$binary" mcp status --host "$host" --root "$repository"
           done
 
-          for host in codex claude cursor grok; do
+          for host in codex claude cursor grok antigravity; do
             user_setup="$("$binary" mcp setup --host "$host" --scope user --root "$repository")"
             printf '%s\n' "$user_setup"
             grep -Fq 'artifacts: 6 reused, 0 downloaded' <<<"$user_setup"
@@ -635,12 +635,12 @@ jobs:
           printf '%s\n' "$update"
           grep -Fq 'artifacts: 6 reused, 0 downloaded' <<<"$update"
 
-          for host in claude cursor grok; do
+          for host in claude cursor grok antigravity; do
             removed="$("$binary" mcp uninstall --host "$host" --root "$repository")"
             grep -Fq 'repository state was retained' <<<"$removed"
             "$binary" mcp status --host codex --root "$repository"
           done
-          for host in codex claude cursor grok; do
+          for host in codex claude cursor grok antigravity; do
             removed="$("$binary" mcp uninstall --host "$host" --scope user --root "$repository")"
             grep -Fq 'repository state was retained' <<<"$removed"
             "$binary" mcp status --host codex --root "$repository"

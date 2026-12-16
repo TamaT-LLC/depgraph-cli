@@ -721,6 +721,8 @@ enum McpHostArg {
     Claude,
     Cursor,
     Grok,
+    #[value(alias = "agy")]
+    Antigravity,
 }
 
 impl From<McpHostArg> for McpHost {
@@ -730,6 +732,7 @@ impl From<McpHostArg> for McpHost {
             McpHostArg::Claude => Self::Claude,
             McpHostArg::Cursor => Self::Cursor,
             McpHostArg::Grok => Self::Grok,
+            McpHostArg::Antigravity => Self::Antigravity,
         }
     }
 }

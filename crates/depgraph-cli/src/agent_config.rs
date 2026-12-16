@@ -54,16 +54,20 @@ const RELEASE_TARGETS: &[(&str, &str)] = &[
     ("x86_64-unknown-linux-gnu", "tar.gz"),
 ];
 const INITIALIZE_RESPONSE_DEADLINE: Duration = Duration::from_secs(30);
+/// `tools/call` (`get_context`) performs the first SQLite snapshot seal
+/// verification and current-snapshot `read_cache` load, which exceeds 10s on
+/// multi-GB repository Stores.
+const CONTEXT_RESPONSE_DEADLINE: Duration = Duration::from_secs(120);
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(10);
 const EOF_DEADLINE: Duration = Duration::from_secs(5);
 const MCP_TOOL_SCHEMA_BYTES: &[u8] =
     include_bytes!("../../../schemas/depgraph-mcp-tools-v1.schema.json");
 
 fn probe_response_deadline(method: Option<&str>) -> Duration {
-    if method == Some("initialize") {
-        INITIALIZE_RESPONSE_DEADLINE
-    } else {
-        RESPONSE_DEADLINE
+    match method {
+        Some("initialize") => INITIALIZE_RESPONSE_DEADLINE,
+        Some("tools/call") => CONTEXT_RESPONSE_DEADLINE,
+        _ => RESPONSE_DEADLINE,
     }
 }
 
@@ -1383,13 +1387,19 @@ mod tests {
     }
 
     #[test]
-    fn connection_probe_allows_cold_initialize_but_keeps_follow_up_requests_bounded() {
+    fn connection_probe_allows_cold_initialize_and_store_load_but_keeps_catalog_bounded() {
         assert_eq!(INITIALIZE_RESPONSE_DEADLINE, Duration::from_secs(30));
+        assert_eq!(CONTEXT_RESPONSE_DEADLINE, Duration::from_secs(120));
         assert_eq!(RESPONSE_DEADLINE, Duration::from_secs(10));
         assert!(INITIALIZE_RESPONSE_DEADLINE > RESPONSE_DEADLINE);
+        assert!(CONTEXT_RESPONSE_DEADLINE > INITIALIZE_RESPONSE_DEADLINE);
         assert_eq!(
             probe_response_deadline(Some("initialize")),
             INITIALIZE_RESPONSE_DEADLINE
+        );
+        assert_eq!(
+            probe_response_deadline(Some("tools/call")),
+            CONTEXT_RESPONSE_DEADLINE
         );
         assert_eq!(
             probe_response_deadline(Some("tools/list")),

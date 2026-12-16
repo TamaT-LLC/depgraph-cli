@@ -15,14 +15,15 @@ Store must never be opened by the v0.5.4 or v0.6.x–v0.7.6 binaries.
 
 ## Scoped Agent host onboarding
 
-The lifecycle command supports Codex, Claude Code, Cursor, and Grok. Run it
-from inside the target Git repository:
+The lifecycle command supports Codex, Claude Code, Cursor, Grok, and
+Antigravity. Run it from inside the target Git repository:
 
 ```sh
 depgraph mcp setup --host codex
 ```
 
-`--host` accepts `codex`, `claude`, `cursor`, and `grok`. The default
+`--host` accepts `codex`, `claude` (alias `claude-code`), `cursor`, `grok`, and
+`antigravity` (alias `agy`). The default
 `--scope project` writes the host's repository configuration. `--scope user`
 writes its user configuration.
 
@@ -32,6 +33,7 @@ writes its user configuration.
 | Claude Code | `.mcp.json` | `~/.claude.json` |
 | Cursor | `.cursor/mcp.json` | `~/.cursor/mcp.json` |
 | Grok | `.grok/config.toml` | `~/.grok/config.toml` |
+| Antigravity | `.agents/mcp_config.json` | `~/.gemini/config/mcp_config.json` |
 
 This lifecycle is the only workflow in this runbook that owns a host-file
 mutation. It must complete the following sequence before atomically replacing

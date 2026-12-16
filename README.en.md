@@ -31,8 +31,8 @@ depgraph why path:src/app/checkout/page.tsx path:src/lib/cart.ts
 ```
 
 **Let an AI agent ask the same questions.**
-Register depgraph as a read-only MCP server for Claude Code, Codex, Cursor, or
-Grok.
+Register depgraph as a read-only MCP server for Claude Code, Codex, Cursor,
+Grok, or Antigravity.
 
 ```sh
 depgraph mcp setup --host claude
@@ -102,6 +102,7 @@ host configuration. Run it inside the Git repository the agent should inspect.
 | `codex` | Codex | `.codex/config.toml` |
 | `cursor` | Cursor | `.cursor/mcp.json` |
 | `grok` | Grok | `.grok/config.toml` |
+| `antigravity` (`agy`) | Antigravity | `.agents/mcp_config.json` |
 
 Add `--scope user` to write the user configuration instead. After setup,
 restart or reload the agent. Use the same `--host` (and `--scope`) with these
