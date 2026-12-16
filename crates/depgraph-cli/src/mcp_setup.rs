@@ -351,6 +351,25 @@ pub(crate) fn status(request: &McpWorkflowRequest) -> Result<McpStatusOutput> {
 
 pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutput> {
     let binding = resolve_binding(request)?;
+    let user_root = match McpScope::User.configuration_root(binding.config.canonical_root()) {
+        Ok(home) => Some(home),
+        Err(error) if request.scope == McpScope::Project => {
+            eprintln!(
+                "warning: cannot inspect user-scoped MCP configurations; repository state is retained: {}",
+                bounded_line(&format!("{error:#}"), MAX_SAFE_SCAN_ERROR_BYTES)
+            );
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    uninstall_resolved(request, binding, user_root.as_deref())
+}
+
+fn uninstall_resolved(
+    request: &McpWorkflowRequest,
+    binding: Binding,
+    user_root: Option<&Path>,
+) -> Result<McpUninstallOutput> {
     let _lifecycle = acquire_repository_lifecycle_exclusion(&binding.config)?;
     let layout = ArtifactLayout::for_current_host()?;
     let server_name = request.scope.server_name(binding.config.canonical_root())?;
@@ -362,14 +381,25 @@ pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutp
         &layout.cache_base,
     )?;
     let _state_exclusion = acquire_repository_state_exclusion(&binding.config)?;
-    let config_path = request
-        .host
-        .config_path(request.scope, binding.config.canonical_root())?;
-    let state_retention = inspect_other_configurations(
+    let config_path = match request.scope {
+        McpScope::Project => request
+            .host
+            .config_path(McpScope::Project, binding.config.canonical_root())?,
+        McpScope::User => {
+            let home = user_root.context("MCP user scope has no home directory")?;
+            let mut path = home.to_path_buf();
+            for component in request.host.relative_config_components(McpScope::User) {
+                path.push(component);
+            }
+            path
+        }
+    };
+    let state_retention = inspect_other_configurations_in_roots(
         request.host,
         request.scope,
         &binding.config,
         &layout.cache_base,
+        user_root,
     );
     let config_changed = remove_host_configuration(
         request.host,
@@ -2255,6 +2285,9 @@ fn parse_json(input: &str, description: &str) -> Result<JsonValue> {
 fn parse_json_bytes(input: &[u8], description: &str) -> Result<JsonValue> {
     let input =
         std::str::from_utf8(input).with_context(|| format!("{description} is not UTF-8"))?;
+    if input.trim().is_empty() {
+        return Ok(JsonValue::Object(JsonMap::new()));
+    }
     parse_json(input, description)
 }
 
@@ -2370,31 +2403,6 @@ fn preflight_host_ownership(
         ));
     }
     Ok(())
-}
-
-fn inspect_other_configurations(
-    removed_host: McpHost,
-    removed_scope: McpScope,
-    binding: &DepgraphServiceConfig,
-    managed_cache_base: &Path,
-) -> StateRetention {
-    let user_root = match McpScope::User.configuration_root(binding.canonical_root()) {
-        Ok(home) => Some(home),
-        Err(error) => {
-            eprintln!(
-                "warning: cannot inspect user-scoped MCP configurations; repository state is retained: {}",
-                bounded_line(&format!("{error:#}"), MAX_SAFE_SCAN_ERROR_BYTES)
-            );
-            None
-        }
-    };
-    inspect_other_configurations_in_roots(
-        removed_host,
-        removed_scope,
-        binding,
-        managed_cache_base,
-        user_root.as_deref(),
-    )
 }
 
 fn inspect_other_configurations_in_roots(
@@ -4265,6 +4273,133 @@ mod tests {
                 StateRetention::NotRetained
             );
         }
+    }
+
+    #[test]
+    fn empty_or_whitespace_json_config_allows_install_and_does_not_retain_state() {
+        let repository = git_repository();
+        let user_home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let store = state.path().join("graph.db");
+        let binding = read_binding(repository.path(), &store);
+
+        let agents_dir = binding.canonical_root().join(".agents");
+        fs::create_dir(&agents_dir).unwrap();
+        let project_config = agents_dir.join("mcp_config.json");
+        fs::write(&project_config, b"").unwrap();
+
+        let user_config_dir = user_home.path().join(".gemini/config");
+        fs::create_dir_all(&user_config_dir).unwrap();
+        fs::write(user_config_dir.join("mcp_config.json"), b"  \n\t\n").unwrap();
+
+        // Empty JSON files in other hosts are treated as `{}` (not `InspectionFailed`).
+        assert_eq!(
+            inspect_other_configurations_in_roots(
+                McpHost::Codex,
+                McpScope::Project,
+                &binding,
+                state.path(),
+                Some(user_home.path()),
+            ),
+            StateRetention::NotRetained
+        );
+
+        // `preflight_host_ownership` and `install_host_configuration` succeed on a 0-byte file.
+        preflight_host_ownership(
+            McpHost::Antigravity,
+            McpScope::Project,
+            "depgraph",
+            &binding,
+            state.path(),
+        )
+        .unwrap();
+        let (server_name, generated) = host_entry(
+            McpHost::Antigravity,
+            McpScope::Project,
+            state.path(),
+            binding.canonical_root(),
+            binding.store_path(),
+        );
+        assert!(
+            install_host_configuration(
+                McpHost::Antigravity,
+                McpScope::Project,
+                &server_name,
+                &binding,
+                &project_config,
+                state.path(),
+                &generated,
+            )
+            .unwrap()
+        );
+        verify_host_configuration(
+            McpHost::Antigravity,
+            McpScope::Project,
+            &server_name,
+            &project_config,
+            &generated,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn uninstall_workflow_retains_store_on_inspection_failure_and_removes_it_after_repair() {
+        let repository = git_repository();
+        let user_home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let store = state.path().join("graph.db");
+        fs::write(&store, b"owned").unwrap();
+
+        let layout = ArtifactLayout::for_current_host().unwrap();
+        let codex_dir = repository.path().join(".codex");
+        fs::create_dir(&codex_dir).unwrap();
+        let codex_config = codex_dir.join("config.toml");
+        let installed = codex_entry(&layout.cache_base, repository.path(), &store);
+        fs::write(&codex_config, &installed).unwrap();
+
+        // Seed an invalid `.agents/mcp_config.json` in the project.
+        let agents_dir = repository.path().join(".agents");
+        fs::create_dir(&agents_dir).unwrap();
+        let agents_config = agents_dir.join("mcp_config.json");
+        fs::write(&agents_config, b"// invalid jsonc comment\n{").unwrap();
+
+        let request = McpWorkflowRequest {
+            host: McpHost::Codex,
+            scope: McpScope::Project,
+            requested_root: repository.path().to_path_buf(),
+            explicit_store: Some(store.clone()),
+        };
+
+        // First uninstall removes the Codex entry, reports `InspectionFailed`, and keeps `store`.
+        let first = uninstall_resolved(
+            &request,
+            resolve_binding(&request).unwrap(),
+            Some(user_home.path()),
+        )
+        .unwrap();
+        assert!(first.config_changed);
+        assert_eq!(first.state_retention, StateRetention::InspectionFailed);
+        assert_eq!(first.removed_state_files, 0);
+        assert!(store.is_file());
+        let remaining = parse_toml(&fs::read_to_string(&codex_config).unwrap(), "codex").unwrap();
+        assert!(
+            checked_server_entry(&remaining, "depgraph")
+                .unwrap()
+                .is_none()
+        );
+
+        // After fixing `.agents/mcp_config.json` (clearing to 0 bytes), rerunning uninstall removes `store`.
+        fs::write(&agents_config, b"").unwrap();
+        let second = uninstall_resolved(
+            &request,
+            resolve_binding(&request).unwrap(),
+            Some(user_home.path()),
+        )
+        .unwrap();
+        assert!(!second.config_changed);
+        assert_eq!(second.state_retention, StateRetention::NotRetained);
+        assert_eq!(second.removed_state_files, 1);
+        assert!(!store.exists());
     }
 
     #[test]
