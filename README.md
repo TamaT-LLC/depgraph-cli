@@ -30,7 +30,7 @@ depgraph why path:src/app/checkout/page.tsx path:src/lib/cart.ts
 
 **AIエージェントからも同じ質問をする**
 
-Claude Code、Codex、Cursor、Grokに、読み取り専用のMCPサーバーとして登録します。
+Claude Code、Codex、Cursor、Grok、Antigravityに、読み取り専用のMCPサーバーとして登録します。
 
 ```sh
 depgraph mcp setup --host claude
@@ -94,6 +94,7 @@ depgraph why path:src/app/checkout/page.tsx path:src/lib/cart.ts
 | `codex` | Codex | `.codex/config.toml` |
 | `cursor` | Cursor | `.cursor/mcp.json` |
 | `grok` | Grok | `.grok/config.toml` |
+| `antigravity`（`agy`） | Antigravity | `.agents/mcp_config.json` |
 
 ユーザー単位の設定に書き込む場合は`--scope user`を付けます。
 設定後は、エージェントを再起動または再読み込みしてください。

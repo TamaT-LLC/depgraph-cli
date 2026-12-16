@@ -11,7 +11,8 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use depgraph_agent_contract::{
-    AgentContext, AgentHostCapabilityProfile, AgentHostFormat, MCP_PROTOCOL_REVISION, MCP_SDK_NAME,
+    AgentContext, AgentErrorCategory, AgentErrorDetails, AgentHostCapabilityProfile,
+    AgentHostFormat, AgentResourceLimit, ErrorEnvelope, MCP_PROTOCOL_REVISION, MCP_SDK_NAME,
     MCP_SDK_VERSION, MCP_TOOLS_CONTRACT_VERSION, SuccessEnvelope, ToolCatalog,
     agent_host_launch_arguments, render_agent_host_configuration,
 };
@@ -54,16 +55,21 @@ const RELEASE_TARGETS: &[(&str, &str)] = &[
     ("x86_64-unknown-linux-gnu", "tar.gz"),
 ];
 const INITIALIZE_RESPONSE_DEADLINE: Duration = Duration::from_secs(30);
+/// `tools/call` (`get_context`) performs the first SQLite snapshot seal
+/// verification and current-snapshot `read_cache` load on multi-GB Stores.
+/// `depgraph-mcp` enforces a 30s `DEFAULT_READ_DEADLINE` on `RuntimeClass::Read`,
+/// so the probe waits 35s (the server's 30s read budget plus 5s IPC slack).
+const CONTEXT_RESPONSE_DEADLINE: Duration = Duration::from_secs(35);
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(10);
 const EOF_DEADLINE: Duration = Duration::from_secs(5);
 const MCP_TOOL_SCHEMA_BYTES: &[u8] =
     include_bytes!("../../../schemas/depgraph-mcp-tools-v1.schema.json");
 
 fn probe_response_deadline(method: Option<&str>) -> Duration {
-    if method == Some("initialize") {
-        INITIALIZE_RESPONSE_DEADLINE
-    } else {
-        RESPONSE_DEADLINE
+    match method {
+        Some("initialize") => INITIALIZE_RESPONSE_DEADLINE,
+        Some("tools/call") => CONTEXT_RESPONSE_DEADLINE,
+        _ => RESPONSE_DEADLINE,
     }
 }
 
@@ -1152,8 +1158,52 @@ fn probe_connection(
             "repository_id":repository_id
         }}
     }))?;
-    let result = &context["result"];
+    validate_probe_get_context_result(&context["result"], repository_id, current_snapshot_id)?;
+    probe.finish()?;
+    Ok(actual_tools.len())
+}
+
+fn validate_probe_get_context_result(
+    result: &Value,
+    repository_id: &str,
+    current_snapshot_id: &str,
+) -> Result<()> {
     if result["isError"] != false {
+        if result["isError"] == true
+            && let Ok(envelope) =
+                serde_json::from_value::<ErrorEnvelope>(result["structuredContent"].clone())
+        {
+            let error = envelope.error();
+            let code = result["structuredContent"]["error"]["code"]
+                .as_str()
+                .unwrap_or("UNKNOWN");
+            let remediation = result["structuredContent"]["error"]["remediation"]
+                .as_str()
+                .unwrap_or("unknown");
+            if let Some(AgentErrorDetails::ResourceLimit {
+                limit: AgentResourceLimit::DeadlineMilliseconds,
+                maximum,
+                ..
+            }) = error.details()
+            {
+                bail!(
+                    "Agent host connection probe get_context exceeded the MCP server read deadline ({maximum}ms, code {code}, remediation {remediation})"
+                );
+            }
+            if matches!(
+                error.category(),
+                AgentErrorCategory::Resource
+                    | AgentErrorCategory::Cancelled
+                    | AgentErrorCategory::Internal
+            ) {
+                bail!(
+                    "Agent host connection probe get_context failed with MCP error {code} (remediation {remediation})"
+                );
+            }
+            security_bail(&format!(
+                "MCP get_context returned {code} (remediation {remediation}) during connection probe"
+            ))?;
+        }
         security_bail("MCP get_context returned an error during connection probe")?;
     }
     let structured = result["structuredContent"].clone();
@@ -1165,8 +1215,7 @@ fn probe_connection(
     {
         security_bail("MCP get_context does not match the preflight root/Store binding")?;
     }
-    probe.finish()?;
-    Ok(actual_tools.len())
+    Ok(())
 }
 
 struct Probe {
@@ -1383,19 +1432,99 @@ mod tests {
     }
 
     #[test]
-    fn connection_probe_allows_cold_initialize_but_keeps_follow_up_requests_bounded() {
+    fn connection_probe_allows_cold_initialize_and_store_load_but_keeps_catalog_bounded() {
         assert_eq!(INITIALIZE_RESPONSE_DEADLINE, Duration::from_secs(30));
+        assert_eq!(CONTEXT_RESPONSE_DEADLINE, Duration::from_secs(35));
         assert_eq!(RESPONSE_DEADLINE, Duration::from_secs(10));
         assert!(INITIALIZE_RESPONSE_DEADLINE > RESPONSE_DEADLINE);
+        assert!(CONTEXT_RESPONSE_DEADLINE > INITIALIZE_RESPONSE_DEADLINE);
         assert_eq!(
             probe_response_deadline(Some("initialize")),
             INITIALIZE_RESPONSE_DEADLINE
+        );
+        assert_eq!(
+            probe_response_deadline(Some("tools/call")),
+            CONTEXT_RESPONSE_DEADLINE
         );
         assert_eq!(
             probe_response_deadline(Some("tools/list")),
             RESPONSE_DEADLINE
         );
         assert_eq!(probe_response_deadline(None), RESPONSE_DEADLINE);
+    }
+
+    #[test]
+    fn connection_probe_surfaces_get_context_deadline_and_structured_error_codes() {
+        let deadline_result = json!({
+            "isError": true,
+            "structuredContent": {
+                "contract_version": MCP_TOOLS_CONTRACT_VERSION,
+                "repository_id": "repo",
+                "error": {
+                    "code": "RESOURCE_EXHAUSTED",
+                    "category": "resource",
+                    "retryable": true,
+                    "remediation": "narrow_query",
+                    "details": {
+                        "kind": "resource_limit",
+                        "limit": "deadline_milliseconds",
+                        "maximum": 30_000
+                    }
+                }
+            }
+        });
+        let deadline_error =
+            validate_probe_get_context_result(&deadline_result, "repo", "snapshot:sha256:00")
+                .unwrap_err()
+                .to_string();
+        assert!(deadline_error.contains("30000ms"), "{deadline_error}");
+        assert!(
+            deadline_error.contains("RESOURCE_EXHAUSTED"),
+            "{deadline_error}"
+        );
+        assert!(
+            !deadline_error.contains("security policy violation"),
+            "{deadline_error}"
+        );
+
+        let denied_result = json!({
+            "isError": true,
+            "structuredContent": {
+                "contract_version": MCP_TOOLS_CONTRACT_VERSION,
+                "repository_id": "repo",
+                "error": {
+                    "code": "CAPABILITY_DENIED",
+                    "category": "authorization",
+                    "retryable": false,
+                    "remediation": "enable_required_capability",
+                    "details": {
+                        "kind": "required_capability",
+                        "capability": "read"
+                    }
+                }
+            }
+        });
+        let denied_error =
+            validate_probe_get_context_result(&denied_result, "repo", "snapshot:sha256:00")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            denied_error.contains("security policy violation"),
+            "{denied_error}"
+        );
+        assert!(denied_error.contains("CAPABILITY_DENIED"), "{denied_error}");
+
+        let malformed_error = validate_probe_get_context_result(
+            &json!({"isError": true}),
+            "repo",
+            "snapshot:sha256:00",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            malformed_error.contains("security policy violation"),
+            "{malformed_error}"
+        );
     }
 
     fn release_evidence_fixture(
