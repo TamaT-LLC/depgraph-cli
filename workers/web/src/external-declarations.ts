@@ -116,7 +116,7 @@ class DeclarationLoader {
   issue(file: string, reason: string, specifier?: string): void {
     const relative = normalizeRelative(path.relative(this.canonicalRoot, file));
     if (this.issues.size < 128) {
-      this.issues.set(`${relative}\0${reason}`, { path: relative, reason, ...(specifier === undefined ? {} : { specifier }) });
+      this.issues.set(`${relative}\0${reason}\0${specifier ?? ""}`, { path: relative, reason, ...(specifier === undefined ? {} : { specifier }) });
     }
   }
 

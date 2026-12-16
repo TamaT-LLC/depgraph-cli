@@ -148,59 +148,10 @@ export interface TypeOnlyDependencyRange {
  * declaration is an input gap, not a defect in the analysed source.
  */
 const MISSING_MODULE_DIAGNOSTIC_CODES: ReadonlySet<number> = new Set([2307, 2688, 2792, 7016]);
-const MAX_DIAGNOSTIC_SUMMARY_ENTRIES = 8;
-
-export interface TypeScriptSemanticDiagnosticSummary {
-  /** Unique diagnostics of the isolated program, before the emission cap. */
-  total: number;
-  missingModuleDeclarations: number;
-  /** Most frequent missing specifiers, with one referencing path each. */
-  missingModules: Array<{ specifier: string; count: number; examplePath: string | null }>;
-  codes: Array<{ code: number; count: number }>;
-}
-
 /** The module named by a missing-module diagnostic, from its first quoted operand. */
 export function missingModuleSpecifier(code: number, message: string): string | null {
   if (!MISSING_MODULE_DIAGNOSTIC_CODES.has(code)) return null;
   return /'([^'\r\n]{1,512})'/u.exec(message)?.[1] ?? null;
-}
-
-function countMissingModule(
-  modules: Map<string, { count: number; examplePath: string | null }>,
-  diagnostic: TypeScriptSemanticDiagnostic,
-): void {
-  const specifier = missingModuleSpecifier(diagnostic.code, diagnostic.message);
-  if (specifier === null) return;
-  const entry = modules.get(specifier) ?? { count: 0, examplePath: diagnostic.relativePath };
-  entry.count += 1;
-  entry.examplePath ??= diagnostic.relativePath;
-  modules.set(specifier, entry);
-}
-
-export function summarizeSemanticDiagnostics(
-  diagnostics: readonly TypeScriptSemanticDiagnostic[],
-): TypeScriptSemanticDiagnosticSummary {
-  const codes = new Map<number, number>();
-  const modules = new Map<string, { count: number; examplePath: string | null }>();
-  let missingModuleDeclarations = 0;
-  for (const diagnostic of diagnostics) {
-    codes.set(diagnostic.code, (codes.get(diagnostic.code) ?? 0) + 1);
-    if (!MISSING_MODULE_DIAGNOSTIC_CODES.has(diagnostic.code)) continue;
-    missingModuleDeclarations += 1;
-    countMissingModule(modules, diagnostic);
-  }
-  return {
-    total: diagnostics.length,
-    missingModuleDeclarations,
-    missingModules: [...modules]
-      .map(([specifier, entry]) => ({ specifier, ...entry }))
-      .sort((left, right) => right.count - left.count || compareUtf8(left.specifier, right.specifier))
-      .slice(0, MAX_DIAGNOSTIC_SUMMARY_ENTRIES),
-    codes: [...codes]
-      .map(([code, count]) => ({ code, count }))
-      .sort((left, right) => right.count - left.count || left.code - right.code)
-      .slice(0, MAX_DIAGNOSTIC_SUMMARY_ENTRIES),
-  };
 }
 
 export class TypeScriptProjectAnalysis extends Map<string, TypeScriptSyntaxDiagnostic[]> {
@@ -213,7 +164,6 @@ export class TypeScriptProjectAnalysis extends Map<string, TypeScriptSyntaxDiagn
   readonly typeUseSpans = new Map<string, TypeScriptTypeUseValidationSpan[]>();
   readonly callSpans = new Map<string, TypeScriptCallValidationSpan[]>();
   readonly semanticDiagnostics: TypeScriptSemanticDiagnostic[] = [];
-  diagnosticSummary: TypeScriptSemanticDiagnosticSummary = summarizeSemanticDiagnostics([]);
   /** True when the scanner's bounded context-target closure was truncated. */
   astSelectionTruncated = false;
   /** Number of ASTs actually requested from the native Program. */
@@ -1195,7 +1145,6 @@ async function analyzeTypeScriptProjectInner(
         || compareUtf8(left.message, right.message)
       ));
       result.semanticDiagnostics.push(...uniqueDiagnostics.slice(0, MAX_SEMANTIC_DIAGNOSTICS));
-      result.diagnosticSummary = summarizeSemanticDiagnostics(uniqueDiagnostics);
       result.project = {
         status: "ready",
         rootFiles: sources.size,

@@ -35,7 +35,6 @@ export const WEB_FRAMEWORK_SEMANTIC_EXTRACTOR_VERSION = "0.1.0" as const;
 export const WEB_FRAMEWORK_COMPLETENESS_CAPABILITY = "framework-semantic-completeness-v1" as const;
 export const TYPESCRIPT_SEMANTIC_CAPABILITY = "typescript-definition-import-type-call-graph-v2" as const;
 export const WEB_SEMANTIC_RELEASE_CAPABILITIES = Object.freeze([
-  "analysis-lockfile-witness-v1",
   "analysis-source-batch-v1",
   "astro-component-render-hydration-v1",
   WEB_FRAMEWORK_COMPLETENESS_CAPABILITY,

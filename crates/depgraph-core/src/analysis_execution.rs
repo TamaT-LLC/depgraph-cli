@@ -15,9 +15,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
-use crate::analysis_lockfile_witness::{
-    LockfileWitnessState, lockfile_bound, restore_context_echo, strip_witness_properties,
-};
 use crate::{
     analysis_checkpoint::{
         ScanBuildCache, StagedUnitCheckpoint, UnitCheckpointKey, UnitCheckpointStore,
@@ -43,22 +40,6 @@ pub(crate) struct AnalysisWorkItem {
     pub request: Option<Value>,
     pub checkpoint_key: Option<UnitCheckpointKey>,
     pub spec: WorkerSpec,
-    /// Present when the checkpoint key binds the worker's lockfile read
-    /// witness instead of the lockfile bytes.
-    pub lockfile_witness: Option<LockfileWitness>,
-}
-
-/// A Web semantic unit whose checkpoint key leaves the lockfile bytes out.
-///
-/// `input_digest` of its key is the lock-neutral context digest; the key's
-/// `lockfile_digest` binds the worker's projection of the lockfile facts the
-/// run read.  The request keeps the full context fingerprint, so the ledger,
-/// coverage and the worker's echoed properties are those of an ordinary run.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LockfileWitness {
-    pub neutral_input_digest: String,
-    /// Digest of the witnessed lockfiles' paths and bytes in this scan.
-    pub lockfile_bytes_digest: String,
 }
 
 /// Identifies why the executor is asking whether a unit's inputs are valid.
@@ -699,27 +680,20 @@ where
     let mut pending = work.into_iter().enumerate().collect::<VecDeque<_>>();
     let mut running = JoinSet::new();
     let mut running_units = BTreeMap::new();
-    let mut ready = BTreeMap::<
-        usize,
-        (
-            String,
-            WorkerOutput,
-            bool,
-            Option<StagedUnitCheckpoint>,
-            String,
-        ),
-    >::new();
+    let mut ready =
+        BTreeMap::<usize, (String, WorkerOutput, bool, Option<StagedUnitCheckpoint>)>::new();
     let mut next_ingest = 0;
     let mut started = BTreeMap::<usize, Instant>::new();
-    let mut lockfile_witness = LockfileWitnessState::default();
     loop {
-        while let Some((unit_id, mut output, reused, staged, mut disposition)) =
-            ready.remove(&next_ingest)
-        {
-            lockfile_witness.record_answers(next_ingest, reused, &output);
-            strip_witness_properties(&mut output);
+        while let Some((unit_id, output, reused, staged)) = ready.remove(&next_ingest) {
             progress.units[next_ingest].protocol_events = output.events.len() as u64;
-            let worker_facts = diagnose_worker_events(&output.events);
+            let diagnosis = progress.units[next_ingest]
+                .diagnosis
+                .get_or_insert_with(AnalysisUnitDiagnosis::default);
+            if let Some((facts, examples)) = diagnose_worker_events(&output.events) {
+                diagnosis.worker = Some(facts);
+                diagnosis.examples = examples;
+            }
             progress.units[next_ingest].loader =
                 loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>());
             if let Some(bytes) = output.peak_memory_bytes {
@@ -735,38 +709,30 @@ where
                 .unwrap_or(0);
             let complete = consume(store, &unit_id, output)?;
             let staged_present = staged.is_some();
-            let mut committed = false;
+            let mut not_stored = None;
             if complete
                 && !cancellation.is_cancelled()
                 && let (Some(checkpoints), Some(staged)) = (&checkpoints, staged)
             {
                 match checkpoints.commit_without_prune(staged) {
-                    Ok(()) => {
-                        prune_guard.dirty = true;
-                        committed = true;
-                    }
+                    Ok(()) => prune_guard.dirty = true,
                     Err(error) => {
                         tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
-                        disposition = "not-stored:commit-failed".into();
+                        not_stored = Some("not-stored:commit-failed");
                     }
                 }
             } else if staged_present {
-                disposition = if complete {
+                not_stored = Some(if complete {
                     "not-stored:cancelled"
                 } else {
                     "not-stored:ingestion-failed"
-                }
-                .into();
+                });
             }
-            lockfile_witness.publish_index(next_ingest, committed, checkpoints.as_ref());
-            progress.units[next_ingest].diagnosis = Some(AnalysisUnitDiagnosis {
-                checkpoint: disposition,
-                worker: worker_facts.as_ref().map(|(facts, _)| facts.clone()),
-                examples: worker_facts
-                    .map(|(_, examples)| examples)
-                    .unwrap_or_default(),
-                ..AnalysisUnitDiagnosis::default()
-            });
+            if let (Some(reason), Some(diagnosis)) =
+                (not_stored, progress.units[next_ingest].diagnosis.as_mut())
+            {
+                diagnosis.checkpoint = reason.into();
+            }
             if !complete && progress.units[next_ingest].failure_reason.is_none() {
                 progress.units[next_ingest].failure_reason = Some("ingestion-failed".to_owned());
             }
@@ -798,19 +764,6 @@ where
             let Some((index, mut item)) = pending.pop_front() else {
                 break;
             };
-            let answers_lockfile_queries = lockfile_witness.prepare_syntax(
-                index,
-                &mut item,
-                &pending,
-                &prerequisites,
-                checkpoints.as_ref(),
-            );
-            lockfile_witness.bind_semantic(
-                index,
-                &mut item,
-                prerequisites[index],
-                checkpoints.as_ref(),
-            );
             bind_reference_fingerprints(
                 index,
                 &mut item,
@@ -819,13 +772,11 @@ where
                 retained_typed,
             );
             if let (Some(checkpoints), Some(key)) = (&checkpoints, &item.checkpoint_key)
-                && !answers_lockfile_queries
-                && lockfile_bound(&item)
                 && package_semantic_checkpoint_bound(&item)
                 && validate_inputs(&item, AnalysisInputValidation::Reuse)
             {
                 let cached = checkpoints.read_raw(key).ok().flatten().and_then(|raw| {
-                    let mut output = replay_analysis_checkpoint_raw(
+                    let output = replay_analysis_checkpoint_raw(
                         raw,
                         &item.spec,
                         root,
@@ -833,16 +784,17 @@ where
                         &config.scan,
                     )
                     .ok()?;
-                    restore_context_echo(&item, &mut output);
                     validate_unit_output(&item, &output).ok()?;
                     let reusability = output_checkpoint_reusability(item.request.as_ref(), &output);
-                    reusability
-                        .reusable()
-                        .then(|| (output, checkpoint_disposition(true, &reusability)))
+                    reusability.reusable().then_some((output, reusability))
                 });
-                if let Some((output, disposition)) = cached {
-                    lockfile_witness.refresh_index(&item, Some(checkpoints));
-                    ready.insert(index, (item.unit_id, output, true, None, disposition));
+                if let Some((output, reusability)) = cached {
+                    set_checkpoint_disposition(
+                        &mut progress,
+                        index,
+                        checkpoint_disposition(true, &reusability),
+                    );
+                    ready.insert(index, (item.unit_id, output, true, None));
                     continue;
                 }
             }
@@ -965,7 +917,7 @@ where
         let Some(result) = running.join_next_with_id().await else {
             break;
         };
-        let (index, mut item, output) = match result {
+        let (index, item, output) = match result {
             Ok((task_id, result)) => {
                 running_units.remove(&task_id);
                 result
@@ -988,80 +940,27 @@ where
                     security_violation: false,
                     peak_memory_bytes: None,
                 };
-                ready.insert(
-                    index,
-                    (
-                        unit_id,
-                        output,
-                        false,
-                        None,
-                        "not-stored:worker-failed".into(),
-                    ),
-                );
+                set_checkpoint_disposition(&mut progress, index, "not-stored:worker-failed".into());
+                ready.insert(index, (unit_id, output, false, None));
                 continue;
             }
         };
-        // Serialize without publishing. A protocol-valid stream can still be
-        // rejected by the Store's cross-unit integrity and coverage checks.
         // A partial checkpoint is the same verbatim stream as a complete one:
         // replay re-emits its diagnostics and incomplete coverage unchanged.
         let reusability = output_checkpoint_reusability(item.request.as_ref(), &output);
-        let mut disposition = checkpoint_disposition(false, &reusability);
-        let witness_error = (output.error.is_none() && reusability.reusable())
-            .then(|| {
-                lockfile_witness
-                    .finalize_semantic(index, &mut item, &output)
-                    .err()
-            })
-            .flatten();
-        let staged = match (&checkpoints, &item.checkpoint_key) {
-            (None, _) => {
-                disposition = "not-stored:cache-disabled".into();
-                None
-            }
-            (Some(_), None) => {
-                disposition = "not-stored:no-checkpoint-key".into();
-                None
-            }
-            (Some(_), Some(_)) if output.error.is_some() => {
-                disposition = "not-stored:worker-failed".into();
-                None
-            }
-            (Some(_), Some(_)) if !reusability.reusable() => None,
-            (Some(_), Some(_)) if witness_error.is_some() => {
-                disposition = format!("not-stored:{}", witness_error.unwrap_or_default());
-                None
-            }
-            (Some(_), Some(_)) if cancellation.is_cancelled() => {
-                disposition = "not-stored:cancelled".into();
-                None
-            }
-            (Some(_), Some(_)) if !package_semantic_checkpoint_bound(&item) => {
-                disposition = "not-stored:reference-unbound".into();
-                None
-            }
-            (Some(_), Some(_))
-                if !validate_inputs(&item, AnalysisInputValidation::CheckpointWrite) =>
-            {
-                disposition = "not-stored:inputs-changed".into();
-                None
-            }
-            (Some(checkpoints), Some(key)) => {
-                match checkpoints.stage_encoded(key, &output.events) {
-                    Ok(Some(staged)) => Some(staged),
-                    Ok(None) => {
-                        disposition = "not-stored:checkpoint-size-limit".into();
-                        None
-                    }
-                    Err(error) => {
-                        tracing::warn!(unit_id = item.unit_id, %error, "analysis unit checkpoint could not be staged");
-                        disposition = "not-stored:stage-failed".into();
-                        None
-                    }
-                }
-            }
+        let (staged, disposition) = match stage_unit_checkpoint(
+            checkpoints.as_ref(),
+            &item,
+            &output,
+            &reusability,
+            cancellation.is_cancelled(),
+            || validate_inputs(&item, AnalysisInputValidation::CheckpointWrite),
+        ) {
+            Ok(staged) => (Some(staged), checkpoint_disposition(false, &reusability)),
+            Err(disposition) => (None, disposition),
         };
-        ready.insert(index, (item.unit_id, output, false, staged, disposition));
+        set_checkpoint_disposition(&mut progress, index, disposition);
+        ready.insert(index, (item.unit_id, output, false, staged));
     }
     for (index, _) in pending {
         progress.units[index].status = "cancelled".into();
@@ -1117,6 +1016,58 @@ fn stage_prerequisites(work: &[AnalysisWorkItem]) -> Result<Vec<Option<usize>>> 
             Ok(previous)
         })
         .collect()
+}
+
+fn set_checkpoint_disposition(
+    progress: &mut AnalysisExecutionProgress,
+    index: usize,
+    disposition: String,
+) {
+    progress.units[index].diagnosis = Some(AnalysisUnitDiagnosis {
+        checkpoint: disposition,
+        ..AnalysisUnitDiagnosis::default()
+    });
+}
+
+/// Serialize a unit's stream without publishing it, or say why it is not
+/// stored. A protocol-valid stream can still be rejected by the Store's
+/// cross-unit integrity and coverage checks, so it is committed only after
+/// ingestion.
+fn stage_unit_checkpoint(
+    checkpoints: Option<&UnitCheckpointStore>,
+    item: &AnalysisWorkItem,
+    output: &WorkerOutput,
+    reusability: &CheckpointReusability,
+    cancelled: bool,
+    inputs_unchanged: impl FnOnce() -> bool,
+) -> std::result::Result<StagedUnitCheckpoint, String> {
+    let Some(checkpoints) = checkpoints else {
+        return Err("not-stored:cache-disabled".into());
+    };
+    let Some(key) = &item.checkpoint_key else {
+        return Err("not-stored:no-checkpoint-key".into());
+    };
+    let not_stored = if output.error.is_some() {
+        "worker-failed"
+    } else if !reusability.reusable() {
+        return Err(checkpoint_disposition(false, reusability));
+    } else if cancelled {
+        "cancelled"
+    } else if !package_semantic_checkpoint_bound(item) {
+        "reference-unbound"
+    } else if !inputs_unchanged() {
+        "inputs-changed"
+    } else {
+        match checkpoints.stage_encoded(key, &output.events) {
+            Ok(Some(staged)) => return Ok(staged),
+            Ok(None) => "checkpoint-size-limit",
+            Err(error) => {
+                tracing::warn!(unit_id = item.unit_id, %error, "analysis unit checkpoint could not be staged");
+                "stage-failed"
+            }
+        }
+    };
+    Err(format!("not-stored:{not_stored}"))
 }
 
 /// Checkpoint eligibility of a worker output. It parses only profile
@@ -1605,7 +1556,6 @@ for (const event of [
                 .map(|index| {
                     let unit_id = format!("unit-{index}");
                     AnalysisWorkItem {
-                        lockfile_witness: None,
                         unit_id: unit_id.clone(),
                         request: Some(json!({
                             "contract_version":"depgraph-analysis-unit-v1",
@@ -1750,7 +1700,6 @@ for (const event of [
     #[test]
     fn unit_output_cannot_claim_another_units_profile_or_source_coverage() -> Result<()> {
         let item = AnalysisWorkItem {
-            lockfile_witness: None,
             unit_id: "unit:syntax".into(),
             request: Some(
                 json!({"contract_version":"depgraph-analysis-unit-v1", "unit_id":"unit",
@@ -1855,11 +1804,10 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             ["syntax", "typed", "semantic"].into_iter().map(|stage| {
             let id = format!("unit:{stage}");
             AnalysisWorkItem {
-                lockfile_witness: None,
                 unit_id: id.clone(),
                 request: Some(json!({"contract_version":"depgraph-analysis-unit-v2","unit_id":"unit","unit_root":".","stage":stage,"source_paths":[],"context_paths":[],"auxiliary_paths":[],"chunk_id":stage,"chunk_index":0,"chunk_count":1,"context_fingerprint":"context"})),
                 spec: spec.clone(),
-                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:"input".into(),execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None,lockfile_digest:None }),
+                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:"input".into(),execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None }),
             }
         }).collect()
         };
@@ -1979,12 +1927,11 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             let id = format!("unit:{stage}");
             let input = if stage == "typed" { typed_input.to_owned() } else { "semantic-input".to_owned() };
             AnalysisWorkItem {
-                lockfile_witness: None,
                 unit_id: id.clone(),
                 request: Some(json!({"contract_version":"depgraph-analysis-unit-v2","unit_id":"unit","unit_root":".","stage":stage,"source_paths":["app/a.go"],"context_paths":["app/a.go"],"auxiliary_paths":[],"chunk_id":stage,"chunk_index":0,"chunk_count":1,"context_fingerprint":input,
                     "split":{"split_plan_id":"plan","execution_unit_id":format!("{stage}-app"),"split_kind":"package","loader":{"kind":"package","paths":["app/a.go"],"package_roots":["app"],"reference_depth":"declarations","reference_paths":[],"input_split":false}}})),
                 spec: spec.clone(),
-                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:input,execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None,lockfile_digest:None }),
+                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:input,execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None }),
             }
         }).collect::<Vec<_>>()
         };
@@ -2198,7 +2145,6 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             ["first", "second"]
                 .into_iter()
                 .map(|id| AnalysisWorkItem {
-                    lockfile_witness: None,
                     unit_id: id.into(),
                     request: Some(json!({"contract_version":"depgraph-analysis-unit-v1","unit_id":id,"unit_root":".","source_paths":[],"stage":"syntax"})),
                     spec: spec.clone(),
@@ -2208,7 +2154,6 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
                         execution_digest: "worker".into(),
                         root_digest: "root".into(),
                         reference_digest: None,
-                        lockfile_digest: None,
                     }),
                 })
                 .collect()

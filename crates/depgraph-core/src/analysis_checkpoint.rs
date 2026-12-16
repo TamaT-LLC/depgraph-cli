@@ -36,16 +36,10 @@ pub(crate) struct UnitCheckpointKey {
     /// field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_digest: Option<String>,
-    /// The projection of the lockfile facts a Web semantic run read, reported
-    /// by the worker.  Present only when `input_digest` is the lock-neutral
-    /// context digest; every other key keeps the lockfile bytes in
-    /// `input_digest` and its digest is unchanged by this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lockfile_digest: Option<String>,
 }
 
 impl UnitCheckpointKey {
-    pub(crate) fn digest(&self) -> Result<String> {
+    fn digest(&self) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
     }
 }
@@ -246,20 +240,6 @@ impl UnitCheckpointStore {
         self.prune()
     }
 
-    /// The checkpoint directory of `store_path` when it already exists.
-    pub(crate) fn existing_directory(store_path: &Path) -> Option<PathBuf> {
-        let parent = store_path.parent()?.canonicalize().ok()?;
-        let name = store_path.file_name()?;
-        let identity = format!("{:x}", Sha256::digest(name.as_encoded_bytes()));
-        let directory = parent
-            .join(".depgraph")
-            .join("analysis-checkpoints-v1")
-            .join(identity);
-        fs::symlink_metadata(&directory)
-            .is_ok_and(|metadata| metadata.is_dir())
-            .then_some(directory)
-    }
-
     pub fn open(store_path: &Path, max_bytes: usize) -> Result<Self> {
         let parent = store_path
             .parent()
@@ -297,25 +277,8 @@ impl UnitCheckpointStore {
 
     /// Reads and authenticates a checkpoint without materializing `Vec<Value>`
     /// when the file uses compact JSON formatting (the default writer format).
-    ///
-    /// A file that exists but is truncated, oversized, of another contract or
-    /// key, or fails its payload digest is removed: it can never be reused,
-    /// and a later run of the unit writes a fresh checkpoint in its place.
     pub(crate) fn read_raw(&self, key: &UnitCheckpointKey) -> Result<Option<RawCheckpointEvents>> {
         let path = self.directory.join(format!("{}.json", key.digest()?));
-        let read = self.read_raw_at(&path, key)?;
-        if read.is_none() {
-            discard_invalid(&path);
-        }
-        Ok(read)
-    }
-
-    fn read_raw_at(
-        &self,
-        path: &Path,
-        key: &UnitCheckpointKey,
-    ) -> Result<Option<RawCheckpointEvents>> {
-        let path = path.to_path_buf();
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -502,122 +465,6 @@ impl UnitCheckpointStore {
             count -= 1;
         }
         Ok(())
-    }
-}
-
-/// The lockfile reads of the last stored checkpoint of a lock-neutral key.
-/// It names which facts a later scan must project to find that checkpoint;
-/// it proves nothing by itself, because the checkpoint key binds the
-/// projection and every reuse re-validates the replayed stream.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LockfileReadIndex {
-    pub contract: String,
-    pub key: UnitCheckpointKey,
-    /// The worker's read set: an array of read identifiers, or `"*"`.
-    pub reads: Value,
-    /// Digest of the lockfile bytes the stored run observed.
-    pub lockfile_bytes_digest: String,
-    /// The worker's projection of those bytes over `reads`.
-    pub projection: String,
-}
-
-pub(crate) const LOCKFILE_READ_INDEX_CONTRACT: &str = "depgraph-lockfile-read-index-v1";
-const LOCKFILE_READ_INDEX_MAX_BYTES: usize = 4 * 1024 * 1024;
-
-impl UnitCheckpointStore {
-    fn lockfile_index_path(&self, key: &UnitCheckpointKey) -> Result<PathBuf> {
-        Ok(self
-            .directory
-            .join(format!("lockfile-reads-{}.json", key.digest()?)))
-    }
-
-    /// A missing, oversized, malformed or mismatched index is absent.
-    pub(crate) fn read_lockfile_index(
-        &self,
-        key: &UnitCheckpointKey,
-    ) -> Result<Option<LockfileReadIndex>> {
-        let path = self.lockfile_index_path(key)?;
-        let limit = self.max_bytes.min(LOCKFILE_READ_INDEX_MAX_BYTES);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > limit as u64
-        {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        open_checkpoint(&path)?
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > limit {
-            return Ok(None);
-        }
-        let Ok(index) = serde_json::from_slice::<LockfileReadIndex>(&bytes) else {
-            discard_invalid(&path);
-            return Ok(None);
-        };
-        if index.contract != LOCKFILE_READ_INDEX_CONTRACT
-            || index.key != *key
-            || !valid_lockfile_reads(&index.reads)
-        {
-            discard_invalid(&path);
-            return Ok(None);
-        }
-        Ok(Some(index))
-    }
-
-    pub(crate) fn write_lockfile_index(&self, index: &LockfileReadIndex) -> Result<()> {
-        let bytes = serde_json::to_vec(index)?;
-        if bytes.len() > self.max_bytes.min(LOCKFILE_READ_INDEX_MAX_BYTES) {
-            return Ok(());
-        }
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(self.lockfile_index_path(&index.key)?)
-            .map_err(|error| error.error)?;
-        Ok(())
-    }
-}
-
-/// Remove a checkpoint-directory entry that failed validation.  A directory
-/// is left alone; a regular file or a symbolic link is removed best-effort.
-fn discard_invalid(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if metadata.is_dir() {
-        return;
-    }
-    match fs::remove_file(path) {
-        Ok(()) => {
-            tracing::info!(path = %path.display(), "discarded an invalid analysis checkpoint")
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "invalid analysis checkpoint could not be removed");
-        }
-    }
-}
-
-/// The worker reports reads as sorted, unique `label\0key` strings, or `"*"`.
-pub(crate) fn valid_lockfile_reads(reads: &Value) -> bool {
-    match reads {
-        Value::String(all) => all == "*",
-        Value::Array(items) => {
-            items.len() <= 100_000
-                && items.iter().all(|item| {
-                    item.as_str()
-                        .is_some_and(|read| read.contains('\0') && read.len() <= 8_192)
-                })
-                && items
-                    .windows(2)
-                    .all(|pair| pair[0].as_str() < pair[1].as_str())
-        }
-        _ => false,
     }
 }
 
@@ -888,7 +735,6 @@ mod tests {
             execution_digest: "toolchain".into(),
             root_digest: "root".into(),
             reference_digest: None,
-            lockfile_digest: None,
         }
     }
 
@@ -988,95 +834,6 @@ mod tests {
         stored["events"][0]["injected"] = json!(true);
         fs::write(file, serde_json::to_vec(&stored)?)?;
         assert_eq!(store.read(&key())?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn unusable_checkpoints_are_discarded_and_a_miss() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let store = UnitCheckpointStore::open(&temp.path().join("scan.sqlite"), 4096)?;
-        let file = store.directory.join(format!("{}.json", key().digest()?));
-        let valid = {
-            assert!(store.write(&key(), &events())?);
-            fs::read(&file)?
-        };
-        let mut wrong_contract: Value = serde_json::from_slice(&valid)?;
-        wrong_contract["contract"] = json!("depgraph-analysis-checkpoint-v0");
-        let mut wrong_key: Value = serde_json::from_slice(&valid)?;
-        wrong_key["key"]["input_digest"] = json!("another input");
-        let mut wrong_digest: Value = serde_json::from_slice(&valid)?;
-        wrong_digest["payload_digest"] = json!("0".repeat(64));
-        let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("garbage", b"not json at all".to_vec()),
-            ("truncated", valid[..valid.len() / 2].to_vec()),
-            ("empty", Vec::new()),
-            ("wrong contract", serde_json::to_vec(&wrong_contract)?),
-            ("wrong key", serde_json::to_vec(&wrong_key)?),
-            ("payload digest", serde_json::to_vec(&wrong_digest)?),
-            ("oversized", vec![b' '; 4097]),
-        ];
-        for (name, bytes) in cases {
-            fs::write(&file, &bytes)?;
-            assert_eq!(store.read(&key())?, None, "{name} is a miss");
-            assert!(!file.exists(), "{name} is removed");
-            // A later run writes a fresh checkpoint in its place.
-            assert!(store.write(&key(), &events())?);
-            assert_eq!(store.read(&key())?, Some(events()), "{name} is replaced");
-        }
-        // A directory in the checkpoint's place is a miss and is left alone.
-        fs::remove_file(&file)?;
-        fs::create_dir(&file)?;
-        assert_eq!(store.read(&key())?, None);
-        assert!(file.is_dir());
-        Ok(())
-    }
-
-    #[test]
-    fn unusable_lockfile_read_indexes_are_discarded() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let store = UnitCheckpointStore::open(&temp.path().join("scan.sqlite"), 1 << 20)?;
-        let index = LockfileReadIndex {
-            contract: LOCKFILE_READ_INDEX_CONTRACT.into(),
-            key: key(),
-            reads: json!(["instances:.\u{0}hono"]),
-            lockfile_bytes_digest: "bytes".into(),
-            projection: "a".repeat(64),
-        };
-        store.write_lockfile_index(&index)?;
-        assert_eq!(store.read_lockfile_index(&key())?, Some(index.clone()));
-        let path = store.lockfile_index_path(&key())?;
-        let valid: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        let mut cases = vec![("garbage", b"{".to_vec())];
-        for (name, field, value) in [
-            (
-                "contract",
-                "contract",
-                json!("depgraph-lockfile-read-index-v0"),
-            ),
-            (
-                "key",
-                "key",
-                serde_json::to_value(UnitCheckpointKey {
-                    unit_id: "web:other".into(),
-                    ..key()
-                })?,
-            ),
-            ("unsorted reads", "reads", json!(["b\u{0}x", "a\u{0}x"])),
-            ("duplicate reads", "reads", json!(["a\u{0}x", "a\u{0}x"])),
-            ("label without key", "reads", json!(["a"])),
-            ("partial wildcard", "reads", json!("**")),
-        ] {
-            let mut changed = valid.clone();
-            changed[field] = value;
-            cases.push((name, serde_json::to_vec(&changed)?));
-        }
-        for (name, bytes) in cases {
-            fs::write(&path, &bytes)?;
-            assert_eq!(store.read_lockfile_index(&key())?, None, "{name} is absent");
-            assert!(!path.exists(), "{name} is removed");
-        }
-        assert!(valid_lockfile_reads(&json!("*")));
-        assert!(valid_lockfile_reads(&json!([])));
         Ok(())
     }
 

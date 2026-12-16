@@ -18,9 +18,7 @@ Checkpoints are files next to the Store, not rows in it:
 ```
 
 The directory holds one `<sha256 of the key>.json` file per checkpoint
-(contract `depgraph-analysis-checkpoint-v1`), Web lockfile read indexes
-(`lockfile-reads-<digest>.json`, contract `depgraph-lockfile-read-index-v1`),
-and `last-scan-units.v1`, the per-unit report of the last cached scan.
+(contract `depgraph-analysis-checkpoint-v1`).
 
 ## What a checkpoint key binds
 
@@ -33,15 +31,12 @@ A checkpoint is reused only when every part of its key is equal:
 | `execution_digest` | The worker artifact and toolchain identities, the worker program path and arguments, and the scan configuration from `.depgraph.toml`. |
 | `root_digest` | The SHA-256 of the scanned root path. A checkout at another path does not reuse checkpoints. |
 | `reference_digest` | The reference closure, for units that bind one. |
-| `lockfile_digest` | Web semantic units only: the digest of the lockfile facts the unit read (see below). |
 
 The checkpoint file also stores the contract, the key and a digest of its
 events. A file that is truncated, oversized, not JSON, of another contract or
-key, or whose event digest does not match is a cache miss and is removed; the
-unit runs again and writes a new checkpoint. A symbolic link in a
-checkpoint's place is a miss and is removed without being followed; a
-directory is a miss and is left in place. A read index that is not JSON or has
-another contract, key or read shape is removed the same way.
+key, or whose event digest does not match is a cache miss: the unit runs
+again, and its new checkpoint replaces the file. A symbolic link or a
+directory in a checkpoint's place is a miss and is never followed.
 
 The installed declaration witness of Web units covers every `node_modules`
 directory on the lookup path of the unit's Web inputs inside the root: the
@@ -75,38 +70,17 @@ It never counts as `semantic-complete`, so `semantic_complete_units`,
 `--strict` and the exit code are the same as with `--no-cache`. Any other
 incomplete result is not stored, and the unit runs on every scan.
 
-## Lockfile updates that do not invalidate Web semantics
+## Lockfile updates
 
-Lockfiles are part of every unit's input fingerprint. For a Web semantic unit
-the checkpoint instead binds the lockfile facts the analysis read, when the
-Web worker advertises `analysis-lockfile-witness-v1`:
+A lockfile is part of the input fingerprint of every unit whose inputs
+include it. A Web checkpoint is reused only when the lockfile bytes are
+unchanged. Any lockfile change, including an entry for a package that no
+analysed import reads, re-runs those units. depgraph does not try to prove
+that a lockfile change is unrelated, so a changed resolution target, type
+declaration or transitive dependency is never missed.
 
-- The witnessed lockfiles are `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`,
-  `bun.lockb`, `package-lock.json` and `npm-shrinkwrap.json`. Yarn Plug'n'Play
-  files (`.pnp.cjs`, `.pnp.data.json`) are not witnessed: any change to them
-  re-runs the unit.
-- The worker records each lockfile entry the semantic stage looks up
-  (package instances per scope and pnpm importer resolutions, including
-  lookups of entries that do not exist). Enumerating a lockfile map records
-  all of its entries. The lockfile selection, the package manager, the scopes
-  and every lockfile validity issue are always part of the digest.
-- The key's `input_digest` is the input fingerprint with the witnessed
-  lockfiles' contents replaced by a constant, and `lockfile_digest` is the
-  digest of the recorded facts.
-
-When the lockfile bytes are unchanged since the checkpoint was written, the
-recorded digest is used. When they changed, the unit's syntax stage runs and
-recomputes the digest of the same recorded entries from the current lockfile;
-the semantic checkpoint is reused only if that digest is equal. If the read
-index is missing or invalid, if the syntax stage was replayed rather than run,
-or if its answer is malformed, the semantic unit runs again.
-
-So an entry for a package that no analysed import reads (for example a new
-transitive package of another dependency) does not invalidate the semantic
-checkpoint. A changed version, integrity or importer resolution of a package
-the unit reads, a new scope, a different lockfile or a new lockfile issue
-does. Changes to resolution targets, type declarations, `tsconfig.json`, the
-worker or the toolchain change other key parts and always re-run the unit.
+Changes to type declarations, `tsconfig.json`, `.depgraph.toml`, the worker
+or the toolchain change other key parts and also re-run the unit.
 
 ## Why a unit was not reused
 
@@ -118,22 +92,25 @@ execution unit:
 | `unknown_dependencies` | Static plan references whose resolution is unknown. |
 | `worker.unresolved_sites` | Dependency sites the worker reported as unresolved. |
 | `worker.missing_external_declarations` | `web.external_declaration_incomplete` records (the worker keeps at most 128 per stream). |
-| `worker.missing_module_declarations` | TypeScript diagnostics of the isolated program that report a missing module or type declaration. |
-| `worker.typescript_diagnostics` | Unique TypeScript diagnostics of the isolated program. |
+| `worker.missing_module_declarations` | Emitted TypeScript diagnostics of the isolated program (TS2307, TS2688, TS2792, TS7016) that report a missing module or type declaration. At most 256 diagnostics are emitted per program. |
+| `worker.typescript_diagnostics` | Unique TypeScript diagnostics of the isolated program, counted before the emission cap. |
 | `worker.incomplete_reasons` | The completeness reasons of the unit's completions. |
-| `checkpoint` | `reused-complete`, `reused-partial`, `stored-complete`, `stored-partial` or `not-stored:<reason>`. |
+| `checkpoint` | `reused-complete`, `reused-partial`, `stored-complete`, `stored-partial` or `not-stored:<reason>`. It is empty for a unit that was never started. |
 | `examples` | Up to 3 examples per category (`unknown_dependency`, `unresolved_site`, `missing_external_declaration`, `missing_module_declaration`) with the specifier and the referencing path. |
 
 `worker` is absent when the unit produced no worker stream; nothing is
-estimated in its place. The text output of `depgraph scan` prints the same
-facts per unit.
+estimated in its place.
 
-`depgraph scan --plan` runs no worker. Its text output lists each unit's
-unknown references, and, when a cached scan recorded `last-scan-units.v1` for
-the same Store, compares the unit's current input fingerprint with the
-recorded one (`unchanged`, `only lockfiles changed`, `changed` or `unknown`)
-and prints the diagnosis that scan recorded. These lines are labelled as facts
-of that cached scan, not as a prediction of the next one.
+The text output of `depgraph scan` prints, per stage, how many units were
+reused. For each semantic unit that is not `semantic-complete` or has unknown
+references, and for each other unit without a worker stream, it prints the
+counts, reasons, checkpoint outcome and examples above.
+
+`depgraph scan --plan` runs no worker, so it prints no worker facts and no
+checkpoint outcome. Its text output lists each unit's unknown references with
+up to 3 examples.
+
+The MCP tools do not return the per-unit diagnosis.
 
 ## What an outer CI cache must key on
 

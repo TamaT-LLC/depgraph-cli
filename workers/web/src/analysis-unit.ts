@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { normalizeRelative, WEB_SOURCE_EXTENSIONS } from "./fs";
-import { type LockfileReads, parseLockfileProjectionQueries } from "./lockfile-witness";
 import { compareUtf8 } from "./types";
 
 /** Request contract negotiated by the core for bounded Web source batches. */
@@ -26,12 +25,6 @@ export interface AnalysisUnitRequest {
   auxiliary_paths: string[];
   /** Digest of the complete compiler input closure, supplied by core. */
   context_fingerprint: string;
-  /**
-   * Lockfile read sets of earlier semantic runs whose projection over this
-   * workspace core needs to validate a checkpoint. Sent only to a worker with
-   * the lockfile witness capability.
-   */
-  lockfile_projection_queries?: LockfileReads[];
 }
 
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
@@ -303,9 +296,6 @@ export function parseAnalysisUnitRequest(value: unknown): AnalysisUnitRequest {
   return {
     ...identity,
     ...execution,
-    ...(record.lockfile_projection_queries === undefined
-      ? {}
-      : { lockfile_projection_queries: parseLockfileProjectionQueries(record.lockfile_projection_queries) }),
   };
 }
 
@@ -321,7 +311,6 @@ export async function readAnalysisUnitRequest(file: string): Promise<AnalysisUni
   const allowed = new Set([
     "contract_version", "unit_id", "adapter", "unit_root", "source_paths", "stage",
     "context_paths", "chunk_id", "chunk_index", "chunk_count", "auxiliary_paths", "context_fingerprint",
-    "lockfile_projection_queries",
   ]);
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw new Error(`analysis unit request contains unknown field ${key}`);

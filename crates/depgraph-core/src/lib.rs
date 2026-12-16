@@ -1,7 +1,6 @@
 mod analysis_canonical;
 mod analysis_checkpoint;
 pub mod analysis_execution;
-mod analysis_lockfile_witness;
 pub mod analysis_plan;
 mod analysis_schedule;
 pub mod analysis_split;

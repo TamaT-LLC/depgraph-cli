@@ -7,6 +7,7 @@ import { compareById, contentHash, stableId } from "./ids";
 import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
+  isRuntimeProvidedModule,
   ModuleResolver,
   scanTypeScriptFileOnce,
   type RawDependency,
@@ -41,7 +42,6 @@ import {
   TYPESCRIPT_SOURCE_EXTENSIONS,
   missingModuleSpecifier,
   type TypeScriptProjectAnalysis,
-  type TypeScriptSemanticDiagnosticSummary,
 } from "./typescript-compiler";
 import type {
   TypeScriptRawDefinition,
@@ -99,7 +99,6 @@ import {
   type AnalysisUnitStage,
   type AnalysisUnitRequest,
 } from "./analysis-unit";
-import { isRuntimeModuleLocator } from "./runtime-modules";
 
 const PARSED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".astro"]);
 const SOURCE_READ_CONCURRENCY = 64;
@@ -1539,7 +1538,7 @@ async function refineTypeScriptDependencyDelta(
         }
         appendTargetCondition(fileTargetConditions, relativePath, targetCondition);
       } else if (target.kind === "external_package") {
-        const locator = target.locator.startsWith("node:") || isRuntimeModuleLocator(target.locator)
+        const locator = target.locator.startsWith("node:") || isRuntimeProvidedModule(target.locator)
           ? target.locator
           : `package:${target.locator}`;
         if (!externalTargetMap.has(locator) && externalTargetMap.size >= MAX_TYPESCRIPT_REFINEMENT_TARGETS_PER_SITE) {
@@ -3769,29 +3768,6 @@ export async function scan(
       }),
     });
   }
-  const diagnosticSummary = nativeTypeScript.diagnosticSummary;
-  if (diagnosticSummary.total > 0) {
-    graph.addDiagnostic({
-      severity: "info",
-      code: "web.typescript_semantic_diagnostic_summary",
-      message: semanticDiagnosticSummaryMessage(diagnosticSummary),
-      properties: {
-        diagnostic_category: "analysis_environment",
-        analysis_environment: "isolated-virtual",
-        project_typecheck: false,
-        typescript_diagnostics: diagnosticSummary.total,
-        missing_module_declarations: diagnosticSummary.missingModuleDeclarations,
-        missing_modules: diagnosticSummary.missingModules.map((entry) => ({
-          specifier: entry.specifier,
-          count: entry.count,
-          example_path: entry.examplePath,
-        })),
-        typescript_codes: diagnosticSummary.codes,
-      },
-      path: null,
-      profile_id: PROFILE_ID,
-    });
-  }
   if (nativeTypeScript.project.semanticDiagnostics > nativeTypeScript.project.emittedSemanticDiagnostics) {
     graph.addDiagnostic({
       severity: "info",
@@ -3863,36 +3839,12 @@ export async function scan(
     );
   const projectedModel = analysisUnit === null
     ? model
-    : {
-      ...projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks),
-      lockfileWitness: lockfileWitnessProperties(workspace, analysisUnit),
-    };
+    : projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks);
   progress.complete("graph_finalize", {
     dependency_sites: projectedModel.coverage.dependency_sites,
     files_analyzed: projectedModel.coverage.files_analyzed,
   });
   return projectedModel;
-}
-
-/**
- * A semantic run reports the lockfile facts it read and their projection; a
- * syntax run answers the projections core asks for on behalf of the semantic
- * checkpoints of the same unit.
- */
-function lockfileWitnessProperties(workspace: Workspace, request: AnalysisUnitRequest): Record<string, string> {
-  const recorder = workspace.lockfileReads;
-  const properties: Record<string, string> = {};
-  if (request.stage === "semantic") {
-    const reads = recorder.reads();
-    properties.web_lockfile_reads = JSON.stringify(reads);
-    properties.web_lockfile_projection = recorder.projection(reads);
-  }
-  if (request.lockfile_projection_queries !== undefined) {
-    properties.web_lockfile_projections = JSON.stringify(
-      request.lockfile_projection_queries.map((query) => recorder.projection(query)),
-    );
-  }
-  return properties;
 }
 
 function scaffoldDiagnosticProperties(code: number, message: string): Record<string, JsonValue> {
@@ -3904,15 +3856,6 @@ function scaffoldDiagnosticProperties(code: number, message: string): Record<str
     typescript_code: code,
     ...(specifier === null ? {} : { module_specifier: specifier }),
   };
-}
-
-function semanticDiagnosticSummaryMessage(summary: TypeScriptSemanticDiagnosticSummary): string {
-  const modules = summary.missingModules
-    .map((entry) => `${entry.specifier} x${entry.count}`)
-    .join(", ");
-  return `Isolated analysis environment: ${summary.total} TypeScript diagnostics, `
-    + `${summary.missingModuleDeclarations} for missing module or type declarations`
-    + (modules === "" ? "" : ` (${modules})`);
 }
 
 async function readUtf8Batch(root: string, files: readonly string[]): Promise<Array<string | null>> {

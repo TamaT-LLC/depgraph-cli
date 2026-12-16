@@ -5,13 +5,6 @@ import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { isFile, isWithinRoot, normalizeRelative, readJson, readUtf8, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { sourceSpan } from "./source-positions";
-import {
-  isDeclarationFilePath,
-  isRuntimeProvidedModule,
-  RUNTIME_MODULE_DECLARATION_ALIAS_REASON,
-  RUNTIME_MODULE_REASON,
-  RUNTIME_MODULE_VERSION,
-} from "./runtime-modules";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   canonicalizeCondition,
@@ -3158,9 +3151,17 @@ export class ModuleResolver {
     }
     const aliases = skipAliases ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
     const aliasMissed = aliases !== null && aliases.length === 0;
-    if (isRuntimeProvidedModule(specifier)) {
-      const runtime = runtimeModuleResolution(specifier, aliases, useTypesCondition);
-      if (runtime !== null) return runtime;
+    // A value import whose path alias names only declaration files is still
+    // supplied by the runtime; a type-only import keeps the declaration file.
+    if (isRuntimeProvidedModule(specifier) && (aliases === null || (
+      !useTypesCondition && aliases.length > 0 && aliases.every((file) => /\.d\.[cm]?ts$/u.test(file))
+    ))) {
+      return {
+        status: "external",
+        precision: "exact",
+        targets: [{ kind: "external_package", name: specifier, version: "builtin", locator: specifier }],
+        reason: null,
+      };
     }
     if (aliases !== null && aliases.length > 0) {
       return {
@@ -3276,45 +3277,11 @@ export class ModuleResolver {
 }
 
 /**
- * A runtime-provided module keeps a path alias as its type evidence: a
- * type-only request, or an alias that maps to an implementation file, keeps the
- * ordinary file resolution. A value import whose alias names only declaration
- * files resolves to the runtime boundary instead, so a `.d.ts` file is never
- * reported as the module's implementation. An alias that matched but found no
- * file falls back to the runtime boundary, as the compiler does, but keeps the
- * alias miss as a heuristic reason instead of an exact identity.
+ * Modules a host runtime supplies, recognised by exact specifier only. A
+ * misspelling or another scheme keeps the ordinary bare-specifier behaviour.
  */
-function runtimeModuleResolution(
-  specifier: string,
-  aliases: readonly string[] | null,
-  typeOnly: boolean,
-): Resolution | null {
-  const evidence = runtimeModuleEvidence(aliases, typeOnly);
-  if (evidence === null) return null;
-  return {
-    status: "external",
-    precision: evidence.precision,
-    targets: [{ kind: "external_package", name: specifier, version: RUNTIME_MODULE_VERSION, locator: specifier }],
-    reason: evidence.reason,
-  };
-}
-
-function runtimeModuleEvidence(
-  aliases: readonly string[] | null,
-  typeOnly: boolean,
-): { precision: "exact" | "heuristic"; reason: string } | null {
-  if (aliases === null) return { precision: "exact", reason: RUNTIME_MODULE_REASON };
-  if (aliases.length === 0) {
-    return { precision: "heuristic", reason: `path_alias_target_not_found,${RUNTIME_MODULE_REASON}` };
-  }
-  return aliasKeepsFileResolution(aliases, typeOnly)
-    ? null
-    : { precision: "exact", reason: RUNTIME_MODULE_DECLARATION_ALIAS_REASON };
-}
-
-/** A type-only request, or an alias that names an implementation file. */
-function aliasKeepsFileResolution(aliases: readonly string[], typeOnly: boolean): boolean {
-  return typeOnly || !aliases.every(isDeclarationFilePath);
+export function isRuntimeProvidedModule(specifier: string): boolean {
+  return specifier === "cloudflare:workers";
 }
 
 export function relativeImportPath(root: string, file: string): string {

@@ -210,7 +210,6 @@ function* eventsFor(
         ...frameworkSemanticProfileProperties(model.frameworkSemantic),
         ...typeScriptProfileProperties(model.typeScriptProject),
         ...analysisProfileProperties(analysisUnit),
-        ...model.lockfileWitness,
         project_code_executed: "false",
       },
     },

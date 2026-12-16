@@ -1,5 +1,4 @@
 import { isBuiltin } from "node:module";
-import { isRuntimeModuleLocator, isRuntimeProvidedModule } from "./runtime-modules";
 import {
   ModifierFlags,
   SignatureKind,
@@ -43,7 +42,7 @@ import type {
   TypeScriptSemanticIssue,
   TypeScriptSemanticSource,
 } from "./typescript-semantic";
-import { scanTypeScriptSyntaxTokens } from "./imports";
+import { isRuntimeProvidedModule, scanTypeScriptSyntaxTokens } from "./imports";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
 import {
   isTypeUseTargetKind,
@@ -1002,7 +1001,7 @@ function packageName(specifier: string): string {
 
 /** Externals whose identity is fixed by the compiler, Node, or a host runtime rather than an install. */
 function canonicalExternalLocator(locator: string): boolean {
-  return locator.startsWith("typescript:stdlib:") || locator.startsWith("node:") || isRuntimeModuleLocator(locator);
+  return locator.startsWith("typescript:stdlib:") || locator.startsWith("node:") || isRuntimeProvidedModule(locator);
 }
 
 function externalTarget(specifier: string, symbolName?: string): TypeScriptRawDependencyTarget {
