@@ -7208,7 +7208,7 @@ fn mcp_setup_rejects_a_non_repository_before_network_or_state_changes() {
     let root = tempfile::tempdir().unwrap();
     let default_store = depgraph_core::default_store_path(root.path()).unwrap();
 
-    for host in ["codex", "claude", "cursor", "grok"] {
+    for host in ["codex", "claude", "cursor", "grok", "antigravity", "agy"] {
         for scope in ["project", "user"] {
             Command::cargo_bin("depgraph")
                 .unwrap()
@@ -7235,6 +7235,7 @@ fn mcp_setup_rejects_a_non_repository_before_network_or_state_changes() {
     assert!(!root.path().join(".mcp.json").exists());
     assert!(!root.path().join(".cursor").exists());
     assert!(!root.path().join(".grok").exists());
+    assert!(!root.path().join(".agents").exists());
     assert!(!default_store.exists());
 }
 

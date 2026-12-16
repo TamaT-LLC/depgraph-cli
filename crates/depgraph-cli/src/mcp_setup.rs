@@ -45,6 +45,7 @@ pub(crate) enum McpHost {
     Claude,
     Cursor,
     Grok,
+    Antigravity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,7 +88,13 @@ impl McpScope {
 }
 
 impl McpHost {
-    const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Cursor, Self::Grok];
+    const ALL: [Self; 5] = [
+        Self::Codex,
+        Self::Claude,
+        Self::Cursor,
+        Self::Grok,
+        Self::Antigravity,
+    ];
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -95,6 +102,7 @@ impl McpHost {
             Self::Claude => "claude",
             Self::Cursor => "cursor",
             Self::Grok => "grok",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -104,6 +112,7 @@ impl McpHost {
             Self::Claude => "Claude Code",
             Self::Cursor => "Cursor",
             Self::Grok => "Grok",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -133,29 +142,44 @@ impl McpHost {
             (Self::Grok, McpScope::User) => {
                 "refresh Grok MCP servers to connect the user-scoped depgraph server"
             }
+            (Self::Antigravity, McpScope::Project) => {
+                "restart or reload Antigravity MCP servers to connect the project-scoped depgraph server"
+            }
+            (Self::Antigravity, McpScope::User) => {
+                "restart or reload Antigravity MCP servers to connect the user-scoped depgraph server"
+            }
         }
     }
 
     const fn agent_format(self) -> AgentHostFormat {
         match self {
             Self::Codex | Self::Grok => AgentHostFormat::Codex,
-            Self::Claude | Self::Cursor => AgentHostFormat::ClaudeDesktop,
+            Self::Claude | Self::Cursor | Self::Antigravity => AgentHostFormat::ClaudeDesktop,
+        }
+    }
+
+    const fn relative_config_components(self, scope: McpScope) -> &'static [&'static str] {
+        match (self, scope) {
+            (Self::Codex, _) => &[".codex", "config.toml"],
+            (Self::Claude, McpScope::Project) => &[".mcp.json"],
+            (Self::Claude, McpScope::User) => &[".claude.json"],
+            (Self::Cursor, _) => &[".cursor", "mcp.json"],
+            (Self::Grok, _) => &[".grok", "config.toml"],
+            (Self::Antigravity, McpScope::Project) => &[".agents", "mcp_config.json"],
+            (Self::Antigravity, McpScope::User) => &[".gemini", "config", "mcp_config.json"],
         }
     }
 
     fn config_path(self, scope: McpScope, repository_root: &Path) -> Result<PathBuf> {
-        let root = scope.configuration_root(repository_root)?;
-        match self {
-            Self::Codex => Ok(root.join(".codex").join("config.toml")),
-            Self::Claude if scope == McpScope::Project => Ok(root.join(".mcp.json")),
-            Self::Claude => Ok(root.join(".claude.json")),
-            Self::Cursor => Ok(root.join(".cursor").join("mcp.json")),
-            Self::Grok => Ok(root.join(".grok").join("config.toml")),
+        let mut path = scope.configuration_root(repository_root)?;
+        for component in self.relative_config_components(scope) {
+            path.push(component);
         }
+        Ok(path)
     }
 
     const fn is_json(self) -> bool {
-        matches!(self, Self::Claude | Self::Cursor)
+        matches!(self, Self::Claude | Self::Cursor | Self::Antigravity)
     }
 }
 
@@ -191,6 +215,13 @@ pub(crate) struct McpStatusOutput {
     pub(crate) tool_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StateRetention {
+    NotRetained,
+    OtherEntryRemains,
+    InspectionFailed,
+}
+
 pub(crate) struct McpUninstallOutput {
     pub(crate) root: PathBuf,
     pub(crate) store: PathBuf,
@@ -198,7 +229,7 @@ pub(crate) struct McpUninstallOutput {
     pub(crate) server_name: String,
     pub(crate) config_changed: bool,
     pub(crate) removed_state_files: usize,
-    pub(crate) state_retained_for_other_hosts: bool,
+    pub(crate) state_retention: StateRetention,
 }
 
 pub(crate) fn setup(
@@ -320,6 +351,25 @@ pub(crate) fn status(request: &McpWorkflowRequest) -> Result<McpStatusOutput> {
 
 pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutput> {
     let binding = resolve_binding(request)?;
+    let user_root = match McpScope::User.configuration_root(binding.config.canonical_root()) {
+        Ok(home) => Some(home),
+        Err(error) if request.scope == McpScope::Project => {
+            eprintln!(
+                "warning: cannot inspect user-scoped MCP configurations; repository state is retained: {}",
+                bounded_line(&format!("{error:#}"), MAX_SAFE_SCAN_ERROR_BYTES)
+            );
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    uninstall_resolved(request, binding, user_root.as_deref())
+}
+
+fn uninstall_resolved(
+    request: &McpWorkflowRequest,
+    binding: Binding,
+    user_root: Option<&Path>,
+) -> Result<McpUninstallOutput> {
     let _lifecycle = acquire_repository_lifecycle_exclusion(&binding.config)?;
     let layout = ArtifactLayout::for_current_host()?;
     let server_name = request.scope.server_name(binding.config.canonical_root())?;
@@ -331,15 +381,26 @@ pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutp
         &layout.cache_base,
     )?;
     let _state_exclusion = acquire_repository_state_exclusion(&binding.config)?;
-    let config_path = request
-        .host
-        .config_path(request.scope, binding.config.canonical_root())?;
-    let state_retained_for_other_hosts = other_configuration_exists(
+    let config_path = match request.scope {
+        McpScope::Project => request
+            .host
+            .config_path(McpScope::Project, binding.config.canonical_root())?,
+        McpScope::User => {
+            let home = user_root.context("MCP user scope has no home directory")?;
+            let mut path = home.to_path_buf();
+            for component in request.host.relative_config_components(McpScope::User) {
+                path.push(component);
+            }
+            path
+        }
+    };
+    let state_retention = inspect_other_configurations_in_roots(
         request.host,
         request.scope,
         &binding.config,
         &layout.cache_base,
-    )?;
+        user_root,
+    );
     let config_changed = remove_host_configuration(
         request.host,
         request.scope,
@@ -351,10 +412,10 @@ pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutp
     if !binding.config.repository_root_seal().matches_live_root() {
         security_bail("repository root changed before repository state cleanup")?;
     }
-    let removed_state_files = if state_retained_for_other_hosts {
-        0
-    } else {
+    let removed_state_files = if state_retention == StateRetention::NotRetained {
         remove_repository_state(&binding.config)?
+    } else {
+        0
     };
     Ok(McpUninstallOutput {
         root: binding.config.canonical_root().to_path_buf(),
@@ -363,7 +424,7 @@ pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutp
         server_name,
         config_changed,
         removed_state_files,
-        state_retained_for_other_hosts,
+        state_retention,
     })
 }
 
@@ -756,17 +817,33 @@ impl HostConfigurationLock {
     }
 }
 
+fn configuration_root_from_config_path(
+    host: McpHost,
+    scope: McpScope,
+    config_path: &Path,
+) -> Result<&Path> {
+    let mut current = config_path;
+    for expected in host.relative_config_components(scope).iter().rev() {
+        if current.file_name() != Some(OsStr::new(*expected)) {
+            bail!(
+                "{}-scoped {} configuration path does not match its expected layout",
+                scope.as_str(),
+                host.display_name()
+            );
+        }
+        current = current.parent().with_context(|| {
+            format!(
+                "{}-scoped {} configuration has no configuration root",
+                scope.as_str(),
+                host.display_name()
+            )
+        })?;
+    }
+    Ok(current)
+}
+
 fn prepare_host_configuration_lock_root(host: McpHost, config_path: &Path) -> Result<PathBuf> {
-    let parent = config_path
-        .parent()
-        .context("user-scoped Agent host configuration has no parent")?;
-    let home = if host == McpHost::Claude {
-        parent
-    } else {
-        parent
-            .parent()
-            .context("user-scoped Agent host configuration has no home directory")?
-    };
+    let home = configuration_root_from_config_path(host, McpScope::User, config_path)?;
     let metadata = fs::symlink_metadata(home)
         .context("MCP setup cannot inspect the user configuration home")?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() || home.parent().is_none() {
@@ -1959,7 +2036,7 @@ fn install_toml_configuration(
     let generated_value = parse_toml(generated, "generated MCP configuration")?;
     let desired_value = server_entry(&generated_value, server_name)?.clone();
     let desired_item = editable_server_entry(generated, server_name)?;
-    let existing_bytes = read_optional_bounded_config(host, config_path)?;
+    let existing_bytes = read_optional_bounded_config(host, scope, config_path)?;
     let existing = match &existing_bytes {
         Some(bytes) => parse_toml_bytes(bytes, "existing project MCP configuration")?,
         None => toml::Value::Table(toml::Table::new()),
@@ -2009,7 +2086,7 @@ fn install_json_configuration(
 ) -> Result<bool> {
     let generated_value = parse_json(generated, "generated MCP configuration")?;
     let desired_value = json_server_entry(&generated_value, server_name)?.clone();
-    let existing_bytes = read_optional_bounded_config(host, config_path)?;
+    let existing_bytes = read_optional_bounded_config(host, scope, config_path)?;
     let mut existing = match &existing_bytes {
         Some(bytes) => parse_json_bytes(bytes, "existing project MCP configuration")?,
         None => JsonValue::Object(JsonMap::new()),
@@ -2052,7 +2129,7 @@ fn verify_host_configuration(
     config_path: &Path,
     generated: &str,
 ) -> Result<()> {
-    let bytes = read_optional_bounded_config(host, config_path)?.with_context(|| {
+    let bytes = read_optional_bounded_config(host, scope, config_path)?.with_context(|| {
         format!(
             "{}-scoped {} configuration is not installed",
             scope.as_str(),
@@ -2094,6 +2171,7 @@ fn remove_host_configuration(
     if host.is_json() {
         remove_json_configuration(
             host,
+            scope,
             server_name,
             binding,
             config_path,
@@ -2104,6 +2182,7 @@ fn remove_host_configuration(
     } else {
         remove_toml_configuration(
             host,
+            scope,
             server_name,
             binding,
             config_path,
@@ -2114,8 +2193,10 @@ fn remove_host_configuration(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remove_toml_configuration(
     host: McpHost,
+    scope: McpScope,
     server_name: &str,
     binding: &DepgraphServiceConfig,
     config_path: &Path,
@@ -2123,7 +2204,7 @@ fn remove_toml_configuration(
     expected_store: &Path,
     managed_cache_base: &Path,
 ) -> Result<bool> {
-    let Some(bytes) = read_optional_bounded_config(host, config_path)? else {
+    let Some(bytes) = read_optional_bounded_config(host, scope, config_path)? else {
         return Ok(false);
     };
     let existing = parse_toml_bytes(&bytes, "existing project MCP configuration")?;
@@ -2152,8 +2233,10 @@ fn remove_toml_configuration(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remove_json_configuration(
     host: McpHost,
+    scope: McpScope,
     server_name: &str,
     binding: &DepgraphServiceConfig,
     config_path: &Path,
@@ -2161,7 +2244,7 @@ fn remove_json_configuration(
     expected_store: &Path,
     managed_cache_base: &Path,
 ) -> Result<bool> {
-    let Some(bytes) = read_optional_bounded_config(host, config_path)? else {
+    let Some(bytes) = read_optional_bounded_config(host, scope, config_path)? else {
         return Ok(false);
     };
     let mut existing = parse_json_bytes(&bytes, "existing project MCP configuration")?;
@@ -2202,6 +2285,9 @@ fn parse_json(input: &str, description: &str) -> Result<JsonValue> {
 fn parse_json_bytes(input: &[u8], description: &str) -> Result<JsonValue> {
     let input =
         std::str::from_utf8(input).with_context(|| format!("{description} is not UTF-8"))?;
+    if input.trim().is_empty() {
+        return Ok(JsonValue::Object(JsonMap::new()));
+    }
     parse_json(input, description)
 }
 
@@ -2285,7 +2371,7 @@ fn preflight_host_ownership(
     managed_cache_base: &Path,
 ) -> Result<()> {
     let path = host.config_path(scope, binding.canonical_root())?;
-    let Some(bytes) = read_optional_bounded_config(host, &path)? else {
+    let Some(bytes) = read_optional_bounded_config(host, scope, &path)? else {
         return Ok(());
     };
     let owned = if host.is_json() {
@@ -2319,36 +2405,78 @@ fn preflight_host_ownership(
     Ok(())
 }
 
-fn other_configuration_exists(
+fn inspect_other_configurations_in_roots(
     removed_host: McpHost,
     removed_scope: McpScope,
     binding: &DepgraphServiceConfig,
     managed_cache_base: &Path,
-) -> Result<bool> {
+    user_root: Option<&Path>,
+) -> StateRetention {
     let root = binding.canonical_root();
+    let mut inspection_failed = false;
     for scope in McpScope::ALL {
-        let server_name = scope.server_name(root)?;
+        let config_root = match scope {
+            McpScope::Project => root,
+            McpScope::User => {
+                let Some(home) = user_root else {
+                    inspection_failed = true;
+                    continue;
+                };
+                home
+            }
+        };
+        let server_name = match scope.server_name(root) {
+            Ok(name) => name,
+            Err(error) => {
+                eprintln!(
+                    "warning: cannot derive {}-scoped MCP server name; repository state is retained: {}",
+                    scope.as_str(),
+                    bounded_line(&format!("{error:#}"), MAX_SAFE_SCAN_ERROR_BYTES)
+                );
+                inspection_failed = true;
+                continue;
+            }
+        };
         for host in McpHost::ALL {
             if host == removed_host && scope == removed_scope {
                 continue;
             }
-            let path = host.config_path(scope, root)?;
-            let Some(bytes) = read_optional_bounded_config(host, &path)? else {
-                continue;
-            };
-            if configuration_contains_current_owned_binding(
-                host,
-                &bytes,
-                &server_name,
-                root,
-                binding.store_path(),
-                managed_cache_base,
-            )? {
-                return Ok(true);
+            let mut path = config_root.to_path_buf();
+            for component in host.relative_config_components(scope) {
+                path.push(component);
+            }
+            let contains =
+                read_optional_bounded_config(host, scope, &path).and_then(|bytes| match bytes {
+                    Some(bytes) => configuration_contains_current_owned_binding(
+                        host,
+                        &bytes,
+                        &server_name,
+                        root,
+                        binding.store_path(),
+                        managed_cache_base,
+                    ),
+                    None => Ok(false),
+                });
+            match contains {
+                Ok(false) => {}
+                Ok(true) => return StateRetention::OtherEntryRemains,
+                Err(error) => {
+                    eprintln!(
+                        "warning: cannot inspect {}-scoped {} MCP configuration; repository state is retained: {}",
+                        scope.as_str(),
+                        host.display_name(),
+                        bounded_line(&format!("{error:#}"), MAX_SAFE_SCAN_ERROR_BYTES)
+                    );
+                    inspection_failed = true;
+                }
             }
         }
     }
-    Ok(false)
+    if inspection_failed {
+        StateRetention::InspectionFailed
+    } else {
+        StateRetention::NotRetained
+    }
 }
 
 fn configuration_contains_current_owned_binding(
@@ -2488,7 +2616,7 @@ fn toml_entry_matches_binding_version(
                 && GROK_KEYS.iter().all(|key| table.contains_key(*key))
                 && table.get("enabled").and_then(toml::Value::as_bool) == Some(true)
         }
-        McpHost::Claude | McpHost::Cursor => false,
+        McpHost::Claude | McpHost::Cursor | McpHost::Antigravity => false,
     };
     if !policy_matches {
         return false;
@@ -2683,34 +2811,61 @@ fn ensure_config_directory(
     root: &Path,
     config_path: &Path,
 ) -> Result<PathBuf> {
-    let path = config_path
-        .parent()
-        .context("scoped MCP configuration has no parent")?;
-    if scope == McpScope::Project && path == root {
-        return Ok(root.to_path_buf());
-    }
-    match fs::create_dir(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "cannot create {}-scoped {} configuration directory",
-                    scope.as_str(),
-                    host.display_name()
-                )
-            });
-        }
-    }
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    let config_root = configuration_root_from_config_path(host, scope, config_path)?;
+    let root_metadata = fs::symlink_metadata(config_root).with_context(|| {
+        format!(
+            "cannot inspect {}-scoped {} configuration root",
+            scope.as_str(),
+            host.display_name()
+        )
+    })?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
         return security_bail(&format!(
             "{}-scoped {} configuration directory must be a real directory",
             scope.as_str(),
             host.display_name()
         ));
     }
-    path.canonicalize().with_context(|| {
+    if scope == McpScope::Project
+        && config_root != root
+        && config_root.canonicalize().ok().as_deref() != Some(root)
+    {
+        return security_bail(&format!(
+            "project-scoped {} configuration must stay under the repository root",
+            host.display_name()
+        ));
+    }
+    let components = host.relative_config_components(scope);
+    let directory_components = &components[..components.len().saturating_sub(1)];
+    if scope == McpScope::Project && directory_components.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    let mut current = config_root.to_path_buf();
+    for component in directory_components {
+        current.push(component);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot create {}-scoped {} configuration directory",
+                        scope.as_str(),
+                        host.display_name()
+                    )
+                });
+            }
+        }
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return security_bail(&format!(
+                "{}-scoped {} configuration directory must be a real directory",
+                scope.as_str(),
+                host.display_name()
+            ));
+        }
+    }
+    current.canonicalize().with_context(|| {
         format!(
             "cannot canonicalize {}-scoped {} configuration directory",
             scope.as_str(),
@@ -2719,9 +2874,20 @@ fn ensure_config_directory(
     })
 }
 
-fn read_optional_bounded_config(host: McpHost, path: &Path) -> Result<Option<Vec<u8>>> {
-    if let Some(parent) = path.parent() {
-        match fs::symlink_metadata(parent) {
+fn read_optional_bounded_config(
+    host: McpHost,
+    scope: McpScope,
+    path: &Path,
+) -> Result<Option<Vec<u8>>> {
+    let config_root = configuration_root_from_config_path(host, scope, path)?;
+    let components = host.relative_config_components(scope);
+    let directory_components = &components[..components.len().saturating_sub(1)];
+    let mut current_dir = config_root.to_path_buf();
+    for step in std::iter::once(None).chain(directory_components.iter().copied().map(Some)) {
+        if let Some(component) = step {
+            current_dir.push(component);
+        }
+        match fs::symlink_metadata(&current_dir) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 return security_bail(&format!(
                     "{} configuration directory must be a real directory",
@@ -2994,6 +3160,12 @@ mod tests {
             McpHost::Grok.config_path(McpScope::Project, &root).unwrap(),
             root.join(".grok/config.toml")
         );
+        assert_eq!(
+            McpHost::Antigravity
+                .config_path(McpScope::Project, &root)
+                .unwrap(),
+            root.join(".agents/mcp_config.json")
+        );
 
         let home = McpScope::User.configuration_root(&root).unwrap();
         for (host, expected) in [
@@ -3001,6 +3173,10 @@ mod tests {
             (McpHost::Claude, home.join(".claude.json")),
             (McpHost::Cursor, home.join(".cursor/mcp.json")),
             (McpHost::Grok, home.join(".grok/config.toml")),
+            (
+                McpHost::Antigravity,
+                home.join(".gemini/config/mcp_config.json"),
+            ),
         ] {
             assert_eq!(host.config_path(McpScope::User, &root).unwrap(), expected);
         }
@@ -3018,8 +3194,13 @@ mod tests {
     }
 
     #[test]
-    fn claude_cursor_and_grok_project_configuration_lifecycle_is_safe_and_idempotent() {
-        for host in [McpHost::Claude, McpHost::Cursor, McpHost::Grok] {
+    fn claude_cursor_grok_and_antigravity_project_configuration_lifecycle_is_safe_and_idempotent() {
+        for host in [
+            McpHost::Claude,
+            McpHost::Cursor,
+            McpHost::Grok,
+            McpHost::Antigravity,
+        ] {
             let repository = git_repository();
             let state = tempfile::tempdir().unwrap();
             let store = state.path().join("graph.db");
@@ -3147,6 +3328,9 @@ mod tests {
                 McpHost::Claude => configuration_home.path().join(".claude.json"),
                 McpHost::Cursor => configuration_home.path().join(".cursor/mcp.json"),
                 McpHost::Grok => configuration_home.path().join(".grok/config.toml"),
+                McpHost::Antigravity => configuration_home
+                    .path()
+                    .join(".gemini/config/mcp_config.json"),
             };
             let cache = tempfile::tempdir().unwrap();
             let first_repository = git_repository();
@@ -3388,6 +3572,9 @@ mod tests {
         let configuration_home = tempfile::tempdir().unwrap();
         let shared = configuration_home.path().join(".cursor/mcp.json");
         let other = configuration_home.path().join(".claude.json");
+        let nested = configuration_home
+            .path()
+            .join(".gemini/config/mcp_config.json");
 
         let lock = HostConfigurationLock::acquire(McpHost::Cursor, McpScope::User, &shared)
             .unwrap()
@@ -3396,9 +3583,23 @@ mod tests {
             HostConfigurationLock::acquire(McpHost::Cursor, McpScope::User, &shared).unwrap_err();
         assert!(error.to_string().contains("Agent host configuration"));
         HostConfigurationLock::acquire(McpHost::Claude, McpScope::User, &other).unwrap();
+        let nested_lock =
+            HostConfigurationLock::acquire(McpHost::Antigravity, McpScope::User, &nested)
+                .unwrap()
+                .unwrap();
+        let nested_error =
+            HostConfigurationLock::acquire(McpHost::Antigravity, McpScope::User, &nested)
+                .unwrap_err();
+        assert!(
+            nested_error
+                .to_string()
+                .contains("Agent host configuration")
+        );
 
         drop(lock);
+        drop(nested_lock);
         HostConfigurationLock::acquire(McpHost::Cursor, McpScope::User, &shared).unwrap();
+        HostConfigurationLock::acquire(McpHost::Antigravity, McpScope::User, &nested).unwrap();
     }
 
     #[test]
@@ -3801,6 +4002,7 @@ mod tests {
         symlink(outside.path(), repository.path().join(".codex")).unwrap();
         let error = read_optional_bounded_config(
             McpHost::Codex,
+            McpScope::Project,
             &McpHost::Codex
                 .config_path(McpScope::Project, repository.path())
                 .unwrap(),
@@ -3815,10 +4017,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_claude_cursor_and_grok_configs_are_rejected() {
+    fn symlinked_claude_cursor_grok_and_antigravity_configs_are_rejected() {
         use std::os::unix::fs::symlink;
 
-        for host in [McpHost::Claude, McpHost::Cursor, McpHost::Grok] {
+        for host in [
+            McpHost::Claude,
+            McpHost::Cursor,
+            McpHost::Grok,
+            McpHost::Antigravity,
+        ] {
             let repository = git_repository();
             let outside = tempfile::tempdir().unwrap();
             let outside_config = outside.path().join("config");
@@ -3831,9 +4038,368 @@ mod tests {
             } else {
                 symlink(outside.path(), path.parent().unwrap()).unwrap();
             }
-            assert!(read_optional_bounded_config(host, &path).is_err());
+            assert!(read_optional_bounded_config(host, McpScope::Project, &path).is_err());
             assert_eq!(fs::read(&outside_config).unwrap(), b"unchanged");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_nested_antigravity_user_directories_are_rejected_at_every_level() {
+        use std::os::unix::fs::symlink;
+
+        // Case 1: `~/.gemini` itself is a symlink to an external directory containing a real `config/`.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let outside_config_dir = outside.path().join("config");
+            fs::create_dir(&outside_config_dir).unwrap();
+            let outside_config = outside_config_dir.join("mcp_config.json");
+            fs::write(&outside_config, b"{\"unchanged\":true}").unwrap();
+            symlink(outside.path(), home.path().join(".gemini")).unwrap();
+
+            let repository = git_repository();
+            let state = tempfile::tempdir().unwrap();
+            let store = state.path().join("graph.db");
+            let binding = read_binding(repository.path(), &store);
+            let (server_name, generated) = host_entry(
+                McpHost::Antigravity,
+                McpScope::User,
+                state.path(),
+                repository.path(),
+                &store,
+            );
+            let config_path = home.path().join(".gemini/config/mcp_config.json");
+
+            let read_error =
+                read_optional_bounded_config(McpHost::Antigravity, McpScope::User, &config_path)
+                    .unwrap_err();
+            assert!(read_error.to_string().contains("real directory"));
+
+            let install_error = install_host_configuration(
+                McpHost::Antigravity,
+                McpScope::User,
+                &server_name,
+                &binding,
+                &config_path,
+                state.path(),
+                &generated,
+            )
+            .unwrap_err();
+            assert!(install_error.to_string().contains("real directory"));
+            assert_eq!(fs::read(&outside_config).unwrap(), b"{\"unchanged\":true}");
+        }
+
+        // Case 2: `~/.gemini` is a real directory, and `~/.gemini/config` is a symlink.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let gemini_dir = home.path().join(".gemini");
+            fs::create_dir(&gemini_dir).unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let outside_config = outside.path().join("mcp_config.json");
+            fs::write(&outside_config, b"{\"unchanged\":true}").unwrap();
+            symlink(outside.path(), gemini_dir.join("config")).unwrap();
+
+            let repository = git_repository();
+            let state = tempfile::tempdir().unwrap();
+            let store = state.path().join("graph.db");
+            let binding = read_binding(repository.path(), &store);
+            let (server_name, generated) = host_entry(
+                McpHost::Antigravity,
+                McpScope::User,
+                state.path(),
+                repository.path(),
+                &store,
+            );
+            let config_path = home.path().join(".gemini/config/mcp_config.json");
+
+            let read_error =
+                read_optional_bounded_config(McpHost::Antigravity, McpScope::User, &config_path)
+                    .unwrap_err();
+            assert!(read_error.to_string().contains("real directory"));
+
+            let install_error = install_host_configuration(
+                McpHost::Antigravity,
+                McpScope::User,
+                &server_name,
+                &binding,
+                &config_path,
+                state.path(),
+                &generated,
+            )
+            .unwrap_err();
+            assert!(install_error.to_string().contains("real directory"));
+            assert_eq!(fs::read(&outside_config).unwrap(), b"{\"unchanged\":true}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrelated_host_symlink_or_invalid_json_retains_state_without_blocking_codex_uninstall() {
+        use std::os::unix::fs::symlink;
+
+        // Case 1: `.agents` in the project is a symlink (e.g. `.agents -> .claude`), and `~/.gemini`
+        // in the user home is also a symlink (e.g. dotfiles manager). Uninstalling Codex must still
+        // remove the Codex entry and conservatively retain repository state.
+        {
+            let repository = git_repository();
+            let user_home = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            symlink(outside.path(), repository.path().join(".agents")).unwrap();
+            symlink(outside.path(), user_home.path().join(".gemini")).unwrap();
+
+            let state = tempfile::tempdir().unwrap();
+            let store = state.path().join("graph.db");
+            fs::write(&store, b"owned").unwrap();
+            let binding = read_binding(repository.path(), &store);
+
+            let codex_dir = repository.path().join(".codex");
+            fs::create_dir(&codex_dir).unwrap();
+            let codex_config = codex_dir.join("config.toml");
+            let installed = codex_entry(state.path(), repository.path(), &store);
+            fs::write(&codex_config, &installed).unwrap();
+
+            assert_eq!(
+                inspect_other_configurations_in_roots(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    &binding,
+                    state.path(),
+                    Some(user_home.path()),
+                ),
+                StateRetention::InspectionFailed
+            );
+            assert!(
+                remove_host_configuration(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    "depgraph",
+                    &binding,
+                    &codex_config,
+                    state.path(),
+                )
+                .unwrap()
+            );
+            let remaining =
+                parse_toml(&fs::read_to_string(&codex_config).unwrap(), "codex").unwrap();
+            assert!(
+                checked_server_entry(&remaining, "depgraph")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(store.is_file());
+        }
+
+        // Case 2: `.agents/mcp_config.json` contains non-standard JSONC / invalid JSON.
+        // Inspecting other hosts must not fail uninstall and must report `InspectionFailed`,
+        // unless another valid host genuinely still holds an owned entry (`OtherEntryRemains`).
+        {
+            let repository = git_repository();
+            let user_home = tempfile::tempdir().unwrap();
+            let agents_dir = repository.path().join(".agents");
+            fs::create_dir(&agents_dir).unwrap();
+            fs::write(
+                agents_dir.join("mcp_config.json"),
+                b"// comment in user-authored file\n{\"mcpServers\":{}}\n",
+            )
+            .unwrap();
+
+            let state = tempfile::tempdir().unwrap();
+            let store = state.path().join("graph.db");
+            let binding = read_binding(repository.path(), &store);
+
+            assert_eq!(
+                inspect_other_configurations_in_roots(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    &binding,
+                    state.path(),
+                    Some(user_home.path()),
+                ),
+                StateRetention::InspectionFailed
+            );
+
+            // When Cursor also holds a valid current owned entry, `OtherEntryRemains` wins.
+            let (cursor_name, cursor_config) = host_entry(
+                McpHost::Cursor,
+                McpScope::Project,
+                state.path(),
+                binding.canonical_root(),
+                binding.store_path(),
+            );
+            let cursor_path = McpHost::Cursor
+                .config_path(McpScope::Project, binding.canonical_root())
+                .unwrap();
+            assert!(
+                install_host_configuration(
+                    McpHost::Cursor,
+                    McpScope::Project,
+                    &cursor_name,
+                    &binding,
+                    &cursor_path,
+                    state.path(),
+                    &cursor_config,
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                inspect_other_configurations_in_roots(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    &binding,
+                    state.path(),
+                    Some(user_home.path()),
+                ),
+                StateRetention::OtherEntryRemains
+            );
+        }
+
+        // Case 3: When all other project and user host paths are clean and absent, state is not retained.
+        {
+            let repository = git_repository();
+            let user_home = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let store = state.path().join("graph.db");
+            let binding = read_binding(repository.path(), &store);
+
+            assert_eq!(
+                inspect_other_configurations_in_roots(
+                    McpHost::Codex,
+                    McpScope::Project,
+                    &binding,
+                    state.path(),
+                    Some(user_home.path()),
+                ),
+                StateRetention::NotRetained
+            );
+        }
+    }
+
+    #[test]
+    fn empty_or_whitespace_json_config_allows_install_and_does_not_retain_state() {
+        let repository = git_repository();
+        let user_home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let store = state.path().join("graph.db");
+        let binding = read_binding(repository.path(), &store);
+
+        let agents_dir = binding.canonical_root().join(".agents");
+        fs::create_dir(&agents_dir).unwrap();
+        let project_config = agents_dir.join("mcp_config.json");
+        fs::write(&project_config, b"").unwrap();
+
+        let user_config_dir = user_home.path().join(".gemini/config");
+        fs::create_dir_all(&user_config_dir).unwrap();
+        fs::write(user_config_dir.join("mcp_config.json"), b"  \n\t\n").unwrap();
+
+        // Empty JSON files in other hosts are treated as `{}` (not `InspectionFailed`).
+        assert_eq!(
+            inspect_other_configurations_in_roots(
+                McpHost::Codex,
+                McpScope::Project,
+                &binding,
+                state.path(),
+                Some(user_home.path()),
+            ),
+            StateRetention::NotRetained
+        );
+
+        // `preflight_host_ownership` and `install_host_configuration` succeed on a 0-byte file.
+        preflight_host_ownership(
+            McpHost::Antigravity,
+            McpScope::Project,
+            "depgraph",
+            &binding,
+            state.path(),
+        )
+        .unwrap();
+        let (server_name, generated) = host_entry(
+            McpHost::Antigravity,
+            McpScope::Project,
+            state.path(),
+            binding.canonical_root(),
+            binding.store_path(),
+        );
+        assert!(
+            install_host_configuration(
+                McpHost::Antigravity,
+                McpScope::Project,
+                &server_name,
+                &binding,
+                &project_config,
+                state.path(),
+                &generated,
+            )
+            .unwrap()
+        );
+        verify_host_configuration(
+            McpHost::Antigravity,
+            McpScope::Project,
+            &server_name,
+            &project_config,
+            &generated,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn uninstall_workflow_retains_store_on_inspection_failure_and_removes_it_after_repair() {
+        let repository = git_repository();
+        let user_home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let store = state.path().join("graph.db");
+        fs::write(&store, b"owned").unwrap();
+
+        let layout = ArtifactLayout::for_current_host().unwrap();
+        let codex_dir = repository.path().join(".codex");
+        fs::create_dir(&codex_dir).unwrap();
+        let codex_config = codex_dir.join("config.toml");
+        let installed = codex_entry(&layout.cache_base, repository.path(), &store);
+        fs::write(&codex_config, &installed).unwrap();
+
+        // Seed an invalid `.agents/mcp_config.json` in the project.
+        let agents_dir = repository.path().join(".agents");
+        fs::create_dir(&agents_dir).unwrap();
+        let agents_config = agents_dir.join("mcp_config.json");
+        fs::write(&agents_config, b"// invalid jsonc comment\n{").unwrap();
+
+        let request = McpWorkflowRequest {
+            host: McpHost::Codex,
+            scope: McpScope::Project,
+            requested_root: repository.path().to_path_buf(),
+            explicit_store: Some(store.clone()),
+        };
+
+        // First uninstall removes the Codex entry, reports `InspectionFailed`, and keeps `store`.
+        let first = uninstall_resolved(
+            &request,
+            resolve_binding(&request).unwrap(),
+            Some(user_home.path()),
+        )
+        .unwrap();
+        assert!(first.config_changed);
+        assert_eq!(first.state_retention, StateRetention::InspectionFailed);
+        assert_eq!(first.removed_state_files, 0);
+        assert!(store.is_file());
+        let remaining = parse_toml(&fs::read_to_string(&codex_config).unwrap(), "codex").unwrap();
+        assert!(
+            checked_server_entry(&remaining, "depgraph")
+                .unwrap()
+                .is_none()
+        );
+
+        // After fixing `.agents/mcp_config.json` (clearing to 0 bytes), rerunning uninstall removes `store`.
+        fs::write(&agents_config, b"").unwrap();
+        let second = uninstall_resolved(
+            &request,
+            resolve_binding(&request).unwrap(),
+            Some(user_home.path()),
+        )
+        .unwrap();
+        assert!(!second.config_changed);
+        assert_eq!(second.state_retention, StateRetention::NotRetained);
+        assert_eq!(second.removed_state_files, 1);
+        assert!(!store.exists());
     }
 
     #[test]

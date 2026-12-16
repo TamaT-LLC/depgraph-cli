@@ -194,7 +194,7 @@ Store不変性はmain databaseとWALのbyte完全一致で判定する。read co
 journal、そのWAL/SHM/rollback journal、runner purge lockはすべて不存在でなければならない。
 すべてのpre-publish gateが成功した後だけ、最終`publish`ジョブがGitHub Releaseと検証済みassetを公開する。
 同じjobの公開後再取得・Agent host canaryまで成功しなければRelease workflow全体はsuccessにならない。
-公開後のnative onboarding jobは、Codex／Claude Code／Cursor／Grokをproject scopeと
+公開後のnative onboarding jobは、Codex／Claude Code／Cursor／Grok／Antigravityをproject scopeと
 user scopeの両方で設定する。各entryのstatus、共有stateの保持、最後のuninstallによる
 state削除までをclean home上で4 targetすべて検証する。Intel macOS では実行しない。
 `-rc.N`を含むタグはprereleaseとして公開される。

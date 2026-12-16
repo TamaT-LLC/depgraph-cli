@@ -15,14 +15,15 @@ Store must never be opened by the v0.5.4 or v0.6.x–v0.7.6 binaries.
 
 ## Scoped Agent host onboarding
 
-The lifecycle command supports Codex, Claude Code, Cursor, and Grok. Run it
-from inside the target Git repository:
+The lifecycle command supports Codex, Claude Code, Cursor, Grok, and
+Antigravity. Run it from inside the target Git repository:
 
 ```sh
 depgraph mcp setup --host codex
 ```
 
-`--host` accepts `codex`, `claude`, `cursor`, and `grok`. The default
+`--host` accepts `codex`, `claude` (alias `claude-code`), `cursor`, `grok`, and
+`antigravity` (alias `agy`). The default
 `--scope project` writes the host's repository configuration. `--scope user`
 writes its user configuration.
 
@@ -32,6 +33,7 @@ writes its user configuration.
 | Claude Code | `.mcp.json` | `~/.claude.json` |
 | Cursor | `.cursor/mcp.json` | `~/.cursor/mcp.json` |
 | Grok | `.grok/config.toml` | `~/.grok/config.toml` |
+| Antigravity | `.agents/mcp_config.json` | `~/.gemini/config/mcp_config.json` |
 
 This lifecycle is the only workflow in this runbook that owns a host-file
 mutation. It must complete the following sequence before atomically replacing
@@ -98,9 +100,13 @@ mutation, runner, scan, daemon, or Store writer is active. The operation runner
 acquires its exclusion before its first journal open. Missing state directories
 and persistent lock sentinels are created first, closing the race before initial
 Store or journal creation. With both state guards held, it removes only that
-host/scope entry. State remains only when another entry has the complete owned
+host/scope entry. State remains when another entry has the complete owned
 launch tuple for the same root and Store and the invoking CLI version and host
-target. A past-release or same-named unrelated entry does not count. Removing
+target, or conservatively (with a stderr warning) when another host's
+configuration path cannot be safely inspected (for example, a symlinked
+directory or malformed file); fixing that configuration and rerunning the same
+`uninstall` command removes the retained state. A readable past-release or
+same-named unrelated entry does not count. Removing
 the last current owned entry deletes the exact Store/journal/SQLite/daemon
 sidecar family. Empty writer and runner lock sentinels remain in place so
 cleanup never unlinks a coordination inode; the shared artifact cache is
@@ -108,7 +114,7 @@ retained. A custom global `--store` must be absolute, outside the repository,
 and repeated before `mcp` for setup, status, update, and uninstall.
 
 The stable release workflow exercises every supported host in project and user
-scope in clean temporary homes on macOS arm64/x86_64, Linux arm64/x86_64, and
+scope in clean temporary homes on macOS arm64, Linux arm64/x86_64, and
 Windows x86_64 after the public post-publish evidence is available. It also
 runs repeated setup, status, update, shared-state retention, and final cleanup.
 
