@@ -407,7 +407,10 @@ fn cloudflare_workers_path_alias_keeps_its_declaration_resolution() -> Result<()
         references[0].resolution,
         AnalysisDependencyResolution::Resolved
     );
-    assert_eq!(references[0].target_unit_id.as_deref(), Some(unit.id.as_str()));
+    assert_eq!(
+        references[0].target_unit_id.as_deref(),
+        Some(unit.id.as_str())
+    );
     assert_eq!(references[0].evidence_path.as_deref(), Some("src/index.ts"));
     assert!(!unit.unknown_dependencies);
     Ok(())

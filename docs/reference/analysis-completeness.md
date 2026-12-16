@@ -22,6 +22,10 @@ and compiler-diagnostic counts. Detected Next.js, Astro, TanStack Router, and
 TanStack Start projects must also complete the matching Framework Capability
 Ledger.
 
+A cached scan may replay an incomplete Web semantic result only under the
+conditions in [Analysis checkpoints](analysis-checkpoints.md). The replayed
+result keeps its incomplete coverage and never counts as `semantic-complete`.
+
 Beyond the static graph, depgraph supports architecture policy, GitHub
 annotations, runtime traces, immutable snapshots, snapshot diff, Git
 changed-set impact, GraphML, and a watcher daemon. Build observation is a

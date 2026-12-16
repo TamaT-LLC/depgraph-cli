@@ -1450,6 +1450,8 @@ async fn run(cli: Cli) -> Result<u8> {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                 } else {
                     println!("analysis plan: {}", plan.digest()?);
+                    let last_scan =
+                        depgraph_core::analysis_unit_diagnosis::read_last_scan_units(&store_path);
                     for unit in plan.executable_units() {
                         println!(
                             "{} {}: {} files, {} dependencies{}",
@@ -1464,10 +1466,19 @@ async fn run(cli: Cli) -> Result<u8> {
                             },
                         );
                         print_plan_unknown_references(unit);
+                        if let Some(report) = &last_scan {
+                            print_last_scan_units(unit, report);
+                        }
                     }
-                    println!(
-                        "worker results: not executed (unresolved sites, missing declarations, TypeScript diagnostics and checkpoint reuse are reported by scan)"
-                    );
+                    match &last_scan {
+                        Some(report) => println!(
+                            "worker results: not executed by this plan; \"last scan\" lines are facts recorded by cached scan {}",
+                            report.scan_id
+                        ),
+                        None => println!(
+                            "worker results: not executed (no cached scan recorded unit results for this store; unresolved sites, missing declarations, TypeScript diagnostics and checkpoint reuse are reported by scan)"
+                        ),
+                    }
                 }
                 return Ok(0);
             }
@@ -1501,7 +1512,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     outcome.coverage.external,
                     outcome.coverage.unresolved
                 );
-                print_analysis_diagnosis(&outcome);
+                print_analysis_diagnosis(outcome);
                 for diagnostic in &outcome.diagnostics {
                     eprintln!(
                         "{} [{}] {}",
@@ -4420,6 +4431,81 @@ fn print_plan_unknown_references(unit: &depgraph_core::analysis_plan::AnalysisUn
     println!("  unknown dependencies: {} [{examples}]", unknown.len());
 }
 
+/// The last cached scan's outcome for one plan unit, with how the unit's
+/// inputs compare with that scan.  Nothing here is a prediction: whether a
+/// checkpoint validates is decided by the next scan.
+fn print_last_scan_units(
+    unit: &depgraph_core::analysis_plan::AnalysisUnit,
+    report: &depgraph_core::analysis_unit_diagnosis::LastScanAnalysisUnits,
+) {
+    use depgraph_core::analysis_unit_diagnosis::InputsSinceLastScan;
+    let entries = report
+        .units
+        .iter()
+        .filter(|entry| entry.plan_unit_id == unit.id)
+        .collect::<Vec<_>>();
+    let Some(first) = entries.first() else {
+        println!("  last scan: no result recorded for this unit");
+        return;
+    };
+    println!(
+        "  inputs since last scan: {}",
+        match first.inputs_since(unit) {
+            InputsSinceLastScan::Unchanged => "unchanged",
+            InputsSinceLastScan::LockfileBytesOnly =>
+                "only lockfiles changed (semantic reuse depends on the lockfile facts the unit read)",
+            InputsSinceLastScan::Changed => "changed",
+            InputsSinceLastScan::Unknown => "unknown",
+        }
+    );
+    for entry in entries {
+        let Some(diagnosis) = &entry.diagnosis else {
+            println!(
+                "  last scan {} [{}]: {}, reused {}, no diagnosis recorded",
+                entry.execution_unit_id, entry.stage, entry.status, entry.reused
+            );
+            continue;
+        };
+        print_unit_diagnosis(
+            &format!("  last scan {}", entry.execution_unit_id),
+            &entry.stage,
+            diagnosis,
+            "    ",
+        );
+    }
+}
+
+fn print_unit_diagnosis(
+    label: &str,
+    stage: &str,
+    diagnosis: &depgraph_core::analysis_unit_diagnosis::AnalysisUnitDiagnosis,
+    indent: &str,
+) {
+    let worker = match &diagnosis.worker {
+        Some(worker) => format!(
+            "unresolved sites {}, missing external declarations {}, missing module declarations {}, TypeScript diagnostics {}, reasons [{}]",
+            worker.unresolved_sites,
+            worker.missing_external_declarations,
+            worker.missing_module_declarations,
+            worker.typescript_diagnostics,
+            worker.incomplete_reasons.join(", ")
+        ),
+        None => "no worker result".to_owned(),
+    };
+    println!(
+        "{label} [{stage}]: unknown dependencies {}, {worker}; checkpoint {}",
+        diagnosis.unknown_dependencies, diagnosis.checkpoint
+    );
+    for example in &diagnosis.examples {
+        println!(
+            "{indent}{}: {} ({})",
+            example.category,
+            example.specifier.as_deref().unwrap_or("-"),
+            example.path.as_deref().unwrap_or("unknown path")
+        );
+    }
+}
+
 /// Human summary of the per-unit diagnosis.  It prints only facts the scan
 /// recorded; a unit without a worker stream says so instead of showing zeros.
 fn print_analysis_diagnosis(outcome: &depgraph_core::ScanOutcome) {
@@ -4468,29 +4554,12 @@ fn print_analysis_diagnosis(outcome: &depgraph_core::ScanOutcome) {
         if !show {
             continue;
         }
-        let worker = match &diagnosis.worker {
-            Some(worker) => format!(
-                "unresolved sites {}, missing external declarations {}, missing module declarations {}, TypeScript diagnostics {}, reasons [{}]",
-                worker.unresolved_sites,
-                worker.missing_external_declarations,
-                worker.missing_module_declarations,
-                worker.typescript_diagnostics,
-                worker.incomplete_reasons.join(", ")
-            ),
-            None => "no worker result".to_owned(),
-        };
-        println!(
-            "unit {} [{}]: unknown dependencies {}, {worker}; checkpoint {}",
-            unit.unit_id, unit.stage, diagnosis.unknown_dependencies, diagnosis.checkpoint
+        print_unit_diagnosis(
+            &format!("unit {}", unit.unit_id),
+            &unit.stage,
+            diagnosis,
+            "  ",
         );
-        for example in &diagnosis.examples {
-            println!(
-                "  {}: {} ({})",
-                example.category,
-                example.specifier.as_deref().unwrap_or("-"),
-                example.path.as_deref().unwrap_or("unknown path")
-            );
-        }
     }
 }
 

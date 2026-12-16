@@ -222,6 +222,7 @@ impl RustSyntaxOnlyRetry {
         spec.leading_args
             .extend(RUST_SYNTAX_ONLY_WORKER_ARGS.iter().map(Into::into));
         AnalysisWorkItem {
+            lockfile_witness: None,
             unit_id: unit_id.to_owned(),
             request: self.request.clone(),
             checkpoint_key: None,
@@ -1473,6 +1474,17 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             consume(store, unit_id, output)
         })?;
     attach_plan_unknown_references(&mut analysis, &ledger_records, analysis_plan.as_ref());
+    if cache_mode == ScanCacheMode::Enabled
+        && let Some(store_path) = checkpoint_store_path.as_deref()
+    {
+        record_last_scan_units(
+            store_path,
+            &scan_id,
+            &analysis,
+            &ledger_records,
+            analysis_plan.as_ref(),
+        );
+    }
     failures.extend(
         unit_failures
             .into_inner()
@@ -3612,9 +3624,52 @@ fn attach_plan_unknown_references(
                             == crate::analysis_plan::AnalysisDependencyResolution::Unknown
                     })
                     .map(|reference| {
-                        (reference.specifier.as_str(), reference.evidence_path.as_deref())
+                        (
+                            reference.specifier.as_str(),
+                            reference.evidence_path.as_deref(),
+                        )
                     }),
             );
+    }
+}
+
+/// Leave the per-unit outcome of a cached scan beside its checkpoints, so
+/// `scan --plan` can say why a unit was or was not reused without running a
+/// worker.  The report is acceleration metadata; failing to write it never
+/// fails the scan.
+fn record_last_scan_units(
+    store_path: &Path,
+    scan_id: &str,
+    analysis: &AnalysisExecutionProgress,
+    ledger_records: &[AnalysisUnitLedgerRecord],
+    plan: Option<&AnalysisPlan>,
+) {
+    let units = ledger_records
+        .iter()
+        .zip(&analysis.units)
+        .map(|(record, progress)| {
+            let unit = plan.and_then(|plan| plan.unit(&record.unit_id));
+            crate::analysis_unit_diagnosis::LastScanAnalysisUnit {
+                plan_unit_id: record.unit_id.clone(),
+                execution_unit_id: progress.unit_id.clone(),
+                stage: progress.stage.clone(),
+                status: progress.status.clone(),
+                reused: progress.reused,
+                input_fingerprint: unit.map(|unit| unit.input_fingerprint.clone()),
+                lock_neutral_input_fingerprint: unit
+                    .and_then(|unit| unit.lock_neutral_input_fingerprint.0.clone()),
+                failure_reason: progress.failure_reason.clone(),
+                diagnosis: progress.diagnosis.clone(),
+            }
+        })
+        .collect();
+    let report = crate::analysis_unit_diagnosis::LastScanAnalysisUnits {
+        contract: crate::analysis_unit_diagnosis::LAST_SCAN_UNITS_CONTRACT.to_owned(),
+        scan_id: scan_id.to_owned(),
+        units,
+    };
+    if let Err(error) = crate::analysis_unit_diagnosis::write_last_scan_units(store_path, &report) {
+        tracing::warn!(%error, "last scan analysis unit report could not be written");
     }
 }
 

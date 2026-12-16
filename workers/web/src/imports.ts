@@ -3289,16 +3289,32 @@ function runtimeModuleResolution(
   aliases: readonly string[] | null,
   typeOnly: boolean,
 ): Resolution | null {
-  const aliasMissed = aliases !== null && aliases.length === 0;
-  if (aliases !== null && !aliasMissed && (typeOnly || !aliases.every(isDeclarationFilePath))) return null;
+  const evidence = runtimeModuleEvidence(aliases, typeOnly);
+  if (evidence === null) return null;
   return {
     status: "external",
-    precision: aliasMissed ? "heuristic" : "exact",
+    precision: evidence.precision,
     targets: [{ kind: "external_package", name: specifier, version: RUNTIME_MODULE_VERSION, locator: specifier }],
-    reason: aliasMissed
-      ? `path_alias_target_not_found,${RUNTIME_MODULE_REASON}`
-      : aliases === null ? RUNTIME_MODULE_REASON : RUNTIME_MODULE_DECLARATION_ALIAS_REASON,
+    reason: evidence.reason,
   };
+}
+
+function runtimeModuleEvidence(
+  aliases: readonly string[] | null,
+  typeOnly: boolean,
+): { precision: "exact" | "heuristic"; reason: string } | null {
+  if (aliases === null) return { precision: "exact", reason: RUNTIME_MODULE_REASON };
+  if (aliases.length === 0) {
+    return { precision: "heuristic", reason: `path_alias_target_not_found,${RUNTIME_MODULE_REASON}` };
+  }
+  return aliasKeepsFileResolution(aliases, typeOnly)
+    ? null
+    : { precision: "exact", reason: RUNTIME_MODULE_DECLARATION_ALIAS_REASON };
+}
+
+/** A type-only request, or an alias that names an implementation file. */
+function aliasKeepsFileResolution(aliases: readonly string[], typeOnly: boolean): boolean {
+  return typeOnly || !aliases.every(isDeclarationFilePath);
 }
 
 export function relativeImportPath(root: string, file: string): string {

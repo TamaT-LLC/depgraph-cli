@@ -165,6 +165,18 @@ export function missingModuleSpecifier(code: number, message: string): string | 
   return /'([^'\r\n]{1,512})'/u.exec(message)?.[1] ?? null;
 }
 
+function countMissingModule(
+  modules: Map<string, { count: number; examplePath: string | null }>,
+  diagnostic: TypeScriptSemanticDiagnostic,
+): void {
+  const specifier = missingModuleSpecifier(diagnostic.code, diagnostic.message);
+  if (specifier === null) return;
+  const entry = modules.get(specifier) ?? { count: 0, examplePath: diagnostic.relativePath };
+  entry.count += 1;
+  entry.examplePath ??= diagnostic.relativePath;
+  modules.set(specifier, entry);
+}
+
 export function summarizeSemanticDiagnostics(
   diagnostics: readonly TypeScriptSemanticDiagnostic[],
 ): TypeScriptSemanticDiagnosticSummary {
@@ -175,12 +187,7 @@ export function summarizeSemanticDiagnostics(
     codes.set(diagnostic.code, (codes.get(diagnostic.code) ?? 0) + 1);
     if (!MISSING_MODULE_DIAGNOSTIC_CODES.has(diagnostic.code)) continue;
     missingModuleDeclarations += 1;
-    const specifier = missingModuleSpecifier(diagnostic.code, diagnostic.message);
-    if (specifier === null) continue;
-    const entry = modules.get(specifier) ?? { count: 0, examplePath: diagnostic.relativePath };
-    entry.count += 1;
-    if (entry.examplePath === null) entry.examplePath = diagnostic.relativePath;
-    modules.set(specifier, entry);
+    countMissingModule(modules, diagnostic);
   }
   return {
     total: diagnostics.length,

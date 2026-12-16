@@ -9720,6 +9720,415 @@ fn cloudflare_workers_partial_semantic_checkpoint_matches_uncached_scans() {
     );
 }
 
+const WORKERS_PNPM_LOCK: &str = "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      hono:\n        specifier: 4.6.0\n        version: 4.6.0\n\npackages:\n\n  hono@4.6.0:\n    resolution: {integrity: sha512-aaaa}\n    engines: {node: '>=16.0.0'}\n\nsnapshots:\n\n  hono@4.6.0: {}\n";
+
+/// The Workers fixture plus an npm dependency pinned by a pnpm lockfile.
+fn write_pnpm_workers_project(root: &Path) {
+    write_cloudflare_workers_project(root);
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"cf-worker-e2e","version":"0.1.0","private":true,"dependencies":{"hono":"4.6.0"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("pnpm-lock.yaml"), WORKERS_PNPM_LOCK).unwrap();
+    fs::write(
+        root.join("src/app.ts"),
+        "import { Hono } from \"hono\";\nexport const app = new Hono();\n",
+    )
+    .unwrap();
+}
+
+fn unit_reuse(report: &serde_json::Value) -> Vec<(String, bool)> {
+    let mut units: Vec<(String, bool)> = report["analysis"]["units"]
+        .as_array()
+        .expect("analysis units")
+        .iter()
+        .map(|unit| {
+            (
+                unit["stage"].as_str().expect("unit stage").to_owned(),
+                unit["reused"].as_bool().expect("unit reuse"),
+            )
+        })
+        .collect();
+    units.sort();
+    units
+}
+
+fn missing_module_specifiers(report: &serde_json::Value) -> Vec<String> {
+    let mut specifiers: Vec<String> = semantic_unit(report)["diagnosis"]["examples"]
+        .as_array()
+        .expect("diagnosis examples")
+        .iter()
+        .filter(|example| example["category"] == "missing_module_declaration")
+        .map(|example| example["specifier"].as_str().unwrap().to_owned())
+        .collect();
+    specifiers.sort();
+    specifiers.dedup();
+    specifiers
+}
+
+/// Every file left in a checkpoint directory after a scan is one the scan
+/// can read back: invalid ones were removed or replaced.
+fn assert_checkpoint_files_parse(cache: &Path, context: &str) {
+    let base = cache.join(".depgraph/analysis-checkpoints-v1");
+    let mut files = 0;
+    for store in fs::read_dir(&base).unwrap() {
+        for entry in fs::read_dir(store.unwrap().path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                files += 1;
+                let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap())
+                    .unwrap_or_else(|error| panic!("{context}: {} {error}", path.display()));
+                let contract = value["contract"].as_str().unwrap_or_default();
+                assert!(
+                    contract.starts_with("depgraph-"),
+                    "{context}: {} has contract {contract:?}",
+                    path.display()
+                );
+                assert!(
+                    !contract.ends_with("-v0"),
+                    "{context}: {} kept an incompatible contract",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(
+        files > 0,
+        "{context}: no checkpoint files under {}",
+        base.display()
+    );
+}
+
+/// A CI job restores the outer cache (the Store and its checkpoint
+/// directory) into a fresh directory before every scan.  Each restored scan
+/// must equal a scan without any cache, whatever it reuses.
+#[test]
+fn restored_checkpoints_match_uncached_scans_across_input_changes() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    write_pnpm_workers_project(root.path());
+    let uncached_dir = tempfile::tempdir().unwrap();
+    let mut saved = tempfile::tempdir().unwrap();
+    let mut step = 0;
+    let mut scan = |expected: &[(&str, bool)], context: &str| -> WorkersScan {
+        step += 1;
+        // Restore the cache saved by the previous step into a new directory.
+        let restored = tempfile::tempdir().unwrap();
+        copy_directory(saved.path(), restored.path());
+        let cached = workers_scan(
+            &worker,
+            root.path(),
+            &restored.path().join("graph.sqlite"),
+            &[],
+            0,
+        );
+        let uncached = workers_scan(
+            &worker,
+            root.path(),
+            &uncached_dir.path().join(format!("uncached-{step}.sqlite")),
+            &["--no-cache"],
+            0,
+        );
+        assert_matches_uncached(&cached, &uncached, context);
+        let expected: Vec<(String, bool)> = expected
+            .iter()
+            .map(|(stage, reused)| ((*stage).to_owned(), *reused))
+            .collect();
+        assert_eq!(
+            unit_reuse(&cached.report),
+            expected,
+            "{context}: {:#}",
+            cached.report["analysis"]
+        );
+        saved = restored;
+        cached
+    };
+    let edit = |path: &str, contents: &str| {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+
+    let first = scan(&[("semantic", false), ("syntax", false)], "first scan");
+    assert_eq!(
+        missing_module_specifiers(&first.report),
+        ["cloudflare:workers", "hono"],
+        "{:#}",
+        first.report["analysis"]
+    );
+    scan(&[("semantic", true), ("syntax", true)], "identical input");
+
+    edit("src/extra.ts", "export const extra = 2;\n");
+    scan(
+        &[("semantic", false), ("syntax", false)],
+        "one Web file changed",
+    );
+
+    // An entry no analysed import reads: the syntax unit runs to re-read the
+    // lockfile facts the semantic checkpoint recorded, and they are equal.
+    let unrelated = WORKERS_PNPM_LOCK
+        .replace(
+            "\nsnapshots:\n",
+            "  is-number@7.0.0:\n    resolution: {integrity: sha512-cccc}\n\nsnapshots:\n",
+        )
+        .replace(
+            "  hono@4.6.0: {}\n",
+            "  hono@4.6.0: {}\n\n  is-number@7.0.0: {}\n",
+        );
+    edit("pnpm-lock.yaml", &unrelated);
+    scan(
+        &[("semantic", true), ("syntax", false)],
+        "unrelated lockfile update",
+    );
+    scan(
+        &[("semantic", true), ("syntax", true)],
+        "rescan after unrelated update",
+    );
+
+    // The resolved version of an imported package is a fact the unit read.
+    edit("pnpm-lock.yaml", &unrelated.replace("4.6.0", "4.6.1"));
+    edit(
+        "package.json",
+        r#"{"name":"cf-worker-e2e","version":"0.1.0","private":true,"dependencies":{"hono":"4.6.1"}}"#,
+    );
+    scan(
+        &[("semantic", false), ("syntax", false)],
+        "related dependency update",
+    );
+    edit(
+        "pnpm-lock.yaml",
+        &unrelated.replace("version: 4.6.0", "version: 4.6.1"),
+    );
+    scan(
+        &[("semantic", false), ("syntax", false)],
+        "related lockfile-only update",
+    );
+
+    // A declaration that did not exist before changes what TypeScript sees.
+    edit(
+        "node_modules/hono/package.json",
+        r#"{"name":"hono","version":"4.6.1","types":"index.d.ts"}"#,
+    );
+    edit(
+        "node_modules/hono/index.d.ts",
+        "export declare class Hono {\n  constructor();\n}\n",
+    );
+    let declared = scan(
+        &[("semantic", false), ("syntax", false)],
+        "type declaration added",
+    );
+    assert_eq!(
+        missing_module_specifiers(&declared.report),
+        ["cloudflare:workers"],
+        "{:#}",
+        declared.report["analysis"]
+    );
+    fs::remove_dir_all(root.path().join("node_modules")).unwrap();
+    // The inputs equal the "related lockfile-only update" scan again.
+    let removed = scan(
+        &[("semantic", true), ("syntax", true)],
+        "type declaration removed",
+    );
+    assert_eq!(
+        missing_module_specifiers(&removed.report),
+        ["cloudflare:workers", "hono"]
+    );
+    assert_checkpoint_files_parse(saved.path(), "after the input changes");
+}
+
+/// Damaged or incompatible checkpoint files are a cache miss, are removed or
+/// replaced, and never change the scan result.
+#[test]
+fn damaged_checkpoints_are_discarded_and_rescanned() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    write_pnpm_workers_project(root.path());
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    let first = workers_scan(&worker, root.path(), &store, &[], 0);
+    let uncached = workers_scan(
+        &worker,
+        root.path(),
+        &cache.path().join("uncached.sqlite"),
+        &["--no-cache"],
+        0,
+    );
+    assert_matches_uncached(&first, &uncached, "first scan");
+    let checkpoint_files = || -> Vec<std::path::PathBuf> {
+        let base = cache.path().join(".depgraph/analysis-checkpoints-v1");
+        let mut files = Vec::new();
+        for directory in fs::read_dir(base).unwrap() {
+            for entry in fs::read_dir(directory.unwrap().path()).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+    let files = checkpoint_files();
+    let indexes = files
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("lockfile-reads-")
+        })
+        .count();
+    assert_eq!(indexes, 1, "{files:?}");
+    assert!(files.len() >= 3, "{files:?}");
+
+    type Damage = fn(&[u8]) -> Vec<u8>;
+    let damages: [(&str, Damage); 5] = [
+        ("garbage", |_| b"not a checkpoint".to_vec()),
+        ("truncated", |bytes| bytes[..bytes.len() / 2].to_vec()),
+        ("empty", |_| Vec::new()),
+        ("incompatible contract", |bytes| {
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let contract = value["contract"].as_str().unwrap().replace("-v1", "-v0");
+            value["contract"] = serde_json::Value::String(contract);
+            serde_json::to_vec(&value).unwrap()
+        }),
+        ("tampered key", |bytes| {
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            value["key"]["unit_id"] = serde_json::Value::String("web:elsewhere".into());
+            serde_json::to_vec(&value).unwrap()
+        }),
+    ];
+    for (name, damage) in damages {
+        for path in checkpoint_files() {
+            let bytes = fs::read(&path).unwrap();
+            fs::write(&path, damage(&bytes)).unwrap();
+        }
+        let damaged = workers_scan(&worker, root.path(), &store, &[], 0);
+        assert_matches_uncached(&damaged, &uncached, name);
+        assert_eq!(
+            unit_reuse(&damaged.report),
+            [("semantic".to_owned(), false), ("syntax".to_owned(), false)],
+            "{name}: {:#}",
+            damaged.report["analysis"]
+        );
+        assert_checkpoint_files_parse(cache.path(), name);
+        // The rewritten checkpoints are reusable again.
+        let healed = workers_scan(&worker, root.path(), &store, &[], 0);
+        assert_matches_uncached(&healed, &uncached, name);
+        assert_eq!(
+            unit_reuse(&healed.report),
+            [("semantic".to_owned(), true), ("syntax".to_owned(), true)],
+            "{name} healed: {:#}",
+            healed.report["analysis"]
+        );
+    }
+
+    // Only the lockfile read index is damaged: the semantic checkpoint stays,
+    // but without the recorded reads it cannot be bound and the unit runs.
+    let index = checkpoint_files()
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("lockfile-reads-")
+        })
+        .expect("a lockfile read index");
+    fs::write(&index, b"{").unwrap();
+    let damaged = workers_scan(&worker, root.path(), &store, &[], 0);
+    assert_matches_uncached(&damaged, &uncached, "damaged read index");
+    assert_eq!(
+        unit_reuse(&damaged.report),
+        [("semantic".to_owned(), false), ("syntax".to_owned(), true)],
+        "{:#}",
+        damaged.report["analysis"]
+    );
+    assert_checkpoint_files_parse(cache.path(), "damaged read index");
+}
+
+/// `scan --plan` reports what the last cached scan recorded for each unit,
+/// and labels it as recorded rather than predicted.
+#[test]
+fn plan_reports_last_scan_reuse_reasons_and_examples() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    write_pnpm_workers_project(root.path());
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    let plan = || -> String {
+        let output = Command::cargo_bin("depgraph")
+            .unwrap()
+            .env("DEPGRAPH_WEB_WORKER", &worker)
+            .arg("--store")
+            .arg(&store)
+            .args(["scan", root.path().to_str().unwrap(), "--plan"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(output).unwrap()
+    };
+    let before = plan();
+    assert!(
+        before.contains("worker results: not executed (no cached scan recorded"),
+        "{before}"
+    );
+    assert!(!before.contains("last scan"), "{before}");
+
+    let scanned = workers_scan(&worker, root.path(), &store, &[], 0);
+    let scan_id = scanned.report["scan_id"].as_str().expect("scan id");
+    let recorded = plan();
+    for expected in [
+        "inputs since last scan: unchanged".to_owned(),
+        format!("\"last scan\" lines are facts recorded by cached scan {scan_id}"),
+        "[semantic]: unknown dependencies 0".to_owned(),
+        "checkpoint stored-partial".to_owned(),
+        "missing_module_declaration: cloudflare:workers (src/index.ts)".to_owned(),
+        "missing_module_declaration: hono (src/app.ts)".to_owned(),
+    ] {
+        assert!(
+            recorded.contains(&expected),
+            "missing {expected:?} in:\n{recorded}"
+        );
+    }
+
+    let lockfile = root.path().join("pnpm-lock.yaml");
+    let mut bytes = fs::read(&lockfile).unwrap();
+    bytes.extend_from_slice(b"\n");
+    fs::write(&lockfile, bytes).unwrap();
+    let lockfile_only = plan();
+    assert!(
+        lockfile_only.contains("inputs since last scan: only lockfiles changed"),
+        "{lockfile_only}"
+    );
+    fs::write(
+        root.path().join("src/extra.ts"),
+        "export const extra = 3;\n",
+    )
+    .unwrap();
+    let changed = plan();
+    assert!(
+        changed.contains("inputs since last scan: changed"),
+        "{changed}"
+    );
+    // The plan itself records nothing.
+    assert_eq!(plan(), changed);
+}
+
 #[test]
 fn cloudflare_workers_lookalike_specifiers_stay_unknown_in_the_plan() {
     let root = tempfile::tempdir().unwrap();

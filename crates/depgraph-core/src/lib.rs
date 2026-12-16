@@ -1,10 +1,11 @@
 mod analysis_canonical;
 mod analysis_checkpoint;
 pub mod analysis_execution;
+mod analysis_lockfile_witness;
 pub mod analysis_plan;
 mod analysis_schedule;
-pub mod analysis_unit_diagnosis;
 pub mod analysis_split;
+pub mod analysis_unit_diagnosis;
 pub mod bounded_query;
 pub mod bounded_query_execute;
 pub mod bounded_query_plan;

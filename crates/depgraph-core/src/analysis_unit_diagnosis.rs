@@ -104,12 +104,19 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
     }
     let completions = events
         .iter()
-        .filter(|event| matches!(event["event"].as_str(), Some("profile_completed" | "scan_completed")))
+        .filter(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("profile_completed" | "scan_completed")
+            )
+        })
         .collect::<Vec<_>>();
     if !completions
         .iter()
         .any(|event| event["event"] == "profile_completed")
-        || !completions.iter().any(|event| event["event"] == "scan_completed")
+        || !completions
+            .iter()
+            .any(|event| event["event"] == "scan_completed")
     {
         return Err("partial-requires-completion".into());
     }
@@ -139,7 +146,9 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
         if DETERMINISTIC_TRUNCATION_CODES.contains(&code) {
             continue;
         }
-        let reason = diagnostic["properties"]["reason"].as_str().unwrap_or_default();
+        let reason = diagnostic["properties"]["reason"]
+            .as_str()
+            .unwrap_or_default();
         for text in [code, reason] {
             let lower = text.to_ascii_lowercase();
             if NON_DETERMINISTIC_MARKERS
@@ -238,7 +247,9 @@ pub(crate) fn checkpoint_disposition(reused: bool, reusability: &CheckpointReusa
 
 /// Read the diagnosis facts from a worker stream.  Returns `None` for an empty
 /// stream so a failed unit is not shown as a clean one.
-pub(crate) fn diagnose_worker_events(events: &WorkerEvents) -> Option<(AnalysisUnitWorkerFacts, Vec<AnalysisUnitDiagnosisExample>)> {
+pub(crate) fn diagnose_worker_events(
+    events: &WorkerEvents,
+) -> Option<(AnalysisUnitWorkerFacts, Vec<AnalysisUnitDiagnosisExample>)> {
     if events.is_empty() {
         return None;
     }
@@ -308,16 +319,22 @@ pub(crate) fn diagnose_worker_events(events: &WorkerEvents) -> Option<(AnalysisU
                     }
                     Some("web.typescript_semantic_diagnostic_summary") => {
                         summary_missing = Some(
-                            summary_missing
-                                .unwrap_or(0)
-                                .max(properties["missing_module_declarations"].as_u64().unwrap_or(0)),
+                            summary_missing.unwrap_or(0).max(
+                                properties["missing_module_declarations"]
+                                    .as_u64()
+                                    .unwrap_or(0),
+                            ),
                         );
                         summary_total = Some(
                             summary_total
                                 .unwrap_or(0)
                                 .max(properties["typescript_diagnostics"].as_u64().unwrap_or(0)),
                         );
-                        for entry in properties["missing_modules"].as_array().into_iter().flatten() {
+                        for entry in properties["missing_modules"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                        {
                             examples.add(
                                 "missing_module_declaration",
                                 entry["specifier"].as_str(),
@@ -347,7 +364,9 @@ pub(crate) fn diagnose_worker_events(events: &WorkerEvents) -> Option<(AnalysisU
                 break;
             }
             if encoded.name() != Some("dependency_site")
-                || !encoded.as_json().contains("\"resolution_status\":\"unresolved\"")
+                || !encoded
+                    .as_json()
+                    .contains("\"resolution_status\":\"unresolved\"")
             {
                 continue;
             }
@@ -394,10 +413,220 @@ impl ExampleSet {
     }
 }
 
+/// Contract of the per-unit report the last cached scan leaves beside its
+/// checkpoints, which `scan --plan` reads without running a worker.
+pub const LAST_SCAN_UNITS_CONTRACT: &str = "depgraph-last-scan-analysis-units-v1";
+const LAST_SCAN_UNITS_FILE: &str = "last-scan-units.v1";
+const LAST_SCAN_UNITS_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What the last cached scan recorded for one execution unit.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastScanAnalysisUnit {
+    /// The discovery-plan unit the execution unit belongs to.
+    pub plan_unit_id: String,
+    pub execution_unit_id: String,
+    pub stage: String,
+    pub status: String,
+    pub reused: bool,
+    /// The plan unit's input fingerprint the scan ran against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fingerprint: Option<String>,
+    /// The same fingerprint without witnessed lockfile bytes (Web only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_neutral_input_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<AnalysisUnitDiagnosis>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastScanAnalysisUnits {
+    pub contract: String,
+    pub scan_id: String,
+    pub units: Vec<LastScanAnalysisUnit>,
+}
+
+/// How the current plan unit's inputs compare with the last cached scan.
+/// A plan states this from fingerprints only; it never predicts a worker
+/// result or whether a checkpoint will validate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputsSinceLastScan {
+    Unchanged,
+    /// Only witnessed lockfile bytes differ.  Semantic reuse then depends on
+    /// the lockfile facts the unit read, which only a scan can check.
+    LockfileBytesOnly,
+    Changed,
+    Unknown,
+}
+
+impl LastScanAnalysisUnit {
+    pub fn inputs_since(&self, unit: &crate::analysis_plan::AnalysisUnit) -> InputsSinceLastScan {
+        match self.input_fingerprint.as_deref() {
+            None => InputsSinceLastScan::Unknown,
+            Some(previous) if previous == unit.input_fingerprint => InputsSinceLastScan::Unchanged,
+            Some(_) => match (
+                self.lock_neutral_input_fingerprint.as_deref(),
+                unit.lock_neutral_input_fingerprint.0.as_deref(),
+            ) {
+                (Some(previous), Some(current)) if previous == current => {
+                    InputsSinceLastScan::LockfileBytesOnly
+                }
+                _ => InputsSinceLastScan::Changed,
+            },
+        }
+    }
+}
+
+/// Read the report the last cached scan wrote for `store_path`.  A missing,
+/// oversized or malformed report is absent.  Nothing is created.
+pub fn read_last_scan_units(store_path: &std::path::Path) -> Option<LastScanAnalysisUnits> {
+    let path = crate::analysis_checkpoint::UnitCheckpointStore::existing_directory(store_path)?
+        .join(LAST_SCAN_UNITS_FILE);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > LAST_SCAN_UNITS_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let report = serde_json::from_slice::<LastScanAnalysisUnits>(&bytes).ok()?;
+    (report.contract == LAST_SCAN_UNITS_CONTRACT).then_some(report)
+}
+
+pub(crate) fn write_last_scan_units(
+    store_path: &std::path::Path,
+    report: &LastScanAnalysisUnits,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let Some(directory) =
+        crate::analysis_checkpoint::UnitCheckpointStore::existing_directory(store_path)
+    else {
+        return Ok(());
+    };
+    let bytes = serde_json::to_vec(report)?;
+    if bytes.len() as u64 > LAST_SCAN_UNITS_MAX_BYTES {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(LAST_SCAN_UNITS_FILE))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn plan_unit(input: &str, neutral: Option<&str>) -> crate::analysis_plan::AnalysisUnit {
+        use crate::analysis_plan::*;
+        AnalysisUnit {
+            id: "web:.".into(),
+            adapter: AnalysisAdapter::Web,
+            role: AnalysisUnitRole::Executable,
+            kind: AnalysisUnitKind::WebProject,
+            locator: "web:.".into(),
+            unit_root: ".".into(),
+            manifest_paths: Vec::new(),
+            source_paths: Vec::new(),
+            config_paths: Vec::new(),
+            profile_scope: AnalysisProfileScope {
+                definition_ids: Vec::new(),
+                scoped_ids: Vec::new(),
+                fingerprint: String::new(),
+            },
+            source_fingerprint: String::new(),
+            manifest_fingerprint: String::new(),
+            config_fingerprint: String::new(),
+            profile_fingerprint: String::new(),
+            analyzer_fingerprint: String::new(),
+            dependency_fingerprint: String::new(),
+            input_fingerprint: input.into(),
+            dependency_ids: Vec::new(),
+            dependent_ids: Vec::new(),
+            dependency_references: Vec::new(),
+            unknown_dependencies: false,
+            lock_neutral_input_fingerprint: LockNeutralFingerprint(neutral.map(Into::into)),
+        }
+    }
+
+    fn last(input: Option<&str>, neutral: Option<&str>) -> LastScanAnalysisUnit {
+        LastScanAnalysisUnit {
+            plan_unit_id: "web:.".into(),
+            execution_unit_id: "web:.".into(),
+            stage: "semantic".into(),
+            status: "partial".into(),
+            reused: false,
+            input_fingerprint: input.map(Into::into),
+            lock_neutral_input_fingerprint: neutral.map(Into::into),
+            failure_reason: None,
+            diagnosis: None,
+        }
+    }
+
+    #[test]
+    fn inputs_since_last_scan_never_calls_a_change_lockfile_only_without_both_witnesses() {
+        use InputsSinceLastScan::*;
+        let cases = [
+            (
+                last(Some("a"), Some("n")),
+                plan_unit("a", Some("n")),
+                Unchanged,
+            ),
+            (
+                last(Some("a"), Some("n")),
+                plan_unit("b", Some("n")),
+                LockfileBytesOnly,
+            ),
+            (
+                last(Some("a"), Some("n")),
+                plan_unit("b", Some("m")),
+                Changed,
+            ),
+            (last(Some("a"), None), plan_unit("b", Some("n")), Changed),
+            (last(Some("a"), Some("n")), plan_unit("b", None), Changed),
+            (last(None, Some("n")), plan_unit("a", Some("n")), Unknown),
+        ];
+        for (index, (previous, current, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(previous.inputs_since(&current), expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn last_scan_units_round_trip_and_reject_foreign_reports() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = temp.path().join("graph.db");
+        let report = LastScanAnalysisUnits {
+            contract: LAST_SCAN_UNITS_CONTRACT.into(),
+            scan_id: "scan-1".into(),
+            units: vec![last(Some("a"), Some("n"))],
+        };
+        // Without a checkpoint directory nothing is written or created.
+        write_last_scan_units(&store, &report)?;
+        assert_eq!(read_last_scan_units(&store), None);
+        assert!(!temp.path().join(".depgraph").exists());
+        crate::analysis_checkpoint::UnitCheckpointStore::open(&store, 4096)?;
+        write_last_scan_units(&store, &report)?;
+        assert_eq!(read_last_scan_units(&store), Some(report.clone()));
+        let Some(directory) =
+            crate::analysis_checkpoint::UnitCheckpointStore::existing_directory(&store)
+        else {
+            panic!("the checkpoint directory exists");
+        };
+        let path = directory.join(LAST_SCAN_UNITS_FILE);
+        let mut foreign = serde_json::to_value(&report)?;
+        foreign["contract"] = json!("depgraph-last-scan-analysis-units-v0");
+        std::fs::write(&path, serde_json::to_vec(&foreign)?)?;
+        assert_eq!(read_last_scan_units(&store), None);
+        std::fs::write(&path, b"{")?;
+        assert_eq!(read_last_scan_units(&store), None);
+        // Another store file name in the same directory has its own report.
+        assert_eq!(read_last_scan_units(&temp.path().join("other.db")), None);
+        Ok(())
+    }
 
     fn web_stream(reasons: &[&str]) -> Vec<Value> {
         vec![
@@ -464,13 +693,19 @@ mod tests {
         assert!(partial_semantic_checkpoint(&executed).is_err());
         let no_reason = web_stream(&[]);
         assert!(partial_semantic_checkpoint(&no_reason).is_err());
-        assert!(partial_semantic_checkpoint(&web_stream(&["unresolved_dependency_sites"])[..3]).is_err());
+        assert!(
+            partial_semantic_checkpoint(&web_stream(&["unresolved_dependency_sites"])[..3])
+                .is_err()
+        );
     }
 
     #[test]
     fn diagnosis_counts_worker_facts_and_keeps_examples_bounded() {
         let mut events = WorkerEvents::default();
-        for event in web_stream(&["typescript_semantic_diagnostics_present", "unresolved_dependency_sites"]) {
+        for event in web_stream(&[
+            "typescript_semantic_diagnostics_present",
+            "unresolved_dependency_sites",
+        ]) {
             events.push_value(&event);
         }
         for index in 0..5 {
@@ -483,8 +718,10 @@ mod tests {
             "code":"web.typescript_semantic_diagnostic_summary","properties":{
                 "typescript_diagnostics":831,"missing_module_declarations":155,
                 "missing_modules":[{"specifier":"cloudflare:workers","count":4,"example_path":"src/index.ts"}]}}}));
-        events.push_value(&json!({"event":"dependency_site","site":{"specifier":"cloudflare:worker",
-            "resolution_status":"unresolved","evidence":[{"path":"src/typo.ts"}]}}));
+        events.push_value(
+            &json!({"event":"dependency_site","site":{"specifier":"cloudflare:worker",
+            "resolution_status":"unresolved","evidence":[{"path":"src/typo.ts"}]}}),
+        );
         let Some((facts, examples)) = diagnose_worker_events(&events) else {
             panic!("a non-empty stream must produce worker facts");
         };
@@ -495,12 +732,25 @@ mod tests {
         assert!(!facts.semantic_complete);
         assert_eq!(
             facts.incomplete_reasons,
-            ["typescript_semantic_diagnostics_present", "unresolved_dependency_sites"]
+            [
+                "typescript_semantic_diagnostics_present",
+                "unresolved_dependency_sites"
+            ]
         );
-        let count = |category: &str| examples.iter().filter(|example| example.category == category).count();
+        let count = |category: &str| {
+            examples
+                .iter()
+                .filter(|example| example.category == category)
+                .count()
+        };
         assert_eq!(count("missing_external_declaration"), 3);
-        assert_eq!(count("missing_module_declaration"), 2);
+        assert_eq!(count("missing_module_declaration"), 1);
         assert_eq!(count("unresolved_site"), 1);
+        assert!(examples.contains(&AnalysisUnitDiagnosisExample {
+            category: "missing_module_declaration".into(),
+            specifier: Some("cloudflare:workers".into()),
+            path: Some("src/index.ts".into()),
+        }));
         assert!(examples.contains(&AnalysisUnitDiagnosisExample {
             category: "unresolved_site".into(),
             specifier: Some("cloudflare:worker".into()),

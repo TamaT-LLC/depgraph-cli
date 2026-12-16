@@ -3863,12 +3863,36 @@ export async function scan(
     );
   const projectedModel = analysisUnit === null
     ? model
-    : projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks);
+    : {
+      ...projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks),
+      lockfileWitness: lockfileWitnessProperties(workspace, analysisUnit),
+    };
   progress.complete("graph_finalize", {
     dependency_sites: projectedModel.coverage.dependency_sites,
     files_analyzed: projectedModel.coverage.files_analyzed,
   });
   return projectedModel;
+}
+
+/**
+ * A semantic run reports the lockfile facts it read and their projection; a
+ * syntax run answers the projections core asks for on behalf of the semantic
+ * checkpoints of the same unit.
+ */
+function lockfileWitnessProperties(workspace: Workspace, request: AnalysisUnitRequest): Record<string, string> {
+  const recorder = workspace.lockfileReads;
+  const properties: Record<string, string> = {};
+  if (request.stage === "semantic") {
+    const reads = recorder.reads();
+    properties.web_lockfile_reads = JSON.stringify(reads);
+    properties.web_lockfile_projection = recorder.projection(reads);
+  }
+  if (request.lockfile_projection_queries !== undefined) {
+    properties.web_lockfile_projections = JSON.stringify(
+      request.lockfile_projection_queries.map((query) => recorder.projection(query)),
+    );
+  }
+  return properties;
 }
 
 function scaffoldDiagnosticProperties(code: number, message: string): Record<string, JsonValue> {

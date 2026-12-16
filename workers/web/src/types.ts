@@ -282,6 +282,8 @@ export interface ScanModel {
   detectedFrameworks: string[];
   typeScriptProject: TypeScriptProjectSummary;
   frameworkSemantic: FrameworkSemanticSummary;
+  /** Lockfile witness profile properties of an analysis unit; core strips them before ingestion. */
+  lockfileWitness?: Record<string, string>;
 }
 
 export interface FrameworkSemanticSummary {
