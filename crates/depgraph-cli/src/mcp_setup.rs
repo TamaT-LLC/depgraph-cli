@@ -31,6 +31,7 @@ use crate::agent_config::{
 };
 
 const OFFICIAL_REPOSITORY: &str = "TamaT-LLC/depgraph-cli";
+const MAX_GITHUB_API_TOKEN_BYTES: usize = 512;
 const MAX_GITHUB_RELEASE_API_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RELEASE_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_RELEASE_ARCHIVE_ENTRIES: usize = 250_000;
@@ -925,6 +926,7 @@ struct CurlClient {
     search_path: OsString,
     windows_system_root: Option<OsString>,
     windows_directory: Option<OsString>,
+    github_token: Option<String>,
 }
 
 impl CurlClient {
@@ -939,6 +941,7 @@ impl CurlClient {
             search_path,
             windows_system_root: std::env::var_os("SystemRoot"),
             windows_directory: std::env::var_os("WINDIR"),
+            github_token: discover_github_api_token(),
         })
     }
 
@@ -978,8 +981,40 @@ impl CurlClient {
     }
 
     fn get_bytes(&self, url: &str, maximum_bytes: u64) -> Result<Vec<u8>> {
+        let token = self
+            .github_token
+            .as_deref()
+            .filter(|_| is_official_github_release_api_url(url));
+        if let Some(token) = token {
+            match self.get_bytes_once(url, maximum_bytes, Some(token)) {
+                Ok(bytes) => return Ok(bytes),
+                Err(authenticated_error) => {
+                    if !should_retry_unauthenticated(&authenticated_error.to_string()) {
+                        return Err(authenticated_error);
+                    }
+                    // Fall back to an unauthenticated request in case the caller's
+                    // shell carries an expired or repository-scoped GitHub token.
+                }
+            }
+        }
+        self.get_bytes_once(url, maximum_bytes, None)
+    }
+
+    fn get_bytes_once(
+        &self,
+        url: &str,
+        maximum_bytes: u64,
+        github_token: Option<&str>,
+    ) -> Result<Vec<u8>> {
         let mut command = self.command();
         Self::common_arguments(&mut command, maximum_bytes);
+        let config_stdin = match github_token {
+            Some(token) => {
+                command.args(["--config", "-"]);
+                Some(github_auth_curl_config(token)?)
+            }
+            None => None,
+        };
         command.args([
             "--silent",
             "--header",
@@ -990,11 +1025,37 @@ impl CurlClient {
             "depgraph-mcp-setup",
             url,
         ]);
-        let output = command
-            .output()
+        command
+            .stdin(if config_stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
             .context("MCP setup could not query the official GitHub release API with curl")?;
+        if let Some(config) = config_stdin {
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("MCP setup curl stdin pipe was unavailable")?;
+            if let Err(error) = stdin.write_all(config.as_bytes())
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("MCP setup could not pass auth configuration to curl");
+            }
+            drop(stdin);
+        }
+        let output = child
+            .wait_with_output()
+            .context("MCP setup could not wait for curl GitHub release API response")?;
         if !output.status.success() {
-            let stderr = bounded_stderr(&output.stderr);
+            let stderr = redacted_bounded_stderr(&output.stderr, github_token);
             bail!("official GitHub release API request failed: {stderr}");
         }
         if output.stdout.is_empty()
@@ -1031,6 +1092,71 @@ impl CurlClient {
         }
         Ok(())
     }
+}
+
+fn is_valid_github_api_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_GITHUB_API_TOKEN_BYTES
+        && token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
+        })
+}
+
+fn select_github_api_token(
+    gh_token: Option<&OsStr>,
+    github_token: Option<&OsStr>,
+) -> Option<String> {
+    for raw in [gh_token, github_token].into_iter().flatten() {
+        let text = raw.to_str()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return is_valid_github_api_token(trimmed).then(|| trimmed.to_owned());
+    }
+    None
+}
+
+fn discover_github_api_token() -> Option<String> {
+    let gh_token = std::env::var_os("GH_TOKEN");
+    let github_token = std::env::var_os("GITHUB_TOKEN");
+    select_github_api_token(gh_token.as_deref(), github_token.as_deref())
+}
+
+fn is_official_github_release_api_url(url: &str) -> bool {
+    let prefix = format!("https://api.github.com/repos/{OFFICIAL_REPOSITORY}/releases/tags/");
+    let Some(tag_segment) = url.strip_prefix(&prefix) else {
+        return false;
+    };
+    !tag_segment.is_empty()
+        && !tag_segment.contains(['/', '?', '#', '@', '\\', '\r', '\n', '\0'])
+        && tag_segment != "."
+        && tag_segment != ".."
+}
+
+fn github_auth_curl_config(token: &str) -> Result<String> {
+    if !is_valid_github_api_token(token) {
+        security_bail("GitHub API token contains disallowed characters")?;
+    }
+    Ok(format!("header = \"Authorization: Bearer {token}\"\n"))
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "[REDACTED]"),
+        _ => text.to_owned(),
+    }
+}
+
+fn redacted_bounded_stderr(bytes: &[u8], secret: Option<&str>) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let redacted = redact_secret(&raw, secret);
+    bounded_stderr(redacted.as_bytes())
+}
+
+fn should_retry_unauthenticated(message: &str) -> bool {
+    message.contains("returned error: 401") || message.contains("returned error: 403")
 }
 
 /// A curl progress bar redraws with carriage returns, which floods logs and
@@ -4126,5 +4252,219 @@ mod tests {
     fn download_progress_uses_a_progress_bar_only_on_a_terminal() {
         assert_eq!(download_progress_arguments(true), ["--progress-bar"]);
         assert_eq!(download_progress_arguments(false), ["--silent"]);
+    }
+
+    #[test]
+    fn github_api_token_selection_prefers_gh_token_and_validates_syntax() {
+        assert_eq!(
+            select_github_api_token(
+                Some(OsStr::new("ghs_primary_123")),
+                Some(OsStr::new("ghp_fallback"))
+            ),
+            Some("ghs_primary_123".to_owned())
+        );
+        assert_eq!(
+            select_github_api_token(
+                Some(OsStr::new("   ")),
+                Some(OsStr::new("github_pat_abc-123.XYZ"))
+            ),
+            Some("github_pat_abc-123.XYZ".to_owned())
+        );
+        assert_eq!(
+            select_github_api_token(None, Some(OsStr::new("ghp_fallback"))),
+            Some("ghp_fallback".to_owned())
+        );
+        assert_eq!(select_github_api_token(None, None), None);
+        assert_eq!(
+            select_github_api_token(
+                Some(OsStr::new("bad\"quote")),
+                Some(OsStr::new("ghp_fallback"))
+            ),
+            None
+        );
+        assert_eq!(
+            select_github_api_token(Some(OsStr::new("bad\nurl = https://evil.test")), None),
+            None
+        );
+        assert_eq!(
+            select_github_api_token(Some(OsStr::new("token with space")), None),
+            None
+        );
+        let oversized = "a".repeat(MAX_GITHUB_API_TOKEN_BYTES + 1);
+        assert_eq!(
+            select_github_api_token(Some(OsStr::new(&oversized)), None),
+            None
+        );
+        let exact_limit = "a".repeat(MAX_GITHUB_API_TOKEN_BYTES);
+        assert_eq!(
+            select_github_api_token(Some(OsStr::new(&exact_limit)), None),
+            Some(exact_limit)
+        );
+    }
+
+    #[test]
+    fn official_github_release_api_url_guard_accepts_only_canonical_tag_urls() {
+        assert!(is_official_github_release_api_url(
+            "https://api.github.com/repos/TamaT-LLC/depgraph-cli/releases/tags/v0.7.7"
+        ));
+        for rejected in [
+            "https://api.github.com/repos/TamaT-LLC/depgraph-cli/releases/tags/",
+            "https://api.github.com/repos/TamaT-LLC/depgraph-cli/releases/tags/..",
+            "https://api.github.com/repos/TamaT-LLC/depgraph-cli/releases/tags/v0.7.7/extra",
+            "https://api.github.com/repos/TamaT-LLC/depgraph-cli/releases/tags/v0.7.7?foo=1",
+            "https://api.github.com/repos/other/repo/releases/tags/v0.7.7",
+            "https://github.com/TamaT-LLC/depgraph-cli/releases/download/v0.7.7/asset.tar.gz",
+            "http://api.github.com/repos/TamaT-LLC/depgraph-cli/releases/tags/v0.7.7",
+        ] {
+            assert!(
+                !is_official_github_release_api_url(rejected),
+                "unexpectedly accepted {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_auth_curl_config_formats_bearer_header_and_rejects_injection() {
+        assert_eq!(
+            github_auth_curl_config("ghs_exampleToken_123").unwrap(),
+            "header = \"Authorization: Bearer ghs_exampleToken_123\"\n"
+        );
+        assert!(github_auth_curl_config("bad\"token").is_err());
+        assert!(github_auth_curl_config("bad\ntoken").is_err());
+        assert_eq!(
+            redacted_bounded_stderr(
+                b"failed with ghs_secret123 in stderr",
+                Some("ghs_secret123")
+            ),
+            "failed with [REDACTED] in stderr"
+        );
+        assert!(should_retry_unauthenticated(
+            "official GitHub release API request failed: curl: (56) The requested URL returned error: 401"
+        ));
+        assert!(should_retry_unauthenticated(
+            "official GitHub release API request failed: curl: (22) The requested URL returned error: 403"
+        ));
+        assert!(!should_retry_unauthenticated(
+            "official GitHub release API request failed: curl: (22) The requested URL returned error: 404"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_get_bytes_passes_github_token_only_via_stdin_config_and_falls_back_on_auth_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let argv_log = temp.path().join("argv.log");
+        let stdin_log = temp.path().join("stdin.log");
+        let count_file = temp.path().join("count.txt");
+        let fake_curl = temp.path().join("fake-curl");
+
+        let script = format!(
+            "#!/bin/sh\n\
+             count=0\n\
+             if [ -f '{count}' ]; then count=$(cat '{count}'); fi\n\
+             count=$((count + 1))\n\
+             printf '%s' \"$count\" > '{count}'\n\
+             printf 'CALL %s:%s\\n' \"$count\" \"$*\" >> '{argv}'\n\
+             stdin_data=$(cat)\n\
+             printf 'CALL %s:%s\\n' \"$count\" \"$stdin_data\" >> '{stdin}'\n\
+             if [ \"$count\" -eq 1 ]; then\n\
+               printf '{{\"tag_name\":\"v0.7.7\"}}'\n\
+               exit 0\n\
+             elif [ \"$count\" -eq 2 ]; then\n\
+               printf 'curl: (56) The requested URL returned error: 401\\n' >&2\n\
+               exit 56\n\
+             elif [ \"$count\" -eq 3 ]; then\n\
+               printf '{{\"tag_name\":\"v0.7.7\",\"fallback\":true}}'\n\
+               exit 0\n\
+             elif [ \"$count\" -eq 4 ]; then\n\
+               printf '{{\"other_host\":true}}'\n\
+               exit 0\n\
+             else\n\
+               printf 'curl: (22) The requested URL returned error: 500 ghs_super_secret_token\\n' >&2\n\
+               exit 22\n\
+             fi\n",
+            count = count_file.display(),
+            argv = argv_log.display(),
+            stdin = stdin_log.display(),
+        );
+        fs::write(&fake_curl, script).unwrap();
+        fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = CurlClient {
+            executable: fake_curl,
+            search_path: OsString::from("/usr/bin:/bin"),
+            windows_system_root: None,
+            windows_directory: None,
+            github_token: Some("ghs_super_secret_token".to_owned()),
+        };
+
+        let official_url =
+            "https://api.github.com/repos/TamaT-LLC/depgraph-cli/releases/tags/v0.7.7";
+
+        // Call 1: authenticated success on official API URL.
+        let body = client.get_bytes(official_url, 1024).unwrap();
+        assert_eq!(body, br#"{"tag_name":"v0.7.7"}"#);
+
+        // Call 2 -> 401 -> automatic unauthenticated fallback (Call 3).
+        let fallback_body = client.get_bytes(official_url, 1024).unwrap();
+        assert_eq!(fallback_body, br#"{"tag_name":"v0.7.7","fallback":true}"#);
+
+        // Call 4: non-official URL must never receive the GitHub token.
+        let non_official_body = client
+            .get_bytes(
+                "https://api.github.com/repos/other/repo/releases/tags/v0.7.7",
+                1024,
+            )
+            .unwrap();
+        assert_eq!(non_official_body, br#"{"other_host":true}"#);
+
+        // Call 5: non-auth error (500) does not retry and redacts the token from stderr.
+        let error = client.get_bytes(official_url, 1024).unwrap_err();
+        let error_text = error.to_string();
+        assert!(
+            error_text.contains("returned error: 500 [REDACTED]"),
+            "unexpected error text: {error_text}"
+        );
+        assert!(
+            !error_text.contains("ghs_super_secret_token"),
+            "token leaked in error text: {error_text}"
+        );
+
+        let recorded_argv = fs::read_to_string(&argv_log).unwrap();
+        assert!(
+            !recorded_argv.contains("ghs_super_secret_token"),
+            "token must never appear in curl argv: {recorded_argv}"
+        );
+        let argv_lines: Vec<&str> = recorded_argv.lines().collect();
+        assert_eq!(argv_lines.len(), 5, "expected 5 curl calls: {argv_lines:?}");
+        assert!(argv_lines[0].contains("--config -"));
+        assert!(argv_lines[1].contains("--config -"));
+        assert!(!argv_lines[2].contains("--config -"));
+        assert!(!argv_lines[3].contains("--config -"));
+        assert!(argv_lines[4].contains("--config -"));
+
+        let recorded_stdin = fs::read_to_string(&stdin_log).unwrap();
+        let stdin_lines: Vec<&str> = recorded_stdin.lines().collect();
+        assert_eq!(
+            stdin_lines.len(),
+            5,
+            "expected 5 stdin records: {stdin_lines:?}"
+        );
+        assert_eq!(
+            stdin_lines[0],
+            "CALL 1:header = \"Authorization: Bearer ghs_super_secret_token\""
+        );
+        assert_eq!(
+            stdin_lines[1],
+            "CALL 2:header = \"Authorization: Bearer ghs_super_secret_token\""
+        );
+        assert_eq!(stdin_lines[2], "CALL 3:");
+        assert_eq!(stdin_lines[3], "CALL 4:");
+        assert_eq!(
+            stdin_lines[4],
+            "CALL 5:header = \"Authorization: Bearer ghs_super_secret_token\""
+        );
     }
 }
