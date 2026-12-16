@@ -2606,9 +2606,10 @@ fn add_static_source_imports(
                                 .into_iter()
                                 .flatten()
                                 .find(|reference| {
-                                    // A runtime module import is not a package
-                                    // declaration, so its subpaths stay unknown.
-                                    !web_imports::runtime_provided_module(&reference.specifier)
+                                    // npm names cannot contain `:`, so a scheme
+                                    // specifier such as a runtime module's
+                                    // subpath never matches a declaration.
+                                    !package.contains(':')
                                         && (reference.specifier == package
                                             || reference.specifier == types)
                                 });

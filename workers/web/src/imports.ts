@@ -2776,8 +2776,10 @@ export class ModuleResolver {
 
   #recordDeclarationIssue(sourceFile: string, specifier: string): void {
     const relative = normalizeRelative(path.relative(this.#root, sourceFile));
-    if (this.#declarationIssues.size >= 128) return;
-    this.#declarationIssues.set(JSON.stringify([relative, specifier]), { path: relative, reason: "external_declaration_missing_or_ambiguous", specifier });
+    if (this.#declarationIssues.size > MAX_EXTERNAL_DECLARATION_ISSUES) return;
+    const recorded = specifier.slice(0, MAX_ISSUE_SPECIFIER_LENGTH).toWellFormed();
+    // One issue per file; its specifier is the last one recorded.
+    this.#declarationIssues.set(relative, { path: relative, reason: "external_declaration_missing_or_ambiguous", specifier: recorded });
   }
 
   externalDeclarationIssues(): readonly ResolverIssue[] {
@@ -3141,27 +3143,17 @@ export class ModuleResolver {
           reason: "unknown_node_builtin",
         };
       }
-      const locator = specifier.startsWith("node:") ? specifier : `node:${specifier}`;
-      return {
-        status: "external",
-        precision: "exact",
-        targets: [{ kind: "external_package", name: locator, version: "builtin", locator }],
-        reason: null,
-      };
+      return builtinResolution(specifier.startsWith("node:") ? specifier : `node:${specifier}`);
     }
     const aliases = skipAliases ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
     const aliasMissed = aliases !== null && aliases.length === 0;
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
-    if (isRuntimeProvidedModule(specifier) && (aliases === null || (
-      !useTypesCondition && aliases.length > 0 && aliases.every((file) => /\.d\.[cm]?ts$/u.test(file))
-    ))) {
-      return {
-        status: "external",
-        precision: "exact",
-        targets: [{ kind: "external_package", name: specifier, version: "builtin", locator: specifier }],
-        reason: null,
-      };
+    // A pattern that finds no file falls back to the runtime, as TypeScript
+    // falls back to ordinary resolution.
+    if (isRuntimeProvidedModule(specifier) && (aliases === null || aliasMissed
+      || (!useTypesCondition && aliases.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
+      return builtinResolution(specifier);
     }
     if (aliases !== null && aliases.length > 0) {
       return {
@@ -3275,6 +3267,23 @@ export class ModuleResolver {
     };
   }
 }
+
+/** A module the host runtime or Node.js supplies; the scanner keys it by locator. */
+function builtinResolution(locator: string): Resolution {
+  return { status: "external", precision: "exact", targets: [{ kind: "external_package", name: locator, version: "builtin", locator }], reason: null };
+}
+
+/**
+ * Issues reported per list. A list records one more so a dropped issue is
+ * reported as truncation.
+ */
+export const MAX_EXTERNAL_DECLARATION_ISSUES = 128;
+
+/**
+ * Issue specifiers are cut to this length to keep diagnostic lines bounded;
+ * a surrogate pair split by the cut becomes U+FFFD.
+ */
+export const MAX_ISSUE_SPECIFIER_LENGTH = 512;
 
 /**
  * Modules a host runtime supplies, recognised by exact specifier only. A

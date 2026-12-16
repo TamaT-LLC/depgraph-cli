@@ -22,6 +22,13 @@ fn executable<'a>(plan: &'a AnalysisPlan, root: &str) -> &'a AnalysisUnit {
         .unwrap()
 }
 
+fn references<'a>(unit: &'a AnalysisUnit, specifier: &str) -> Vec<&'a AnalysisDependencyReference> {
+    unit.dependency_references
+        .iter()
+        .filter(|reference| reference.specifier == specifier)
+        .collect()
+}
+
 #[test]
 fn go_source_imports_use_the_longest_module_namespace_and_own_checkout() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -333,13 +340,7 @@ fn cloudflare_workers_runtime_module_is_external_only_for_the_exact_specifier() 
     )?;
     let plan = plan(temp.path())?;
     let unit = executable(&plan, ".");
-    let by_specifier = |specifier: &str| {
-        unit.dependency_references
-            .iter()
-            .filter(|reference| reference.specifier == specifier)
-            .collect::<Vec<_>>()
-    };
-    let runtime = by_specifier("cloudflare:workers");
+    let runtime = references(unit, "cloudflare:workers");
     // One reference per importing file: the value and type-only imports of
     // src/index.ts share a specifier, and src/util.ts adds the second.
     assert_eq!(runtime.len(), 2, "{:?}", unit.dependency_references);
@@ -360,7 +361,7 @@ fn cloudflare_workers_runtime_module_is_external_only_for_the_exact_specifier() 
         "cloudflare:workers/internal",
         "Cloudflare:workers",
     ] {
-        let references = by_specifier(specifier);
+        let references = references(unit, specifier);
         assert_eq!(references.len(), 1, "{specifier}");
         assert_eq!(
             references[0].resolution,
@@ -397,11 +398,7 @@ fn cloudflare_workers_path_alias_keeps_its_declaration_resolution() -> Result<()
     )?;
     let plan = plan(temp.path())?;
     let unit = executable(&plan, ".");
-    let references = unit
-        .dependency_references
-        .iter()
-        .filter(|reference| reference.specifier == "cloudflare:workers")
-        .collect::<Vec<_>>();
+    let references = references(unit, "cloudflare:workers");
     assert_eq!(references.len(), 1, "{:?}", unit.dependency_references);
     assert_eq!(
         references[0].resolution,
@@ -413,5 +410,53 @@ fn cloudflare_workers_path_alias_keeps_its_declaration_resolution() -> Result<()
     );
     assert_eq!(references[0].evidence_path.as_deref(), Some("src/index.ts"));
     assert!(!unit.unknown_dependencies);
+    Ok(())
+}
+
+#[test]
+fn cloudflare_workers_falls_back_to_the_runtime_only_when_an_alias_names_no_file() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"worker","version":"1.0.0","private":true}"#,
+    )?;
+    write(
+        temp.path(),
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"*":["./src/*"]}}}"#,
+    )?;
+    write(
+        temp.path(),
+        "src/index.ts",
+        "import { WorkerEntrypoint } from \"cloudflare:workers\";\nimport { helper } from \"cloudflare:worker\";\n",
+    )?;
+    let plan = plan(temp.path())?;
+    let unit = executable(&plan, ".");
+    let resolution = |specifier: &str| {
+        let references = references(unit, specifier);
+        assert_eq!(references.len(), 1, "{specifier}: {references:?}");
+        references[0].resolution
+    };
+    assert_eq!(
+        resolution("cloudflare:workers"),
+        AnalysisDependencyResolution::External
+    );
+    assert_eq!(
+        resolution("cloudflare:worker"),
+        AnalysisDependencyResolution::Unknown
+    );
+    // Two equally specific patterns are ambiguous, not a miss.
+    write(
+        temp.path(),
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"cl*":["./a/*"],"cl*s":["./b/*"]}}}"#,
+    )?;
+    let plan = self::plan(temp.path())?;
+    let unit = executable(&plan, ".");
+    assert_eq!(
+        references(unit, "cloudflare:workers")[0].resolution,
+        AnalysisDependencyResolution::Unknown
+    );
     Ok(())
 }

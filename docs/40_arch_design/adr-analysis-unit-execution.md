@@ -136,6 +136,7 @@ Validated streams are disposable sidecars beside the Store:
 Keys bind the request, inputs, worker artifact and arguments, runtime/toolchain, configuration, profiles, and checkout root.
 V2 keys include the logical dependency closure and auxiliary inputs, including assembly and embedded assets.
 Unrelated units can retain syntax and eligible typed/semantic checkpoints across scans.
+An incomplete Web semantic stream is eligible only when every incompleteness reason derives from the key's inputs; its replay keeps the incomplete coverage and never counts as semantic-complete (see [Analysis checkpoints](../reference/analysis-checkpoints.md)).
 Unknown dependencies conservatively include the adapter's input set.
 Go typed and semantic reuse also require a scoped dependency witness for repository-local replacements, workspace members, or inventory-covered vendored files.
 A checksum entry alone does not certify the bytes in an external module cache, so unproved remote dependencies disable typed/semantic reuse while retaining syntax checkpoints.

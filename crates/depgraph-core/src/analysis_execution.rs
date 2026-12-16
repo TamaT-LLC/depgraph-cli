@@ -687,13 +687,6 @@ where
     loop {
         while let Some((unit_id, output, reused, staged)) = ready.remove(&next_ingest) {
             progress.units[next_ingest].protocol_events = output.events.len() as u64;
-            let diagnosis = progress.units[next_ingest]
-                .diagnosis
-                .get_or_insert_with(AnalysisUnitDiagnosis::default);
-            if let Some((facts, examples)) = diagnose_worker_events(&output.events) {
-                diagnosis.worker = Some(facts);
-                diagnosis.examples = examples;
-            }
             progress.units[next_ingest].loader =
                 loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>());
             if let Some(bytes) = output.peak_memory_bytes {
@@ -708,30 +701,27 @@ where
                 .map(|time| elapsed_millis(clock, time))
                 .unwrap_or(0);
             let complete = consume(store, &unit_id, output)?;
-            let staged_present = staged.is_some();
-            let mut not_stored = None;
-            if complete
-                && !cancellation.is_cancelled()
-                && let (Some(checkpoints), Some(staged)) = (&checkpoints, staged)
-            {
-                match checkpoints.commit_without_prune(staged) {
-                    Ok(()) => prune_guard.dirty = true,
-                    Err(error) => {
-                        tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
-                        not_stored = Some("not-stored:commit-failed");
-                    }
-                }
-            } else if staged_present {
-                not_stored = Some(if complete {
-                    "not-stored:cancelled"
+            // A replayed or staged stream the Store rejects is neither reused
+            // nor stored.
+            let not_stored = if !complete {
+                (reused || staged.is_some()).then_some("ingestion-failed")
+            } else if let (Some(checkpoints), Some(staged)) = (&checkpoints, staged) {
+                if cancellation.is_cancelled() {
+                    Some("cancelled")
+                } else if let Err(error) = checkpoints.commit_without_prune(staged) {
+                    tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
+                    Some("commit-failed")
                 } else {
-                    "not-stored:ingestion-failed"
-                });
-            }
+                    prune_guard.dirty = true;
+                    None
+                }
+            } else {
+                None
+            };
             if let (Some(reason), Some(diagnosis)) =
                 (not_stored, progress.units[next_ingest].diagnosis.as_mut())
             {
-                diagnosis.checkpoint = reason.into();
+                diagnosis.checkpoint = format!("not-stored:{reason}");
             }
             if !complete && progress.units[next_ingest].failure_reason.is_none() {
                 progress.units[next_ingest].failure_reason = Some("ingestion-failed".to_owned());
@@ -785,15 +775,14 @@ where
                     )
                     .ok()?;
                     validate_unit_output(&item, &output).ok()?;
-                    let reusability = output_checkpoint_reusability(item.request.as_ref(), &output);
-                    reusability.reusable().then_some((output, reusability))
+                    let (reusability, diagnosis) = assess_output(item.request.as_ref(), &output);
+                    reusability
+                        .reusable()
+                        .then_some((output, reusability, diagnosis))
                 });
-                if let Some((output, reusability)) = cached {
-                    set_checkpoint_disposition(
-                        &mut progress,
-                        index,
-                        checkpoint_disposition(true, &reusability),
-                    );
+                if let Some((output, reusability, mut diagnosis)) = cached {
+                    diagnosis.checkpoint = checkpoint_disposition(true, &reusability);
+                    progress.units[index].diagnosis = Some(diagnosis);
                     ready.insert(index, (item.unit_id, output, true, None));
                     continue;
                 }
@@ -940,14 +929,17 @@ where
                     security_violation: false,
                     peak_memory_bytes: None,
                 };
-                set_checkpoint_disposition(&mut progress, index, "not-stored:worker-failed".into());
+                progress.units[index].diagnosis = Some(AnalysisUnitDiagnosis {
+                    checkpoint: "not-stored:worker-failed".into(),
+                    ..AnalysisUnitDiagnosis::default()
+                });
                 ready.insert(index, (unit_id, output, false, None));
                 continue;
             }
         };
         // A partial checkpoint is the same verbatim stream as a complete one:
         // replay re-emits its diagnostics and incomplete coverage unchanged.
-        let reusability = output_checkpoint_reusability(item.request.as_ref(), &output);
+        let (reusability, mut diagnosis) = assess_output(item.request.as_ref(), &output);
         let (staged, disposition) = match stage_unit_checkpoint(
             checkpoints.as_ref(),
             &item,
@@ -959,7 +951,8 @@ where
             Ok(staged) => (Some(staged), checkpoint_disposition(false, &reusability)),
             Err(disposition) => (None, disposition),
         };
-        set_checkpoint_disposition(&mut progress, index, disposition);
+        diagnosis.checkpoint = disposition;
+        progress.units[index].diagnosis = Some(diagnosis);
         ready.insert(index, (item.unit_id, output, false, staged));
     }
     for (index, _) in pending {
@@ -1018,17 +1011,6 @@ fn stage_prerequisites(work: &[AnalysisWorkItem]) -> Result<Vec<Option<usize>>> 
         .collect()
 }
 
-fn set_checkpoint_disposition(
-    progress: &mut AnalysisExecutionProgress,
-    index: usize,
-    disposition: String,
-) {
-    progress.units[index].diagnosis = Some(AnalysisUnitDiagnosis {
-        checkpoint: disposition,
-        ..AnalysisUnitDiagnosis::default()
-    });
-}
-
 /// Serialize a unit's stream without publishing it, or say why it is not
 /// stored. A protocol-valid stream can still be rejected by the Store's
 /// cross-unit integrity and coverage checks, so it is committed only after
@@ -1049,8 +1031,8 @@ fn stage_unit_checkpoint(
     };
     let not_stored = if output.error.is_some() {
         "worker-failed"
-    } else if !reusability.reusable() {
-        return Err(checkpoint_disposition(false, reusability));
+    } else if let CheckpointReusability::Rejected(reason) = reusability {
+        reason
     } else if cancelled {
         "cancelled"
     } else if !package_semantic_checkpoint_bound(item) {
@@ -1070,12 +1052,12 @@ fn stage_unit_checkpoint(
     Err(format!("not-stored:{not_stored}"))
 }
 
-/// Checkpoint eligibility of a worker output. It parses only profile
-/// declarations, completions and diagnostics.
-fn output_checkpoint_reusability(
+/// Checkpoint eligibility and diagnosis of a worker output. It parses only
+/// profile declarations, completions and diagnostics, once for both.
+fn assess_output(
     request: Option<&Value>,
     output: &WorkerOutput,
-) -> CheckpointReusability {
+) -> (CheckpointReusability, AnalysisUnitDiagnosis) {
     let events = output
         .events
         .select(|name| {
@@ -1085,7 +1067,10 @@ fn output_checkpoint_reusability(
             )
         })
         .collect::<Vec<_>>();
-    checkpoint_reusability(request, &events)
+    let reusability = checkpoint_reusability(request, &events);
+    let diagnosis =
+        diagnose_worker_events(&events, &output.events, stream_semantic_complete(&events));
+    (reusability, diagnosis)
 }
 
 /// A complete stage is always reusable.  An incomplete Web semantic stage is
@@ -1100,7 +1085,6 @@ fn checkpoint_reusability(request: Option<&Value>, events: &[Value]) -> Checkpoi
             Ok(()) => CheckpointReusability::Partial,
             Err(reason) => CheckpointReusability::Rejected(reason),
         },
-        Some("typed") => CheckpointReusability::Rejected("typed-stage-incomplete".into()),
         _ => CheckpointReusability::Rejected("stage-incomplete".into()),
     }
 }
@@ -1141,9 +1125,12 @@ fn semantic_checkpoint_complete(request: Option<&Value>, events: &[Value]) -> bo
                 .iter()
                 .any(|event| event["event"] == "scan_completed" && complete(event));
     }
-    if stage != Some("semantic") {
-        return true;
-    }
+    stage != Some("semantic") || stream_semantic_complete(events)
+}
+
+/// Whether every profile completion and the scan completion claim
+/// `semantic-complete`.
+fn stream_semantic_complete(events: &[Value]) -> bool {
     let complete = |event: &Value| {
         event["coverage"]["completeness"]
             .as_array()
@@ -1671,6 +1658,30 @@ for (const event of [
     }
 
     #[test]
+    fn diagnosis_reports_the_streams_semantic_completeness_without_a_unit_request() {
+        let events = vec![
+            json!({"event":"profile_completed","coverage":{"completeness":["syntax-complete","semantic-complete"]}}),
+            json!({"event":"scan_completed","coverage":{"completeness":["syntax-complete","semantic-complete"]}}),
+        ];
+        let output = WorkerOutput {
+            adapter: AdapterKind::Rust,
+            events: events.into(),
+            stderr: String::new(),
+            stderr_truncated: false,
+            error: None,
+            failure_kind: None,
+            security_violation: false,
+            peak_memory_bytes: None,
+        };
+        let (reusability, diagnosis) = assess_output(None, &output);
+        assert_eq!(reusability, CheckpointReusability::Complete);
+        let Some(facts) = diagnosis.worker else {
+            panic!("a non-empty stream must produce worker facts");
+        };
+        assert!(facts.semantic_complete);
+    }
+
+    #[test]
     fn typed_checkpoint_requires_a_completed_typed_graph_without_claiming_ssa() {
         let request = json!({"stage":"typed"});
         let events = vec![
@@ -1861,6 +1872,26 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
         assert_eq!(
             std::fs::read_to_string(&executions)?,
             "syntax\ntyped\nsemantic\nsemantic\n"
+        );
+        // A replayed stream the Store rejects is reported as not reused.
+        drop(store);
+        let mut store = Store::open(&store_path)?;
+        let rejecting = |store: &mut Store, id: &str, output: WorkerOutput| {
+            if id == "unit:syntax" {
+                return Ok(false);
+            }
+            consume(store, id, output)
+        };
+        let rejected =
+            execute_analysis_units(&mut store, &context, work(), rejecting, |_, _| true).await?;
+        let syntax = &rejected.units[0];
+        assert_eq!((syntax.status.as_str(), syntax.reused), ("failed", false));
+        assert_eq!(
+            syntax
+                .diagnosis
+                .as_ref()
+                .map(|diagnosis| diagnosis.checkpoint.as_str()),
+            Some("not-stored:ingestion-failed")
         );
         Ok(())
     }

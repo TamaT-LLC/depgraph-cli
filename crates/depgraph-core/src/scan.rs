@@ -31,7 +31,7 @@ use crate::{
     analysis_schedule::{prepare_analysis_schedule, validate_work_inputs},
     analysis_split::{
         AnalysisLoaderKind, AnalysisResplitOutcome, AnalysisResplitTrigger, AnalysisSplitPlan,
-        resplit_execution_unit,
+        AnalysisStage, resplit_execution_unit,
     },
     cache::{
         CacheRejection, ScanCachePlan, ScanCachePreparation, ToolFingerprintMemo, ToolOutputCheck,
@@ -1472,7 +1472,12 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         restore_deferred_analysis_failures(execution, &deferred_failures, |unit_id, output| {
             consume(store, unit_id, output)
         })?;
-    attach_plan_unknown_references(&mut analysis, &ledger_records, analysis_plan.as_ref());
+    attach_plan_unknown_references(
+        &mut analysis,
+        &ledger_records,
+        &superseded_indices,
+        analysis_plan.as_ref(),
+    );
     failures.extend(
         unit_failures
             .into_inner()
@@ -3591,14 +3596,30 @@ fn retained_typed_reference_fingerprints(
 fn attach_plan_unknown_references(
     analysis: &mut AnalysisExecutionProgress,
     ledger_records: &[AnalysisUnitLedgerRecord],
+    superseded: &BTreeSet<usize>,
     plan: Option<&AnalysisPlan>,
 ) {
     let Some(plan) = plan else {
         return;
     };
-    for (record, progress) in ledger_records.iter().zip(analysis.units.iter_mut()) {
-        if let Some(unit) = plan.unit(&record.unit_id) {
-            progress
+    // The references belong to the logical unit, so only the first current
+    // chunk of its last stage reports them.  Re-split replacements are
+    // appended to the ledger, so the stage is ranked rather than ordered.
+    let mut reporter = BTreeMap::<&str, (Option<AnalysisStage>, usize)>::new();
+    for (index, record) in ledger_records.iter().enumerate() {
+        let stage =
+            serde_json::from_value::<AnalysisStage>(Value::from(record.stage.as_str())).ok();
+        if !superseded.contains(&index)
+            && reporter
+                .get(record.unit_id.as_str())
+                .is_none_or(|(current, _)| stage > *current)
+        {
+            reporter.insert(&record.unit_id, (stage, index));
+        }
+    }
+    for (unit_id, (_, index)) in reporter {
+        if let Some(unit) = plan.unit(unit_id) {
+            analysis.units[index]
                 .diagnosis
                 .get_or_insert_with(Default::default)
                 .set_plan_unknown_references(unit);
@@ -3715,6 +3736,63 @@ mod tests {
     use super::*;
     use crate::cache::prepare_scan_cache;
     use depgraph_store::{CACHE_CONTRACT_VERSION, CacheKey};
+
+    #[test]
+    fn staged_and_chunked_units_report_their_plan_unknown_references_once() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        std::fs::write(
+            temp.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0","private":true}"#,
+        )?;
+        std::fs::create_dir(temp.path().join("src"))?;
+        std::fs::write(
+            temp.path().join("src/index.ts"),
+            "import { helper } from \"cloudflare:worker\";\n",
+        )?;
+        let plan = crate::analysis_plan::discover_analysis_plan(
+            temp.path(),
+            &Config::default(),
+            &crate::analysis_plan::AnalysisPlanInput::new(["profile:test"], "chunk-diagnosis"),
+        )?;
+        let unit = plan
+            .units
+            .iter()
+            .find(|unit| unit.unknown_dependencies)
+            .expect("the typo import must be an unknown reference");
+        let mut records = Vec::new();
+        let mut analysis = AnalysisExecutionProgress::default();
+        // A re-split replaces the first syntax record at the end of the ledger.
+        let stages = [
+            ("syntax", 0),
+            ("semantic", 0),
+            ("semantic", 1),
+            ("syntax", 0),
+        ];
+        for (stage, chunk_index) in stages {
+            records.push(serde_json::from_value::<AnalysisUnitLedgerRecord>(json!({
+                "scan_id":"scan","contract_version":"v2","unit_id":unit.id,"adapter":"web",
+                "unit_root":".","stage":stage,"chunk_id":format!("chunk-{chunk_index}"),
+                "chunk_index":chunk_index,"chunk_count":2,"status":"completed","reused":false,
+                "source_paths":[],"context_paths":[],"auxiliary_paths":[],
+                "context_fingerprint":null,"input_fingerprint":null,"dependency_ids":[],
+                "unknown_dependencies":true,"error":null}))?);
+            analysis.units.push(serde_json::from_value(json!({
+                "unit_id":format!("chunk-{chunk_index}"),"adapter":"web",
+                "status":"completed","reused":false}))?);
+        }
+        attach_plan_unknown_references(&mut analysis, &records, &BTreeSet::from([0]), Some(&plan));
+        let counts = analysis
+            .units
+            .iter()
+            .map(|unit| {
+                unit.diagnosis
+                    .as_ref()
+                    .map(|diagnosis| diagnosis.unknown_dependencies)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(counts, [None, Some(1), None, None]);
+        Ok(())
+    }
 
     #[test]
     fn analysis_unit_failure_metadata_is_bounded_and_excludes_worker_stderr() {

@@ -33,12 +33,14 @@ const PARTIAL_REUSABLE_REASONS: [&str; 4] = [
 
 /// The diagnostic emission cap sorts and truncates the program's unique
 /// diagnostics, so it is deterministic and does not prevent partial reuse.
-const DETERMINISTIC_TRUNCATION_CODES: [&str; 1] =
-    ["web.typescript_semantic_scaffold_diagnostics_truncated"];
+const DETERMINISTIC_TRUNCATION_CODE: &str =
+    "web.typescript_semantic_scaffold_diagnostics_truncated";
 
-/// Words that mark a bounded, budgeted, or I/O-dependent outcome.  A partial
-/// result that mentions one is never reused.
-const NON_DETERMINISTIC_MARKERS: [&str; 6] = [
+/// Words that mark a bounded, budgeted, failed or I/O-dependent outcome, such
+/// as `web.file_read_failed`.  A partial result that mentions one is never
+/// reused.
+const NON_DETERMINISTIC_MARKERS: [&str; 7] = [
+    "failed",
     "limit",
     "exceeded",
     "truncated",
@@ -64,14 +66,6 @@ impl CheckpointReusability {
     pub(crate) fn reusable(&self) -> bool {
         !matches!(self, Self::Rejected(_))
     }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-            Self::Rejected(_) => "rejected",
-        }
-    }
 }
 
 /// Decide whether an incomplete Web semantic stream can be kept as a partial
@@ -79,14 +73,12 @@ impl CheckpointReusability {
 /// `profile_declared`, `profile_completed`, `scan_completed` and `diagnostic`
 /// events.
 pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String> {
-    let declared = events
-        .iter()
-        .filter(|event| event["event"] == "profile_declared")
-        .collect::<Vec<_>>();
-    if declared.is_empty() {
+    let named = |name: &'static str| events.iter().filter(move |event| event["event"] == name);
+    let mut declared = named("profile_declared").peekable();
+    if declared.peek().is_none() {
         return Err("partial-requires-profile".into());
     }
-    for event in &declared {
+    for event in declared {
         let profile = &event["profile"];
         let properties = &profile["properties"];
         if profile["language"] != "web" || properties["analysis_unit_contract"] != V2 {
@@ -105,25 +97,10 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
             }
         }
     }
-    let completions = events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event["event"].as_str(),
-                Some("profile_completed" | "scan_completed")
-            )
-        })
-        .collect::<Vec<_>>();
-    if !completions
-        .iter()
-        .any(|event| event["event"] == "profile_completed")
-        || !completions
-            .iter()
-            .any(|event| event["event"] == "scan_completed")
-    {
+    if named("profile_completed").next().is_none() || named("scan_completed").next().is_none() {
         return Err("partial-requires-completion".into());
     }
-    for event in &completions {
+    for event in named("profile_completed").chain(named("scan_completed")) {
         let coverage = &event["coverage"];
         let levels = coverage["completeness"].as_array();
         if !levels.is_some_and(|levels| levels.iter().any(|level| level == "syntax-complete")) {
@@ -132,21 +109,23 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
         if coverage["project_code_executed"] != Value::Bool(false) {
             return Err("semantic-incomplete:project-code-execution-unproven".into());
         }
-        let reasons = coverage["reasons"].as_array().cloned().unwrap_or_default();
+        let reasons = coverage["reasons"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if reasons.is_empty() {
             return Err("semantic-incomplete:reason-missing".into());
         }
-        for reason in &reasons {
+        for reason in reasons {
             let reason = reason.as_str().unwrap_or("non-string-reason");
             if !PARTIAL_REUSABLE_REASONS.contains(&reason) {
                 return Err(format!("semantic-incomplete:{reason}"));
             }
         }
     }
-    for event in events.iter().filter(|event| event["event"] == "diagnostic") {
-        let diagnostic = &event["diagnostic"];
+    for diagnostic in named("diagnostic").map(|event| &event["diagnostic"]) {
         let code = diagnostic["code"].as_str().unwrap_or_default();
-        if DETERMINISTIC_TRUNCATION_CODES.contains(&code) {
+        if code == DETERMINISTIC_TRUNCATION_CODE {
             continue;
         }
         let reason = diagnostic["properties"]["reason"]
@@ -183,8 +162,10 @@ pub struct AnalysisUnitDiagnosisExample {
 pub struct AnalysisUnitWorkerFacts {
     /// Dependency sites the worker reported as unresolved.
     pub unresolved_sites: u64,
-    /// `web.external_declaration_incomplete` records (the worker keeps at
-    /// most 128 per stream).
+    /// `web.external_declaration_incomplete` records that name a module a
+    /// declaration file references but no declaration could be resolved for:
+    /// one per declaration file and reason (each of the worker's two issue
+    /// lists keeps at most 128).
     pub missing_external_declarations: u64,
     /// Emitted TypeScript diagnostics of the isolated program that report a
     /// missing module or type declaration (at most 256 diagnostics are
@@ -194,7 +175,7 @@ pub struct AnalysisUnitWorkerFacts {
     pub typescript_diagnostics: u64,
     /// Completeness reasons of the unit's profile and scan completions.
     pub incomplete_reasons: Vec<String>,
-    /// Whether the stream claimed `semantic-complete`.
+    /// Whether the semantic stage reached `semantic-complete`.
     pub semantic_complete: bool,
 }
 
@@ -208,8 +189,8 @@ pub struct AnalysisUnitDiagnosis {
     /// `stored-partial`, or `not-stored:<reason>`.
     #[serde(default)]
     pub checkpoint: String,
-    /// Absent when no worker stream was produced (for example, a failed or
-    /// cancelled unit).  Nothing is estimated in its place.
+    /// Absent when the worker stream did not complete (for example, a failed
+    /// or cancelled unit).  Nothing is estimated in its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<AnalysisUnitWorkerFacts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -245,9 +226,7 @@ impl AnalysisUnitDiagnosis {
             examples.add("unknown_dependency", Some(specifier), path);
         }
         self.unknown_dependencies = count;
-        self.examples
-            .retain(|example| example.category != "unknown_dependency");
-        self.examples.extend(examples.items);
+        self.examples.extend(examples.0);
         self.examples.sort();
     }
 }
@@ -255,62 +234,51 @@ impl AnalysisUnitDiagnosis {
 pub(crate) fn checkpoint_disposition(reused: bool, reusability: &CheckpointReusability) -> String {
     match (reused, reusability) {
         (_, CheckpointReusability::Rejected(reason)) => format!("not-stored:{reason}"),
-        (true, other) => format!("reused-{}", other.label()),
-        (false, other) => format!("stored-{}", other.label()),
+        (true, CheckpointReusability::Complete) => "reused-complete".into(),
+        (true, CheckpointReusability::Partial) => "reused-partial".into(),
+        (false, CheckpointReusability::Complete) => "stored-complete".into(),
+        (false, CheckpointReusability::Partial) => "stored-partial".into(),
     }
 }
 
-/// Read the diagnosis facts from a worker stream.  Returns `None` for an empty
-/// stream so a failed unit is not shown as a clean one.
+/// Read the diagnosis facts from a worker stream.  `selected` holds the
+/// stream's profile, completion and diagnostic events, already parsed for the
+/// checkpoint decision.  A stream without `scan_completed` (empty, or cut off
+/// by a failure) has no worker facts, so a failed unit is not shown as a
+/// clean one.  The caller sets the checkpoint.
 pub(crate) fn diagnose_worker_events(
+    selected: &[Value],
     events: &WorkerEvents,
-) -> Option<(AnalysisUnitWorkerFacts, Vec<AnalysisUnitDiagnosisExample>)> {
-    if events.is_empty() {
-        return None;
+    semantic_complete: bool,
+) -> AnalysisUnitDiagnosis {
+    if !selected
+        .iter()
+        .any(|event| event["event"] == "scan_completed")
+    {
+        return AnalysisUnitDiagnosis::default();
     }
-    let mut facts = AnalysisUnitWorkerFacts::default();
+    let mut facts = AnalysisUnitWorkerFacts {
+        semantic_complete,
+        ..AnalysisUnitWorkerFacts::default()
+    };
     let mut reasons = BTreeSet::new();
-    let mut scaffold_missing = 0_u64;
-    let mut completed = 0_usize;
-    let mut semantic = 0_usize;
     let mut examples = ExampleSet::default();
-    let mut declared_diagnostics = 0_u64;
-    for event in events.select(|name| {
-        matches!(
-            name,
-            "profile_declared" | "profile_completed" | "scan_completed" | "diagnostic"
-        )
-    }) {
+    for event in selected {
+        let coverage = &event["coverage"];
         match event["event"].as_str() {
             Some("profile_declared") => {
                 let value = event["profile"]["properties"]["typescript_semantic_diagnostics"]
                     .as_str()
                     .and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or(0);
-                declared_diagnostics = declared_diagnostics.max(value);
+                facts.typescript_diagnostics = facts.typescript_diagnostics.max(value);
             }
-            Some("profile_completed") => {
-                completed += 1;
-                let coverage = &event["coverage"];
-                facts.unresolved_sites += coverage["unresolved"].as_u64().unwrap_or(0);
-                if coverage["completeness"]
-                    .as_array()
-                    .is_some_and(|levels| levels.iter().any(|level| level == "semantic-complete"))
-                {
-                    semantic += 1;
+            Some(name @ ("profile_completed" | "scan_completed")) => {
+                if name == "profile_completed" {
+                    facts.unresolved_sites += coverage["unresolved"].as_u64().unwrap_or(0);
                 }
                 reasons.extend(
                     coverage["reasons"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned),
-                );
-            }
-            Some("scan_completed") => {
-                reasons.extend(
-                    event["coverage"]["reasons"]
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -322,17 +290,21 @@ pub(crate) fn diagnose_worker_events(
                 let diagnostic = &event["diagnostic"];
                 let properties = &diagnostic["properties"];
                 match diagnostic["code"].as_str() {
+                    // Limit, unreadable-file and truncation records name no
+                    // module, so they are not missing declarations.
                     Some("web.external_declaration_incomplete") => {
-                        facts.missing_external_declarations += 1;
-                        examples.add(
-                            "missing_external_declaration",
-                            properties["module_specifier"].as_str(),
-                            properties["declaration_path"].as_str(),
-                        );
+                        if let Some(specifier) = properties["module_specifier"].as_str() {
+                            facts.missing_external_declarations += 1;
+                            examples.add(
+                                "missing_external_declaration",
+                                Some(specifier),
+                                properties["declaration_path"].as_str(),
+                            );
+                        }
                     }
                     Some("web.typescript_semantic_scaffold_diagnostic") => {
                         if let Some(specifier) = properties["module_specifier"].as_str() {
-                            scaffold_missing += 1;
+                            facts.missing_module_declarations += 1;
                             examples.add(
                                 "missing_module_declaration",
                                 Some(specifier),
@@ -346,57 +318,58 @@ pub(crate) fn diagnose_worker_events(
             _ => {}
         }
     }
-    if facts.unresolved_sites > 0 {
-        for encoded in events.as_encoded() {
-            if examples.full("unresolved_site") {
-                break;
-            }
-            if encoded.name() != Some("dependency_site")
-                || !encoded
-                    .as_json()
-                    .contains("\"resolution_status\":\"unresolved\"")
-            {
-                continue;
-            }
-            let Ok(event) = encoded.value() else {
-                continue;
-            };
-            let site = &event["site"];
-            examples.add(
-                "unresolved_site",
-                site["specifier"].as_str(),
-                site["evidence"][0]["path"].as_str(),
-            );
+    // Stop once every unresolved site was seen or the examples are full.
+    let mut unresolved = 0;
+    for encoded in events.as_encoded() {
+        if unresolved >= facts.unresolved_sites || examples.full("unresolved_site") {
+            break;
         }
+        if encoded.name() != Some("dependency_site")
+            || !encoded
+                .as_json()
+                .contains("\"resolution_status\":\"unresolved\"")
+        {
+            continue;
+        }
+        unresolved += 1;
+        let Ok(event) = encoded.value() else {
+            continue;
+        };
+        let site = &event["site"];
+        examples.add(
+            "unresolved_site",
+            site["specifier"].as_str(),
+            site["evidence"][0]["path"].as_str(),
+        );
     }
-    facts.missing_module_declarations = scaffold_missing;
-    facts.typescript_diagnostics = declared_diagnostics;
     facts.incomplete_reasons = reasons.into_iter().collect();
-    facts.semantic_complete = completed > 0 && semantic == completed;
-    Some((facts, examples.items.into_iter().collect()))
+    AnalysisUnitDiagnosis {
+        worker: Some(facts),
+        examples: examples.0.into_iter().collect(),
+        ..AnalysisUnitDiagnosis::default()
+    }
 }
 
+/// Distinct examples, at most [`MAX_EXAMPLES_PER_CATEGORY`] per category.
 #[derive(Default)]
-struct ExampleSet {
-    items: BTreeSet<AnalysisUnitDiagnosisExample>,
-    per_category: std::collections::BTreeMap<&'static str, usize>,
-}
+struct ExampleSet(BTreeSet<AnalysisUnitDiagnosisExample>);
 
 impl ExampleSet {
     fn full(&self, category: &str) -> bool {
-        self.per_category.get(category).copied().unwrap_or(0) >= MAX_EXAMPLES_PER_CATEGORY
+        self.0
+            .iter()
+            .filter(|example| example.category == category)
+            .count()
+            >= MAX_EXAMPLES_PER_CATEGORY
     }
 
-    fn add(&mut self, category: &'static str, specifier: Option<&str>, path: Option<&str>) {
-        if self.full(category) {
-            return;
-        }
-        if self.items.insert(AnalysisUnitDiagnosisExample {
-            category: category.into(),
-            specifier: specifier.map(ToOwned::to_owned),
-            path: path.map(ToOwned::to_owned),
-        }) {
-            *self.per_category.entry(category).or_default() += 1;
+    fn add(&mut self, category: &str, specifier: Option<&str>, path: Option<&str>) {
+        if !self.full(category) {
+            self.0.insert(AnalysisUnitDiagnosisExample {
+                category: category.into(),
+                specifier: specifier.map(ToOwned::to_owned),
+                path: path.map(ToOwned::to_owned),
+            });
         }
     }
 }
@@ -452,10 +425,25 @@ mod tests {
             partial_semantic_checkpoint(&limited),
             Err("semantic-incomplete:external_declaration_file_limit".into())
         );
+        let mut dropped_issues = web_stream(&["typescript_definition_graph_incomplete"]);
+        dropped_issues.push(json!({"event":"diagnostic","diagnostic":{
+            "code":"web.external_declaration_incomplete",
+            "properties":{"reason":"external_declaration_issues_truncated"}}}));
+        assert_eq!(
+            partial_semantic_checkpoint(&dropped_issues),
+            Err("semantic-incomplete:external_declaration_issues_truncated".into())
+        );
         let mut issue_limit = web_stream(&["typescript_definition_graph_incomplete"]);
         issue_limit.push(json!({"event":"diagnostic","diagnostic":{
             "code":"web.typescript_semantic_ast_limit_exceeded","properties":{}}}));
         assert!(partial_semantic_checkpoint(&issue_limit).is_err());
+        let mut read_failure = web_stream(&["unresolved_dependency_sites"]);
+        read_failure.push(json!({"event":"diagnostic","diagnostic":{
+            "code":"web.file_read_failed","properties":{}}}));
+        assert_eq!(
+            partial_semantic_checkpoint(&read_failure),
+            Err("semantic-incomplete:web.file_read_failed".into())
+        );
         let mut not_emitted = web_stream(&["unresolved_dependency_sites"]);
         not_emitted[0]["profile"]["properties"]["typescript_typechecker_status"] =
             json!("definition-import-type-call-graph-discarded");
@@ -479,30 +467,35 @@ mod tests {
 
     #[test]
     fn diagnosis_counts_worker_facts_and_keeps_examples_bounded() {
-        let mut events = WorkerEvents::default();
-        for event in web_stream(&[
+        let mut stream = web_stream(&[
             "typescript_semantic_diagnostics_present",
             "unresolved_dependency_sites",
-        ]) {
-            events.push_value(&event);
-        }
+        ]);
         for index in 0..5 {
-            events.push_value(&json!({"event":"diagnostic","diagnostic":{
+            stream.push(json!({"event":"diagnostic","diagnostic":{
                 "code":"web.external_declaration_incomplete",
                 "properties":{"reason":"external_declaration_missing_or_ambiguous",
                     "declaration_path":format!("src/file{index}.ts"),"module_specifier":"@cloudflare/workers-types"}}}));
         }
-        events.push_value(&json!({"event":"diagnostic","diagnostic":{
+        stream.push(json!({"event":"diagnostic","diagnostic":{
+            "code":"web.external_declaration_incomplete",
+            "properties":{"reason":"external_declaration_issues_truncated","declaration_path":"."}}}));
+        stream.push(json!({"event":"diagnostic","diagnostic":{
             "code":"web.typescript_semantic_scaffold_diagnostic","path":"src/other.ts",
-            "properties":{"typescript_code":2307,"module_specifier":"@acme/missing"}}}));
-        events.push_value(&json!({"event":"diagnostic","diagnostic":{
+            "properties":{"module_specifier":"@acme/missing"}}}));
+        stream.push(json!({"event":"diagnostic","diagnostic":{
             "code":"web.typescript_semantic_scaffold_diagnostic","path":"src/other.ts",
-            "properties":{"typescript_code":2322}}}));
-        events.push_value(
-            &json!({"event":"dependency_site","site":{"specifier":"cloudflare:worker",
+            "properties":{}}}));
+        stream.push(
+            json!({"event":"dependency_site","site":{"specifier":"cloudflare:worker",
             "resolution_status":"unresolved","evidence":[{"path":"src/typo.ts"}]}}),
         );
-        let Some((facts, examples)) = diagnose_worker_events(&events) else {
+        let mut events = WorkerEvents::default();
+        for event in &stream {
+            events.push_value(event);
+        }
+        let diagnosis = diagnose_worker_events(&stream, &events, false);
+        let (Some(facts), examples) = (diagnosis.worker, diagnosis.examples) else {
             panic!("a non-empty stream must produce worker facts");
         };
         assert_eq!(facts.unresolved_sites, 1);
@@ -531,7 +524,15 @@ mod tests {
             specifier: Some("cloudflare:worker".into()),
             path: Some("src/typo.ts".into()),
         }));
-        assert!(diagnose_worker_events(&WorkerEvents::default()).is_none());
+        // A worker that failed mid-stream is not shown as a clean one.
+        let cut_off = stream
+            .into_iter()
+            .filter(|event| event["event"] != "scan_completed")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diagnose_worker_events(&cut_off, &events, false),
+            AnalysisUnitDiagnosis::default()
+        );
     }
 
     #[test]

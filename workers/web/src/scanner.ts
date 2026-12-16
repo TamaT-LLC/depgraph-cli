@@ -7,7 +7,6 @@ import { compareById, contentHash, stableId } from "./ids";
 import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
-  isRuntimeProvidedModule,
   ModuleResolver,
   scanTypeScriptFileOnce,
   type RawDependency,
@@ -1538,9 +1537,7 @@ async function refineTypeScriptDependencyDelta(
         }
         appendTargetCondition(fileTargetConditions, relativePath, targetCondition);
       } else if (target.kind === "external_package") {
-        const locator = target.locator.startsWith("node:") || isRuntimeProvidedModule(target.locator)
-          ? target.locator
-          : `package:${target.locator}`;
+        const locator = target.version === "builtin" ? target.locator : `package:${target.locator}`;
         if (!externalTargetMap.has(locator) && externalTargetMap.size >= MAX_TYPESCRIPT_REFINEMENT_TARGETS_PER_SITE) {
           targetLimitExceeded = true;
           break;
@@ -3751,11 +3748,17 @@ export async function scan(
   }
   for (const diagnostic of nativeTypeScript.semanticDiagnostics) {
     const source = diagnostic.relativePath === null ? null : compilerSources.get(diagnostic.relativePath) ?? null;
+    const specifier = missingModuleSpecifier(diagnostic.code, diagnostic.message);
     graph.addDiagnostic({
       severity: "info",
       code: "web.typescript_semantic_scaffold_diagnostic",
       message: `Isolated analysis environment (not the project typecheck), TypeScript TS${diagnostic.code}: ${diagnostic.message}`,
-      properties: scaffoldDiagnosticProperties(diagnostic.code, diagnostic.message),
+      properties: {
+        diagnostic_category: "analysis_environment",
+        analysis_environment: "isolated-virtual",
+        project_typecheck: false,
+        ...(specifier === null ? {} : { module_specifier: specifier }),
+      },
       path: diagnostic.relativePath,
       profile_id: PROFILE_ID,
       ...(source === null || diagnostic.relativePath === null ? {} : {
@@ -3845,17 +3848,6 @@ export async function scan(
     files_analyzed: projectedModel.coverage.files_analyzed,
   });
   return projectedModel;
-}
-
-function scaffoldDiagnosticProperties(code: number, message: string): Record<string, JsonValue> {
-  const specifier = missingModuleSpecifier(code, message);
-  return {
-    diagnostic_category: "analysis_environment",
-    analysis_environment: "isolated-virtual",
-    project_typecheck: false,
-    typescript_code: code,
-    ...(specifier === null ? {} : { module_specifier: specifier }),
-  };
 }
 
 async function readUtf8Batch(root: string, files: readonly string[]): Promise<Array<string | null>> {

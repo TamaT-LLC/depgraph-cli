@@ -61,9 +61,11 @@ stored as a **partial** checkpoint only when all of the following hold:
   `typescript_semantic_diagnostics_present` and
   `unresolved_dependency_sites`. These reasons depend only on the inputs the
   key binds.
-- No diagnostic code or reason mentions a limit, a budget, a timeout,
-  truncation (other than the sorted TypeScript diagnostic emission cap) or an
-  unreadable file.
+- No diagnostic's code or `reason` property mentions a failure (such as
+  `web.file_read_failed`), a limit, a budget, a timeout, truncation (other
+  than the sorted TypeScript diagnostic emission cap) or an unreadable file. The worker keeps at most 128 external declaration issues
+  per list and reports `external_declaration_issues_truncated` when it drops
+  one, so a dropped issue also prevents reuse.
 
 A replayed partial result keeps its diagnostics and its incomplete coverage.
 It never counts as `semantic-complete`, so `semantic_complete_units`,
@@ -89,16 +91,17 @@ execution unit:
 
 | Field | Meaning |
 | --- | --- |
-| `unknown_dependencies` | Static plan references whose resolution is unknown. |
+| `unknown_dependencies` | Static plan references whose resolution is unknown. They belong to the logical unit, so only the first chunk of its last stage reports them. |
 | `worker.unresolved_sites` | Dependency sites the worker reported as unresolved. |
-| `worker.missing_external_declarations` | `web.external_declaration_incomplete` records (the worker keeps at most 128 per stream). |
+| `worker.missing_external_declarations` | `web.external_declaration_incomplete` records that name a module no declaration could be resolved for. There is one record per declaration file and reason, naming the last such module. Limit, unreadable-file and truncation records are not counted. Each of the worker's two issue lists keeps at most 128 records. |
 | `worker.missing_module_declarations` | Emitted TypeScript diagnostics of the isolated program (TS2307, TS2688, TS2792, TS7016) that report a missing module or type declaration. At most 256 diagnostics are emitted per program. |
 | `worker.typescript_diagnostics` | Unique TypeScript diagnostics of the isolated program, counted before the emission cap. |
 | `worker.incomplete_reasons` | The completeness reasons of the unit's completions. |
 | `checkpoint` | `reused-complete`, `reused-partial`, `stored-complete`, `stored-partial` or `not-stored:<reason>`. It is empty for a unit that was never started. |
 | `examples` | Up to 3 examples per category (`unknown_dependency`, `unresolved_site`, `missing_external_declaration`, `missing_module_declaration`) with the specifier and the referencing path. |
 
-`worker` is absent when the unit produced no worker stream; nothing is
+`worker` is absent when the unit's worker stream did not reach
+`scan_completed` (it failed, was cancelled or produced nothing); nothing is
 estimated in its place.
 
 The text output of `depgraph scan` prints, per stage, how many units were
