@@ -10129,6 +10129,123 @@ fn plan_reports_last_scan_reuse_reasons_and_examples() {
     assert_eq!(plan(), changed);
 }
 
+/// With a `paths` alias to a declaration file, the plan has no unknown
+/// references, the unit is semantic-complete and both stages are reused.
+/// Value imports reach the runtime boundary; only type-only imports reach the
+/// declaration file.
+#[test]
+fn cloudflare_workers_declaration_path_alias_is_complete_and_reused() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_cloudflare_workers_project(root.path());
+    fs::create_dir_all(root.path().join("types")).unwrap();
+    fs::write(
+        root.path().join("types/cloudflare-workers.d.ts"),
+        "export interface ExecutionContext { waitUntil(promise: Promise<unknown>): void }\nexport interface DurableObjectState { id: string }\nexport declare abstract class WorkerEntrypoint { protected ctx: ExecutionContext }\nexport declare abstract class DurableObject { constructor(state: DurableObjectState) }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("tsconfig.json"),
+        r#"{"compilerOptions":{"target":"ES2022","module":"esnext","moduleResolution":"bundler","strict":true,"paths":{"cloudflare:workers":["./types/cloudflare-workers.d.ts"]}},"include":["src/**/*.ts","types/**/*.d.ts"]}"#,
+    )
+    .unwrap();
+    let store = cache.path().join("graph.sqlite");
+    let first = workers_scan(&worker, root.path(), &store, &["--strict"], 0);
+    assert_eq!(
+        first.report["analysis_coverage"]["semantic_complete_units"], 1,
+        "{:#}",
+        first.report["analysis"]
+    );
+    let diagnosis = &semantic_unit(&first.report)["diagnosis"];
+    assert_eq!(diagnosis["unknown_dependencies"], 0, "{diagnosis:#}");
+    assert_eq!(diagnosis["checkpoint"], "stored-complete", "{diagnosis:#}");
+    assert_eq!(
+        diagnosis["worker"]["missing_module_declarations"], 0,
+        "{diagnosis:#}"
+    );
+
+    let graph = first.graph.as_ref().expect("exported graph");
+    let locators: std::collections::BTreeMap<&str, &str> = graph["nodes"]
+        .as_array()
+        .expect("graph nodes")
+        .iter()
+        .map(|node| {
+            (
+                node["id"].as_str().unwrap(),
+                node["locator"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let mut imports: Vec<(&str, &str, &str)> = graph["edges"]
+        .as_array()
+        .expect("graph edges")
+        .iter()
+        .filter(|edge| edge["kind"] == "imports")
+        .map(|edge| {
+            (
+                locators[edge["source"].as_str().unwrap()],
+                locators[edge["target"].as_str().unwrap()],
+                edge["resolution_status"].as_str().unwrap(),
+            )
+        })
+        // Semantic symbol and type edges are checked by the worker tests.
+        .filter(|(_, target, _)| {
+            (target.starts_with("file://") || target.starts_with("package://"))
+                && *target != "file://src/util.ts"
+        })
+        .collect();
+    imports.sort_unstable();
+    assert_eq!(
+        imports,
+        [
+            (
+                "file://src/index.ts",
+                "file://types/cloudflare-workers.d.ts",
+                "resolved"
+            ),
+            (
+                "file://src/index.ts",
+                "package://cloudflare:workers",
+                "external"
+            ),
+            (
+                "file://src/util.ts",
+                "file://types/cloudflare-workers.d.ts",
+                "resolved"
+            ),
+            (
+                "file://src/util.ts",
+                "package://cloudflare:workers",
+                "external"
+            ),
+        ],
+        "{graph:#}"
+    );
+
+    let rescan = workers_scan(&worker, root.path(), &store, &["--strict"], 0);
+    let uncached = workers_scan(
+        &worker,
+        root.path(),
+        &cache.path().join("uncached.sqlite"),
+        &["--strict", "--no-cache"],
+        0,
+    );
+    assert_matches_uncached(&rescan, &uncached, "declaration path alias rescan");
+    assert_eq!(
+        unit_reuse(&rescan.report),
+        [("semantic".to_owned(), true), ("syntax".to_owned(), true)],
+        "{:#}",
+        rescan.report["analysis"]
+    );
+    assert_eq!(
+        semantic_unit(&rescan.report)["diagnosis"]["checkpoint"],
+        "reused-complete"
+    );
+}
+
 #[test]
 fn cloudflare_workers_lookalike_specifiers_stay_unknown_in_the_plan() {
     let root = tempfile::tempdir().unwrap();
