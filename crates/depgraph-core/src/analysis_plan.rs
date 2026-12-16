@@ -2574,7 +2574,10 @@ fn add_static_source_imports(
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
-            } else if adapter == AnalysisAdapter::Web && web_imports::node_builtin(&specifier) {
+            } else if adapter == AnalysisAdapter::Web
+                && (web_imports::node_builtin(&specifier)
+                    || web_imports::runtime_provided_module(&specifier))
+            {
                 (None, AnalysisDependencyResolution::External)
             } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {
                 let package = web_import_package_name(&specifier);
@@ -2603,7 +2606,11 @@ fn add_static_source_imports(
                                 .into_iter()
                                 .flatten()
                                 .find(|reference| {
-                                    reference.specifier == package || reference.specifier == types
+                                    // A runtime module import is not a package
+                                    // declaration, so its subpaths stay unknown.
+                                    !web_imports::runtime_provided_module(&reference.specifier)
+                                        && (reference.specifier == package
+                                            || reference.specifier == types)
                                 });
                         (
                             None,

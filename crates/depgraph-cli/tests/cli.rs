@@ -9358,3 +9358,415 @@ fn repeated_scans_and_store_prune_bound_anonymous_snapshots_and_compact_db() {
         depgraph_store::inspect_store_metadata_read_only(&db_path).unwrap();
     assert_eq!(unchanged_after_bad_config.completed_snapshot_count, 2);
 }
+
+const CLOUDFLARE_WORKERS_POLICY: &str = r#"
+schema_version = 1
+
+[policy]
+schema_version = "1.0"
+
+[[policy.rules]]
+id = "entry-avoids-util"
+kind = "forbidden_dependency"
+severity = "warning"
+source = { kind = "file", field = "path", match = "exact", value = "src/index.ts", cardinality = "one", exclude = [], scope = { paths = [], packages = [] } }
+target = { kind = "file", field = "path", match = "exact", value = "src/util.ts", cardinality = "many", exclude = [], scope = { paths = [], packages = [] } }
+profiles = { include = [], exclude = [] }
+condition = { op = "all", conditions = [] }
+precisions = ["exact"]
+resolution_statuses = ["resolved"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = true }
+"#;
+
+/// A Workers project without `@cloudflare/workers-types`: `cloudflare:workers`
+/// is a runtime boundary, and TypeScript reports its declarations missing.
+fn write_cloudflare_workers_project(root: &Path) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"cf-worker-e2e","version":"0.1.0","private":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"target":"ES2022","module":"esnext","moduleResolution":"bundler","strict":true},"include":["src/**/*.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { WorkerEntrypoint } from \"cloudflare:workers\";\nimport type { ExecutionContext } from \"cloudflare:workers\";\nimport { greet } from \"./util\";\n\nexport default class Main extends WorkerEntrypoint {\n  run(ctx: ExecutionContext): string {\n    return greet(String(ctx));\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/util.ts"),
+        "import { DurableObject } from \"cloudflare:workers\";\nimport type { DurableObjectState } from \"cloudflare:workers\";\n\nexport function greet(name: string): string {\n  return `hello ${name}`;\n}\n\nexport class Counter extends DurableObject {\n  constructor(state: DurableObjectState) {\n    super(state);\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/extra.ts"), "export const extra = 1;\n").unwrap();
+    fs::write(root.join(".depgraph.toml"), CLOUDFLARE_WORKERS_POLICY).unwrap();
+}
+
+fn copy_directory(source: &Path, target: &Path) {
+    fs::create_dir_all(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let destination = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+}
+
+struct WorkersScan {
+    code: i32,
+    report: serde_json::Value,
+    /// A failed scan commits no snapshot, so only a successful one is exported.
+    graph: Option<serde_json::Value>,
+}
+
+fn workers_scan(
+    worker: &Path,
+    root: &Path,
+    store: &Path,
+    extra: &[&str],
+    expected_code: i32,
+) -> WorkersScan {
+    let output = Command::cargo_bin("depgraph")
+        .unwrap()
+        .env("DEPGRAPH_WEB_WORKER", worker)
+        .arg("--store")
+        .arg(store)
+        .args(["scan", root.to_str().unwrap(), "--json"])
+        .args(extra)
+        .assert()
+        .code(expected_code)
+        .get_output()
+        .clone();
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "{error}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    let graph = (expected_code == 0).then(|| {
+        let exported = Command::cargo_bin("depgraph")
+            .unwrap()
+            .arg("--store")
+            .arg(store)
+            .args(["export", "--format", "json"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&exported).unwrap()
+    });
+    WorkersScan {
+        code: expected_code,
+        report,
+        graph,
+    }
+}
+
+fn semantic_unit(report: &serde_json::Value) -> &serde_json::Value {
+    let units: Vec<&serde_json::Value> = report["analysis"]["units"]
+        .as_array()
+        .expect("analysis units")
+        .iter()
+        .filter(|unit| unit["stage"] == "semantic")
+        .collect();
+    assert_eq!(units.len(), 1, "{report:#}");
+    units[0]
+}
+
+/// The scan result a cached run must reproduce: everything except the
+/// scan id, cache telemetry and per-unit timing and reuse.
+fn assert_matches_uncached(cached: &WorkersScan, uncached: &WorkersScan, context: &str) {
+    assert_eq!(cached.code, uncached.code, "{context}");
+    for field in [
+        "status",
+        "exit_code",
+        "coverage",
+        "diagnostics",
+        "analysis_coverage",
+    ] {
+        assert_eq!(
+            cached.report[field], uncached.report[field],
+            "{context}: {field} differs"
+        );
+    }
+    // The policy report names its run's snapshot, which derives from the scan id.
+    let policy = |scan: &WorkersScan| {
+        let mut policy = scan.report["policy"].clone();
+        if let Some(report) = policy.as_object_mut() {
+            assert!(
+                report.remove("snapshot_id").is_some(),
+                "{context}: policy has no snapshot_id"
+            );
+        }
+        policy
+    };
+    assert_eq!(
+        policy(cached),
+        policy(uncached),
+        "{context}: policy differs"
+    );
+    assert_eq!(cached.graph, uncached.graph, "{context}: graph differs");
+    let cached_unit = semantic_unit(&cached.report);
+    let uncached_unit = semantic_unit(&uncached.report);
+    assert_eq!(
+        cached_unit["diagnosis"]["worker"], uncached_unit["diagnosis"]["worker"],
+        "{context}: worker diagnosis differs"
+    );
+    assert_eq!(
+        cached_unit["diagnosis"]["examples"], uncached_unit["diagnosis"]["examples"],
+        "{context}: diagnosis examples differ"
+    );
+}
+
+#[test]
+fn cloudflare_workers_partial_semantic_checkpoint_matches_uncached_scans() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_cloudflare_workers_project(root.path());
+    let store = cache.path().join("graph.sqlite");
+    let uncached_store = |name: &str| cache.path().join(format!("{name}.sqlite"));
+    let mut step = 0;
+    let mut compare = |strict: bool, expect_reuse: bool, context: &str| {
+        step += 1;
+        let mut extra = Vec::new();
+        if strict {
+            extra.push("--strict");
+        }
+        let code = if strict { 1 } else { 0 };
+        let cached = workers_scan(&worker, root.path(), &store, &extra, code);
+        extra.push("--no-cache");
+        let uncached = workers_scan(
+            &worker,
+            root.path(),
+            &uncached_store(&format!("uncached-{step}")),
+            &extra,
+            code,
+        );
+        assert_matches_uncached(&cached, &uncached, context);
+        let unit = semantic_unit(&cached.report);
+        let expected = if expect_reuse {
+            "reused-partial"
+        } else {
+            "stored-partial"
+        };
+        assert_eq!(unit["reused"], expect_reuse, "{context}: {unit:#}");
+        assert_eq!(
+            unit["diagnosis"]["checkpoint"], expected,
+            "{context}: {unit:#}"
+        );
+        cached
+    };
+
+    let first = compare(false, false, "first scan");
+    let report = &first.report;
+    assert_eq!(report["analysis_coverage"]["semantic_complete_units"], 0);
+    assert_eq!(report["policy"]["summary"]["warnings"], 1, "{report:#}");
+    let diagnosis = &semantic_unit(report)["diagnosis"];
+    assert_eq!(diagnosis["unknown_dependencies"], 0, "{diagnosis:#}");
+    assert_eq!(diagnosis["worker"]["semantic_complete"], false);
+    assert_eq!(
+        diagnosis["worker"]["missing_module_declarations"], 4,
+        "{diagnosis:#}"
+    );
+    let missing: Vec<(&str, &str)> = diagnosis["examples"]
+        .as_array()
+        .expect("diagnosis examples")
+        .iter()
+        .filter(|example| example["category"] == "missing_module_declaration")
+        .map(|example| {
+            (
+                example["specifier"].as_str().unwrap(),
+                example["path"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        missing,
+        [
+            ("cloudflare:workers", "src/index.ts"),
+            ("cloudflare:workers", "src/util.ts")
+        ],
+        "{diagnosis:#}"
+    );
+    let graph = first.graph.as_ref().expect("exported graph");
+    let nodes = graph["nodes"].as_array().expect("graph nodes");
+    let runtime_ids: Vec<&str> = nodes
+        .iter()
+        .filter(|node| node["locator"] == "package://cloudflare:workers")
+        .map(|node| node["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(runtime_ids.len(), 1, "{graph:#}");
+    let declaration_ids: Vec<&str> = nodes
+        .iter()
+        .filter(|node| {
+            node["locator"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with(".d.ts")
+        })
+        .map(|node| node["id"].as_str().unwrap())
+        .collect();
+    let edges = graph["edges"].as_array().expect("graph edges");
+    let runtime_edges: Vec<&serde_json::Value> = edges
+        .iter()
+        .filter(|edge| edge["target"] == runtime_ids[0])
+        .collect();
+    assert!(!runtime_edges.is_empty(), "{graph:#}");
+    for edge in &runtime_edges {
+        assert_eq!(edge["resolution_status"], "external", "{edge:#}");
+        assert_eq!(edge["precision"], "exact", "{edge:#}");
+    }
+    assert!(
+        edges
+            .iter()
+            .all(|edge| !declaration_ids.contains(&edge["target"].as_str().unwrap())),
+        "{graph:#}"
+    );
+
+    compare(false, true, "unchanged rescan");
+    compare(true, true, "strict rescan");
+
+    let edit = |path: &str, contents: &str| fs::write(root.path().join(path), contents).unwrap();
+    edit("src/extra.ts", "export const extra = 2;\n");
+    compare(false, false, "source change");
+    compare(false, true, "rescan after source change");
+
+    fs::remove_file(root.path().join("src/extra.ts")).unwrap();
+    compare(false, false, "file deletion");
+
+    fs::create_dir_all(root.path().join("types")).unwrap();
+    edit(
+        "types/cloudflare-workers.d.ts",
+        "declare module \"cloudflare:workers\" {\n  export abstract class WorkerEntrypoint {}\n  export abstract class DurableObject {\n    constructor(state: DurableObjectState);\n  }\n  export interface ExecutionContext {}\n  export interface DurableObjectState {}\n}\n",
+    );
+    edit(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"target":"ES2022","module":"esnext","moduleResolution":"bundler","strict":true},"include":["src/**/*.ts","types/**/*.d.ts"]}"#,
+    );
+    let declared = workers_scan(&worker, root.path(), &store, &[], 0);
+    let uncached = workers_scan(
+        &worker,
+        root.path(),
+        &uncached_store("declared"),
+        &["--no-cache"],
+        0,
+    );
+    assert_matches_uncached(&declared, &uncached, "declarations added");
+    let unit = semantic_unit(&declared.report);
+    assert_eq!(unit["reused"], false, "{unit:#}");
+    assert_eq!(
+        unit["diagnosis"]["worker"]["missing_module_declarations"], 0,
+        "{unit:#}"
+    );
+    fs::remove_file(root.path().join("types/cloudflare-workers.d.ts")).unwrap();
+    edit(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"target":"ES2022","module":"esnext","moduleResolution":"bundler","strict":true},"include":["src/**/*.ts"]}"#,
+    );
+    // Removing them restores the inputs of the "file deletion" scan, whose
+    // checkpoint is addressed by content and therefore valid again.
+    compare(false, true, "declarations removed");
+
+    edit(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"target":"ES2022","module":"esnext","moduleResolution":"bundler","strict":false},"include":["src/**/*.ts"]}"#,
+    );
+    compare(false, false, "tsconfig change");
+
+    edit(
+        ".depgraph.toml",
+        &CLOUDFLARE_WORKERS_POLICY.replace(
+            "[[policy.rules]]",
+            "[scan]\nmax_concurrent_units = 1\n\n[[policy.rules]]",
+        ),
+    );
+    compare(false, false, "depgraph config change");
+
+    // A different worker artifact is a different analyzer version. The bundle
+    // loads its siblings, so the whole build directory is copied.
+    let other_dist = cache.path().join("worker-dist");
+    copy_directory(worker.parent().unwrap(), &other_dist);
+    let other_worker = other_dist.join("worker.mjs");
+    let mut bundle = fs::read(&other_worker).unwrap();
+    bundle.extend_from_slice(b"\n// analyzer version change\n");
+    fs::write(&other_worker, bundle).unwrap();
+    let changed = workers_scan(&other_worker, root.path(), &store, &[], 0);
+    let uncached = workers_scan(
+        &other_worker,
+        root.path(),
+        &uncached_store("worker-version"),
+        &["--no-cache"],
+        0,
+    );
+    assert_matches_uncached(&changed, &uncached, "worker version change");
+    let unit = semantic_unit(&changed.report);
+    assert_eq!(unit["reused"], false, "{unit:#}");
+    assert_eq!(
+        unit["diagnosis"]["checkpoint"], "stored-partial",
+        "{unit:#}"
+    );
+}
+
+#[test]
+fn cloudflare_workers_lookalike_specifiers_stay_unknown_in_the_plan() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_cloudflare_workers_project(root.path());
+    fs::write(
+        root.path().join("src/typo.ts"),
+        "import { DurableObject } from \"cloudflare:worker\";\nimport { env } from \"workerd:workers\";\nexport { DurableObject, env };\n",
+    )
+    .unwrap();
+    let output = Command::cargo_bin("depgraph")
+        .unwrap()
+        .arg("--store")
+        .arg(cache.path().join("graph.sqlite"))
+        .args(["scan", root.path().to_str().unwrap(), "--plan", "--json"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let plan: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let units = plan["units"].as_array().expect("plan units");
+    assert_eq!(units.len(), 1, "{plan:#}");
+    let unit = &units[0];
+    assert_eq!(unit["unknown_dependencies"], true, "{plan:#}");
+    let mut resolutions: Vec<(&str, &str, &str)> = unit["dependency_references"]
+        .as_array()
+        .expect("dependency references")
+        .iter()
+        .map(|reference| {
+            (
+                reference["specifier"].as_str().unwrap(),
+                reference["resolution"].as_str().unwrap(),
+                reference["evidence_path"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    resolutions.sort_unstable();
+    assert_eq!(
+        resolutions,
+        [
+            ("./util", "resolved", "src/index.ts"),
+            ("cloudflare:worker", "unknown", "src/typo.ts"),
+            ("cloudflare:workers", "external", "src/index.ts"),
+            ("cloudflare:workers", "external", "src/util.ts"),
+            ("workerd:workers", "unknown", "src/typo.ts"),
+        ],
+        "{plan:#}"
+    );
+}

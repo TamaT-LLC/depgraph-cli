@@ -14,7 +14,7 @@ export interface ExternalDeclarationFile {
 export interface ExternalDeclarations {
   files: ReadonlyMap<string, ExternalDeclarationFile>;
   paths: Readonly<Record<string, readonly string[]>>;
-  issues: readonly { path: string; reason: string }[];
+  issues: readonly { path: string; reason: string; specifier?: string }[];
   bytes: number;
 }
 
@@ -103,7 +103,7 @@ class DeclarationLoader {
   readonly files = new Map<string, ExternalDeclarationFile>();
   readonly paths = new Map<string, string[]>();
   readonly blocked = new Set<string>();
-  readonly issues = new Map<string, { path: string; reason: string }>();
+  readonly issues = new Map<string, { path: string; reason: string; specifier?: string }>();
   readonly pending: Entry[] = [];
   readonly admitted = new Map<string, string>();
   readonly ambiguousFiles = new Set<string>();
@@ -113,9 +113,11 @@ class DeclarationLoader {
 
   constructor(readonly root: string, readonly canonicalRoot: string, readonly resolver: ModuleResolver, readonly limits: Limits) {}
 
-  issue(file: string, reason: string): void {
+  issue(file: string, reason: string, specifier?: string): void {
     const relative = normalizeRelative(path.relative(this.canonicalRoot, file));
-    if (this.issues.size < 128) this.issues.set(`${relative}\0${reason}`, { path: relative, reason });
+    if (this.issues.size < 128) {
+      this.issues.set(`${relative}\0${reason}`, { path: relative, reason, ...(specifier === undefined ? {} : { specifier }) });
+    }
   }
 
   enqueue(entry: Entry): void {
@@ -147,7 +149,7 @@ class DeclarationLoader {
       return file === null ? null : { ...parent, file };
     });
     if (entry === undefined) return;
-    if (entry === null) { this.issue(sourceFile, "external_declaration_reference_unavailable"); return; }
+    if (entry === null) { this.issue(sourceFile, "external_declaration_reference_unavailable", specifier); return; }
     this.enqueue(entry);
   }
 
@@ -157,7 +159,7 @@ class DeclarationLoader {
     if (entry === undefined) return;
     if (entry === null) {
       this.block(specifier);
-      if (parent !== undefined) this.issue(sourceFile, "external_declaration_dependency_unavailable");
+      if (parent !== undefined) this.issue(sourceFile, "external_declaration_dependency_unavailable", specifier);
       return;
     }
     this.admitMapping(specifier, sourceFile, entry);
@@ -186,7 +188,7 @@ class DeclarationLoader {
     const relative = normalizeRelative(path.relative(this.canonicalRoot, entry.file));
     if (this.conflictingMapping(specifier, relative)) {
       this.block(specifier);
-      this.issue(sourceFile, "external_declaration_resolution_ambiguous");
+      this.issue(sourceFile, "external_declaration_resolution_ambiguous", specifier);
       return;
     }
     this.paths.set(specifier, [relative]);

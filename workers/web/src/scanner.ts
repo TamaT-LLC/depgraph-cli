@@ -39,7 +39,9 @@ import {
   analyzeTypeScriptProject,
   TYPESCRIPT_COMPILER_VERSION,
   TYPESCRIPT_SOURCE_EXTENSIONS,
+  missingModuleSpecifier,
   type TypeScriptProjectAnalysis,
+  type TypeScriptSemanticDiagnosticSummary,
 } from "./typescript-compiler";
 import type {
   TypeScriptRawDefinition,
@@ -97,6 +99,7 @@ import {
   type AnalysisUnitStage,
   type AnalysisUnitRequest,
 } from "./analysis-unit";
+import { isRuntimeModuleLocator } from "./runtime-modules";
 
 const PARSED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".astro"]);
 const SOURCE_READ_CONCURRENCY = 64;
@@ -1536,7 +1539,9 @@ async function refineTypeScriptDependencyDelta(
         }
         appendTargetCondition(fileTargetConditions, relativePath, targetCondition);
       } else if (target.kind === "external_package") {
-        const locator = target.locator.startsWith("node:") ? target.locator : `package:${target.locator}`;
+        const locator = target.locator.startsWith("node:") || isRuntimeModuleLocator(target.locator)
+          ? target.locator
+          : `package:${target.locator}`;
         if (!externalTargetMap.has(locator) && externalTargetMap.size >= MAX_TYPESCRIPT_REFINEMENT_TARGETS_PER_SITE) {
           targetLimitExceeded = true;
           break;
@@ -3148,7 +3153,13 @@ export async function scan(
       severity: "info", code: "web.external_declaration_incomplete",
       message: `External declaration context is incomplete for ${issue.path}: ${issue.reason}`,
       path: null, profile_id: PROFILE_ID,
-      properties: { typescript_dependency_issue: true, diagnostic_category: "type_information_unavailable", reason: issue.reason, declaration_path: issue.path },
+      properties: {
+        typescript_dependency_issue: true,
+        diagnostic_category: "type_information_unavailable",
+        reason: issue.reason,
+        declaration_path: issue.path,
+        ...(issue.specifier === undefined ? {} : { module_specifier: issue.specifier }),
+      },
     });
   }
   const staticCompilerConfig = resolver.typeScriptStaticConfig(typeScriptPathRequests);
@@ -3745,7 +3756,7 @@ export async function scan(
       severity: "info",
       code: "web.typescript_semantic_scaffold_diagnostic",
       message: `Isolated analysis environment (not the project typecheck), TypeScript TS${diagnostic.code}: ${diagnostic.message}`,
-      properties: { diagnostic_category: "analysis_environment", analysis_environment: "isolated-virtual", project_typecheck: false },
+      properties: scaffoldDiagnosticProperties(diagnostic.code, diagnostic.message),
       path: diagnostic.relativePath,
       profile_id: PROFILE_ID,
       ...(source === null || diagnostic.relativePath === null ? {} : {
@@ -3756,6 +3767,29 @@ export async function scan(
           diagnostic.endOffset,
         )],
       }),
+    });
+  }
+  const diagnosticSummary = nativeTypeScript.diagnosticSummary;
+  if (diagnosticSummary.total > 0) {
+    graph.addDiagnostic({
+      severity: "info",
+      code: "web.typescript_semantic_diagnostic_summary",
+      message: semanticDiagnosticSummaryMessage(diagnosticSummary),
+      properties: {
+        diagnostic_category: "analysis_environment",
+        analysis_environment: "isolated-virtual",
+        project_typecheck: false,
+        typescript_diagnostics: diagnosticSummary.total,
+        missing_module_declarations: diagnosticSummary.missingModuleDeclarations,
+        missing_modules: diagnosticSummary.missingModules.map((entry) => ({
+          specifier: entry.specifier,
+          count: entry.count,
+          example_path: entry.examplePath,
+        })),
+        typescript_codes: diagnosticSummary.codes,
+      },
+      path: null,
+      profile_id: PROFILE_ID,
     });
   }
   if (nativeTypeScript.project.semanticDiagnostics > nativeTypeScript.project.emittedSemanticDiagnostics) {
@@ -3835,6 +3869,26 @@ export async function scan(
     files_analyzed: projectedModel.coverage.files_analyzed,
   });
   return projectedModel;
+}
+
+function scaffoldDiagnosticProperties(code: number, message: string): Record<string, JsonValue> {
+  const specifier = missingModuleSpecifier(code, message);
+  return {
+    diagnostic_category: "analysis_environment",
+    analysis_environment: "isolated-virtual",
+    project_typecheck: false,
+    typescript_code: code,
+    ...(specifier === null ? {} : { module_specifier: specifier }),
+  };
+}
+
+function semanticDiagnosticSummaryMessage(summary: TypeScriptSemanticDiagnosticSummary): string {
+  const modules = summary.missingModules
+    .map((entry) => `${entry.specifier} x${entry.count}`)
+    .join(", ");
+  return `Isolated analysis environment: ${summary.total} TypeScript diagnostics, `
+    + `${summary.missingModuleDeclarations} for missing module or type declarations`
+    + (modules === "" ? "" : ` (${modules})`);
 }
 
 async function readUtf8Batch(root: string, files: readonly string[]): Promise<Array<string | null>> {

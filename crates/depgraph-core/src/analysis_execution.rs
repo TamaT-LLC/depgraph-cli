@@ -19,6 +19,10 @@ use crate::{
     analysis_checkpoint::{
         ScanBuildCache, StagedUnitCheckpoint, UnitCheckpointKey, UnitCheckpointStore,
     },
+    analysis_unit_diagnosis::{
+        AnalysisUnitDiagnosis, CheckpointReusability, checkpoint_disposition,
+        diagnose_worker_events, partial_semantic_checkpoint,
+    },
     cache::ToolFingerprintMemo,
     cancellation::CancellationToken,
     config::Config,
@@ -71,6 +75,11 @@ pub struct AnalysisUnitProgress {
     /// scan explains what each unit actually loaded and held.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub loader: BTreeMap<String, String>,
+    /// Why the unit is incomplete and whether its checkpoint was reused or
+    /// stored.  Worker facts come only from the unit's own executed or
+    /// replayed stream; plan references are added by the scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<AnalysisUnitDiagnosis>,
 }
 
 /// Ledger key of the peak resident memory the core sampled for a unit's worker
@@ -661,6 +670,7 @@ where
                 protocol_events: 0,
                 failure_reason: None,
                 loader: BTreeMap::new(),
+                diagnosis: None,
             })
             .collect(),
         stop_reason: None,
@@ -671,12 +681,15 @@ where
     let mut running = JoinSet::new();
     let mut running_units = BTreeMap::new();
     let mut ready =
-        BTreeMap::<usize, (String, WorkerOutput, bool, Option<StagedUnitCheckpoint>)>::new();
+        BTreeMap::<usize, (String, WorkerOutput, bool, Option<StagedUnitCheckpoint>, String)>::new();
     let mut next_ingest = 0;
     let mut started = BTreeMap::<usize, Instant>::new();
     loop {
-        while let Some((unit_id, output, reused, staged)) = ready.remove(&next_ingest) {
+        while let Some((unit_id, output, reused, staged, mut disposition)) =
+            ready.remove(&next_ingest)
+        {
             progress.units[next_ingest].protocol_events = output.events.len() as u64;
+            let worker_facts = diagnose_worker_events(&output.events);
             progress.units[next_ingest].loader =
                 loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>());
             if let Some(bytes) = output.peak_memory_bytes {
@@ -691,6 +704,7 @@ where
                 .map(|time| elapsed_millis(clock, time))
                 .unwrap_or(0);
             let complete = consume(store, &unit_id, output)?;
+            let staged_present = staged.is_some();
             if complete
                 && !cancellation.is_cancelled()
                 && let (Some(checkpoints), Some(staged)) = (&checkpoints, staged)
@@ -699,9 +713,23 @@ where
                     Ok(()) => prune_guard.dirty = true,
                     Err(error) => {
                         tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
+                        disposition = "not-stored:commit-failed".into();
                     }
                 }
+            } else if staged_present {
+                disposition = if complete {
+                    "not-stored:cancelled"
+                } else {
+                    "not-stored:ingestion-failed"
+                }
+                .into();
             }
+            progress.units[next_ingest].diagnosis = Some(AnalysisUnitDiagnosis {
+                checkpoint: disposition,
+                worker: worker_facts.as_ref().map(|(facts, _)| facts.clone()),
+                examples: worker_facts.map(|(_, examples)| examples).unwrap_or_default(),
+                ..AnalysisUnitDiagnosis::default()
+            });
             if !complete && progress.units[next_ingest].failure_reason.is_none() {
                 progress.units[next_ingest].failure_reason = Some("ingestion-failed".to_owned());
             }
@@ -754,11 +782,14 @@ where
                     )
                     .ok()?;
                     validate_unit_output(&item, &output).ok()?;
-                    output_semantic_checkpoint_complete(item.request.as_ref(), &output)
-                        .then_some(output)
+                    let reusability =
+                        output_checkpoint_reusability(item.request.as_ref(), &output);
+                    reusability.reusable().then(|| {
+                        (output, checkpoint_disposition(true, &reusability))
+                    })
                 });
-                if let Some(output) = cached {
-                    ready.insert(index, (item.unit_id, output, true, None));
+                if let Some((output, disposition)) = cached {
+                    ready.insert(index, (item.unit_id, output, true, None, disposition));
                     continue;
                 }
             }
@@ -904,30 +935,61 @@ where
                     security_violation: false,
                     peak_memory_bytes: None,
                 };
-                ready.insert(index, (unit_id, output, false, None));
+                ready.insert(
+                    index,
+                    (unit_id, output, false, None, "not-stored:worker-failed".into()),
+                );
                 continue;
             }
         };
         // Serialize without publishing. A protocol-valid stream can still be
         // rejected by the Store's cross-unit integrity and coverage checks.
-        let staged = if let (Some(checkpoints), Some(key)) = (&checkpoints, &item.checkpoint_key)
-            && output.error.is_none()
-            && output_semantic_checkpoint_complete(item.request.as_ref(), &output)
-            && !cancellation.is_cancelled()
-            && package_semantic_checkpoint_bound(&item)
-            && validate_inputs(&item, AnalysisInputValidation::CheckpointWrite)
-        {
-            match checkpoints.stage_encoded(key, &output.events) {
-                Ok(staged) => staged,
-                Err(error) => {
-                    tracing::warn!(unit_id = item.unit_id, %error, "analysis unit checkpoint could not be staged");
+        // A partial checkpoint is the same verbatim stream as a complete one:
+        // replay re-emits its diagnostics and incomplete coverage unchanged.
+        let reusability = output_checkpoint_reusability(item.request.as_ref(), &output);
+        let mut disposition = checkpoint_disposition(false, &reusability);
+        let staged = match (&checkpoints, &item.checkpoint_key) {
+            (None, _) => {
+                disposition = "not-stored:cache-disabled".into();
+                None
+            }
+            (Some(_), None) => {
+                disposition = "not-stored:no-checkpoint-key".into();
+                None
+            }
+            (Some(_), Some(_)) if output.error.is_some() => {
+                disposition = "not-stored:worker-failed".into();
+                None
+            }
+            (Some(_), Some(_)) if !reusability.reusable() => None,
+            (Some(_), Some(_)) if cancellation.is_cancelled() => {
+                disposition = "not-stored:cancelled".into();
+                None
+            }
+            (Some(_), Some(_)) if !package_semantic_checkpoint_bound(&item) => {
+                disposition = "not-stored:reference-unbound".into();
+                None
+            }
+            (Some(_), Some(_))
+                if !validate_inputs(&item, AnalysisInputValidation::CheckpointWrite) =>
+            {
+                disposition = "not-stored:inputs-changed".into();
+                None
+            }
+            (Some(checkpoints), Some(key)) => match checkpoints.stage_encoded(key, &output.events) {
+                Ok(Some(staged)) => Some(staged),
+                Ok(None) => {
+                    disposition = "not-stored:checkpoint-size-limit".into();
                     None
                 }
-            }
-        } else {
-            None
+                Err(error) => {
+                    tracing::warn!(unit_id = item.unit_id, %error, "analysis unit checkpoint could not be staged");
+                    disposition = "not-stored:stage-failed".into();
+                    None
+                }
+            },
         };
-        ready.insert(index, (item.unit_id, output, false, staged));
+        ready.insert(index, (item.unit_id, output, false, staged, disposition));
     }
     for (index, _) in pending {
         progress.units[index].status = "cancelled".into();
@@ -985,19 +1047,39 @@ fn stage_prerequisites(work: &[AnalysisWorkItem]) -> Result<Vec<Option<usize>>> 
         .collect()
 }
 
-/// [`semantic_checkpoint_complete`] of a worker output. It reads only the
-/// profile declarations and completions, so only those events are parsed.
-fn output_semantic_checkpoint_complete(request: Option<&Value>, output: &WorkerOutput) -> bool {
+/// Checkpoint eligibility of a worker output. It parses only profile
+/// declarations, completions and diagnostics.
+fn output_checkpoint_reusability(
+    request: Option<&Value>,
+    output: &WorkerOutput,
+) -> CheckpointReusability {
     let events = output
         .events
         .select(|name| {
             matches!(
                 name,
-                "profile_declared" | "profile_completed" | "scan_completed"
+                "profile_declared" | "profile_completed" | "scan_completed" | "diagnostic"
             )
         })
         .collect::<Vec<_>>();
-    semantic_checkpoint_complete(request, &events)
+    checkpoint_reusability(request, &events)
+}
+
+/// A complete stage is always reusable.  An incomplete Web semantic stage is
+/// reusable only when every reason it reports is derived from the checkpoint
+/// key's inputs; every other incomplete stage re-runs.
+fn checkpoint_reusability(request: Option<&Value>, events: &[Value]) -> CheckpointReusability {
+    if semantic_checkpoint_complete(request, events) {
+        return CheckpointReusability::Complete;
+    }
+    match request.and_then(|request| request["stage"].as_str()) {
+        Some("semantic") => match partial_semantic_checkpoint(events) {
+            Ok(()) => CheckpointReusability::Partial,
+            Err(reason) => CheckpointReusability::Rejected(reason),
+        },
+        Some("typed") => CheckpointReusability::Rejected("typed-stage-incomplete".into()),
+        _ => CheckpointReusability::Rejected("stage-incomplete".into()),
+    }
 }
 
 /// A successful protocol stream can still contain a typed graph after SSA or
@@ -1241,6 +1323,7 @@ mod tests {
             protocol_events: 0,
             failure_reason: None,
             loader: BTreeMap::new(),
+            diagnosis: None,
         }
     }
 
@@ -1367,6 +1450,7 @@ mod tests {
                     protocol_events: 0,
                     failure_reason: None,
                     loader: BTreeMap::new(),
+                    diagnosis: None,
                 }],
                 stop_reason: None,
             };

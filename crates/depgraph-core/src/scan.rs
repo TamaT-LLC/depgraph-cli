@@ -1468,10 +1468,11 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     // Restore before propagating execution errors, including cancellation.
     defer_resource_prefixes.store(false, Ordering::Relaxed);
     defer_rust_memory_prefixes.store(false, Ordering::Relaxed);
-    let analysis =
+    let mut analysis =
         restore_deferred_analysis_failures(execution, &deferred_failures, |unit_id, output| {
             consume(store, unit_id, output)
         })?;
+    attach_plan_unknown_references(&mut analysis, &ledger_records, analysis_plan.as_ref());
     failures.extend(
         unit_failures
             .into_inner()
@@ -3583,6 +3584,38 @@ fn retained_typed_reference_fingerprints(
             })
         })
         .collect()
+}
+
+/// Add each unit's static unknown references to its diagnosis.  These come
+/// from the discovery plan, so they are reported even for a unit whose worker
+/// did not produce a stream; worker facts are never filled in for it.
+fn attach_plan_unknown_references(
+    analysis: &mut AnalysisExecutionProgress,
+    ledger_records: &[AnalysisUnitLedgerRecord],
+    plan: Option<&AnalysisPlan>,
+) {
+    let Some(plan) = plan else {
+        return;
+    };
+    for (record, progress) in ledger_records.iter().zip(analysis.units.iter_mut()) {
+        let Some(unit) = plan.unit(&record.unit_id) else {
+            continue;
+        };
+        progress
+            .diagnosis
+            .get_or_insert_with(Default::default)
+            .set_unknown_references(
+                unit.dependency_references
+                    .iter()
+                    .filter(|reference| {
+                        reference.resolution
+                            == crate::analysis_plan::AnalysisDependencyResolution::Unknown
+                    })
+                    .map(|reference| {
+                        (reference.specifier.as_str(), reference.evidence_path.as_deref())
+                    }),
+            );
+    }
 }
 
 fn analysis_ledger_records(

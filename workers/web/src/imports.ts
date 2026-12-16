@@ -5,6 +5,13 @@ import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { isFile, isWithinRoot, normalizeRelative, readJson, readUtf8, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { sourceSpan } from "./source-positions";
+import {
+  isDeclarationFilePath,
+  isRuntimeProvidedModule,
+  RUNTIME_MODULE_DECLARATION_ALIAS_REASON,
+  RUNTIME_MODULE_REASON,
+  RUNTIME_MODULE_VERSION,
+} from "./runtime-modules";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   canonicalizeCondition,
@@ -63,6 +70,8 @@ interface AliasRule {
 export interface ResolverIssue {
   path: string;
   reason: string;
+  /** The module request that produced the issue, when one is known. */
+  specifier?: string;
 }
 
 export interface TypeScriptPathRequest {
@@ -2775,7 +2784,7 @@ export class ModuleResolver {
   #recordDeclarationIssue(sourceFile: string, specifier: string): void {
     const relative = normalizeRelative(path.relative(this.#root, sourceFile));
     if (this.#declarationIssues.size >= 128) return;
-    this.#declarationIssues.set(JSON.stringify([relative, specifier]), { path: relative, reason: "external_declaration_missing_or_ambiguous" });
+    this.#declarationIssues.set(JSON.stringify([relative, specifier]), { path: relative, reason: "external_declaration_missing_or_ambiguous", specifier });
   }
 
   externalDeclarationIssues(): readonly ResolverIssue[] {
@@ -3149,6 +3158,10 @@ export class ModuleResolver {
     }
     const aliases = skipAliases ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
     const aliasMissed = aliases !== null && aliases.length === 0;
+    if (isRuntimeProvidedModule(specifier)) {
+      const runtime = runtimeModuleResolution(specifier, aliases, useTypesCondition);
+      if (runtime !== null) return runtime;
+    }
     if (aliases !== null && aliases.length > 0) {
       return {
         status: "resolved",
@@ -3260,6 +3273,32 @@ export class ModuleResolver {
       ...(conditions.length > 0 ? { condition: canonicalizeCondition({ op: "any", conditions }) } : {}),
     };
   }
+}
+
+/**
+ * A runtime-provided module keeps a path alias as its type evidence: a
+ * type-only request, or an alias that maps to an implementation file, keeps the
+ * ordinary file resolution. A value import whose alias names only declaration
+ * files resolves to the runtime boundary instead, so a `.d.ts` file is never
+ * reported as the module's implementation. An alias that matched but found no
+ * file falls back to the runtime boundary, as the compiler does, but keeps the
+ * alias miss as a heuristic reason instead of an exact identity.
+ */
+function runtimeModuleResolution(
+  specifier: string,
+  aliases: readonly string[] | null,
+  typeOnly: boolean,
+): Resolution | null {
+  const aliasMissed = aliases !== null && aliases.length === 0;
+  if (aliases !== null && !aliasMissed && (typeOnly || !aliases.every(isDeclarationFilePath))) return null;
+  return {
+    status: "external",
+    precision: aliasMissed ? "heuristic" : "exact",
+    targets: [{ kind: "external_package", name: specifier, version: RUNTIME_MODULE_VERSION, locator: specifier }],
+    reason: aliasMissed
+      ? `path_alias_target_not_found,${RUNTIME_MODULE_REASON}`
+      : aliases === null ? RUNTIME_MODULE_REASON : RUNTIME_MODULE_DECLARATION_ALIAS_REASON,
+  };
 }
 
 export function relativeImportPath(root: string, file: string): string {

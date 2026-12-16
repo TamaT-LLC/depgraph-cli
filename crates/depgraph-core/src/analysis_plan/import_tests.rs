@@ -305,3 +305,110 @@ fn cyclic_configs_and_local_lock_entries_do_not_certify_external_imports() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn cloudflare_workers_runtime_module_is_external_only_for_the_exact_specifier() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"worker","version":"1.0.0","private":true}"#,
+    )?;
+    write(
+        temp.path(),
+        "src/index.ts",
+        concat!(
+            "import { WorkerEntrypoint } from \"cloudflare:workers\";\n",
+            "import type { ExecutionContext } from \"cloudflare:workers\";\n",
+            "import { helper } from \"cloudflare:worker\";\n",
+            "import type { Env } from \"workerd:workers\";\n",
+            "import { deep } from \"cloudflare:workers/internal\";\n",
+            "import { upper } from \"Cloudflare:workers\";\n",
+        ),
+    )?;
+    write(
+        temp.path(),
+        "src/util.ts",
+        "import { DurableObject } from \"cloudflare:workers\";\nexport class Counter extends DurableObject {}\n",
+    )?;
+    let plan = plan(temp.path())?;
+    let unit = executable(&plan, ".");
+    let by_specifier = |specifier: &str| {
+        unit.dependency_references
+            .iter()
+            .filter(|reference| reference.specifier == specifier)
+            .collect::<Vec<_>>()
+    };
+    let runtime = by_specifier("cloudflare:workers");
+    // One reference per importing file: the value and type-only imports of
+    // src/index.ts share a specifier, and src/util.ts adds the second.
+    assert_eq!(runtime.len(), 2, "{:?}", unit.dependency_references);
+    assert!(runtime.iter().all(|reference| {
+        reference.resolution == AnalysisDependencyResolution::External
+            && reference.target_unit_id.is_none()
+    }));
+    assert_eq!(
+        runtime
+            .iter()
+            .map(|reference| reference.evidence_path.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("src/index.ts"), Some("src/util.ts")]
+    );
+    for specifier in [
+        "cloudflare:worker",
+        "workerd:workers",
+        "cloudflare:workers/internal",
+        "Cloudflare:workers",
+    ] {
+        let references = by_specifier(specifier);
+        assert_eq!(references.len(), 1, "{specifier}");
+        assert_eq!(
+            references[0].resolution,
+            AnalysisDependencyResolution::Unknown,
+            "{specifier}"
+        );
+    }
+    assert!(unit.unknown_dependencies);
+    Ok(())
+}
+
+#[test]
+fn cloudflare_workers_path_alias_keeps_its_declaration_resolution() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"worker","version":"1.0.0","private":true}"#,
+    )?;
+    write(
+        temp.path(),
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"cloudflare:workers":["./types/cloudflare-workers.d.ts"]}}}"#,
+    )?;
+    write(
+        temp.path(),
+        "types/cloudflare-workers.d.ts",
+        "export declare abstract class WorkerEntrypoint {}\n",
+    )?;
+    write(
+        temp.path(),
+        "src/index.ts",
+        "import { WorkerEntrypoint } from \"cloudflare:workers\";\nexport default class Main extends WorkerEntrypoint {}\n",
+    )?;
+    let plan = plan(temp.path())?;
+    let unit = executable(&plan, ".");
+    let references = unit
+        .dependency_references
+        .iter()
+        .filter(|reference| reference.specifier == "cloudflare:workers")
+        .collect::<Vec<_>>();
+    assert_eq!(references.len(), 1, "{:?}", unit.dependency_references);
+    assert_eq!(
+        references[0].resolution,
+        AnalysisDependencyResolution::Resolved
+    );
+    assert_eq!(references[0].target_unit_id.as_deref(), Some(unit.id.as_str()));
+    assert_eq!(references[0].evidence_path.as_deref(), Some("src/index.ts"));
+    assert!(!unit.unknown_dependencies);
+    Ok(())
+}

@@ -1463,7 +1463,11 @@ async fn run(cli: Cli) -> Result<u8> {
                                 ""
                             },
                         );
+                        print_plan_unknown_references(unit);
                     }
+                    println!(
+                        "worker results: not executed (unresolved sites, missing declarations, TypeScript diagnostics and checkpoint reuse are reported by scan)"
+                    );
                 }
                 return Ok(0);
             }
@@ -1497,6 +1501,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     outcome.coverage.external,
                     outcome.coverage.unresolved
                 );
+                print_analysis_diagnosis(&outcome);
                 for diagnostic in &outcome.diagnostics {
                     eprintln!(
                         "{} [{}] {}",
@@ -4386,6 +4391,109 @@ impl<'a> NodeLabels<'a> {
 /// other node with the file that defines it. File nodes take the path from
 /// their `path` property or `file:<path>` locator, as the Agent node
 /// projection does (Issue #566).
+const DIAGNOSIS_EXAMPLE_LIMIT: usize = 3;
+
+fn print_plan_unknown_references(unit: &depgraph_core::analysis_plan::AnalysisUnit) {
+    let unknown = unit
+        .dependency_references
+        .iter()
+        .filter(|reference| {
+            reference.resolution
+                == depgraph_core::analysis_plan::AnalysisDependencyResolution::Unknown
+        })
+        .collect::<Vec<_>>();
+    if unknown.is_empty() {
+        return;
+    }
+    let examples = unknown
+        .iter()
+        .take(DIAGNOSIS_EXAMPLE_LIMIT)
+        .map(|reference| {
+            format!(
+                "{} ({})",
+                reference.specifier,
+                reference.evidence_path.as_deref().unwrap_or("unknown path")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("  unknown dependencies: {} [{examples}]", unknown.len());
+}
+
+/// Human summary of the per-unit diagnosis.  It prints only facts the scan
+/// recorded; a unit without a worker stream says so instead of showing zeros.
+fn print_analysis_diagnosis(outcome: &depgraph_core::ScanOutcome) {
+    if let Some(coverage) = &outcome.analysis_coverage {
+        println!(
+            "analysis units: {}/{} completed, {} semantic-complete",
+            coverage.completed_units, coverage.expected_units, coverage.semantic_complete_units
+        );
+    }
+    let Some(analysis) = &outcome.analysis else {
+        return;
+    };
+    let mut stages = std::collections::BTreeMap::<&str, (usize, usize, usize)>::new();
+    for unit in &analysis.units {
+        let entry = stages.entry(unit.stage.as_str()).or_default();
+        entry.0 += 1;
+        if unit.reused {
+            entry.1 += 1;
+            if unit
+                .diagnosis
+                .as_ref()
+                .is_some_and(|diagnosis| diagnosis.checkpoint == "reused-partial")
+            {
+                entry.2 += 1;
+            }
+        }
+    }
+    for (stage, (total, reused, partial)) in &stages {
+        println!("reuse {stage}: {reused}/{total} units ({partial} partial)");
+    }
+    for unit in &analysis.units {
+        let Some(diagnosis) = &unit.diagnosis else {
+            continue;
+        };
+        // Semantic units explain why they are not semantic-complete; other
+        // stages are listed only when they produced no worker result.
+        let show = if unit.stage == "semantic" {
+            diagnosis.unknown_dependencies > 0
+                || !diagnosis
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.semantic_complete)
+        } else {
+            diagnosis.worker.is_none()
+        };
+        if !show {
+            continue;
+        }
+        let worker = match &diagnosis.worker {
+            Some(worker) => format!(
+                "unresolved sites {}, missing external declarations {}, missing module declarations {}, TypeScript diagnostics {}, reasons [{}]",
+                worker.unresolved_sites,
+                worker.missing_external_declarations,
+                worker.missing_module_declarations,
+                worker.typescript_diagnostics,
+                worker.incomplete_reasons.join(", ")
+            ),
+            None => "no worker result".to_owned(),
+        };
+        println!(
+            "unit {} [{}]: unknown dependencies {}, {worker}; checkpoint {}",
+            unit.unit_id, unit.stage, diagnosis.unknown_dependencies, diagnosis.checkpoint
+        );
+        for example in &diagnosis.examples {
+            println!(
+                "  {}: {} ({})",
+                example.category,
+                example.specifier.as_deref().unwrap_or("-"),
+                example.path.as_deref().unwrap_or("unknown path")
+            );
+        }
+    }
+}
+
 fn node_label(node: &depgraph_store::NodeRecord) -> Option<String> {
     let property = |key: &str| {
         node.properties
