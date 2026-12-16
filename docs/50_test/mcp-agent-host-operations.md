@@ -110,7 +110,7 @@ retained. A custom global `--store` must be absolute, outside the repository,
 and repeated before `mcp` for setup, status, update, and uninstall.
 
 The stable release workflow exercises every supported host in project and user
-scope in clean temporary homes on macOS arm64/x86_64, Linux arm64/x86_64, and
+scope in clean temporary homes on macOS arm64, Linux arm64/x86_64, and
 Windows x86_64 after the public post-publish evidence is available. It also
 runs repeated setup, status, update, shared-state retention, and final cleanup.
 
