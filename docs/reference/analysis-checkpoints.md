@@ -225,6 +225,11 @@ execution unit:
 | `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored. |
 | `no-previous-checkpoint` | There is no record for this plan unit, stage and chunk position. |
 
+When a re-run Web unit's output is not stored because its read witness
+refuses it (`not-stored:node-modules-changed` or
+`not-stored:lockfile-witness-missing`), `rerun_reasons` compares the key the
+unit was looked up with: a refused witness changes no part of it.
+
 `worker` is absent when the unit's worker stream did not reach
 `scan_completed` (it failed, was cancelled or produced nothing); nothing is
 estimated in its place.

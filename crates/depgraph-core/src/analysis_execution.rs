@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
-use crate::analysis_read_witness::{ReadWitnessState, lockfile_bound};
+use crate::analysis_read_witness::{
+    ReadWitnessState, bind_declarations, lockfile_bound, refresh_index,
+};
 use crate::{
     analysis_checkpoint::{
         ScanBuildCache, StagedUnitCheckpoint, UNIT_KEY_RECORD_CONTRACT, UnitCheckpointKey,
@@ -812,7 +814,7 @@ where
             );
             // After the lockfile binding: a probe list is chosen by whether
             // the checkpoint of the complete key exists.
-            read_witness.bind_declarations(&mut item, checkpoints.as_ref(), root);
+            bind_declarations(&mut item, checkpoints.as_ref(), root);
             bind_reference_fingerprints(
                 index,
                 &mut item,
@@ -848,7 +850,7 @@ where
                 } else if let Some((output, reusability, mut diagnosis)) = cached {
                     diagnosis.checkpoint = checkpoint_disposition(true, &reusability);
                     progress.units[index].diagnosis = Some(diagnosis);
-                    read_witness.refresh_index(&item, Some(checkpoints));
+                    refresh_index(&item, Some(checkpoints));
                     if let Some(record) = key_record(&item) {
                         key_records.insert(index, record);
                     }
@@ -1017,9 +1019,7 @@ where
             read_witness.record_answers(index, !current, &output);
         }
         let witnessed = if output.error.is_none() && reusability.reusable() {
-            read_witness
-                .finalize_declarations(index, &mut item, &output, checkpoints.as_ref(), root)
-                .and_then(|()| read_witness.finalize_semantic(index, &mut item, &output))
+            read_witness.finalize(index, &mut item, &output, checkpoints.as_ref(), root)
         } else {
             Ok(())
         };
