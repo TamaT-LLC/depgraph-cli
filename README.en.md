@@ -159,7 +159,7 @@ reported as a candidate set or as unresolved, with the reason. See
 
 ## Installation
 
-`v0.7.7` provides Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows
+`v0.7.8` provides Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows
 x86-64 packages. Intel macOS is not supported.
 
 - **Homebrew** (macOS Apple Silicon / Linux): `brew install tamat-llc/tap/depgraph`
@@ -209,7 +209,7 @@ anything. See the
 
 The supported line is currently anchored by the published `v0.6.4` Release.
 Changes on `main` after that tag are development changes. See the
-[`v0.7.7` release notes](docs/releases/v0.7.7.md) (Japanese) for the next
+[`v0.7.8` release notes](docs/releases/v0.7.8.md) (Japanese) for the next
 release and migration steps.
 Product support is best effort, without response-time or resolution-time SLAs.
 
