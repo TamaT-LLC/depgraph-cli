@@ -2,7 +2,7 @@ import { externalDeclarationRequests, loadExternalDeclarations } from "./externa
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
-import { normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
+import { hadUnexpectedFailure, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
   extractDependencies,
@@ -3842,12 +3842,49 @@ export async function scan(
     );
   const projectedModel = analysisUnit === null
     ? model
-    : projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks);
+    : {
+      ...projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks),
+      ...(analysisUnit.witness_line_bytes === undefined
+        ? {}
+        : { readWitness: readWitnessProperties(workspace, analysisUnit) }),
+    };
   progress.complete("graph_finalize", {
     dependency_sites: projectedModel.coverage.dependency_sites,
     files_analyzed: projectedModel.coverage.files_analyzed,
   });
   return projectedModel;
+}
+
+/**
+ * What the run read, for its checkpoint key: every run reports the
+ * `node_modules` paths it probed; a semantic run reports the lockfile facts
+ * it read and their projection; a syntax run answers the projections core
+ * asks for on behalf of the semantic checkpoints of the same unit.
+ */
+function readWitnessProperties(workspace: Workspace, request: AnalysisUnitRequest): Record<string, string> {
+  const recorder = workspace.lockfileReads;
+  const probes = nodeModulesProbes(workspace.root);
+  const properties: Record<string, string> = probes === null ? {} : {
+    web_node_modules_probes: JSON.stringify(probes),
+    web_node_modules_reads: JSON.stringify(nodeModulesReads(workspace.root, probes)),
+  };
+  if (request.stage === "semantic") Object.assign(properties, semanticLockfileReads(recorder));
+  if (request.lockfile_projection_queries !== undefined) {
+    properties.web_lockfile_projections = JSON.stringify(
+      request.lockfile_projection_queries.map((query) => recorder.projection(query)),
+    );
+  }
+  return properties;
+}
+
+/**
+ * A semantic run that hit a file system error other than absence may have
+ * missed a file that exists; without its lockfile reads it is not stored.
+ */
+function semanticLockfileReads(recorder: Workspace["lockfileReads"]): Record<string, string> {
+  if (hadUnexpectedFailure()) return {};
+  const reads = recorder.reads();
+  return { web_lockfile_reads: JSON.stringify(reads), web_lockfile_projection: recorder.projection(reads) };
 }
 
 async function readUtf8Batch(root: string, files: readonly string[]): Promise<Array<string | null>> {

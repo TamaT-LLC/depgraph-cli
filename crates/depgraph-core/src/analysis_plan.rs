@@ -225,6 +225,62 @@ pub struct AnalysisUnit {
     pub dependent_ids: Vec<String>,
     pub dependency_references: Vec<AnalysisDependencyReference>,
     pub unknown_dependencies: bool,
+    /// Web only: what a checkpoint key holds instead of `input_fingerprint`
+    /// when it binds the installed declarations and lockfile facts its worker
+    /// read as separate key fields.  Derived; never serialized and never part
+    /// of plan equality.  Absent on a deserialized plan.
+    #[serde(skip)]
+    pub witness_neutral: Derived<Option<WitnessNeutralInput>>,
+    /// The parts of `input_fingerprint` by input kind (`sources`,
+    /// `manifests`, `configs`, `lockfiles`, `profile`,
+    /// `analyzer`, `dependencies`), so a checkpoint miss can name which kind
+    /// changed.  Derived like `witness_neutral_input_fingerprint`.
+    #[serde(skip)]
+    pub checkpoint_parts: Derived<BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WitnessNeutralInput {
+    /// `input_fingerprint` recomputed without the installed declarations and
+    /// with every Web lockfile's content replaced by a constant.
+    pub input_fingerprint: String,
+    /// The digest of every installed declaration, for a key whose run's
+    /// `node_modules` probes are unknown.
+    pub declarations: String,
+}
+
+/// A derived value that does not participate in plan identity.
+#[derive(Clone, Debug, Default)]
+pub struct Derived<T>(pub T);
+
+impl<T> PartialEq for Derived<T> {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl<T> Eq for Derived<T> {}
+
+/// Lockfiles the Web worker reads only into its lockfile fact maps
+/// (`lockInstances`, pnpm importer resolutions and lockfile issues), which
+/// the worker's read witness covers. Only pnpm is listed for now; the bytes
+/// of every other lockfile, Plug'n'Play files included, stay part of every
+/// key.
+pub(crate) const WEB_WITNESSED_LOCKFILES: [&str; 1] = ["pnpm-lock.yaml"];
+
+/// Lockfiles a Web unit's rerun reasons name `lockfiles`, witnessed or not.
+const WEB_LOCKFILES: [&str; 6] = [
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+];
+
+pub(crate) fn is_web_witnessed_lockfile(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    WEB_WITNESSED_LOCKFILES.contains(&name)
 }
 
 impl AnalysisUnit {
@@ -710,6 +766,38 @@ fn discover_analysis_plan_with_exclusions(
         &manifest_paths,
         &config_paths,
     )?;
+    // The same derivation without declarations and over lock-masked digests:
+    // a Web checkpoint key binds what its worker read of both instead.
+    let neutral = {
+        let masked = digests
+            .iter()
+            .map(|(path, digest)| {
+                let digest = if is_web_witnessed_lockfile(path) {
+                    sha256_digest("depgraph-web-lockfile-bound-by-read-witness-v1")
+                } else {
+                    digest.clone()
+                };
+                (path.clone(), digest)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut neutral_units = units.clone();
+        finalize_units(
+            &mut neutral_units,
+            references.clone(),
+            &files,
+            &masked,
+            &input,
+            &fingerprints,
+            None,
+        )?;
+        neutral_units
+            .into_iter()
+            .map(|unit| {
+                let dependencies = unit.checkpoint_parts.0.get("dependencies").cloned();
+                (unit.id, (unit.input_fingerprint, dependencies))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
     finalize_units(
         &mut units,
         references,
@@ -717,8 +805,24 @@ fn discover_analysis_plan_with_exclusions(
         &digests,
         &input,
         &fingerprints,
-        &declarations,
+        Some(&declarations),
     )?;
+    for unit in &mut units {
+        if unit.adapter == AnalysisAdapter::Web
+            && let Some((input, dependencies)) = neutral.get(&unit.id)
+        {
+            unit.witness_neutral = Derived(Some(WitnessNeutralInput {
+                input_fingerprint: input.clone(),
+                declarations: declarations.clone(),
+            }));
+            // A dependency's lockfile bytes are not a dependency change.
+            if let Some(dependencies) = dependencies {
+                unit.checkpoint_parts
+                    .0
+                    .insert("dependencies".into(), dependencies.clone());
+            }
+        }
+    }
     let input_fingerprint = sha256_digest(canonical_json(
         &json!({ "inventory": input_fingerprint, "external_declarations": declarations }),
     ));
@@ -1080,6 +1184,8 @@ impl UnitDraft {
             dependent_ids: Vec::new(),
             dependency_references: Vec::new(),
             unknown_dependencies: false,
+            witness_neutral: Derived::default(),
+            checkpoint_parts: Derived::default(),
         }
     }
 }
@@ -3026,7 +3132,7 @@ fn finalize_units(
     digests: &BTreeMap<String, String>,
     input: &AnalysisPlanInput,
     global: &AnalysisInputFingerprints,
-    declarations: &str,
+    declarations: Option<&str>,
 ) -> Result<()> {
     let all_config_paths = files
         .iter()
@@ -3083,11 +3189,22 @@ fn finalize_units(
         unit.source_fingerprint = fingerprint_paths(digests, &unit.source_paths);
         unit.manifest_fingerprint = fingerprint_paths(digests, &unit.manifest_paths);
         unit.config_fingerprint = fingerprint_paths(digests, &unit.config_paths);
+        let mut parts = BTreeMap::from([("configs".to_owned(), unit.config_fingerprint.clone())]);
         if unit.adapter == AnalysisAdapter::Web {
-            unit.config_fingerprint = sha256_digest(canonical_json(
-                &json!({ "configs": unit.config_fingerprint, "external_declarations": declarations }),
-            ));
+            let (lockfiles, configs): (Vec<_>, Vec<_>) =
+                unit.config_paths.iter().cloned().partition(|path| {
+                    WEB_LOCKFILES.contains(&path.rsplit('/').next().unwrap_or(path))
+                });
+            parts.insert("configs".into(), fingerprint_paths(digests, &configs));
+            parts.insert("lockfiles".into(), fingerprint_paths(digests, &lockfiles));
+            if let Some(declarations) = declarations {
+                unit.config_fingerprint = sha256_digest(canonical_json(&json!({
+                    "configs": unit.config_fingerprint,
+                    "external_declarations": declarations,
+                })));
+            }
         }
+        unit.checkpoint_parts = Derived(parts);
         unit.profile_fingerprint = unit.profile_scope.fingerprint.clone();
         unit.analyzer_fingerprint = global.analyzer_fingerprint.clone();
         let mut refs = references.remove(&unit.id).unwrap_or_default();
@@ -3166,6 +3283,19 @@ fn finalize_units(
         if unit.unknown_dependencies {
             dependency_payload["adapter_fingerprint"] = json!(adapter_fingerprints[&unit.adapter]);
         }
+        // The unit's own references follow from its sources; the part names
+        // only what its dependencies contribute.
+        // A unit that imports its own files lists itself; that is a sources
+        // change.
+        let closure_fingerprint = sha256_digest(canonical_json(&json!({
+            "transitive_dependencies": dependency_payload["transitive_dependencies"]
+                .as_array()
+                .map(|signatures| signatures
+                    .iter()
+                    .filter(|signature| signature["id"] != unit.id.as_str())
+                    .collect::<Vec<_>>()),
+            "adapter_fingerprint": dependency_payload.get("adapter_fingerprint"),
+        })));
         let dependency_fingerprint = sha256_digest(canonical_json(&dependency_payload));
         let input_fingerprint = sha256_digest(canonical_json(&json!({
             "contract_version": ANALYSIS_PLAN_CONTRACT_VERSION,
@@ -3176,11 +3306,24 @@ fn finalize_units(
             "analyzer_fingerprint": unit.analyzer_fingerprint,
             "dependency_fingerprint": dependency_fingerprint,
         })));
-        dep_fingerprints.push((dependency_fingerprint, input_fingerprint));
+        dep_fingerprints.push((
+            dependency_fingerprint,
+            input_fingerprint,
+            closure_fingerprint,
+        ));
     }
-    for (unit, (dependency_fingerprint, input_fingerprint)) in
+    for (unit, (dependency_fingerprint, input_fingerprint, closure_fingerprint)) in
         units.iter_mut().zip(dep_fingerprints)
     {
+        for (name, value) in [
+            ("sources", &unit.source_fingerprint),
+            ("manifests", &unit.manifest_fingerprint),
+            ("profile", &unit.profile_fingerprint),
+            ("analyzer", &unit.analyzer_fingerprint),
+            ("dependencies", &closure_fingerprint),
+        ] {
+            unit.checkpoint_parts.0.insert(name.into(), value.clone());
+        }
         unit.dependency_fingerprint = dependency_fingerprint;
         unit.input_fingerprint = input_fingerprint;
     }
@@ -4951,6 +5094,8 @@ catalog: {}
             dependent_ids: Vec::new(),
             dependency_references: Vec::new(),
             unknown_dependencies: false,
+            witness_neutral: Derived::default(),
+            checkpoint_parts: Derived::default(),
         };
         let units = vec![
             make_unit("web:root-z", AnalysisAdapter::Web, "."),

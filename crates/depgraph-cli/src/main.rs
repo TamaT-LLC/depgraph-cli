@@ -4435,6 +4435,29 @@ fn print_analysis_diagnosis(outcome: &depgraph_core::ScanOutcome) {
     for (stage, (total, reused)) in &stages {
         println!("reuse {stage}: {reused}/{total} units");
     }
+    // Why units that could have replayed ran, by stage and reason.
+    let mut reruns = std::collections::BTreeMap::<(&str, &str), usize>::new();
+    for unit in &analysis.units {
+        for reason in unit
+            .diagnosis
+            .iter()
+            .flat_map(|diagnosis| &diagnosis.rerun_reasons)
+        {
+            *reruns
+                .entry((unit.stage.as_str(), reason.as_str()))
+                .or_default() += 1;
+        }
+    }
+    for stage in stages.keys() {
+        let reasons = reruns
+            .iter()
+            .filter(|((rerun_stage, _), _)| rerun_stage == stage)
+            .map(|((_, reason), count)| format!("{reason} {count}"))
+            .collect::<Vec<_>>();
+        if !reasons.is_empty() {
+            println!("re-run {stage}: {}", reasons.join(", "));
+        }
+    }
     for unit in &analysis.units {
         let Some(diagnosis) = &unit.diagnosis else {
             continue;

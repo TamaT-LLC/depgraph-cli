@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     analysis_checkpoint::{UnitCheckpointKey, UnitCheckpointStore},
-    analysis_execution::{AnalysisExecutionContext, AnalysisInputValidation, AnalysisWorkItem},
+    analysis_execution::{
+        AnalysisExecutionContext, AnalysisInputValidation, AnalysisWorkItem, ReadWitness,
+    },
     analysis_plan::{
         AnalysisAdapter, AnalysisPlan, AnalysisUnit, AnalysisUnitKind, path_belongs_to_adapter,
         plan_analysis_units, plan_analysis_units_with_preflight, source_path_belongs_to_adapter,
@@ -163,7 +165,7 @@ fn source_batch_work_items(
                 batch_context,
                 loader_scope,
             );
-            for (execution_unit_id, request) in requests {
+            for (execution_unit_id, mut request) in requests {
                 let unit_id = format!(
                     "{}:{}:{}",
                     unit.id,
@@ -176,22 +178,53 @@ fn source_batch_work_items(
                     } else {
                         None
                     };
+                // A Web key holds the witness-neutral context; the executor
+                // binds the declarations and lockfile facts the worker read.
+                let read_witness = (context.cache_mode == ScanCacheMode::Enabled
+                    && input_digest.is_some())
+                .then_some(batch_context.read_witness.as_ref())
+                .flatten();
                 let checkpoint_key = if context.cache_mode == ScanCacheMode::Enabled {
                     input_digest
                         .zip(execution_digest)
                         .map(|(input, execution)| UnitCheckpointKey {
                             unit_id: unit_id.clone(),
-                            input_digest: input,
+                            input_digest: read_witness
+                                .map_or(input, |witness| witness.neutral_context.clone()),
                             execution_digest: execution.to_owned(),
                             root_digest: root_digest(context.root),
                             reference_digest: None,
+                            lockfile_digest: read_witness
+                                .map(|witness| witness.lockfile_bytes.clone()),
+                            declaration_digest: None,
                         })
                 } else {
                     None
                 };
+                // A worker that reports its reads keeps them within the line
+                // and output limits this scan enforces.
+                if read_witness.is_some_and(|witness| witness.lockfile_reads)
+                    && let Some(request) = request.as_object_mut()
+                {
+                    request.insert(
+                        "witness_line_bytes".to_owned(),
+                        context.config.scan.max_protocol_line_bytes.into(),
+                    );
+                    request.insert(
+                        "witness_stream_bytes".to_owned(),
+                        context.config.scan.max_protocol_bytes.into(),
+                    );
+                }
+                let read_witness = read_witness.map(|witness| ReadWitness {
+                    lockfile_bytes_digest: witness.lockfile_bytes.clone(),
+                    declarations_digest: witness.declarations.clone(),
+                    lockfile_reads: witness.lockfile_reads && stage == AnalysisStage::Semantic,
+                });
                 work.push((
                     execution_unit_id,
                     AnalysisWorkItem {
+                        read_witness,
+                        key_parts: unit.checkpoint_parts.0.clone(),
                         unit_id,
                         request: Some(request),
                         checkpoint_key,
@@ -422,8 +455,12 @@ pub(crate) async fn prepare_analysis_schedule(
                     execution_digest: execution.clone(),
                     root_digest: root_digest(context.root),
                     reference_digest: None,
+                    lockfile_digest: None,
+                    declaration_digest: None,
                 });
             work.push(AnalysisWorkItem {
+                read_witness: None,
+                key_parts: BTreeMap::new(),
                 unit_id,
                 request: None,
                 checkpoint_key,
@@ -476,6 +513,18 @@ pub(crate) async fn prepare_analysis_schedule(
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // Only a worker that reports its lockfile reads may have its
+            // semantic checkpoints keyed without the lockfile bytes.
+            let lockfile_reads = capabilities
+                .iter()
+                .any(|capability| capability == LOCKFILE_WITNESS_CAPABILITY);
+            let mut batch_contexts = batch_contexts;
+            for witness in batch_contexts
+                .iter_mut()
+                .filter_map(|context| context.read_witness.as_mut())
+            {
+                witness.lockfile_reads = lockfile_reads;
+            }
             scheduled.push(ScheduledAdapter::SourceBatches(Box::new(
                 SourceBatchSchedule {
                     adapter,
@@ -517,11 +566,15 @@ pub(crate) async fn prepare_analysis_schedule(
                             execution_digest: execution.clone(),
                             root_digest: root_digest(context.root),
                             reference_digest: None,
+                            lockfile_digest: None,
+                            declaration_digest: None,
                         })
                 } else {
                     None
                 };
                 work.push(AnalysisWorkItem {
+                    read_witness: None,
+                    key_parts: BTreeMap::new(),
                     unit_id,
                     checkpoint_key,
                     spec: spec.clone(),
@@ -706,6 +759,8 @@ fn analysis_adapter(adapter: AdapterKind) -> AnalysisAdapter {
 #[derive(Clone)]
 struct SourceBatchContext {
     context_fingerprint: String,
+    /// Web only: what a checkpoint key binding the worker's reads holds.
+    read_witness: Option<BatchReadWitness>,
     semantic_reusable: bool,
     // The fingerprint includes manifests and other inputs, but worker
     // context_paths contains source files only. Keep this source-only closure
@@ -844,8 +899,12 @@ fn prepare_source_batch_context_indexed(
     file_cache: &mut BatchFileDigestCache,
     auxiliary_paths: Vec<String>,
 ) -> Result<SourceBatchContext> {
-    let (context_fingerprint, source_context_paths, dependency_witness_paths) =
-        batch_context_fingerprint_indexed(plan, unit, inventory, owner_index, file_cache)?;
+    let BatchContextFingerprint {
+        context: context_fingerprint,
+        worker_context_paths: source_context_paths,
+        dependency_witness_paths,
+        read_witness,
+    } = batch_context_fingerprint_indexed(plan, unit, inventory, owner_index, file_cache)?;
     // Compiler inputs outside the repository need their own content proof.
     // Go's conservative witness permits local/workspace/vendor dependencies
     // and declines reuse for unproved module-cache inputs. Web's compiler host
@@ -868,6 +927,7 @@ fn prepare_source_batch_context_indexed(
     };
     Ok(SourceBatchContext {
         context_fingerprint,
+        read_witness,
         semantic_reusable,
         source_context_paths,
         auxiliary_paths,
@@ -1233,7 +1293,7 @@ fn batch_context_fingerprint_indexed(
     inventory: &[String],
     owner_index: &UnitOwnerIndex<'_>,
     file_cache: &mut BatchFileDigestCache,
-) -> Result<(String, Vec<String>, Vec<String>)> {
+) -> Result<BatchContextFingerprint> {
     // Keep the worker's compiler context separate from the conservative
     // fingerprint context. An unknown dependency invalidates every same
     // adapter checkpoint, but it does not prove that every same-adapter
@@ -1271,6 +1331,17 @@ fn batch_context_fingerprint_indexed(
     let mut digest = Sha256::new();
     digest.update(b"depgraph-unit-context-v2\0");
     digest.update(unit.input_fingerprint.as_bytes());
+    // The same context without declarations and witnessed lockfile bytes,
+    // and a digest of every witnessed lockfile the worker can read here.
+    let witness_neutral = unit.witness_neutral.0.as_ref();
+    let mut neutral = witness_neutral.map(|neutral_input| {
+        let mut neutral = Sha256::new();
+        neutral.update(b"depgraph-unit-context-witness-neutral-v1\0");
+        neutral.update(neutral_input.input_fingerprint.as_bytes());
+        neutral
+    });
+    let mut lockfile_bytes = Sha256::new();
+    lockfile_bytes.update(b"depgraph-web-lockfile-bytes-v1\0");
     let mut worker_context_paths = Vec::new();
     let mut dependency_witness_paths = Vec::new();
     let has_store_path = file_cache.store_path.is_some();
@@ -1279,6 +1350,20 @@ fn batch_context_fingerprint_indexed(
             let absolute = file_cache.root.join(path);
             if file_cache.is_store_artifact(&absolute) {
                 continue;
+            }
+        }
+        let witnessed_lockfile =
+            neutral.is_some() && crate::analysis_plan::is_web_witnessed_lockfile(path);
+        if witnessed_lockfile {
+            let file_digest = file_cache.digest_for(path)?;
+            lockfile_bytes.update((path.len() as u64).to_le_bytes());
+            lockfile_bytes.update(path.as_bytes());
+            match &file_digest {
+                Some(file_digest) => {
+                    lockfile_bytes.update([1]);
+                    lockfile_bytes.update(file_digest);
+                }
+                None => lockfile_bytes.update([0]),
             }
         }
         let belongs = path_belongs_to_adapter(path, unit.adapter);
@@ -1294,6 +1379,15 @@ fn batch_context_fingerprint_indexed(
         let Some(file_digest) = file_cache.digest_for(path)? else {
             continue;
         };
+        if let Some(neutral) = neutral.as_mut() {
+            neutral.update((path.len() as u64).to_le_bytes());
+            neutral.update(path.as_bytes());
+            if witnessed_lockfile {
+                neutral.update(b"lockfile-bound-by-read-witness");
+            } else {
+                neutral.update(file_digest);
+            }
+        }
         dependency_witness_paths.push(path.clone());
         let worker_owned = owner.is_some_and(|owner| worker_ids.contains(owner.id.as_str()));
         if worker_owned && source_path_belongs_to_adapter(path, unit.adapter) {
@@ -1303,11 +1397,35 @@ fn batch_context_fingerprint_indexed(
         digest.update(path.as_bytes());
         digest.update(file_digest);
     }
-    Ok((
-        format!("{:x}", digest.finalize()),
+    Ok(BatchContextFingerprint {
+        context: format!("{:x}", digest.finalize()),
         worker_context_paths,
         dependency_witness_paths,
-    ))
+        read_witness: neutral
+            .zip(witness_neutral)
+            .map(|(neutral, neutral_input)| BatchReadWitness {
+                neutral_context: format!("{:x}", neutral.finalize()),
+                lockfile_bytes: format!("{:x}", lockfile_bytes.finalize()),
+                declarations: neutral_input.declarations.clone(),
+                lockfile_reads: false,
+            }),
+    })
+}
+
+struct BatchContextFingerprint {
+    context: String,
+    worker_context_paths: Vec<String>,
+    dependency_witness_paths: Vec<String>,
+    read_witness: Option<BatchReadWitness>,
+}
+
+#[derive(Clone)]
+struct BatchReadWitness {
+    neutral_context: String,
+    lockfile_bytes: String,
+    declarations: String,
+    /// The worker reports the lockfile facts its semantic runs read.
+    lockfile_reads: bool,
 }
 
 fn go_module_scopes_cover_packages(plan: &AnalysisPlan) -> bool {
@@ -1394,11 +1512,14 @@ fn validate_work_inputs_with_execution_digest(
         // Reuse the shared content witness rather than reparsing every manifest
         // once per chunk. A fresh write/publication check still catches edits
         // during execution, while keys remain selective across separate scans.
-        let request_matches = item
-            .request
-            .as_ref()
-            .and_then(|request| request["context_fingerprint"].as_str())
-            == Some(key.input_digest.as_str());
+        // A key binding the worker's reads holds the witness-neutral digest
+        // the schedule derived next to the request's context fingerprint.
+        let request_matches = item.read_witness.is_some()
+            || item
+                .request
+                .as_ref()
+                .and_then(|request| request["context_fingerprint"].as_str())
+                == Some(key.input_digest.as_str());
         return request_matches
             && input_proof.is_some_and(|proof| match validation {
                 AnalysisInputValidation::Reuse => {
@@ -1503,6 +1624,10 @@ fn execution_digest_from_identities(
         "program":spec.program,"arguments":spec.leading_args})).ok()?;
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
+
+/// Advertised by a Web worker that reports the lockfile facts its semantic
+/// stage read and answers lockfile projection queries.
+pub(crate) const LOCKFILE_WITNESS_CAPABILITY: &str = "analysis-lockfile-witness-v1";
 
 fn root_digest(root: &Path) -> String {
     format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()))
@@ -2274,6 +2399,8 @@ mod tests {
             };
             let unit_id = format!("{}:semantic:chunk", adapter.name());
             let item = AnalysisWorkItem {
+                read_witness: None,
+                key_parts: BTreeMap::new(),
                 unit_id: unit_id.clone(),
                 request: Some(json!({
                     "contract_version": SOURCE_BATCH_CONTRACT,
@@ -2317,6 +2444,8 @@ mod tests {
                 execution_digest: execution,
                 root_digest: root_digest(&root),
                 reference_digest: None,
+                lockfile_digest: None,
+                declaration_digest: None,
             });
             assert!(validate_work_inputs(
                 &context,
@@ -2447,6 +2576,8 @@ mod tests {
 
         let unit_id = "go:semantic:chunk".to_owned();
         let item = AnalysisWorkItem {
+            read_witness: None,
+            key_parts: BTreeMap::new(),
             unit_id: unit_id.clone(),
             request: Some(json!({
                 "contract_version": SOURCE_BATCH_CONTRACT,
@@ -2468,6 +2599,8 @@ mod tests {
                 execution_digest: execution,
                 root_digest: root_digest(&root),
                 reference_digest: None,
+                lockfile_digest: None,
+                declaration_digest: None,
             }),
             spec,
         };
@@ -3064,7 +3197,7 @@ mod tests {
                 "src/inside.ts".to_owned(),
             ],
             files,
-            declarations: String::new(),
+            declarations: Default::default(),
             has_symlinks: false,
             all_digest: String::new(),
         };

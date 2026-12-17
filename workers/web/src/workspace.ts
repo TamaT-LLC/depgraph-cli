@@ -1,6 +1,7 @@
 import path from "node:path";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
+import { LockfileReadRecorder } from "./lockfile-witness";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 
 export interface PackageRecord {
@@ -64,6 +65,8 @@ export interface Workspace {
   manager: string;
   lockfile: string | null;
   lockInstances: Map<string, LockInstance[]>;
+  /** Records the lockfile-derived facts read after discovery. */
+  lockfileReads: LockfileReadRecorder;
   workspaceNode: GraphNode;
   issues: WorkspaceIssue[];
   /** Valid manifests excluded by a workspace glob, retained as standalone scopes. */
@@ -1239,6 +1242,27 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     });
   }
   if (scopes.length === 0) scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map() });
+  // Every later lookup of lockfile-derived facts goes through these wrappers,
+  // so a semantic checkpoint can bind exactly the facts its analysis read.
+  const lockfileReads = new LockfileReadRecorder();
+  lockfileReads.setGlobal({
+    manager,
+    lockfile,
+    scopes: scopes.map((scope) => ({ root: scope.root, manager: scope.manager, lockfile: scope.lockfile })),
+    issues: issues
+      .map((issue) => [issue.code, issue.path, issue.reason])
+      .sort((left, right) => compareUtf8(left.join("\0"), right.join("\0"))),
+  });
+  // A lockfile the parser rejected binds the checkpoint to every fact.
+  if (issues.some((issue) => issue.code === "web.lockfile_invalid" || issue.code === "web.lockfile_unsupported")) {
+    lockfileReads.noteAll();
+  }
+  for (const scope of scopes) {
+    scope.lockInstances = lockfileReads.record(`instances:${scope.root}`, scope.lockInstances);
+    scope.importerResolutions = lockfileReads.record(`importers:${scope.root}`, scope.importerResolutions ?? new Map());
+  }
+  // No scope label can produce this one: scope labels start with `instances:`.
+  const recordedLockInstances = lockfileReads.record("workspace-instances", lockInstances);
   const scopeByRoot = new Map(scopes.map((scope) => [scope.root, scope]));
   const scopeForPackage = (relative: string): WorkspaceScope => {
     const scopeRoot = packageScopeRoots.get(relative) ?? ".";
@@ -1328,7 +1352,8 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     scopes,
     manager,
     lockfile,
-    lockInstances,
+    lockInstances: recordedLockInstances,
+    lockfileReads,
     workspaceNode,
     issues: issues.sort((left, right) => compareUtf8(`${left.path}\0${left.code}`, `${right.path}\0${right.code}`)),
     standaloneManifestPaths,

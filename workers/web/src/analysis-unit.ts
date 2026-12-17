@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { normalizeRelative, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { type LockfileReads, parseLockfileProjectionQueries } from "./lockfile-witness";
 import { compareUtf8 } from "./types";
 
 /** Request contract negotiated by the core for bounded Web source batches. */
@@ -25,6 +26,20 @@ export interface AnalysisUnitRequest {
   auxiliary_paths: string[];
   /** Digest of the complete compiler input closure, supplied by core. */
   context_fingerprint: string;
+  /**
+   * Lockfile read sets of earlier semantic runs whose projection over this
+   * workspace core needs to validate a checkpoint. Sent only to a worker with
+   * the lockfile witness capability.
+   */
+  lockfile_projection_queries?: LockfileReads[];
+  /**
+   * The protocol line limit core enforces, sent when core keys checkpoints by
+   * what the run read. Only then does the run report its read witness, and
+   * only the parts that keep the profile event within this limit.
+   */
+  witness_line_bytes?: number;
+  /** The protocol output limit core enforces, sent with `witness_line_bytes`. */
+  witness_stream_bytes?: number;
 }
 
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
@@ -296,7 +311,25 @@ export function parseAnalysisUnitRequest(value: unknown): AnalysisUnitRequest {
   return {
     ...identity,
     ...execution,
+    ...(record.lockfile_projection_queries === undefined
+      ? {}
+      : { lockfile_projection_queries: parseLockfileProjectionQueries(record.lockfile_projection_queries) }),
+    ...parseWitnessLimits(record),
   };
+}
+
+function parseWitnessLimits(record: Record<string, unknown>): Pick<AnalysisUnitRequest, "witness_line_bytes" | "witness_stream_bytes"> {
+  if (record.witness_line_bytes === undefined && record.witness_stream_bytes === undefined) return {};
+  return {
+    witness_line_bytes: parseWitnessLimit(record.witness_line_bytes, "witness_line_bytes"),
+    witness_stream_bytes: parseWitnessLimit(record.witness_stream_bytes, "witness_stream_bytes"),
+  };
+}
+
+function parseWitnessLimit(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) throw new Error(`analysis unit request ${name} is invalid`);
+  // Core passes its configured limits through; larger than JavaScript counts exactly means no limit here.
+  return Math.min(value, Number.MAX_SAFE_INTEGER);
 }
 
 /** Read a bounded request file and reject trailing JSON or unknown fields. */
@@ -311,6 +344,7 @@ export async function readAnalysisUnitRequest(file: string): Promise<AnalysisUni
   const allowed = new Set([
     "contract_version", "unit_id", "adapter", "unit_root", "source_paths", "stage",
     "context_paths", "chunk_id", "chunk_index", "chunk_count", "auxiliary_paths", "context_fingerprint",
+    "lockfile_projection_queries", "witness_line_bytes", "witness_stream_bytes",
   ]);
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw new Error(`analysis unit request contains unknown field ${key}`);
@@ -388,4 +422,37 @@ export async function validateAnalysisUnitForRoot(
     uniquePaths.push(relative);
   }
   await checkUnitPathsConfined(canonicalRoot, uniquePaths);
+}
+
+type ProfileEvent = { profile: { properties: Record<string, string> } };
+
+function withProperties<Event extends ProfileEvent>(event: Event, properties: Record<string, string>): Event {
+  return { ...event, profile: { ...event.profile, properties: { ...event.profile.properties, ...properties } } };
+}
+
+/** Bytes of an event's protocol line, newline included. */
+export function protocolLineBytes(event: unknown): number {
+  return Buffer.byteLength(JSON.stringify(event)) + 1;
+}
+
+function fits(event: unknown, otherBytes: number, limits: AnalysisUnitRequest): boolean {
+  const line = protocolLineBytes(event);
+  return line <= (limits.witness_line_bytes ?? 0) && otherBytes + line <= (limits.witness_stream_bytes ?? 0);
+}
+
+/**
+ * The profile event with the most of the read witness that keeps its line
+ * within the line limit the request names, and the whole stream, whose other
+ * lines take `otherBytes`, within its output limit: first without the
+ * `node_modules` probes, then without any witness. A missing witness only
+ * costs checkpoint reuse.
+ */
+export function withReadWitness<Event extends ProfileEvent>(
+  event: Event,
+  witness: Record<string, string>,
+  request: AnalysisUnitRequest,
+  otherBytes: number,
+): Event {
+  const { web_node_modules_probes: _probes, web_node_modules_reads: _reads, ...lockfile } = witness;
+  return [withProperties(event, witness), withProperties(event, lockfile)].find((candidate) => fits(candidate, otherBytes, request)) ?? event;
 }

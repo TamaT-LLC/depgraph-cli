@@ -3311,6 +3311,8 @@ mod tests {
                     let mut store = depgraph_store::Store::open_in_memory()?;
                     let config = Config::default();
                     let work = vec![AnalysisWorkItem {
+                        read_witness: None,
+                        key_parts: BTreeMap::new(),
                         unit_id: "go:repository".into(),
                         request: None,
                         checkpoint_key: None,

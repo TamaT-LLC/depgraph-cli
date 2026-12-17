@@ -186,7 +186,10 @@ pub struct AnalysisUnitDiagnosis {
     #[serde(default)]
     pub unknown_dependencies: u64,
     /// `reused-complete`, `reused-partial`, `stored-complete`,
-    /// `stored-partial`, or `not-stored:<reason>`.
+    /// `stored-partial`, or `not-stored:<reason>`. With
+    /// `DEPGRAPH_VERIFY_CHECKPOINTS=1`, a unit whose checkpoint would have
+    /// been reused runs anyway and reports `verified-equal` or
+    /// `verified-differs`.
     #[serde(default)]
     pub checkpoint: String,
     /// Absent when the worker stream did not complete (for example, a failed
@@ -195,6 +198,11 @@ pub struct AnalysisUnitDiagnosis {
     pub worker: Option<AnalysisUnitWorkerFacts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<AnalysisUnitDiagnosisExample>,
+    /// Why a unit with a checkpoint key ran instead of replaying, compared
+    /// with the unit's last committed checkpoint: the input kinds and key
+    /// fields that differ.  Empty when the unit replayed or has no key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rerun_reasons: Vec<String>,
 }
 
 impl AnalysisUnitDiagnosis {

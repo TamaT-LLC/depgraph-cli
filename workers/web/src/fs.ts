@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import type { Dirent, Stats } from "node:fs";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { compareUtf8 } from "./types";
+import { compareUtf8, reportedPropertyBytes } from "./types";
 
 const REPOSITORY_INVENTORY_CONTRACT_VERSION = "depgraph-repository-file-inventory-v1";
 const MAX_REPOSITORY_INVENTORY_BYTES = 64 * 1024 * 1024;
@@ -82,9 +83,103 @@ export function normalizeRelative(value: string): string {
   return normalized === "" ? "." : normalized;
 }
 
+/**
+ * Every path this process resolved or looked up, so a unit run can report
+ * the `node_modules` paths it probed, absent ones included. One worker
+ * process runs one unit, so its in-memory lookup caches cannot hide a probe.
+ */
+let unexpectedFailure = false;
+
+/** Notes a file system error other than absence: the run may have missed a file that exists. */
+export function noteFailure(error: unknown): void {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code !== "ENOENT" && code !== "ENOTDIR") unexpectedFailure = true;
+}
+
+/** Whether the run hit a file system error other than absence. */
+export function hadUnexpectedFailure(): boolean {
+  return unexpectedFailure;
+}
+
+const probedPaths = new Set<string>();
+/** Canonical targets outside `node_modules` that a `node_modules` path resolved to. */
+const linkTargets = new Set<string>();
+/** Canonical location of each path resolved before a read. */
+const resolvedPaths = new Map<string, string>();
+/** SHA-256 of the bytes this process read, by canonical path. */
+const readDigests = new Map<string, string>();
+/**
+ * Core accepts protocol lines up to 1 MiB; the probe list, its read marks
+ * and the lockfile reads share one profile event.
+ */
+const MAX_REPORTED_PROBE_BYTES = 384 * 1024;
+
+export function recordProbe(candidate: string): void {
+  probedPaths.add(path.resolve(candidate));
+}
+
+export function recordRead(canonical: string, bytes: Uint8Array): void {
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  // Two reads that saw different bytes match no observation, so the run is not stored.
+  readDigests.set(canonical, (readDigests.get(canonical) ?? digest) === digest ? digest : "changed");
+}
+
+function throughNodeModules(file: string): boolean {
+  return file.split(path.sep).includes("node_modules");
+}
+
+function underLinkTarget(probed: string): boolean {
+  for (let directory = probed; ; directory = path.dirname(directory)) {
+    if (linkTargets.has(directory)) return true;
+    if (path.dirname(directory) === directory) return false;
+  }
+}
+
+function isReportedProbe(root: string, probed: string): boolean {
+  return isWithinRoot(root, probed) && (throughNodeModules(path.relative(root, probed)) || underLinkTarget(probed));
+}
+
+/**
+ * The probed paths inside `root` under a `node_modules` directory or under a
+ * target a `node_modules` link resolved to, sorted, or `null` when the list
+ * does not fit the profile event.
+ */
+export function nodeModulesProbes(root: string): string[] | null {
+  const sorted = [...probedPaths]
+    .filter((probed) => isReportedProbe(root, probed))
+    .map((probed) => normalizeRelative(path.relative(root, probed)))
+    .sort(compareUtf8);
+  return reportedPropertyBytes(sorted) > MAX_REPORTED_PROBE_BYTES ? null : sorted;
+}
+
+/**
+ * Which of `probes` this process read, as a `0`/`1` string in their order,
+ * and a digest of each read probe with the SHA-256 of the bytes it read, so
+ * core can check that the files it binds still hold those bytes.
+ */
+export function nodeModulesReads(root: string, probes: readonly string[]): { read: string; digest: string } {
+  const digest = createHash("sha256");
+  const read = probes.map((probe) => {
+    const bytes = readDigests.get(resolvedPaths.get(path.resolve(root, probe)) ?? "");
+    if (bytes !== undefined) digest.update(`${probe}\0${bytes}\n`);
+    return bytes === undefined ? "0" : "1";
+  });
+  return { read: read.join(""), digest: digest.digest("hex") };
+}
+
 export function isWithinRoot(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** A file target's relative imports resolve beside it, so its directory is the target. */
+async function noteResolved(root: string, canonicalRoot: string, candidate: string, resolved: string): Promise<void> {
+  resolvedPaths.set(candidate, resolved);
+  const leavesNodeModules = throughNodeModules(path.relative(root, candidate))
+    && !throughNodeModules(path.relative(canonicalRoot, resolved));
+  if (!leavesNodeModules) return;
+  const directory = await isDirectoryTarget(resolved).catch(() => false);
+  linkTargets.add(directory ? resolved : path.dirname(resolved));
 }
 
 /**
@@ -94,12 +189,16 @@ export function isWithinRoot(root: string, candidate: string): boolean {
  * route files), because those paths may themselves be symbolic links.
  */
 export async function resolveWithinRoot(root: string, candidate: string): Promise<string | null> {
+  recordProbe(candidate);
   try {
     let canonicalRoot = path.resolve(root);
     const resolved = await realpath(candidate);
     if (!isWithinRoot(canonicalRoot, resolved)) canonicalRoot = await realpath(canonicalRoot);
-    return isWithinRoot(canonicalRoot, resolved) ? resolved : null;
-  } catch {
+    if (!isWithinRoot(canonicalRoot, resolved)) return null;
+    await noteResolved(root, canonicalRoot, path.resolve(candidate), resolved);
+    return resolved;
+  } catch (error) {
+    noteFailure(error);
     return null;
   }
 }
@@ -108,8 +207,11 @@ export async function readUtf8(root: string, file: string): Promise<string | nul
   const resolved = await resolveWithinRoot(root, file);
   if (resolved === null) return null;
   try {
-    return await readFile(resolved, "utf8");
-  } catch {
+    const bytes = await readFile(resolved);
+    recordRead(resolved, bytes);
+    return bytes.toString("utf8");
+  } catch (error) {
+    noteFailure(error);
     return null;
   }
 }
@@ -404,7 +506,8 @@ export async function isFile(root: string, file: string): Promise<boolean> {
   if (resolved === null) return false;
   try {
     return (await stat(resolved)).isFile();
-  } catch {
+  } catch (error) {
+    noteFailure(error);
     return false;
   }
 }

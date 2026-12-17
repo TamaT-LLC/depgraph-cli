@@ -226,6 +226,8 @@ impl RustSyntaxOnlyRetry {
             request: self.request.clone(),
             checkpoint_key: None,
             spec,
+            read_witness: None,
+            key_parts: BTreeMap::new(),
         }
     }
 }

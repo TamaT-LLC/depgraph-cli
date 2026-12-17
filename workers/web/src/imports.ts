@@ -3,7 +3,7 @@ import { builtinModules, isBuiltin } from "node:module";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
-import { isFile, isWithinRoot, normalizeRelative, readJson, readUtf8, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { isFile, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -1892,10 +1892,12 @@ function externalDeclarationLocator(selection: PackageInstallSelection, version:
 }
 
 async function hasLexicalPackageBoundary(packageDirectory: string): Promise<boolean> {
+  recordProbe(packageDirectory);
   try {
     await lstat(packageDirectory);
     return true;
   } catch (error) {
+    noteFailure(error);
     const code = (error as NodeJS.ErrnoException).code;
     return code !== "ENOENT" && code !== "ENOTDIR";
   }
@@ -1904,7 +1906,7 @@ async function hasLexicalPackageBoundary(packageDirectory: string): Promise<bool
 async function resolveConfinedPackageDir(root: string, packageDirectory: string): Promise<string | null> {
   const resolved = await resolveWithinRoot(root, packageDirectory);
   if (resolved === null) return null;
-  const isDir = await stat(resolved).then((entry) => entry.isDirectory(), () => false);
+  const isDir = await stat(resolved).then((entry) => entry.isDirectory(), (error: unknown) => { noteFailure(error); return false; });
   return isDir ? resolved : null;
 }
 
@@ -2592,6 +2594,7 @@ export class ModuleResolver {
   #hasNodeModulesDirectory(directory: string): Promise<boolean> {
     let cached = this.#nodeModulesDirExists.get(directory);
     if (cached === undefined) {
+      recordProbe(path.join(directory, "node_modules"));
       cached = lstat(path.join(directory, "node_modules")).then(
         () => true,
         (error: NodeJS.ErrnoException) => error.code !== "ENOENT" && error.code !== "ENOTDIR",
@@ -2621,7 +2624,7 @@ export class ModuleResolver {
     if (cached === undefined) {
       cached = resolveWithinRoot(this.#root, candidate).then(async (resolved) => {
         if (resolved === null) return null;
-        return await stat(resolved).then((entry) => (entry.isFile() ? resolved : null), () => null);
+        return await stat(resolved).then((entry) => (entry.isFile() ? resolved : null), (error: unknown) => { noteFailure(error); return null; });
       });
       this.#confinedFileCache.set(candidate, cached);
     }
