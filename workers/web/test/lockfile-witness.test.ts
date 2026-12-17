@@ -136,6 +136,8 @@ test("recorded lockfile facts are read-only and labels are unique", () => {
     workspace.lockInstances = new Map();
     // @ts-expect-error A scope keeps its recorded instances.
     workspace.scopes[0]!.lockInstances = new Map();
+    // @ts-expect-error A recorded importer resolution is read-only.
+    workspace.scopes[0]!.importerResolutions!.get("hono")!.version = "5.0.0";
     // @ts-expect-error A scope keeps its recorded importer resolutions.
     workspace.scopes[0]!.importerResolutions = new Map();
     // @ts-expect-error The workspace keeps its scopes.

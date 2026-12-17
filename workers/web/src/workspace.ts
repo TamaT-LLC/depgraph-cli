@@ -31,8 +31,8 @@ export interface WorkspaceScope {
 }
 
 interface PnpmImporterResolution {
-  specifier: string | null;
-  version: string | null;
+  readonly specifier: string | null;
+  readonly version: string | null;
 }
 
 export interface LockInstance {

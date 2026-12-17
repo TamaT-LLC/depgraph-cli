@@ -204,11 +204,7 @@ fn declaration_lookup(
     else {
         return None;
     };
-    let stored = checkpoints
-        .read_probe_index(&neutral_key(key))
-        .map(|index| index.probes)
-        .unwrap_or_default();
-    stored
+    stored_probe_lists(Some(checkpoints), &neutral_key(key))
         .iter()
         .filter_map(|list| crate::web_declarations::probe_digest(root, list))
         .map(|digest| probes(&digest))
@@ -219,6 +215,17 @@ fn declaration_lookup(
             })
         })
         .or_else(|| Some(all_declarations(&witness.declarations_digest)))
+}
+
+/// The probe lists stored for a unit, latest first.
+fn stored_probe_lists(
+    checkpoints: Option<&UnitCheckpointStore>,
+    neutral: &UnitCheckpointKey,
+) -> Vec<Vec<String>> {
+    checkpoints
+        .and_then(|store| store.read_probe_index(neutral))
+        .map(|index| index.probes)
+        .unwrap_or_default()
 }
 
 /// The declarations a fresh Web output is stored under: the probes the run
@@ -256,11 +263,7 @@ fn declaration_binding(
         return Err("node-modules-changed");
     }
     let neutral = neutral_key(key);
-    let stored = checkpoints
-        .and_then(|store| store.read_probe_index(&neutral))
-        .map(|stored| stored.probes)
-        .unwrap_or_default();
-    let mut lists = stored
+    let mut lists = stored_probe_lists(checkpoints, &neutral)
         .into_iter()
         .filter(|stored| *stored != list)
         .collect::<Vec<_>>();
@@ -350,7 +353,8 @@ impl ReadWitnessState {
     /// witnessed semantic unit, its lockfile projection.  Both bindings are
     /// computed from the unchanged item; the key and the indexes to publish
     /// change only when both hold, so a refused output keeps the key it was
-    /// looked up with.
+    /// looked up with.  A refusal after this call (`witness-unreadable`, or
+    /// one from staging) does not have this guarantee.
     pub(crate) fn finalize(
         &mut self,
         index: usize,
