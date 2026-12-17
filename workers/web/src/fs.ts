@@ -83,11 +83,6 @@ export function normalizeRelative(value: string): string {
   return normalized === "" ? "." : normalized;
 }
 
-/**
- * Every path this process resolved or looked up, so a unit run can report
- * the `node_modules` paths it probed, absent ones included. One worker
- * process runs one unit, so its in-memory lookup caches cannot hide a probe.
- */
 let unexpectedFailure = false;
 
 /** Notes a file system error other than absence: the run may have missed a file that exists. */
@@ -101,6 +96,11 @@ export function hadUnexpectedFailure(): boolean {
   return unexpectedFailure;
 }
 
+/**
+ * Every path this process resolved or looked up, so a unit run can report
+ * the `node_modules` paths it probed, absent ones included. One worker
+ * process runs one unit, so its in-memory lookup caches cannot hide a probe.
+ */
 const probedPaths = new Set<string>();
 /** Canonical targets outside `node_modules` that a `node_modules` path resolved to. */
 const linkTargets = new Set<string>();

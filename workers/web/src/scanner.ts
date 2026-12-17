@@ -3864,17 +3864,17 @@ export async function scan(
 function readWitnessProperties(workspace: Workspace, request: AnalysisUnitRequest): Record<string, string> {
   const recorder = workspace.lockfileReads;
   const probes = nodeModulesProbes(workspace.root);
-  const properties: Record<string, string> = probes === null ? {} : {
-    web_node_modules_probes: JSON.stringify(probes),
-    web_node_modules_reads: JSON.stringify(nodeModulesReads(workspace.root, probes)),
+  const queries = request.lockfile_projection_queries;
+  return {
+    ...(probes === null ? {} : {
+      web_node_modules_probes: JSON.stringify(probes),
+      web_node_modules_reads: JSON.stringify(nodeModulesReads(workspace.root, probes)),
+    }),
+    ...(request.stage === "semantic" ? semanticLockfileReads(recorder) : {}),
+    ...(queries === undefined ? {} : {
+      web_lockfile_projections: JSON.stringify(queries.map((query) => recorder.projection(query))),
+    }),
   };
-  if (request.stage === "semantic") Object.assign(properties, semanticLockfileReads(recorder));
-  if (request.lockfile_projection_queries !== undefined) {
-    properties.web_lockfile_projections = JSON.stringify(
-      request.lockfile_projection_queries.map((query) => recorder.projection(query)),
-    );
-  }
-  return properties;
 }
 
 /**

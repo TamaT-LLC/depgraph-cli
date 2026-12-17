@@ -11,13 +11,17 @@ import {
   MAX_REPORTED_READ_BYTES,
   parseLockfileProjectionQueries,
 } from "../src/lockfile-witness";
-import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
+import {
+  discoverWorkspace,
+  selectPackageInstallCandidates,
+  type LockInstance,
+  type Workspace,
+} from "../src/workspace";
 
 const GLOBAL = { manager: "pnpm", lockfile: "pnpm-lock.yaml", scopes: [], issues: [] };
 
 function recorder(instances: Record<string, unknown>, global: unknown = GLOBAL) {
-  const witness = new LockfileReadRecorder();
-  witness.setGlobal(global);
+  const witness = new LockfileReadRecorder(global);
   const map = witness.record("instances:.", new Map(Object.entries(instances)));
   return { witness, map };
 }
@@ -56,7 +60,7 @@ test("reads are the sorted keys looked up, and a projection covers only those fa
 });
 
 test("enumerating a recorded map makes every fact part of the witness", () => {
-  const enumerations: Array<(map: Map<string, unknown>) => unknown> = [
+  const enumerations: Array<(map: ReadonlyMap<string, unknown>) => unknown> = [
     (map) => map.size,
     (map) => [...map],
     (map) => [...map.keys()],
@@ -106,9 +110,39 @@ test("a read ID longer than core accepts reports every fact", () => {
 
 test("recorded lockfile facts are read-only and labels are unique", () => {
   const { witness, map } = recorder({ hono: ["4.0.0"] });
+  // The type rejects every write, including one to a shared fact value: the
+  // projection hashes the same values the analysis read.
+  // @ts-expect-error A recorded map has no `set`.
   assert.throws(() => map.set("hono", []), /read-only/);
+  // @ts-expect-error A recorded map has no `delete`.
   assert.throws(() => map.delete("hono"), /read-only/);
+  // @ts-expect-error A recorded map has no `clear`.
   assert.throws(() => map.clear(), /read-only/);
+  const versions = witness.record("instances:typed", new Map([["hono", ["4.0.0"]]]));
+  // A compile-time check only: the closure never runs.
+  // @ts-expect-error A recorded value is read-only.
+  void (() => versions.get("hono")?.push("5.0.0"));
+  const instances = witness.record(
+    "instances:instances",
+    new Map<string, LockInstance[]>([["hono", [{ version: "4.0.0", locator: "npm:hono@4.0.0" }]]]),
+  );
+  void (() => {
+    // @ts-expect-error A recorded instance is read-only.
+    instances.get("hono")![0]!.version = "5.0.0";
+  });
+  // Nor can a workspace swap a recorded map for one that records nothing.
+  void ((workspace: Workspace) => {
+    // @ts-expect-error The workspace keeps its recorded instances.
+    workspace.lockInstances = new Map();
+    // @ts-expect-error A scope keeps its recorded instances.
+    workspace.scopes[0]!.lockInstances = new Map();
+    // @ts-expect-error A scope keeps its recorded importer resolutions.
+    workspace.scopes[0]!.importerResolutions = new Map();
+    // @ts-expect-error The workspace keeps its scopes.
+    workspace.scopes[0] = workspace.scopes[1]!;
+    // @ts-expect-error The workspace keeps its recorder.
+    workspace.lockfileReads = new LockfileReadRecorder(null);
+  });
   assert.throws(() => witness.record("instances:.", new Map()), /not unique/);
 });
 

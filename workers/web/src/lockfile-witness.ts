@@ -27,20 +27,23 @@ export type LockfileReads = string[] | typeof ALL_LOCKFILE_READS;
 export class LockfileReadRecorder {
   readonly #maps = new Map<string, ReadonlyMap<string, unknown>>();
   readonly #reads = new Set<string>();
+  readonly #global: unknown;
   #all = false;
-  #global: unknown = null;
 
-  /** Wrap a map whose reads become part of the witness under `label`. */
-  record<V>(label: string, source: ReadonlyMap<string, V>): Map<string, V> {
+  /** `global`: lockfile selection, scopes and validity issues, always part of the witness. */
+  constructor(global: unknown) {
+    this.#global = global;
+  }
+
+  /**
+   * Wrap a map whose reads become part of the witness under `label`. The
+   * values are shared with the projection, so the type allows no write.
+   */
+  record<V>(label: string, source: ReadonlyMap<string, V>): ReadonlyMap<string, Readonly<V>> {
     if (this.#maps.has(label)) throw new Error(`lockfile witness label ${label} is not unique`);
     const map = new RecordedMap<V>(this, label, source);
     this.#maps.set(label, map.unrecorded());
     return map;
-  }
-
-  /** Lockfile selection, scopes and validity issues, always part of the witness. */
-  setGlobal(value: unknown): void {
-    this.#global = value;
   }
 
   noteRead(label: string, key: string): void {

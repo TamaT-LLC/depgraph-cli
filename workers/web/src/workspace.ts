@@ -26,8 +26,8 @@ export interface WorkspaceScope {
   root: string;
   manager: string;
   lockfile: string | null;
-  lockInstances: Map<string, LockInstance[]>;
-  importerResolutions?: ReadonlyMap<string, PnpmImporterResolution>;
+  readonly lockInstances: ReadonlyMap<string, readonly LockInstance[]>;
+  readonly importerResolutions?: ReadonlyMap<string, PnpmImporterResolution>;
 }
 
 interface PnpmImporterResolution {
@@ -36,9 +36,9 @@ interface PnpmImporterResolution {
 }
 
 export interface LockInstance {
-  version: string;
+  readonly version: string;
   /** A manager-native, repository-relative identity for this exact install instance. */
-  locator: string;
+  readonly locator: string;
 }
 
 export type DependencySection = "dependencies" | "devDependencies" | "peerDependencies" | "optionalDependencies";
@@ -61,12 +61,12 @@ export interface Workspace {
   packages: PackageRecord[];
   packageByName: Map<string, PackageRecord[]>;
   packageByScopeName: Map<string, Map<string, PackageRecord[]>>;
-  scopes: WorkspaceScope[];
+  readonly scopes: readonly WorkspaceScope[];
   manager: string;
   lockfile: string | null;
-  lockInstances: Map<string, LockInstance[]>;
+  readonly lockInstances: ReadonlyMap<string, readonly LockInstance[]>;
   /** Records the lockfile-derived facts read after discovery. */
-  lockfileReads: LockfileReadRecorder;
+  readonly lockfileReads: LockfileReadRecorder;
   workspaceNode: GraphNode;
   issues: WorkspaceIssue[];
   /** Valid manifests excluded by a workspace glob, retained as standalone scopes. */
@@ -76,7 +76,7 @@ export interface Workspace {
 
 export interface PackageInstallSelection {
   workspacePackages: PackageRecord[];
-  externalInstances: LockInstance[];
+  externalInstances: readonly LockInstance[];
   precision: "exact" | "overapprox" | "heuristic";
   reason: string | null;
 }
@@ -1244,8 +1244,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   if (scopes.length === 0) scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map() });
   // Every later lookup of lockfile-derived facts goes through these wrappers,
   // so a semantic checkpoint can bind exactly the facts its analysis read.
-  const lockfileReads = new LockfileReadRecorder();
-  lockfileReads.setGlobal({
+  const lockfileReads = new LockfileReadRecorder({
     manager,
     lockfile,
     scopes: scopes.map((scope) => ({ root: scope.root, manager: scope.manager, lockfile: scope.lockfile })),
@@ -1257,16 +1256,17 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   if (issues.some((issue) => issue.code === "web.lockfile_invalid" || issue.code === "web.lockfile_unsupported")) {
     lockfileReads.noteAll();
   }
-  for (const scope of scopes) {
-    scope.lockInstances = lockfileReads.record(`instances:${scope.root}`, scope.lockInstances);
-    scope.importerResolutions = lockfileReads.record(`importers:${scope.root}`, scope.importerResolutions ?? new Map());
-  }
+  const recordedScopes: WorkspaceScope[] = scopes.map((scope) => ({
+    ...scope,
+    lockInstances: lockfileReads.record(`instances:${scope.root}`, scope.lockInstances),
+    importerResolutions: lockfileReads.record(`importers:${scope.root}`, scope.importerResolutions ?? new Map<string, PnpmImporterResolution>()),
+  }));
   // No scope label can produce this one: scope labels start with `instances:`.
   const recordedLockInstances = lockfileReads.record("workspace-instances", lockInstances);
-  const scopeByRoot = new Map(scopes.map((scope) => [scope.root, scope]));
+  const scopeByRoot = new Map(recordedScopes.map((scope) => [scope.root, scope]));
   const scopeForPackage = (relative: string): WorkspaceScope => {
     const scopeRoot = packageScopeRoots.get(relative) ?? ".";
-    return scopeByRoot.get(scopeRoot) ?? scopes[0]!;
+    return scopeByRoot.get(scopeRoot) ?? recordedScopes[0]!;
   };
   const manifests = manifestCandidates;
   const standaloneManifestPaths = manifestCandidates
@@ -1349,7 +1349,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     packages,
     packageByName,
     packageByScopeName,
-    scopes,
+    scopes: recordedScopes,
     manager,
     lockfile,
     lockInstances: recordedLockInstances,
