@@ -9680,7 +9680,7 @@ fn rerun_units(root: &Path, report: &serde_json::Value) -> std::collections::BTr
         .collect()
 }
 
-/// The walk the checkpoint model checks, replayed on the real binary: p1 imports p0, both import `hono`.
+/// A walk over `node_modules` changes on the real binary: p1 imports p0, both import `hono`.
 /// After every step the cached scan equals `--no-cache`, and a unit re-runs
 /// exactly when a `node_modules` path it probed changed.
 #[test]
