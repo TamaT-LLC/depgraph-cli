@@ -20,7 +20,7 @@ import {
 
 const GLOBAL = { manager: "pnpm", lockfile: "pnpm-lock.yaml", scopes: [], issues: [] };
 
-function recorder(instances: Record<string, unknown>, global: unknown = GLOBAL) {
+function recorder(instances: Record<string, object>, global: unknown = GLOBAL) {
   const witness = new LockfileReadRecorder(global);
   const map = witness.record("instances:.", new Map(Object.entries(instances)));
   return { witness, map };
@@ -80,6 +80,74 @@ test("enumerating a recorded map makes every fact part of the witness", () => {
       witness.projection(ALL_LOCKFILE_READS),
     );
   }
+});
+
+/** Deterministic generator (mulberry32), so a failing case reproduces from its seed. */
+function generator(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("for generated lockfiles, a projection changes exactly when a fact that was read changes", () => {
+  const names = ["hono", "@scope/pkg", "zod", "é", "constructor", "__proto__", "a".repeat(200)];
+  const facts: LockInstance[][] = [
+    [],
+    [{ version: "1.0.0", locator: "npm:a@1.0.0" }],
+    [{ version: "2.0.0", locator: "npm:a@2.0.0" }],
+    [{ version: "1.0.0", locator: "npm:a@1.0.0" }, { version: "2.0.0", locator: "npm:a@2.0.0" }],
+  ];
+  const witnessed = (entries: ReadonlyArray<[string, LockInstance[]]>, looked: readonly string[]) => {
+    const witness = new LockfileReadRecorder(GLOBAL);
+    const map = witness.record("instances:.", new Map(entries));
+    for (const name of looked) map.get(name);
+    return witness;
+  };
+  const checked = { unread: 0, read: 0, order: 0 };
+  for (let seed = 1; seed <= 500; seed++) {
+    const random = generator(seed);
+    const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!;
+    const entries = names.filter(() => random() < 0.6).map((name): [string, LockInstance[]] => [name, pick(facts)]);
+    const looked = names.filter(() => random() < 0.4);
+    const reads = witnessed(entries, looked).reads();
+    const digest = witnessed(entries, looked).projection(reads);
+    const context = `seed ${seed}`;
+
+    // Entries nobody read may change, appear or disappear, in any order.
+    const unread = new Map(entries);
+    for (const name of names.filter((name) => !looked.includes(name))) {
+      if (random() < 0.5) unread.delete(name);
+      else unread.set(name, pick(facts));
+    }
+    const shuffled = [...unread].sort(() => random() - 0.5);
+    assert.equal(witnessed(shuffled, looked).projection(reads), digest, context);
+    checked.unread += 1;
+
+    // The order of the reads does not matter.
+    const reordered = witnessed(entries, [...looked].reverse());
+    assert.deepEqual(reordered.reads(), reads, context);
+    assert.equal(reordered.projection(reads), digest, context);
+    checked.order += 1;
+
+    // A fact that was read changes the digest: its instances, or whether it exists.
+    if (looked.length === 0) continue;
+    const name = pick(looked);
+    const current = new Map(entries).get(name);
+    const others = [undefined, ...facts].filter((fact) => JSON.stringify(fact) !== JSON.stringify(current));
+    const next = pick(others);
+    const changed = new Map(entries);
+    if (next === undefined) changed.delete(name);
+    else changed.set(name, next);
+    assert.notEqual(witnessed([...changed], looked).projection(reads), digest, `${context}: ${name}`);
+    checked.read += 1;
+  }
+  // Every property was exercised, not skipped by the generator.
+  assert.deepEqual(checked, { unread: 500, read: checked.read, order: 500 });
+  assert.ok(checked.read > 300, `only ${checked.read} cases changed a fact that was read`);
 });
 
 test("a read list too large for the profile event is reported as every fact", () => {
@@ -146,6 +214,10 @@ test("recorded lockfile facts are read-only and labels are unique", () => {
     workspace.lockfileReads = new LockfileReadRecorder(null);
   });
   assert.throws(() => witness.record("instances:.", new Map()), /not unique/);
+  // A recorded value is an object, so an absent fact cannot look like one:
+  // a projection records both as `null`.
+  // @ts-expect-error A recorded value cannot be null.
+  void (() => witness.record("instances:nullable", new Map([["hono", null]])));
 });
 
 test("projection queries are validated before they can influence a scan", () => {

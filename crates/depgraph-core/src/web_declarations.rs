@@ -358,4 +358,115 @@ mod tests {
         assert!(witness.visit(&canonical, 0).is_err());
         Ok(())
     }
+    /// Deterministic generator (xorshift64), so a failing case reproduces
+    /// from its seed.
+    struct Generator(u64);
+
+    impl Generator {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Observed {
+        Absent,
+        Directory,
+        File(Vec<u8>),
+    }
+
+    fn observed(root: &Path, relative: &str) -> Observed {
+        let path = root.join(relative);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => Observed::Directory,
+            Ok(_) => Observed::File(fs::read(&path).unwrap_or_default()),
+            Err(_) => Observed::Absent,
+        }
+    }
+
+    #[test]
+    fn for_generated_trees_a_probe_digest_changes_exactly_when_a_probed_path_changes() -> Result<()>
+    {
+        const PATHS: [&str; 8] = [
+            "node_modules",
+            "node_modules/a",
+            "node_modules/a/index.d.ts",
+            "node_modules/a/package.json",
+            "node_modules/b/index.d.ts",
+            "packages/p/node_modules/a",
+            "packages/p/node_modules/a/index.d.ts",
+            "packages/p/node_modules/a/package.json",
+        ];
+        const CONTENTS: [&str; 3] = ["export {};", "export declare class A {}", ""];
+        let mut checked = (0, 0);
+        for seed in 1..=40_u64 {
+            let root = tempfile::tempdir()?;
+            let mut random = Generator(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let probed = PATHS
+                .iter()
+                .filter(|_| random.below(2) == 0)
+                .map(|path| (*path).to_owned())
+                .collect::<Vec<_>>();
+            for step in 0..12 {
+                let before = probed
+                    .iter()
+                    .map(|path| observed(root.path(), path))
+                    .collect::<Vec<_>>();
+                let digest = probe_digest(root.path(), &probed);
+                let target = root.path().join(PATHS[random.below(PATHS.len())]);
+                match random.below(3) {
+                    0 => {
+                        // A file cannot have children: replace any file on the way.
+                        for ancestor in target.ancestors().skip(1) {
+                            if ancestor.is_file() {
+                                fs::remove_file(ancestor)?;
+                            }
+                        }
+                        if target.is_dir() {
+                            fs::remove_dir_all(&target)?;
+                        }
+                        fs::create_dir_all(target.parent().context("parent")?)?;
+                        fs::write(&target, CONTENTS[random.below(CONTENTS.len())])?;
+                    }
+                    1 => {
+                        if target.is_dir() {
+                            fs::remove_dir_all(&target)?;
+                        } else if target.is_file() {
+                            fs::remove_file(&target)?;
+                        }
+                    }
+                    _ => {
+                        if target.is_file() {
+                            fs::remove_file(&target)?;
+                        }
+                        if target
+                            .ancestors()
+                            .skip(1)
+                            .all(|ancestor| !ancestor.is_file())
+                        {
+                            fs::create_dir_all(&target)?;
+                        }
+                    }
+                }
+                let after = probed
+                    .iter()
+                    .map(|path| observed(root.path(), path))
+                    .collect::<Vec<_>>();
+                let context = format!("seed {seed}, step {step}, probed {probed:?}");
+                if before == after {
+                    assert_eq!(probe_digest(root.path(), &probed), digest, "{context}");
+                    checked.0 += 1;
+                } else {
+                    assert_ne!(probe_digest(root.path(), &probed), digest, "{context}");
+                    checked.1 += 1;
+                }
+            }
+        }
+        // Both directions were exercised, not skipped by the generator.
+        assert!(checked.0 > 100 && checked.1 > 100, "{checked:?}");
+        Ok(())
+    }
 }

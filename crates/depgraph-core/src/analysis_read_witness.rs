@@ -764,6 +764,42 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_checkpoint_refreshes_only_the_index_that_found_it() -> anyhow::Result<()> {
+        // The latest index is from lockfile Y (projection B). Lockfile Z has
+        // the read facts of an older lockfile X, so a syntax answer bound
+        // projection A and reused X's checkpoint.
+        let bound_to = |projection: &str| AnalysisWorkItem {
+            checkpoint_key: Some(UnitCheckpointKey {
+                lockfile_digest: Some(projection.into()),
+                ..key("unit:semantic")
+            }),
+            ..item("semantic", "bytes-z")
+        };
+        let next_binding = |store: &UnitCheckpointStore| {
+            let mut next = item("semantic", "bytes-z");
+            ReadWitnessState::default().bind_semantic(1, &mut next, None, Some(store));
+            next.checkpoint_key.and_then(|key| key.lockfile_digest)
+        };
+        for (reused, expected) in [(PROJECTION_A, None), (PROJECTION_B, Some(PROJECTION_B))] {
+            let temp = tempfile::tempdir()?;
+            let store = UnitCheckpointStore::open(&temp.path().join("graph.db"), 1 << 20)?;
+            store.write_lockfile_index(&LockfileReadIndex {
+                contract: LOCKFILE_READ_INDEX_CONTRACT.into(),
+                key: key("unit:semantic"),
+                reads: reads(),
+                lockfile_bytes_digest: "bytes-y".into(),
+                projection: PROJECTION_B.into(),
+            })?;
+            refresh_index(&bound_to(reused), Some(&store));
+            // Y's projection must not be filed under Z's bytes: the next scan
+            // of Z would bind it and reuse Y's checkpoint. Only the index
+            // that found the reused checkpoint is refreshed.
+            assert_eq!(next_binding(&store).as_deref(), expected, "reused {reused}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn read_sets_that_do_not_fit_the_worker_request_are_not_asked() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let store = UnitCheckpointStore::open(&temp.path().join("graph.db"), 8 << 20)?;

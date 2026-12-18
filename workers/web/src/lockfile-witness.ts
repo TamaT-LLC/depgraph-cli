@@ -37,9 +37,10 @@ export class LockfileReadRecorder {
 
   /**
    * Wrap a map whose reads become part of the witness under `label`. The
-   * values are shared with the projection, so the type allows no write.
+   * values are shared with the projection, so the type allows no write; they
+   * are objects, so a projection can record an absent fact as `null`.
    */
-  record<V>(label: string, source: ReadonlyMap<string, V>): ReadonlyMap<string, Readonly<V>> {
+  record<V extends object>(label: string, source: ReadonlyMap<string, V>): ReadonlyMap<string, Readonly<V>> {
     if (this.#maps.has(label)) throw new Error(`lockfile witness label ${label} is not unique`);
     const map = new RecordedMap<V>(this, label, source);
     this.#maps.set(label, map.unrecorded());
@@ -107,7 +108,7 @@ function readId(label: string, key: string): string {
   return `${label}\0${key}`;
 }
 
-class RecordedMap<V> extends Map<string, V> {
+class RecordedMap<V extends object> extends Map<string, V> {
   readonly #recorder: LockfileReadRecorder;
   readonly #label: string;
   readonly #plain: Map<string, V>;
