@@ -263,6 +263,9 @@ fn is_input(file: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::property_testing::check;
+    use anyhow::ensure;
+    use std::cell::Cell;
 
     #[test]
     fn declaration_content_and_absence_invalidate_without_runtime_content() -> Result<()> {
@@ -358,19 +361,6 @@ mod tests {
         assert!(witness.visit(&canonical, 0).is_err());
         Ok(())
     }
-    /// Deterministic generator (xorshift64), so a failing case reproduces
-    /// from its seed.
-    struct Generator(u64);
-
-    impl Generator {
-        fn below(&mut self, bound: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % bound as u64) as usize
-        }
-    }
-
     #[derive(Debug, PartialEq)]
     enum Observed {
         Absent,
@@ -401,23 +391,22 @@ mod tests {
             "packages/p/node_modules/a/package.json",
         ];
         const CONTENTS: [&str; 3] = ["export {};", "export declare class A {}", ""];
-        let mut checked = (0, 0);
-        for seed in 1..=40_u64 {
+        let checked = Cell::new((0, 0));
+        check("probe digest", 50, |choices| {
             let root = tempfile::tempdir()?;
-            let mut random = Generator(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let probed = PATHS
-                .iter()
-                .filter(|_| random.below(2) == 0)
-                .map(|path| (*path).to_owned())
+            let probed = choices
+                .subset(&PATHS, 50)
+                .into_iter()
+                .map(str::to_owned)
                 .collect::<Vec<_>>();
-            for step in 0..12 {
+            for step in 0..=choices.below(16) {
                 let before = probed
                     .iter()
                     .map(|path| observed(root.path(), path))
                     .collect::<Vec<_>>();
                 let digest = probe_digest(root.path(), &probed);
-                let target = root.path().join(PATHS[random.below(PATHS.len())]);
-                match random.below(3) {
+                let target = root.path().join(choices.pick(&PATHS));
+                match choices.below(3) {
                     0 => {
                         // A file cannot have children: replace any file on the way.
                         for ancestor in target.ancestors().skip(1) {
@@ -429,7 +418,7 @@ mod tests {
                             fs::remove_dir_all(&target)?;
                         }
                         fs::create_dir_all(target.parent().context("parent")?)?;
-                        fs::write(&target, CONTENTS[random.below(CONTENTS.len())])?;
+                        fs::write(&target, choices.pick(&CONTENTS))?;
                     }
                     1 => {
                         if target.is_dir() {
@@ -455,16 +444,21 @@ mod tests {
                     .iter()
                     .map(|path| observed(root.path(), path))
                     .collect::<Vec<_>>();
-                let context = format!("seed {seed}, step {step}, probed {probed:?}");
-                if before == after {
-                    assert_eq!(probe_digest(root.path(), &probed), digest, "{context}");
-                    checked.0 += 1;
+                let changed = probe_digest(root.path(), &probed) != digest;
+                ensure!(
+                    changed == (before != after),
+                    "step {step}, probed {probed:?}: observed {before:?} -> {after:?}, digest changed: {changed}"
+                );
+                let (equal, differ) = checked.get();
+                checked.set(if changed {
+                    (equal, differ + 1)
                 } else {
-                    assert_ne!(probe_digest(root.path(), &probed), digest, "{context}");
-                    checked.1 += 1;
-                }
+                    (equal + 1, differ)
+                });
             }
-        }
+            Ok(())
+        });
+        let checked = checked.get();
         // Both directions were exercised, not skipped by the generator.
         assert!(checked.0 > 100 && checked.1 > 100, "{checked:?}");
         Ok(())

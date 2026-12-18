@@ -17,6 +17,7 @@ import {
   type LockInstance,
   type Workspace,
 } from "../src/workspace";
+import { check } from "./support/property";
 
 const GLOBAL = { manager: "pnpm", lockfile: "pnpm-lock.yaml", scopes: [], issues: [] };
 
@@ -82,17 +83,6 @@ test("enumerating a recorded map makes every fact part of the witness", () => {
   }
 });
 
-/** Deterministic generator (mulberry32), so a failing case reproduces from its seed. */
-function generator(seed: number): () => number {
-  let state = seed;
-  return () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
-    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
-    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
 test("for generated lockfiles, a projection changes exactly when a fact that was read changes", () => {
   const names = ["hono", "@scope/pkg", "zod", "é", "constructor", "__proto__", "a".repeat(200)];
   const facts: LockInstance[][] = [
@@ -108,46 +98,43 @@ test("for generated lockfiles, a projection changes exactly when a fact that was
     return witness;
   };
   const checked = { unread: 0, read: 0, order: 0 };
-  for (let seed = 1; seed <= 500; seed++) {
-    const random = generator(seed);
-    const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!;
-    const entries = names.filter(() => random() < 0.6).map((name): [string, LockInstance[]] => [name, pick(facts)]);
-    const looked = names.filter(() => random() < 0.4);
+  const cases = check("lockfile projection", 500, (choices) => {
+    const entries = choices.subset(names, 60).map((name): [string, LockInstance[]] => [name, choices.pick(facts)]);
+    const looked = choices.subset(names, 40);
     const reads = witnessed(entries, looked).reads();
     const digest = witnessed(entries, looked).projection(reads);
-    const context = `seed ${seed}`;
 
     // Entries nobody read may change, appear or disappear, in any order.
     const unread = new Map(entries);
     for (const name of names.filter((name) => !looked.includes(name))) {
-      if (random() < 0.5) unread.delete(name);
-      else unread.set(name, pick(facts));
+      if (choices.chance(50)) unread.set(name, choices.pick(facts));
+      else unread.delete(name);
     }
-    const shuffled = [...unread].sort(() => random() - 0.5);
-    assert.equal(witnessed(shuffled, looked).projection(reads), digest, context);
+    assert.equal(witnessed(choices.shuffle([...unread]), looked).projection(reads), digest, "unread facts");
     checked.unread += 1;
 
     // The order of the reads does not matter.
-    const reordered = witnessed(entries, [...looked].reverse());
-    assert.deepEqual(reordered.reads(), reads, context);
-    assert.equal(reordered.projection(reads), digest, context);
+    const reordered = witnessed(entries, choices.shuffle(looked));
+    assert.deepEqual(reordered.reads(), reads, "reordered reads");
+    assert.equal(reordered.projection(reads), digest, "reordered reads");
     checked.order += 1;
 
     // A fact that was read changes the digest: its instances, or whether it exists.
-    if (looked.length === 0) continue;
-    const name = pick(looked);
+    if (looked.length === 0) return;
+    const name = choices.pick(looked);
     const current = new Map(entries).get(name);
-    const others = [undefined, ...facts].filter((fact) => JSON.stringify(fact) !== JSON.stringify(current));
-    const next = pick(others);
+    const next = choices.pick(
+      [undefined, ...facts].filter((fact) => JSON.stringify(fact) !== JSON.stringify(current)),
+    );
     const changed = new Map(entries);
     if (next === undefined) changed.delete(name);
     else changed.set(name, next);
-    assert.notEqual(witnessed([...changed], looked).projection(reads), digest, `${context}: ${name}`);
+    assert.notEqual(witnessed([...changed], looked).projection(reads), digest, `changed ${name}`);
     checked.read += 1;
-  }
+  });
   // Every property was exercised, not skipped by the generator.
-  assert.deepEqual(checked, { unread: 500, read: checked.read, order: 500 });
-  assert.ok(checked.read > 300, `only ${checked.read} cases changed a fact that was read`);
+  assert.deepEqual(checked, { unread: cases, read: checked.read, order: cases });
+  assert.ok(checked.read > cases / 2, `only ${checked.read} of ${cases} cases changed a fact that was read`);
 });
 
 test("a read list too large for the profile event is reported as every fact", () => {
