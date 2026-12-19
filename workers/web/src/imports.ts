@@ -3139,16 +3139,18 @@ export class ModuleResolver {
           reason: "unknown_node_builtin",
         };
       }
-      const locator = specifier.startsWith("node:") ? specifier : `node:${specifier}`;
-      return {
-        status: "external",
-        precision: "exact",
-        targets: [{ kind: "external_package", name: locator, version: "builtin", locator }],
-        reason: null,
-      };
+      return builtinResolution(specifier.startsWith("node:") ? specifier : `node:${specifier}`);
     }
     const aliases = skipAliases ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
     const aliasMissed = aliases !== null && aliases.length === 0;
+    // A value import whose path alias names only declaration files is still
+    // supplied by the runtime; a type-only import keeps the declaration file.
+    // A pattern that finds no file falls back to the runtime, as TypeScript
+    // falls back to ordinary resolution.
+    if (isRuntimeProvidedModule(specifier) && (aliases === null || aliasMissed
+      || (!useTypesCondition && aliases.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
+      return builtinResolution(specifier);
+    }
     if (aliases !== null && aliases.length > 0) {
       return {
         status: "resolved",
@@ -3260,6 +3262,19 @@ export class ModuleResolver {
       ...(conditions.length > 0 ? { condition: canonicalizeCondition({ op: "any", conditions }) } : {}),
     };
   }
+}
+
+/** A module the host runtime or Node.js supplies; the scanner keys it by locator. */
+function builtinResolution(locator: string): Resolution {
+  return { status: "external", precision: "exact", targets: [{ kind: "external_package", name: locator, version: "builtin", locator }], reason: null };
+}
+
+/**
+ * Modules a host runtime supplies, recognised by exact specifier only. A
+ * misspelling or another scheme keeps the ordinary bare-specifier behaviour.
+ */
+export function isRuntimeProvidedModule(specifier: string): boolean {
+  return specifier === "cloudflare:workers";
 }
 
 export function relativeImportPath(root: string, file: string): string {
