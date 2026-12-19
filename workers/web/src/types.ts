@@ -80,6 +80,14 @@ function compareDifferingCodeUnits(
   return compareUtf8Fallback(left, right);
 }
 
+/**
+ * UTF-8 bytes `value` takes as a JSON-encoded string property of a protocol
+ * event, whose line core limits to 1 MiB.
+ */
+export function reportedPropertyBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(value)));
+}
+
 export function compareUtf8(left: string, right: string): number {
   // Rust's protocol canonicalizer sorts serialized JSON as UTF-8 bytes.
   // JavaScript's relational string order uses UTF-16 code units and matches
@@ -282,6 +290,8 @@ export interface ScanModel {
   detectedFrameworks: string[];
   typeScriptProject: TypeScriptProjectSummary;
   frameworkSemantic: FrameworkSemanticSummary;
+  /** What an analysis unit run read, as profile properties for its checkpoint key; the canonical stream drops them. */
+  readWitness?: Record<string, string>;
 }
 
 export interface FrameworkSemanticSummary {

@@ -8,7 +8,10 @@ import {
   analysisUnitLogicalProfileId,
   analysisUnitProfileId,
   parseAnalysisUnitRequest,
+  protocolLineBytes,
   validateAnalysisUnitForRoot,
+  withReadWitness,
+  type AnalysisUnitRequest,
 } from "../src/analysis-unit";
 import { scan } from "../src/scanner";
 import { walkFiles } from "../src/fs";
@@ -80,6 +83,18 @@ test("root workspace manifests stay bounded ancestors of nested analysis units",
   assert.deepEqual(parseAnalysisUnitRequest(request).auxiliary_paths, request.auxiliary_paths);
   for (const auxiliary of ["apps/other/package.json", "tsconfig.json", "../package.json"]) {
     assert.throws(() => parseAnalysisUnitRequest({ ...request, auxiliary_paths: [auxiliary] }));
+  }
+  const limits = { witness_line_bytes: 1024, witness_stream_bytes: 4096 };
+  assert.deepEqual(
+    [parseAnalysisUnitRequest({ ...request, ...limits }).witness_line_bytes, parseAnalysisUnitRequest({ ...request, ...limits }).witness_stream_bytes],
+    [1024, 4096],
+  );
+  assert.equal(
+    parseAnalysisUnitRequest(JSON.parse(JSON.stringify({ ...request, ...limits }).replace("4096", "18446744073709551615"))).witness_stream_bytes,
+    Number.MAX_SAFE_INTEGER,
+  );
+  for (const invalid of [{ witness_line_bytes: 1024 }, { ...limits, witness_stream_bytes: 0 }, { ...limits, witness_line_bytes: "1024" }]) {
+    assert.throws(() => parseAnalysisUnitRequest({ ...request, ...invalid }), /witness_/);
   }
 });
 
@@ -175,6 +190,29 @@ test("analysis-unit profiles differ by chunk while logical stage identity stays 
     analysisUnitLogicalProfileId(first, BASE_PROFILE_ID),
     analysisUnitLogicalProfileId(second, BASE_PROFILE_ID),
   );
+});
+
+test("a read witness is dropped part by part until the profile event fits the line and output limits", () => {
+  const event = { event: "profile_declared", profile: { id: "web", properties: { language: "web" } } };
+  const witness = {
+    web_node_modules_probes: JSON.stringify(["node_modules/".concat("x".repeat(2_000))]),
+    web_node_modules_reads: JSON.stringify({ read: "0", digest: "0".repeat(64) }),
+    web_lockfile_reads: "[]",
+    web_lockfile_projection: "1".repeat(64),
+  };
+  const limits = (line: number, stream = 1 << 30) =>
+    ({ witness_line_bytes: line, witness_stream_bytes: stream }) as AnalysisUnitRequest;
+  const keys = (value: typeof event) => Object.keys(value.profile.properties).sort();
+  const everything = withReadWitness(event, witness, limits(1 << 20), 0);
+  assert.deepEqual(keys(everything), ["language", ...Object.keys(witness)].sort());
+  const full = protocolLineBytes(everything);
+  assert.deepEqual(withReadWitness(event, witness, limits(full), 0), everything, "a line exactly at the limit fits");
+  const lockfileOnly = withReadWitness(event, witness, limits(full - 1), 0);
+  assert.deepEqual(keys(lockfileOnly), ["language", "web_lockfile_projection", "web_lockfile_reads"]);
+  assert.deepEqual(withReadWitness(event, witness, limits(protocolLineBytes(lockfileOnly) - 1), 0), event);
+  // The other lines of the stream count against the output limit.
+  assert.deepEqual(withReadWitness(event, witness, limits(1 << 20, full + 100), 100), everything);
+  assert.deepEqual(keys(withReadWitness(event, witness, limits(1 << 20, full + 100), 101)), keys(lockfileOnly));
 });
 
 test("analysis-unit path lists use protocol UTF-8 ordering", () => {
