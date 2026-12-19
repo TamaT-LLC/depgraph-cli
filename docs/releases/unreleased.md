@@ -10,7 +10,12 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 
 ## 解析単位ごとの診断
 
-- `depgraph scan --json` は `analysis.units[].diagnosis` に、未知の依存数（論理単位ごとに、最後の段階の最初の chunk に 1 回だけ数えます）、ワーカーが報告した未解決サイト数、外部宣言不足数、モジュール宣言不足の TypeScript 診断数、TypeScript 診断数、不完全理由、チェックポイントの扱い（`reused-complete`、`not-stored:<理由>` など）、各分類 3 件までの specifier と参照元の例を出します。ワーカーの出力が `scan_completed` まで届かなかった単位には、ワーカーの集計を出しません。
+- `depgraph scan --json` は `analysis.units[].diagnosis` に、未知の依存数（論理単位ごとに、最後の段階の最初の chunk に 1 回だけ数えます）、ワーカーが報告した未解決サイト数、外部宣言不足数、モジュール宣言不足の TypeScript 診断数、TypeScript 診断数、不完全理由、チェックポイントの扱い（`reused-partial`、`not-stored:<理由>` など）、各分類 3 件までの specifier と参照元の例を出します。ワーカーの出力が `scan_completed` まで届かなかった単位には、ワーカーの集計を出しません。
 - `depgraph scan` のテキスト出力は、段階ごとの再利用数と、`semantic-complete` でない意味解析単位の件数、理由、チェックポイントの扱い、例を表示します。
 - `depgraph scan --plan` はワーカーを実行しません。テキスト出力は単位ごとの未知の参照と例を表示し、ワーカーの結果や再利用は表示しません。
 - MCP の応答には、この診断は含まれません。
+
+## チェックポイントの再利用
+
+- Web の意味解析が不完全でも、不完全理由が入力だけで決まるもの（型宣言不足などによる TypeScript 診断、未解決サイト、定義グラフの不完全）に限り、部分結果を診断と不完全フラグごとチェックポイントに保存して再利用します。失敗（`web.file_read_failed` など）、上限、予算、タイムアウト、切り詰め、読み取り不能に当たった結果は保存しません。再利用した結果は `semantic-complete` に数えず、`--strict` の終了コードも `--no-cache` と同じです。
+- 再利用の条件と、CI の外側のキャッシュキーに含める項目は [Analysis checkpoints](../reference/analysis-checkpoints.md) に記載します。
