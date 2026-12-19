@@ -814,7 +814,7 @@ where
             );
             // After the lockfile binding: a probe list is chosen by whether
             // the checkpoint of the complete key exists.
-            bind_declarations(&mut item);
+            bind_declarations(&mut item, checkpoints.as_ref(), root);
             bind_reference_fingerprints(
                 index,
                 &mut item,
@@ -1019,7 +1019,7 @@ where
             read_witness.record_answers(index, !current, &output);
         }
         let witnessed = if output.error.is_none() && reusability.reusable() {
-            read_witness.finalize(index, &mut item, &output)
+            read_witness.finalize(index, &mut item, &output, checkpoints.as_ref(), root)
         } else {
             Ok(())
         };
