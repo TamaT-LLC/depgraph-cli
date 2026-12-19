@@ -690,6 +690,10 @@ where
     let mut next_ingest = 0;
     let mut started = BTreeMap::<usize, Instant>::new();
     let mut key_records = BTreeMap::<usize, UnitKeyRecord>::new();
+    // With DEPGRAPH_VERIFY_CHECKPOINTS=1 a checkpoint hit still runs: the
+    // fresh output is used and compared with the replayed one.
+    let verify_checkpoints = std::env::var("DEPGRAPH_VERIFY_CHECKPOINTS").as_deref() == Ok("1");
+    let mut replayed_digests = BTreeMap::<usize, Option<String>>::new();
     loop {
         while let Some((unit_id, output, reused, staged)) = ready.remove(&next_ingest) {
             progress.units[next_ingest].protocol_events = output.events.len() as u64;
@@ -797,7 +801,11 @@ where
                         .reusable()
                         .then_some((output, reusability, diagnosis))
                 });
-                if let Some((output, reusability, mut diagnosis)) = cached {
+                if let Some((output, ..)) = &cached
+                    && verify_checkpoints
+                {
+                    replayed_digests.insert(index, verification_digest(&output.events));
+                } else if let Some((output, reusability, mut diagnosis)) = cached {
                     diagnosis.checkpoint = checkpoint_disposition(true, &reusability);
                     progress.units[index].diagnosis = Some(diagnosis);
                     if let Some(record) = key_record(&item) {
@@ -972,6 +980,23 @@ where
             Err(disposition) => (None, disposition),
         };
         diagnosis.checkpoint = disposition;
+        if let Some(replayed) = replayed_digests.remove(&index) {
+            let equal = output.error.is_none()
+                && replayed.is_some()
+                && verification_digest(&output.events) == replayed;
+            if !equal {
+                tracing::warn!(
+                    unit_id = item.unit_id,
+                    "checkpoint differs from a fresh run"
+                );
+            }
+            diagnosis.checkpoint = if equal {
+                "verified-equal"
+            } else {
+                "verified-differs"
+            }
+            .into();
+        }
         if let (Some(checkpoints), Some(record)) = (&checkpoints, key_record(&item)) {
             diagnosis.rerun_reasons = rerun_reasons(
                 checkpoints.read_unit_key_record(&record.unit).as_ref(),
@@ -1066,6 +1091,21 @@ fn stage_prerequisites(work: &[AnalysisWorkItem]) -> Result<Vec<Option<usize>>> 
             Ok(previous)
         })
         .collect()
+}
+
+/// Digest of a unit's events without what may differ between a replay and
+/// a fresh run of the same output: the context echo.
+fn verification_digest(events: &WorkerEvents) -> Option<String> {
+    let mut hasher = Sha256::new();
+    for event in events.as_encoded() {
+        let mut value: Value = serde_json::from_str(event.as_json()).ok()?;
+        if let Some(properties) = value["profile"]["properties"].as_object_mut() {
+            properties.remove("analysis_context_fingerprint");
+        }
+        hasher.update(serde_json::to_vec(&value).ok()?);
+        hasher.update(b"\n");
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 /// Serialize a unit's stream without publishing it, or say why it is not
