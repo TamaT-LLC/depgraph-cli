@@ -9,6 +9,8 @@ export const LOCKFILE_WITNESS_CAPABILITY = "analysis-lockfile-witness-v1" as con
 const PROJECTION_CONTRACT = "depgraph-web-lockfile-projection-v1";
 /** Every read of a recorded map, including iteration, size and missing keys. */
 export const ALL_LOCKFILE_READS = "*" as const;
+export const MAX_LOCKFILE_QUERIES = 64;
+export const MAX_LOCKFILE_QUERY_READS = 100_000;
 /** Core accepts protocol lines up to 1 MiB; the read list keeps well below it. */
 export const MAX_REPORTED_READ_BYTES = 256 * 1024;
 /** Core accepts read IDs of at most this many UTF-8 bytes. */
@@ -174,6 +176,28 @@ class RecordedMap<V extends object> extends Map<string, V> {
     this.#recorder.noteAll();
     return super[Symbol.iterator]();
   }
+}
+
+/** Validate the optional request field before it can influence a scan. */
+export function parseLockfileProjectionQueries(value: unknown): LockfileReads[] {
+  if (!Array.isArray(value) || value.length > MAX_LOCKFILE_QUERIES) {
+    throw new Error("analysis unit request lockfile_projection_queries must be a bounded array");
+  }
+  return value.map((query) => {
+    if (query === ALL_LOCKFILE_READS) return ALL_LOCKFILE_READS;
+    if (!isReadList(query)) {
+      throw new Error("analysis unit request lockfile_projection_queries contains an invalid query");
+    }
+    return [...query];
+  });
+}
+
+function isReadList(query: unknown): query is string[] {
+  return Array.isArray(query) && query.length <= MAX_LOCKFILE_QUERY_READS && query.every(isReadId);
+}
+
+function isReadId(read: unknown): boolean {
+  return typeof read === "string" && read.includes("\0") && fitsReadId(read);
 }
 
 function fitsReadId(read: string): boolean {

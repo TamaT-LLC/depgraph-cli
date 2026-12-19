@@ -37,6 +37,17 @@ pub(crate) struct UnitCheckpointKey {
     /// field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_digest: Option<String>,
+    /// Web only, with `declaration_digest`: `input_digest` is then the
+    /// witness-neutral context digest, and this field binds the lockfiles:
+    /// the projection of the facts a semantic run read, as the worker
+    /// reported it, or else the bytes of every witnessed lockfile.  Absent for
+    /// every other unit, whose key digest is unchanged by these fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile_digest: Option<String>,
+    /// Web only: `all:` and the digest of every installed declaration in the
+    /// root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration_digest: Option<String>,
 }
 
 impl UnitCheckpointKey {
@@ -498,9 +509,53 @@ fn remove_oldest(
     Ok(())
 }
 
+/// The lockfile reads of a stored checkpoint of a witness-neutral key: the
+/// latest one, or the one stored for given lockfile bytes.
+/// It names which facts a later scan must project to find that checkpoint;
+/// it proves nothing by itself, because the checkpoint key binds the
+/// projection and every reuse re-validates the replayed stream.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LockfileReadIndex {
+    pub contract: String,
+    pub key: UnitCheckpointKey,
+    /// The worker's read set: an array of read identifiers, or `"*"`.
+    pub reads: Value,
+    /// Digest of the lockfile bytes the stored run observed.
+    pub lockfile_bytes_digest: String,
+    /// The worker's projection of those bytes over `reads`.
+    pub projection: String,
+}
+
+pub(crate) const LOCKFILE_READ_INDEX_CONTRACT: &str = "depgraph-lockfile-read-index-v1";
 const SIDE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
-const SIDE_FILE_PREFIXES: [&str; 1] = ["unit-key-"];
+const SIDE_FILE_PREFIXES: [&str; 2] = ["lockfile-reads-", "unit-key-"];
 impl UnitCheckpointStore {
+    fn lockfile_index_path(&self, key: &UnitCheckpointKey) -> Result<PathBuf> {
+        Ok(self
+            .directory
+            .join(format!("lockfile-reads-{}.json", key.digest()?)))
+    }
+
+    /// A missing, oversized, malformed or mismatched index is absent; the
+    /// next committed run of the unit replaces it.
+    pub(crate) fn read_lockfile_index(
+        &self,
+        key: &UnitCheckpointKey,
+    ) -> Result<Option<LockfileReadIndex>> {
+        Ok(self
+            .read_side_file::<LockfileReadIndex>(&self.lockfile_index_path(key)?)?
+            .filter(|index| {
+                index.contract == LOCKFILE_READ_INDEX_CONTRACT
+                    && index.key == *key
+                    && valid_lockfile_reads(&index.reads)
+            }))
+    }
+
+    pub(crate) fn write_lockfile_index(&self, index: &LockfileReadIndex) -> Result<()> {
+        self.write_side_file(&self.lockfile_index_path(&index.key)?, index)
+    }
+
     fn unit_key_record_path(&self, unit_id: &str) -> PathBuf {
         self.directory.join(format!(
             "unit-key-{:x}.json",
@@ -570,7 +625,7 @@ pub(crate) const UNIT_KEY_RECORD_CONTRACT: &str = "depgraph-unit-key-record-v1";
 /// Why a unit with a checkpoint key ran instead of replaying: each input
 /// kind whose part differs from the last committed checkpoint's, then each
 /// differing key field (`execution`: worker, toolchain, configuration or
-/// profile plan; `root`; `references`).  `context` is the rest of the input digest (files
+/// profile plan; `root`; `references`; `lockfile-reads`; `declarations`).  `context` is the rest of the input digest (files
 /// the plan parts do not name, such as a same-adapter file a unit with an
 /// unknown dependency is keyed by); it is named only when no part differs.
 /// `no-previous-checkpoint` means nothing was recorded for the unit, and
@@ -603,6 +658,14 @@ pub(crate) fn rerun_reasons(
             "references",
             previous.key.reference_digest != key.reference_digest,
         ),
+        (
+            "lockfile-reads",
+            previous.key.lockfile_digest != key.lockfile_digest,
+        ),
+        (
+            "declarations",
+            previous.key.declaration_digest != key.declaration_digest,
+        ),
     ] {
         if changed {
             reasons.push(name.into());
@@ -615,6 +678,24 @@ pub(crate) fn rerun_reasons(
         reasons.push("checkpoint-unavailable".into());
     }
     reasons
+}
+
+/// The worker reports reads as sorted, unique `label\0key` strings, or `"*"`.
+pub(crate) fn valid_lockfile_reads(reads: &Value) -> bool {
+    match reads {
+        Value::String(all) => all == "*",
+        Value::Array(items) => {
+            items.len() <= 100_000
+                && items.iter().all(|item| {
+                    item.as_str()
+                        .is_some_and(|read| read.contains('\0') && read.len() <= 8_192)
+                })
+                && items
+                    .windows(2)
+                    .all(|pair| pair[0].as_str() < pair[1].as_str())
+        }
+        _ => false,
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -884,6 +965,8 @@ mod tests {
             execution_digest: "toolchain".into(),
             root_digest: "root".into(),
             reference_digest: None,
+            lockfile_digest: None,
+            declaration_digest: None,
         }
     }
 
@@ -949,9 +1032,13 @@ mod tests {
         assert_eq!(reasons(&key(), &parts("b", "b")), ["lockfiles", "sources"]);
         let worker = UnitCheckpointKey {
             execution_digest: "other".into(),
+            lockfile_digest: Some("projection".into()),
             ..key()
         };
-        assert_eq!(reasons(&worker, &parts("a", "a")), ["execution"]);
+        assert_eq!(
+            reasons(&worker, &parts("a", "a")),
+            ["execution", "lockfile-reads"]
+        );
         let context = UnitCheckpointKey {
             input_digest: "other".into(),
             ..key()

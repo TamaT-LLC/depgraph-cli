@@ -18,11 +18,18 @@ Checkpoints are files next to the Store, not rows in it:
 ```
 
 The directory holds one `<sha256 of the key>.json` file per checkpoint
-(contract `depgraph-analysis-checkpoint-v1`), and one kind of side file:
+(contract `depgraph-analysis-checkpoint-v1`), and two kinds of side files:
 
+- `lockfile-reads-<sha256>.json` (contract `depgraph-lockfile-read-index-v1`)
+  holds the lockfile facts a Web semantic run read, once as the unit's latest
+  and once per lockfile content it was valid for (see
+  [Lockfile updates](#lockfile-updates)).
 - `unit-key-<sha256>.json` (contract `depgraph-unit-key-record-v1`) holds the
   key and key parts of the last committed or reused checkpoint of each plan
   unit and stage (see [Why a unit was not reused](#why-a-unit-was-not-reused)).
+
+A checkpoint stores the unit's output without the lockfile reads the worker
+reported for these side files.
 
 A side file that is unreadable, larger than 4 MiB, not JSON or of another
 contract is treated as absent. After each commit, the oldest checkpoints are
@@ -37,10 +44,12 @@ A checkpoint is reused only when every part of its key is equal:
 | Key part | Contents |
 | --- | --- |
 | `unit_id` | The execution unit. |
-| `input_digest` | The unit's input fingerprint (sources, manifests, configuration files such as `tsconfig.json` and lockfiles, and the profile) plus the owned files of its dependency closure. |
+| `input_digest` | The unit's input fingerprint (sources, manifests, configuration files such as `tsconfig.json` and lockfiles, and the profile) plus the owned files of its dependency closure. For a Web unit, the bytes of `pnpm-lock.yaml` files and the installed packages are left out; `lockfile_digest` and `declaration_digest` bind them. |
 | `execution_digest` | The worker artifact and toolchain identities, the worker program path and arguments, and the scan configuration from `.depgraph.toml`. |
 | `root_digest` | The SHA-256 of the scanned root path. A checkout at another path does not reuse checkpoints. |
 | `reference_digest` | The reference closure, for units that bind one. |
+| `lockfile_digest` | Web units only. The bytes of every `pnpm-lock.yaml` in the root; for a Web semantic unit whose worker reports lockfile reads, the projection of the lockfile facts the run read instead. |
+| `declaration_digest` | Web units only. `all:` and a digest of every installed declaration in the root. |
 
 The checkpoint file also stores the contract, the key and a digest of its
 events. A file that is truncated, oversized, not JSON, of another contract or
@@ -75,6 +84,50 @@ It never counts as `semantic-complete`, so `semantic_complete_units`,
 `--strict` and the exit code are the same as with `--no-cache`. Any other
 incomplete result is not stored, and the unit runs on every scan.
 
+## Lockfile updates
+
+The syntax stage of a Web unit binds the bytes of every `pnpm-lock.yaml` in
+the root, and every unit of other languages binds the bytes of the lockfiles
+in its inputs: any change to one of them re-runs the unit.
+
+A Web semantic unit binds the lockfile facts its run read instead of the
+lockfile bytes, when its worker advertises the `analysis-lockfile-witness-v1`
+capability. The worker records every lookup of a lockfile-derived package
+instance or importer resolution, including lookups of names that are absent;
+an iteration over such a map records the whole map. A read list that takes
+more than 256 KiB of UTF-8 in the worker's profile event, or that holds a read
+of more than 8,192 bytes of UTF-8, is reported as every fact. The projection always
+includes the package manager, the selected lockfile, the workspace scopes and
+the lockfile validity issues. Only `pnpm-lock.yaml` is witnessed. The bytes of every other lockfile,
+Yarn Plug'n'Play files included, stay in the input fingerprint, so any change
+to them re-runs the unit. When the worker reports an invalid or unsupported
+lockfile, the read set is every fact, so any change to the parsed facts
+re-runs the semantic unit.
+
+On a later scan:
+
+- If a stored run saw the current lockfile bytes, its projection is the
+  current one. This also holds after the lockfile changes and changes back.
+- Otherwise the unit's syntax run of this scan computes the projection of the
+  stored read set over the current lockfile. The syntax checkpoint is not
+  replayed in this case, so the answer always comes from the current file.
+- If there is no stored read set, or the answer is missing or invalid, the
+  semantic unit runs again. A syntax request carries at most 64 distinct read
+  sets and stays below the worker's 4 MiB request limit; a read set that does
+  not fit is not asked, and its semantic unit runs again.
+
+The semantic checkpoint is reused only when the current projection equals the
+one in its key. A lockfile change that only touches entries the run never
+looked up, or only reorders them, therefore keeps the semantic checkpoint. A
+change to a resolution target, a transitive dependency, the lockfile selection
+or its validity changes a fact the run read, and re-runs the unit. Core never
+parses lockfile text: the worker computes every projection. The read set and
+the projection are removed from the stream before ingestion, so the Store
+receives the same data with or without the cache.
+
+Changes to type declarations, `tsconfig.json`, `.depgraph.toml`, the worker
+or the toolchain change other key parts and also re-run the unit.
+
 ## Why a unit was not reused
 
 `depgraph scan --json` reports `analysis.units[].diagnosis` for each
@@ -97,8 +150,10 @@ execution unit:
 | Reason | What changed |
 | --- | --- |
 | `sources`, `manifests`, `configs`, `lockfiles`, `profile`, `analyzer` | That part of the unit's own inputs. `lockfiles` is a separate part only for Web units; for other units lockfiles are inside `configs`. |
+| `declarations` | `declaration_digest`: an installed declaration in the root changed. |
 | `dependencies` | The inputs of the unit's dependency closure. |
 | `execution`, `root`, `references` | The key part of the same name. |
+| `lockfile-reads` | `lockfile_digest`: the `pnpm-lock.yaml` bytes of a Web unit, or the projection of the lockfile facts a Web semantic run read. |
 | `context` | Only the input digest, for a reason no other part names. |
 | `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored. |
 | `no-previous-checkpoint` | There is no record for this plan unit, stage and chunk position. |
@@ -117,7 +172,8 @@ With the environment variable `DEPGRAPH_VERIFY_CHECKPOINTS=1`, `depgraph scan`
 runs every unit whose checkpoint would have been reused, uses the fresh
 result, and compares it with the replayed one. The unit reports
 `verified-equal` or `verified-differs`, and a difference is also logged as a
-warning. The comparison ignores the echoed context fingerprint. The scan
+warning. The comparison ignores what a replay legitimately does not
+reproduce: the read witness and the echoed context fingerprint. The scan
 result is that of the fresh runs, so verification never changes it.
 
 `depgraph scan --plan` runs no worker, so it prints no worker facts, no
