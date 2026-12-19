@@ -226,9 +226,10 @@
     "AnalysisUnitDiagnosis": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["unknown_dependencies"],
+      "required": ["unknown_dependencies", "checkpoint"],
       "properties": {
         "unknown_dependencies": { "type": "integer", "minimum": 0 },
+        "checkpoint": { "type": "string" },
         "worker": { "$ref": "#/$defs/AnalysisUnitWorkerFacts" },
         "examples": { "type": "array", "items": { "$ref": "#/$defs/AnalysisUnitDiagnosisExample" } }
       }
