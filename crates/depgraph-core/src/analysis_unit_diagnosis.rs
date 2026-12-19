@@ -186,7 +186,10 @@ pub struct AnalysisUnitDiagnosis {
     #[serde(default)]
     pub unknown_dependencies: u64,
     /// `reused-complete`, `reused-partial`, `stored-complete`,
-    /// `stored-partial`, or `not-stored:<reason>`.
+    /// `stored-partial`, or `not-stored:<reason>`. With
+    /// `DEPGRAPH_VERIFY_CHECKPOINTS=1`, a unit whose checkpoint would have
+    /// been reused runs anyway and reports `verified-equal` or
+    /// `verified-differs`.
     #[serde(default)]
     pub checkpoint: String,
     /// Absent when the worker stream did not complete (for example, a failed

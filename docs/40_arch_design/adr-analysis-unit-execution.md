@@ -138,6 +138,7 @@ V2 keys include the logical dependency closure and auxiliary inputs, including a
 Unrelated units can retain syntax and eligible typed/semantic checkpoints across scans.
 An incomplete Web semantic stream is eligible only when every incompleteness reason derives from the key's inputs; its replay keeps the incomplete coverage and never counts as semantic-complete (see [Analysis checkpoints](../reference/analysis-checkpoints.md)).
 Unknown dependencies conservatively include the adapter's input set.
+`DEPGRAPH_VERIFY_CHECKPOINTS=1` runs units whose checkpoints would be reused and compares the results, without changing the scan result.
 A per-unit key record (`unit-key-*.json`) keeps the parts of the last committed key so that a re-run can name the parts that changed; it never decides reuse.
 Go typed and semantic reuse also require a scoped dependency witness for repository-local replacements, workspace members, or inventory-covered vendored files.
 A checksum entry alone does not certify the bytes in an external module cache, so unproved remote dependencies disable typed/semantic reuse while retaining syntax checkpoints.
