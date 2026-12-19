@@ -83,6 +83,19 @@ export function normalizeRelative(value: string): string {
   return normalized === "" ? "." : normalized;
 }
 
+let unexpectedFailure = false;
+
+/** Notes a file system error other than absence: the run may have missed a file that exists. */
+export function noteFailure(error: unknown): void {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code !== "ENOENT" && code !== "ENOTDIR") unexpectedFailure = true;
+}
+
+/** Whether the run hit a file system error other than absence. */
+export function hadUnexpectedFailure(): boolean {
+  return unexpectedFailure;
+}
+
 /**
  * Every path this process resolved or looked up, so a unit run can report
  * the `node_modules` paths it probed, absent ones included. One worker
@@ -184,7 +197,8 @@ export async function resolveWithinRoot(root: string, candidate: string): Promis
     if (!isWithinRoot(canonicalRoot, resolved)) return null;
     await noteResolved(root, canonicalRoot, path.resolve(candidate), resolved);
     return resolved;
-  } catch {
+  } catch (error) {
+    noteFailure(error);
     return null;
   }
 }
@@ -196,7 +210,8 @@ export async function readUtf8(root: string, file: string): Promise<string | nul
     const bytes = await readFile(resolved);
     recordRead(resolved, bytes);
     return bytes.toString("utf8");
-  } catch {
+  } catch (error) {
+    noteFailure(error);
     return null;
   }
 }
@@ -491,7 +506,8 @@ export async function isFile(root: string, file: string): Promise<boolean> {
   if (resolved === null) return false;
   try {
     return (await stat(resolved)).isFile();
-  } catch {
+  } catch (error) {
+    noteFailure(error);
     return false;
   }
 }
