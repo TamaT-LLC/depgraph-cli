@@ -44,8 +44,9 @@ pub(crate) struct UnitCheckpointKey {
     /// every other unit, whose key digest is unchanged by these fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile_digest: Option<String>,
-    /// Web only: `all:` and the digest of every installed declaration in the
-    /// root.
+    /// Web only: `probes:` and the digest of the `node_modules` paths the run
+    /// probed, as they are now, or `all:` and the digest of every installed
+    /// declaration when the probes are unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration_digest: Option<String>,
 }
@@ -529,12 +530,57 @@ pub(crate) struct LockfileReadIndex {
 
 pub(crate) const LOCKFILE_READ_INDEX_CONTRACT: &str = "depgraph-lockfile-read-index-v1";
 const SIDE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
-const SIDE_FILE_PREFIXES: [&str; 2] = ["lockfile-reads-", "unit-key-"];
+const SIDE_FILE_PREFIXES: [&str; 3] = ["lockfile-reads-", "node-modules-probes-", "unit-key-"];
+
+/// The `node_modules` paths the last stored runs of a witness-neutral key
+/// probed, most recent first.  Like [`LockfileReadIndex`] it only names what
+/// a later scan must re-read to find a checkpoint: the key binds the digest
+/// of those paths as they are, so a list proves nothing by itself.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProbeIndex {
+    pub contract: String,
+    pub key: UnitCheckpointKey,
+    pub probes: Vec<Vec<String>>,
+}
+
+pub(crate) const PROBE_INDEX_CONTRACT: &str = "depgraph-node-modules-probe-index-v1";
+/// Probe lists kept per key, so returning to an earlier `node_modules` state
+/// finds that state's checkpoint again.
+pub(crate) const MAX_PROBE_LISTS: usize = 4;
+
 impl UnitCheckpointStore {
     fn lockfile_index_path(&self, key: &UnitCheckpointKey) -> Result<PathBuf> {
         Ok(self
             .directory
             .join(format!("lockfile-reads-{}.json", key.digest()?)))
+    }
+
+    fn probe_index_path(&self, key: &UnitCheckpointKey) -> Result<PathBuf> {
+        Ok(self
+            .directory
+            .join(format!("node-modules-probes-{}.json", key.digest()?)))
+    }
+
+    /// Like [`Self::read_lockfile_index`]: anything unusable is absent.
+    pub(crate) fn read_probe_index(&self, key: &UnitCheckpointKey) -> Option<ProbeIndex> {
+        self.read_side_file::<ProbeIndex>(&self.probe_index_path(key).ok()?)
+            .ok()
+            .flatten()
+            .filter(|index| index.contract == PROBE_INDEX_CONTRACT && index.key == *key)
+    }
+
+    pub(crate) fn write_probe_index(&self, index: &ProbeIndex) -> Result<()> {
+        self.write_side_file(&self.probe_index_path(&index.key)?, index)
+    }
+
+    /// Whether a checkpoint file exists for `key`; reading it still
+    /// authenticates the content.
+    pub(crate) fn contains(&self, key: &UnitCheckpointKey) -> bool {
+        key.digest().is_ok_and(|digest| {
+            fs::symlink_metadata(self.directory.join(format!("{digest}.json")))
+                .is_ok_and(|metadata| metadata.is_file())
+        })
     }
 
     /// A missing, oversized, malformed or mismatched index is absent; the

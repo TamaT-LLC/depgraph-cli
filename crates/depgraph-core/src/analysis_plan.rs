@@ -234,7 +234,7 @@ pub struct AnalysisUnit {
     /// The parts of `input_fingerprint` by input kind (`sources`,
     /// `manifests`, `configs`, `lockfiles`, `profile`,
     /// `analyzer`, `dependencies`), so a checkpoint miss can name which kind
-    /// changed.  Derived; never serialized and never part of plan equality.
+    /// changed.  Derived like `witness_neutral_input_fingerprint`.
     #[serde(skip)]
     pub checkpoint_parts: Derived<BTreeMap<String, String>>,
 }
