@@ -9611,6 +9611,89 @@ fn assert_checkpoint_files_parse(cache: &Path, context: &str) {
 /// Damaged or incompatible checkpoint files are a cache miss, are replaced,
 /// and never change the scan result.
 #[test]
+fn verified_checkpoints_report_whether_a_fresh_run_agrees() {
+    use sha2::{Digest, Sha256};
+
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    write_pnpm_workers_project(root.path());
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    let verify = [("DEPGRAPH_VERIFY_CHECKPOINTS", "1")];
+    workers_scan(&worker, root.path(), &store, &[], 0);
+    let uncached = workers_scan(
+        &worker,
+        root.path(),
+        &cache.path().join("uncached.sqlite"),
+        &["--no-cache"],
+        0,
+    );
+    let dispositions = |scan: &WorkersScan| -> Vec<(String, String)> {
+        scan.report["analysis"]["units"]
+            .as_array()
+            .expect("analysis units")
+            .iter()
+            .map(|unit| {
+                assert_eq!(unit["reused"], false, "{unit:#}");
+                (
+                    unit["stage"].as_str().unwrap().to_owned(),
+                    unit["diagnosis"]["checkpoint"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let verified = workers_scan_with_env(&worker, root.path(), &store, &[], 0, &verify);
+    assert_matches_uncached(&verified, &uncached, "verified scan");
+    assert_eq!(
+        dispositions(&verified),
+        [
+            ("syntax".to_owned(), "verified-equal".to_owned()),
+            ("semantic".to_owned(), "verified-equal".to_owned())
+        ]
+    );
+
+    // Stale checkpoints: their diagnostic text no longer matches the analyzer.
+    let mut tampered = 0;
+    for path in checkpoint_files(cache.path()) {
+        let mut checkpoint: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let Some(events) = checkpoint["events"].as_array_mut() else {
+            continue;
+        };
+        let Some(message) = events
+            .iter_mut()
+            .find(|event| event["event"] == "diagnostic")
+            .and_then(|event| event["diagnostic"]["message"].as_str().map(str::to_owned))
+        else {
+            continue;
+        };
+        for event in events.iter_mut() {
+            if event["diagnostic"]["message"] == message.as_str() {
+                event["diagnostic"]["message"] = format!("{message} (stale)").into();
+            }
+        }
+        let digest = Sha256::digest(serde_json::to_vec(&checkpoint["events"]).unwrap());
+        checkpoint["payload_digest"] = format!("{digest:x}").into();
+        fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        tampered += 1;
+    }
+    assert_eq!(tampered, 2, "both checkpoints have a diagnostic");
+    let detected = workers_scan_with_env(&worker, root.path(), &store, &[], 0, &verify);
+    assert_matches_uncached(&detected, &uncached, "stale checkpoint verified");
+    assert_eq!(
+        dispositions(&detected),
+        [
+            ("syntax".to_owned(), "verified-differs".to_owned()),
+            ("semantic".to_owned(), "verified-differs".to_owned())
+        ]
+    );
+}
+
+/// Damaged or incompatible checkpoint files are a cache miss, are replaced,
+/// and never change the scan result.
+#[test]
 fn damaged_checkpoints_are_discarded_and_rescanned() {
     let Some(worker) = web_worker_for_e2e() else {
         return;

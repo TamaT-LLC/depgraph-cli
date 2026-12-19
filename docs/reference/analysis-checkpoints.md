@@ -88,7 +88,7 @@ execution unit:
 | `worker.missing_module_declarations` | Emitted TypeScript diagnostics of the isolated program (TS2307, TS2688, TS2792, TS7016) that report a missing module or type declaration. At most 256 diagnostics are emitted per program. |
 | `worker.typescript_diagnostics` | Unique TypeScript diagnostics of the isolated program, counted before the emission cap. |
 | `worker.incomplete_reasons` | The completeness reasons of the unit's completions. |
-| `checkpoint` | `reused-complete`, `reused-partial`, `stored-complete`, `stored-partial` or `not-stored:<reason>`. It is empty for a unit that was never started. |
+| `checkpoint` | `reused-complete`, `reused-partial`, `stored-complete`, `stored-partial` or `not-stored:<reason>`; `verified-equal` or `verified-differs` with checkpoint verification (see below). It is empty for a unit that was never started. |
 | `rerun_reasons` | Why the unit ran instead of replaying a checkpoint, compared with the key of the last checkpoint of the same plan unit, stage and chunk position. See below. Absent when the unit was reused or not started, and with `--no-cache`. |
 | `examples` | Up to 3 examples per category (`unknown_dependency`, `unresolved_site`, `missing_external_declaration`, `missing_module_declaration`) with the specifier and the referencing path. |
 
@@ -112,6 +112,13 @@ reused. For each stage with re-run units it prints one `re-run <stage>:` line wi
 the count of each reason. For each semantic unit that is not `semantic-complete` or has unknown
 references, and for each other unit without a worker stream, it prints the
 counts, reasons, checkpoint outcome and examples above.
+
+With the environment variable `DEPGRAPH_VERIFY_CHECKPOINTS=1`, `depgraph scan`
+runs every unit whose checkpoint would have been reused, uses the fresh
+result, and compares it with the replayed one. The unit reports
+`verified-equal` or `verified-differs`, and a difference is also logged as a
+warning. The comparison ignores the echoed context fingerprint. The scan
+result is that of the fresh runs, so verification never changes it.
 
 `depgraph scan --plan` runs no worker, so it prints no worker facts, no
 checkpoint outcome and no re-run reasons. Its text output lists each unit's unknown references with
