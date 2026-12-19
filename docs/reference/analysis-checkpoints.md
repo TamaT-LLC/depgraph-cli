@@ -18,7 +18,17 @@ Checkpoints are files next to the Store, not rows in it:
 ```
 
 The directory holds one `<sha256 of the key>.json` file per checkpoint
-(contract `depgraph-analysis-checkpoint-v1`).
+(contract `depgraph-analysis-checkpoint-v1`), and one kind of side file:
+
+- `unit-key-<sha256>.json` (contract `depgraph-unit-key-record-v1`) holds the
+  key and key parts of the last committed or reused checkpoint of each plan
+  unit and stage (see [Why a unit was not reused](#why-a-unit-was-not-reused)).
+
+A side file that is unreadable, larger than 4 MiB, not JSON or of another
+contract is treated as absent. After each commit, the oldest checkpoints are
+removed beyond 4,096 files, and the oldest side files beyond 16,384 files.
+Each group is also limited to 8 times the checkpoint size limit in bytes.
+Side files never take the place of a checkpoint.
 
 ## What a checkpoint key binds
 
@@ -79,19 +89,32 @@ execution unit:
 | `worker.typescript_diagnostics` | Unique TypeScript diagnostics of the isolated program, counted before the emission cap. |
 | `worker.incomplete_reasons` | The completeness reasons of the unit's completions. |
 | `checkpoint` | `reused-complete`, `reused-partial`, `stored-complete`, `stored-partial` or `not-stored:<reason>`. It is empty for a unit that was never started. |
+| `rerun_reasons` | Why the unit ran instead of replaying a checkpoint, compared with the key of the last checkpoint of the same plan unit, stage and chunk position. See below. Absent when the unit was reused or not started, and with `--no-cache`. |
 | `examples` | Up to 3 examples per category (`unknown_dependency`, `unresolved_site`, `missing_external_declaration`, `missing_module_declaration`) with the specifier and the referencing path. |
+
+`rerun_reasons` names each part that differs from the last key:
+
+| Reason | What changed |
+| --- | --- |
+| `sources`, `manifests`, `configs`, `lockfiles`, `profile`, `analyzer` | That part of the unit's own inputs. `lockfiles` is a separate part only for Web units; for other units lockfiles are inside `configs`. |
+| `dependencies` | The inputs of the unit's dependency closure. |
+| `execution`, `root`, `references` | The key part of the same name. |
+| `context` | Only the input digest, for a reason no other part names. |
+| `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored. |
+| `no-previous-checkpoint` | There is no record for this plan unit, stage and chunk position. |
 
 `worker` is absent when the unit's worker stream did not reach
 `scan_completed` (it failed, was cancelled or produced nothing); nothing is
 estimated in its place.
 
 The text output of `depgraph scan` prints, per stage, how many units were
-reused. For each semantic unit that is not `semantic-complete` or has unknown
+reused. For each stage with re-run units it prints one `re-run <stage>:` line with
+the count of each reason. For each semantic unit that is not `semantic-complete` or has unknown
 references, and for each other unit without a worker stream, it prints the
 counts, reasons, checkpoint outcome and examples above.
 
-`depgraph scan --plan` runs no worker, so it prints no worker facts and no
-checkpoint outcome. Its text output lists each unit's unknown references with
+`depgraph scan --plan` runs no worker, so it prints no worker facts, no
+checkpoint outcome and no re-run reasons. Its text output lists each unit's unknown references with
 up to 3 examples.
 
 The MCP tools do not return the per-unit diagnosis.

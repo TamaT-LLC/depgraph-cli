@@ -9628,7 +9628,13 @@ fn damaged_checkpoints_are_discarded_and_rescanned() {
         0,
     );
     assert_matches_uncached(&first, &uncached, "first scan");
-    let checkpoints = checkpoint_files(cache.path()).len();
+    let checkpoints = checkpoint_files(cache.path())
+        .into_iter()
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            !["unit-key-"].iter().any(|prefix| name.starts_with(prefix))
+        })
+        .count();
     assert_eq!(checkpoints, 2);
 
     type Damage = fn(&[u8]) -> Vec<u8>;
@@ -9789,4 +9795,75 @@ fn cloudflare_workers_declaration_path_alias_is_complete_and_reused() {
         semantic_unit(&rescan.report)["diagnosis"]["checkpoint"],
         "reused-complete"
     );
+}
+
+/// `scan --plan` lists each unit's unknown specifiers with the file that
+/// references them, and `scan` adds the worker's facts and checkpoint outcome.
+/// Lookalikes of `cloudflare:workers` stay unknown.
+#[test]
+fn scan_text_reports_unit_reasons_and_examples() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_cloudflare_workers_project(root.path());
+    fs::write(
+        root.path().join("src/typo.ts"),
+        "import { DurableObject } from \"cloudflare:worker\";\nimport { env } from \"workerd:workers\";\nexport { DurableObject, env };\n",
+    )
+    .unwrap();
+    let store = cache.path().join("graph.sqlite");
+    let text = |worker: Option<&Path>, extra: &[&str]| -> String {
+        let mut command = Command::cargo_bin("depgraph").unwrap();
+        if let Some(worker) = worker {
+            command.env("DEPGRAPH_WEB_WORKER", worker);
+        }
+        let output = command
+            .arg("--store")
+            .arg(&store)
+            .args(["scan", root.path().to_str().unwrap()])
+            .args(extra)
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(output).unwrap()
+    };
+    let plan = text(None, &["--plan"]);
+    for expected in [
+        "  unknown dependencies: 2\n",
+        "  unknown_dependency: cloudflare:worker (src/typo.ts)\n",
+        "  unknown_dependency: workerd:workers (src/typo.ts)\n",
+    ] {
+        assert!(plan.contains(expected), "missing {expected:?} in:\n{plan}");
+    }
+    assert!(!plan.contains("checkpoint"), "{plan}");
+
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let scanned = text(Some(&worker), &[]);
+    for expected in [
+        "reuse semantic: 0/1 units\n",
+        "re-run semantic: no-previous-checkpoint 1\n",
+        "unknown dependencies 2, unresolved sites ",
+        "; checkpoint stored-partial\n",
+        "  missing_module_declaration: cloudflare:workers (src/index.ts)\n",
+        "  unknown_dependency: cloudflare:worker (src/typo.ts)\n",
+    ] {
+        assert!(
+            scanned.contains(expected),
+            "missing {expected:?} in:\n{scanned}"
+        );
+    }
+    let rescanned = text(Some(&worker), &[]);
+    for expected in [
+        "reuse semantic: 1/1 units\n",
+        "; checkpoint reused-partial\n",
+    ] {
+        assert!(
+            rescanned.contains(expected),
+            "missing {expected:?} in:\n{rescanned}"
+        );
+    }
+    assert!(!rescanned.contains("re-run "), "{rescanned}");
 }
