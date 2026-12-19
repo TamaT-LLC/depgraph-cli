@@ -5,6 +5,7 @@
 
 use std::{
     borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufWriter, Read, Write},
     ops::Range,
@@ -434,38 +435,186 @@ impl UnitCheckpointStore {
         Ok(true)
     }
 
+    /// Checkpoints (with refinements) and the side files that index them are
+    /// pruned separately, oldest first, each within its own limits, so side
+    /// files never evict checkpoints.
     pub(crate) fn prune(&self) -> Result<()> {
-        let mut entries = Vec::new();
-        let mut total = 0_u64;
+        let mut checkpoints = Vec::new();
+        let mut side_files = Vec::new();
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
-            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+            let path = entry.path();
+            let Some(stem) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|_| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            else {
                 continue;
-            }
-            let metadata = fs::symlink_metadata(entry.path())?;
+            };
+            let metadata = fs::symlink_metadata(&path)?;
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 continue;
             }
-            total = total.saturating_add(metadata.len());
-            entries.push((metadata.modified()?, entry.path(), metadata.len()));
+            let group = if SIDE_FILE_PREFIXES
+                .iter()
+                .any(|prefix| stem.starts_with(prefix))
+            {
+                &mut side_files
+            } else {
+                &mut checkpoints
+            };
+            group.push((metadata.modified()?, path, metadata.len()));
         }
-        entries.sort();
-        let mut count = entries.len();
         let max_total = (self.max_bytes as u64).saturating_mul(8);
-        for (_, path, size) in entries {
-            if count <= MAX_ENTRIES && total <= max_total {
-                break;
-            }
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            total = total.saturating_sub(size);
-            count -= 1;
+        remove_oldest(checkpoints, MAX_ENTRIES, max_total)?;
+        // A checkpoint has up to four side files (two lockfile read indexes,
+        // a probe index and a key record).
+        remove_oldest(side_files, 4 * MAX_ENTRIES, max_total)
+    }
+}
+
+fn remove_oldest(
+    mut entries: Vec<(std::time::SystemTime, PathBuf, u64)>,
+    max_count: usize,
+    max_total: u64,
+) -> Result<()> {
+    entries.sort();
+    let mut count = entries.len();
+    let mut total = entries
+        .iter()
+        .fold(0_u64, |total, (_, _, size)| total.saturating_add(*size));
+    for (_, path, size) in entries {
+        if count <= max_count && total <= max_total {
+            break;
         }
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        total = total.saturating_sub(size);
+        count -= 1;
+    }
+    Ok(())
+}
+
+const SIDE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SIDE_FILE_PREFIXES: [&str; 1] = ["unit-key-"];
+impl UnitCheckpointStore {
+    fn unit_key_record_path(&self, unit_id: &str) -> PathBuf {
+        self.directory.join(format!(
+            "unit-key-{:x}.json",
+            Sha256::digest(unit_id.as_bytes())
+        ))
+    }
+
+    /// The key parts of the unit's last committed checkpoint, if readable.
+    pub(crate) fn read_unit_key_record(&self, unit: &str) -> Option<UnitKeyRecord> {
+        self.read_side_file::<UnitKeyRecord>(&self.unit_key_record_path(unit))
+            .ok()
+            .flatten()
+            .filter(|record| record.contract == UNIT_KEY_RECORD_CONTRACT && record.unit == unit)
+    }
+
+    pub(crate) fn write_unit_key_record(&self, record: &UnitKeyRecord) -> Result<()> {
+        self.write_side_file(&self.unit_key_record_path(&record.unit), record)
+    }
+
+    fn read_side_file<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Result<Option<T>> {
+        let limit = self.max_bytes.min(SIDE_FILE_MAX_BYTES);
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() || metadata.len() > limit as u64 {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        open_checkpoint(path)?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok((bytes.len() <= limit)
+            .then(|| serde_json::from_slice(&bytes).ok())
+            .flatten())
+    }
+
+    fn write_side_file(&self, path: &Path, value: &impl Serialize) -> Result<()> {
+        let bytes = serde_json::to_vec(value)?;
+        if bytes.len() > self.max_bytes.min(SIDE_FILE_MAX_BYTES) {
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
+}
+
+/// What the last committed checkpoint of an execution unit was keyed by.
+/// It only explains a later miss; no checkpoint is found through it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UnitKeyRecord {
+    pub contract: String,
+    /// The plan unit, stage and chunk position (`<unit>:<stage>:<index>`);
+    /// otherwise the execution unit.
+    pub unit: String,
+    pub key: UnitCheckpointKey,
+    pub parts: BTreeMap<String, String>,
+}
+
+pub(crate) const UNIT_KEY_RECORD_CONTRACT: &str = "depgraph-unit-key-record-v1";
+
+/// Why a unit with a checkpoint key ran instead of replaying: each input
+/// kind whose part differs from the last committed checkpoint's, then each
+/// differing key field (`execution`: worker, toolchain, configuration or
+/// profile plan; `root`; `references`).  `context` is the rest of the input digest (files
+/// the plan parts do not name, such as a same-adapter file a unit with an
+/// unknown dependency is keyed by); it is named only when no part differs.
+/// `no-previous-checkpoint` means nothing was recorded for the unit, and
+/// `checkpoint-unavailable` an unchanged key whose checkpoint is gone or
+/// unusable.
+pub(crate) fn rerun_reasons(
+    previous: Option<&UnitKeyRecord>,
+    key: &UnitCheckpointKey,
+    parts: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let Some(previous) = previous else {
+        return vec!["no-previous-checkpoint".into()];
+    };
+    let mut reasons = previous
+        .parts
+        .keys()
+        .chain(parts.keys())
+        .filter(|name| previous.parts.get(*name) != parts.get(*name))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    for (name, changed) in [
+        (
+            "execution",
+            previous.key.execution_digest != key.execution_digest,
+        ),
+        ("root", previous.key.root_digest != key.root_digest),
+        (
+            "references",
+            previous.key.reference_digest != key.reference_digest,
+        ),
+    ] {
+        if changed {
+            reasons.push(name.into());
+        }
+    }
+    if reasons.is_empty() && previous.key.input_digest != key.input_digest {
+        reasons.push("context".into());
+    }
+    if reasons.is_empty() {
+        reasons.push("checkpoint-unavailable".into());
+    }
+    reasons
 }
 
 #[derive(Deserialize, Serialize)]
@@ -736,6 +885,86 @@ mod tests {
             root_digest: "root".into(),
             reference_digest: None,
         }
+    }
+
+    #[test]
+    fn side_files_do_not_evict_checkpoints() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&temp.path().join("scan.sqlite"), 1 << 20)?;
+        let checkpoint = store.directory.join(format!("{}.json", "a".repeat(64)));
+        fs::write(&checkpoint, "{}")?;
+        let filetime = |path: &Path, seconds: u64| -> Result<()> {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(time)?;
+            Ok(())
+        };
+        filetime(&checkpoint, 1)?;
+        for index in 0..=MAX_ENTRIES {
+            let side = store.directory.join(format!("unit-key-{index:064x}.json"));
+            fs::write(&side, "{}")?;
+            filetime(&side, 2)?;
+        }
+        store.prune()?;
+        assert!(
+            checkpoint.is_file(),
+            "the oldest checkpoint survives side files"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_miss_names_the_changed_parts_of_the_last_committed_key() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&temp.path().join("scan.sqlite"), 1 << 20)?;
+        let parts = |lockfiles: &str, sources: &str| {
+            BTreeMap::from([
+                ("lockfiles".to_owned(), lockfiles.to_owned()),
+                ("sources".to_owned(), sources.to_owned()),
+            ])
+        };
+        assert_eq!(
+            rerun_reasons(
+                store.read_unit_key_record("go:service").as_ref(),
+                &key(),
+                &parts("a", "a")
+            ),
+            ["no-previous-checkpoint"]
+        );
+        store.write_unit_key_record(&UnitKeyRecord {
+            contract: UNIT_KEY_RECORD_CONTRACT.into(),
+            unit: "go:service".into(),
+            key: key(),
+            parts: parts("a", "a"),
+        })?;
+        let previous = store.read_unit_key_record("go:service");
+        assert!(previous.is_some());
+        assert!(store.read_unit_key_record("go:other").is_none());
+        let reasons = |key: &UnitCheckpointKey, parts: &BTreeMap<String, String>| {
+            rerun_reasons(previous.as_ref(), key, parts)
+        };
+        assert_eq!(reasons(&key(), &parts("b", "a")), ["lockfiles"]);
+        assert_eq!(reasons(&key(), &parts("b", "b")), ["lockfiles", "sources"]);
+        let worker = UnitCheckpointKey {
+            execution_digest: "other".into(),
+            ..key()
+        };
+        assert_eq!(reasons(&worker, &parts("a", "a")), ["execution"]);
+        let context = UnitCheckpointKey {
+            input_digest: "other".into(),
+            ..key()
+        };
+        assert_eq!(reasons(&context, &parts("a", "a")), ["context"]);
+        assert_eq!(
+            reasons(&key(), &parts("a", "a")),
+            ["checkpoint-unavailable"]
+        );
+        // An unreadable record is treated as absent.
+        fs::write(store.unit_key_record_path("go:service"), "{")?;
+        assert!(store.read_unit_key_record("go:service").is_none());
+        Ok(())
     }
 
     fn events() -> Vec<Value> {

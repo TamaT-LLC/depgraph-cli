@@ -231,6 +231,7 @@
         "unknown_dependencies": { "type": "integer", "minimum": 0 },
         "checkpoint": { "type": "string" },
         "worker": { "$ref": "#/$defs/AnalysisUnitWorkerFacts" },
+        "rerun_reasons": { "type": "array", "items": { "type": "string" } },
         "examples": { "type": "array", "items": { "$ref": "#/$defs/AnalysisUnitDiagnosisExample" } }
       }
     },

@@ -17,7 +17,8 @@ use tokio::task::JoinSet;
 
 use crate::{
     analysis_checkpoint::{
-        ScanBuildCache, StagedUnitCheckpoint, UnitCheckpointKey, UnitCheckpointStore,
+        ScanBuildCache, StagedUnitCheckpoint, UNIT_KEY_RECORD_CONTRACT, UnitCheckpointKey,
+        UnitCheckpointStore, UnitKeyRecord, rerun_reasons,
     },
     analysis_unit_diagnosis::{
         AnalysisUnitDiagnosis, CheckpointReusability, checkpoint_disposition,
@@ -40,6 +41,10 @@ pub(crate) struct AnalysisWorkItem {
     pub request: Option<Value>,
     pub checkpoint_key: Option<UnitCheckpointKey>,
     pub spec: WorkerSpec,
+    /// The plan's input parts behind `checkpoint_key`, recorded with a
+    /// stored checkpoint so a later miss can name what changed.  Empty for
+    /// units without plan parts.
+    pub key_parts: BTreeMap<String, String>,
 }
 
 /// Identifies why the executor is asking whether a unit's inputs are valid.
@@ -684,6 +689,7 @@ where
         BTreeMap::<usize, (String, WorkerOutput, bool, Option<StagedUnitCheckpoint>)>::new();
     let mut next_ingest = 0;
     let mut started = BTreeMap::<usize, Instant>::new();
+    let mut key_records = BTreeMap::<usize, UnitKeyRecord>::new();
     loop {
         while let Some((unit_id, output, reused, staged)) = ready.remove(&next_ingest) {
             progress.units[next_ingest].protocol_events = output.events.len() as u64;
@@ -718,6 +724,17 @@ where
             } else {
                 None
             };
+            // The record follows the key this scan used, stored or replayed.
+            if let (true, None, Some(checkpoints), Some(record)) = (
+                complete,
+                not_stored,
+                &checkpoints,
+                key_records.remove(&next_ingest),
+            ) && checkpoints.read_unit_key_record(&record.unit).as_ref() != Some(&record)
+                && let Err(error) = checkpoints.write_unit_key_record(&record)
+            {
+                tracing::warn!(unit_id, %error, "analysis unit key record could not be written");
+            }
             if let (Some(reason), Some(diagnosis)) =
                 (not_stored, progress.units[next_ingest].diagnosis.as_mut())
             {
@@ -783,6 +800,9 @@ where
                 if let Some((output, reusability, mut diagnosis)) = cached {
                     diagnosis.checkpoint = checkpoint_disposition(true, &reusability);
                     progress.units[index].diagnosis = Some(diagnosis);
+                    if let Some(record) = key_record(&item) {
+                        key_records.insert(index, record);
+                    }
                     ready.insert(index, (item.unit_id, output, true, None));
                     continue;
                 }
@@ -952,6 +972,16 @@ where
             Err(disposition) => (None, disposition),
         };
         diagnosis.checkpoint = disposition;
+        if let (Some(checkpoints), Some(record)) = (&checkpoints, key_record(&item)) {
+            diagnosis.rerun_reasons = rerun_reasons(
+                checkpoints.read_unit_key_record(&record.unit).as_ref(),
+                &record.key,
+                &record.parts,
+            );
+            if staged.is_some() {
+                key_records.insert(index, record);
+            }
+        }
         progress.units[index].diagnosis = Some(diagnosis);
         ready.insert(index, (item.unit_id, output, false, staged));
     }
@@ -970,6 +1000,33 @@ where
     }
     publish_progress(&progress);
     Ok(progress)
+}
+
+/// What `item` is keyed by, recorded under its plan unit, stage and chunk
+/// position (`<unit>:<stage>:<chunk_index>`): chunk IDs change when a file is
+/// added or removed, while the position of a stage's only chunk does not.
+fn key_record(item: &AnalysisWorkItem) -> Option<UnitKeyRecord> {
+    let key = item.checkpoint_key.clone()?;
+    let unit = item
+        .request
+        .as_ref()
+        .and_then(|request| {
+            Some((
+                request["unit_id"].as_str()?,
+                request["stage"].as_str()?,
+                request["chunk_index"].as_u64().unwrap_or(0),
+            ))
+        })
+        .map_or_else(
+            || key.unit_id.clone(),
+            |(unit, stage, chunk)| format!("{unit}:{stage}:{chunk}"),
+        );
+    Some(UnitKeyRecord {
+        contract: UNIT_KEY_RECORD_CONTRACT.into(),
+        unit,
+        key,
+        parts: item.key_parts.clone(),
+    })
 }
 
 /// A later stage may run alongside other units, but only after all preceding
@@ -1543,6 +1600,7 @@ for (const event of [
                 .map(|index| {
                     let unit_id = format!("unit-{index}");
                     AnalysisWorkItem {
+                        key_parts: BTreeMap::new(),
                         unit_id: unit_id.clone(),
                         request: Some(json!({
                             "contract_version":"depgraph-analysis-unit-v1",
@@ -1709,8 +1767,42 @@ for (const event of [
     }
 
     #[test]
+    fn each_chunk_of_a_stage_keeps_its_own_key_record() {
+        let chunk = |chunk_id: &str, chunk_index: u64| AnalysisWorkItem {
+            key_parts: BTreeMap::new(),
+            unit_id: format!("web:app:semantic:{chunk_id}"),
+            request: Some(json!({"unit_id":"web:app","stage":"semantic",
+                "chunk_id":chunk_id,"chunk_index":chunk_index})),
+            checkpoint_key: Some(UnitCheckpointKey {
+                unit_id: format!("web:app:semantic:{chunk_id}"),
+                input_digest: "input".into(),
+                execution_digest: "worker".into(),
+                root_digest: "root".into(),
+                reference_digest: None,
+            }),
+            spec: WorkerSpec {
+                adapter: AdapterKind::Web,
+                program: "web-worker".into(),
+                leading_args: vec![],
+                display: "fixture".into(),
+                artifact_path: "web-worker".into(),
+                runtime_requirement: None,
+                expected_version: None,
+                release_attested: false,
+                attested_rust_sysroot: None,
+            },
+        };
+        let unit = |item: AnalysisWorkItem| key_record(&item).map(|record| record.unit);
+        assert_eq!(unit(chunk("a", 0)).as_deref(), Some("web:app:semantic:0"));
+        assert_eq!(unit(chunk("b", 1)).as_deref(), Some("web:app:semantic:1"));
+        // A chunk ID that changes with the file set keeps the chunk's record.
+        assert_eq!(unit(chunk("c", 0)), unit(chunk("a", 0)));
+    }
+
+    #[test]
     fn unit_output_cannot_claim_another_units_profile_or_source_coverage() -> Result<()> {
         let item = AnalysisWorkItem {
+            key_parts: BTreeMap::new(),
             unit_id: "unit:syntax".into(),
             request: Some(
                 json!({"contract_version":"depgraph-analysis-unit-v1", "unit_id":"unit",
@@ -1815,6 +1907,7 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             ["syntax", "typed", "semantic"].into_iter().map(|stage| {
             let id = format!("unit:{stage}");
             AnalysisWorkItem {
+                key_parts: BTreeMap::new(),
                 unit_id: id.clone(),
                 request: Some(json!({"contract_version":"depgraph-analysis-unit-v2","unit_id":"unit","unit_root":".","stage":stage,"source_paths":[],"context_paths":[],"auxiliary_paths":[],"chunk_id":stage,"chunk_index":0,"chunk_count":1,"context_fingerprint":"context"})),
                 spec: spec.clone(),
@@ -1958,6 +2051,7 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             let id = format!("unit:{stage}");
             let input = if stage == "typed" { typed_input.to_owned() } else { "semantic-input".to_owned() };
             AnalysisWorkItem {
+                key_parts: BTreeMap::new(),
                 unit_id: id.clone(),
                 request: Some(json!({"contract_version":"depgraph-analysis-unit-v2","unit_id":"unit","unit_root":".","stage":stage,"source_paths":["app/a.go"],"context_paths":["app/a.go"],"auxiliary_paths":[],"chunk_id":stage,"chunk_index":0,"chunk_count":1,"context_fingerprint":input,
                     "split":{"split_plan_id":"plan","execution_unit_id":format!("{stage}-app"),"split_kind":"package","loader":{"kind":"package","paths":["app/a.go"],"package_roots":["app"],"reference_depth":"declarations","reference_paths":[],"input_split":false}}})),
@@ -2176,6 +2270,7 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             ["first", "second"]
                 .into_iter()
                 .map(|id| AnalysisWorkItem {
+                    key_parts: BTreeMap::new(),
                     unit_id: id.into(),
                     request: Some(json!({"contract_version":"depgraph-analysis-unit-v1","unit_id":id,"unit_root":".","source_paths":[],"stage":"syntax"})),
                     spec: spec.clone(),
