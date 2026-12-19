@@ -7,7 +7,9 @@ import { walkFiles } from "../src/fs";
 import {
   ALL_LOCKFILE_READS,
   LockfileReadRecorder,
+  MAX_LOCKFILE_QUERIES,
   MAX_REPORTED_READ_BYTES,
+  parseLockfileProjectionQueries,
 } from "../src/lockfile-witness";
 import {
   discoverWorkspace,
@@ -203,6 +205,23 @@ test("recorded lockfile facts are read-only and labels are unique", () => {
   // a projection records both as `null`.
   // @ts-expect-error A recorded value cannot be null.
   void (() => witness.record("instances:nullable", new Map([["hono", null]])));
+});
+
+test("projection queries are validated before they can influence a scan", () => {
+  assert.deepEqual(parseLockfileProjectionQueries([["instances:.\0hono"], "*", []]), [
+    ["instances:.\0hono"],
+    "*",
+    [],
+  ]);
+  for (const invalid of [
+    "*",
+    [["no-separator"]],
+    [[1]],
+    ["**"],
+    Array.from({ length: MAX_LOCKFILE_QUERIES + 1 }, () => []),
+  ]) {
+    assert.throws(() => parseLockfileProjectionQueries(invalid), /lockfile_projection_queries/);
+  }
 });
 
 test("an importer without its own lock entry reads every same-name instance of its scope", async (context) => {

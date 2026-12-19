@@ -3862,8 +3862,12 @@ export async function scan(
  */
 function readWitnessProperties(workspace: Workspace, request: AnalysisUnitRequest): Record<string, string> {
   const recorder = workspace.lockfileReads;
+  const queries = request.lockfile_projection_queries;
   return {
     ...(request.stage === "semantic" ? semanticLockfileReads(recorder) : {}),
+    ...(queries === undefined ? {} : {
+      web_lockfile_projections: JSON.stringify(queries.map((query) => recorder.projection(query))),
+    }),
   };
 }
 
