@@ -42,7 +42,7 @@ import type {
   TypeScriptSemanticIssue,
   TypeScriptSemanticSource,
 } from "./typescript-semantic";
-import { scanTypeScriptSyntaxTokens } from "./imports";
+import { isRuntimeProvidedModule, scanTypeScriptSyntaxTokens } from "./imports";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
 import {
   isTypeUseTargetKind,
@@ -999,12 +999,17 @@ function packageName(specifier: string): string {
   return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0] ?? specifier;
 }
 
+/** Externals whose identity is fixed by the compiler, Node, or a host runtime rather than an install. */
+function canonicalExternalLocator(locator: string): boolean {
+  return locator.startsWith("typescript:stdlib:") || locator.startsWith("node:") || isRuntimeProvidedModule(locator);
+}
+
 function externalTarget(specifier: string, symbolName?: string): TypeScriptRawDependencyTarget {
   const identity = specifier.startsWith("typescript:stdlib:")
     ? specifier
     : isBuiltin(specifier)
       ? specifier.startsWith("node:") ? specifier : `node:${specifier}`
-      : `npm:${packageName(specifier)}`;
+      : isRuntimeProvidedModule(specifier) ? specifier : `npm:${packageName(specifier)}`;
   return {
     kind: "external",
     locator: identity,
@@ -1590,7 +1595,7 @@ function createSite(
     status = "external";
     const canonicalExternal = targets.length === 1
       && targets[0]!.kind === "external"
-      && (targets[0]!.locator.startsWith("typescript:stdlib:") || targets[0]!.locator.startsWith("node:"));
+      && canonicalExternalLocator(targets[0]!.locator);
     precision = canonicalExternal ? "exact" : "heuristic";
     if (!canonicalExternal) reason ??= "external_package_instance_unavailable";
   } else if (targets.length > 1) {
@@ -3602,7 +3607,7 @@ async function collectSemanticCall(
   if (resolved.external) {
     const target = externalFromBinding ?? externalTarget(`typescript:stdlib:${callSpecifier(node, context.source.sourceFile)}`);
     const canonical = target.kind === "external" && (
-      target.locator.startsWith("typescript:stdlib:") || target.locator.startsWith("node:")
+      canonicalExternalLocator(target.locator)
     );
     return [createCallSite(context, index, node, defaultCallKind(node), "external",
       [target], "external", canonical ? "exact" : "heuristic",

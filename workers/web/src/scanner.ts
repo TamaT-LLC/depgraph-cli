@@ -1536,7 +1536,7 @@ async function refineTypeScriptDependencyDelta(
         }
         appendTargetCondition(fileTargetConditions, relativePath, targetCondition);
       } else if (target.kind === "external_package") {
-        const locator = target.locator.startsWith("node:") ? target.locator : `package:${target.locator}`;
+        const locator = target.version === "builtin" ? target.locator : `package:${target.locator}`;
         if (!externalTargetMap.has(locator) && externalTargetMap.size >= MAX_TYPESCRIPT_REFINEMENT_TARGETS_PER_SITE) {
           targetLimitExceeded = true;
           break;
