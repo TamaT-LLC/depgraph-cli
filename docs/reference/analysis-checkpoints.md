@@ -140,6 +140,12 @@ stored as a **partial** checkpoint only when all of the following hold:
   per list and reports `external_declaration_issues_truncated` when it drops
   one, so a dropped issue also prevents reuse.
 
+A semantic run that hit a file system error other than absence (for example a
+symbolic link loop, an I/O error, or a type declaration that changed while it
+was read) may have missed a file that exists. Its
+worker reports no lockfile reads, so neither a complete nor a partial result
+of that run is stored (`not-stored:lockfile-witness-missing`).
+
 A replayed partial result keeps its diagnostics and its incomplete coverage.
 It never counts as `semantic-complete`, so `semantic_complete_units`,
 `--strict` and the exit code are the same as with `--no-cache`. Any other

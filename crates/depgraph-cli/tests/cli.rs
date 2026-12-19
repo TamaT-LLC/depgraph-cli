@@ -9406,6 +9406,7 @@ fn write_cloudflare_workers_project(root: &Path) {
     fs::write(root.join("src/extra.ts"), "export const extra = 1;\n").unwrap();
     fs::write(root.join(".depgraph.toml"), CLOUDFLARE_WORKERS_POLICY).unwrap();
 }
+
 fn copy_directory(source: &Path, target: &Path) {
     fs::create_dir_all(target).unwrap();
     for entry in fs::read_dir(source).unwrap() {
@@ -10284,4 +10285,56 @@ fn scan_text_reports_unit_reasons_and_examples() {
         );
     }
     assert!(!rescanned.contains("re-run "), "{rescanned}");
+}
+
+/// A file system error other than absence can hide a package that exists, so
+/// the semantic result of that run is not stored even when its incompleteness
+/// would otherwise be reusable.
+#[cfg(unix)]
+#[test]
+fn a_semantic_run_with_a_file_system_error_is_not_stored() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"name":"a","private":true,"dependencies":{"hono":"4.6.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      hono:\n        specifier: 4.6.0\n        version: 4.6.0\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"module":"esnext","moduleResolution":"bundler"},"include":["src/**/*.ts"]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.path().join("src")).unwrap();
+    fs::write(
+        root.path().join("src/index.ts"),
+        "import { Hono } from \"hono\";\nexport const app = new Hono();\n",
+    )
+    .unwrap();
+    // Resolving the package fails with ELOOP, not with absence.
+    fs::create_dir_all(root.path().join("node_modules")).unwrap();
+    std::os::unix::fs::symlink("hono", root.path().join("node_modules/hono")).unwrap();
+    let store = cache.path().join("graph.sqlite");
+    let first = workers_scan(&worker, root.path(), &store, &[], 0);
+    assert_eq!(
+        semantic_unit(&first.report)["diagnosis"]["checkpoint"],
+        "not-stored:lockfile-witness-missing",
+        "{:#}",
+        first.report["analysis"]
+    );
+    let second = workers_scan(&worker, root.path(), &store, &[], 0);
+    assert_eq!(
+        unit_reuse(&second.report),
+        [("semantic".to_owned(), false), ("syntax".to_owned(), true)],
+        "{:#}",
+        second.report["analysis"]
+    );
 }

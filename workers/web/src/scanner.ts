@@ -2,7 +2,7 @@ import { externalDeclarationRequests, loadExternalDeclarations } from "./externa
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
-import { nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
+import { hadUnexpectedFailure, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
   extractDependencies,
@@ -3877,7 +3877,12 @@ function readWitnessProperties(workspace: Workspace, request: AnalysisUnitReques
   };
 }
 
+/**
+ * A semantic run that hit a file system error other than absence may have
+ * missed a file that exists; without its lockfile reads it is not stored.
+ */
 function semanticLockfileReads(recorder: Workspace["lockfileReads"]): Record<string, string> {
+  if (hadUnexpectedFailure()) return {};
   const reads = recorder.reads();
   return { web_lockfile_reads: JSON.stringify(reads), web_lockfile_projection: recorder.projection(reads) };
 }
