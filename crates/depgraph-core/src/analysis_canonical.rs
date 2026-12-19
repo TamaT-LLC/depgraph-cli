@@ -155,7 +155,10 @@ impl SourceBatchAliases {
                 "analysis_context_fingerprint",
                 "analysis_logical_profile_id",
                 "analysis_source_path_count",
-            ] {
+            ]
+            .into_iter()
+            .chain(crate::analysis_read_witness::WITNESS_PROPERTIES)
+            {
                 properties.remove(key);
             }
             // These are per-execution observations. They remain on the raw

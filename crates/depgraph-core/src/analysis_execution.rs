@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
+use crate::analysis_read_witness::{
+    ReadWitnessState, bind_declarations, lockfile_bound, refresh_index,
+};
 use crate::{
     analysis_checkpoint::{
         ScanBuildCache, StagedUnitCheckpoint, UNIT_KEY_RECORD_CONTRACT, UnitCheckpointKey,
@@ -41,10 +44,28 @@ pub(crate) struct AnalysisWorkItem {
     pub request: Option<Value>,
     pub checkpoint_key: Option<UnitCheckpointKey>,
     pub spec: WorkerSpec,
+    /// Present when the checkpoint key binds what the worker read of the
+    /// installed declarations and lockfiles (Web).
+    pub read_witness: Option<ReadWitness>,
     /// The plan's input parts behind `checkpoint_key`, recorded with a
     /// stored checkpoint so a later miss can name what changed.  Empty for
     /// units without plan parts.
     pub key_parts: BTreeMap<String, String>,
+}
+
+/// A Web unit whose checkpoint key holds the witness-neutral context digest.
+///
+/// The key's `declaration_digest` and `lockfile_digest` bind what the run
+/// read (see `analysis_read_witness`).  The request keeps the full context
+/// fingerprint, so the ledger and coverage are those of an ordinary run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReadWitness {
+    /// Digest of the witnessed lockfiles' paths and bytes in this scan.
+    pub lockfile_bytes_digest: String,
+    /// Digest of every installed declaration in this scan.
+    pub declarations_digest: String,
+    /// A semantic run whose worker reports the lockfile facts it read.
+    pub lockfile_reads: bool,
 }
 
 /// Identifies why the executor is asking whether a unit's inputs are valid.
@@ -689,6 +710,7 @@ where
         BTreeMap::<usize, (String, WorkerOutput, bool, Option<StagedUnitCheckpoint>)>::new();
     let mut next_ingest = 0;
     let mut started = BTreeMap::<usize, Instant>::new();
+    let mut read_witness = ReadWitnessState::default();
     let mut key_records = BTreeMap::<usize, UnitKeyRecord>::new();
     // With DEPGRAPH_VERIFY_CHECKPOINTS=1 a checkpoint hit still runs: the
     // fresh output is used and compared with the replayed one.
@@ -696,6 +718,7 @@ where
     let mut replayed_digests = BTreeMap::<usize, Option<String>>::new();
     loop {
         while let Some((unit_id, output, reused, staged)) = ready.remove(&next_ingest) {
+            read_witness.record_answers(next_ingest, reused, &output);
             progress.units[next_ingest].protocol_events = output.events.len() as u64;
             progress.units[next_ingest].loader =
                 loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>());
@@ -723,6 +746,7 @@ where
                     Some("commit-failed")
                 } else {
                     prune_guard.dirty = true;
+                    read_witness.publish_index(next_ingest, checkpoints);
                     None
                 }
             } else {
@@ -775,6 +799,22 @@ where
             let Some((index, mut item)) = pending.pop_front() else {
                 break;
             };
+            let answers_lockfile_queries = read_witness.prepare_syntax(
+                index,
+                &mut item,
+                &pending,
+                &prerequisites,
+                checkpoints.as_ref(),
+            );
+            read_witness.bind_semantic(
+                index,
+                &mut item,
+                prerequisites[index],
+                checkpoints.as_ref(),
+            );
+            // After the lockfile binding: a probe list is chosen by whether
+            // the checkpoint of the complete key exists.
+            bind_declarations(&mut item);
             bind_reference_fingerprints(
                 index,
                 &mut item,
@@ -783,6 +823,8 @@ where
                 retained_typed,
             );
             if let (Some(checkpoints), Some(key)) = (&checkpoints, &item.checkpoint_key)
+                && !answers_lockfile_queries
+                && lockfile_bound(&item)
                 && package_semantic_checkpoint_bound(&item)
                 && validate_inputs(&item, AnalysisInputValidation::Reuse)
             {
@@ -795,7 +837,7 @@ where
                         &config.scan,
                     )
                     .ok()?;
-                    validate_unit_output(&item, &output).ok()?;
+                    validate_unit_output(&item, &output, true).ok()?;
                     let (reusability, diagnosis) = assess_output(item.request.as_ref(), &output);
                     reusability
                         .reusable()
@@ -808,6 +850,7 @@ where
                 } else if let Some((output, reusability, mut diagnosis)) = cached {
                     diagnosis.checkpoint = checkpoint_disposition(true, &reusability);
                     progress.units[index].diagnosis = Some(diagnosis);
+                    refresh_index(&item, Some(checkpoints));
                     if let Some(record) = key_record(&item) {
                         key_records.insert(index, record);
                     }
@@ -918,7 +961,7 @@ where
                         peak_memory_bytes: None,
                     },
                 };
-                if let Err(error) = validate_unit_output(&item, &output) {
+                if let Err(error) = validate_unit_output(&item, &output, false) {
                     output.error = Some(format!("security policy violation: {error}"));
                     output.failure_kind = Some(crate::worker::WorkerFailureKind::MalformedProtocol);
                     output.security_violation = true;
@@ -934,7 +977,7 @@ where
         let Some(result) = running.join_next_with_id().await else {
             break;
         };
-        let (index, item, output) = match result {
+        let (index, mut item, mut output) = match result {
             Ok((task_id, result)) => {
                 running_units.remove(&task_id);
                 result
@@ -968,14 +1011,38 @@ where
         // A partial checkpoint is the same verbatim stream as a complete one:
         // replay re-emits its diagnostics and incomplete coverage unchanged.
         let (reusability, mut diagnosis) = assess_output(item.request.as_ref(), &output);
-        let (staged, disposition) = match stage_unit_checkpoint(
-            checkpoints.as_ref(),
-            &item,
-            &output,
-            &reusability,
-            cancellation.is_cancelled(),
-            || validate_inputs(&item, AnalysisInputValidation::CheckpointWrite),
-        ) {
+        // A syntax answer counts only while the inputs it was computed from
+        // are still those of the plan; it is kept before the witness is
+        // stripped.
+        if read_witness.asked(index) {
+            let current = validate_inputs(&item, AnalysisInputValidation::CheckpointWrite);
+            read_witness.record_answers(index, !current, &output);
+        }
+        let witnessed = if output.error.is_none() && reusability.reusable() {
+            read_witness.finalize(index, &mut item, &output)
+        } else {
+            Ok(())
+        };
+        // Replay never reads the read witness, and ingestion and verification
+        // drop it; without it a stored line is no longer than the worker's
+        // line would be without the cache.
+        let witnessed = witnessed.and_then(|()| match item.read_witness {
+            Some(_) => crate::analysis_read_witness::strip_witness(&mut output.events)
+                .map_err(|_| "witness-unreadable"),
+            None => Ok(()),
+        });
+        let (staged, disposition) = match witnessed
+            .map_err(|reason| format!("not-stored:{reason}"))
+            .and_then(|()| {
+                stage_unit_checkpoint(
+                    checkpoints.as_ref(),
+                    &item,
+                    &output,
+                    &reusability,
+                    cancellation.is_cancelled(),
+                    || validate_inputs(&item, AnalysisInputValidation::CheckpointWrite),
+                )
+            }) {
             Ok(staged) => (Some(staged), checkpoint_disposition(false, &reusability)),
             Err(disposition) => (None, disposition),
         };
@@ -1093,14 +1160,18 @@ fn stage_prerequisites(work: &[AnalysisWorkItem]) -> Result<Vec<Option<usize>>> 
         .collect()
 }
 
-/// Digest of a unit's events without what may differ between a replay and
-/// a fresh run of the same output: the context echo.
+/// Digest of a unit's events without what differs between a replay and a
+/// fresh run of the same output: the read witness and the context echo,
+/// which replay of a witnessed checkpoint does not compare.
 fn verification_digest(events: &WorkerEvents) -> Option<String> {
     let mut hasher = Sha256::new();
     for event in events.as_encoded() {
         let mut value: Value = serde_json::from_str(event.as_json()).ok()?;
         if let Some(properties) = value["profile"]["properties"].as_object_mut() {
             properties.remove("analysis_context_fingerprint");
+            for key in crate::analysis_read_witness::WITNESS_PROPERTIES {
+                properties.remove(key);
+            }
         }
         hasher.update(serde_json::to_vec(&value).ok()?);
         hasher.update(b"\n");
@@ -1262,7 +1333,13 @@ fn inventory_unchanged(path: &Path, expected: &[u8]) -> bool {
         && observed == expected
 }
 
-fn validate_unit_output(item: &AnalysisWorkItem, output: &WorkerOutput) -> Result<()> {
+/// `replayed`: a checkpoint keyed by what its run read may come from a run
+/// with another full context, which its echoed context fingerprint names.
+fn validate_unit_output(
+    item: &AnalysisWorkItem,
+    output: &WorkerOutput,
+    replayed: bool,
+) -> Result<()> {
     let Some(request) = item.request.as_ref() else {
         return Ok(());
     };
@@ -1334,6 +1411,12 @@ fn validate_unit_output(item: &AnalysisWorkItem, output: &WorkerOutput) -> Resul
                         ("analysis_chunk_id", "chunk_id"),
                         ("analysis_context_fingerprint", "context_fingerprint"),
                     ] {
+                        if replayed
+                            && item.read_witness.is_some()
+                            && property == "analysis_context_fingerprint"
+                        {
+                            continue;
+                        }
                         if properties[property].as_str() != request[field].as_str()
                             || properties[property].as_str().is_none()
                         {
@@ -1640,6 +1723,7 @@ for (const event of [
                 .map(|index| {
                     let unit_id = format!("unit-{index}");
                     AnalysisWorkItem {
+                        read_witness: None,
                         key_parts: BTreeMap::new(),
                         unit_id: unit_id.clone(),
                         request: Some(json!({
@@ -1809,6 +1893,7 @@ for (const event of [
     #[test]
     fn each_chunk_of_a_stage_keeps_its_own_key_record() {
         let chunk = |chunk_id: &str, chunk_index: u64| AnalysisWorkItem {
+            read_witness: None,
             key_parts: BTreeMap::new(),
             unit_id: format!("web:app:semantic:{chunk_id}"),
             request: Some(json!({"unit_id":"web:app","stage":"semantic",
@@ -1819,6 +1904,8 @@ for (const event of [
                 execution_digest: "worker".into(),
                 root_digest: "root".into(),
                 reference_digest: None,
+                lockfile_digest: None,
+                declaration_digest: None,
             }),
             spec: WorkerSpec {
                 adapter: AdapterKind::Web,
@@ -1842,6 +1929,7 @@ for (const event of [
     #[test]
     fn unit_output_cannot_claim_another_units_profile_or_source_coverage() -> Result<()> {
         let item = AnalysisWorkItem {
+            read_witness: None,
             key_parts: BTreeMap::new(),
             unit_id: "unit:syntax".into(),
             request: Some(
@@ -1877,14 +1965,14 @@ for (const event of [
             security_violation: false,
             peak_memory_bytes: None,
         };
-        validate_unit_output(&item, &output)?;
+        validate_unit_output(&item, &output, false)?;
         events[1]["path"] = json!("other/main.go");
         output.events = events.clone().into();
-        assert!(validate_unit_output(&item, &output).is_err());
+        assert!(validate_unit_output(&item, &output, false).is_err());
         events[1]["path"] = json!("app/main.go");
         events[0]["profile"]["properties"]["analysis_unit_id"] = json!("other");
         output.events = events.into();
-        assert!(validate_unit_output(&item, &output).is_err());
+        assert!(validate_unit_output(&item, &output, false).is_err());
         let directory = tempfile::tempdir()?;
         let inventory = directory.path().join("inventory.json");
         std::fs::write(&inventory, b"original")?;
@@ -1947,11 +2035,12 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             ["syntax", "typed", "semantic"].into_iter().map(|stage| {
             let id = format!("unit:{stage}");
             AnalysisWorkItem {
+                read_witness: None,
                 key_parts: BTreeMap::new(),
                 unit_id: id.clone(),
                 request: Some(json!({"contract_version":"depgraph-analysis-unit-v2","unit_id":"unit","unit_root":".","stage":stage,"source_paths":[],"context_paths":[],"auxiliary_paths":[],"chunk_id":stage,"chunk_index":0,"chunk_count":1,"context_fingerprint":"context"})),
                 spec: spec.clone(),
-                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:"input".into(),execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None }),
+                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:"input".into(),execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None,lockfile_digest:None,declaration_digest:None }),
             }
         }).collect()
         };
@@ -2091,12 +2180,13 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             let id = format!("unit:{stage}");
             let input = if stage == "typed" { typed_input.to_owned() } else { "semantic-input".to_owned() };
             AnalysisWorkItem {
+                read_witness: None,
                 key_parts: BTreeMap::new(),
                 unit_id: id.clone(),
                 request: Some(json!({"contract_version":"depgraph-analysis-unit-v2","unit_id":"unit","unit_root":".","stage":stage,"source_paths":["app/a.go"],"context_paths":["app/a.go"],"auxiliary_paths":[],"chunk_id":stage,"chunk_index":0,"chunk_count":1,"context_fingerprint":input,
                     "split":{"split_plan_id":"plan","execution_unit_id":format!("{stage}-app"),"split_kind":"package","loader":{"kind":"package","paths":["app/a.go"],"package_roots":["app"],"reference_depth":"declarations","reference_paths":[],"input_split":false}}})),
                 spec: spec.clone(),
-                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:input,execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None }),
+                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:input,execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None,lockfile_digest:None,declaration_digest:None }),
             }
         }).collect::<Vec<_>>()
         };
@@ -2310,6 +2400,7 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             ["first", "second"]
                 .into_iter()
                 .map(|id| AnalysisWorkItem {
+                    read_witness: None,
                     key_parts: BTreeMap::new(),
                     unit_id: id.into(),
                     request: Some(json!({"contract_version":"depgraph-analysis-unit-v1","unit_id":id,"unit_root":".","source_paths":[],"stage":"syntax"})),
@@ -2320,6 +2411,8 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
                         execution_digest: "worker".into(),
                         root_digest: "root".into(),
                         reference_digest: None,
+                        lockfile_digest: None,
+                        declaration_digest: None,
                     }),
                 })
                 .collect()

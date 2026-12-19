@@ -138,6 +138,11 @@ V2 keys include the logical dependency closure and auxiliary inputs, including a
 Unrelated units can retain syntax and eligible typed/semantic checkpoints across scans.
 An incomplete Web semantic stream is eligible only when every incompleteness reason derives from the key's inputs; its replay keeps the incomplete coverage and never counts as semantic-complete (see [Analysis checkpoints](../reference/analysis-checkpoints.md)).
 Unknown dependencies conservatively include the adapter's input set.
+A Web key leaves `pnpm-lock.yaml` bytes and installed packages out of its input digest and binds them in separate key fields, found by a two-phase lookup: the witness-neutral key selects the read sets stored runs recorded, and the current state of those reads completes the key.
+A Web semantic key replaces the `pnpm-lock.yaml` bytes with the projection of the lockfile facts the run read, as reported by a worker with the `analysis-lockfile-witness-v1` capability; other lockfiles stay in the input digest.
+The worker is the only lockfile parser: when the lockfile bytes are new, the unit's syntax run of the same scan answers the projection of the stored read set, and a missing or invalid answer re-runs the semantic unit.
+Core asks for the read witness only when the cache is on, by sending the protocol line and output limits (`witness_line_bytes`, `witness_stream_bytes`) in the unit request; the worker drops witness parts that would not fit, and a staged checkpoint stores the stream without the witness.
+The read sets are lookup hints only: a key that uses them still requires the checkpoint file of that exact key, and every replay is validated.
 `DEPGRAPH_VERIFY_CHECKPOINTS=1` runs units whose checkpoints would be reused and compares the results, without changing the scan result.
 A per-unit key record (`unit-key-*.json`) keeps the parts of the last committed key so that a re-run can name the parts that changed; it never decides reuse.
 Go typed and semantic reuse also require a scoped dependency witness for repository-local replacements, workspace members, or inventory-covered vendored files.

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { normalizeRelative, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { type LockfileReads, parseLockfileProjectionQueries } from "./lockfile-witness";
 import { compareUtf8 } from "./types";
 
 /** Request contract negotiated by the core for bounded Web source batches. */
@@ -25,6 +26,12 @@ export interface AnalysisUnitRequest {
   auxiliary_paths: string[];
   /** Digest of the complete compiler input closure, supplied by core. */
   context_fingerprint: string;
+  /**
+   * Lockfile read sets of earlier semantic runs whose projection over this
+   * workspace core needs to validate a checkpoint. Sent only to a worker with
+   * the lockfile witness capability.
+   */
+  lockfile_projection_queries?: LockfileReads[];
   /**
    * The protocol line limit core enforces, sent when core keys checkpoints by
    * what the run read. Only then does the run report its read witness, and
@@ -304,6 +311,9 @@ export function parseAnalysisUnitRequest(value: unknown): AnalysisUnitRequest {
   return {
     ...identity,
     ...execution,
+    ...(record.lockfile_projection_queries === undefined
+      ? {}
+      : { lockfile_projection_queries: parseLockfileProjectionQueries(record.lockfile_projection_queries) }),
     ...parseWitnessLimits(record),
   };
 }

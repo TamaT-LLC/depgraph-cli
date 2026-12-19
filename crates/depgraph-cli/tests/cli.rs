@@ -9608,8 +9608,55 @@ fn assert_checkpoint_files_parse(cache: &Path, context: &str) {
     }
 }
 
-/// Damaged or incompatible checkpoint files are a cache miss, are replaced,
-/// and never change the scan result.
+/// Only pnpm lockfiles are bound by the facts the analysis read: an entry no
+/// import reads in an npm lockfile still invalidates the semantic unit.
+#[test]
+fn npm_lockfile_updates_rerun_the_semantic_unit() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    write_pnpm_workers_project(root.path());
+    fs::remove_file(root.path().join("pnpm-lock.yaml")).unwrap();
+    let lock = |extra: &str| {
+        format!(
+            r#"{{"name":"cf-worker-e2e","version":"0.1.0","lockfileVersion":3,"requires":true,"packages":{{"":{{"name":"cf-worker-e2e","version":"0.1.0","dependencies":{{"hono":"4.6.0"}}}},"node_modules/hono":{{"version":"4.6.0","integrity":"sha512-aaaa"}}{extra}}}}}"#
+        )
+    };
+    fs::write(root.path().join("package-lock.json"), lock("")).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    workers_scan(&worker, root.path(), &store, &[], 0);
+    fs::write(
+        root.path().join("package-lock.json"),
+        lock(r#","node_modules/is-number":{"version":"7.0.0","integrity":"sha512-cccc"}"#),
+    )
+    .unwrap();
+    let cached = workers_scan(&worker, root.path(), &store, &[], 0);
+    let uncached = workers_scan(
+        &worker,
+        root.path(),
+        &cache.path().join("uncached.sqlite"),
+        &["--no-cache"],
+        0,
+    );
+    assert_matches_uncached(&cached, &uncached, "npm lockfile update");
+    assert_eq!(
+        unit_reuse(&cached.report),
+        [("semantic".to_owned(), false), ("syntax".to_owned(), false)],
+        "{:#}",
+        cached.report["analysis"]
+    );
+    assert_eq!(
+        semantic_unit(&cached.report)["diagnosis"]["rerun_reasons"],
+        serde_json::json!(["lockfiles"]),
+        "{:#}",
+        cached.report["analysis"]
+    );
+}
+
+/// With `DEPGRAPH_VERIFY_CHECKPOINTS=1` a checkpoint hit runs anyway: the
+/// scan uses the fresh output and reports whether the stored one equals it.
 #[test]
 fn verified_checkpoints_report_whether_a_fresh_run_agrees() {
     use sha2::{Digest, Sha256};
@@ -9715,7 +9762,9 @@ fn damaged_checkpoints_are_discarded_and_rescanned() {
         .into_iter()
         .filter(|path| {
             let name = path.file_name().unwrap().to_string_lossy();
-            !["unit-key-"].iter().any(|prefix| name.starts_with(prefix))
+            !["unit-key-", "lockfile-reads-"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
         })
         .count();
     assert_eq!(checkpoints, 2);

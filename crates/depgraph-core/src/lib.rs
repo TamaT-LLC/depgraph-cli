@@ -3,6 +3,7 @@ mod analysis_canonical;
 mod analysis_checkpoint;
 pub mod analysis_execution;
 pub mod analysis_plan;
+mod analysis_read_witness;
 mod analysis_schedule;
 pub mod analysis_split;
 pub mod analysis_unit_diagnosis;

@@ -9,8 +9,8 @@ export function checkpointedUnitIds(store) {
   const directory = path.join(path.dirname(store), ".depgraph", "analysis-checkpoints-v1", identity);
   const ids = new Set();
   for (const file of readdirSync(directory)) {
-    // Refinements and the key records next to checkpoints are not checkpoints.
-    if (!file.endsWith(".json") || /^(refinements|unit-key)-/.test(file)) continue;
+    // Refinements and the read records next to checkpoints are not checkpoints.
+    if (!file.endsWith(".json") || /^(refinements|lockfile-reads|unit-key)-/.test(file)) continue;
     const checkpoint = JSON.parse(readFileSync(path.join(directory, file), "utf8"));
     assert.equal(checkpoint.contract, "depgraph-analysis-checkpoint-v1");
     ids.add(checkpoint.key.unit_id);
