@@ -192,6 +192,7 @@ fn source_batch_work_items(
                 work.push((
                     execution_unit_id,
                     AnalysisWorkItem {
+                        key_parts: unit.checkpoint_parts.0.clone(),
                         unit_id,
                         request: Some(request),
                         checkpoint_key,
@@ -424,6 +425,7 @@ pub(crate) async fn prepare_analysis_schedule(
                     reference_digest: None,
                 });
             work.push(AnalysisWorkItem {
+                key_parts: BTreeMap::new(),
                 unit_id,
                 request: None,
                 checkpoint_key,
@@ -522,6 +524,7 @@ pub(crate) async fn prepare_analysis_schedule(
                     None
                 };
                 work.push(AnalysisWorkItem {
+                    key_parts: BTreeMap::new(),
                     unit_id,
                     checkpoint_key,
                     spec: spec.clone(),
@@ -2274,6 +2277,7 @@ mod tests {
             };
             let unit_id = format!("{}:semantic:chunk", adapter.name());
             let item = AnalysisWorkItem {
+                key_parts: BTreeMap::new(),
                 unit_id: unit_id.clone(),
                 request: Some(json!({
                     "contract_version": SOURCE_BATCH_CONTRACT,
@@ -2447,6 +2451,7 @@ mod tests {
 
         let unit_id = "go:semantic:chunk".to_owned();
         let item = AnalysisWorkItem {
+            key_parts: BTreeMap::new(),
             unit_id: unit_id.clone(),
             request: Some(json!({
                 "contract_version": SOURCE_BATCH_CONTRACT,
