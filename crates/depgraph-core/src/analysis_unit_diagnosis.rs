@@ -195,6 +195,11 @@ pub struct AnalysisUnitDiagnosis {
     pub worker: Option<AnalysisUnitWorkerFacts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<AnalysisUnitDiagnosisExample>,
+    /// Why a unit with a checkpoint key ran instead of replaying, compared
+    /// with the unit's last committed checkpoint: the input kinds and key
+    /// fields that differ.  Empty when the unit replayed or has no key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rerun_reasons: Vec<String>,
 }
 
 impl AnalysisUnitDiagnosis {
