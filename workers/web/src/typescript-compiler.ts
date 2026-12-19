@@ -142,6 +142,18 @@ export interface TypeOnlyDependencyRange {
   syntax: "declaration" | "import_type";
 }
 
+/**
+ * TypeScript codes that report a module or type-declaration file the isolated
+ * program could not find. They are counted separately because a missing
+ * declaration is an input gap, not a defect in the analysed source.
+ */
+const MISSING_MODULE_DIAGNOSTIC_CODES: ReadonlySet<number> = new Set([2307, 2688, 2792, 7016]);
+/** The module named by a missing-module diagnostic, from its first quoted operand. */
+export function missingModuleSpecifier(code: number, message: string): string | null {
+  if (!MISSING_MODULE_DIAGNOSTIC_CODES.has(code)) return null;
+  return /'([^'\r\n]{1,512})'/u.exec(message)?.[1] ?? null;
+}
+
 export class TypeScriptProjectAnalysis extends Map<string, TypeScriptSyntaxDiagnostic[]> {
   readonly semanticSourceFiles = new Map<string, SourceFile>();
   readonly frameworkConfigSourceFiles = new Map<string, SourceFile>();

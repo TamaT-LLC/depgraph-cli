@@ -19,6 +19,7 @@ use crate::{
     analysis_checkpoint::{
         ScanBuildCache, StagedUnitCheckpoint, UnitCheckpointKey, UnitCheckpointStore,
     },
+    analysis_unit_diagnosis::{AnalysisUnitDiagnosis, diagnose_worker_events},
     cache::ToolFingerprintMemo,
     cancellation::CancellationToken,
     config::Config,
@@ -71,6 +72,11 @@ pub struct AnalysisUnitProgress {
     /// scan explains what each unit actually loaded and held.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub loader: BTreeMap<String, String>,
+    /// Why the unit is incomplete and whether its checkpoint was reused or
+    /// stored.  Worker facts come only from the unit's own executed or
+    /// replayed stream; plan references are added by the scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<AnalysisUnitDiagnosis>,
 }
 
 /// Ledger key of the peak resident memory the core sampled for a unit's worker
@@ -661,6 +667,7 @@ where
                 protocol_events: 0,
                 failure_reason: None,
                 loader: BTreeMap::new(),
+                diagnosis: None,
             })
             .collect(),
         stop_reason: None,
@@ -758,6 +765,7 @@ where
                         .then_some(output)
                 });
                 if let Some(output) = cached {
+                    progress.units[index].diagnosis = Some(diagnose_output(&output));
                     ready.insert(index, (item.unit_id, output, true, None));
                     continue;
                 }
@@ -927,6 +935,7 @@ where
         } else {
             None
         };
+        progress.units[index].diagnosis = Some(diagnose_output(&output));
         ready.insert(index, (item.unit_id, output, false, staged));
     }
     for (index, _) in pending {
@@ -1000,6 +1009,21 @@ fn output_semantic_checkpoint_complete(request: Option<&Value>, output: &WorkerO
     semantic_checkpoint_complete(request, &events)
 }
 
+/// Diagnosis of a worker output. It parses only profile declarations,
+/// completions and diagnostics.
+fn diagnose_output(output: &WorkerOutput) -> AnalysisUnitDiagnosis {
+    let events = output
+        .events
+        .select(|name| {
+            matches!(
+                name,
+                "profile_declared" | "profile_completed" | "scan_completed" | "diagnostic"
+            )
+        })
+        .collect::<Vec<_>>();
+    diagnose_worker_events(&events, &output.events, stream_semantic_complete(&events))
+}
+
 /// A successful protocol stream can still contain a typed graph after SSA or
 /// semantic extraction failed. Keep that useful graph, but rerun its semantic
 /// unit next time rather than treating the incomplete analysis as a checkpoint.
@@ -1036,9 +1060,12 @@ fn semantic_checkpoint_complete(request: Option<&Value>, events: &[Value]) -> bo
                 .iter()
                 .any(|event| event["event"] == "scan_completed" && complete(event));
     }
-    if stage != Some("semantic") {
-        return true;
-    }
+    stage != Some("semantic") || stream_semantic_complete(events)
+}
+
+/// Whether every profile completion and the scan completion claim
+/// `semantic-complete`.
+fn stream_semantic_complete(events: &[Value]) -> bool {
     let complete = |event: &Value| {
         event["coverage"]["completeness"]
             .as_array()
@@ -1241,6 +1268,7 @@ mod tests {
             protocol_events: 0,
             failure_reason: None,
             loader: BTreeMap::new(),
+            diagnosis: None,
         }
     }
 
@@ -1367,6 +1395,7 @@ mod tests {
                     protocol_events: 0,
                     failure_reason: None,
                     loader: BTreeMap::new(),
+                    diagnosis: None,
                 }],
                 stop_reason: None,
             };
@@ -1561,6 +1590,28 @@ for (const event of [
             Some(&json!({"stage":"syntax"})),
             &original
         ));
+    }
+
+    #[test]
+    fn diagnosis_reports_the_streams_semantic_completeness_without_a_unit_request() {
+        let events = vec![
+            json!({"event":"profile_completed","coverage":{"completeness":["syntax-complete","semantic-complete"]}}),
+            json!({"event":"scan_completed","coverage":{"completeness":["syntax-complete","semantic-complete"]}}),
+        ];
+        let output = WorkerOutput {
+            adapter: AdapterKind::Rust,
+            events: events.into(),
+            stderr: String::new(),
+            stderr_truncated: false,
+            error: None,
+            failure_kind: None,
+            security_violation: false,
+            peak_memory_bytes: None,
+        };
+        let Some(facts) = diagnose_output(&output).worker else {
+            panic!("a non-empty stream must produce worker facts");
+        };
+        assert!(facts.semantic_complete);
     }
 
     #[test]

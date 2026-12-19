@@ -219,7 +219,48 @@
         "duration_ms": { "type": "integer", "minimum": 0 },
         "protocol_events": { "type": "integer", "minimum": 0 },
         "failure_reason": { "type": "string" },
-        "loader": { "type": "object", "additionalProperties": { "type": "string" } }
+        "loader": { "type": "object", "additionalProperties": { "type": "string" } },
+        "diagnosis": { "$ref": "#/$defs/AnalysisUnitDiagnosis" }
+      }
+    },
+    "AnalysisUnitDiagnosis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unknown_dependencies"],
+      "properties": {
+        "unknown_dependencies": { "type": "integer", "minimum": 0 },
+        "worker": { "$ref": "#/$defs/AnalysisUnitWorkerFacts" },
+        "examples": { "type": "array", "items": { "$ref": "#/$defs/AnalysisUnitDiagnosisExample" } }
+      }
+    },
+    "AnalysisUnitWorkerFacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unresolved_sites",
+        "missing_external_declarations",
+        "missing_module_declarations",
+        "typescript_diagnostics",
+        "incomplete_reasons",
+        "semantic_complete"
+      ],
+      "properties": {
+        "unresolved_sites": { "type": "integer", "minimum": 0 },
+        "missing_external_declarations": { "type": "integer", "minimum": 0 },
+        "missing_module_declarations": { "type": "integer", "minimum": 0 },
+        "typescript_diagnostics": { "type": "integer", "minimum": 0 },
+        "incomplete_reasons": { "type": "array", "items": { "type": "string" } },
+        "semantic_complete": { "type": "boolean" }
+      }
+    },
+    "AnalysisUnitDiagnosisExample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["category"],
+      "properties": {
+        "category": { "enum": ["unknown_dependency", "unresolved_site", "missing_external_declaration", "missing_module_declaration"] },
+        "specifier": { "type": "string" },
+        "path": { "type": "string" }
       }
     },
     "PolicyResult": {

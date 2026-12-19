@@ -1609,6 +1609,7 @@ mod analysis_contract_tests {
                 protocol_events: 3,
                 failure_reason: None,
                 loader: Default::default(),
+                diagnosis: None,
             }],
             stop_reason: Some("total-budget-exceeded".to_owned()),
         };
