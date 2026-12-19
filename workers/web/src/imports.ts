@@ -63,6 +63,8 @@ interface AliasRule {
 export interface ResolverIssue {
   path: string;
   reason: string;
+  /** The module request that produced the issue, when one is known. */
+  specifier?: string;
 }
 
 export interface TypeScriptPathRequest {
@@ -2774,8 +2776,10 @@ export class ModuleResolver {
 
   #recordDeclarationIssue(sourceFile: string, specifier: string): void {
     const relative = normalizeRelative(path.relative(this.#root, sourceFile));
-    if (this.#declarationIssues.size >= 128) return;
-    this.#declarationIssues.set(JSON.stringify([relative, specifier]), { path: relative, reason: "external_declaration_missing_or_ambiguous" });
+    if (this.#declarationIssues.size > MAX_EXTERNAL_DECLARATION_ISSUES) return;
+    const recorded = specifier.slice(0, MAX_ISSUE_SPECIFIER_LENGTH).toWellFormed();
+    // One issue per file; its specifier is the last one recorded.
+    this.#declarationIssues.set(relative, { path: relative, reason: "external_declaration_missing_or_ambiguous", specifier: recorded });
   }
 
   externalDeclarationIssues(): readonly ResolverIssue[] {
@@ -3268,6 +3272,18 @@ export class ModuleResolver {
 function builtinResolution(locator: string): Resolution {
   return { status: "external", precision: "exact", targets: [{ kind: "external_package", name: locator, version: "builtin", locator }], reason: null };
 }
+
+/**
+ * Issues reported per list. A list records one more so a dropped issue is
+ * reported as truncation.
+ */
+export const MAX_EXTERNAL_DECLARATION_ISSUES = 128;
+
+/**
+ * Issue specifiers are cut to this length to keep diagnostic lines bounded;
+ * a surrogate pair split by the cut becomes U+FFFD.
+ */
+export const MAX_ISSUE_SPECIFIER_LENGTH = 512;
 
 /**
  * Modules a host runtime supplies, recognised by exact specifier only. A
