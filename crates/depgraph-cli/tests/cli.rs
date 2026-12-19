@@ -9540,6 +9540,24 @@ fn assert_matches_uncached(cached: &WorkersScan, uncached: &WorkersScan, context
     );
 }
 
+const WORKERS_PNPM_LOCK: &str = "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      hono:\n        specifier: 4.6.0\n        version: 4.6.0\n\npackages:\n\n  hono@4.6.0:\n    resolution: {integrity: sha512-aaaa}\n    engines: {node: '>=16.0.0'}\n\nsnapshots:\n\n  hono@4.6.0: {}\n";
+
+/// The Workers fixture plus an npm dependency pinned by a pnpm lockfile.
+fn write_pnpm_workers_project(root: &Path) {
+    write_cloudflare_workers_project(root);
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"cf-worker-e2e","version":"0.1.0","private":true,"dependencies":{"hono":"4.6.0"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("pnpm-lock.yaml"), WORKERS_PNPM_LOCK).unwrap();
+    fs::write(
+        root.join("src/app.ts"),
+        "import { Hono } from \"hono\";\nexport const app = new Hono();\n",
+    )
+    .unwrap();
+}
+
 fn unit_reuse(report: &serde_json::Value) -> Vec<(String, bool)> {
     let mut units: Vec<(String, bool)> = report["analysis"]["units"]
         .as_array()
@@ -9556,6 +9574,110 @@ fn unit_reuse(report: &serde_json::Value) -> Vec<(String, bool)> {
     units
 }
 
+fn checkpoint_files(cache: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for store in fs::read_dir(cache.join(".depgraph/analysis-checkpoints-v1")).unwrap() {
+        for entry in fs::read_dir(store.unwrap().path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Every file left in a checkpoint directory after a scan is one the scan
+/// can read back: invalid ones were replaced.
+fn assert_checkpoint_files_parse(cache: &Path, context: &str) {
+    let files = checkpoint_files(cache);
+    assert!(!files.is_empty(), "{context}: no checkpoint files");
+    for path in files {
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap())
+            .unwrap_or_else(|error| panic!("{context}: {} {error}", path.display()));
+        let contract = value["contract"].as_str().unwrap_or_default();
+        assert!(
+            contract.starts_with("depgraph-") && !contract.ends_with("-v0"),
+            "{context}: {} has contract {contract:?}",
+            path.display()
+        );
+    }
+}
+
+/// Damaged or incompatible checkpoint files are a cache miss, are replaced,
+/// and never change the scan result.
+#[test]
+fn damaged_checkpoints_are_discarded_and_rescanned() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    write_pnpm_workers_project(root.path());
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    let first = workers_scan(&worker, root.path(), &store, &[], 0);
+    let uncached = workers_scan(
+        &worker,
+        root.path(),
+        &cache.path().join("uncached.sqlite"),
+        &["--no-cache"],
+        0,
+    );
+    assert_matches_uncached(&first, &uncached, "first scan");
+    let checkpoints = checkpoint_files(cache.path()).len();
+    assert_eq!(checkpoints, 2);
+
+    type Damage = fn(&[u8]) -> Vec<u8>;
+    let damages: [(&str, Damage); 5] = [
+        ("garbage", |_| b"not a checkpoint".to_vec()),
+        ("truncated", |bytes| bytes[..bytes.len() / 2].to_vec()),
+        ("empty", |_| Vec::new()),
+        ("incompatible contract", |bytes| {
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let contract = value["contract"].as_str().unwrap().replace("-v1", "-v0");
+            value["contract"] = serde_json::Value::String(contract);
+            serde_json::to_vec(&value).unwrap()
+        }),
+        ("tampered key", |bytes| {
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            value["key"]["unit_id"] = serde_json::Value::String("web:elsewhere".into());
+            serde_json::to_vec(&value).unwrap()
+        }),
+    ];
+    for (name, damage) in damages {
+        for path in checkpoint_files(cache.path()) {
+            let bytes = fs::read(&path).unwrap();
+            fs::write(&path, damage(&bytes)).unwrap();
+        }
+        let damaged = workers_scan(&worker, root.path(), &store, &[], 0);
+        assert_matches_uncached(&damaged, &uncached, name);
+        assert_eq!(
+            unit_reuse(&damaged.report),
+            [("semantic".to_owned(), false), ("syntax".to_owned(), false)],
+            "{name}: {:#}",
+            damaged.report["analysis"]
+        );
+        assert_checkpoint_files_parse(cache.path(), name);
+        // The rewritten checkpoints are reusable again.
+        let healed = workers_scan(&worker, root.path(), &store, &[], 0);
+        assert_matches_uncached(&healed, &uncached, name);
+        assert_eq!(
+            unit_reuse(&healed.report),
+            [("semantic".to_owned(), true), ("syntax".to_owned(), true)],
+            "{name} healed: {:#}",
+            healed.report["analysis"]
+        );
+    }
+}
+
+/// With a `paths` alias to a declaration file, the plan has no unknown
+/// references, the unit is semantic-complete and both stages are reused.
+/// Value imports reach the runtime boundary; only type-only imports reach the
+/// declaration file.
 #[test]
 fn cloudflare_workers_declaration_path_alias_is_complete_and_reused() {
     let Some(worker) = web_worker_for_e2e() else {
