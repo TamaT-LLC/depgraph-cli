@@ -46,6 +46,74 @@ pub(crate) fn fingerprint(
     Ok(format!("{:x}", witness.digest.finalize()))
 }
 
+/// Digest of the paths a Web worker run probed through `node_modules`, as
+/// they are now: absence, symlink target, location within `root` and the
+/// bytes of a regular file.  `None` when a path is not a plain relative path
+/// or cannot be observed; the caller then binds the whole [`fingerprint`]
+/// instead.
+pub(crate) fn probe_digest(root: &Path, paths: &[String]) -> Option<String> {
+    probe_digest_with_reads(root, paths, "").map(|(digest, _)| digest)
+}
+
+/// [`probe_digest`] together with the digest the worker reports for the
+/// files it read (`read` marks them with `1`, in the order of `paths`):
+/// each read path with the SHA-256 of the bytes observed now.
+pub(crate) fn probe_digest_with_reads(
+    root: &Path,
+    paths: &[String],
+    read: &str,
+) -> Option<(String, String)> {
+    let root = root.canonicalize().ok()?;
+    let mut reads = Sha256::new();
+    let mut marks = read.bytes();
+    let mut witness = Witness {
+        root: &root,
+        digest: Sha256::new(),
+        visited: BTreeSet::new(),
+        entries: 0,
+        bytes: 0,
+    };
+    witness
+        .digest
+        .update(b"depgraph-web-node-modules-probes-v1\0");
+    for relative in paths {
+        if relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == ".." || part.contains('\\'))
+        {
+            return None;
+        }
+        let was_read = marks.next() == Some(b'1');
+        let candidate = root.join(relative);
+        let observed = witness.observe(&candidate).ok()?;
+        let content = match observed {
+            Some((_, metadata)) if metadata.is_dir() => {
+                witness.field(b"directory");
+                None
+            }
+            Some((canonical, metadata)) if metadata.is_file() => {
+                Some(witness.read_input(&canonical, &metadata).ok()?)
+            }
+            Some(_) => {
+                witness.field(b"other");
+                None
+            }
+            None => None,
+        };
+        if was_read {
+            // A read file that is no longer a file cannot match the worker's.
+            let observed = content.map_or("missing".to_owned(), |content| {
+                format!("{:x}", Sha256::digest(&content))
+            });
+            reads.update(format!("{relative}\0{observed}\n"));
+        }
+    }
+    Some((
+        format!("{:x}", witness.digest.finalize()),
+        format!("{:x}", reads.finalize()),
+    ))
+}
+
 fn is_web_input(relative: &str) -> bool {
     let name = Path::new(relative)
         .file_name()
@@ -74,51 +142,12 @@ impl Witness<'_> {
     }
 
     fn visit(&mut self, candidate: &Path, depth: usize) -> Result<()> {
-        self.entries += 1;
-        if self.entries > MAX_ENTRIES || depth > 128 {
+        if depth > 128 {
             bail!("external declaration witness exceeds entry/depth limit");
         }
-        let relative = candidate
-            .strip_prefix(self.root)
-            .context("external declaration path outside root")?;
-        self.field(relative.to_string_lossy().as_bytes());
-        let metadata = match fs::symlink_metadata(candidate) {
-            Ok(value) => value,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                self.field(b"absent");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+        let Some((canonical, metadata)) = self.observe(candidate)? else {
+            return Ok(());
         };
-        if metadata.file_type().is_symlink() {
-            self.field(b"symlink");
-            let target = fs::read_link(candidate)?;
-            if let Ok(relative) = target.strip_prefix(self.root) {
-                self.field(b"root-relative-link");
-                self.field(relative.to_string_lossy().as_bytes());
-            } else {
-                self.field(target.to_string_lossy().as_bytes());
-            }
-        }
-        let canonical = match candidate.canonicalize() {
-            Ok(value) if value.starts_with(self.root) => value,
-            _ => {
-                self.field(b"unavailable-or-outside-root");
-                return Ok(());
-            }
-        };
-        self.field(
-            canonical
-                .strip_prefix(self.root)?
-                .to_string_lossy()
-                .as_bytes(),
-        );
-        let metadata = fs::metadata(&canonical)?;
         if metadata.is_dir() {
             if !self.visited.insert(canonical.clone()) {
                 self.field(b"already-visited");
@@ -144,7 +173,58 @@ impl Witness<'_> {
         Ok(())
     }
 
-    fn read_input(&mut self, file: &Path, before: &fs::Metadata) -> Result<()> {
+    /// Hashes the path, its absence, symlink target and canonical location;
+    /// returns the canonical path and its metadata when it exists in `root`.
+    fn observe(&mut self, candidate: &Path) -> Result<Option<(PathBuf, fs::Metadata)>> {
+        self.entries += 1;
+        if self.entries > MAX_ENTRIES {
+            bail!("external declaration witness exceeds entry/depth limit");
+        }
+        let relative = candidate
+            .strip_prefix(self.root)
+            .context("external declaration path outside root")?;
+        self.field(relative.to_string_lossy().as_bytes());
+        let metadata = match fs::symlink_metadata(candidate) {
+            Ok(value) => value,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                self.field(b"absent");
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            self.field(b"symlink");
+            let target = fs::read_link(candidate)?;
+            if let Ok(relative) = target.strip_prefix(self.root) {
+                self.field(b"root-relative-link");
+                self.field(relative.to_string_lossy().as_bytes());
+            } else {
+                self.field(target.to_string_lossy().as_bytes());
+            }
+        }
+        let canonical = match candidate.canonicalize() {
+            Ok(value) if value.starts_with(self.root) => value,
+            _ => {
+                self.field(b"unavailable-or-outside-root");
+                return Ok(None);
+            }
+        };
+        self.field(
+            canonical
+                .strip_prefix(self.root)?
+                .to_string_lossy()
+                .as_bytes(),
+        );
+        let metadata = fs::metadata(&canonical)?;
+        Ok(Some((canonical, metadata)))
+    }
+
+    fn read_input(&mut self, file: &Path, before: &fs::Metadata) -> Result<Vec<u8>> {
         self.bytes = self
             .bytes
             .checked_add(before.len())
@@ -165,7 +245,7 @@ impl Witness<'_> {
         }
         self.field(b"input");
         self.field(&content);
-        Ok(())
+        Ok(content)
     }
 }
 
@@ -183,6 +263,9 @@ fn is_input(file: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::property_testing::check;
+    use anyhow::ensure;
+    use std::cell::Cell;
 
     #[test]
     fn declaration_content_and_absence_invalidate_without_runtime_content() -> Result<()> {
@@ -276,6 +359,108 @@ mod tests {
             bytes: 0,
         };
         assert!(witness.visit(&canonical, 0).is_err());
+        Ok(())
+    }
+    #[derive(Debug, PartialEq)]
+    enum Observed {
+        Absent,
+        Directory,
+        File(Vec<u8>),
+    }
+
+    fn observed(root: &Path, relative: &str) -> Observed {
+        let path = root.join(relative);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => Observed::Directory,
+            Ok(_) => Observed::File(fs::read(&path).unwrap_or_default()),
+            Err(_) => Observed::Absent,
+        }
+    }
+
+    #[test]
+    fn for_generated_trees_a_probe_digest_changes_exactly_when_a_probed_path_changes() -> Result<()>
+    {
+        const PATHS: [&str; 8] = [
+            "node_modules",
+            "node_modules/a",
+            "node_modules/a/index.d.ts",
+            "node_modules/a/package.json",
+            "node_modules/b/index.d.ts",
+            "packages/p/node_modules/a",
+            "packages/p/node_modules/a/index.d.ts",
+            "packages/p/node_modules/a/package.json",
+        ];
+        const CONTENTS: [&str; 3] = ["export {};", "export declare class A {}", ""];
+        let checked = Cell::new((0, 0));
+        check("probe digest", 50, |choices| {
+            let root = tempfile::tempdir()?;
+            let probed = choices
+                .subset(&PATHS, 50)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            for step in 0..=choices.below(16) {
+                let before = probed
+                    .iter()
+                    .map(|path| observed(root.path(), path))
+                    .collect::<Vec<_>>();
+                let digest = probe_digest(root.path(), &probed);
+                let target = root.path().join(choices.pick(&PATHS));
+                match choices.below(3) {
+                    0 => {
+                        // A file cannot have children: replace any file on the way.
+                        for ancestor in target.ancestors().skip(1) {
+                            if ancestor.is_file() {
+                                fs::remove_file(ancestor)?;
+                            }
+                        }
+                        if target.is_dir() {
+                            fs::remove_dir_all(&target)?;
+                        }
+                        fs::create_dir_all(target.parent().context("parent")?)?;
+                        fs::write(&target, choices.pick(&CONTENTS))?;
+                    }
+                    1 => {
+                        if target.is_dir() {
+                            fs::remove_dir_all(&target)?;
+                        } else if target.is_file() {
+                            fs::remove_file(&target)?;
+                        }
+                    }
+                    _ => {
+                        if target.is_file() {
+                            fs::remove_file(&target)?;
+                        }
+                        if target
+                            .ancestors()
+                            .skip(1)
+                            .all(|ancestor| !ancestor.is_file())
+                        {
+                            fs::create_dir_all(&target)?;
+                        }
+                    }
+                }
+                let after = probed
+                    .iter()
+                    .map(|path| observed(root.path(), path))
+                    .collect::<Vec<_>>();
+                let changed = probe_digest(root.path(), &probed) != digest;
+                ensure!(
+                    changed == (before != after),
+                    "step {step}, probed {probed:?}: observed {before:?} -> {after:?}, digest changed: {changed}"
+                );
+                let (equal, differ) = checked.get();
+                checked.set(if changed {
+                    (equal, differ + 1)
+                } else {
+                    (equal + 1, differ)
+                });
+            }
+            Ok(())
+        });
+        let checked = checked.get();
+        // Both directions were exercised, not skipped by the generator.
+        assert!(checked.0 > 100 && checked.1 > 100, "{checked:?}");
         Ok(())
     }
 }

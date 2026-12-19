@@ -9762,7 +9762,7 @@ fn damaged_checkpoints_are_discarded_and_rescanned() {
         .into_iter()
         .filter(|path| {
             let name = path.file_name().unwrap().to_string_lossy();
-            !["unit-key-", "lockfile-reads-"]
+            !["unit-key-", "lockfile-reads-", "node-modules-probes-"]
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
         })

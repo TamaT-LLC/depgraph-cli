@@ -4,6 +4,17 @@
 //! Every Web key holds the witness-neutral context digest, which leaves out
 //! the installed declarations and the lockfile bytes.
 //!
+//! `declaration_digest` binds the `node_modules` paths the run probed
+//! (`web_node_modules_probes`), absent candidates included, as they are now.
+//! A later scan reads the probe lists the unit's last stored runs reported
+//! and binds the first whose current digest names a stored checkpoint.  A
+//! run whose probes are unknown is keyed by every installed declaration.
+//! Because the worker's lookups depend only on what its earlier probes
+//! observed, the same observations of the same paths reproduce its output.
+//! The preflight witness refuses a result when the `node_modules` structure
+//! or a declaration changed while the unit ran; the worker's hashes of the
+//! bytes it read (`web_node_modules_reads`) cover every other file it read.
+//!
 //! `lockfile_digest` normally holds the bytes of every `pnpm-lock.yaml`, so
 //! any update of one re-runs every Web unit.  For a semantic unit, a
 //! worker with the `analysis-lockfile-witness-v1` capability instead reports
@@ -31,10 +42,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::Value;
 
+use std::path::Path;
+
 use crate::{
     analysis_checkpoint::{
-        LOCKFILE_READ_INDEX_CONTRACT, LockfileReadIndex, UnitCheckpointKey, UnitCheckpointStore,
-        valid_lockfile_reads,
+        LOCKFILE_READ_INDEX_CONTRACT, LockfileReadIndex, MAX_PROBE_LISTS, PROBE_INDEX_CONTRACT,
+        ProbeIndex, UnitCheckpointKey, UnitCheckpointStore, valid_lockfile_reads,
     },
     analysis_execution::AnalysisWorkItem,
     worker::{AdapterKind, WorkerEvents, WorkerOutput},
@@ -43,15 +56,31 @@ use crate::{
 pub(crate) const READS_PROPERTY: &str = "web_lockfile_reads";
 pub(crate) const PROJECTION_PROPERTY: &str = "web_lockfile_projection";
 pub(crate) const PROJECTIONS_PROPERTY: &str = "web_lockfile_projections";
+pub(crate) const PROBES_PROPERTY: &str = "web_node_modules_probes";
+pub(crate) const PROBE_READS_PROPERTY: &str = "web_node_modules_reads";
 /// What a Web run read: checkpoint key bindings, not graph facts.
-pub(crate) const WITNESS_PROPERTIES: [&str; 3] =
-    [READS_PROPERTY, PROJECTION_PROPERTY, PROJECTIONS_PROPERTY];
+pub(crate) const WITNESS_PROPERTIES: [&str; 5] = [
+    READS_PROPERTY,
+    PROJECTION_PROPERTY,
+    PROJECTIONS_PROPERTY,
+    PROBES_PROPERTY,
+    PROBE_READS_PROPERTY,
+];
 const QUERIES_FIELD: &str = "lockfile_projection_queries";
 const MAX_QUERIES: usize = 64;
 /// The Web worker's request file limit (`MAX_REQUEST_BYTES` in
 /// `workers/web/src/analysis-unit.ts`), and room for the field name.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_MARGIN_BYTES: usize = 64 * 1024;
+
+/// The worker's `web_node_modules_reads`: which probes it read (`0`/`1` in
+/// their order) and a digest of each with the SHA-256 of the bytes it read.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeReads {
+    read: String,
+    digest: String,
+}
 
 /// Per-scan state shared by the executor's dispatch and ingestion steps.
 #[derive(Default)]
@@ -64,6 +93,8 @@ pub(crate) struct ReadWitnessState {
     indexes: BTreeMap<usize, LockfileReadIndex>,
     /// Read indexes to publish once their checkpoint is committed.
     pending_writes: BTreeMap<usize, LockfileReadIndex>,
+    /// Probe indexes to publish once their checkpoint is committed.
+    pending_probes: BTreeMap<usize, ProbeIndex>,
 }
 
 /// The key both indexes are filed under: neither binding is part of it.
@@ -107,6 +138,10 @@ fn all_declarations(digest: &str) -> String {
     format!("all:{digest}")
 }
 
+fn probes(digest: &str) -> String {
+    format!("probes:{digest}")
+}
+
 fn stage(item: &AnalysisWorkItem) -> Option<&str> {
     item.request.as_ref()?["stage"].as_str()
 }
@@ -144,12 +179,104 @@ pub(crate) fn strip_witness(events: &mut WorkerEvents) -> anyhow::Result<()> {
     })
 }
 
-/// Before a Web unit looks up its checkpoint: bind every installed
+/// Before a Web unit looks up its checkpoint: bind the first stored probe
+/// list whose current digest names a checkpoint, else every installed
 /// declaration.
-pub(crate) fn bind_declarations(item: &mut AnalysisWorkItem) {
-    if let (Some(witness), Some(key)) = (&item.read_witness, item.checkpoint_key.as_mut()) {
-        key.declaration_digest = Some(all_declarations(&witness.declarations_digest));
+pub(crate) fn bind_declarations(
+    item: &mut AnalysisWorkItem,
+    checkpoints: Option<&UnitCheckpointStore>,
+    root: &Path,
+) {
+    if let Some(digest) = declaration_lookup(item, checkpoints, root)
+        && let Some(key) = item.checkpoint_key.as_mut()
+    {
+        key.declaration_digest = Some(digest);
     }
+}
+
+fn declaration_lookup(
+    item: &AnalysisWorkItem,
+    checkpoints: Option<&UnitCheckpointStore>,
+    root: &Path,
+) -> Option<String> {
+    let (Some(witness), Some(key), Some(checkpoints)) =
+        (&item.read_witness, &item.checkpoint_key, checkpoints)
+    else {
+        return None;
+    };
+    stored_probe_lists(Some(checkpoints), &neutral_key(key))
+        .iter()
+        .filter_map(|list| crate::web_declarations::probe_digest(root, list))
+        .map(|digest| probes(&digest))
+        .find(|digest| {
+            checkpoints.contains(&UnitCheckpointKey {
+                declaration_digest: Some(digest.clone()),
+                ..key.clone()
+            })
+        })
+        .or_else(|| Some(all_declarations(&witness.declarations_digest)))
+}
+
+/// The probe lists stored for a unit, latest first.
+fn stored_probe_lists(
+    checkpoints: Option<&UnitCheckpointStore>,
+    neutral: &UnitCheckpointKey,
+) -> Vec<Vec<String>> {
+    checkpoints
+        .and_then(|store| store.read_probe_index(neutral))
+        .map(|index| index.probes)
+        .unwrap_or_default()
+}
+
+/// The declarations a fresh Web output is stored under: the probes the run
+/// reported, as they are now, with the index that files them, or every
+/// installed declaration when they are unknown.  A file the run read that no
+/// longer holds the bytes it read is an error: the output must not be stored
+/// under the current state.
+fn declaration_binding(
+    item: &AnalysisWorkItem,
+    output: &WorkerOutput,
+    checkpoints: Option<&UnitCheckpointStore>,
+    root: &Path,
+) -> Result<Option<(String, Option<ProbeIndex>)>, &'static str> {
+    let (Some(witness), Some(key)) = (&item.read_witness, &item.checkpoint_key) else {
+        return Ok(None);
+    };
+    let every = Ok(Some((all_declarations(&witness.declarations_digest), None)));
+    let Some(list) = profile_property(output, PROBES_PROPERTY)
+        .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+    else {
+        return every;
+    };
+    let Some(reads) = profile_property(output, PROBE_READS_PROPERTY)
+        .and_then(|value| serde_json::from_str::<ProbeReads>(&value).ok())
+        .filter(|reads| reads.read.len() == list.len())
+    else {
+        return every;
+    };
+    let Some((digest, read)) =
+        crate::web_declarations::probe_digest_with_reads(root, &list, &reads.read)
+    else {
+        return every;
+    };
+    if read != reads.digest {
+        return Err("node-modules-changed");
+    }
+    let neutral = neutral_key(key);
+    let mut lists = stored_probe_lists(checkpoints, &neutral)
+        .into_iter()
+        .filter(|stored| *stored != list)
+        .collect::<Vec<_>>();
+    lists.insert(0, list);
+    lists.truncate(MAX_PROBE_LISTS);
+    Ok(Some((
+        probes(&digest),
+        Some(ProbeIndex {
+            contract: PROBE_INDEX_CONTRACT.to_owned(),
+            key: neutral,
+            probes: lists,
+        }),
+    )))
 }
 
 /// The lockfile projection a fresh witnessed semantic output is stored
@@ -222,22 +349,31 @@ pub(crate) fn refresh_index(item: &AnalysisWorkItem, checkpoints: Option<&UnitCh
 }
 
 impl ReadWitnessState {
-    /// Before a fresh output of a witnessed semantic unit is staged: bind
-    /// its lockfile projection.  The binding is computed from the unchanged
-    /// item; the key and the index to publish change only when it holds, so
-    /// a refused output keeps the key it was looked up with.  A refusal
-    /// after this call (`witness-unreadable`, or one from staging) does not
-    /// have this guarantee.
+    /// Before a fresh Web output is staged: bind its declarations and, for a
+    /// witnessed semantic unit, its lockfile projection.  Both bindings are
+    /// computed from the unchanged item; the key and the indexes to publish
+    /// change only when both hold, so a refused output keeps the key it was
+    /// looked up with.  A refusal after this call (`witness-unreadable`, or
+    /// one from staging) does not have this guarantee.
     pub(crate) fn finalize(
         &mut self,
         index: usize,
         item: &mut AnalysisWorkItem,
         output: &WorkerOutput,
+        checkpoints: Option<&UnitCheckpointStore>,
+        root: &Path,
     ) -> Result<(), &'static str> {
+        let declarations = declaration_binding(item, output, checkpoints, root)?;
         let lockfile = lockfile_binding(item, output)?;
         let Some(key) = item.checkpoint_key.as_mut() else {
             return Ok(());
         };
+        if let Some((digest, probe_index)) = declarations {
+            key.declaration_digest = Some(digest);
+            if let Some(probe_index) = probe_index {
+                self.pending_probes.insert(index, probe_index);
+            }
+        }
         if let Some(read_index) = lockfile {
             key.lockfile_digest = Some(read_index.projection.clone());
             self.pending_writes.insert(index, read_index);
@@ -408,6 +544,11 @@ impl ReadWitnessState {
         {
             tracing::warn!(%error, "lockfile read index could not be written");
         }
+        if let Some(stored) = self.pending_probes.remove(&index)
+            && let Err(error) = checkpoints.write_probe_index(&stored)
+        {
+            tracing::warn!(%error, "node_modules probe index could not be written");
+        }
     }
 }
 
@@ -496,6 +637,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_stream_drops_only_the_witness() -> anyhow::Result<()> {
+        let mut events = output(json!({"lockfile":"pnpm-lock.yaml",PROBES_PROPERTY:"[]"})).events;
+        strip_witness(&mut events)?;
+        assert_eq!(
+            events.to_values(),
+            output(json!({"lockfile":"pnpm-lock.yaml"}))
+                .events
+                .to_values()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_semantic_key_binds_the_reported_projection_and_publishes_its_reads() -> anyhow::Result<()>
     {
         let temp = tempfile::tempdir()?;
@@ -506,7 +660,10 @@ mod tests {
             READS_PROPERTY: serde_json::to_string(&reads())?,
             PROJECTION_PROPERTY: PROJECTION_A,
         }));
-        assert_eq!(state.finalize(1, &mut semantic, &reported), Ok(()));
+        assert_eq!(
+            state.finalize(1, &mut semantic, &reported, None, Path::new(".")),
+            Ok(())
+        );
         let Some(bound) = semantic.checkpoint_key.clone() else {
             panic!("the semantic item keeps its key");
         };
@@ -702,7 +859,7 @@ mod tests {
         ] {
             let mut semantic = item("semantic", "bytes");
             assert_eq!(
-                state.finalize(1, &mut semantic, &output(properties)),
+                state.finalize(1, &mut semantic, &output(properties), None, Path::new(".")),
                 Err("lockfile-witness-missing")
             );
             assert!(!lockfile_bound(&semantic));
@@ -712,13 +869,210 @@ mod tests {
             state.finalize(
                 2,
                 &mut all,
-                &output(json!({READS_PROPERTY: "\"*\"", PROJECTION_PROPERTY: PROJECTION_A}))
+                &output(json!({READS_PROPERTY: "\"*\"", PROJECTION_PROPERTY: PROJECTION_A})),
+                None,
+                Path::new("."),
             ),
             Ok(())
         );
         // Items without a witness are untouched.
         let mut syntax = item("syntax", "");
-        assert_eq!(state.finalize(3, &mut syntax, &output(json!({}))), Ok(()));
+        assert_eq!(
+            state.finalize(3, &mut syntax, &output(json!({})), None, Path::new(".")),
+            Ok(())
+        );
         assert!(lockfile_bound(&syntax));
+    }
+
+    #[test]
+    fn a_refused_output_leaves_the_key_and_the_indexes_as_they_were() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let temp = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&temp.path().join("graph.db"), 1 << 20)?;
+        // The key as the lookup bound it.
+        let looked_up = || AnalysisWorkItem {
+            checkpoint_key: Some(UnitCheckpointKey {
+                declaration_digest: Some("probes:looked-up".into()),
+                lockfile_digest: Some(PROJECTION_A.into()),
+                ..key("unit:semantic")
+            }),
+            ..item("semantic", "bytes")
+        };
+        let probes = json!({ "read": "", "digest": hex_sha256("") }).to_string();
+        for (properties, reason) in [
+            // The declarations bind; the lockfile witness is missing.
+            (
+                json!({ PROBES_PROPERTY: "[]", PROBE_READS_PROPERTY: probes }),
+                "lockfile-witness-missing",
+            ),
+            // A declaration changed after the run read it.
+            (
+                json!({ PROBES_PROPERTY: "[]", PROBE_READS_PROPERTY: json!({ "read": "", "digest": "stale" }).to_string() }),
+                "node-modules-changed",
+            ),
+        ] {
+            let mut state = ReadWitnessState::default();
+            let mut refused = looked_up();
+            assert_eq!(
+                state.finalize(
+                    1,
+                    &mut refused,
+                    &output(properties),
+                    Some(&store),
+                    root.path()
+                ),
+                Err(reason)
+            );
+            assert_eq!(
+                refused.checkpoint_key,
+                looked_up().checkpoint_key,
+                "{reason}"
+            );
+            state.publish_index(1, &store);
+            assert!(
+                store.read_probe_index(&key("unit:semantic")).is_none(),
+                "{reason}: a refused output publishes no index"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_unit_finds_its_checkpoint_while_the_paths_it_probed_are_unchanged() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let write = |path: &str, text: &str| -> anyhow::Result<()> {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, text)?;
+            Ok(())
+        };
+        write(
+            "node_modules/hono/index.d.ts",
+            "export declare class Hono {}",
+        )?;
+        let temp = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&temp.path().join("graph.db"), 1 << 20)?;
+        // The run found the hoisted copy after missing the closer candidate.
+        let probed = |read: &str| {
+            output(json!({
+                PROBES_PROPERTY: "[\"node_modules/hono/index.d.ts\",\"packages/p0/node_modules\"]",
+                PROBE_READS_PROPERTY: json!({
+                    "read": "10",
+                    "digest": hex_sha256(format!(
+                        "node_modules/hono/index.d.ts\0{}\n",
+                        hex_sha256(read)
+                    )),
+                }).to_string(),
+            }))
+        };
+        let mut state = ReadWitnessState::default();
+        // A file that changed after the run read it is not bound.
+        assert_eq!(
+            state.finalize(
+                0,
+                &mut item("syntax", ""),
+                &probed("export declare class Hono { old: 1 }"),
+                Some(&store),
+                root.path()
+            ),
+            Err("node-modules-changed")
+        );
+        let mut fresh = item("syntax", "");
+        state
+            .finalize(
+                0,
+                &mut fresh,
+                &probed("export declare class Hono {}"),
+                Some(&store),
+                root.path(),
+            )
+            .map_err(anyhow::Error::msg)?;
+        let Some(stored) = fresh.checkpoint_key.clone() else {
+            panic!("the item keeps its key");
+        };
+        assert!(
+            stored
+                .declaration_digest
+                .as_deref()
+                .is_some_and(|digest| digest.starts_with("probes:"))
+        );
+        let staged = store
+            .stage(
+                &stored,
+                &[
+                    json!({"event":"scan_started"}),
+                    json!({"event":"scan_completed"}),
+                ],
+            )?
+            .expect("the checkpoint fits");
+        store.commit_without_prune(staged)?;
+        state.publish_index(0, &store);
+        let bound = || {
+            let mut next = item("syntax", "");
+            bind_declarations(&mut next, Some(&store), root.path());
+            next.checkpoint_key
+        };
+        // A package nobody probed does not change the binding.
+        write("node_modules/unused/index.d.ts", "export {};")?;
+        assert_eq!(bound().as_ref(), Some(&stored));
+        // The candidate that was absent now shadows the hoisted copy.
+        write(
+            "packages/p0/node_modules/hono/index.d.ts",
+            "export declare class Hono {}",
+        )?;
+        let shadowed = bound();
+        assert_ne!(shadowed.as_ref(), Some(&stored));
+        assert_eq!(
+            shadowed.and_then(|key| key.declaration_digest),
+            Some("all:every-declaration".into()),
+            "without a matching checkpoint every declaration is bound"
+        );
+        std::fs::remove_dir_all(root.path().join("packages"))?;
+        // A probed file's bytes are part of the binding.
+        write(
+            "node_modules/hono/index.d.ts",
+            "export declare class Hono { x: 1 }",
+        )?;
+        assert_ne!(bound().as_ref(), Some(&stored));
+        write(
+            "node_modules/hono/index.d.ts",
+            "export declare class Hono {}",
+        )?;
+        assert_eq!(bound().as_ref(), Some(&stored));
+        Ok(())
+    }
+
+    fn hex_sha256(value: impl AsRef<[u8]>) -> String {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(value))
+    }
+
+    #[test]
+    fn probes_that_are_not_plain_relative_paths_bind_every_declaration() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut state = ReadWitnessState::default();
+        for probes in [
+            "[\"node_modules/../src/index.ts\"]",
+            "[\"vendor//index.d.ts\"]",
+            "[\"/node_modules/x\"]",
+        ] {
+            let mut fresh = item("syntax", "");
+            let reads = json!({ "read": "0", "digest": hex_sha256("") }).to_string();
+            assert_eq!(
+                state.finalize(
+                    0,
+                    &mut fresh,
+                    &output(json!({ PROBES_PROPERTY: probes, PROBE_READS_PROPERTY: reads })),
+                    None,
+                    root.path(),
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                fresh.checkpoint_key.and_then(|key| key.declaration_digest),
+                Some("all:every-declaration".into()),
+                "{probes}"
+            );
+        }
     }
 }
