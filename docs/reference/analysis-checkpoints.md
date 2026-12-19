@@ -18,18 +18,22 @@ Checkpoints are files next to the Store, not rows in it:
 ```
 
 The directory holds one `<sha256 of the key>.json` file per checkpoint
-(contract `depgraph-analysis-checkpoint-v1`), and two kinds of side files:
+(contract `depgraph-analysis-checkpoint-v1`), and three kinds of side files:
 
 - `lockfile-reads-<sha256>.json` (contract `depgraph-lockfile-read-index-v1`)
   holds the lockfile facts a Web semantic run read, once as the unit's latest
   and once per lockfile content it was valid for (see
   [Lockfile updates](#lockfile-updates)).
+- `node-modules-probes-<sha256>.json` (contract
+  `depgraph-node-modules-probe-index-v1`) holds the `node_modules` paths the
+  last 4 stored runs of a Web unit looked up, most recent first (see
+  [Installed packages](#installed-packages)).
 - `unit-key-<sha256>.json` (contract `depgraph-unit-key-record-v1`) holds the
   key and key parts of the last committed or reused checkpoint of each plan
   unit and stage (see [Why a unit was not reused](#why-a-unit-was-not-reused)).
 
-A checkpoint stores the unit's output without the lockfile reads the worker
-reported for these side files.
+A checkpoint stores the unit's output without the lists and read marks the
+worker reported for these side files.
 
 A side file that is unreadable, larger than 4 MiB, not JSON or of another
 contract is treated as absent. After each commit, the oldest checkpoints are
@@ -49,13 +53,70 @@ A checkpoint is reused only when every part of its key is equal:
 | `root_digest` | The SHA-256 of the scanned root path. A checkout at another path does not reuse checkpoints. |
 | `reference_digest` | The reference closure, for units that bind one. |
 | `lockfile_digest` | Web units only. The bytes of every `pnpm-lock.yaml` in the root; for a Web semantic unit whose worker reports lockfile reads, the projection of the lockfile facts the run read instead. |
-| `declaration_digest` | Web units only. `all:` and a digest of every installed declaration in the root. |
+| `declaration_digest` | Web units only. `probes:` and a digest of the current state of the `node_modules` paths the stored run looked up, or `all:` and a digest of every installed declaration in the root when that list is unavailable. |
 
 The checkpoint file also stores the contract, the key and a digest of its
 events. A file that is truncated, oversized, not JSON, of another contract or
 key, or whose event digest does not match is a cache miss: the unit runs
 again, and its new checkpoint replaces the file. A symbolic link or a
 directory in a checkpoint's place is a miss and is never followed.
+
+## Installed packages
+
+The Web worker records every path with a `node_modules` segment that it looks
+up while resolving imports and loading declarations, including candidates that
+do not exist: package boundaries, package directories, `package.json` files,
+entry and declaration files, and symbolic links. When a `node_modules` path
+resolves to a directory inside the root outside any `node_modules`, such as a
+link to `vendor/hono`, it also records the paths it looks up under that
+directory; for a linked file, under the file's directory. It reports these paths, sorted and relative to the root, with its
+result, together with which of them it read and the SHA-256 of the bytes it
+read. It reports them only when core asks, which core does when the cache is
+on. The TypeScript program of a
+Web unit reads only files the worker loaded through these lookups, and its
+`typeRoots` is empty, so a package under `node_modules/@types` takes part only
+when a lookup names it.
+
+For each path, core records whether it exists, the target of a symbolic link,
+its canonical location inside the root, the bytes of a regular file, or that
+it is a directory. A directory's entries are not recorded,
+because the worker never lists them. A stored checkpoint is bound to the
+digest of these observations, under `probes:` in `declaration_digest`. The
+probe index of the unit keeps the 4 most recent lists. On a later scan, core
+digests each list again, newest first, and uses the first one for which a
+checkpoint file exists. That checkpoint is then validated like any other.
+
+Before a fresh result is stored, core compares the bytes it observes for each
+file the worker read with the hashes the worker reported. If one differs,
+because the file changed while the unit ran, or when the worker read one file
+twice and saw different bytes, the result is not stored, and
+the unit's diagnosis shows `not-stored:node-modules-changed`.
+
+Therefore:
+
+- Installing, changing or removing a package that no lookup of the unit
+  reached keeps its key.
+- A package that appears where a lookup found nothing, such as a closer copy
+  that now shadows a hoisted one, changes the key of each unit that looked
+  there.
+- Changing a declaration or `package.json` a lookup read, or the target of a
+  symbolic link it followed, changes the key of each unit that read it.
+- Returning to an earlier state finds its checkpoint again while the list and
+  the checkpoint are still stored.
+
+When the list is unavailable, the key uses `all:` and the digest of every
+installed declaration in the root, so any such change re-runs every Web unit.
+This happens when the worker reports no list, when the list takes more than
+384 KiB of UTF-8 in the worker's profile event (the worker then reports none),
+when the profile event with the list would exceed `scan.max_protocol_line_bytes`,
+or the unit's output with it would exceed `scan.max_protocol_bytes` (the worker
+then leaves the list out, and if the output still does not fit, its lockfile
+reads too, so a semantic result is then not stored), when a path is not relative or
+contains `.` or `..`, when a file is larger than
+16 MiB or the files of one list exceed 256 MiB together, and when a path
+cannot be read.
+JavaScript runtime files are never run, and the observations never leave the
+root.
 
 ## Reusing incomplete Web semantic results
 
@@ -150,13 +211,18 @@ execution unit:
 | Reason | What changed |
 | --- | --- |
 | `sources`, `manifests`, `configs`, `lockfiles`, `profile`, `analyzer` | That part of the unit's own inputs. `lockfiles` is a separate part only for Web units; for other units lockfiles are inside `configs`. |
-| `declarations` | `declaration_digest`: an installed declaration in the root changed. |
+| `declarations` | `declaration_digest`: a `node_modules` path the Web run looked up changed, or the key fell back to `all:` (see [Installed packages](#installed-packages)). |
 | `dependencies` | The inputs of the unit's dependency closure. |
 | `execution`, `root`, `references` | The key part of the same name. |
 | `lockfile-reads` | `lockfile_digest`: the `pnpm-lock.yaml` bytes of a Web unit, or the projection of the lockfile facts a Web semantic run read. |
 | `context` | Only the input digest, for a reason no other part names. |
 | `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored. |
 | `no-previous-checkpoint` | There is no record for this plan unit, stage and chunk position. |
+
+When a re-run Web unit's output is not stored because its read witness
+refuses it (`not-stored:node-modules-changed` or
+`not-stored:lockfile-witness-missing`), `rerun_reasons` compares the key the
+unit was looked up with: a refused witness changes no part of it.
 
 `worker` is absent when the unit's worker stream did not reach
 `scan_completed` (it failed, was cancelled or produced nothing); nothing is

@@ -2,7 +2,7 @@ import { externalDeclarationRequests, loadExternalDeclarations } from "./externa
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
-import { normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
+import { nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
   extractDependencies,
@@ -3856,14 +3856,20 @@ export async function scan(
 }
 
 /**
- * What the run read, for its checkpoint key: a semantic run reports the lockfile facts
+ * What the run read, for its checkpoint key: every run reports the
+ * `node_modules` paths it probed; a semantic run reports the lockfile facts
  * it read and their projection; a syntax run answers the projections core
  * asks for on behalf of the semantic checkpoints of the same unit.
  */
 function readWitnessProperties(workspace: Workspace, request: AnalysisUnitRequest): Record<string, string> {
   const recorder = workspace.lockfileReads;
+  const probes = nodeModulesProbes(workspace.root);
   const queries = request.lockfile_projection_queries;
   return {
+    ...(probes === null ? {} : {
+      web_node_modules_probes: JSON.stringify(probes),
+      web_node_modules_reads: JSON.stringify(nodeModulesReads(workspace.root, probes)),
+    }),
     ...(request.stage === "semantic" ? semanticLockfileReads(recorder) : {}),
     ...(queries === undefined ? {} : {
       web_lockfile_projections: JSON.stringify(queries.map((query) => recorder.projection(query))),

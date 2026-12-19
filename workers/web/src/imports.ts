@@ -3,7 +3,7 @@ import { builtinModules, isBuiltin } from "node:module";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
-import { isFile, isWithinRoot, normalizeRelative, readJson, readUtf8, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { isFile, isWithinRoot, normalizeRelative, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -1892,6 +1892,7 @@ function externalDeclarationLocator(selection: PackageInstallSelection, version:
 }
 
 async function hasLexicalPackageBoundary(packageDirectory: string): Promise<boolean> {
+  recordProbe(packageDirectory);
   try {
     await lstat(packageDirectory);
     return true;
@@ -2592,6 +2593,7 @@ export class ModuleResolver {
   #hasNodeModulesDirectory(directory: string): Promise<boolean> {
     let cached = this.#nodeModulesDirExists.get(directory);
     if (cached === undefined) {
+      recordProbe(path.join(directory, "node_modules"));
       cached = lstat(path.join(directory, "node_modules")).then(
         () => true,
         (error: NodeJS.ErrnoException) => error.code !== "ENOENT" && error.code !== "ENOTDIR",
