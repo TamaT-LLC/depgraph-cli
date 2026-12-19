@@ -1,7 +1,7 @@
 import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
-import { extractDependencies, type ModuleResolver, type RawDependency, type TypeScriptPathRequest } from "./imports";
 import { normalizeRelative, resolveWithinRoot } from "./fs";
+import { extractDependencies, MAX_EXTERNAL_DECLARATION_ISSUES, MAX_ISSUE_SPECIFIER_LENGTH, type ModuleResolver, type RawDependency, type ResolverIssue, type TypeScriptPathRequest } from "./imports";
 import { compareUtf8 } from "./types";
 
 export const EXTERNAL_DECLARATION_LIMITS = Object.freeze({ files: 1_024, bytes: 16 * 1024 * 1024, fileBytes: 1024 * 1024, requests: 8_192 });
@@ -14,7 +14,7 @@ export interface ExternalDeclarationFile {
 export interface ExternalDeclarations {
   files: ReadonlyMap<string, ExternalDeclarationFile>;
   paths: Readonly<Record<string, readonly string[]>>;
-  issues: readonly { path: string; reason: string }[];
+  issues: readonly ResolverIssue[];
   bytes: number;
 }
 
@@ -103,7 +103,7 @@ class DeclarationLoader {
   readonly files = new Map<string, ExternalDeclarationFile>();
   readonly paths = new Map<string, string[]>();
   readonly blocked = new Set<string>();
-  readonly issues = new Map<string, { path: string; reason: string }>();
+  readonly issues = new Map<string, ResolverIssue>();
   readonly pending: Entry[] = [];
   readonly admitted = new Map<string, string>();
   readonly ambiguousFiles = new Set<string>();
@@ -113,9 +113,13 @@ class DeclarationLoader {
 
   constructor(readonly root: string, readonly canonicalRoot: string, readonly resolver: ModuleResolver, readonly limits: Limits) {}
 
-  issue(file: string, reason: string): void {
+  issue(file: string, reason: string, request?: string): void {
     const relative = normalizeRelative(path.relative(this.canonicalRoot, file));
-    if (this.issues.size < 128) this.issues.set(`${relative}\0${reason}`, { path: relative, reason });
+    const specifier = request?.slice(0, MAX_ISSUE_SPECIFIER_LENGTH).toWellFormed();
+    if (this.issues.size <= MAX_EXTERNAL_DECLARATION_ISSUES) {
+      // One issue per file and reason; its specifier is the last one recorded.
+      this.issues.set(`${relative}\0${reason}`, { path: relative, reason, ...(specifier === undefined ? {} : { specifier }) });
+    }
   }
 
   enqueue(entry: Entry): void {
@@ -147,7 +151,7 @@ class DeclarationLoader {
       return file === null ? null : { ...parent, file };
     });
     if (entry === undefined) return;
-    if (entry === null) { this.issue(sourceFile, "external_declaration_reference_unavailable"); return; }
+    if (entry === null) { this.issue(sourceFile, "external_declaration_reference_unavailable", specifier); return; }
     this.enqueue(entry);
   }
 
@@ -157,7 +161,7 @@ class DeclarationLoader {
     if (entry === undefined) return;
     if (entry === null) {
       this.block(specifier);
-      if (parent !== undefined) this.issue(sourceFile, "external_declaration_dependency_unavailable");
+      if (parent !== undefined) this.issue(sourceFile, "external_declaration_dependency_unavailable", specifier);
       return;
     }
     this.admitMapping(specifier, sourceFile, entry);
@@ -186,7 +190,7 @@ class DeclarationLoader {
     const relative = normalizeRelative(path.relative(this.canonicalRoot, entry.file));
     if (this.conflictingMapping(specifier, relative)) {
       this.block(specifier);
-      this.issue(sourceFile, "external_declaration_resolution_ambiguous");
+      this.issue(sourceFile, "external_declaration_resolution_ambiguous", specifier);
       return;
     }
     this.paths.set(specifier, [relative]);
@@ -215,8 +219,14 @@ class DeclarationLoader {
     for (const specifier of [...declarationRequests(entry.file, relative, text), ...commentModuleRequests(text)]) await this.request(specifier, path.join(this.root, relative), entry);
   }
 
-  allIssues(): { path: string; reason: string }[] {
-    const issues = [...this.issues.values(), ...this.resolver.externalDeclarationIssues()];
+  allIssues(): ResolverIssue[] {
+    // Each list keeps one issue past the cap only to show that one was
+    // dropped, which may have been a limit or unreadable-file issue.
+    const lists = [[...this.issues.values()], [...this.resolver.externalDeclarationIssues()]];
+    const issues = lists.flatMap((list) => list.slice(0, MAX_EXTERNAL_DECLARATION_ISSUES));
+    if (lists.some((list) => list.length > MAX_EXTERNAL_DECLARATION_ISSUES)) {
+      issues.push({ path: ".", reason: "external_declaration_issues_truncated" });
+    }
     return [...new Map(issues.map((issue) => [JSON.stringify(issue), issue])).values()];
   }
 
