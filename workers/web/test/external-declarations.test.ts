@@ -165,6 +165,39 @@ test("declaration issue counters match distinct emitted diagnostics", async (con
 });
 
 
+test("missing references of one declaration file are one diagnostic with a bounded specifier", async (context) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "depgraph-external-issue-specifier-")));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await fixture(root, true);
+  // The cut splits a surrogate pair, which becomes U+FFFD.
+  const long = `./${"x".repeat(509)}😀${"x".repeat(90)}.js`;
+  await writeFile(path.join(root, "node_modules/library/index.d.ts"), `import './missing-a.js'; import './missing-b.js'; import '${long}'; export declare function create(): unknown;`);
+  const model = await scan(root, await walkFiles(root));
+  const specifiers = model.diagnostics
+    .filter((diagnostic) => diagnostic.properties?.reason === "external_declaration_reference_unavailable")
+    .map((diagnostic) => diagnostic.properties?.module_specifier);
+  assert.deepEqual(specifiers, [`${long.slice(0, 511)}\uFFFD`]);
+});
+
+test("a full declaration issue list reports its truncation", async (context) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "depgraph-external-issue-cap-")));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await fixture(root, true);
+  // Each declaration file has one missing reference, so one issue.
+  for (let index = 0; index < 129; index += 1) {
+    await writeFile(path.join(root, `node_modules/library/f${index}.d.ts`), "import './missing.js';");
+  }
+  const imports = (count: number) => Array.from({ length: count }, (_, index) => `import './f${index}.js';`).join("\n");
+  const truncated = (issues: readonly { reason: string }[]) => issues.filter((issue) => issue.reason === "external_declaration_issues_truncated").length;
+  // A list of exactly the cap dropped nothing; one more issue was dropped.
+  for (const [count, kept, marker] of [[127, 127, 0], [128, 128, 0], [129, 128, 1]] as const) {
+    await writeFile(path.join(root, "node_modules/library/index.d.ts"), imports(count));
+    const { issues } = await loader(root);
+    assert.equal(truncated(issues), marker, `${count} files`);
+    assert.equal(issues.length - marker, kept, `${count} files`);
+  }
+});
+
 test("relative source imports and duplicate package probes do not exhaust the declaration request budget", async (context) => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "depgraph-external-requests-")));
   context.after(async () => rm(root, { recursive: true, force: true }));

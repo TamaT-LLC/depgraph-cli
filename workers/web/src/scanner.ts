@@ -39,6 +39,7 @@ import {
   analyzeTypeScriptProject,
   TYPESCRIPT_COMPILER_VERSION,
   TYPESCRIPT_SOURCE_EXTENSIONS,
+  missingModuleSpecifier,
   type TypeScriptProjectAnalysis,
 } from "./typescript-compiler";
 import type {
@@ -3148,7 +3149,13 @@ export async function scan(
       severity: "info", code: "web.external_declaration_incomplete",
       message: `External declaration context is incomplete for ${issue.path}: ${issue.reason}`,
       path: null, profile_id: PROFILE_ID,
-      properties: { typescript_dependency_issue: true, diagnostic_category: "type_information_unavailable", reason: issue.reason, declaration_path: issue.path },
+      properties: {
+        typescript_dependency_issue: true,
+        diagnostic_category: "type_information_unavailable",
+        reason: issue.reason,
+        declaration_path: issue.path,
+        ...(issue.specifier === undefined ? {} : { module_specifier: issue.specifier }),
+      },
     });
   }
   const staticCompilerConfig = resolver.typeScriptStaticConfig(typeScriptPathRequests);
@@ -3741,11 +3748,17 @@ export async function scan(
   }
   for (const diagnostic of nativeTypeScript.semanticDiagnostics) {
     const source = diagnostic.relativePath === null ? null : compilerSources.get(diagnostic.relativePath) ?? null;
+    const specifier = missingModuleSpecifier(diagnostic.code, diagnostic.message);
     graph.addDiagnostic({
       severity: "info",
       code: "web.typescript_semantic_scaffold_diagnostic",
       message: `Isolated analysis environment (not the project typecheck), TypeScript TS${diagnostic.code}: ${diagnostic.message}`,
-      properties: { diagnostic_category: "analysis_environment", analysis_environment: "isolated-virtual", project_typecheck: false },
+      properties: {
+        diagnostic_category: "analysis_environment",
+        analysis_environment: "isolated-virtual",
+        project_typecheck: false,
+        ...(specifier === null ? {} : { module_specifier: specifier }),
+      },
       path: diagnostic.relativePath,
       profile_id: PROFILE_ID,
       ...(source === null || diagnostic.relativePath === null ? {} : {
