@@ -44,6 +44,8 @@ pub mod profile_selection_preview;
 pub mod profile_selection_rank;
 pub mod profile_selection_rust;
 pub mod profile_selection_web;
+#[cfg(test)]
+mod property_testing;
 pub mod query;
 mod release_compatibility;
 mod release_health;
