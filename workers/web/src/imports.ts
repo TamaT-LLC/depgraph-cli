@@ -2835,7 +2835,7 @@ export class ModuleResolver {
     packageName: string,
     owner: PackageRecord,
     lookupDirectory: string,
-    selectedInstances: LockInstance[] | null = null,
+    selectedInstances: readonly LockInstance[] | null = null,
     typeOnly = false,
     moduleKind: ModuleResolutionKind = "import",
   ): Promise<Resolution> {
