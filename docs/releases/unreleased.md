@@ -13,7 +13,7 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `depgraph scan --json` は `analysis.units[].diagnosis` に、未知の依存数（論理単位ごとに、最後の段階の最初の chunk に 1 回だけ数えます）、ワーカーが報告した未解決サイト数、外部宣言不足数、モジュール宣言不足の TypeScript 診断数、TypeScript 診断数、不完全理由、チェックポイントの扱い（`reused-partial`、`not-stored:<理由>` など）、各分類 3 件までの specifier と参照元の例を出します。ワーカーの出力が `scan_completed` まで届かなかった単位には、ワーカーの集計を出しません。
 - `depgraph scan` のテキスト出力は、段階ごとの再利用数と、`semantic-complete` でない意味解析単位の件数、理由、チェックポイントの扱い、例を表示します。
 - `depgraph scan --plan` はワーカーを実行しません。テキスト出力は単位ごとの未知の参照と例を表示し、ワーカーの結果や再利用は表示しません。
-- 再解析した単位の `diagnosis.rerun_reasons` は、同じ計画単位・段階・chunk 位置の前回のチェックポイントのキーと比べて変わった部分（`sources`、`configs`、`lockfiles`、`declarations`、`dependencies`、`execution`、`lockfile-reads` など）を示します。前回の記録がなければ `no-previous-checkpoint` です。読み取り記録が拒否されて保存しなかった単位（`not-stored:lockfile-witness-missing`）では、照合に使ったキーで比べます。テキスト出力は段階ごとに `re-run <段階>: <理由> <件数>` を表示します。`--no-cache` と `--plan` では出しません。
+- 再解析した単位の `diagnosis.rerun_reasons` は、同じ計画単位・段階・chunk 位置の前回のチェックポイントのキーと比べて変わった部分（`sources`、`configs`、`lockfiles`、`declarations`、`dependencies`、`execution`、`lockfile-reads` など）を示します。前回の記録がなければ `no-previous-checkpoint` です。読み取り記録が拒否されて保存しなかった単位（`not-stored:node-modules-changed`、`not-stored:lockfile-witness-missing`）では、照合に使ったキーで比べます。テキスト出力は段階ごとに `re-run <段階>: <理由> <件数>` を表示します。`--no-cache` と `--plan` では出しません。
 - MCP の応答には、この診断は含まれません。
 
 ## チェックポイントの再利用
@@ -22,5 +22,6 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - Web の意味解析は、`analysis-lockfile-witness-v1` に対応したワーカーでは `pnpm-lock.yaml` のバイト列ではなく、解析が参照した lockfile 由来の事実（パッケージのインスタンスと importer の解決。存在しない名前の参照も含みます）と、パッケージマネージャー、選んだ lockfile、スコープ、lockfile の不整合の射影にキーを結び付けます。参照していないエントリだけの変更や並べ替え、参照したパッケージの integrity だけの変更では、意味解析のチェックポイントを再利用します。参照した事実が変わると再解析します。lockfile を解釈するのはワーカーだけです。
 - 対象は `pnpm-lock.yaml` だけです。`yarn.lock`、`bun.lock`、`package-lock.json` などは、1 バイトでも変わると再解析します。ワーカーが lockfile を不正または未対応と報告したとき、参照した事実の一覧が profile event で 256 KiB を超えるとき、8,192 バイトを超える参照を含むときは、すべての事実を参照したものとして扱います。
 - 構文解析は `pnpm-lock.yaml` のバイト列にキーを結び付けます。新しい内容の lockfile では、同じ単位の構文解析が射影を計算するために再実行します。以前の内容に戻したときは、その内容で保存した射影を使い、構文解析も意味解析も再利用します。
+- Web の型宣言の証跡は、ワーカーが実際に探索した `node_modules` 配下のパスにしました。存在しなかった候補も記録し、パスごとに有無、シンボリックリンクの向き先、ファイルの内容を照合します。どの単位も探索しなかったパッケージの追加・変更・削除では再解析しません。より近い場所に宣言が現れた場合や、読んだ宣言が変わった場合は、それを探索した単位だけを再解析します。`node_modules` のリンク先がルート内の `node_modules` の外（たとえば `vendor/hono`）にある場合は、その配下で探索したパスも記録します。ワーカーが読んだファイルの内容が保存前に変わっていた場合は、結果を保存しません。探索記録がない場合や、ワーカーの profile event で 384 KiB を超える場合は、従来どおりルート全体の型宣言にキーを結び付けます。
 - 環境変数 `DEPGRAPH_VERIFY_CHECKPOINTS=1` を付けると、チェックポイントを再利用できる単位も実行し、保存済みの結果と比べて `diagnosis.checkpoint` に `verified-equal` か `verified-differs` を出します。スキャン結果には実行した結果を使います。
 - 再利用の条件と、CI の外側のキャッシュキーに含める項目は [Analysis checkpoints](../reference/analysis-checkpoints.md) に記載します。
