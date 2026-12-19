@@ -58,3 +58,21 @@ for (const declaration of ["package.json", "pnpm-workspace.yaml"] as const) {
     assert.deepEqual(workspace.ignoredManifestPaths, []);
   });
 }
+
+test("a workspace rooted at a directory named *workspace is discovered", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-workspace-label-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const manifests: Record<string, Record<string, unknown>> = {
+    "package.json": { name: "repository" },
+    "*workspace/package.json": { name: "nested", workspaces: ["packages/*"] },
+    "*workspace/packages/own/package.json": { name: "own" },
+  };
+  const files = await Promise.all(Object.entries(manifests).map(async ([relative, manifest]) => {
+    const file = path.join(root, relative);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify(manifest));
+    return file;
+  }));
+  const workspace = await discoverWorkspace(root, files);
+  assert.deepEqual(workspace.packages.map((record) => record.relativePath), ["*workspace", "*workspace/packages/own", "."]);
+});
