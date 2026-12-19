@@ -17,6 +17,21 @@ use crate::{
 /// Examples kept per category; counts are always complete.
 const MAX_EXAMPLES_PER_CATEGORY: usize = 3;
 
+/// Whether a worker stream may be written to, or read from, a unit checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CheckpointReusability {
+    /// The stage reached its completeness claim.
+    Complete,
+    /// Re-run the unit next time.
+    Rejected(String),
+}
+
+impl CheckpointReusability {
+    pub(crate) fn reusable(&self) -> bool {
+        !matches!(self, Self::Rejected(_))
+    }
+}
+
 /// One representative reference behind a count.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct AnalysisUnitDiagnosisExample {
@@ -58,6 +73,9 @@ pub struct AnalysisUnitDiagnosis {
     /// Static plan references with an unknown resolution.
     #[serde(default)]
     pub unknown_dependencies: u64,
+    /// `reused-complete`, `stored-complete`, or `not-stored:<reason>`.
+    #[serde(default)]
+    pub checkpoint: String,
     /// Absent when the worker stream did not complete (for example, a failed
     /// or cancelled unit).  Nothing is estimated in its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +115,14 @@ impl AnalysisUnitDiagnosis {
         self.unknown_dependencies = count;
         self.examples.extend(examples.0);
         self.examples.sort();
+    }
+}
+
+pub(crate) fn checkpoint_disposition(reused: bool, reusability: &CheckpointReusability) -> String {
+    match (reused, reusability) {
+        (_, CheckpointReusability::Rejected(reason)) => format!("not-stored:{reason}"),
+        (true, CheckpointReusability::Complete) => "reused-complete".into(),
+        (false, CheckpointReusability::Complete) => "stored-complete".into(),
     }
 }
 
@@ -336,5 +362,13 @@ mod tests {
         ]);
         assert_eq!(diagnosis.unknown_dependencies, 4);
         assert_eq!(diagnosis.examples.len(), 3);
+        assert_eq!(
+            checkpoint_disposition(false, &CheckpointReusability::Complete),
+            "stored-complete"
+        );
+        assert_eq!(
+            checkpoint_disposition(false, &CheckpointReusability::Rejected("x".into())),
+            "not-stored:x"
+        );
     }
 }
