@@ -19,4 +19,5 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 ## チェックポイントの再利用
 
 - Web の意味解析が不完全でも、不完全理由が入力だけで決まるもの（型宣言不足などによる TypeScript 診断、未解決サイト、定義グラフの不完全）に限り、部分結果を診断と不完全フラグごとチェックポイントに保存して再利用します。失敗（`web.file_read_failed` など）、上限、予算、タイムアウト、切り詰め、読み取り不能に当たった結果は保存しません。再利用した結果は `semantic-complete` に数えず、`--strict` の終了コードも `--no-cache` と同じです。
+- 環境変数 `DEPGRAPH_VERIFY_CHECKPOINTS=1` を付けると、チェックポイントを再利用できる単位も実行し、保存済みの結果と比べて `diagnosis.checkpoint` に `verified-equal` か `verified-differs` を出します。スキャン結果には実行した結果を使います。
 - 再利用の条件と、CI の外側のキャッシュキーに含める項目は [Analysis checkpoints](../reference/analysis-checkpoints.md) に記載します。
