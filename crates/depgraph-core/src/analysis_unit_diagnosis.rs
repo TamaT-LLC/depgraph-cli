@@ -17,11 +17,47 @@ use crate::{
 /// Examples kept per category; counts are always complete.
 const MAX_EXAMPLES_PER_CATEGORY: usize = 3;
 
+const V2: &str = "depgraph-analysis-unit-v2";
+
+/// Incompleteness reasons whose value is a pure function of the checkpoint
+/// key's inputs: owned and context sources, configuration, the installed
+/// declaration witness, and the worker/toolchain identity.  Every other
+/// reason (definition-graph failure, framework or syntax gaps, a graph that
+/// was not emitted) re-runs the unit.
+const PARTIAL_REUSABLE_REASONS: [&str; 4] = [
+    "typescript_definition_graph_incomplete",
+    "typescript_emitted_semantic_diagnostics_present",
+    "typescript_semantic_diagnostics_present",
+    "unresolved_dependency_sites",
+];
+
+/// The diagnostic emission cap sorts and truncates the program's unique
+/// diagnostics, so it is deterministic and does not prevent partial reuse.
+const DETERMINISTIC_TRUNCATION_CODE: &str =
+    "web.typescript_semantic_scaffold_diagnostics_truncated";
+
+/// Words that mark a bounded, budgeted, failed or I/O-dependent outcome, such
+/// as `web.file_read_failed`.  A partial result that mentions one is never
+/// reused.
+const NON_DETERMINISTIC_MARKERS: [&str; 7] = [
+    "failed",
+    "limit",
+    "exceeded",
+    "truncated",
+    "timeout",
+    "budget",
+    "unreadable",
+];
+
 /// Whether a worker stream may be written to, or read from, a unit checkpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CheckpointReusability {
     /// The stage reached its completeness claim.
     Complete,
+    /// A Web semantic stage that stopped short of `semantic-complete` only for
+    /// reasons derived from the checkpoint key's inputs.  Replay re-emits the
+    /// same diagnostics and incomplete coverage, so nothing is upgraded.
+    Partial,
     /// Re-run the unit next time.
     Rejected(String),
 }
@@ -30,6 +66,82 @@ impl CheckpointReusability {
     pub(crate) fn reusable(&self) -> bool {
         !matches!(self, Self::Rejected(_))
     }
+}
+
+/// Decide whether an incomplete Web semantic stream can be kept as a partial
+/// checkpoint.  `events` must contain at least the stream's
+/// `profile_declared`, `profile_completed`, `scan_completed` and `diagnostic`
+/// events.
+pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String> {
+    let named = |name: &'static str| events.iter().filter(move |event| event["event"] == name);
+    let mut declared = named("profile_declared").peekable();
+    if declared.peek().is_none() {
+        return Err("partial-requires-profile".into());
+    }
+    for event in declared {
+        let profile = &event["profile"];
+        let properties = &profile["properties"];
+        if profile["language"] != "web" || properties["analysis_unit_contract"] != V2 {
+            return Err("partial-requires-web-analysis-unit".into());
+        }
+        for (key, expected) in [
+            ("typescript_project_model_status", "ready"),
+            ("typescript_definition_graph_status", "ready"),
+            (
+                "typescript_typechecker_status",
+                "definition-import-type-call-graph-emitted",
+            ),
+        ] {
+            if properties[key] != expected {
+                return Err(format!("partial-requires-{key}-{expected}"));
+            }
+        }
+    }
+    if named("profile_completed").next().is_none() || named("scan_completed").next().is_none() {
+        return Err("partial-requires-completion".into());
+    }
+    for event in named("profile_completed").chain(named("scan_completed")) {
+        let coverage = &event["coverage"];
+        let levels = coverage["completeness"].as_array();
+        if !levels.is_some_and(|levels| levels.iter().any(|level| level == "syntax-complete")) {
+            return Err("semantic-incomplete:syntax-incomplete".into());
+        }
+        if coverage["project_code_executed"] != Value::Bool(false) {
+            return Err("semantic-incomplete:project-code-execution-unproven".into());
+        }
+        let reasons = coverage["reasons"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if reasons.is_empty() {
+            return Err("semantic-incomplete:reason-missing".into());
+        }
+        for reason in reasons {
+            let reason = reason.as_str().unwrap_or("non-string-reason");
+            if !PARTIAL_REUSABLE_REASONS.contains(&reason) {
+                return Err(format!("semantic-incomplete:{reason}"));
+            }
+        }
+    }
+    for diagnostic in named("diagnostic").map(|event| &event["diagnostic"]) {
+        let code = diagnostic["code"].as_str().unwrap_or_default();
+        if code == DETERMINISTIC_TRUNCATION_CODE {
+            continue;
+        }
+        let reason = diagnostic["properties"]["reason"]
+            .as_str()
+            .unwrap_or_default();
+        for text in [code, reason] {
+            let lower = text.to_ascii_lowercase();
+            if NON_DETERMINISTIC_MARKERS
+                .iter()
+                .any(|marker| lower.contains(marker))
+            {
+                return Err(format!("semantic-incomplete:{text}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One representative reference behind a count.
@@ -73,7 +185,8 @@ pub struct AnalysisUnitDiagnosis {
     /// Static plan references with an unknown resolution.
     #[serde(default)]
     pub unknown_dependencies: u64,
-    /// `reused-complete`, `stored-complete`, or `not-stored:<reason>`.
+    /// `reused-complete`, `reused-partial`, `stored-complete`,
+    /// `stored-partial`, or `not-stored:<reason>`.
     #[serde(default)]
     pub checkpoint: String,
     /// Absent when the worker stream did not complete (for example, a failed
@@ -122,7 +235,9 @@ pub(crate) fn checkpoint_disposition(reused: bool, reusability: &CheckpointReusa
     match (reused, reusability) {
         (_, CheckpointReusability::Rejected(reason)) => format!("not-stored:{reason}"),
         (true, CheckpointReusability::Complete) => "reused-complete".into(),
+        (true, CheckpointReusability::Partial) => "reused-partial".into(),
         (false, CheckpointReusability::Complete) => "stored-complete".into(),
+        (false, CheckpointReusability::Partial) => "stored-partial".into(),
     }
 }
 
@@ -267,7 +382,7 @@ mod tests {
     fn web_stream(reasons: &[&str]) -> Vec<Value> {
         vec![
             json!({"event":"profile_declared","profile":{"id":"p","language":"web","properties":{
-                "analysis_unit_contract":"depgraph-analysis-unit-v2",
+                "analysis_unit_contract":V2,
                 "typescript_project_model_status":"ready",
                 "typescript_definition_graph_status":"ready",
                 "typescript_typechecker_status":"definition-import-type-call-graph-emitted",
@@ -279,6 +394,75 @@ mod tests {
             json!({"event":"scan_completed","coverage":{"completeness":["syntax-complete"],
                 "project_code_executed":false,"reasons":reasons}}),
         ]
+    }
+
+    #[test]
+    fn deterministic_web_reasons_allow_a_partial_checkpoint() {
+        let events = web_stream(&[
+            "typescript_definition_graph_incomplete",
+            "typescript_semantic_diagnostics_present",
+            "unresolved_dependency_sites",
+        ]);
+        assert_eq!(partial_semantic_checkpoint(&events), Ok(()));
+        let mut capped = events.clone();
+        capped.push(json!({"event":"diagnostic","diagnostic":{
+            "code":"web.typescript_semantic_scaffold_diagnostics_truncated","properties":{}}}));
+        assert_eq!(partial_semantic_checkpoint(&capped), Ok(()));
+    }
+
+    #[test]
+    fn failures_limits_and_other_adapters_are_never_partial() {
+        let failure = web_stream(&["typescript_definition_graph_failure"]);
+        assert_eq!(
+            partial_semantic_checkpoint(&failure),
+            Err("semantic-incomplete:typescript_definition_graph_failure".into())
+        );
+        let mut limited = web_stream(&["typescript_definition_graph_incomplete"]);
+        limited.push(json!({"event":"diagnostic","diagnostic":{
+            "code":"web.external_declaration_incomplete",
+            "properties":{"reason":"external_declaration_file_limit"}}}));
+        assert_eq!(
+            partial_semantic_checkpoint(&limited),
+            Err("semantic-incomplete:external_declaration_file_limit".into())
+        );
+        let mut dropped_issues = web_stream(&["typescript_definition_graph_incomplete"]);
+        dropped_issues.push(json!({"event":"diagnostic","diagnostic":{
+            "code":"web.external_declaration_incomplete",
+            "properties":{"reason":"external_declaration_issues_truncated"}}}));
+        assert_eq!(
+            partial_semantic_checkpoint(&dropped_issues),
+            Err("semantic-incomplete:external_declaration_issues_truncated".into())
+        );
+        let mut issue_limit = web_stream(&["typescript_definition_graph_incomplete"]);
+        issue_limit.push(json!({"event":"diagnostic","diagnostic":{
+            "code":"web.typescript_semantic_ast_limit_exceeded","properties":{}}}));
+        assert!(partial_semantic_checkpoint(&issue_limit).is_err());
+        let mut read_failure = web_stream(&["unresolved_dependency_sites"]);
+        read_failure.push(json!({"event":"diagnostic","diagnostic":{
+            "code":"web.file_read_failed","properties":{}}}));
+        assert_eq!(
+            partial_semantic_checkpoint(&read_failure),
+            Err("semantic-incomplete:web.file_read_failed".into())
+        );
+        let mut not_emitted = web_stream(&["unresolved_dependency_sites"]);
+        not_emitted[0]["profile"]["properties"]["typescript_typechecker_status"] =
+            json!("definition-import-type-call-graph-discarded");
+        assert!(partial_semantic_checkpoint(&not_emitted).is_err());
+        let mut go = web_stream(&["unresolved_dependency_sites"]);
+        go[0]["profile"]["language"] = json!("go");
+        assert_eq!(
+            partial_semantic_checkpoint(&go),
+            Err("partial-requires-web-analysis-unit".into())
+        );
+        let mut executed = web_stream(&["unresolved_dependency_sites"]);
+        executed[2]["coverage"]["project_code_executed"] = json!(true);
+        assert!(partial_semantic_checkpoint(&executed).is_err());
+        let no_reason = web_stream(&[]);
+        assert!(partial_semantic_checkpoint(&no_reason).is_err());
+        assert!(
+            partial_semantic_checkpoint(&web_stream(&["unresolved_dependency_sites"])[..3])
+                .is_err()
+        );
     }
 
     #[test]
@@ -362,6 +546,10 @@ mod tests {
         ]);
         assert_eq!(diagnosis.unknown_dependencies, 4);
         assert_eq!(diagnosis.examples.len(), 3);
+        assert_eq!(
+            checkpoint_disposition(true, &CheckpointReusability::Partial),
+            "reused-partial"
+        );
         assert_eq!(
             checkpoint_disposition(false, &CheckpointReusability::Complete),
             "stored-complete"

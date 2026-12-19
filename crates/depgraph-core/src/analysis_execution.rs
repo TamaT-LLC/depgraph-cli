@@ -21,7 +21,7 @@ use crate::{
     },
     analysis_unit_diagnosis::{
         AnalysisUnitDiagnosis, CheckpointReusability, checkpoint_disposition,
-        diagnose_worker_events,
+        diagnose_worker_events, partial_semantic_checkpoint,
     },
     cache::ToolFingerprintMemo,
     cancellation::CancellationToken,
@@ -1073,12 +1073,20 @@ fn assess_output(
     (reusability, diagnosis)
 }
 
-/// A complete stage is always reusable; an incomplete stage re-runs.
+/// A complete stage is always reusable.  An incomplete Web semantic stage is
+/// reusable only when every reason it reports is derived from the checkpoint
+/// key's inputs; every other incomplete stage re-runs.
 fn checkpoint_reusability(request: Option<&Value>, events: &[Value]) -> CheckpointReusability {
     if semantic_checkpoint_complete(request, events) {
         return CheckpointReusability::Complete;
     }
-    CheckpointReusability::Rejected("stage-incomplete".into())
+    match request.and_then(|request| request["stage"].as_str()) {
+        Some("semantic") => match partial_semantic_checkpoint(events) {
+            Ok(()) => CheckpointReusability::Partial,
+            Err(reason) => CheckpointReusability::Rejected(reason),
+        },
+        _ => CheckpointReusability::Rejected("stage-incomplete".into()),
+    }
 }
 
 /// A successful protocol stream can still contain a typed graph after SSA or

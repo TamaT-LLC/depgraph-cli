@@ -4,7 +4,9 @@
 
 A cached `depgraph scan` stores the worker result of each analysis unit as a
 checkpoint and replays it when the unit's inputs are unchanged. This page
-describes what a checkpoint binds and how to read why a unit was not reused. Everything here applies to the CLI. `--no-cache` disables
+describes what a checkpoint binds, when an incomplete result may be reused,
+how to read why a unit was not reused, and what a CI job must put in its own
+cache key. Everything here applies to the CLI. `--no-cache` disables
 checkpoint reads and writes.
 
 ## Where checkpoints live
@@ -30,6 +32,39 @@ A checkpoint is reused only when every part of its key is equal:
 | `root_digest` | The SHA-256 of the scanned root path. A checkout at another path does not reuse checkpoints. |
 | `reference_digest` | The reference closure, for units that bind one. |
 
+The checkpoint file also stores the contract, the key and a digest of its
+events. A file that is truncated, oversized, not JSON, of another contract or
+key, or whose event digest does not match is a cache miss: the unit runs
+again, and its new checkpoint replaces the file. A symbolic link or a
+directory in a checkpoint's place is a miss and is never followed.
+
+## Reusing incomplete Web semantic results
+
+A complete result is always stored. An incomplete Web semantic result is
+stored as a **partial** checkpoint only when all of the following hold:
+
+- The stream is a Web `depgraph-analysis-unit-v2` stream whose TypeScript
+  project model and definition graph are `ready`, and the type checker
+  emitted the definition, import, type and call graph.
+- Every profile and scan completion is `syntax-complete` and reports
+  `project_code_executed: false`.
+- Every incompleteness reason is one of
+  `typescript_definition_graph_incomplete`,
+  `typescript_emitted_semantic_diagnostics_present`,
+  `typescript_semantic_diagnostics_present` and
+  `unresolved_dependency_sites`. These reasons depend only on the inputs the
+  key binds.
+- No diagnostic's code or `reason` property mentions a failure (such as
+  `web.file_read_failed`), a limit, a budget, a timeout, truncation (other
+  than the sorted TypeScript diagnostic emission cap) or an unreadable file. The worker keeps at most 128 external declaration issues
+  per list and reports `external_declaration_issues_truncated` when it drops
+  one, so a dropped issue also prevents reuse.
+
+A replayed partial result keeps its diagnostics and its incomplete coverage.
+It never counts as `semantic-complete`, so `semantic_complete_units`,
+`--strict` and the exit code are the same as with `--no-cache`. Any other
+incomplete result is not stored, and the unit runs on every scan.
+
 ## Why a unit was not reused
 
 `depgraph scan --json` reports `analysis.units[].diagnosis` for each
@@ -43,7 +78,7 @@ execution unit:
 | `worker.missing_module_declarations` | Emitted TypeScript diagnostics of the isolated program (TS2307, TS2688, TS2792, TS7016) that report a missing module or type declaration. At most 256 diagnostics are emitted per program. |
 | `worker.typescript_diagnostics` | Unique TypeScript diagnostics of the isolated program, counted before the emission cap. |
 | `worker.incomplete_reasons` | The completeness reasons of the unit's completions. |
-| `checkpoint` | `reused-complete`, `stored-complete` or `not-stored:<reason>`. It is empty for a unit that was never started. |
+| `checkpoint` | `reused-complete`, `reused-partial`, `stored-complete`, `stored-partial` or `not-stored:<reason>`. It is empty for a unit that was never started. |
 | `examples` | Up to 3 examples per category (`unknown_dependency`, `unresolved_site`, `missing_external_declaration`, `missing_module_declaration`) with the specifier and the referencing path. |
 
 `worker` is absent when the unit's worker stream did not reach
@@ -61,3 +96,21 @@ up to 3 examples.
 
 The MCP tools do not return the per-unit diagnosis.
 
+## What an outer CI cache must key on
+
+A CI job that saves and restores the Store must save and restore the Store
+file and its checkpoint directory together, under the same Store file name.
+Its cache key must include at least:
+
+- the depgraph version (CLI binary),
+- the Web worker artifact (`DEPGRAPH_WEB_WORKER`, or the bundled worker of
+  the release) and the Node.js version, and the other workers and toolchains
+  the scan uses,
+- the operating system and CPU architecture,
+- `.depgraph.toml`.
+
+Restore the checkout at the same absolute path on every run, because the key
+binds the root path. Source, lockfile, `tsconfig.json` and `node_modules`
+changes do not need to be in the outer key: the inner keys invalidate the
+affected units. A restored cache from another version or path is not
+incorrect, only not reused.
