@@ -4465,8 +4465,8 @@ fn print_analysis_diagnosis(outcome: &depgraph_core::ScanOutcome) {
             None => "no worker result".to_owned(),
         };
         println!(
-            "unit {} [{}]: unknown dependencies {}, {worker}",
-            unit.unit_id, unit.stage, diagnosis.unknown_dependencies
+            "unit {} [{}]: unknown dependencies {}, {worker}; checkpoint {}",
+            unit.unit_id, unit.stage, diagnosis.unknown_dependencies, diagnosis.checkpoint
         );
         print_diagnosis_examples(diagnosis);
     }
