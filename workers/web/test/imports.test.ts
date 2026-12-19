@@ -2074,3 +2074,48 @@ test("scanTypeScriptFileOnce matches skipTrivia token stream on shebangs, confli
   assert.deepEqual(conflictImport.dependencies.map((dep) => dep.specifier), ["./foo"]);
   assert.deepEqual(conflictImport.parseErrors, []);
 });
+
+test("only the exact cloudflare:workers specifier resolves to the runtime, keeping path-alias declarations", async (context) => {
+  const runtime = ["external_package:cloudflare:workers@builtin"];
+  const workers = (targets: string[]) => ({ "cloudflare:workers": targets });
+  const cases: Array<{ paths?: Record<string, string[]>; file?: string; value: string[]; typeOnly: string[] }> = [
+    { value: runtime, typeOnly: runtime },
+    // Declarations type the module; the runtime still supplies the value.
+    { paths: workers(["./types/workers.d.ts"]), file: "types/workers.d.ts", value: runtime, typeOnly: ["types/workers.d.ts"] },
+    // An implementation file keeps the ordinary alias resolution.
+    { paths: workers(["./test/shim.ts"]), file: "test/shim.ts", value: ["test/shim.ts"], typeOnly: ["test/shim.ts"] },
+    // A catch-all pattern that finds no file falls back to the runtime.
+    { paths: { "*": ["./src/*"] }, file: "types/other.d.ts", value: runtime, typeOnly: runtime },
+  ];
+  const lookalikes: Array<readonly [string, string[]]> = [];
+  for (const [index, testCase] of cases.entries()) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-runtime-module-"));
+    context.after(async () => rm(root, { recursive: true, force: true }));
+    const relatives = ["package.json", "index.ts", ...(testCase.paths === undefined ? [] : ["tsconfig.json", testCase.file!])];
+    const files = relatives.map((relative) => path.join(root, relative));
+    await mkdir(path.join(root, "types"), { recursive: true });
+    await mkdir(path.join(root, "test"), { recursive: true });
+    await writeFile(files[0]!, JSON.stringify({ name: "worker", version: "1.0.0" }));
+    await writeFile(files[1]!, "export {};\n");
+    if (testCase.paths !== undefined) {
+      await writeFile(files[2]!, JSON.stringify({ compilerOptions: { paths: testCase.paths } }));
+      await writeFile(files[3]!, "export declare abstract class WorkerEntrypoint {}\n");
+    }
+    const workspace = await discoverWorkspace(root, files);
+    const resolver = await ModuleResolver.create(workspace, files);
+    const owner = workspace.packages.find((record) => record.name === "worker")!;
+    const targets = async (specifier: string, typeOnly: boolean): Promise<string[]> => {
+      const resolution = await resolver.resolve(rawDependency(specifier, { typeOnly, useTypesCondition: typeOnly }), files[1]!, owner);
+      assert.equal(resolution.precision, specifier === "cloudflare:workers" ? "exact" : "heuristic", `${index} ${specifier}`);
+      return resolution.targets.map((target) => target.kind === "file"
+        ? path.relative(root, target.absolutePath).replaceAll("\\", "/")
+        : target.kind === "external_package" ? `external_package:${target.locator}@${target.version}` : target.kind);
+    };
+    assert.deepEqual(await targets("cloudflare:workers", false), testCase.value, `case ${index} value import`);
+    assert.deepEqual(await targets("cloudflare:workers", true), testCase.typeOnly, `case ${index} type-only import`);
+    lookalikes.push(...await Promise.all(["cloudflare:worker", "workerd:workers", "cloudflare:workers/internal"]
+      .map(async (lookalike) => [`${index} ${lookalike}`, await targets(lookalike, false)] as const)));
+  }
+  assert.equal(lookalikes.length, 3 * cases.length);
+  for (const [name, targets] of lookalikes) assert.notDeepEqual(targets, runtime, name);
+});
