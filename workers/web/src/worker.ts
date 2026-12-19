@@ -5,7 +5,9 @@ import { stableId } from "./ids";
 import {
   analysisUnitLogicalProfileId,
   analysisUnitProfileId,
+  protocolLineBytes,
   readAnalysisUnitRequest,
+  withReadWitness,
   validateAnalysisUnitForRoot,
   type AnalysisUnitRequest,
 } from "./analysis-unit";
@@ -178,22 +180,14 @@ function* eventsFor(
   scanId: string,
   analysisUnit: AnalysisUnitRequest | null = null,
 ): Generator<ProtocolEvent> {
-  let seq = 0;
-  const common = (event: string): CommonEvent => ({
-    event,
-    protocol_version: PROTOCOL_VERSION,
-    scan_id: scanId,
-    adapter: ADAPTER,
-    adapter_version: ADAPTER_VERSION,
-    seq: ++seq,
-  });
-  yield {
+  const common = commonEvents(scanId);
+  const started = {
     ...common("scan_started"),
     root,
     project_code_executed: false,
     safe_mode: true,
   };
-  yield {
+  const profile = {
     ...common("profile_declared"),
     profile: {
       id: PROFILE_ID,
@@ -214,23 +208,67 @@ function* eventsFor(
       },
     },
   };
-  for (const node of model.nodes) yield { ...common("node_upsert"), node };
-  for (const site of model.sites) yield { ...common("dependency_site"), site };
-  for (const edge of model.edges) yield { ...common("edge_upsert"), edge };
-  for (const diagnostic of model.diagnostics) yield { ...common("diagnostic"), diagnostic };
-  for (const file of model.files) {
-    yield {
-      ...common("file_completed"),
-      path: file.path,
-      discovered_sites: file.expected_sites,
-      emitted_sites: file.produced_sites,
-      skipped_sites: file.skipped_sites,
-      skipped: file.skipped_sites > 0,
-      reason: file.skipped_sites > 0 ? file.skip_reason ?? "file_or_site_skipped" : null,
-    };
-  }
+  yield started;
+  // The rest of the stream is measured in a pass that keeps nothing, so a
+  // read witness can be fitted without holding every event.
+  const otherBytes = () =>
+    protocolLineBytes(started) + streamBytes(remainingEventsFor(model, commonEvents(scanId, profile.seq)));
+  yield fittedProfile(profile, model.readWitness, analysisUnit, otherBytes);
+  yield* remainingEventsFor(model, common);
+}
+
+function commonEvents(scanId: string, seq = 0): (event: string) => CommonEvent {
+  return (event) => ({
+    event,
+    protocol_version: PROTOCOL_VERSION,
+    scan_id: scanId,
+    adapter: ADAPTER,
+    adapter_version: ADAPTER_VERSION,
+    seq: ++seq,
+  });
+}
+
+function streamBytes(events: Iterable<unknown>): number {
+  let total = 0;
+  for (const event of events) total += protocolLineBytes(event);
+  return total;
+}
+
+/** A read witness is only reported when the request names the protocol limits it must fit. */
+function fittedProfile<Event extends Parameters<typeof withReadWitness>[0]>(
+  profile: Event,
+  witness: Record<string, string> | undefined,
+  request: AnalysisUnitRequest | null,
+  otherBytes: () => number,
+): Event {
+  if (witness === undefined || request === null) return profile;
+  return withReadWitness(profile, witness, request, otherBytes());
+}
+
+function* remainingEventsFor(model: ScanModel, common: (event: string) => CommonEvent): Generator<ProtocolEvent> {
+  yield* mapped(model.nodes, (node) => ({ ...common("node_upsert"), node }));
+  yield* mapped(model.sites, (site) => ({ ...common("dependency_site"), site }));
+  yield* mapped(model.edges, (edge) => ({ ...common("edge_upsert"), edge }));
+  yield* mapped(model.diagnostics, (diagnostic) => ({ ...common("diagnostic"), diagnostic }));
+  yield* mapped(model.files, (file) => fileCompleted(common("file_completed"), file));
   yield { ...common("profile_completed"), profile_id: PROFILE_ID, coverage: model.coverage };
   yield { ...common("scan_completed"), coverage: model.coverage };
+}
+
+function* mapped<Item, Result>(items: Iterable<Item>, map: (item: Item) => Result): Generator<Result> {
+  for (const item of items) yield map(item);
+}
+
+function fileCompleted(common: CommonEvent, file: ScanModel["files"][number]): ProtocolEvent {
+  return {
+    ...common,
+    path: file.path,
+    discovered_sites: file.expected_sites,
+    emitted_sites: file.produced_sites,
+    skipped_sites: file.skipped_sites,
+    skipped: file.skipped_sites > 0,
+    reason: file.skipped_sites > 0 ? file.skip_reason ?? "file_or_site_skipped" : null,
+  };
 }
 
 function failureEventsFor(
@@ -239,15 +277,7 @@ function failureEventsFor(
   failure: TypeScriptProjectError,
   analysisUnit: AnalysisUnitRequest | null = null,
 ): ProtocolEvent[] {
-  let seq = 0;
-  const common = (event: string): CommonEvent => ({
-    event,
-    protocol_version: PROTOCOL_VERSION,
-    scan_id: scanId,
-    adapter: ADAPTER,
-    adapter_version: ADAPTER_VERSION,
-    seq: ++seq,
-  });
+  const common = commonEvents(scanId);
   const coverage = {
     profiles: 1,
     files_discovered: 0,

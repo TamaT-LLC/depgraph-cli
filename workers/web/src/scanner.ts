@@ -3842,12 +3842,34 @@ export async function scan(
     );
   const projectedModel = analysisUnit === null
     ? model
-    : projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks);
+    : {
+      ...projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks),
+      ...(analysisUnit.witness_line_bytes === undefined
+        ? {}
+        : { readWitness: readWitnessProperties(workspace, analysisUnit) }),
+    };
   progress.complete("graph_finalize", {
     dependency_sites: projectedModel.coverage.dependency_sites,
     files_analyzed: projectedModel.coverage.files_analyzed,
   });
   return projectedModel;
+}
+
+/**
+ * What the run read, for its checkpoint key: a semantic run reports the lockfile facts
+ * it read and their projection; a syntax run answers the projections core
+ * asks for on behalf of the semantic checkpoints of the same unit.
+ */
+function readWitnessProperties(workspace: Workspace, request: AnalysisUnitRequest): Record<string, string> {
+  const recorder = workspace.lockfileReads;
+  return {
+    ...(request.stage === "semantic" ? semanticLockfileReads(recorder) : {}),
+  };
+}
+
+function semanticLockfileReads(recorder: Workspace["lockfileReads"]): Record<string, string> {
+  const reads = recorder.reads();
+  return { web_lockfile_reads: JSON.stringify(reads), web_lockfile_projection: recorder.projection(reads) };
 }
 
 async function readUtf8Batch(root: string, files: readonly string[]): Promise<Array<string | null>> {
