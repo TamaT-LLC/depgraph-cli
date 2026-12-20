@@ -313,8 +313,8 @@ pub use impact::{
     CHANGED_SET_IMPACT_MODE, ChangedNodeMapping, ChangedSetImpactNode, ChangedSetImpactResult,
     GitChange, GitChangedSet, IMPACT_QUERY_CACHE_SCHEMA_VERSION, ImpactDiagnostic, ImpactFilters,
     ImpactNode, ImpactResult, UNMAPPED_REASON_DELETED, UNMAPPED_REASON_NOT_IN_SNAPSHOT,
-    UnmappedChange, impact, impact_changed_set, impact_query_cache_key, map_changed_set,
-    read_git_changed_set,
+    UnmappedChange, impact, impact_changed_set, impact_paths_set, impact_query_cache_key,
+    map_changed_set, read_git_changed_set,
 };
 pub use incremental::{
     INCREMENTAL_PLAN_SCHEMA_VERSION, IncrementalChangeKind, IncrementalFileChange,

@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edge_kind_selection::EdgeKindFilter;
+use crate::service::{
+    DepgraphServiceError, DepgraphServiceResult, RepositoryPathError, RepositoryRelativePath,
+};
 use crate::service_limits::{
     MAX_GRAPH_EVIDENCE_ITEMS, MAX_GRAPH_PHASE_COVERAGE_ITEMS,
     MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS, MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
@@ -948,6 +951,53 @@ pub fn resolve_selector(snapshot: &GraphSnapshot, selector: &str) -> Result<Node
     )
 }
 
+/// Agent の repository_path と同様に、有効な path、source_path の順に優先する。
+/// ワーカー固有の相対パスや旧スナップショットの locator も扱う。
+fn file_node_path(node: &NodeRecord) -> Option<RepositoryRelativePath> {
+    fn property(value: &Value) -> Option<RepositoryRelativePath> {
+        ["path", "source_path", "relative_path"]
+            .into_iter()
+            .filter_map(|key| value.get(key)?.as_str())
+            .find_map(|path| RepositoryRelativePath::parse(path).ok())
+    }
+    property(&node.properties)
+        .or_else(|| property(node.properties.get("canonical_identity")?))
+        .or_else(|| {
+            let path = node
+                .locator
+                .strip_prefix("file://")
+                .or_else(|| node.locator.strip_prefix("file:"))
+                .or_else(|| node.locator.strip_prefix("repo://"))
+                .unwrap_or(&node.locator);
+            RepositoryRelativePath::parse(path).ok()
+        })
+}
+
+fn is_file_id_component(part: &str) -> bool {
+    !part.is_empty()
+        && !matches!(part, "." | "..")
+        && part.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'@' | b'+' | b'-')
+        })
+}
+
+/// None は file:sha256:… など、パスにはならず ID としてだけ照合できる値。
+/// パス区切りやドライブ接頭辞を含む値を ID として受理しない。
+pub(crate) fn file_selector_path(
+    value: &str,
+) -> DepgraphServiceResult<Option<RepositoryRelativePath>> {
+    if value.chars().any(char::is_control) {
+        return Err(DepgraphServiceError::InvalidInput);
+    }
+    match RepositoryRelativePath::parse(value.strip_prefix("//").unwrap_or(value)) {
+        Ok(path) => Ok(Some(path)),
+        Err(DepgraphServiceError::InvalidRepositoryPath {
+            reason: RepositoryPathError::PlatformStream,
+        }) if value.split(':').all(is_file_id_component) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn resolve_selector_bounded_cancellable(
     snapshot: &GraphSnapshot,
     selector: &str,
@@ -959,10 +1009,15 @@ pub(crate) fn resolve_selector_bounded_cancellable(
         .filter(|(prefix, _)| {
             matches!(
                 *prefix,
-                "id" | "path" | "package" | "route" | "symbol" | "type"
+                "id" | "path" | "file" | "package" | "route" | "symbol" | "type"
             )
         })
         .unwrap_or(("bare", selector));
+    let file_path = if kind == "file" {
+        file_selector_path(query)?
+    } else {
+        None
+    };
     let query = query.trim();
     if query.is_empty() {
         bail!("selector must not be empty");
@@ -972,27 +1027,32 @@ pub(crate) fn resolve_selector_bounded_cancellable(
     // as prefix `package` + query `//npm:...`, which never matches the
     // kind-scoped values. Whole-selector locator equality is checked in the
     // same scan and wins before the prefix interpretation is applied.
-    let locator_selector =
-        (kind != "bare" && kind != "id" && query.starts_with("//")).then(|| selector.trim());
+    let locator_selector = (!matches!(kind, "bare" | "id" | "file") && query.starts_with("//"))
+        .then(|| selector.trim());
 
     let mut work = SelectorWork::new(maximum_work);
     let mut exact = SelectorCandidates::default();
     let mut partial = SelectorCandidates::default();
-    let mut locator_exact = SelectorCandidates::default();
+    let mut identity_exact = SelectorCandidates::default();
     for (ordinal, node) in snapshot.nodes.iter().enumerate() {
         work.step(is_cancelled)?;
         #[cfg(test)]
         SELECTOR_NODE_SCAN_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if locator_selector.is_some_and(|locator| node.locator == locator) {
+        // 生のファイル ID と別ノードの相対パスが衝突した場合は ID を優先する。
+        let file_id_matches = kind == "file" && node.kind == "file" && node.id == selector;
+        if file_id_matches || locator_selector.is_some_and(|locator| node.locator == locator) {
             work.step(is_cancelled)?;
-            locator_exact.insert(node, ordinal)?;
+            identity_exact.insert(node, ordinal)?;
             #[cfg(test)]
             SELECTOR_CANDIDATE_INSERT_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if file_id_matches {
+                continue;
+            }
         }
         let kind_matches = match kind {
             "package" => node.kind == "package_instance" || is_external_package_node(node),
             "route" => node.kind == "route",
-            "path" => node.kind == "file",
+            "path" | "file" => node.kind == "file",
             "symbol" => node.kind == "symbol",
             "type" => node.kind == "type",
             _ => true,
@@ -1015,7 +1075,11 @@ pub(crate) fn resolve_selector_bounded_cancellable(
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|identity| identity == query);
         let package_identity_matches = kind == "package" && package_identity_matches(node, query);
-        let exact_match = if kind == "id" {
+        let exact_match = if kind == "file" {
+            file_path
+                .as_ref()
+                .is_some_and(|path| file_node_path(node).as_ref() == Some(path))
+        } else if kind == "id" {
             node.id == query
         } else {
             path_matches
@@ -1028,16 +1092,16 @@ pub(crate) fn resolve_selector_bounded_cancellable(
             exact.insert(node, ordinal)?;
             #[cfg(test)]
             SELECTOR_CANDIDATE_INSERT_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else if values.iter().any(|value| value.contains(query)) {
+        } else if kind != "file" && values.iter().any(|value| value.contains(query)) {
             work.step(is_cancelled)?;
             partial.insert(node, ordinal)?;
             #[cfg(test)]
             SELECTOR_CANDIDATE_INSERT_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    let candidates = if !locator_exact.is_empty() {
-        locator_exact
-    } else if exact.is_empty() && kind != "id" {
+    let candidates = if !identity_exact.is_empty() {
+        identity_exact
+    } else if exact.is_empty() && !matches!(kind, "id" | "file") {
         partial
     } else {
         exact
@@ -2625,6 +2689,100 @@ mod tests {
         assert_eq!(
             resolve_selector(&graph, &format!("type:{type_resolver}"))?.id,
             "type:origin"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn file_selector_accepts_only_exact_file_ids_or_safe_exact_paths() -> Result<()> {
+        let mut graph = snapshot();
+        graph.nodes = vec![
+            node("file:partial", "file", "file:src/a.rs", "a.rs"),
+            node("file:a.rs", "symbol", "file:a.rs", "a.rs"),
+            node("file:other", "file", "file:partial", "partial"),
+        ];
+        assert_eq!(resolve_selector(&graph, "file:partial")?.id, "file:partial");
+        assert_eq!(
+            resolve_selector(&graph, "file:src/a.rs")?.id,
+            "file:partial"
+        );
+        assert_eq!(resolve_selector(&graph, "path:a.rs")?.id, "file:partial");
+        for selector in ["file:a.rs", "file:part", "file:sha256:0001"] {
+            let error = resolve_selector(&graph, selector).expect_err("完全一致なし");
+            assert_eq!(
+                selector_failure(&error).expect("未一致").kind,
+                SelectorFailureKind::NoMatch
+            );
+        }
+        for selector in [
+            "file:../secret.rs",
+            "file:/etc/passwd",
+            "file:///etc/passwd",
+            r"file:src\a.rs",
+            "file:C:/secret.rs",
+            "file:src/../a.rs",
+            "file:src/a\n.rs",
+            "file:sha256:../a.rs",
+            "file:src/a.rs:private",
+        ] {
+            graph
+                .nodes
+                .push(node(selector, "file", "file:safe", "safe"));
+            let error =
+                resolve_selector(&graph, selector).expect_err("不正なパスは ID にも使えない");
+            assert!(
+                error.is::<crate::DepgraphServiceError>(),
+                "{selector:?}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_file_paths_use_valid_properties_before_worker_locators() -> Result<()> {
+        let mut graph = snapshot();
+        let mut rust = node("rs", "file", "file:lib.rs", "lib.rs");
+        rust.properties = json!({"canonical_identity": {"path": "crate/src/lib.rs"}});
+        let mut legacy = node("legacy", "file", "file:a.rs", "a.rs");
+        legacy.properties =
+            json!({"path":"../invalid", "source_path":"lib/a.rs", "relative_path":"other/a.rs"});
+        graph.nodes = vec![
+            legacy,
+            node("go", "file", "file:pkg/main.go", "main.go"),
+            node("web", "file", "file://src/web.ts", "web.ts"),
+            node("repo", "file", "repo://src/main.rs", "main.rs"),
+            rust,
+            node("other", "symbol", "file:pkg/main.go", "main.go"),
+        ];
+        assert_eq!(resolve_selector(&graph, "file:lib/a.rs")?.id, "legacy");
+        assert_eq!(resolve_selector(&graph, "file:pkg/main.go")?.id, "go");
+        assert_eq!(resolve_selector(&graph, "file:src/web.ts")?.id, "web");
+        assert_eq!(resolve_selector(&graph, "file://src/web.ts")?.id, "web");
+        assert_eq!(resolve_selector(&graph, "file:src/main.rs")?.id, "repo");
+        assert_eq!(resolve_selector(&graph, "file:crate/src/lib.rs")?.id, "rs");
+        assert_eq!(resolve_selector(&graph, "path:ain.go")?.id, "go");
+        for selector in [
+            "file:a.rs",
+            "file:other/a.rs",
+            "file:ain.go",
+            "file:main.go",
+            "file:lib.rs",
+            "file:go",
+            "file:src/web",
+        ] {
+            let error = resolve_selector(&graph, selector).expect_err("完全一致しない");
+            assert_eq!(
+                selector_failure(&error).expect("未一致").kind,
+                SelectorFailureKind::NoMatch
+            );
+        }
+        graph
+            .nodes
+            .push(node("dup", "file", "file://pkg/main.go", "main.go"));
+        let error = resolve_selector(&graph, "file:pkg/main.go").expect_err("同じパスが2件");
+        assert_eq!(
+            selector_failure(&error).expect("重複").kind,
+            SelectorFailureKind::Ambiguous
         );
         Ok(())
     }

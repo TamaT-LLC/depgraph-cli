@@ -10,7 +10,7 @@ use crate::{
     edge_kind_selection::{EdgeKindFilter, StructuralEdgeSelection},
     impact::{
         ChangedSetImpactResult, GitChangedSet, ImpactFilters, ImpactResult, impact_cancellable,
-        impact_changed_set_cancellable, read_git_changed_set_cancellable,
+        impact_changed_set_cancellable, paths_changed_set, read_git_changed_set_cancellable,
     },
     query::{
         BoundedTraversalResult, CycleLevel, CycleResult, GraphQueryFilter, PathStep,
@@ -127,6 +127,8 @@ fn validate_impact_ref_and_filters(
         &filters.phases,
         &filters.sessions,
         &filters.environments,
+        &filters.edge_kinds,
+        &filters.exclude_edge_kinds,
     ] {
         validate_string_filter(values)?;
     }
@@ -785,32 +787,48 @@ impl DepgraphService {
 
     /// Reverse impact of the whole changed set with one snapshot read and one
     /// multi-source traversal. Like changed-set `impact`, it bypasses the warm
-    /// query cache and requires the current snapshot to match `HEAD`.
+    /// query cache and requires the current or attempt snapshot to match `HEAD`.
     pub fn impact_changed_set(
         &self,
         snapshot_request: &mut SnapshotReadRequest,
         request: &ChangedSetImpactRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
-        if !snapshot_request.is_current() {
+        if !snapshot_request.is_current() && !snapshot_request.snapshot_id().is_attempt() {
             return Err(DepgraphServiceError::InvalidInput);
         }
-        let snapshot_id = snapshot_request.snapshot_id().clone();
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
         preflight_impact_snapshot(&snapshot, cancellation)?;
         let changed_set =
             self.read_snapshot_changed_set(&snapshot, request.changed_since(), cancellation)?;
-        let result = changed_set_impact_on_snapshot(
+        changed_set_service_result(
+            snapshot_request,
             &snapshot,
             &changed_set,
             request.filters(),
             cancellation,
-        )?;
-        Ok(ChangedSetImpactServiceResult {
-            snapshot_id,
-            scan_id: snapshot.scan.id.clone(),
-            impact: result,
-        })
+        )
+    }
+
+    /// 指定スナップショットに対して相対パス集合を照会する。Git や HEAD は参照しない。
+    pub fn impact_paths_set(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        paths: impl IntoIterator<Item = impl AsRef<str>>,
+        filters: &ImpactFilters,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
+        validate_impact_ref_and_filters(None, filters)?;
+        let changed_set = paths_changed_set(paths, || cancellation.is_cancelled())?;
+        let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+        preflight_impact_snapshot(&snapshot, cancellation)?;
+        changed_set_service_result(
+            snapshot_request,
+            &snapshot,
+            &changed_set,
+            filters,
+            cancellation,
+        )
     }
 
     fn read_snapshot_changed_set(
@@ -903,6 +921,20 @@ fn impact_on_snapshot(
         return Err(impact_incomplete_error(&result.diagnostics, filters));
     }
     Ok(result)
+}
+
+fn changed_set_service_result(
+    request: &SnapshotReadRequest,
+    snapshot: &GraphSnapshot,
+    changed_set: &GitChangedSet,
+    filters: &ImpactFilters,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
+    Ok(ChangedSetImpactServiceResult {
+        snapshot_id: request.snapshot_id().clone(),
+        scan_id: snapshot.scan.id.clone(),
+        impact: changed_set_impact_on_snapshot(snapshot, changed_set, filters, cancellation)?,
+    })
 }
 
 /// Impact of a whole changed set on a snapshot that passed
@@ -1849,6 +1881,8 @@ fn validate_selector(selector: &str) -> DepgraphServiceResult<()> {
     }
     if selector.starts_with("path:") {
         RepositoryPathSelector::parse(selector)?;
+    } else if let Some(value) = selector.strip_prefix("file:") {
+        crate::query::file_selector_path(value)?;
     }
     Ok(())
 }
@@ -2191,6 +2225,8 @@ mod tests {
     #[test]
     fn issue_317_path_selectors_use_the_portable_repository_path_contract() {
         for selector in [
+            "file:src/lib.rs",
+            "file://src/lib.rs",
             "path:src/lib.rs",
             "path:generated/not-present.rs",
             "id:path:src/lib.rs",
@@ -2201,6 +2237,12 @@ mod tests {
         }
 
         for selector in [
+            "file:",
+            "file:/etc/passwd",
+            "file:../secret",
+            "file:src//lib.rs",
+            "file:src/./lib.rs",
+            "file:C:/Windows/win.ini",
             "path:",
             "path:/etc/passwd",
             "path:../outside.rs",
@@ -2220,6 +2262,23 @@ mod tests {
                 "portable path selector accepted {selector:?}"
             );
         }
+    }
+
+    #[test]
+    fn impact_requests_validate_edge_kind_lists() -> anyhow::Result<()> {
+        let mut filters = ImpactFilters::new(None, vec![], vec![], 10, 10)?;
+        filters.edge_kinds = vec!["imports".to_owned(); MAX_GRAPH_FILTER_ITEMS + 1];
+        assert!(matches!(
+            ChangedSetImpactRequest::try_new("HEAD", filters.clone()),
+            Err(DepgraphServiceError::InvalidInput)
+        ));
+        filters.edge_kinds.clear();
+        filters.exclude_edge_kinds = vec!["invalid\nkind".to_owned()];
+        assert!(matches!(
+            ImpactRequest::try_new("file:src/lib.rs", None, filters),
+            Err(DepgraphServiceError::InvalidInput)
+        ));
+        Ok(())
     }
 
     #[test]
@@ -2422,8 +2481,13 @@ mod tests {
             "selector \"path:src/missing.rs\" did not match any node"
         );
 
-        // A bare selector that partially matches several nodes is ambiguous.
-        let ambiguous = crate::query::resolve_selector(&snapshot, "file:00").unwrap_err();
+        let exact = crate::query::resolve_selector(&snapshot, "file:00").unwrap_err();
+        assert_eq!(
+            crate::query::selector_failure(&exact).expect("未一致").kind,
+            crate::SelectorFailureKind::NoMatch
+        );
+        // 接頭辞なしの部分一致が複数ある場合は引き続き曖昧とする。
+        let ambiguous = crate::query::resolve_selector(&snapshot, "00").unwrap_err();
         let error =
             graph_query_service_error(tag_selector_argument(ambiguous, "from"), &cancellation);
         assert_eq!(
@@ -3403,6 +3467,12 @@ mod tests {
             .with_runtime_filters(Vec::new(), vec!["session-1".to_owned()], Vec::new())
             .map_err(|_| DepgraphServiceError::InvalidInput)?;
         preflight_impact_snapshot(&large, &cancellation)?;
+        assert!(large.evidence.len() + large.edges.len() > 1_050_000);
+        let explicit = crate::impact_paths_set(&large, ["src/a.rs"], unfiltered.clone())
+            .map_err(|source| impact_service_error(source, &cancellation))?;
+        assert_eq!(explicit.impacts.len(), 3);
+        assert_eq!(explicit.impacts[2].node.id, "file:c");
+        assert_eq!(explicit.impacts[2].changed_paths, ["src/a.rs"]);
         for filters in [&unfiltered, &session] {
             for changed in [None, Some(&changed_set)] {
                 let expected =

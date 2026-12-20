@@ -178,6 +178,10 @@ pub struct ImpactFilters {
     pub sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_edge_kinds: Vec<String>,
     pub max_nodes: usize,
     pub max_edges: usize,
 }
@@ -203,6 +207,8 @@ impl ImpactFilters {
             phases: Vec::new(),
             sessions: Vec::new(),
             environments: Vec::new(),
+            edge_kinds: Vec::new(),
+            exclude_edge_kinds: Vec::new(),
             max_nodes,
             max_edges,
         })
@@ -220,13 +226,32 @@ impl ImpactFilters {
         Ok(self)
     }
 
+    /// 許可リストが空なら全種別を対象にし、除外リストを常に優先する。
+    pub fn with_edge_kind_filters(
+        mut self,
+        edge_kinds: Vec<String>,
+        exclude_edge_kinds: Vec<String>,
+    ) -> Result<Self> {
+        self.edge_kinds = normalize_filter("edge-kind", edge_kinds)?;
+        self.exclude_edge_kinds = normalize_filter("exclude-edge-kind", exclude_edge_kinds)?;
+        Ok(self)
+    }
+
+    // 公開フィールドや JSON 経由で順不同のリストを受け取る場合もある。
+    fn sort_edge_kinds(&mut self) {
+        self.edge_kinds.sort_unstable();
+        self.exclude_edge_kinds.sort_unstable();
+    }
+
     fn matches(
         &self,
         edge: &EdgeRecord,
         runtime_contexts: Option<&BTreeMap<String, RuntimeEdgeContext>>,
     ) -> bool {
-        let structural = (self.profiles.is_empty()
-            || self.profiles.binary_search(&edge.profile_id).is_ok())
+        let structural = (self.edge_kinds.is_empty()
+            || self.edge_kinds.binary_search(&edge.kind).is_ok())
+            && self.exclude_edge_kinds.binary_search(&edge.kind).is_err()
+            && (self.profiles.is_empty() || self.profiles.binary_search(&edge.profile_id).is_ok())
             && (self.conditions.is_empty()
                 || self
                     .conditions
@@ -356,15 +381,17 @@ pub fn impact_query_cache_key(
     selector: &str,
     filters: &ImpactFilters,
 ) -> String {
-    stable_id_from_value(
-        "impact-query",
-        &json!({
-            "schema": IMPACT_QUERY_CACHE_SCHEMA_VERSION,
-            "snapshot_id": snapshot_id,
-            "selector": selector,
-            "filters": filters,
-        }),
-    )
+    let mut key = json!({
+        "schema": IMPACT_QUERY_CACHE_SCHEMA_VERSION,
+        "snapshot_id": snapshot_id,
+        "selector": selector,
+        "filters": filters,
+    });
+    // 旧バージョンが部分一致で解決した file: の結果は再利用しない。
+    if selector.starts_with("file:") {
+        key["exact_file"] = json!(true);
+    }
+    stable_id_from_value("impact-query", &key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1214,6 +1241,24 @@ fn insert_change_bounded(
     Ok(())
 }
 
+// サービスを経由しない呼び出しも、全体走査の前にレコード総数を検査する。
+fn check_snapshot_scan_limit(snapshot: &GraphSnapshot, maximum: usize) -> Result<()> {
+    let records = snapshot
+        .nodes
+        .len()
+        .saturating_add(snapshot.sites.len())
+        .saturating_add(snapshot.edges.len())
+        .saturating_add(snapshot.evidence.len());
+    if records > maximum {
+        return Err(ImpactChangedSetPreprocessingExhausted {
+            limit: crate::DepgraphResourceLimit::PreprocessingWorkItems,
+            maximum,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub fn map_changed_set(
     snapshot: &GraphSnapshot,
     changed_set: &GitChangedSet,
@@ -1240,6 +1285,8 @@ fn map_changed_set_with_limit(
     maximum: usize,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<ChangedNodeMapping>> {
+    check_cancelled(is_cancelled)?;
+    check_snapshot_scan_limit(snapshot, MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS)?;
     let mut work = ImpactChangedSetWork::new(maximum, is_cancelled);
     let index = path_node_index_cancellable(snapshot, changed_set, &mut work)?;
     let mut mappings = Vec::with_capacity(changed_set.changes.len());
@@ -1314,6 +1361,9 @@ fn path_node_index_cancellable(
     }
 
     let mut index = BTreeMap::<String, BTreeSet<String>>::new();
+    if changed_paths.is_empty() {
+        return Ok(index);
+    }
     for node in &snapshot.nodes {
         work.check_cancelled()?;
         #[cfg(test)]
@@ -1608,10 +1658,12 @@ pub(crate) fn impact_cancellable(
     snapshot: &GraphSnapshot,
     selector: &str,
     changed_set: Option<&GitChangedSet>,
-    filters: ImpactFilters,
+    mut filters: ImpactFilters,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<ImpactResult> {
     check_cancelled(&mut is_cancelled)?;
+    check_snapshot_scan_limit(snapshot, MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS)?;
+    filters.sort_edge_kinds();
     let root = resolve_selector_bounded_cancellable(
         snapshot,
         selector,
@@ -1771,6 +1823,71 @@ pub(crate) fn impact_cancellable(
     })
 }
 
+/// 相対パスを重複排除して逆方向に探索する。Git は参照しない。
+/// 結果の Git 参照とリビジョンは空文字列、各変更の sources は ["paths"] とする。
+pub fn impact_paths_set(
+    snapshot: &GraphSnapshot,
+    paths: impl IntoIterator<Item = impl AsRef<str>>,
+    filters: ImpactFilters,
+) -> Result<ChangedSetImpactResult> {
+    let changed_set = paths_changed_set(paths, || false)?;
+    impact_changed_set(snapshot, &changed_set, filters)
+}
+
+pub(crate) fn paths_changed_set(
+    paths: impl IntoIterator<Item = impl AsRef<str>>,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> crate::service::DepgraphServiceResult<GitChangedSet> {
+    use crate::{DepgraphResourceLimit, DepgraphServiceError, RepositoryRelativePath};
+
+    let mut unique = BTreeSet::new();
+    let mut bytes = 0usize;
+    for (index, path) in paths.into_iter().enumerate() {
+        if is_cancelled() {
+            return Err(DepgraphServiceError::Cancelled);
+        }
+        // 重複入力によって検証の上限を迂回できないよう、重複排除前に数える。
+        if index >= MAX_CHANGED_PATHS {
+            return Err(DepgraphServiceError::resource_limit(
+                DepgraphResourceLimit::ChangedPaths,
+                MAX_CHANGED_PATHS as u64,
+                None,
+            ));
+        }
+        let path = path.as_ref();
+        bytes = bytes.saturating_add(path.len());
+        if bytes > MAX_GIT_OUTPUT_BYTES {
+            return Err(DepgraphServiceError::resource_limit(
+                DepgraphResourceLimit::InputBytes,
+                MAX_GIT_OUTPUT_BYTES as u64,
+                None,
+            ));
+        }
+        unique.insert(RepositoryRelativePath::parse(path)?);
+    }
+    let mut changes = Vec::with_capacity(unique.len());
+    for path in unique {
+        if is_cancelled() {
+            return Err(DepgraphServiceError::Cancelled);
+        }
+        changes.push(GitChange {
+            status: "modified".to_owned(),
+            similarity: None,
+            old_path: None,
+            new_path: Some(path.to_string()),
+            sources: vec!["paths".to_owned()],
+        });
+    }
+    Ok(GitChangedSet {
+        requested_ref: String::new(),
+        resolved_ref: String::new(),
+        merge_base: String::new(),
+        head: String::new(),
+        repository_prefix: String::new(),
+        changes,
+    })
+}
+
 pub fn impact_changed_set(
     snapshot: &GraphSnapshot,
     changed_set: &GitChangedSet,
@@ -1782,10 +1899,12 @@ pub fn impact_changed_set(
 pub(crate) fn impact_changed_set_cancellable(
     snapshot: &GraphSnapshot,
     changed_set: &GitChangedSet,
-    filters: ImpactFilters,
+    mut filters: ImpactFilters,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<ChangedSetImpactResult> {
     check_cancelled(&mut is_cancelled)?;
+    check_snapshot_scan_limit(snapshot, MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS)?;
+    filters.sort_edge_kinds();
     let mut node_map = BTreeMap::new();
     for node in &snapshot.nodes {
         check_cancelled(&mut is_cancelled)?;
@@ -4040,6 +4159,321 @@ mod tests {
 
     fn unbounded_filters() -> Result<ImpactFilters> {
         ImpactFilters::new(None, Vec::new(), Vec::new(), 1_000, 1_000)
+    }
+
+    #[test]
+    fn edge_kind_filters_keep_legacy_json_and_separate_cache_entries() -> Result<()> {
+        let filters = unbounded_filters()?;
+        let legacy =
+            json!({"profiles": [], "conditions": [], "max_nodes": 1000, "max_edges": 1000});
+        assert_eq!(serde_json::to_value(&filters)?, legacy);
+        assert_eq!(
+            serde_json::from_value::<ImpactFilters>(legacy.clone())?,
+            filters
+        );
+        let allow = filters
+            .clone()
+            .with_edge_kind_filters(vec![" contains ".to_owned(), "contains".to_owned()], vec![])?;
+        assert_eq!(allow.edge_kinds, ["contains"]);
+        let exclude = filters
+            .clone()
+            .with_edge_kind_filters(vec![], vec!["contains".to_owned()])?;
+        let key = |f| impact_query_cache_key("snapshot:one", "path:src/a.ts", f);
+        let legacy_key = |selector: &str| {
+            stable_id_from_value(
+                "impact-query",
+                &json!({
+                    "schema": IMPACT_QUERY_CACHE_SCHEMA_VERSION,
+                    "snapshot_id": "snapshot:one",
+                    "selector": selector,
+                    "filters": legacy,
+                }),
+            )
+        };
+        assert_eq!(key(&filters), legacy_key("path:src/a.ts"));
+        assert_ne!(
+            impact_query_cache_key("snapshot:one", "file:src/a.ts", &filters),
+            legacy_key("file:src/a.ts"),
+        );
+        assert_ne!(key(&filters), key(&allow));
+        assert_ne!(key(&filters), key(&exclude));
+        assert_ne!(key(&allow), key(&exclude));
+        assert!(
+            filters
+                .clone()
+                .with_edge_kind_filters(vec![" ".to_owned()], vec![])
+                .is_err()
+        );
+        assert!(
+            filters
+                .with_edge_kind_filters(vec![], vec![String::new()])
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn edge_kind_selection_applies_in_both_directions_and_exclusion_wins() -> Result<()> {
+        let _locks = lock_impact_counters();
+        let mut snapshot = changed_set_graph();
+        snapshot.edges[0].kind = "contains".to_owned();
+        let all = unbounded_filters()?;
+        let only = all
+            .clone()
+            .with_edge_kind_filters(vec!["contains".to_owned()], vec![])?;
+        let exclude = all
+            .clone()
+            .with_edge_kind_filters(vec![], vec!["contains".to_owned()])?;
+        let both = all.clone().with_edge_kind_filters(
+            vec!["depends_on".to_owned(), "contains".to_owned()],
+            vec!["contains".to_owned()],
+        )?;
+        let reached = |filters| -> Result<Vec<String>> {
+            Ok(impact_paths_set(&snapshot, ["src/a.ts"], filters)?
+                .impacts
+                .into_iter()
+                .map(|item| item.node.id)
+                .collect())
+        };
+        assert_eq!(reached(all.clone())?, ["a", "b", "c", "d", "g", "e", "f"]);
+        assert_eq!(reached(only)?, ["a", "c"]);
+        assert_eq!(reached(exclude.clone())?, ["a", "b", "d", "g", "e", "f"]);
+        assert_eq!(reached(both)?, reached(exclude.clone())?);
+        let changes = paths_changed_set(["src/a.ts"], || false)?;
+        assert!(impact(&snapshot, "file:src/c.ts", Some(&changes), all)?.root_impacted);
+        assert!(!impact(&snapshot, "file:src/c.ts", Some(&changes), exclude)?.root_impacted);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_paths_are_sorted_unique_and_share_changed_set_attribution() -> Result<()> {
+        let _locks = lock_impact_counters();
+        let snapshot = changed_set_graph();
+        let paths = ["src/b.ts", "src/a.ts", "missing.ts", "src/a.ts"];
+        let result = impact_paths_set(&snapshot, paths, unbounded_filters()?)?;
+        assert!(result.complete);
+        assert!(result.changed_set.head.is_empty());
+        assert_eq!(result.mappings.len(), 3);
+        assert_eq!(result.unmapped.len(), 1);
+        assert_eq!(result.unmapped[0].new_path.as_deref(), Some("missing.ts"));
+        assert_eq!(result.unmapped[0].reason, UNMAPPED_REASON_NOT_IN_SNAPSHOT);
+        assert_eq!(result.changed_nodes.len(), 2);
+        let d = result
+            .impacts
+            .iter()
+            .find(|item| item.node.id == "d")
+            .expect("d に到達");
+        assert_eq!(d.depth, 1);
+        assert_eq!(d.changed_paths, ["src/a.ts", "src/b.ts"]);
+        assert_eq!(
+            result,
+            impact_paths_set(&snapshot, paths.into_iter().rev(), unbounded_filters()?)?
+        );
+        let empty = impact_paths_set(
+            &snapshot,
+            std::iter::empty::<String>(),
+            unbounded_filters()?,
+        )?;
+        assert!(empty.complete && empty.impacts.is_empty() && empty.mappings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_path_validation_and_scan_limits_fail_closed() -> Result<()> {
+        use crate::{DepgraphResourceLimit, DepgraphServiceError};
+        for path in ["", "../a", "/src/a", "a//b", "./a", r"src\a"] {
+            assert!(matches!(
+                paths_changed_set([path], || false),
+                Err(DepgraphServiceError::InvalidRepositoryPath { .. })
+            ));
+        }
+        assert!(matches!(
+            paths_changed_set(["a"], || true),
+            Err(DepgraphServiceError::Cancelled)
+        ));
+        assert!(matches!(
+            paths_changed_set(std::iter::repeat("a"), || false),
+            Err(DepgraphServiceError::ResourceLimitExceeded {
+                limit: DepgraphResourceLimit::ChangedPaths,
+                ..
+            })
+        ));
+        let path = "a".repeat(255);
+        assert!(matches!(
+            paths_changed_set(std::iter::repeat(&path), || false),
+            Err(DepgraphServiceError::ResourceLimitExceeded {
+                limit: DepgraphResourceLimit::InputBytes,
+                ..
+            })
+        ));
+        let snapshot = graph();
+        let count = snapshot.nodes.len()
+            + snapshot.sites.len()
+            + snapshot.edges.len()
+            + snapshot.evidence.len();
+        check_snapshot_scan_limit(&snapshot, count)?;
+        let error =
+            check_snapshot_scan_limit(&snapshot, count - 1).expect_err("全体走査の上限を超える");
+        assert_eq!(
+            resource_limit(&error),
+            Some((
+                DepgraphResourceLimit::PreprocessingWorkItems,
+                (count - 1) as u64
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn raw_file_ids_resolve_in_deps_impact_and_why_on_completed_and_partial_snapshots() -> Result<()>
+    {
+        use crate::{
+            CancellationToken, DependenciesRequest, DependencyDirection, DepgraphCapabilitySet,
+            DepgraphService, DepgraphServiceConfig, DepgraphServiceLimits, ExplainPathRequest,
+            ImpactRequest,
+        };
+        let root = tempfile::tempdir()?;
+        let store_path = root.path().join("cache/graph.db");
+        let mut store = depgraph_store::Store::open(&store_path)?;
+        let source = format!("file:sha256:{}", "a".repeat(64));
+        let target = "file:partial";
+        let mut events =
+            include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson")
+                .replace("file:sha256:source", &source)
+                .replace("file:sha256:target", target)
+                .lines()
+                .map(serde_json::from_str::<serde_json::Value>)
+                .collect::<serde_json::Result<Vec<_>>>()?;
+        events.sort_by_key(|event| event["event"] == "edge_upsert");
+        for status in ["completed", "partial"] {
+            store.start_scan(status, root.path(), false)?;
+            for event in &mut events {
+                event["scan_id"] = json!(status);
+                store.ingest_event(event)?;
+            }
+            store.finish_scan(status, status, None, status == "completed")?;
+        }
+        drop(store);
+        let service = DepgraphService::new(DepgraphServiceConfig::new(
+            root.path(),
+            &store_path,
+            DepgraphCapabilitySet::read_only(),
+            DepgraphServiceLimits::default(),
+        )?);
+        let token = CancellationToken::new();
+        let deps = DependenciesRequest::try_new(
+            &source,
+            DependencyDirection::Outgoing,
+            false,
+            GraphQueryFilter::default(),
+            10,
+        )?;
+        let impact = ImpactRequest::try_new(&source, None, unbounded_filters()?)?;
+        let why = ExplainPathRequest::try_new(&source, target, GraphQueryFilter::default(), 10)?;
+        let _locks = lock_impact_counters();
+        for locator in ["current", "attempt:partial"] {
+            let mut snapshot = service.start_snapshot_request(locator)?;
+            let dependencies = service.dependencies(&mut snapshot, &deps, &token)?;
+            assert_eq!(dependencies.traversal().root.id, source);
+            assert_eq!(dependencies.traversal().edges.len(), 1);
+            assert_eq!(dependencies.traversal().edges[0].target, target);
+            let result = service.impact(&mut snapshot, &impact, &token)?;
+            assert_eq!(result.impact().root.id, source);
+            assert!(result.impact().root_impacted);
+            let explanation = service.explain_path(&mut snapshot, &why, &token)?;
+            assert!(explanation.path().path_found);
+            assert_eq!(explanation.path().steps.len(), 1);
+            assert_eq!(explanation.path().from.id, source);
+            assert_eq!(explanation.path().to.id, target);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_attempt_requires_matching_head_but_explicit_paths_do_not_need_git() -> Result<()> {
+        use crate::{
+            CancellationToken, ChangedSetImpactRequest, DepgraphCapabilitySet, DepgraphService,
+            DepgraphServiceConfig, DepgraphServiceError, DepgraphServiceLimits,
+        };
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().join("repo");
+        fs::create_dir(&root)?;
+        let store_path = temporary.path().join("cache/graph.db");
+        let mut store = depgraph_store::Store::open(&store_path)?;
+        let service = DepgraphService::new(DepgraphServiceConfig::new(
+            &root,
+            &store_path,
+            DepgraphCapabilitySet::read_only(),
+            DepgraphServiceLimits::default(),
+        )?);
+        let token = CancellationToken::new();
+        let request = ChangedSetImpactRequest::try_new("HEAD", unbounded_filters()?)?;
+        let stage = |store: &mut depgraph_store::Store,
+                     id: &str,
+                     revision: Option<&str>|
+         -> Result<()> {
+            store.start_scan_with_revision(id, &root, false, revision)?;
+            store.ingest_event(&json!({
+                "event": "node_upsert", "scan_id": id,
+                "node": {"kind":"file", "id":"a", "locator":"file:a.rs", "properties":{"path":"a.rs"}}
+            }))?;
+            store.finish_scan(id, "partial", None, false)?;
+            Ok(())
+        };
+        store.start_scan("promoted", &root, false)?;
+        store.ingest_event(&json!({
+            "event": "scan_completed", "scan_id": "promoted", "coverage": CoverageRecord::default()
+        }))?;
+        store.finish_scan("promoted", "completed", None, true)?;
+        let stable_id = store
+            .current_snapshot_id()?
+            .expect("完了したスナップショット");
+        let mut pinned = service.start_snapshot_request(&stable_id)?;
+        assert!(matches!(
+            service.impact_changed_set(&mut pinned, &request, &token),
+            Err(DepgraphServiceError::InvalidInput)
+        ));
+        assert!(matches!(
+            service.start_snapshot_request("attempt:promoted"),
+            Err(DepgraphServiceError::InvalidInput)
+        ));
+        stage(&mut store, "no-revision", None)?;
+        let mut missing = service.start_snapshot_request("attempt:no-revision")?;
+        let _locks = lock_impact_counters();
+        let explicit =
+            service.impact_paths_set(&mut missing, ["a.rs"], request.filters(), &token)?;
+        assert_eq!(explicit.impact().impacts.len(), 1);
+        assert_eq!(explicit.impact().impacts[0].node.id, "a");
+        assert_eq!(explicit.snapshot_id().as_str(), "attempt:no-revision");
+        run_git(&root, &["init", "--quiet"]);
+        run_git(&root, &["config", "user.email", "test@example.invalid"]);
+        run_git(&root, &["config", "user.name", "Test"]);
+        run_git(&root, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
+        let head = run_git(&root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("a.rs"), "// new")?;
+        stage(&mut store, "matching", Some(&head))?;
+        let mut attempt = service.start_snapshot_request("attempt:matching")?;
+        let result = service.impact_changed_set(&mut attempt, &request, &token)?;
+        assert_eq!(result.snapshot_id().as_str(), "attempt:matching");
+        assert_eq!(result.impact().changed_set.head, head);
+        assert_eq!(result.impact().impacts, explicit.impact().impacts);
+        assert!(matches!(
+            service.impact_changed_set(&mut missing, &request, &token),
+            Err(DepgraphServiceError::SnapshotWorktreeMismatch)
+        ));
+        run_git(
+            &root,
+            &["commit", "--quiet", "--allow-empty", "-m", "ahead"],
+        );
+        assert!(matches!(
+            service.impact_changed_set(&mut attempt, &request, &token),
+            Err(DepgraphServiceError::SnapshotWorktreeMismatch)
+        ));
+        assert!(matches!(
+            service.start_snapshot_request("attempt:unknown"),
+            Err(DepgraphServiceError::NotFound)
+        ));
+        Ok(())
     }
 
     #[test]
