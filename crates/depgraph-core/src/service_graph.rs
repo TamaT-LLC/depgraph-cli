@@ -6,7 +6,7 @@ use depgraph_store::{
 };
 
 use crate::{
-    CancellationToken,
+    AffectedTestsResult, CancellationToken, DeletedImpactResult, TestImpact,
     edge_kind_selection::{EdgeKindFilter, StructuralEdgeSelection},
     impact::{
         ChangedSetImpactResult, GitChangedSet, ImpactFilters, ImpactResult, impact_cancellable,
@@ -21,6 +21,7 @@ use crate::{
         resolve_selector_bounded_cancellable, tag_selector_argument, traversal_page_items,
         traverse_bounded_filtered_cancellable,
     },
+    select_affected_tests,
     service::{
         DepgraphResourceLimit, DepgraphService, DepgraphServiceError, DepgraphServiceResult,
         RepositoryPathSelector, ResolvedSnapshotId, SnapshotReadRequest,
@@ -105,7 +106,7 @@ impl ImpactServiceResult {
     }
 }
 
-fn validate_impact_ref_and_filters(
+pub(crate) fn validate_impact_ref_and_filters(
     changed_since: Option<&str>,
     filters: &ImpactFilters,
 ) -> DepgraphServiceResult<()> {
@@ -761,10 +762,23 @@ impl DepgraphService {
         request: &ImpactRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ImpactServiceResult> {
+        let (snapshot, impact) = self.selector_impact(snapshot_request, request, cancellation)?;
+        Ok(ImpactServiceResult {
+            snapshot_id: snapshot_request.snapshot_id().clone(),
+            scan_id: snapshot.scan.id.clone(),
+            impact,
+        })
+    }
+
+    fn selector_impact(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        request: &ImpactRequest,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ImpactResult)> {
         if request.changed_since().is_some() && !snapshot_request.is_current() {
             return Err(DepgraphServiceError::InvalidInput);
         }
-        let snapshot_id = snapshot_request.snapshot_id().clone();
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
         preflight_impact_snapshot(&snapshot, cancellation)?;
         let changed_set = request
@@ -778,11 +792,7 @@ impl DepgraphService {
             request.filters(),
             cancellation,
         )?;
-        Ok(ImpactServiceResult {
-            snapshot_id,
-            scan_id: snapshot.scan.id.clone(),
-            impact: result,
-        })
+        Ok((snapshot, result))
     }
 
     /// Reverse impact of the whole changed set with one snapshot read and one
@@ -794,6 +804,16 @@ impl DepgraphService {
         request: &ChangedSetImpactRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
+        let (_, result) = self.git_impact(snapshot_request, request, cancellation)?;
+        Ok(result)
+    }
+
+    fn git_impact(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        request: &ChangedSetImpactRequest,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ChangedSetImpactServiceResult)> {
         if !snapshot_request.is_current() && !snapshot_request.snapshot_id().is_attempt() {
             return Err(DepgraphServiceError::InvalidInput);
         }
@@ -801,13 +821,14 @@ impl DepgraphService {
         preflight_impact_snapshot(&snapshot, cancellation)?;
         let changed_set =
             self.read_snapshot_changed_set(&snapshot, request.changed_since(), cancellation)?;
-        changed_set_service_result(
+        let result = changed_set_service_result(
             snapshot_request,
             &snapshot,
             &changed_set,
             request.filters(),
             cancellation,
-        )
+        )?;
+        Ok((snapshot, result))
     }
 
     /// 指定スナップショットに対して相対パス集合を照会する。Git や HEAD は参照しない。
@@ -818,15 +839,92 @@ impl DepgraphService {
         filters: &ImpactFilters,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
+        let (_, result) = self.paths_impact(snapshot_request, paths, filters, cancellation)?;
+        Ok(result)
+    }
+
+    fn paths_impact(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        paths: impl IntoIterator<Item = impl AsRef<str>>,
+        filters: &ImpactFilters,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ChangedSetImpactServiceResult)> {
         validate_impact_ref_and_filters(None, filters)?;
         let changed_set = paths_changed_set(paths, || cancellation.is_cancelled())?;
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
         preflight_impact_snapshot(&snapshot, cancellation)?;
-        changed_set_service_result(
+        let result = changed_set_service_result(
             snapshot_request,
             &snapshot,
             &changed_set,
             filters,
+            cancellation,
+        )?;
+        Ok((snapshot, result))
+    }
+
+    /// 基準側で削除パスを探索する。Git 差分には crate::deleted_paths を使う。
+    pub fn deleted_code_impact(
+        &self,
+        base: &mut SnapshotReadRequest,
+        paths: impl IntoIterator<Item = impl AsRef<str>>,
+        filters: &ImpactFilters,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<DeletedImpactResult> {
+        let base = load_pinned_snapshot(base, cancellation)?;
+        crate::deleted_code_impact(&base, paths, filters, cancellation)
+    }
+
+    /// 固定済みの 2 つのスナップショットから削除対象と依存元の生存を調べる。
+    pub fn deleted_code_impact_between(
+        &self,
+        base: &mut SnapshotReadRequest,
+        target: &mut SnapshotReadRequest,
+        filters: &ImpactFilters,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<DeletedImpactResult> {
+        let base = load_pinned_snapshot(base, cancellation)?;
+        let target = load_pinned_snapshot(target, cancellation)?;
+        crate::deleted_code_impact_between(&base, &target, filters, cancellation)
+    }
+
+    pub fn affected_tests(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        request: &ImpactRequest,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<AffectedTestsResult> {
+        let (snapshot, impact) = self.selector_impact(snapshot_request, request, cancellation)?;
+        select_affected_tests(&snapshot, TestImpact::Selector(&impact), cancellation)
+    }
+
+    pub fn affected_tests_changed_set(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        request: &ChangedSetImpactRequest,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<AffectedTestsResult> {
+        let (snapshot, impact) = self.git_impact(snapshot_request, request, cancellation)?;
+        select_affected_tests(
+            &snapshot,
+            TestImpact::ChangedSet(impact.impact()),
+            cancellation,
+        )
+    }
+
+    pub fn affected_tests_paths_set(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        paths: impl IntoIterator<Item = impl AsRef<str>>,
+        filters: &ImpactFilters,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<AffectedTestsResult> {
+        let (snapshot, impact) =
+            self.paths_impact(snapshot_request, paths, filters, cancellation)?;
+        select_affected_tests(
+            &snapshot,
+            TestImpact::ChangedSet(impact.impact()),
             cancellation,
         )
     }
@@ -914,9 +1012,7 @@ fn impact_on_snapshot(
     .map_err(|source| {
         impact_service_error(tag_selector_argument(source, "selector"), cancellation)
     })?;
-    if cancellation.is_cancelled() {
-        return Err(DepgraphServiceError::Cancelled);
-    }
+    check_impact_cancellation(cancellation)?;
     if !result.complete {
         return Err(impact_incomplete_error(&result.diagnostics, filters));
     }
@@ -950,9 +1046,7 @@ fn changed_set_impact_on_snapshot(
         cancellation.is_cancelled()
     })
     .map_err(|source| impact_service_error(source, cancellation))?;
-    if cancellation.is_cancelled() {
-        return Err(DepgraphServiceError::Cancelled);
-    }
+    check_impact_cancellation(cancellation)?;
     if !result.complete {
         return Err(impact_incomplete_error(&result.diagnostics, filters));
     }
@@ -983,7 +1077,7 @@ fn impact_incomplete_error(
     }
 }
 
-fn impact_service_error(
+pub(crate) fn impact_service_error(
     source: anyhow::Error,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceError {
@@ -1092,7 +1186,15 @@ fn validate_string_filter(values: &[String]) -> DepgraphServiceResult<()> {
     Ok(())
 }
 
-fn preflight_impact_snapshot(
+pub(crate) fn check_impact_cancellation(token: &CancellationToken) -> DepgraphServiceResult<()> {
+    if token.is_cancelled() {
+        Err(DepgraphServiceError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn preflight_impact_snapshot(
     snapshot: &GraphSnapshot,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<()> {
@@ -3545,5 +3647,144 @@ mod tests {
             }),
             Err(DepgraphServiceError::Cancelled)
         ));
+    }
+}
+
+#[cfg(test)]
+mod impact_selection_store_tests {
+    use super::*;
+    use crate::{
+        DepgraphCapabilitySet, DepgraphServiceConfig, DepgraphServiceLimits,
+        impact::tests::{edge, lock_impact_counters, node, run_git},
+    };
+    use depgraph_store::{CoverageRecord, Store};
+    use serde_json::json;
+    use std::{fs, path::Path};
+
+    fn seed(
+        store: &mut Store,
+        root: &Path,
+        id: &str,
+        revision: &str,
+        before: bool,
+    ) -> anyhow::Result<()> {
+        store.start_scan_with_revision(id, root, false, Some(revision))?;
+        let mut events = vec![
+            json!({"event":"scan_started","root":root,"project_code_executed":false,"safe_mode":true}),
+            json!({"event":"profile_declared","profile":{"id":"prod","language":"web","features":[],"environment":{},"properties":{}}}),
+            json!({"event":"node_upsert","node":node("caller","file",Some("app.ts"))}),
+            json!({"event":"node_upsert","node":node("suite","file",Some("app.test.ts"))}),
+            json!({"event":"edge_upsert","edge":edge("test-app","suite","caller","prod")}),
+        ];
+        if before {
+            events.push(json!({"event":"node_upsert","node":node("old","file",Some("old.ts"))}));
+            events
+                .push(json!({"event":"edge_upsert","edge":edge("app-old","caller","old","prod")}));
+        }
+        let coverage = CoverageRecord {
+            profiles: 1,
+            completeness: vec!["syntax-complete".into()],
+            ..Default::default()
+        };
+        events.push(json!({"event":"profile_completed","profile_id":"prod","coverage":coverage}));
+        events.push(json!({"event":"scan_completed","coverage":coverage}));
+        for (i, mut event) in events.into_iter().enumerate() {
+            event["seq"] = json!(i + 1);
+            event["scan_id"] = json!(id);
+            event["adapter"] = json!("fixture");
+            event["adapter_version"] = json!("1.0");
+            event["protocol_version"] = json!("1.0");
+            store.ingest_event(&event)?;
+        }
+        store.finish_scan(id, "completed", None, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn named_base_scan_and_current_share_one_store() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("repo");
+        let path = temp.path().join("cache/store.db");
+        fs::create_dir(&root)?;
+        run_git(&root, &["init", "--quiet"]);
+        fs::write(root.join("app.ts"), "export const a = 1;")?;
+        run_git(&root, &["add", "app.ts"]);
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ],
+        );
+        let revision = run_git(&root, &["rev-parse", "HEAD"]);
+        let mut store = Store::open(&path)?;
+        seed(&mut store, &root, "before", &revision, true)?;
+        let snapshot = store.current_snapshot_id()?.expect("promoted base");
+        store.create_snapshot_name("base", &snapshot)?;
+        seed(&mut store, &root, "after", &revision, false)?;
+        drop(store);
+        let service = DepgraphService::new(DepgraphServiceConfig::new(
+            &root,
+            &path,
+            DepgraphCapabilitySet::read_only(),
+            DepgraphServiceLimits::default(),
+        )?);
+        let token = CancellationToken::new();
+        let filters = ImpactFilters::new(None, vec![], vec![], 3, 2)?;
+        let mut named = service.start_snapshot_request("base")?;
+        let mut scan = service.start_snapshot_request_for_scan("before", &token)?;
+        let mut current = service.start_snapshot_request("current")?;
+        let _guard = lock_impact_counters();
+        let explicit = service.deleted_code_impact(&mut named, ["old.ts"], &filters, &token)?;
+        assert_eq!(explicit.impacts.len(), 2);
+        assert_eq!(explicit.impacts[0].node.id, "caller");
+        assert_eq!(explicit.impacts[1].node.id, "suite");
+        let compared =
+            service.deleted_code_impact_between(&mut scan, &mut current, &filters, &token)?;
+        assert_eq!(compared.base_scan_id, "before");
+        assert_eq!(compared.target_scan_id.as_deref(), Some("after"));
+        assert_eq!(compared.deleted_nodes, explicit.deleted_nodes);
+        assert_eq!(compared.impacts.len(), 2);
+        assert_eq!(compared.impacts[1].still_present_in_target, Some(true));
+        assert_eq!(
+            compared.impacts[1].dependency_path,
+            explicit.impacts[1].dependency_path
+        );
+        let selector = ImpactRequest::try_new("file:app.ts", None, filters.clone())?;
+        let selected = service.affected_tests(&mut current, &selector, &token)?;
+        assert_eq!(selected.scan_id, "after");
+        assert_eq!(selected.file_paths, ["app.test.ts"]);
+        assert_eq!(selected.tests.len(), 1);
+        assert_eq!(selected.tests[0].depth, 1);
+        let direct =
+            service.affected_tests_paths_set(&mut current, ["app.test.ts"], &filters, &token)?;
+        assert_eq!(direct.tests.len(), 1);
+        assert_eq!(direct.tests[0].depth, 0);
+        fs::write(root.join("app.ts"), "export const a = 2;")?;
+        let request = ChangedSetImpactRequest::try_new("HEAD", filters.clone())?;
+        let git = service.affected_tests_changed_set(&mut current, &request, &token)?;
+        assert_eq!(git.file_paths, selected.file_paths);
+        assert_eq!(git.tests.len(), 1);
+        assert_eq!(git.tests[0].reached_from, ["app.ts"]);
+        let tight = ImpactFilters::new(None, vec![], vec![], 2, 1)?;
+        assert!(matches!(
+            service.deleted_code_impact_between(&mut named, &mut current, &tight, &token),
+            Err(DepgraphServiceError::ResourceLimitExceeded {
+                limit: DepgraphResourceLimit::ImpactEdges,
+                ..
+            })
+        ));
+        token.cancel();
+        assert!(matches!(
+            service.affected_tests(&mut current, &selector, &token),
+            Err(DepgraphServiceError::Cancelled)
+        ));
+        Ok(())
     }
 }

@@ -1,3 +1,4 @@
+pub mod affected_tests;
 mod analysis_canonical;
 mod analysis_checkpoint;
 pub mod analysis_execution;
@@ -20,6 +21,7 @@ pub mod compiler_precise_graph;
 pub mod config;
 pub mod cross_language;
 pub mod daemon;
+pub mod deleted_impact;
 mod doctor;
 pub mod edge_kind_selection;
 pub mod export;
@@ -210,6 +212,10 @@ pub const CROSS_LANGUAGE_RELEASE_SMOKE_FIXTURE_PATH: &str =
     "fixtures/cross-language-release-smoke-v1.json";
 pub const CROSS_LANGUAGE_RELEASE_SMOKE_FIXTURE: &str =
     include_str!("../../../fixtures/cross-language-release-smoke-v1.json");
+pub use affected_tests::{
+    AffectedTest, AffectedTestsResult, TestImpact, TestMatchReason, TestRunHint,
+    select_affected_tests, test_match_reason,
+};
 pub use cache::{
     BuildCacheInput, COMPILER_PRECISE_CACHE_CONTRACT_VERSION,
     COMPILER_PRECISE_CACHE_ENTRY_SCHEMA_VERSION, CompilerPreciseCacheInput,
@@ -282,6 +288,10 @@ pub use daemon::{
     RepositoryScanRunner, StoreLockGuard, WatchIgnoreRules, WatchPathKind, WatchedPath,
     acquire_store_writer_lock, coalesce_incremental_changes, start_daemon_with_runner,
     start_repository_daemon,
+};
+pub use deleted_impact::{
+    DeletedImpactNode, DeletedImpactResult, deleted_code_impact, deleted_code_impact_between,
+    deleted_paths,
 };
 pub use depgraph_store::GraphSnapshot;
 /// Lets a long-lived read server reuse verified seals and the reconstructed

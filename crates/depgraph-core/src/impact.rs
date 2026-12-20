@@ -2235,6 +2235,18 @@ impl ChangedPathAttributionWork {
     }
 }
 
+/// 削除前のグラフでも通常の impact と同じ辺の選択・順序を使う。
+pub(crate) fn reverse_impact_adjacency<'a>(
+    snapshot: &'a GraphSnapshot,
+    filters: &ImpactFilters,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<BTreeMap<&'a str, Vec<&'a EdgeRecord>>> {
+    let mut filters = filters.clone();
+    filters.sort_edge_kinds();
+    let contexts = runtime_context_index_cancellable(snapshot, &filters, is_cancelled)?;
+    adjacency_cancellable(snapshot, true, &filters, contexts.as_ref(), is_cancelled)
+}
+
 /// Orders every snapshot edge that passes the filters into one adjacency,
 /// whatever node the request selected. The work grows with the snapshot, so
 /// it counts against the fixed [`MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS`] ceiling,
@@ -2771,7 +2783,7 @@ fn preflight_path_materialization(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(unix)]
     use std::time::Instant;
     use std::{fs, sync::Mutex};
@@ -2802,7 +2814,7 @@ mod tests {
         }
     }
 
-    fn run_git(root: &Path, args: &[&str]) -> String {
+    pub(crate) fn run_git(root: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
             .arg(root)
@@ -3055,7 +3067,7 @@ mod tests {
         Ok(())
     }
 
-    fn node(id: &str, kind: &str, path: Option<&str>) -> NodeRecord {
+    pub(crate) fn node(id: &str, kind: &str, path: Option<&str>) -> NodeRecord {
         let language = match kind {
             "package_instance" | "type" => "rust",
             "symbol" => "go",
@@ -3073,7 +3085,7 @@ mod tests {
         }
     }
 
-    fn edge(id: &str, source: &str, target: &str, profile: &str) -> EdgeRecord {
+    pub(crate) fn edge(id: &str, source: &str, target: &str, profile: &str) -> EdgeRecord {
         EdgeRecord {
             id: id.to_owned(),
             site_id: None,
@@ -3090,7 +3102,7 @@ mod tests {
         }
     }
 
-    fn graph() -> GraphSnapshot {
+    pub(crate) fn graph() -> GraphSnapshot {
         let edges = vec![
             edge("e-package-file", "package", "file", "prod"),
             edge("e-symbol-file", "symbol", "file", "prod"),
@@ -4146,7 +4158,7 @@ mod tests {
 
     /// Changed-set impact runs the counted preprocessing stages, so it takes
     /// both counter locks in the same order as the existing tests.
-    fn lock_impact_counters() -> (
+    pub(crate) fn lock_impact_counters() -> (
         std::sync::MutexGuard<'static, ()>,
         std::sync::MutexGuard<'static, ()>,
     ) {
