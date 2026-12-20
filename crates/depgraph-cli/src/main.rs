@@ -85,6 +85,10 @@ async fn run(cli: Cli) -> Result<u8> {
         Commands::Dependents(args) => graph_commands::dependents(args, cli.store, cli.scan_id),
         Commands::Why(args) => graph_commands::why(args, cli.store, cli.scan_id),
         Commands::Impact(args) => graph_commands::impact(args, cli.store, cli.scan_id),
+        Commands::DeletedImpact(args) => graph_commands::deleted_impact(args, cli.store),
+        Commands::AffectedTests(args) => {
+            graph_commands::affected_tests(args, cli.store, cli.scan_id)
+        }
         Commands::Cycles(args) => graph_commands::cycles(args, cli.store, cli.scan_id),
         Commands::Unresolved(args) => graph_commands::unresolved(args, cli.store, cli.scan_id),
         Commands::Query(args) => graph_commands::query(args, cli.store, cli.scan_id),

@@ -41,6 +41,7 @@ pub(crate) async fn scan(args: ScanArgs, store: Option<PathBuf>) -> Result<u8> {
     let ScanArgs {
         path,
         strict,
+        fail_on,
         json,
         no_cache,
         plan,
@@ -94,7 +95,14 @@ pub(crate) async fn scan(args: ScanArgs, store: Option<PathBuf>) -> Result<u8> {
             },
         ))
         .await?;
-    let outcome = result.outcome();
+    let mut outcome = result.into_outcome();
+    // 解析失敗や strict の終了コード、core の昇格判定は変更しない。
+    if outcome.exit_code == 0
+        && let (Some(threshold), Some(policy)) = (fail_on, &outcome.policy)
+        && !policy.gate_passed(threshold)
+    {
+        outcome.exit_code = 1;
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&outcome)?);
     } else {
@@ -113,7 +121,7 @@ pub(crate) async fn scan(args: ScanArgs, store: Option<PathBuf>) -> Result<u8> {
             outcome.coverage.external,
             outcome.coverage.unresolved
         );
-        print_analysis_diagnosis(outcome);
+        print_analysis_diagnosis(&outcome);
         for diagnostic in &outcome.diagnostics {
             eprintln!(
                 "{} [{}] {}",

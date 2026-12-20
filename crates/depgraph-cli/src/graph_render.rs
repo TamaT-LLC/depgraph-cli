@@ -1,9 +1,14 @@
-use crate::output::display_list;
+use crate::cli_args::ImpactFormat;
+use crate::output::{display_list, print_graph_structured};
 use anyhow::{Context, Result};
+use depgraph_core::report::{
+    PrImpact, render_changed_set_impact_html, render_impact_html, render_pr_impact_markdown,
+};
+use depgraph_core::service::SnapshotReadRequest;
 use depgraph_core::symbol_rollup::SymbolRollup;
 use depgraph_core::{
-    BoundedQueryPlan, BoundedQueryResult, ChangedSetImpactResult, GitChange, ImpactResult,
-    TypedProjection,
+    AffectedTestsResult, BoundedQueryPlan, BoundedQueryResult, ChangedSetImpactResult,
+    DeletedImpactResult, GitChange, ImpactResult, TypedProjection,
 };
 use depgraph_protocol::canonical_json;
 
@@ -266,19 +271,117 @@ fn display_impact_depth(depth: Option<usize>) -> String {
         .unwrap_or_else(|| "unbounded".to_owned())
 }
 
-pub(crate) fn print_human_changed_set_impact(result: &ChangedSetImpactResult) {
+pub(crate) fn print_impact(
+    snapshot: &SnapshotReadRequest,
+    impact: PrImpact<'_>,
+    format: ImpactFormat,
+) -> Result<()> {
+    if snapshot.is_partial() && matches!(format, ImpactFormat::Markdown | ImpactFormat::Html) {
+        eprintln!(
+            "partial analysis: {} (only analyzed dependencies are available)",
+            snapshot.scan_id()
+        );
+    }
+    match format {
+        ImpactFormat::Markdown => print!("{}", render_pr_impact_markdown(impact)),
+        ImpactFormat::Html => match impact {
+            PrImpact::Root(result) => print!("{}", render_impact_html(result)),
+            PrImpact::ChangedSet(result) => print!("{}", render_changed_set_impact_html(result)),
+        },
+        ImpactFormat::Json | ImpactFormat::Text => {
+            let json = matches!(format, ImpactFormat::Json);
+            match impact {
+                PrImpact::Root(result) => {
+                    print_graph_structured("impact", snapshot, result, json)?;
+                    if !json {
+                        print_human_impact(result);
+                    }
+                }
+                PrImpact::ChangedSet(result) => {
+                    print_graph_structured("impact", snapshot, result, json)?;
+                    if !json {
+                        print_human_changed_set_impact(result);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn print_deleted_impact(result: &DeletedImpactResult) {
+    println!(
+        "deleted impact: base={} target={} deleted_nodes={} impacts={}",
+        result.base_scan_id,
+        result.target_scan_id.as_deref().unwrap_or("unknown"),
+        result.deleted_nodes.len(),
+        result.impacts.len()
+    );
+    for node in &result.deleted_nodes {
+        println!("deleted: {} {} id:{}", node.kind, node.locator, node.id);
+    }
+    for hit in &result.impacts {
+        let present = match hit.still_present_in_target {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        println!(
+            "dependent: {} id:{} deleted_node_id={} depth={} still_present_in_target={present}",
+            hit.node.locator, hit.node.id, hit.deleted_node_id, hit.depth
+        );
+    }
+    for path in &result.unmapped_paths {
+        println!("unmapped: {path}");
+    }
+}
+
+pub(crate) fn print_affected_tests(result: &AffectedTestsResult) -> Result<()> {
+    println!(
+        "affected tests: complete={} tests={} files={}",
+        result.complete,
+        result.tests.len(),
+        result.file_paths.len()
+    );
+    for test in &result.tests {
+        println!(
+            "  {} {} id:{} depth={} reached_from={}",
+            test.language,
+            test.file_path.as_deref().unwrap_or("unknown"),
+            test.node_id,
+            test.depth,
+            display_list(&test.reached_from)
+        );
+    }
+    for path in &result.unmapped_test_files {
+        println!("unmapped test: {path}");
+    }
+    for hint in &result.run_hints {
+        println!("run hint: {}", serde_json::to_string(hint)?);
+    }
+    Ok(())
+}
+
+fn print_human_changed_set_impact(result: &ChangedSetImpactResult) {
     let changed_set = &result.changed_set;
     let mapped_paths = result
         .mappings
         .iter()
         .filter(|mapping| !mapping.correlated_node_ids.is_empty())
         .count();
+    if changed_set.requested_ref.is_empty() {
+        print!("impact path set:");
+    } else {
+        print!(
+            "impact changed set: ref={} resolved={} merge_base={} head={}",
+            changed_set.requested_ref,
+            changed_set.resolved_ref,
+            changed_set.merge_base,
+            changed_set.head
+        );
+    }
     println!(
-        "impact changed set: ref={} resolved={} merge_base={} head={} paths={} mapped_paths={} unmapped={} changed_nodes={}",
-        changed_set.requested_ref,
-        changed_set.resolved_ref,
-        changed_set.merge_base,
-        changed_set.head,
+        " paths={} mapped_paths={} unmapped={} changed_nodes={}",
         changed_set.changes.len(),
         mapped_paths,
         result.unmapped.len(),
@@ -323,7 +426,7 @@ pub(crate) fn print_human_changed_set_impact(result: &ChangedSetImpactResult) {
     }
 }
 
-pub(crate) fn print_human_impact(result: &ImpactResult) {
+fn print_human_impact(result: &ImpactResult) {
     println!(
         "impact focus: {} ({}, id:{})",
         result.root.locator, result.root.kind, result.root.id

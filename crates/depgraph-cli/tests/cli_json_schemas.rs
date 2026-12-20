@@ -299,6 +299,16 @@ cat <<EVENTS
         };
         let scan = run(&["scan", "."]);
         let single = run(&["impact", "id:file:lib"]);
+        let filtered = run(&["impact", "file:lib.go", "--exclude-edge-kind", "contains"]);
+        let paths = cache.path().join("paths");
+        fs::write(&paths, "lib.go\n").unwrap();
+        let path_set = run(&[
+            "impact",
+            "--paths-from",
+            paths.to_str().unwrap(),
+            "--edge-kind",
+            "imports",
+        ]);
         let changed = run(&["impact", "--changed", "HEAD"]);
         let combined = run(&["impact", "id:file:main", "--changed", "HEAD"]);
         let why = run(&["why", "id:file:main", "id:file:lib"]);
@@ -319,6 +329,8 @@ cat <<EVENTS
         for (source, output) in [
             (SCAN, &scan),
             (IMPACT, &single),
+            (IMPACT, &filtered),
+            (IMPACT, &path_set),
             (IMPACT, &changed),
             (IMPACT, &combined),
             (WHY, &why),
@@ -336,7 +348,19 @@ cat <<EVENTS
             unknown["unknown"] = json!(null);
             assert!(validate(&contract, &contract, &unknown).is_err());
         }
-        assert_eq!(validated, 8);
+        assert_eq!(validated, 10);
+        assert_eq!(
+            filtered["data"]["filters"]["exclude_edge_kinds"],
+            json!(["contains"])
+        );
+        assert_eq!(
+            path_set["data"]["filters"]["edge_kinds"],
+            json!(["imports"])
+        );
+        assert_eq!(
+            path_set["data"]["changed_set"]["changes"][0]["sources"],
+            json!(["paths"])
+        );
         assert_eq!(scan["status"], "completed");
         assert_eq!(single["data"]["root"]["id"], "file:lib");
         assert_eq!(changed["data"]["mode"], "changed_set");
