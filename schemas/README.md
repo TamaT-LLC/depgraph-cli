@@ -185,3 +185,15 @@ reader additionally confines the file to the repository, rejects symlinks,
 special files, invalid UTF-8, secret-shaped content, and documents above
 64 KiB, then binds selection identity to canonical content rather than the
 checkout path.
+
+## CLI の JSON 出力
+
+| スキーマ | 対象と形式 |
+| --- | --- |
+| [depgraph-cli-scan-v1.schema.json](depgraph-cli-scan-v1.schema.json) | `scan --json` は `ScanOutcome` を直接出力します。`scan_id`、`status`、`exit_code`、`coverage`、`diagnostics`、`cache_events` が必須です。 |
+| [depgraph-cli-impact-v1.schema.json](depgraph-cli-impact-v1.schema.json) | `impact <selector> --json` の `data` は `root` を含み、`--changed <ref>` を併用すると `changed_set` も含みます。セレクターを省いた `impact --changed <ref> --json` では `data.mode` が `changed_set` になり、`unmapped` と各影響ノードの `changed_paths` を返します。 |
+| [depgraph-cli-why-v1.schema.json](depgraph-cli-why-v1.schema.json) | `why <from> <to> --json` の `data` は始点と終点のノード、経路の有無を表す `path_found`、依存経路の `steps` を返します。 |
+
+`impact` と `why` の最上位には `schema_version`（`"1.0"`）、`command`、`scan_id`、`data` があり、
+部分解析のメタデータがある場合は `partial` も含みます。
+ノードや証拠の `properties` には任意のキーと JSON 値を格納できます。
