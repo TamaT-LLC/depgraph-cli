@@ -17,7 +17,11 @@ import tomllib
 
 VERSION = "0.1.0"
 SOURCE = (".py", ".pyi")
-EXCLUDED = {".git", ".venv", "venv", ".tox", "__pycache__", "node_modules"}
+# repository_inventory::GENERATED_DIRECTORIES と Python 固有の生成物・仮想環境。
+EXCLUDED = {".cache", ".depgraph", ".git", ".hg", ".next", ".output", ".svn",
+            ".turbo", ".astro", "node_modules", "target", "dist", "build",
+            ".venv", "venv", ".tox", "__pycache__"}
+INVENTORY_VERSION = "depgraph-repository-file-inventory-v1"
 MAX_ENTRIES = 50_000
 MAX_DEPTH = 32
 MAX_FILE = 1 << 20
@@ -66,7 +70,14 @@ def distribution_name(value):
 
 
 def normalized(name):
-    return "-".join(filter(None, name.lower().replace("_", "-").replace(".", "-").split("-")))
+    result = []
+    for char in name.lower():
+        if char in "._-":
+            if not result or result[-1] != "-":
+                result.append("-")
+        else:
+            result.append(char)
+    return "".join(result)
 
 
 def manifest(filename, text):
@@ -106,7 +117,8 @@ def manifest(filename, text):
 
 
 def module_parts(path):
-    parts = path.with_suffix("").parts
+    # 「..py」の拡張子を除いた「.」をパスとして解釈し直さない。
+    parts = (*path.parts[:-1], path.stem)
     if parts[0] == "src" and len(parts) > 1:
         parts = parts[1:]
     return parts[:-1] if parts[-1] == "__init__" else parts
@@ -251,10 +263,9 @@ def nearest(path, mapping):
 
 def package_attributes(tree):
     """初期化ファイルの直下で定義または再公開された名前を集める。"""
-    names = set()
     for item in tree.body:
         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(item.name)
+            yield item.name
         elif isinstance(item, (ast.Import, ast.ImportFrom)):
             for alias in item.names:
                 # 同じパッケージへの問い合わせ自体を、属性が存在する根拠にしない。
@@ -262,11 +273,10 @@ def package_attributes(tree):
                         and alias.asname in (None, alias.name)):
                     continue
                 if alias.name != "*":
-                    names.add(alias.asname or alias.name.partition(".")[0])
+                    yield alias.asname or alias.name.partition(".")[0]
         elif isinstance(item, (ast.Assign, ast.AnnAssign)):
             targets = item.targets if isinstance(item, ast.Assign) else [item.target]
-            names.update(target.id for target in targets if isinstance(target, ast.Name))
-    return names
+            yield from (target.id for target in targets if isinstance(target, ast.Name))
 
 
 class Graph:
@@ -278,6 +288,7 @@ class Graph:
         self.packages = {}
         self.dependencies = {}
         self.remaining = MAX_FACTS
+        self.remaining_attributes = MAX_FACTS
 
     def external(self, name, ecosystem):
         return self.stream.node("external_system", f"{ecosystem}://{name}", name,
@@ -313,7 +324,7 @@ class Graph:
         for path in sorted(files):
             directory = nearest(path, self.packages)
             owner = self.packages[directory]
-            source = path.suffix in SOURCE
+            source = path.name.endswith(SOURCE)
             test = source and ("tests" in path.parts[:-1] or path.stem.startswith("test_")
                                or path.stem.endswith("_test"))
             key = self.stream.node("file", f"file://{path}", str(path), path=str(path),
@@ -344,31 +355,45 @@ class Graph:
                     return declared[normalized(top)], "external"
         return self.stream.node("unknown_target", "unknown://python/" + spec, spec), "unresolved"
 
-    def analyze(self, path, tree):
-        source = self.files[path]
-        symbols = [item for item in tree.body
-                   if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
-        if len(symbols) > self.remaining or any(len(item.name) > 1024 for item in symbols):
-            return "fact_limit"
+    def collect(self, path, tree):
+        """ファイル全体が上限に収まる場合だけ属性を登録する。AST は保持しない。"""
+        symbols = []
+        for item in tree.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if len(item.name) > 1024 or len(symbols) >= self.remaining:
+                    return None
+                kind = "class" if isinstance(item, ast.ClassDef) else "function"
+                symbols.append((item.name, kind, span(item)))
         occurrences = []
         for item in imports(tree, path):
             if len(item[1]) > 1024 or len(occurrences) + len(symbols) >= self.remaining:
-                return "fact_limit"
+                return None
             occurrences.append(item)
+        if path.name in ("__init__.py", "__init__.pyi"):
+            names = set()
+            for name in package_attributes(tree):
+                names.add(name)
+                if len(name) > 1024 or len(names) > self.remaining_attributes:
+                    return None
+            self.attributes[self.files[path]] = names
+            self.remaining_attributes -= len(names)
         self.remaining -= len(symbols) + len(occurrences)
+        return symbols, occurrences
+
+    def emit_source(self, path, symbols, occurrences):
+        source = self.files[path]
         locator = f"package://python/{nearest(path, self.packages)}"
         seen = {}
-        for item in symbols:
-            kind = "class" if isinstance(item, ast.ClassDef) else "function"
-            index = seen.get(item.name, 0)
-            seen[item.name] = index + 1
-            resolver = f"{path}#{item.name}:{index}"
+        for name, kind, position in symbols:
+            index = seen.get(name, 0)
+            seen[name] = index + 1
+            resolver = f"{path}#{name}:{index}"
             identity = dict(language="python", package_locator=locator, symbol_kind=kind,
                             identity_kind="named", resolver_identity=resolver)
-            symbol = self.stream.node("symbol", "symbol://python/" + resolver, item.name,
+            symbol = self.stream.node("symbol", "symbol://python/" + resolver, name,
                                       canonical_identity=identity, symbol_kind=kind,
-                                      package_locator=locator, path=str(path), **span(item))
-            self.stream.relation(source, symbol, "contains", path, span(item))
+                                      package_locator=locator, path=str(path), **position)
+            self.stream.relation(source, symbol, "contains", path, position)
         duplicates = {}
         for kind, spec, base, member, position in occurrences:
             anchor = (kind, spec, tuple(position.values()))
@@ -383,7 +408,6 @@ class Graph:
                     self.stream.diagnostic(reason, "動的 import の対象を特定できません。", path, **position)
             self.stream.relation(source, target, "imports", path, position, status=status,
                                  occurrence=(kind, spec, ordinal), reason=reason)
-        return None
 
 
 def parse_source(text):
@@ -400,7 +424,7 @@ def scan(stream, files):
     for path, (text, error) in sorted(files.items()):
         if error:
             errors[path] = error
-        elif path.suffix not in SOURCE:
+        elif not path.name.endswith(SOURCE):
             try:
                 name, deps, unsupported = manifest(path.name, text)
             except (ValueError, AttributeError, TypeError, RecursionError, configparser.Error):
@@ -416,12 +440,21 @@ def scan(stream, files):
             manifests[path] = name, deps
     if files:
         graph.index(files, manifests)
-    # 参照元が先に並ぶ場合にも備え、初期化ファイルの名前だけを先に保持する。
-    for path, (text, error) in files.items():
-        if not error and path.name in ("__init__.py", "__init__.pyi"):
-            tree = parse_source(text)
-            if tree is not None:
-                graph.attributes[graph.files[path]] = package_attributes(tree)
+    # 参照元が初期化ファイルより先に並んでも、採用済みの属性だけで解決する。
+    sources = {}
+    for path, (text, _) in sorted(files.items()):
+        if path in errors or path in manifests:
+            continue
+        tree = parse_source(text)
+        if tree is None:
+            stream.counts["unsupported_syntax"] += 1
+            errors[path] = "syntax_error"
+            continue
+        facts = graph.collect(path, tree)
+        if facts is None:
+            errors[path] = "fact_limit"
+        else:
+            sources[path] = facts
     for path, (text, _) in sorted(files.items()):
         before = stream.counts["dependency_sites"]
         error = errors.get(path)
@@ -432,19 +465,50 @@ def scan(stream, files):
                 stream.relation(graph.packages[path.parent], target, "depends_on", path, position,
                                 status="external", occurrence=("package_dependency", dep, index))
         elif not error:
-            tree = parse_source(text)
-            if tree is None:
-                stream.counts["unsupported_syntax"] += 1
-                error = "syntax_error"
-            else:
-                error = graph.analyze(path, tree)
+            graph.emit_source(path, *sources[path])
         if error:
             stream.diagnostic(error, "ファイルの解析をスキップしました。", path)
         stream.completed(path, stream.counts["dependency_sites"] - before, error)
     stream.finish()
 
 
-def inventory(stream, root_fd):
+def python_input(name):
+    return (name.endswith(SOURCE) or name in ("pyproject.toml", "setup.cfg")
+            or (name.startswith("requirements") and name.endswith(".txt")))
+
+
+def inventory_tree(filename):
+    """コアの入力一覧をディレクトリ単位に分ける。パスを直接 open しない。"""
+    with open(filename, "rb") as file:
+        raw = file.read(MAX_TOTAL + 1)
+    if len(raw) > MAX_TOTAL:
+        raise ValueError
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or data.get("contract_version") != INVENTORY_VERSION
+            or not isinstance(data.get("paths"), list)):
+        raise ValueError
+    tree = {}
+    remaining = MAX_ENTRIES
+    for path in data["paths"]:
+        if not isinstance(path, str) or "\x00" in path or "\\" in path:
+            raise ValueError
+        parts = path.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise ValueError
+        if not python_input(parts[-1]) or EXCLUDED.intersection(parts):
+            continue
+        branch = tree
+        for part in parts[:MAX_DEPTH + 1]:
+            if part not in branch:
+                if not remaining:
+                    raise ValueError
+                remaining -= 1
+                branch[part] = {}
+            branch = branch[part]
+    return tree
+
+
+def inventory(stream, root_fd, tree=None):
     """開いた親ディレクトリを基準に、各要素をリンク追跡なしで開く。"""
     import os
 
@@ -478,19 +542,22 @@ def inventory(stream, root_fd):
         except UnicodeDecodeError:
             return "", "invalid_utf8"
 
-    def walk(fd, directory):
+    def walk(fd, directory, branch):
         nonlocal entries_left
-        names = []
-        with os.scandir(fd) as entries:
-            for entry in entries:
-                if not entries_left:
-                    rejected("entry_limit", directory)
-                    return
-                entries_left -= 1
-                names.append(entry.name)
+        if branch is not None:
+            names = branch.keys()
+        else:
+            names = []
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if entry.name in EXCLUDED:
+                        continue
+                    if not entries_left:
+                        rejected("entry_limit", directory)
+                        return
+                    entries_left -= 1
+                    names.append(entry.name)
         for name in sorted(names):
-            if name in EXCLUDED:
-                continue
             path = directory / name
             try:
                 name.encode()
@@ -507,11 +574,10 @@ def inventory(stream, root_fd):
                         continue
                     child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
                     try:
-                        walk(child, path)
+                        walk(child, path, None if branch is None else branch[name])
                     finally:
                         os.close(child)
-                elif (path.suffix in SOURCE or name in ("pyproject.toml", "setup.cfg")
-                      or (name.startswith("requirements") and name.endswith(".txt"))):
+                elif python_input(name) and (branch is None or not branch[name]):
                     if mode == regular:
                         files[path] = read_file(fd, path)
                     else:
@@ -519,7 +585,7 @@ def inventory(stream, root_fd):
             except OSError:
                 rejected("io_error", path)
 
-    walk(root_fd, PurePosixPath("."))
+    walk(root_fd, PurePosixPath("."), tree)
     return files
 
 
@@ -534,8 +600,12 @@ def main():
     if os.name != "posix":
         print("POSIX 環境で python3 -I を指定してください。", file=sys.stderr)
         return 2
-    if len(args) != 4 or set(args[::2]) != {"--root", "--scan-id"}:
-        print("usage: depgraph-python-worker --root DIR --scan-id ID", file=sys.stderr)
+    expected = {"--root", "--scan-id"}
+    if len(args) == 6:
+        expected.add("--inventory-file")
+    if len(args) != len(expected) * 2 or set(args[::2]) != expected:
+        print("usage: depgraph-python-worker --root DIR --scan-id ID [--inventory-file FILE]",
+              file=sys.stderr)
         return 2
     options = dict(zip(args[::2], args[1::2]))
     scan_id = options["--scan-id"]
@@ -544,15 +614,16 @@ def main():
             raise ValueError
         root = Path(options["--root"]).resolve(strict=True)
         str(root).encode()
+        tree = inventory_tree(options["--inventory-file"]) if "--inventory-file" in options else None
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except (OSError, ValueError, RuntimeError):
-        print("ルートまたはスキャン ID が不正です。", file=sys.stderr)
+        print("ルート、スキャン ID またはファイル一覧が不正です。", file=sys.stderr)
         return 2
     stream = Stream(scan_id, sys.stdout.buffer, sys.stdlib_module_names)
     stream.emit("scan_started", root=str(root), safe_mode=True, project_code_executed=False)
     stream.emit("profile_declared", profile=dict(id=PROFILE_ID, **PROFILE))
     try:
-        files = inventory(stream, fd)
+        files = inventory(stream, fd, tree)
     finally:
         os.close(fd)
     scan(stream, files)

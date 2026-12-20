@@ -791,18 +791,19 @@ fn doctor_supported_baselines() -> BTreeMap<String, String> {
         ("rust".to_owned(), "1.93.1".to_owned()),
         ("go".to_owned(), "1.26.1".to_owned()),
         ("node".to_owned(), "24.18.0".to_owned()),
+        ("python3".to_owned(), "3.11".to_owned()),
         ("pnpm".to_owned(), "10.33.0".to_owned()),
         ("typescript".to_owned(), "7.0.2".to_owned()),
     ])
 }
 
 async fn worker_version_cancellable(
-    spec: &worker::WorkerSpec,
+    spec: &worker::WorkerSpec<impl Copy + Into<worker::repository::AdapterKind>>,
     root: &Path,
     cancellation: &CancellationToken,
 ) -> Result<String> {
     let version = probe_worker_version_with_cancellation(spec, root, cancellation).await?;
-    let expected_name = format!("depgraph-{}-worker", spec.adapter.name());
+    let expected_name = format!("depgraph-{}-worker", spec.adapter.into().name());
     let Some((name, _, protocol)) = parse_worker_handshake(&version) else {
         anyhow::bail!("worker reports a malformed version handshake: {version}");
     };
@@ -834,6 +835,7 @@ async fn toolchain_versions(
         ("rust", "rustc", "--version"),
         ("go", "go", "version"),
         ("node", "node", "--version"),
+        ("python3", "python3", "--version"),
     ] {
         if cancellation.is_cancelled() {
             break;
@@ -844,6 +846,17 @@ async fn toolchain_versions(
                 .ok()
                 .unwrap_or_else(|| "unavailable".to_owned());
         versions.insert(name.to_owned(), version);
+    }
+    // AgentDoctor.workers は最大3件。Python の診断は toolchains で返す。
+    if !cancellation.is_cancelled() {
+        let version = match worker::locate_python_worker() {
+            Ok(spec) => worker_version_cancellable(&spec, root, cancellation).await,
+            Err(error) => Err(error),
+        };
+        versions.insert(
+            "python-worker".to_owned(),
+            version.unwrap_or_else(|_| "unavailable".to_owned()),
+        );
     }
     versions
 }

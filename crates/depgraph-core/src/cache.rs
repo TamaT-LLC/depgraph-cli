@@ -28,7 +28,10 @@ use crate::{
         recompute_go_dependency_witness,
     },
     repository_inventory::build_repository_file_inventory,
-    worker::{AdapterKind, WorkerSpec, resolve_safe_executable, sanitized_path},
+    worker::{
+        self, AdapterKind, WorkerSpec, repository::AdapterKind as RepositoryAdapter,
+        resolve_safe_executable, sanitized_path,
+    },
 };
 
 mod tool_fingerprint;
@@ -148,6 +151,87 @@ pub(crate) struct InventoryFingerprints {
     go_dependency_witness: GoDependencyWitness,
     symlink_proofs: Vec<SymlinkProof>,
     witness: Option<PreflightInventorySnapshot>,
+}
+
+impl ScanCachePreparation {
+    /// Python の入力は inventory.all に含まれる。全体のキーだけに実行環境を加え、
+    /// Rust / Go / Web の個別チェックポイントには影響させない。
+    pub(crate) async fn with_python(
+        self,
+        spec: Option<&WorkerSpec<RepositoryAdapter>>,
+        memo: &ToolFingerprintMemo,
+        root: &Path,
+        cancellation: &crate::CancellationToken,
+    ) -> Self {
+        let Some(spec) = spec else {
+            return self;
+        };
+        let Self::Ready(mut plan) = self else {
+            return self;
+        };
+        let Ok(fingerprint) = python_fingerprint(spec, memo, root, cancellation).await else {
+            return Self::Rejected(CacheRejection::new("python-fingerprint-unavailable"));
+        };
+        plan.syntax
+            .dimensions
+            .insert("python_worker".into(), fingerprint);
+        plan.syntax = CacheKey::new(CacheLayer::Syntax, plan.syntax.dimensions);
+        if let Some(mut semantic) = plan.semantic.take() {
+            semantic
+                .dimensions
+                .insert("syntax_key".into(), plan.syntax.key.clone());
+            plan.semantic = Some(CacheKey::new(CacheLayer::Semantic, semantic.dimensions));
+        }
+        Self::Ready(plan)
+    }
+}
+
+async fn python_fingerprint(
+    spec: &WorkerSpec<RepositoryAdapter>,
+    memo: &ToolFingerprintMemo,
+    root: &Path,
+    cancellation: &crate::CancellationToken,
+) -> Result<String, ()> {
+    worker::validate_worker_root_confinement(spec, root).map_err(|_| ())?;
+    let runtime = resolve_safe_executable("python3", root)
+        .map_err(|_| ())?
+        .canonicalize()
+        .map_err(|_| ())?;
+    let executable = memo.artifact_digest(&runtime)?;
+    let script = if spec.leading_args.iter().any(|arg| arg == "-c") {
+        None
+    } else {
+        Some(memo.artifact_digest(&spec.artifact_path)?)
+    };
+    let version = worker::probe_toolchain_version_with_cancellation(
+        "python3",
+        "--version",
+        root,
+        cancellation,
+    )
+    .await
+    .map_err(|_| ())?;
+    let handshake = worker::probe_worker_version_with_cancellation(spec, root, cancellation)
+        .await
+        .map_err(|_| ())?;
+    if !matches!(
+        crate::doctor::parse_worker_handshake(&handshake),
+        Some(("depgraph-python-worker", _, "1.0"))
+    ) || !memo.artifact_unchanged(&runtime, &executable)
+        || script
+            .as_ref()
+            .is_some_and(|observation| !memo.artifact_unchanged(&spec.artifact_path, observation))
+    {
+        return Err(());
+    }
+    let source: [u8; 32] = script.map_or_else(
+        || Sha256::digest(worker::PYTHON_SOURCE.as_bytes()).into(),
+        |s| s.digest,
+    );
+    Ok(digest_serialized(
+        "python-worker-v1",
+        &(source, handshake, executable.digest, version),
+    ))
 }
 
 #[cfg(test)]
@@ -1916,7 +2000,10 @@ fn is_manifest_lock_or_config(path: &str) -> bool {
             | "pnpm-lock.yaml"
             | "yarn.lock"
             | ".depgraph.toml"
-    ) || name.starts_with("tsconfig")
+            | "pyproject.toml"
+            | "setup.cfg"
+    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+        || name.starts_with("tsconfig")
         || name.starts_with("next.config.")
         || name.starts_with("astro.config.")
         || name.starts_with("vite.config.")
