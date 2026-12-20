@@ -46,6 +46,7 @@ pub mod profile_selection_web;
 pub mod query;
 mod release_compatibility;
 mod release_health;
+pub mod report;
 pub(crate) mod repository_inventory;
 pub mod runtime_trace;
 pub mod rust_build_observer;
@@ -410,6 +411,11 @@ pub use query::{
     resolve_selector, traversal_page_items, traversal_summary, traverse, traverse_bounded_filtered,
     traverse_filtered, unresolved, unresolved_summary, validate_interactive_query_bounds, why,
     why_filtered,
+};
+pub use report::{
+    PrImpact, render_changed_set_impact_html, render_health_findings_sarif, render_health_sarif,
+    render_impact_html, render_policy_html, render_policy_markdown, render_policy_sarif,
+    render_pr_impact_markdown,
 };
 pub use runtime_trace::{
     MatchedRuntimeTraceLocator, RUNTIME_COLLECTOR_CONTRACT_VERSION, RUNTIME_COLLECTOR_SCHEMA,
