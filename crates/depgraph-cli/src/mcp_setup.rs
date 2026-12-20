@@ -238,14 +238,19 @@ pub(crate) fn setup(
 ) -> Result<McpSetupOutput> {
     let binding = resolve_binding(request)?;
     let _lifecycle = acquire_repository_lifecycle_exclusion(&binding.config)?;
-    let mut layout = ArtifactLayout::for_current_host()?;
+    let roots = ManagedRoots::for_current_host()?;
+    let mut layout = roots.current_layout()?;
     let server_name = request.scope.server_name(binding.config.canonical_root())?;
+    let config_path = request
+        .host
+        .config_path(request.scope, binding.config.canonical_root())?;
     preflight_host_ownership(
         request.host,
         request.scope,
         &server_name,
         &binding.config,
-        &layout.cache_base,
+        &config_path,
+        &roots,
     )?;
     if refresh_snapshot || current_snapshot_if_valid(&binding.config)?.is_none() {
         preflight_safe_scan_runtime(binding.config.canonical_root())?;
@@ -283,16 +288,13 @@ pub(crate) fn setup(
     let generated = generate_with_verified_package(&agent_request, package)?;
     let configuration =
         lifecycle_configuration(request.host, &server_name, &generated.configuration)?;
-    let config_path = request
-        .host
-        .config_path(request.scope, verified_binding.canonical_root())?;
     let config_changed = install_host_configuration(
         request.host,
         request.scope,
         &server_name,
         &verified_binding,
         &config_path,
-        &layout.cache_base,
+        &roots,
         &configuration,
     )?;
 
@@ -313,23 +315,32 @@ pub(crate) fn setup(
 
 pub(crate) fn status(request: &McpWorkflowRequest) -> Result<McpStatusOutput> {
     let binding = resolve_binding(request)?;
-    let layout = ArtifactLayout::for_current_host()?;
+    let roots = ManagedRoots::for_current_host()?;
+    let layout = roots.current_layout()?;
+    let server_name = request.scope.server_name(binding.config.canonical_root())?;
+    let config_path = request
+        .host
+        .config_path(request.scope, binding.config.canonical_root())?;
+    diagnose_host_launch(
+        request,
+        &binding.config,
+        &config_path,
+        &server_name,
+        &roots,
+        &layout,
+    )?;
     layout.verify_existing_directories()?;
     let _lock = CacheLock::acquire(&layout.target_root)?;
     let curl = CurlClient::discover(binding.config.canonical_root())?;
     let release = fetch_release_metadata(&curl, &layout)?;
-    verify_cached_assets(&layout, &release)?;
+    verify_cached_assets(&layout, &release, request, &binding.config)?;
     verify_checksum_sidecars(&layout, &release)?;
     let agent_inputs = AgentInputPaths::new(&layout);
     let agent_request = agent_inputs.request(request.host, &binding, &release, &layout)?;
     let package = verify_package_for_executable(&agent_request, &layout.core_path())?;
     let generated = generate_with_verified_package(&agent_request, package)?;
-    let server_name = request.scope.server_name(&generated.canonical_root)?;
     let configuration =
         lifecycle_configuration(request.host, &server_name, &generated.configuration)?;
-    let config_path = request
-        .host
-        .config_path(request.scope, &generated.canonical_root)?;
     verify_host_configuration(
         request.host,
         request.scope,
@@ -371,16 +382,8 @@ fn uninstall_resolved(
     user_root: Option<&Path>,
 ) -> Result<McpUninstallOutput> {
     let _lifecycle = acquire_repository_lifecycle_exclusion(&binding.config)?;
-    let layout = ArtifactLayout::for_current_host()?;
+    let roots = ManagedRoots::for_current_host()?;
     let server_name = request.scope.server_name(binding.config.canonical_root())?;
-    preflight_host_ownership(
-        request.host,
-        request.scope,
-        &server_name,
-        &binding.config,
-        &layout.cache_base,
-    )?;
-    let _state_exclusion = acquire_repository_state_exclusion(&binding.config)?;
     let config_path = match request.scope {
         McpScope::Project => request
             .host
@@ -394,11 +397,20 @@ fn uninstall_resolved(
             path
         }
     };
+    preflight_host_ownership(
+        request.host,
+        request.scope,
+        &server_name,
+        &binding.config,
+        &config_path,
+        &roots,
+    )?;
+    let _state_exclusion = acquire_repository_state_exclusion(&binding.config)?;
     let state_retention = inspect_other_configurations_in_roots(
         request.host,
         request.scope,
         &binding.config,
-        &layout.cache_base,
+        &roots,
         user_root,
     );
     let config_changed = remove_host_configuration(
@@ -407,7 +419,7 @@ fn uninstall_resolved(
         &server_name,
         &binding.config,
         &config_path,
-        &layout.cache_base,
+        &roots,
     )?;
     if !binding.config.repository_root_seal().matches_live_root() {
         security_bail("repository root changed before repository state cleanup")?;
@@ -546,30 +558,47 @@ fn validated_git_directory(root: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
+struct ManagedRoots {
+    target: &'static str,
+    data: PathBuf,
+    legacy_cache: PathBuf,
+}
+
+impl ManagedRoots {
+    fn for_current_host() -> Result<Self> {
+        let dirs = ProjectDirs::from("com", "TamaT", "depgraph")
+            .context("MCP setup cannot determine the operating system data directories")?;
+        let target =
+            compiler_pack_host_target().context("MCP setup does not support this host target")?;
+        Ok(Self {
+            target,
+            data: dirs.data_local_dir().to_path_buf(),
+            legacy_cache: dirs.cache_dir().to_path_buf(),
+        })
+    }
+
+    fn current_layout(&self) -> Result<ArtifactLayout> {
+        ArtifactLayout::new(&self.data, env!("CARGO_PKG_VERSION"), self.target)
+    }
+}
+
 #[derive(Clone)]
 struct ArtifactLayout {
     version: String,
     target: String,
     tag: String,
     extension: &'static str,
-    cache_base: PathBuf,
+    base: PathBuf,
     target_root: PathBuf,
     package_name: String,
     compiler_name: String,
 }
 
 impl ArtifactLayout {
-    fn for_current_host() -> Result<Self> {
-        let project_dirs = ProjectDirs::from("com", "TamaT", "depgraph")
-            .context("MCP setup cannot determine the operating system cache directory")?;
-        Self::new(
-            project_dirs.cache_dir(),
-            env!("CARGO_PKG_VERSION"),
-            compiler_pack_host_target().context("MCP setup does not support this host target")?,
-        )
-    }
-
-    fn new(cache_base: &Path, version: &str, target: &str) -> Result<Self> {
+    fn new(base: &Path, version: &str, target: &str) -> Result<Self> {
+        if !base.is_absolute() || base.components().any(|part| part == Component::ParentDir) {
+            return security_bail("the MCP artifact root must be absolute and free of traversal");
+        }
         if !safe_identity(version) || !safe_identity(target) {
             security_bail("release version or target is unsafe for a cache identity")?;
         }
@@ -578,8 +607,8 @@ impl ArtifactLayout {
         } else {
             "tar.gz"
         };
-        let cache_base = cache_base.to_path_buf();
-        let target_root = cache_base
+        let base = base.to_path_buf();
+        let target_root = base
             .join("mcp")
             .join("artifacts")
             .join(version)
@@ -589,7 +618,7 @@ impl ArtifactLayout {
             target: target.to_owned(),
             tag: format!("v{version}"),
             extension,
-            cache_base,
+            base,
             target_root,
             package_name: format!("depgraph-{version}-{target}"),
             compiler_name: format!("depgraph-compiler-pack-{version}-{target}"),
@@ -649,6 +678,12 @@ impl ArtifactLayout {
             .join(executable_name("depgraph"))
     }
 
+    fn mcp_path(&self) -> PathBuf {
+        self.runtime_root()
+            .join("bin")
+            .join(executable_name("depgraph-mcp"))
+    }
+
     fn release_manifest(&self) -> PathBuf {
         self.runtime_root().join("release-manifest.json")
     }
@@ -666,11 +701,13 @@ impl ArtifactLayout {
     }
 
     fn prepare_directories(&mut self) -> Result<()> {
-        fs::create_dir_all(&self.cache_base).context("MCP setup cannot create its cache root")?;
-        let mut current = self
-            .cache_base
+        fs::create_dir_all(&self.base).context("MCP setup cannot create its artifact root")?;
+        require_real_directory(&self.base, "artifact root")?;
+        self.base = self
+            .base
             .canonicalize()
-            .context("MCP setup cannot canonicalize its cache root")?;
+            .context("MCP setup cannot canonicalize its artifact root")?;
+        let mut current = self.base.clone();
         for component in ["mcp", "artifacts", &self.version, &self.target] {
             current = ensure_real_child_directory(&current, component)?;
         }
@@ -679,6 +716,33 @@ impl ArtifactLayout {
             ensure_real_child_directory(&self.target_root, component)?;
         }
         Ok(())
+    }
+
+    fn launch_file_present(&self, path: &Path) -> Result<bool> {
+        let mut current = self.base.clone();
+        let components = path.strip_prefix(&self.base)?.components();
+        for step in std::iter::once(None).chain(components.map(Some)) {
+            if let Some(component) = step {
+                current.push(component);
+            }
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("cannot inspect {}", current.display()));
+                }
+            };
+            if metadata.file_type().is_symlink()
+                || (current != path && !metadata.is_dir())
+                || (current == path && !metadata.is_file())
+            {
+                return security_bail(
+                    "a managed MCP launch path contains a link or unexpected file type",
+                );
+            }
+        }
+        Ok(true)
     }
 
     fn verify_existing_directories(&self) -> Result<()> {
@@ -697,7 +761,7 @@ impl ArtifactLayout {
 }
 
 fn safe_identity(value: &str) -> bool {
-    !value.is_empty()
+    !matches!(value, "" | "." | "..")
         && value.len() <= 128
         && value
             .bytes()
@@ -1313,13 +1377,19 @@ fn prepare_release_assets(
     Ok((reused, downloaded))
 }
 
-fn verify_cached_assets(layout: &ArtifactLayout, release: &ReleaseMetadata) -> Result<()> {
+fn verify_cached_assets(
+    layout: &ArtifactLayout,
+    release: &ReleaseMetadata,
+    request: &McpWorkflowRequest,
+    binding: &DepgraphServiceConfig,
+) -> Result<()> {
     for name in layout.expected_asset_names() {
         let asset = release.asset(&name)?;
         if !verified_cached_asset(&layout.asset_path(&name), asset)? {
             bail!(
-                "MCP setup asset {} is missing or does not match the official release; rerun `depgraph mcp update --host codex`",
-                asset.name
+                "MCP setup asset {} is missing or does not match the official release; rerun `{}`",
+                asset.name,
+                repair_command(request, binding)
             );
         }
     }
@@ -1997,7 +2067,7 @@ fn install_host_configuration(
     server_name: &str,
     binding: &DepgraphServiceConfig,
     config_path: &Path,
-    managed_cache_base: &Path,
+    roots: &ManagedRoots,
     generated: &str,
 ) -> Result<bool> {
     let _configuration_lock = HostConfigurationLock::acquire(host, scope, config_path)?;
@@ -2008,7 +2078,7 @@ fn install_host_configuration(
             server_name,
             binding,
             config_path,
-            managed_cache_base,
+            roots,
             generated,
         )
     } else {
@@ -2018,7 +2088,7 @@ fn install_host_configuration(
             server_name,
             binding,
             config_path,
-            managed_cache_base,
+            roots,
             generated,
         )
     }
@@ -2030,7 +2100,7 @@ fn install_toml_configuration(
     server_name: &str,
     binding: &DepgraphServiceConfig,
     config_path: &Path,
-    managed_cache_base: &Path,
+    roots: &ManagedRoots,
     generated: &str,
 ) -> Result<bool> {
     let generated_value = parse_toml(generated, "generated MCP configuration")?;
@@ -2045,18 +2115,16 @@ fn install_toml_configuration(
         if current == &desired_value {
             return Ok(false);
         }
-        if !toml_entry_matches_binding(
+        inspect_owned_launch(
             host,
-            current,
-            binding.canonical_root(),
-            binding.store_path(),
-            managed_cache_base,
-        ) {
-            return security_bail(&format!(
-                "the existing {} depgraph entry is not owned by this scoped MCP setup",
-                host.display_name()
-            ));
-        }
+            toml_entry_layout(
+                host,
+                current,
+                binding.canonical_root(),
+                binding.store_path(),
+                roots,
+            ),
+        )?;
     }
     let mut document = match &existing_bytes {
         Some(bytes) => parse_edit_toml_bytes(bytes, "existing project MCP configuration")?,
@@ -2081,7 +2149,7 @@ fn install_json_configuration(
     server_name: &str,
     binding: &DepgraphServiceConfig,
     config_path: &Path,
-    managed_cache_base: &Path,
+    roots: &ManagedRoots,
     generated: &str,
 ) -> Result<bool> {
     let generated_value = parse_json(generated, "generated MCP configuration")?;
@@ -2095,17 +2163,15 @@ fn install_json_configuration(
         if current == &desired_value {
             return Ok(false);
         }
-        if !json_entry_matches_binding(
-            current,
-            binding.canonical_root(),
-            binding.store_path(),
-            managed_cache_base,
-        ) {
-            return security_bail(&format!(
-                "the existing {} depgraph entry is not owned by this scoped MCP setup",
-                host.display_name()
-            ));
-        }
+        inspect_owned_launch(
+            host,
+            json_entry_layout(
+                current,
+                binding.canonical_root(),
+                binding.store_path(),
+                roots,
+            ),
+        )?;
     }
     set_json_server_entry(&mut existing, server_name, desired_value)?;
     let mut rendered = serde_json::to_vec_pretty(&existing)
@@ -2165,44 +2231,23 @@ fn remove_host_configuration(
     server_name: &str,
     binding: &DepgraphServiceConfig,
     config_path: &Path,
-    managed_cache_base: &Path,
+    roots: &ManagedRoots,
 ) -> Result<bool> {
     let _configuration_lock = HostConfigurationLock::acquire(host, scope, config_path)?;
     if host.is_json() {
-        remove_json_configuration(
-            host,
-            scope,
-            server_name,
-            binding,
-            config_path,
-            binding.canonical_root(),
-            binding.store_path(),
-            managed_cache_base,
-        )
+        remove_json_configuration(host, scope, server_name, binding, config_path, roots)
     } else {
-        remove_toml_configuration(
-            host,
-            scope,
-            server_name,
-            binding,
-            config_path,
-            binding.canonical_root(),
-            binding.store_path(),
-            managed_cache_base,
-        )
+        remove_toml_configuration(host, scope, server_name, binding, config_path, roots)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn remove_toml_configuration(
     host: McpHost,
     scope: McpScope,
     server_name: &str,
     binding: &DepgraphServiceConfig,
     config_path: &Path,
-    expected_root: &Path,
-    expected_store: &Path,
-    managed_cache_base: &Path,
+    roots: &ManagedRoots,
 ) -> Result<bool> {
     let Some(bytes) = read_optional_bounded_config(host, scope, config_path)? else {
         return Ok(false);
@@ -2211,18 +2256,16 @@ fn remove_toml_configuration(
     let Some(entry) = checked_server_entry(&existing, server_name)? else {
         return Ok(false);
     };
-    if !toml_entry_matches_binding(
+    inspect_owned_launch(
         host,
-        entry,
-        expected_root,
-        expected_store,
-        managed_cache_base,
-    ) {
-        return security_bail(&format!(
-            "the existing {} depgraph entry is not owned by this scoped MCP setup",
-            host.display_name()
-        ));
-    }
+        toml_entry_layout(
+            host,
+            entry,
+            binding.canonical_root(),
+            binding.store_path(),
+            roots,
+        ),
+    )?;
     let mut document = parse_edit_toml_bytes(&bytes, "existing project MCP configuration")?;
     remove_editable_server_entry(&mut document, server_name)?;
     let rendered = document.to_string();
@@ -2233,16 +2276,13 @@ fn remove_toml_configuration(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn remove_json_configuration(
     host: McpHost,
     scope: McpScope,
     server_name: &str,
     binding: &DepgraphServiceConfig,
     config_path: &Path,
-    expected_root: &Path,
-    expected_store: &Path,
-    managed_cache_base: &Path,
+    roots: &ManagedRoots,
 ) -> Result<bool> {
     let Some(bytes) = read_optional_bounded_config(host, scope, config_path)? else {
         return Ok(false);
@@ -2251,12 +2291,10 @@ fn remove_json_configuration(
     let Some(entry) = checked_json_server_entry(&existing, server_name)? else {
         return Ok(false);
     };
-    if !json_entry_matches_binding(entry, expected_root, expected_store, managed_cache_base) {
-        return security_bail(&format!(
-            "the existing {} depgraph entry is not owned by this scoped MCP setup",
-            host.display_name()
-        ));
-    }
+    inspect_owned_launch(
+        host,
+        json_entry_layout(entry, binding.canonical_root(), binding.store_path(), roots),
+    )?;
     remove_json_server_entry(&mut existing, server_name)?;
     let mut rendered = serde_json::to_vec_pretty(&existing)
         .context("project MCP configuration rendering failed")?;
@@ -2363,44 +2401,126 @@ fn checked_json_server_entry<'a>(
     Ok(servers.get(server_name))
 }
 
+struct OwnedLaunch {
+    layout: ArtifactLayout,
+    binary_present: bool,
+    requirement_present: bool,
+}
+
+// 所有権は生成した設定全体で判定する。欠損は修復できるが、リンクはたどらない。
+fn inspect_owned_launch(host: McpHost, layout: Option<ArtifactLayout>) -> Result<OwnedLaunch> {
+    let Some(layout) = layout else {
+        return security_bail(&format!(
+            "the existing {} depgraph entry is not owned by this scoped MCP setup",
+            host.display_name()
+        ));
+    };
+    Ok(OwnedLaunch {
+        binary_present: layout.launch_file_present(&layout.mcp_path())?,
+        requirement_present: layout.launch_file_present(&layout.requirement_path())?,
+        layout,
+    })
+}
+
 fn preflight_host_ownership(
     host: McpHost,
     scope: McpScope,
     server_name: &str,
     binding: &DepgraphServiceConfig,
-    managed_cache_base: &Path,
-) -> Result<()> {
-    let path = host.config_path(scope, binding.canonical_root())?;
-    let Some(bytes) = read_optional_bounded_config(host, scope, &path)? else {
-        return Ok(());
+    path: &Path,
+    roots: &ManagedRoots,
+) -> Result<Option<OwnedLaunch>> {
+    let Some(bytes) = read_optional_bounded_config(host, scope, path)? else {
+        return Ok(None);
     };
-    let owned = if host.is_json() {
-        let existing = parse_json_bytes(&bytes, "existing project MCP configuration")?;
-        checked_json_server_entry(&existing, server_name)?.is_none_or(|entry| {
-            json_entry_matches_binding(
-                entry,
-                binding.canonical_root(),
-                binding.store_path(),
-                managed_cache_base,
-            )
-        })
+    let layout = if host.is_json() {
+        let existing = parse_json_bytes(&bytes, "existing MCP configuration")?;
+        let Some(entry) = checked_json_server_entry(&existing, server_name)? else {
+            return Ok(None);
+        };
+        json_entry_layout(entry, binding.canonical_root(), binding.store_path(), roots)
     } else {
-        let existing = parse_toml_bytes(&bytes, "existing project MCP configuration")?;
-        checked_server_entry(&existing, server_name)?.is_none_or(|entry| {
-            toml_entry_matches_binding(
-                host,
-                entry,
-                binding.canonical_root(),
-                binding.store_path(),
-                managed_cache_base,
-            )
-        })
+        let existing = parse_toml_bytes(&bytes, "existing MCP configuration")?;
+        let Some(entry) = checked_server_entry(&existing, server_name)? else {
+            return Ok(None);
+        };
+        toml_entry_layout(
+            host,
+            entry,
+            binding.canonical_root(),
+            binding.store_path(),
+            roots,
+        )
     };
-    if !owned {
-        return security_bail(&format!(
-            "the existing {} depgraph entry is not owned by this scoped MCP setup",
-            host.display_name()
+    inspect_owned_launch(host, layout).map(Some)
+}
+
+fn repair_command(request: &McpWorkflowRequest, binding: &DepgraphServiceConfig) -> String {
+    let quote = |path: &Path| quoted_path_for(&path.to_string_lossy(), ShellQuoting::current());
+    let store = request
+        .explicit_store
+        .as_deref()
+        .map(|path| format!(" --store {}", quote(path)))
+        .unwrap_or_default();
+    format!(
+        "depgraph{store} mcp update --host {} --scope {} --root {}",
+        request.host.as_str(),
+        request.scope.as_str(),
+        quote(binding.canonical_root())
+    )
+}
+
+fn diagnose_host_launch(
+    request: &McpWorkflowRequest,
+    binding: &DepgraphServiceConfig,
+    config_path: &Path,
+    server_name: &str,
+    roots: &ManagedRoots,
+    current: &ArtifactLayout,
+) -> Result<()> {
+    let Some(launch) = preflight_host_ownership(
+        request.host,
+        request.scope,
+        server_name,
+        binding,
+        config_path,
+        roots,
+    )?
+    else {
+        bail!(
+            "MCP server {server_name} is not installed in {}; run `{}`",
+            config_path.display(),
+            repair_command(request, binding)
+        );
+    };
+    let installed = launch.layout;
+    let command = installed.mcp_path();
+    let requirement = installed.requirement_path();
+    let mut problems = Vec::new();
+    if installed.version != current.version {
+        problems.push(format!("stale managed version (CLI {})", current.version));
+    }
+    if !matches_base(&installed.base, &roots.data) {
+        problems.push("legacy cache location".to_owned());
+    }
+    if !launch.binary_present {
+        problems.push("missing depgraph-mcp binary".to_owned());
+    }
+    if !launch.requirement_present {
+        problems.push(format!(
+            "missing --compiler-pack-requirement {}",
+            requirement.display()
         ));
+    }
+    if !problems.is_empty() {
+        bail!(
+            "MCP server {server_name} in {} (version {})\ncommand: {}\n{}\nRepair with `{}`",
+            config_path.display(),
+            installed.version,
+            command.display(),
+            problems.join("\n"),
+            repair_command(request, binding)
+        );
     }
     Ok(())
 }
@@ -2409,7 +2529,7 @@ fn inspect_other_configurations_in_roots(
     removed_host: McpHost,
     removed_scope: McpScope,
     binding: &DepgraphServiceConfig,
-    managed_cache_base: &Path,
+    roots: &ManagedRoots,
     user_root: Option<&Path>,
 ) -> StateRetention {
     let root = binding.canonical_root();
@@ -2453,7 +2573,7 @@ fn inspect_other_configurations_in_roots(
                         &server_name,
                         root,
                         binding.store_path(),
-                        managed_cache_base,
+                        roots,
                     ),
                     None => Ok(false),
                 });
@@ -2485,20 +2605,22 @@ fn configuration_contains_current_owned_binding(
     server_name: &str,
     root: &Path,
     store: &Path,
-    managed_cache_base: &Path,
+    roots: &ManagedRoots,
 ) -> Result<bool> {
     if host.is_json() {
         let existing = parse_json_bytes(bytes, "existing MCP configuration")?;
         return Ok(
             checked_json_server_entry(&existing, server_name)?.is_some_and(|entry| {
-                json_entry_matches_current_binding(entry, root, store, managed_cache_base)
+                json_entry_layout(entry, root, store, roots)
+                    .is_some_and(|layout| layout.version == env!("CARGO_PKG_VERSION"))
             }),
         );
     }
     let existing = parse_toml_bytes(bytes, "existing MCP configuration")?;
     Ok(
         checked_server_entry(&existing, server_name)?.is_some_and(|entry| {
-            toml_entry_matches_current_binding(host, entry, root, store, managed_cache_base)
+            toml_entry_layout(host, entry, root, store, roots)
+                .is_some_and(|layout| layout.version == env!("CARGO_PKG_VERSION"))
         }),
     )
 }
@@ -2554,44 +2676,14 @@ fn remove_json_server_entry(value: &mut JsonValue, server_name: &str) -> Result<
     Ok(())
 }
 
-fn toml_entry_matches_binding(
+fn toml_entry_layout(
     host: McpHost,
     entry: &toml::Value,
     root: &Path,
     store: &Path,
-    managed_cache_base: &Path,
-) -> bool {
-    toml_entry_matches_binding_version(host, entry, root, store, managed_cache_base, None)
-}
-
-fn toml_entry_matches_current_binding(
-    host: McpHost,
-    entry: &toml::Value,
-    root: &Path,
-    store: &Path,
-    managed_cache_base: &Path,
-) -> bool {
-    toml_entry_matches_binding_version(
-        host,
-        entry,
-        root,
-        store,
-        managed_cache_base,
-        Some(env!("CARGO_PKG_VERSION")),
-    )
-}
-
-fn toml_entry_matches_binding_version(
-    host: McpHost,
-    entry: &toml::Value,
-    root: &Path,
-    store: &Path,
-    managed_cache_base: &Path,
-    required_version: Option<&str>,
-) -> bool {
-    let Some(table) = entry.as_table() else {
-        return false;
-    };
+    roots: &ManagedRoots,
+) -> Option<ArtifactLayout> {
+    let table = entry.as_table()?;
     const CODEX_KEYS: [&str; 5] = [
         "command",
         "args",
@@ -2619,190 +2711,110 @@ fn toml_entry_matches_binding_version(
         McpHost::Claude | McpHost::Cursor | McpHost::Antigravity => false,
     };
     if !policy_matches {
-        return false;
+        return None;
     }
-    let Some(command) = table.get("command").and_then(toml::Value::as_str) else {
-        return false;
-    };
-    let Some(arguments) = table.get("args").and_then(toml::Value::as_array) else {
-        return false;
-    };
-    let Some(arguments) = arguments
+    let command = table.get("command")?.as_str()?;
+    let arguments = table
+        .get("args")?
+        .as_array()?
         .iter()
         .map(toml::Value::as_str)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    launch_tuple_matches_binding(
-        command,
-        &arguments,
-        root,
-        store,
-        managed_cache_base,
-        required_version,
-    )
+        .collect::<Option<Vec<_>>>()?;
+    managed_launch_layout(command, &arguments, root, store, roots)
 }
 
-fn json_entry_matches_binding(
+fn json_entry_layout(
     entry: &JsonValue,
     root: &Path,
     store: &Path,
-    managed_cache_base: &Path,
-) -> bool {
-    json_entry_matches_binding_version(entry, root, store, managed_cache_base, None)
-}
-
-fn json_entry_matches_current_binding(
-    entry: &JsonValue,
-    root: &Path,
-    store: &Path,
-    managed_cache_base: &Path,
-) -> bool {
-    json_entry_matches_binding_version(
-        entry,
-        root,
-        store,
-        managed_cache_base,
-        Some(env!("CARGO_PKG_VERSION")),
-    )
-}
-
-fn json_entry_matches_binding_version(
-    entry: &JsonValue,
-    root: &Path,
-    store: &Path,
-    managed_cache_base: &Path,
-    required_version: Option<&str>,
-) -> bool {
-    let Some(object) = entry.as_object() else {
-        return false;
-    };
+    roots: &ManagedRoots,
+) -> Option<ArtifactLayout> {
+    let object = entry.as_object()?;
     const GENERATED_KEYS: [&str; 2] = ["command", "args"];
     if object.len() != GENERATED_KEYS.len()
         || !GENERATED_KEYS.iter().all(|key| object.contains_key(*key))
     {
-        return false;
+        return None;
     }
-    let Some(command) = object.get("command").and_then(JsonValue::as_str) else {
-        return false;
-    };
-    let Some(arguments) = object.get("args").and_then(JsonValue::as_array) else {
-        return false;
-    };
-    let Some(arguments) = arguments
+    let command = object.get("command")?.as_str()?;
+    let arguments = object
+        .get("args")?
+        .as_array()?
         .iter()
         .map(JsonValue::as_str)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    launch_tuple_matches_binding(
-        command,
-        &arguments,
-        root,
-        store,
-        managed_cache_base,
-        required_version,
-    )
+        .collect::<Option<Vec<_>>>()?;
+    managed_launch_layout(command, &arguments, root, store, roots)
 }
 
-fn launch_tuple_matches_binding(
+fn managed_launch_layout(
     command: &str,
     arguments: &[&str],
     root: &Path,
     store: &Path,
-    managed_cache_base: &Path,
-    required_version: Option<&str>,
-) -> bool {
-    if arguments.len() != 10 {
-        return false;
-    }
-    let (Some(root), Some(store)) = (root.to_str(), store.to_str()) else {
-        return false;
-    };
-    let requirement = arguments[7];
-    let expected_arguments =
-        agent_host_launch_arguments(AgentHostCapabilityProfile::Read, root, store, requirement);
-    arguments
+    roots: &ManagedRoots,
+) -> Option<ArtifactLayout> {
+    let requirement = *arguments.get(7)?;
+    let expected = agent_host_launch_arguments(
+        AgentHostCapabilityProfile::Read,
+        root.to_str()?,
+        store.to_str()?,
+        requirement,
+    );
+    if !arguments
         .iter()
         .copied()
-        .eq(expected_arguments.iter().map(String::as_str))
-        && managed_launch_paths_match(
-            Path::new(command),
-            Path::new(requirement),
-            managed_cache_base,
-            required_version,
-        )
-}
-
-fn managed_launch_paths_match(
-    command: &Path,
-    requirement: &Path,
-    managed_cache_base: &Path,
-    required_version: Option<&str>,
-) -> bool {
-    managed_launch_paths_match_under(command, requirement, managed_cache_base, required_version)
-        || managed_cache_base
-            .canonicalize()
-            .ok()
-            .is_some_and(|canonical| {
-                canonical != managed_cache_base
-                    && managed_launch_paths_match_under(
-                        command,
-                        requirement,
-                        &canonical,
-                        required_version,
-                    )
-            })
-}
-
-fn managed_launch_paths_match_under(
-    command: &Path,
-    requirement: &Path,
-    managed_cache_base: &Path,
-    required_version: Option<&str>,
-) -> bool {
-    if !command.is_absolute() || !requirement.is_absolute() || !managed_cache_base.is_absolute() {
-        return false;
-    }
-    let Ok(relative) = command.strip_prefix(managed_cache_base) else {
-        return false;
-    };
-    let mut components = relative.components();
-    let (
-        Some(Component::Normal(mcp)),
-        Some(Component::Normal(artifacts)),
-        Some(Component::Normal(version)),
-        Some(Component::Normal(target)),
-    ) = (
-        components.next(),
-        components.next(),
-        components.next(),
-        components.next(),
-    )
-    else {
-        return false;
-    };
-    let (Some(version), Some(target)) = (version.to_str(), target.to_str()) else {
-        return false;
-    };
-    if mcp != OsStr::new("mcp")
-        || artifacts != OsStr::new("artifacts")
-        || required_version.is_some_and(|required| version != required)
-        || compiler_pack_host_target() != Some(target)
+        .eq(expected.iter().map(String::as_str))
     {
-        return false;
+        return None;
     }
-    let Ok(layout) = ArtifactLayout::new(managed_cache_base, version, target) else {
-        return false;
+    let command = Path::new(command);
+    let requirement = Path::new(requirement);
+    // 両方のパスを同じ管理ルート、バージョン、ホストから再構成する。
+    [&roots.data, &roots.legacy_cache]
+        .into_iter()
+        .find_map(|base| {
+            managed_layout_under(command, requirement, base, roots.target).or_else(|| {
+                let canonical = canonical_managed_base(base)?;
+                managed_layout_under(command, requirement, &canonical, roots.target)
+            })
+        })
+}
+
+// 展開時に正規化したパスは、キャッシュ自体が消えた後も照合できるようにする。
+fn canonical_managed_base(base: &Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(base).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return None;
+    }
+    for ancestor in base.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(path) => return Some(path.join(base.strip_prefix(ancestor).ok()?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn matches_base(installed: &Path, base: &Path) -> bool {
+    installed == base || canonical_managed_base(base).as_deref() == Some(installed)
+}
+
+fn managed_layout_under(
+    command: &Path,
+    requirement: &Path,
+    base: &Path,
+    target: &str,
+) -> Option<ArtifactLayout> {
+    let relative = command
+        .strip_prefix(base.join("mcp").join("artifacts"))
+        .ok()?;
+    let Component::Normal(version) = relative.components().next()? else {
+        return None;
     };
-    command
-        == layout
-            .runtime_root()
-            .join("bin")
-            .join(executable_name("depgraph-mcp"))
-        && requirement == layout.requirement_path()
+    let layout = ArtifactLayout::new(base, version.to_str()?, target).ok()?;
+    (command.as_os_str() == layout.mcp_path().as_os_str()
+        && requirement.as_os_str() == layout.requirement_path().as_os_str())
+    .then_some(layout)
 }
 
 fn ensure_config_directory(
@@ -3048,6 +3060,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_roots(base: &Path) -> ManagedRoots {
+        ManagedRoots {
+            target: compiler_pack_host_target().unwrap(),
+            data: base.to_path_buf(),
+            legacy_cache: base.join("legacy"),
+        }
+    }
+
     fn git_repository() -> tempfile::TempDir {
         let repository = tempfile::tempdir().unwrap();
         fs::create_dir(repository.path().join(".git")).unwrap();
@@ -3069,14 +3089,11 @@ mod tests {
         .unwrap()
     }
 
-    fn codex_entry(cache_base: &Path, root: &Path, store: &Path) -> String {
+    fn codex_entry(base: &Path, root: &Path, store: &Path) -> String {
         let binding = read_binding(root, store);
         let target = compiler_pack_host_target().unwrap();
-        let layout = ArtifactLayout::new(cache_base, env!("CARGO_PKG_VERSION"), target).unwrap();
-        let command = layout
-            .runtime_root()
-            .join("bin")
-            .join(executable_name("depgraph-mcp"));
+        let layout = ArtifactLayout::new(base, env!("CARGO_PKG_VERSION"), target).unwrap();
+        let command = layout.mcp_path();
         depgraph_agent_contract::render_agent_host_configuration(
             AgentHostFormat::Codex,
             AgentHostCapabilityProfile::Read,
@@ -3091,35 +3108,25 @@ mod tests {
     fn host_entry(
         host: McpHost,
         scope: McpScope,
-        cache_base: &Path,
+        base: &Path,
         root: &Path,
         store: &Path,
     ) -> (String, String) {
-        host_entry_for_version(
-            host,
-            scope,
-            cache_base,
-            env!("CARGO_PKG_VERSION"),
-            root,
-            store,
-        )
+        host_entry_for_version(host, scope, base, env!("CARGO_PKG_VERSION"), root, store)
     }
 
     fn host_entry_for_version(
         host: McpHost,
         scope: McpScope,
-        cache_base: &Path,
+        base: &Path,
         version: &str,
         root: &Path,
         store: &Path,
     ) -> (String, String) {
         let binding = read_binding(root, store);
         let target = compiler_pack_host_target().unwrap();
-        let layout = ArtifactLayout::new(cache_base, version, target).unwrap();
-        let command = layout
-            .runtime_root()
-            .join("bin")
-            .join(executable_name("depgraph-mcp"));
+        let layout = ArtifactLayout::new(base, version, target).unwrap();
+        let command = layout.mcp_path();
         let generated = depgraph_agent_contract::render_agent_host_configuration(
             host.agent_format(),
             AgentHostCapabilityProfile::Read,
@@ -3132,6 +3139,246 @@ mod tests {
         let server_name = scope.server_name(binding.canonical_root()).unwrap();
         let configuration = lifecycle_configuration(host, &server_name, &generated).unwrap();
         (server_name, configuration)
+    }
+
+    #[test]
+    fn new_installations_use_local_data_and_recognize_the_legacy_cache() {
+        let dirs = ProjectDirs::from("com", "TamaT", "depgraph").unwrap();
+        let roots = ManagedRoots::for_current_host().unwrap();
+        let layout = roots.current_layout().unwrap();
+        assert_eq!(layout.base, dirs.data_local_dir());
+        assert_eq!(roots.legacy_cache, dirs.cache_dir());
+        assert!(layout.mcp_path().starts_with(dirs.data_local_dir()));
+        assert!(layout.requirement_path().starts_with(dirs.data_local_dir()));
+    }
+
+    #[test]
+    fn missing_legacy_launch_is_diagnosed_repaired_and_removable_for_every_scope() {
+        for scope in McpScope::ALL {
+            for host in McpHost::ALL {
+                let repo = git_repository();
+                let home = tempfile::tempdir().unwrap();
+                let roots = test_roots(&home.path().join("data"));
+                let current = roots.current_layout().unwrap();
+                let legacy =
+                    ArtifactLayout::new(&roots.legacy_cache, "0.7.2", &current.target).unwrap();
+                let request = McpWorkflowRequest {
+                    host,
+                    scope,
+                    requested_root: repo.path().to_path_buf(),
+                    explicit_store: Some(home.path().join("custom store.db")),
+                };
+                let binding = resolve_binding(&request).unwrap().config;
+                let root = binding.canonical_root();
+                let store = binding.store_path();
+                let mut path = match scope {
+                    McpScope::Project => root,
+                    McpScope::User => home.path(),
+                }
+                .to_path_buf();
+                for part in host.relative_config_components(scope) {
+                    path.push(part);
+                }
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let (name, old) =
+                    host_entry_for_version(host, scope, &legacy.base, &legacy.version, root, store);
+                fs::write(&path, &old).unwrap();
+                let diagnose =
+                    || diagnose_host_launch(&request, &binding, &path, &name, &roots, &current);
+                let message = diagnose().unwrap_err().to_string();
+                for part in [
+                    path.to_str().unwrap(),
+                    &name,
+                    "stale managed version",
+                    "0.7.2",
+                    &current.version,
+                    "legacy cache location",
+                    "missing depgraph-mcp binary",
+                    legacy.mcp_path().to_str().unwrap(),
+                    "depgraph --store ",
+                    "custom store.db",
+                    &format!(
+                        "mcp update --host {} --scope {} --root",
+                        host.as_str(),
+                        scope.as_str()
+                    ),
+                    root.to_str().unwrap(),
+                ] {
+                    assert!(message.contains(part), "missing {part} in {message}");
+                }
+                assert_eq!(fs::read_to_string(&path).unwrap(), old);
+                assert!(!roots.data.exists());
+
+                let (_, desired) = host_entry(host, scope, &roots.data, root, store);
+                let install = || {
+                    install_host_configuration(
+                        host, scope, &name, &binding, &path, &roots, &desired,
+                    )
+                };
+                assert!(install().unwrap());
+                verify_host_configuration(host, scope, &name, &path, &desired).unwrap();
+                assert!(!install().unwrap());
+                let message = diagnose().unwrap_err().to_string();
+                assert!(message.contains("missing depgraph-mcp binary"));
+                assert!(!message.contains("stale managed version"));
+                assert!(!message.contains("legacy cache location"));
+
+                fs::create_dir_all(current.mcp_path().parent().unwrap()).unwrap();
+                fs::write(current.mcp_path(), b"fixture").unwrap();
+                let message = diagnose().unwrap_err().to_string();
+                assert!(message.contains("missing --compiler-pack-requirement"));
+                assert!(message.contains(current.requirement_path().to_str().unwrap()));
+                assert!(!message.contains("missing depgraph-mcp binary"));
+                fs::create_dir_all(current.compiler_parent()).unwrap();
+                fs::write(current.requirement_path(), b"fixture").unwrap();
+                diagnose().unwrap();
+
+                fs::write(&path, old).unwrap();
+                assert!(
+                    remove_host_configuration(host, scope, &name, &binding, &path, &roots).unwrap()
+                );
+                assert!(
+                    preflight_host_ownership(host, scope, &name, &binding, &path, &roots)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(!roots.legacy_cache.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn existing_old_binary_and_current_legacy_location_are_distinct_from_missing_files() {
+        let repo = git_repository();
+        let state = tempfile::tempdir().unwrap();
+        let roots = test_roots(state.path());
+        let current = roots.current_layout().unwrap();
+        let request = McpWorkflowRequest {
+            host: McpHost::Claude,
+            scope: McpScope::Project,
+            requested_root: repo.path().to_owned(),
+            explicit_store: None,
+        };
+        let binding = resolve_binding(&request).unwrap().config;
+        let path = binding.canonical_root().join(".mcp.json");
+        for (base, version, reason, retained) in [
+            (&roots.data, "0.7.2", "stale managed version", false),
+            (
+                &roots.legacy_cache,
+                current.version.as_str(),
+                "legacy cache location",
+                true,
+            ),
+        ] {
+            let layout = ArtifactLayout::new(base, version, &current.target).unwrap();
+            let (name, config) = host_entry_for_version(
+                request.host,
+                request.scope,
+                base,
+                version,
+                binding.canonical_root(),
+                binding.store_path(),
+            );
+            fs::write(&path, &config).unwrap();
+            for file in [layout.mcp_path(), layout.requirement_path()] {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"fixture").unwrap();
+            }
+            let message = diagnose_host_launch(&request, &binding, &path, &name, &roots, &current)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(reason), "{message}");
+            assert!(!message.contains("missing"), "{message}");
+            assert!(message.contains("depgraph mcp update --host claude --scope project --root"));
+            assert_eq!(
+                configuration_contains_current_owned_binding(
+                    request.host,
+                    config.as_bytes(),
+                    &name,
+                    binding.canonical_root(),
+                    binding.store_path(),
+                    &roots
+                )
+                .unwrap(),
+                retained
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_ownership_rejects_foreign_commands_traversal_and_mixed_roots() {
+        let repo = git_repository();
+        let state = tempfile::tempdir().unwrap();
+        let roots = test_roots(&state.path().join("data"));
+        let host = McpHost::Claude;
+        let scope = McpScope::Project;
+        let binding = read_binding(repo.path(), &state.path().join("graph.db"));
+        let root = binding.canonical_root();
+        let store = binding.store_path();
+        let path = host.config_path(scope, root).unwrap();
+        let (name, desired) = host_entry(host, scope, &roots.data, root, store);
+        let (_, old) =
+            host_entry_for_version(host, scope, &roots.legacy_cache, "0.7.2", root, store);
+        let legacy = parse_json(&old, "fixture").unwrap();
+        let mut foreign = legacy.clone();
+        foreign["mcpServers"][&name]["command"] = json!("other-mcp");
+        let mut traversal = legacy.clone();
+        traversal["mcpServers"][&name]["command"] = json!(
+            roots
+                .legacy_cache
+                .join("mcp/artifacts/../other/depgraph-mcp")
+        );
+        let mut mixed = legacy;
+        let data = ArtifactLayout::new(&roots.data, "0.7.2", compiler_pack_host_target().unwrap())
+            .unwrap();
+        mixed["mcpServers"][&name]["args"][7] = json!(data.requirement_path());
+        let (_, outside) = host_entry_for_version(host, scope, state.path(), "0.7.2", root, store);
+        for config in [
+            foreign.to_string(),
+            traversal.to_string(),
+            mixed.to_string(),
+            outside,
+        ] {
+            fs::write(&path, &config).unwrap();
+            assert!(preflight_host_ownership(host, scope, &name, &binding, &path, &roots).is_err());
+            assert!(
+                install_host_configuration(host, scope, &name, &binding, &path, &roots, &desired)
+                    .is_err()
+            );
+            assert!(
+                remove_host_configuration(host, scope, &name, &binding, &path, &roots).is_err()
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), config);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_legacy_launch_cannot_follow_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let repo = git_repository();
+        let state = tempfile::tempdir().unwrap();
+        let roots = test_roots(state.path());
+        let host = McpHost::Codex;
+        let scope = McpScope::Project;
+        let binding = read_binding(repo.path(), &state.path().join("graph.db"));
+        let root = binding.canonical_root();
+        let path = host.config_path(scope, root).unwrap();
+        let (name, old) = host_entry_for_version(
+            host,
+            scope,
+            &roots.legacy_cache,
+            "0.7.2",
+            root,
+            binding.store_path(),
+        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &old).unwrap();
+        fs::create_dir(&roots.legacy_cache).unwrap();
+        symlink(state.path().join("outside"), roots.legacy_cache.join("mcp")).unwrap();
+        assert!(preflight_host_ownership(host, scope, &name, &binding, &path, &roots).is_err());
+        assert!(remove_host_configuration(host, scope, &name, &binding, &path, &roots).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
     }
 
     #[test]
@@ -3241,7 +3488,7 @@ mod tests {
                     &server_name,
                     &binding,
                     &path,
-                    state.path(),
+                    &test_roots(state.path()),
                     &generated,
                 )
                 .unwrap()
@@ -3253,7 +3500,7 @@ mod tests {
                     &server_name,
                     &binding,
                     &path,
-                    state.path(),
+                    &test_roots(state.path()),
                     &generated,
                 )
                 .unwrap()
@@ -3292,7 +3539,7 @@ mod tests {
                     &server_name,
                     &binding,
                     &path,
-                    state.path(),
+                    &test_roots(state.path()),
                 )
                 .unwrap()
             );
@@ -3362,7 +3609,7 @@ mod tests {
                     &first_name,
                     &first_binding,
                     &config_path,
-                    cache.path(),
+                    &test_roots(cache.path()),
                     &first_configuration,
                 )
                 .unwrap()
@@ -3374,7 +3621,7 @@ mod tests {
                     &second_name,
                     &second_binding,
                     &config_path,
-                    cache.path(),
+                    &test_roots(cache.path()),
                     &second_configuration,
                 )
                 .unwrap()
@@ -3403,7 +3650,7 @@ mod tests {
                     &first_name,
                     &first_binding,
                     &config_path,
-                    cache.path(),
+                    &test_roots(cache.path()),
                 )
                 .unwrap()
             );
@@ -3449,7 +3696,7 @@ mod tests {
                     &server_name,
                     binding.canonical_root(),
                     binding.store_path(),
-                    cache.path(),
+                    &test_roots(cache.path()),
                 )
                 .unwrap()
             );
@@ -3464,23 +3711,23 @@ mod tests {
             );
             let stale_is_owned = if host.is_json() {
                 let value = parse_json(&stale_configuration, "fixture").unwrap();
-                json_entry_matches_binding(
+                json_entry_layout(
                     json_server_entry(&value, &server_name).unwrap(),
                     binding.canonical_root(),
                     binding.store_path(),
-                    cache.path(),
+                    &test_roots(cache.path()),
                 )
             } else {
                 let value = parse_toml(&stale_configuration, "fixture").unwrap();
-                toml_entry_matches_binding(
+                toml_entry_layout(
                     host,
                     server_entry(&value, &server_name).unwrap(),
                     binding.canonical_root(),
                     binding.store_path(),
-                    cache.path(),
+                    &test_roots(cache.path()),
                 )
             };
-            assert!(stale_is_owned);
+            assert!(stale_is_owned.is_some());
             assert!(
                 !configuration_contains_current_owned_binding(
                     host,
@@ -3488,7 +3735,7 @@ mod tests {
                     &server_name,
                     binding.canonical_root(),
                     binding.store_path(),
-                    cache.path(),
+                    &test_roots(cache.path()),
                 )
                 .unwrap()
             );
@@ -3509,7 +3756,7 @@ mod tests {
                     &server_name,
                     binding.canonical_root(),
                     binding.store_path(),
-                    cache.path(),
+                    &test_roots(cache.path()),
                 )
                 .unwrap()
             );
@@ -3744,7 +3991,7 @@ mod tests {
                 "depgraph",
                 &binding,
                 &path,
-                state.path(),
+                &test_roots(state.path()),
                 &generated,
             )
             .unwrap()
@@ -3756,7 +4003,7 @@ mod tests {
                 "depgraph",
                 &binding,
                 &path,
-                state.path(),
+                &test_roots(state.path()),
                 &generated,
             )
             .unwrap()
@@ -3793,7 +4040,7 @@ mod tests {
                 "depgraph",
                 &binding,
                 &path,
-                state.path(),
+                &test_roots(state.path()),
             )
             .unwrap()
         );
@@ -3839,7 +4086,7 @@ mod tests {
             "depgraph",
             &binding,
             &path,
-            state.path(),
+            &test_roots(state.path()),
             &codex_entry(state.path(), repository.path(), &store),
         )
         .unwrap_err();
@@ -3910,7 +4157,7 @@ mod tests {
                 "depgraph",
                 &binding,
                 &path,
-                state.path(),
+                &test_roots(state.path()),
                 &desired,
             )
             .unwrap_err();
@@ -3923,7 +4170,7 @@ mod tests {
                 "depgraph",
                 &binding,
                 &path,
-                state.path(),
+                &test_roots(state.path()),
             )
             .unwrap_err();
             assert!(remove_error.to_string().contains("is not owned"));
@@ -3951,7 +4198,7 @@ mod tests {
                 "depgraph",
                 &binding,
                 &path,
-                state.path(),
+                &test_roots(state.path()),
                 &generated,
             )
             .unwrap()
@@ -3977,7 +4224,7 @@ mod tests {
                 "depgraph",
                 &binding,
                 &path,
-                state.path(),
+                &test_roots(state.path()),
             )
             .unwrap()
         );
@@ -4082,7 +4329,7 @@ mod tests {
                 &server_name,
                 &binding,
                 &config_path,
-                state.path(),
+                &test_roots(state.path()),
                 &generated,
             )
             .unwrap_err();
@@ -4124,7 +4371,7 @@ mod tests {
                 &server_name,
                 &binding,
                 &config_path,
-                state.path(),
+                &test_roots(state.path()),
                 &generated,
             )
             .unwrap_err();
@@ -4164,7 +4411,7 @@ mod tests {
                     McpHost::Codex,
                     McpScope::Project,
                     &binding,
-                    state.path(),
+                    &test_roots(state.path()),
                     Some(user_home.path()),
                 ),
                 StateRetention::InspectionFailed
@@ -4176,7 +4423,7 @@ mod tests {
                     "depgraph",
                     &binding,
                     &codex_config,
-                    state.path(),
+                    &test_roots(state.path()),
                 )
                 .unwrap()
             );
@@ -4213,7 +4460,7 @@ mod tests {
                     McpHost::Codex,
                     McpScope::Project,
                     &binding,
-                    state.path(),
+                    &test_roots(state.path()),
                     Some(user_home.path()),
                 ),
                 StateRetention::InspectionFailed
@@ -4237,7 +4484,7 @@ mod tests {
                     &cursor_name,
                     &binding,
                     &cursor_path,
-                    state.path(),
+                    &test_roots(state.path()),
                     &cursor_config,
                 )
                 .unwrap()
@@ -4247,7 +4494,7 @@ mod tests {
                     McpHost::Codex,
                     McpScope::Project,
                     &binding,
-                    state.path(),
+                    &test_roots(state.path()),
                     Some(user_home.path()),
                 ),
                 StateRetention::OtherEntryRemains
@@ -4267,7 +4514,7 @@ mod tests {
                     McpHost::Codex,
                     McpScope::Project,
                     &binding,
-                    state.path(),
+                    &test_roots(state.path()),
                     Some(user_home.path()),
                 ),
                 StateRetention::NotRetained
@@ -4298,7 +4545,7 @@ mod tests {
                 McpHost::Codex,
                 McpScope::Project,
                 &binding,
-                state.path(),
+                &test_roots(state.path()),
                 Some(user_home.path()),
             ),
             StateRetention::NotRetained
@@ -4310,7 +4557,8 @@ mod tests {
             McpScope::Project,
             "depgraph",
             &binding,
-            state.path(),
+            &project_config,
+            &test_roots(state.path()),
         )
         .unwrap();
         let (server_name, generated) = host_entry(
@@ -4327,7 +4575,7 @@ mod tests {
                 &server_name,
                 &binding,
                 &project_config,
-                state.path(),
+                &test_roots(state.path()),
                 &generated,
             )
             .unwrap()
@@ -4350,11 +4598,11 @@ mod tests {
         let store = state.path().join("graph.db");
         fs::write(&store, b"owned").unwrap();
 
-        let layout = ArtifactLayout::for_current_host().unwrap();
+        let roots = ManagedRoots::for_current_host().unwrap();
         let codex_dir = repository.path().join(".codex");
         fs::create_dir(&codex_dir).unwrap();
         let codex_config = codex_dir.join("config.toml");
-        let installed = codex_entry(&layout.cache_base, repository.path(), &store);
+        let installed = codex_entry(&roots.data, repository.path(), &store);
         fs::write(&codex_config, &installed).unwrap();
 
         // Seed an invalid `.agents/mcp_config.json` in the project.
@@ -4449,8 +4697,8 @@ mod tests {
         let codex = repository.path().join(".codex");
         fs::create_dir(&codex).unwrap();
         let config_path = codex.join("config.toml");
-        let layout = ArtifactLayout::for_current_host().unwrap();
-        let installed = codex_entry(&layout.cache_base, repository.path(), &store);
+        let roots = ManagedRoots::for_current_host().unwrap();
+        let installed = codex_entry(&roots.data, repository.path(), &store);
         fs::write(&config_path, &installed).unwrap();
         let setup = acquire_repository_lifecycle_exclusion(&binding).unwrap();
 
@@ -4475,8 +4723,8 @@ mod tests {
         let codex = repository.path().join(".codex");
         fs::create_dir(&codex).unwrap();
         let config_path = codex.join("config.toml");
-        let layout = ArtifactLayout::for_current_host().unwrap();
-        let installed = codex_entry(&layout.cache_base, repository.path(), &store);
+        let roots = ManagedRoots::for_current_host().unwrap();
+        let installed = codex_entry(&roots.data, repository.path(), &store);
         fs::write(&config_path, &installed).unwrap();
         let writer = acquire_store_writer_lock(&store).unwrap();
 
