@@ -1,0 +1,237 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+WORKER = Path(__file__).resolve().parents[1] / "depgraph_python_worker.py"
+
+
+class WorkerTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo"
+        self.root.mkdir()
+
+    def put(self, path, text=""):
+        file = self.root / path
+        file.parent.mkdir(exist_ok=True, parents=True)
+        file.write_text(text, encoding="utf-8")
+
+    def invoke(self, *args, code=0):
+        result = subprocess.run(
+            [sys.executable, "-I", str(WORKER), *args], cwd=self.root,
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(self.root)),
+            capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, code, result.stderr)
+        return result.stdout
+
+    def scan(self, scan_id="test"):
+        data = self.invoke("--root", ".", "--scan-id", scan_id)
+        events = [json.loads(line) for line in data.splitlines()]
+        self.assertEqual([e["seq"] for e in events], list(range(1, len(events) + 1)))
+        self.assertEqual({e["scan_id"] for e in events}, {scan_id})
+        self.assertEqual({e["protocol_version"] for e in events}, {"1.0"})
+        self.assertEqual([e["event"] for e in events[:2]], ["scan_started", "profile_declared"])
+        self.assertTrue(events[0]["safe_mode"])
+        self.assertFalse(events[0]["project_code_executed"])
+        self.assertEqual([e["event"] for e in events[-2:]], ["profile_completed", "scan_completed"])
+        self.coverage = events[-1]["coverage"]
+        self.assertEqual(events[-2]["coverage"], self.coverage)
+        self.nodes = {e["node"]["id"]: e["node"] for e in events if "node" in e}
+        self.sites = [e["site"] for e in events if "site" in e]
+        self.edges = [e["edge"] for e in events if "edge" in e]
+        self.diagnostics = [e["diagnostic"] for e in events if "diagnostic" in e]
+        self.files = {e["path"]: e for e in events if e["event"] == "file_completed"}
+        self.assertEqual(len(self.files), self.coverage["files_discovered"])
+        self.assertEqual(sum(f["emitted_sites"] for f in self.files.values()), len(self.sites))
+        self.assertEqual(self.coverage["dependency_sites"], len(self.sites))
+        self.assertEqual(len({s["id"] for s in self.sites}), len(self.sites))
+        self.assertEqual({(s["id"], s["target_ids"][0]) for s in self.sites},
+                         {(e["site_id"], e["target"]) for e in self.edges if "site_id" in e})
+        return data
+
+    def targets(self):
+        return {s["specifier"]: (s["resolution_status"], self.nodes[s["target_ids"][0]]["display_name"])
+                for s in self.sites if s["kind"] != "package_dependency"}
+
+    def test_package_before_dot_in_lexical_order(self):
+        self.put("-pkg/__init__.py")
+        self.put("-pkg/child/__init__.py")
+        self.scan()
+        packages = {n["id"]: n["properties"]["path"] for n in self.nodes.values()
+                    if n["kind"] == "package_instance"}
+        self.assertEqual(list(packages.values()), [".", "-pkg", "-pkg/child"])
+        self.assertEqual([(packages[e["source"]], packages[e["target"]]) for e in self.edges
+                          if e["kind"] == "contains" and e["target"] in packages],
+                         [(".", "-pkg"), ("-pkg", "-pkg/child")])
+
+    def test_relative_package_attributes(self):
+        self.put("pkg/__init__.py", "value = 1\nclass C: pass\ndef f(): pass\n"
+                 "from .other import item as public\nmod = 2")
+        self.put("pkg/other.py", "item = 3")
+        self.put("pkg/mod.py")
+        self.put("pkg/Consumer.py", "from . import value, C, f, public, mod, missing")
+        self.scan()
+        init = ("resolved", "pkg/__init__.py")
+        self.assertEqual(self.targets(), {
+            ".value": init, ".C": init, ".f": init, ".public": init,
+            ".mod": ("resolved", "pkg/mod.py"), ".missing": ("unresolved", ".missing"),
+            ".other.item": ("resolved", "pkg/other.py"),
+        })
+
+    def test_initializer_import_does_not_define_its_own_target(self):
+        self.put("pkg/__init__.py", "from . import missing")
+        self.scan()
+        self.assertEqual(self.targets(), {".missing": ("unresolved", ".missing")})
+
+    def test_modules_and_relative_imports(self):
+        self.put("src/pkg/__init__.py")
+        self.put("src/pkg/util.py", "def run(): pass")
+        self.put("src/pkg/sub/__init__.py")
+        self.put("src/pkg/sub/types.pyi", "class T: ...")
+        self.put("src/pkg/sub/a.py", "from . import types\nfrom .. import util\n"
+                 "from ..sub import types\nfrom ...pkg import util")
+        self.put("main.py", "import pkg.util, pkg.sub.types\nfrom pkg.util import run")
+        self.scan()
+        self.assertEqual(self.targets(), {
+            ".types": ("resolved", "src/pkg/sub/types.pyi"),
+            "..util": ("resolved", "src/pkg/util.py"),
+            "..sub.types": ("resolved", "src/pkg/sub/types.pyi"),
+            "...pkg.util": ("unresolved", "...pkg.util"),
+            "pkg.util": ("resolved", "src/pkg/util.py"),
+            "pkg.sub.types": ("resolved", "src/pkg/sub/types.pyi"),
+            "pkg.util.run": ("resolved", "src/pkg/util.py"),
+        })
+        self.assertEqual({n["display_name"] for n in self.nodes.values()
+                          if n["kind"] == "package_instance"}, {".", "pkg", "sub"})
+        self.assertEqual(len([e for e in self.edges if e["kind"] == "contains"]), 10)
+
+    def test_manifests_and_external(self):
+        self.put("pyproject.toml", '[project]\nname="demo"\ndependencies=["Foo-Bar[cli]>=1", "Foo-Bar"]')
+        self.put("setup.cfg", "[metadata]\nname=demo\n[options]\ninstall_requires =\n    dep>=2")
+        self.put("requirements-dev.txt", "# comment\npytest==7\n-r outside.txt")
+        self.put("app.py", "import foo_bar, dep, pytest, os, missing")
+        self.put("other/pyproject.toml", '[tool.poetry]\nname="app"\n[tool.poetry.dependencies]\n'
+                 'python="^3.11"\nrequests="*"')
+        self.put("other/app.py", "from requests import get")
+        self.scan()
+        self.assertEqual(self.targets(), {
+            "foo_bar": ("external", "foo-bar"), "dep": ("external", "dep"),
+            "pytest": ("external", "pytest"), "os": ("external", "os"),
+            "missing": ("unresolved", "missing"), "requests.get": ("external", "requests")})
+        self.assertEqual(self.coverage["external"], 10)
+        self.assertEqual({n["display_name"] for n in self.nodes.values()
+                          if n["kind"] == "package_instance"}, {"demo", "app"})
+        self.assertIn("unsupported_requirement", self.coverage["reasons"])
+
+    def test_dynamic_imports(self):
+        self.put("target.py")
+        self.put("app.py", 'importlib.import_module("target")\n__import__("target")\n'
+                 'importlib.import_module(name)\n__import__(get_name())')
+        self.scan()
+        self.assertEqual(self.targets(), {"target": ("resolved", "target.py"),
+                                          "<dynamic>": ("unresolved", "<dynamic>")})
+        self.assertEqual((self.coverage["resolved"], self.coverage["unresolved"]), (2, 2))
+        self.assertEqual([d["code"] for d in self.diagnostics], ["dynamic_import"] * 2)
+
+    def test_errors_and_symbols(self):
+        self.put("bad.py", "def (")
+        self.put("pyproject.toml", "broken = [")
+        self.put("tests/data.py", "async def f():\n    pass\nclass 猫:\n    def inner(self): pass")
+        self.put("test_unit.py")
+        self.put("unit_test.py")
+        self.scan()
+        self.assertEqual(self.coverage["files_skipped"], 2)
+        self.assertEqual(self.coverage["unsupported_syntax"], 1)
+        self.assertEqual(self.coverage["completeness"], [])
+        self.assertEqual({d["path"] for d in self.diagnostics}, {"bad.py", "pyproject.toml"})
+        self.assertEqual({n["display_name"] for n in self.nodes.values() if n["properties"].get("test")},
+                         {"tests/data.py", "unit_test.py", "test_unit.py"})
+        self.assertEqual([(n["display_name"], p["symbol_kind"], p["start_line"], p["start_column"],
+                           p["end_line"], p["end_column"]) for n in self.nodes.values()
+                          if n["kind"] == "symbol" for p in [n["properties"]]],
+                         [("f", "function", 1, 1, 2, 9), ("猫", "class", 3, 1, 4, 26)])
+
+    def test_boundary(self):
+        marker = self.root / "executed"
+        for path in ("setup.py", "sitecustomize.py", "json.py", "pkg/__init__.py"):
+            self.put(path, 'open("executed", "w").close()')
+        self.put("run.py", "import pkg")
+        for directory in (".git", ".venv", "venv", ".tox", "__pycache__", "node_modules"):
+            self.put(directory + "/bad.py", "invalid syntax")
+        outside = self.root.parent / "secret.py"
+        outside.write_text("import should_never_appear")
+        (self.root / "escape.py").symlink_to(outside)
+        (self.root / "escape").symlink_to(self.root.parent)
+        self.put("huge.py", "#" * (2**20 + 1))
+        data = self.scan()
+        self.assertFalse(marker.exists())
+        self.assertFalse(list(self.root.rglob("*.pyc")))
+        self.assertNotIn(b"should_never_appear", data)
+        self.assertEqual(len(self.files), 6)
+        self.assertEqual(self.files["huge.py"]["reason"], "file_limit")
+        self.assertEqual({d["properties"]["entry"] for d in self.diagnostics
+                          if d["code"] == "symlink_rejected"}, {"escape", "escape.py"})
+
+    def test_determinism(self):
+        self.put("日本.py", "import os\nimport os")
+        self.put("a.py", "import 日本")
+        first = self.scan()
+        self.assertEqual(self.scan(), first)
+        nodes, edges, sites = self.nodes, self.edges, self.sites
+        self.scan("another")
+        self.assertEqual((self.nodes, self.edges, self.sites), (nodes, edges, sites))
+        self.assertEqual(self.coverage["completeness"], ["syntax-complete"])
+
+    def test_limits_and_special_files(self):
+        self.put("d/" * 33 + "nested.py")
+        self.put("root.py")
+        os.mkfifo(self.root / "pipe.py")
+        self.scan()
+        self.assertEqual(set(self.files), {"root.py"})
+        self.assertEqual(self.coverage["reasons"], ["depth_limit", "special_file"])
+
+    def test_literal_relative_and_missing_module(self):
+        self.put("pkg/__init__.py")
+        self.put("pkg/mod.py")
+        self.put("pkg/user.py", 'importlib.import_module(".mod", package="pkg")\n'
+                 'from . import missing')
+        self.scan()
+        self.assertEqual(self.targets(), {"pkg.mod": ("resolved", "pkg/mod.py"),
+                                          ".missing": ("unresolved", ".missing")})
+
+    def test_stable_ids_and_unicode_span(self):
+        self.put("日本.py", "def 猫(): pass")
+        self.scan()
+        symbol, = [n for n in self.nodes.values() if n["kind"] == "symbol"]
+        identity = symbol["properties"]["canonical_identity"]
+        encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        self.assertEqual(symbol["id"], "symbol:sha256:" + hashlib.sha256(encoded.encode()).hexdigest())
+        self.assertEqual(symbol["properties"]["end_column"], 16)
+
+    def test_config_and_duplicate_declarations(self):
+        self.put("setup.cfg", "[metadata]\nname=from-cfg\n[options]\ninstall_requires = lib")
+        self.put("requirements.txt", "lib")
+        self.put("main.py", "import lib")
+        self.scan()
+        self.assertEqual(self.targets(), {"lib": ("external", "lib")})
+        self.assertEqual([self.nodes[s["source"]]["display_name"] for s in self.sites
+                          if s["kind"] == "package_dependency"], ["from-cfg", "from-cfg"])
+
+    def test_cli(self):
+        self.assertIn(b"protocol 1.0", self.invoke("--version"))
+        self.assertEqual(self.invoke("--root", "missing", "--scan-id", "test", code=2), b"")
+        self.assertEqual(self.invoke("--unknown", code=2), b"")
+        self.scan()
+        self.assertEqual(self.coverage["files_discovered"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
