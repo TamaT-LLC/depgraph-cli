@@ -233,6 +233,7 @@ test("collectReport retries an ambiguous path with the exact candidate id", asyn
     `error: graph query is invalid: selector "path:${path}" is ambiguous; select a candidate with id:<stable-id>. candidates: ` +
     "file://a/README.md (file, id:file:sha256:11), file://README.md (file, id:file:sha256:22)";
   const report = await collectReport({
+    impactMode: "per-file",
     baseRef: "main",
     store: "/s",
     profiles: [],
@@ -389,6 +390,7 @@ function collectFixture() {
   const { runGit } = fakeGit(["M", "src/a.ts", ""].join("\0"));
   const envelope = { schema_version: "1.0", command: "impact", scan_id: "s", data: okResult([]).data };
   return {
+    impactMode: "per-file",
     baseRef: "main",
     store: "/s",
     profiles: [],
@@ -409,6 +411,7 @@ test("collectReport impacts each surviving file, skips deletes, and caps the fil
     return { exitCode: 0, stdout: JSON.stringify(envelope), stderr: "" };
   };
   const report = await collectReport({
+    impactMode: "per-file",
     baseRef: "main",
     store: "/s",
     profiles: [],
@@ -729,9 +732,9 @@ function scenarioCollect(overrides = {}) {
   return { baseRef: "main", store: "/s", profiles: [], scanExitCode: 0, strict: false, depgraphVersion: "0.7.0", runGit, ...overrides };
 }
 
-test("parseImpactMode defaults to per-file and rejects unknown modes", () => {
-  assert.equal(parseImpactMode(undefined), "per-file");
-  assert.equal(parseImpactMode(""), "per-file");
+test("parseImpactMode defaults to changed-set and rejects unknown modes", () => {
+  assert.equal(parseImpactMode(undefined), "changed-set");
+  assert.equal(parseImpactMode(""), "changed-set");
   assert.equal(parseImpactMode(" changed-set "), "changed-set");
   assert.throws(() => parseImpactMode("changed_set"), /impact-mode must be one of per-file, changed-set/);
 });
@@ -843,14 +846,17 @@ test("changedSetFiles matches a renamed file by its new path", () => {
   assert.deepEqual(file.result.data.impacts.map((item) => item.node.id), ["route-orders"]);
 });
 
-test("collectReport changed-set makes one impact call and reports what per-file reports", async () => {
+test("collectReport defaults to one changed-set query and supports explicit per-file queries", async () => {
   const perFile = changedSetDepgraph();
-  const perFileReport = await collectReport({ ...scenarioCollect(), runDepgraph: perFile.runDepgraph });
+  const perFileReport = await collectReport({ ...scenarioCollect(), impactMode: "per-file", runDepgraph: perFile.runDepgraph });
+  assert.deepEqual(
+    perFile.calls.map((args) => args[3]),
+    ["path:src/a.ts", "path:src/b.ts", "path:docs/c.md"],
+  );
   const changedSet = changedSetDepgraph();
   const warnings = [];
   const changedSetReport = await collectReport({
     ...scenarioCollect(),
-    impactMode: "changed-set",
     runDepgraph: changedSet.runDepgraph,
     onWarning: (text) => warnings.push(text),
   });
@@ -929,6 +935,15 @@ test("collectReport changed-set falls back to per-file when the call exhausts a 
   assert.equal(report.impact_mode.used, "per-file");
   assert.equal(report.incomplete, false);
   assert.equal(report.totals.impacted, 3);
+});
+
+test("collectReport falls back on a named resource limit and applies max-files", async () => {
+  const stderr = "error: request exhausted a service resource limit: impact_nodes=1\nhint: rerun with a larger --max-nodes\n";
+  const { runDepgraph, calls } = changedSetDepgraph({ answer: () => ({ exitCode: 3, stdout: "", stderr }) });
+  const report = await collectReport({ ...scenarioCollect(), maxNodes: 1, maxFiles: 1, runDepgraph });
+  assert.equal(report.impact_mode.used, "per-file");
+  assert.deepEqual(calls.slice(2), [buildImpactArgs({ store: "/s", path: "src/a.ts", maxNodes: 1 })]);
+  assert.deepEqual(report.skipped, { count: 2, paths: ["src/b.ts", "docs/c.md"] });
 });
 
 test("collectReport changed-set keeps an exit 3 that is not a resource limit as an error", async () => {
@@ -1309,6 +1324,12 @@ test("isOwnComment requires the marker and the expected bot identity", () => {
 const ACTION_YML = new URL("../../.github/actions/pr-impact/action.yml", import.meta.url);
 const WORKFLOW_YML = new URL("../../.github/workflows/depgraph-pr-impact.yml", import.meta.url);
 const STEP_RUN_INDENT = "        ";
+
+test("Action defaults to depgraph 0.7.8 and changed-set impact", () => {
+  const action = readFileSync(ACTION_YML, "utf8");
+  assert.match(action, /^  version:\n(?:    .*\n)*?    default: "0\.7\.8"$/m);
+  assert.match(action, /^  impact-mode:\n(?:    .*\n)*?    default: changed-set$/m);
+});
 
 // Pull the `run: |` block of the step with the given id out of the composite
 // action, so the test exercises the shell the runner actually executes.
