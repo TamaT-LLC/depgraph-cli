@@ -68,6 +68,8 @@ pub struct AgentCompletedSnapshotSummary {
     parent_snapshot_id: Option<SnapshotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_revision: Option<AgentLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_matches_snapshot: Option<bool>,
     /// Number of analysis profiles of the snapshot; `detail=full`, `snapshot_get`
     /// and `snapshot_list` list their IDs as `profile_ids`.
     #[schemars(range(max = 1024))]
@@ -102,6 +104,7 @@ impl From<&AgentCompletedSnapshot> for AgentCompletedSnapshotSummary {
             runtime_session_ids: source.runtime_session_ids.clone(),
             parent_snapshot_id: source.parent_snapshot_id.clone(),
             source_revision: source.source_revision.clone(),
+            head_matches_snapshot: source.head_matches_snapshot,
             // The list is bounded by MAX_AGENT_SNAPSHOT_METADATA_ITEMS, so it fits.
             profile_count: u64::try_from(source.profile_ids.len()).unwrap_or(u64::MAX),
             created_at: source.created_at.clone(),

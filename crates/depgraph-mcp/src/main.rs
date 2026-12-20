@@ -35,20 +35,21 @@ use depgraph_agent_contract::{
     Page, PageByteLimit, PageRequest, PageSize, PaginationContext, PortableTerminalOutputContract,
     RepositoryRelativePath, ResponseMappingError, SnapshotId, SnapshotName, SuccessEnvelope,
     TASK_POLL_INTERVAL_MS, ToolCatalog, project_bounded_query_rows_cancellable,
-    project_cycles_page_cancellable, project_dependencies_output_cancellable,
-    project_impact_response_cancellable, project_unresolved_page_cancellable,
+    project_changed_set_impact_cancellable, project_cycles_page_cancellable,
+    project_dependencies_output_cancellable, project_impact_response_cancellable,
+    project_unresolved_page_cancellable,
 };
 use depgraph_core::service::{
-    BoundedQueryMode, BoundedQueryRequest, ClosedRecordDiff, CyclesRequest,
-    DEFAULT_GRAPH_EXPORT_MAX_EDGES, DEFAULT_GRAPH_EXPORT_MAX_NODES, DependenciesRequest,
-    DependencyDirection, DoctorRequest, EdgeDirection, ExplainPathRequest, GraphExportFormat,
-    GraphExportRequest, GraphExportResult, HealthAuditRequest, HealthFindingGetRequest,
-    HealthFindingsRequest, HealthHotspotsRequest, HealthSummaryRequest, ImpactRequest,
-    MAX_HEALTH_CHURN_COMMITS, MAX_HEALTH_FILTER_ITEMS, MAX_HEALTH_FINDINGS, NodeMatchMode,
-    PolicyEvaluateRequest, PolicyEvaluationResult, ProfilePlanRequest, RepositoryInitRequest,
-    RepositoryOutputPrecondition, RuntimeValidateRequest, ServiceSnapshotSelector,
-    SnapshotDiffFilters, SnapshotDiffRequest, SnapshotDiffResult, SnapshotNameCreateRequest,
-    UnresolvedRequest,
+    BoundedQueryMode, BoundedQueryRequest, ChangedSetImpactRequest, ClosedRecordDiff,
+    CyclesRequest, DEFAULT_GRAPH_EXPORT_MAX_EDGES, DEFAULT_GRAPH_EXPORT_MAX_NODES,
+    DependenciesRequest, DependencyDirection, DoctorRequest, EdgeDirection, ExplainPathRequest,
+    GraphExportFormat, GraphExportRequest, GraphExportResult, HealthAuditRequest,
+    HealthFindingGetRequest, HealthFindingsRequest, HealthHotspotsRequest, HealthSummaryRequest,
+    ImpactRequest, MAX_HEALTH_CHURN_COMMITS, MAX_HEALTH_FILTER_ITEMS, MAX_HEALTH_FINDINGS,
+    NodeMatchMode, PolicyEvaluateRequest, PolicyEvaluationResult, ProfilePlanRequest,
+    RepositoryInitRequest, RepositoryOutputPrecondition, RuntimeValidateRequest,
+    ServiceSnapshotSelector, SnapshotDiffFilters, SnapshotDiffRequest, SnapshotDiffResult,
+    SnapshotNameCreateRequest, UnresolvedRequest,
 };
 use depgraph_core::{
     CancellationToken, Confidence, CycleLevel, DEFAULT_HOTSPOT_WEIGHTS, DepgraphCapability,
@@ -202,6 +203,8 @@ struct ContextArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GetContextArguments {
+    #[serde(default)]
+    include_freshness: bool,
     #[serde(default)]
     contract_version: ContractVersion,
     #[serde(default)]
@@ -450,6 +453,8 @@ struct SnapshotListArguments {
 #[serde(deny_unknown_fields)]
 struct SnapshotGetArguments {
     #[serde(default)]
+    include_freshness: bool,
+    #[serde(default)]
     contract_version: ContractVersion,
     #[serde(default)]
     repository_id: Option<LogicalRepositoryId>,
@@ -575,10 +580,19 @@ struct GraphImpactArguments {
     contract_version: ContractVersion,
     #[serde(default)]
     repository_id: Option<LogicalRepositoryId>,
-    selector: AgentLocator,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    selector: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    changed_ref: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    paths: Option<Vec<RepositoryRelativePath>>,
     #[serde(default)]
+    edge_kinds: Vec<AgentToken>,
+    #[serde(default)]
+    exclude_edge_kinds: Vec<AgentToken>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     snapshot: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     changed_since: Option<String>,
     #[serde(default)]
     depth: Option<usize>,
@@ -600,6 +614,143 @@ struct GraphImpactArguments {
     cursor: Option<Cursor>,
     #[serde(default)]
     limit: Option<u16>,
+}
+
+enum ImpactTarget {
+    Selector(ImpactRequest),
+    Git(ChangedSetImpactRequest),
+    Paths(Vec<RepositoryRelativePath>, ImpactFilters),
+}
+
+impl GraphImpactArguments {
+    fn into_target(self) -> Result<ImpactTarget, ToolExecutionFailure> {
+        validate_graph_filter_lengths(
+            &self.phases,
+            &self.profiles,
+            &self.sessions,
+            &self.environments,
+        )?;
+        if self.conditions.len() > 1_024 {
+            return Err(invalid_argument(
+                Some("conditions"),
+                AgentArgumentReason::TooManyItems,
+            ));
+        }
+        for (name, value) in [("max_nodes", self.max_nodes), ("max_edges", self.max_edges)] {
+            if value.is_some_and(|limit| !(1..=MAX_INTERACTIVE_QUERY_TRAVERSAL).contains(&limit)) {
+                return Err(ToolExecutionFailure::Agent(AgentError::new(
+                    AgentErrorCode::InvalidArgument,
+                    false,
+                    AgentRemediation::CorrectInput,
+                    Some(AgentErrorDetails::argument_out_of_range(
+                        name,
+                        1,
+                        MAX_INTERACTIVE_QUERY_TRAVERSAL as u64,
+                    )),
+                )));
+            }
+        }
+        let kinds = |name, values: Vec<AgentToken>| {
+            if values.len() > depgraph_core::MAX_DEPENDENCY_EDGE_KINDS {
+                return Err(invalid_argument(
+                    Some(name),
+                    AgentArgumentReason::TooManyItems,
+                ));
+            }
+            let mut kinds = values
+                .into_iter()
+                .map(|kind| kind.to_string())
+                .collect::<Vec<_>>();
+            kinds.sort_unstable();
+            if kinds.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(invalid_argument(
+                    Some(name),
+                    AgentArgumentReason::InvalidValue,
+                ));
+            }
+            Ok(kinds)
+        };
+        let allowed = kinds("edge_kinds", self.edge_kinds)?;
+        let excluded = kinds("exclude_edge_kinds", self.exclude_edge_kinds)?;
+        let filters = ImpactFilters::new(
+            self.depth,
+            self.profiles,
+            self.conditions,
+            self.max_nodes.unwrap_or(10_000),
+            self.max_edges.unwrap_or(50_000),
+        )
+        .and_then(|filters| {
+            filters.with_runtime_filters(self.phases, self.sessions, self.environments)
+        })
+        .and_then(|filters| filters.with_edge_kind_filters(allowed, excluded))
+        .map_err(|source| {
+            ToolExecutionFailure::Service(DepgraphServiceError::graph_query(source))
+        })?;
+        match (
+            self.selector,
+            self.changed_ref,
+            self.paths,
+            self.changed_since,
+        ) {
+            (Some(selector), None, None, since) => {
+                // file: は入力だけに許可し、応答の AgentLocator は緩めない。
+                let valid = match selector.strip_prefix("file:") {
+                    Some(path) => RepositoryRelativePath::parse(path).is_ok(),
+                    None => AgentLocator::parse(&selector).is_ok(),
+                };
+                if !valid {
+                    return Err(invalid_argument(
+                        Some("selector"),
+                        AgentArgumentReason::InvalidValue,
+                    ));
+                }
+                Ok(ImpactTarget::Selector(ImpactRequest::try_new(
+                    selector, since, filters,
+                )?))
+            }
+            (None, Some(git_ref), None, None) => {
+                if git_ref.is_empty()
+                    || git_ref.len() > 256
+                    || git_ref.starts_with(['/', '-'])
+                    || git_ref.contains(char::is_control)
+                    || git_ref.contains('\\')
+                    || git_ref.contains(char::is_whitespace)
+                {
+                    return Err(invalid_argument(
+                        Some("changed_ref"),
+                        AgentArgumentReason::InvalidValue,
+                    ));
+                }
+                Ok(ImpactTarget::Git(ChangedSetImpactRequest::try_new(
+                    git_ref, filters,
+                )?))
+            }
+            (None, None, Some(mut paths), None) => {
+                if paths.is_empty() || paths.len() > 100_000 {
+                    return Err(invalid_argument(
+                        Some("paths"),
+                        if paths.is_empty() {
+                            AgentArgumentReason::InvalidValue
+                        } else {
+                            AgentArgumentReason::TooManyItems
+                        },
+                    ));
+                }
+                paths.sort_unstable();
+                paths.dedup();
+                Ok(ImpactTarget::Paths(paths, filters))
+            }
+            (None, None, None, _) => Err(invalid_argument(
+                Some("selector"),
+                AgentArgumentReason::Missing,
+            )),
+            (_, _, _, Some(_)) => Err(invalid_argument(
+                Some("changed_since"),
+                AgentArgumentReason::InvalidValue,
+            )),
+            _ => Err(invalid_argument(None, AgentArgumentReason::InvalidValue)),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -3097,9 +3248,16 @@ fn execute_catalog_read_tool(
                 .details()
                 .map(|details| parse_snapshot_id(details.id()))
                 .transpose()?;
-            let result = AgentContext::try_from(&context)
+            let mut result = AgentContext::try_from(&context)
                 .map_err(|_| ToolExecutionFailure::Service(DepgraphServiceError::Integrity))?;
-            // detail=full keeps the frozen AgentContext bytes (Issue #566).
+            if arguments.include_freshness
+                && let Some(snapshot) = context.current_snapshot().details()
+            {
+                result.set_head_matches_snapshot(
+                    tokio::runtime::Handle::current()
+                        .block_on(service.head_matches_snapshot(snapshot, cancellation)),
+                );
+            }
             let result = AgentContextOutput::project(result, arguments.detail);
             CanonicalResponseMapper::success(&SuccessEnvelope::new(
                 repository_id.clone(),
@@ -3523,8 +3681,14 @@ fn execute_catalog_read_tool(
             let snapshot = parse_snapshot_argument(&arguments.snapshot, "snapshot")?;
             let shown = service.show_completed_snapshot_cancellable(&snapshot, cancellation)?;
             let snapshot_id = parse_snapshot_id(shown.id())?;
-            let result = AgentCompletedSnapshot::try_from(&shown)
+            let mut result = AgentCompletedSnapshot::try_from(&shown)
                 .map_err(|_| ToolExecutionFailure::Service(DepgraphServiceError::Integrity))?;
+            if arguments.include_freshness {
+                result.set_head_matches_snapshot(
+                    tokio::runtime::Handle::current()
+                        .block_on(service.head_matches_snapshot(&shown, cancellation)),
+                );
+            }
             CanonicalResponseMapper::success(&SuccessEnvelope::new(
                 repository_id.clone(),
                 Some(snapshot_id),
@@ -3769,71 +3933,89 @@ fn execute_catalog_read_tool(
             .map_err(Into::into)
         }
         "graph_impact_get" => {
-            let arguments = decode_arguments::<GraphImpactArguments>(arguments)?;
+            let mut arguments = decode_arguments::<GraphImpactArguments>(arguments)?;
             authorize_repository(
                 arguments.contract_version,
                 arguments.repository_id.as_ref(),
                 repository_id,
             )?;
-            validate_graph_filter_lengths(
-                &arguments.phases,
-                &arguments.profiles,
-                &arguments.sessions,
-                &arguments.environments,
-            )?;
-            if arguments.conditions.len() > 1_024 {
-                return Err(invalid_argument(
-                    Some("conditions"),
-                    AgentArgumentReason::TooManyItems,
-                ));
-            }
-            let filters = ImpactFilters::new(
-                arguments.depth,
-                arguments.profiles,
-                arguments.conditions,
-                arguments.max_nodes.unwrap_or(10_000),
-                arguments.max_edges.unwrap_or(50_000),
-            )
-            .and_then(|filters| {
-                filters.with_runtime_filters(
-                    arguments.phases,
-                    arguments.sessions,
-                    arguments.environments,
-                )
-            })
-            .map_err(|source| {
-                ToolExecutionFailure::Service(DepgraphServiceError::graph_query(source))
-            })?;
-            let request = ImpactRequest::try_new(
-                arguments.selector.as_str(),
-                arguments.changed_since,
-                filters,
-            )?;
             let locator = parse_snapshot_argument(
                 arguments.snapshot.as_deref().unwrap_or("current"),
                 "snapshot",
             )?;
-            let mut snapshot_request =
+            // v1 の snapshot_id は完了済みスナップショットの安定 ID に限る。
+            if matches!(locator, SnapshotLocator::Attempt(_)) {
+                return Err(invalid_argument(
+                    Some("snapshot"),
+                    AgentArgumentReason::InvalidValue,
+                ));
+            }
+            let page = page_request(arguments.limit, arguments.cursor.take())?;
+            let target = arguments.into_target()?;
+            let mut snapshot =
                 service.start_snapshot_request_at_cancellable(&locator, cancellation)?;
-            let snapshot_id = parse_snapshot_id(snapshot_request.snapshot_id().as_str())?;
-            let normalized = serde_json::json!({
-                "changed_since": request.changed_since(),
-                "filters": request.filters(),
-                "selector": request.selector(),
-            });
-            let pagination = PaginationContext::new(
-                cursor_key,
-                tool,
-                repository_id.clone(),
-                snapshot_id.clone(),
-                &normalized,
-            )?;
-            let page_request = page_request(arguments.limit, arguments.cursor)?;
-            let found = service.impact(&mut snapshot_request, &request, cancellation)?;
-            let result = project_impact_response_cancellable(
+            let snapshot_id = parse_snapshot_id(snapshot.snapshot_id().as_str())?;
+            let pagination = |input: serde_json::Value| {
+                PaginationContext::new(
+                    cursor_key,
+                    tool,
+                    repository_id.clone(),
+                    snapshot_id.clone(),
+                    &input,
+                )
+            };
+            let (found, mut input) = match target {
+                ImpactTarget::Selector(request) => {
+                    let scope = pagination(serde_json::json!({
+                        "changed_since": request.changed_since(),
+                        "filters": request.filters(),
+                        "selector": request.selector(),
+                    }))?;
+                    let found = service.impact(&mut snapshot, &request, cancellation)?;
+                    let result =
+                        project_impact_response_cancellable(&found, &scope, &page, cancellation)
+                            .map_err(ToolExecutionFailure::Agent)?;
+                    return CanonicalResponseMapper::success(&SuccessEnvelope::new(
+                        repository_id.clone(),
+                        Some(snapshot_id),
+                        result,
+                    ))
+                    .map_err(Into::into);
+                }
+                ImpactTarget::Git(request) => {
+                    let found =
+                        service.impact_changed_set(&mut snapshot, &request, cancellation)?;
+                    let changed = &found.impact().changed_set;
+                    let input = serde_json::json!({
+                        "changed_ref": request.changed_since(),
+                        "filters": request.filters(),
+                        "head": changed.head,
+                        "merge_base": changed.merge_base,
+                        "resolved_ref": changed.resolved_ref,
+                    });
+                    (found, input)
+                }
+                ImpactTarget::Paths(paths, filters) => {
+                    let found = service.impact_paths_set(
+                        &mut snapshot,
+                        paths.iter().map(RepositoryRelativePath::as_str),
+                        &filters,
+                        cancellation,
+                    )?;
+                    (
+                        found,
+                        serde_json::json!({"paths": paths, "filters": filters}),
+                    )
+                }
+            };
+            // ページ外の集計値もカーソルに結び付ける。
+            input["unmapped_count"] = serde_json::json!(found.impact().unmapped.len());
+            input["changed_paths"] = serde_json::json!(found.impact().changed_set.changes.len());
+            input["mapped_nodes"] = serde_json::json!(found.impact().changed_nodes.len());
+            let result = project_changed_set_impact_cancellable(
                 &found,
-                &pagination,
-                &page_request,
+                &pagination(input)?,
+                &page,
                 cancellation,
             )
             .map_err(ToolExecutionFailure::Agent)?;

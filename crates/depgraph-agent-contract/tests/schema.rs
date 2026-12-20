@@ -969,7 +969,8 @@ fn every_generated_object_schema_has_additional_properties_false() {
     // its page, and the graph_fan_in_list AgentFanInItem, its page and success
     // envelope. Issue #623 adds AgentSymbolRollup, AgentSymbolRollupFile and
     // AgentSymbolRollupEdgeKind.
-    assert_eq!(objects, 225, "review newly added object schemas explicitly");
+    // 変更集合の項目・ページ・応答と AgentImpactOutput の成功エンベロープを追加。
+    assert_eq!(objects, 229, "review newly added object schemas explicitly");
 }
 
 #[test]

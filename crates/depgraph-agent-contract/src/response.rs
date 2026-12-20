@@ -82,6 +82,8 @@ public_result!(
     AgentDependencyPathsResponse,
     AgentContext,
     AgentImpactResponse,
+    crate::AgentChangedSetImpactResponse,
+    crate::AgentImpactOutput,
     AgentDependenciesResponse,
     AgentEdge,
     AgentEdgesOutput,
@@ -130,6 +132,7 @@ public_page_item!(
     AgentSite,
     AgentSnapshot,
     AgentImpact,
+    crate::AgentChangedSetImpact,
     AgentUnresolved,
     AgentQueryRow,
     AgentRuntimeTraceEvent,
@@ -1333,6 +1336,39 @@ pub fn project_impact_response_cancellable(
     }
     AgentImpactResponse::new(root, root_impacted, changed_since, page)
         .map_err(impact_contract_error)
+}
+
+/// 変更集合から得た全件を同じ経路検証・バイト上限でページ化する。
+pub fn project_changed_set_impact_cancellable(
+    source: &depgraph_core::service::ChangedSetImpactServiceResult,
+    pagination: &PaginationContext,
+    request: &PageRequest,
+    cancellation: &CancellationToken,
+) -> Result<crate::AgentChangedSetImpactResponse, AgentError> {
+    if cancellation.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let impact = source.impact();
+    validate_aggregate_condition_bytes(
+        impact
+            .impacts
+            .iter()
+            .flat_map(|item| &item.dependency_path)
+            .map(|step| step.condition_text.as_str()),
+    )?;
+    let items =
+        crate::AgentChangedSetImpact::project_all(impact, &mut || cancellation.is_cancelled())
+            .map_err(impact_projection_error)?;
+    WrappedPageRequest {
+        pagination,
+        request,
+        cancellation,
+    }
+    .paginate(&items, "impacts", |page| {
+        Ok(crate::AgentChangedSetImpactResponse::from_page(
+            impact, page,
+        ))
+    })
 }
 
 /// Converts and paginates one complete dependency traversal with cooperative cancellation.

@@ -162,6 +162,12 @@ impl JsonSchema for McpToolsV1Schema {
             generator.subschema_for::<SuccessEnvelope<Page<crate::AgentFanInItem>>>(),
             generator.subschema_for::<Page<crate::AgentFanInItem>>(),
             generator.subschema_for::<crate::AgentFanInItem>(),
+            // 既存の Page / SuccessEnvelope の定義番号を保つため最後に登録する。
+            generator.subschema_for::<SuccessEnvelope<crate::AgentImpactOutput>>(),
+            generator.subschema_for::<crate::AgentImpactOutput>(),
+            generator.subschema_for::<crate::AgentChangedSetImpactResponse>(),
+            generator.subschema_for::<crate::AgentChangedSetImpact>(),
+            generator.subschema_for::<Page<crate::AgentChangedSetImpact>>(),
         ];
         json_schema!({
             "$id": MCP_TOOLS_SCHEMA_ID,

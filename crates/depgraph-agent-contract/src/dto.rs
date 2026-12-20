@@ -27,6 +27,10 @@ pub use context_detail::{
     AgentCurrentSnapshotSummary,
 };
 
+#[path = "changed_set.rs"]
+mod changed_set;
+pub use changed_set::{AgentChangedSetImpact, AgentChangedSetImpactResponse, AgentImpactOutput};
+
 pub const MAX_AGENT_EVIDENCE_ITEMS: usize = depgraph_core::service::MAX_GRAPH_EVIDENCE_ITEMS;
 pub const MAX_AGENT_TARGET_ITEMS: usize = 256;
 pub const MAX_AGENT_SNAPSHOT_METADATA_ITEMS: usize = 1_024;
@@ -1997,6 +2001,8 @@ pub struct AgentCompletedSnapshot {
     parent_snapshot_id: Option<SnapshotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_revision: Option<AgentLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_matches_snapshot: Option<bool>,
     #[schemars(length(max = 1024))]
     #[serde(deserialize_with = "deserialize_snapshot_metadata")]
     profile_ids: Vec<AgentId>,
@@ -2005,6 +2011,10 @@ pub struct AgentCompletedSnapshot {
 }
 
 impl AgentCompletedSnapshot {
+    pub fn set_head_matches_snapshot(&mut self, matches: Option<bool>) {
+        self.head_matches_snapshot = matches;
+    }
+
     #[must_use]
     pub const fn snapshot_id(&self) -> &SnapshotId {
         &self.snapshot_id
@@ -2029,6 +2039,7 @@ impl TryFrom<&depgraph_core::service::CompletedSnapshotView> for AgentCompletedS
             runtime_session_ids: parse_agent_values(source.runtime_session_ids())?,
             parent_snapshot_id: parse_optional_agent_value(source.parent_snapshot_id())?,
             source_revision: parse_optional_agent_value(source.source_revision())?,
+            head_matches_snapshot: None,
             profile_ids: parse_agent_values(source.profile_ids())?,
             created_at: parse_agent_value(source.created_at())?,
             coverage: AgentCoverage::try_from(source.coverage())?,
@@ -2174,6 +2185,12 @@ pub struct AgentContext {
 }
 
 impl AgentContext {
+    pub fn set_head_matches_snapshot(&mut self, matches: Option<bool>) {
+        if let Some(details) = &mut self.snapshot.details {
+            details.set_head_matches_snapshot(matches);
+        }
+    }
+
     pub fn new(
         repository_id: crate::LogicalRepositoryId,
         enabled_capabilities: Vec<crate::AgentCapability>,
@@ -2888,97 +2905,16 @@ impl<'a> AgentImpactProjection<'a> {
     ) -> Result<Self, ImpactProjectionFailure> {
         #[cfg(test)]
         IMPACT_LOOKUP_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if result.filters.max_nodes == 0
-            || result.filters.max_nodes > depgraph_core::MAX_INTERACTIVE_QUERY_TRAVERSAL
-            || result.impacts.len() > result.filters.max_nodes
-        {
-            return Err(ImpactProjectionFailure::TooManyItems);
-        }
-        if is_cancelled() {
-            return Err(ImpactProjectionFailure::Cancelled);
-        }
-        let mut nodes = BTreeMap::new();
-        insert_impact_projection_node(
-            &mut nodes,
-            &result.root.id,
-            &result.root.kind,
-            &result.root.locator,
-            &result.root.display_name,
-            &result.root.properties,
+        let nodes = impact_node_index(
+            Some(&result.root),
+            &result.changed_nodes,
+            result.filters.max_nodes,
+            result
+                .impacts
+                .iter()
+                .map(|item| (&item.node, item.dependency_path.as_slice())),
+            is_cancelled,
         )?;
-        if nodes.len() > result.filters.max_nodes {
-            return Err(ImpactProjectionFailure::TooManyItems);
-        }
-        for impact in &result.impacts {
-            if is_cancelled() {
-                return Err(ImpactProjectionFailure::Cancelled);
-            }
-            insert_impact_projection_node(
-                &mut nodes,
-                &impact.node.id,
-                &impact.node.kind,
-                &impact.node.locator,
-                &impact.node.display_name,
-                &impact.node.properties,
-            )?;
-            if nodes.len() > result.filters.max_nodes {
-                return Err(ImpactProjectionFailure::TooManyItems);
-            }
-        }
-        let mut materialized_path_steps = 0_usize;
-        let mut required_path_nodes = BTreeSet::new();
-        for impact in &result.impacts {
-            if impact.dependency_path.len() > MAX_AGENT_PATH_STEPS {
-                return Err(ContractBuildError::TooManyPathSteps.into());
-            }
-            materialized_path_steps = materialized_path_steps
-                .checked_add(impact.dependency_path.len())
-                .ok_or(ImpactProjectionFailure::TooManyMaterializedPathSteps)?;
-            if materialized_path_steps > depgraph_core::service::MAX_IMPACT_MATERIALIZED_PATH_STEPS
-            {
-                return Err(ImpactProjectionFailure::TooManyMaterializedPathSteps);
-            }
-            for step in &impact.dependency_path {
-                if is_cancelled() {
-                    return Err(ImpactProjectionFailure::Cancelled);
-                }
-                for id in [&step.edge.source, &step.edge.target] {
-                    if !nodes.contains_key(id) {
-                        required_path_nodes.insert(id.clone());
-                    }
-                }
-            }
-        }
-        // Changed nodes are not part of the public response. Scan them once only to enrich path
-        // endpoints that the response actually needs; indexing every changed node could reject a
-        // valid paginated result whose traversal itself stayed within `max_nodes`.
-        for node in &result.changed_nodes {
-            if is_cancelled() {
-                return Err(ImpactProjectionFailure::Cancelled);
-            }
-            if required_path_nodes.remove(&node.id) {
-                insert_impact_projection_node(
-                    &mut nodes,
-                    &node.id,
-                    &node.kind,
-                    &node.locator,
-                    &node.display_name,
-                    &node.properties,
-                )?;
-            }
-        }
-        for id in required_path_nodes {
-            if is_cancelled() {
-                return Err(ImpactProjectionFailure::Cancelled);
-            }
-            nodes.insert(id.clone(), impact_path_node(&id)?);
-        }
-        if nodes.len() > result.filters.max_nodes {
-            return Err(ImpactProjectionFailure::TooManyItems);
-        }
-        if is_cancelled() {
-            return Err(ImpactProjectionFailure::Cancelled);
-        }
         Ok(Self { result, nodes })
     }
 
@@ -2988,43 +2924,13 @@ impl<'a> AgentImpactProjection<'a> {
     ) -> Result<Vec<AgentImpact>, ImpactProjectionFailure> {
         let mut projected = Vec::with_capacity(self.result.impacts.len());
         for impact in &self.result.impacts {
-            if is_cancelled() {
-                return Err(ImpactProjectionFailure::Cancelled);
-            }
-            let node = self
-                .nodes
-                .get(&impact.node.id)
-                .cloned()
-                .ok_or(ContractBuildError::AgentDtoValue)?;
-            let mut dependency_path = Vec::with_capacity(impact.dependency_path.len());
-            for step in &impact.dependency_path {
-                if is_cancelled() {
-                    return Err(ImpactProjectionFailure::Cancelled);
-                }
-                let source = self
-                    .nodes
-                    .get(&step.edge.source)
-                    .cloned()
-                    .ok_or(ContractBuildError::AgentDtoValue)?;
-                let target = self
-                    .nodes
-                    .get(&step.edge.target)
-                    .cloned()
-                    .ok_or(ContractBuildError::AgentDtoValue)?;
-                dependency_path.push(AgentPathStep::new(
-                    source,
-                    AgentEdge::try_from_core_cancellable(step, is_cancelled)?,
-                    target,
-                )?);
-            }
-            projected.push(AgentImpact::new(
-                node,
-                impact
-                    .depth
-                    .try_into()
-                    .map_err(|_| ContractBuildError::TraversalCount)?,
-                parse_agent_value(&impact.changed_node_id)?,
-                dependency_path,
+            projected.push(project_impact_item(
+                &self.nodes,
+                &impact.node.id,
+                impact.depth,
+                &impact.changed_node_id,
+                &impact.dependency_path,
+                is_cancelled,
             )?);
         }
         if is_cancelled() {
@@ -3032,6 +2938,141 @@ impl<'a> AgentImpactProjection<'a> {
         }
         Ok(projected)
     }
+}
+
+fn impact_node_index<'a>(
+    root: Option<&depgraph_store::NodeRecord>,
+    changed_nodes: &[depgraph_store::NodeRecord],
+    max_nodes: usize,
+    rows: impl ExactSizeIterator<
+        Item = (
+            &'a depgraph_store::NodeRecord,
+            &'a [depgraph_core::query::PathStep],
+        ),
+    > + Clone,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<BTreeMap<String, AgentNode>, ImpactProjectionFailure> {
+    if max_nodes == 0
+        || max_nodes > depgraph_core::MAX_INTERACTIVE_QUERY_TRAVERSAL
+        || rows.len() > max_nodes
+    {
+        return Err(ImpactProjectionFailure::TooManyItems);
+    }
+    let mut nodes = BTreeMap::new();
+    for node in root.into_iter().chain(rows.clone().map(|(node, _)| node)) {
+        if is_cancelled() {
+            return Err(ImpactProjectionFailure::Cancelled);
+        }
+        insert_impact_projection_node(
+            &mut nodes,
+            &node.id,
+            &node.kind,
+            &node.locator,
+            &node.display_name,
+            &node.properties,
+        )?;
+        if nodes.len() > max_nodes {
+            return Err(ImpactProjectionFailure::TooManyItems);
+        }
+    }
+    let mut materialized_path_steps = 0_usize;
+    let mut required_path_nodes = BTreeSet::new();
+    for (_, path) in rows {
+        if path.len() > MAX_AGENT_PATH_STEPS {
+            return Err(ContractBuildError::TooManyPathSteps.into());
+        }
+        materialized_path_steps = materialized_path_steps
+            .checked_add(path.len())
+            .ok_or(ImpactProjectionFailure::TooManyMaterializedPathSteps)?;
+        if materialized_path_steps > depgraph_core::service::MAX_IMPACT_MATERIALIZED_PATH_STEPS {
+            return Err(ImpactProjectionFailure::TooManyMaterializedPathSteps);
+        }
+        for step in path {
+            if is_cancelled() {
+                return Err(ImpactProjectionFailure::Cancelled);
+            }
+            for id in [&step.edge.source, &step.edge.target] {
+                if !nodes.contains_key(id) {
+                    required_path_nodes.insert(id.clone());
+                }
+            }
+        }
+    }
+    // Changed nodes are not part of the public response. Scan them once only to enrich path
+    // endpoints that the response actually needs; indexing every changed node could reject a
+    // valid paginated result whose traversal itself stayed within `max_nodes`.
+    for node in changed_nodes {
+        if is_cancelled() {
+            return Err(ImpactProjectionFailure::Cancelled);
+        }
+        if required_path_nodes.remove(&node.id) {
+            insert_impact_projection_node(
+                &mut nodes,
+                &node.id,
+                &node.kind,
+                &node.locator,
+                &node.display_name,
+                &node.properties,
+            )?;
+        }
+    }
+    for id in required_path_nodes {
+        if is_cancelled() {
+            return Err(ImpactProjectionFailure::Cancelled);
+        }
+        nodes.insert(id.clone(), impact_path_node(&id)?);
+    }
+    if nodes.len() > max_nodes {
+        return Err(ImpactProjectionFailure::TooManyItems);
+    }
+    if is_cancelled() {
+        return Err(ImpactProjectionFailure::Cancelled);
+    }
+    Ok(nodes)
+}
+
+fn project_impact_item(
+    nodes: &BTreeMap<String, AgentNode>,
+    node_id: &str,
+    depth: usize,
+    changed_node_id: &str,
+    path: &[depgraph_core::query::PathStep],
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<AgentImpact, ImpactProjectionFailure> {
+    if is_cancelled() {
+        return Err(ImpactProjectionFailure::Cancelled);
+    }
+    let node = nodes
+        .get(node_id)
+        .cloned()
+        .ok_or(ContractBuildError::AgentDtoValue)?;
+    let mut dependency_path = Vec::with_capacity(path.len());
+    for step in path {
+        if is_cancelled() {
+            return Err(ImpactProjectionFailure::Cancelled);
+        }
+        let source = nodes
+            .get(&step.edge.source)
+            .cloned()
+            .ok_or(ContractBuildError::AgentDtoValue)?;
+        let target = nodes
+            .get(&step.edge.target)
+            .cloned()
+            .ok_or(ContractBuildError::AgentDtoValue)?;
+        dependency_path.push(AgentPathStep::new(
+            source,
+            AgentEdge::try_from_core_cancellable(step, is_cancelled)?,
+            target,
+        )?);
+    }
+    Ok(AgentImpact::new(
+        node,
+        depth
+            .try_into()
+            .map_err(|_| ContractBuildError::TraversalCount)?,
+        parse_agent_value(changed_node_id)?,
+        dependency_path,
+    )?)
 }
 
 fn insert_impact_projection_node(
