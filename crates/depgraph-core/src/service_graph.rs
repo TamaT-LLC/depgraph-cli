@@ -48,6 +48,7 @@ pub struct ImpactRequest {
     selector: String,
     changed_since: Option<String>,
     filters: ImpactFilters,
+    allow_partial: bool,
 }
 
 impl ImpactRequest {
@@ -63,7 +64,15 @@ impl ImpactRequest {
             selector,
             changed_since,
             filters,
+            allow_partial: false,
         })
+    }
+
+    /// ノード数・辺数の上限で打ち切った探索の部分結果を許可する。
+    #[must_use]
+    pub const fn with_allow_partial(mut self, allow_partial: bool) -> Self {
+        self.allow_partial = allow_partial;
+        self
     }
 
     #[must_use]
@@ -142,6 +151,7 @@ pub(crate) fn validate_impact_ref_and_filters(
 pub struct ChangedSetImpactRequest {
     changed_since: String,
     filters: ImpactFilters,
+    allow_partial: bool,
 }
 
 impl ChangedSetImpactRequest {
@@ -154,7 +164,15 @@ impl ChangedSetImpactRequest {
         Ok(Self {
             changed_since,
             filters,
+            allow_partial: false,
         })
+    }
+
+    /// ノード数・辺数の上限で打ち切った探索の部分結果を許可する。
+    #[must_use]
+    pub const fn with_allow_partial(mut self, allow_partial: bool) -> Self {
+        self.allow_partial = allow_partial;
+        self
     }
 
     #[must_use]
@@ -790,6 +808,7 @@ impl DepgraphService {
             request.selector(),
             changed_set.as_ref(),
             request.filters(),
+            request.allow_partial,
             cancellation,
         )?;
         Ok((snapshot, result))
@@ -826,6 +845,7 @@ impl DepgraphService {
             &snapshot,
             &changed_set,
             request.filters(),
+            request.allow_partial,
             cancellation,
         )?;
         Ok((snapshot, result))
@@ -839,7 +859,25 @@ impl DepgraphService {
         filters: &ImpactFilters,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
-        let (_, result) = self.paths_impact(snapshot_request, paths, filters, cancellation)?;
+        self.impact_paths_set_with_options(snapshot_request, paths, filters, false, cancellation)
+    }
+
+    /// パス集合の探索でノード数・辺数の上限に達したときの扱いを選択する。
+    pub fn impact_paths_set_with_options(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        paths: impl IntoIterator<Item = impl AsRef<str>>,
+        filters: &ImpactFilters,
+        allow_partial: bool,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
+        let (_, result) = self.paths_impact(
+            snapshot_request,
+            paths,
+            filters,
+            allow_partial,
+            cancellation,
+        )?;
         Ok(result)
     }
 
@@ -848,6 +886,7 @@ impl DepgraphService {
         snapshot_request: &mut SnapshotReadRequest,
         paths: impl IntoIterator<Item = impl AsRef<str>>,
         filters: &ImpactFilters,
+        allow_partial: bool,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ChangedSetImpactServiceResult)> {
         validate_impact_ref_and_filters(None, filters)?;
@@ -859,6 +898,7 @@ impl DepgraphService {
             &snapshot,
             &changed_set,
             filters,
+            allow_partial,
             cancellation,
         )?;
         Ok((snapshot, result))
@@ -921,7 +961,7 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<AffectedTestsResult> {
         let (snapshot, impact) =
-            self.paths_impact(snapshot_request, paths, filters, cancellation)?;
+            self.paths_impact(snapshot_request, paths, filters, false, cancellation)?;
         select_affected_tests(
             &snapshot,
             TestImpact::ChangedSet(impact.impact()),
@@ -1004,6 +1044,7 @@ fn impact_on_snapshot(
     selector: &str,
     changed_set: Option<&GitChangedSet>,
     filters: &ImpactFilters,
+    allow_partial: bool,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<ImpactResult> {
     let result = impact_cancellable(snapshot, selector, changed_set, filters.clone(), || {
@@ -1014,7 +1055,7 @@ fn impact_on_snapshot(
     })?;
     check_impact_cancellation(cancellation)?;
     if !result.complete {
-        return Err(impact_incomplete_error(&result.diagnostics, filters));
+        check_incomplete_impact(&result.diagnostics, filters, allow_partial)?;
     }
     Ok(result)
 }
@@ -1024,12 +1065,19 @@ fn changed_set_service_result(
     snapshot: &GraphSnapshot,
     changed_set: &GitChangedSet,
     filters: &ImpactFilters,
+    allow_partial: bool,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
     Ok(ChangedSetImpactServiceResult {
         snapshot_id: request.snapshot_id().clone(),
         scan_id: snapshot.scan.id.clone(),
-        impact: changed_set_impact_on_snapshot(snapshot, changed_set, filters, cancellation)?,
+        impact: changed_set_impact_on_snapshot(
+            snapshot,
+            changed_set,
+            filters,
+            allow_partial,
+            cancellation,
+        )?,
     })
 }
 
@@ -1040,6 +1088,7 @@ fn changed_set_impact_on_snapshot(
     snapshot: &GraphSnapshot,
     changed_set: &GitChangedSet,
     filters: &ImpactFilters,
+    allow_partial: bool,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<ChangedSetImpactResult> {
     let result = impact_changed_set_cancellable(snapshot, changed_set, filters.clone(), || {
@@ -1048,32 +1097,34 @@ fn changed_set_impact_on_snapshot(
     .map_err(|source| impact_service_error(source, cancellation))?;
     check_impact_cancellation(cancellation)?;
     if !result.complete {
-        return Err(impact_incomplete_error(&result.diagnostics, filters));
+        check_incomplete_impact(&result.diagnostics, filters, allow_partial)?;
     }
     Ok(result)
 }
 
 /// An impact traversal that stopped at its `max_nodes` / `max_edges` result
 /// bound names that bound and the argument that widens it (Issue #581).
-fn impact_incomplete_error(
+fn check_incomplete_impact(
     diagnostics: &[crate::impact::ImpactDiagnostic],
-    filters: &crate::impact::ImpactFilters,
-) -> DepgraphServiceError {
+    filters: &ImpactFilters,
+    allow_partial: bool,
+) -> DepgraphServiceResult<()> {
     let hit = |code: &str| diagnostics.iter().any(|diagnostic| diagnostic.code == code);
-    if hit("impact_node_limit_reached") {
-        DepgraphServiceError::resource_limit(
-            DepgraphResourceLimit::ImpactNodes,
-            saturating_u64(filters.max_nodes),
-            None,
-        )
+    let (limit, maximum) = if hit("impact_node_limit_reached") {
+        (DepgraphResourceLimit::ImpactNodes, filters.max_nodes)
     } else if hit("impact_edge_limit_reached") {
-        DepgraphServiceError::resource_limit(
-            DepgraphResourceLimit::ImpactEdges,
-            saturating_u64(filters.max_edges),
-            None,
-        )
+        (DepgraphResourceLimit::ImpactEdges, filters.max_edges)
     } else {
-        DepgraphServiceError::ResourceExhausted
+        return Err(DepgraphServiceError::ResourceExhausted);
+    };
+    if allow_partial {
+        Ok(())
+    } else {
+        Err(DepgraphServiceError::resource_limit(
+            limit,
+            saturating_u64(maximum),
+            None,
+        ))
     }
 }
 
@@ -3490,6 +3541,41 @@ mod tests {
         snapshot
     }
 
+    #[test]
+    fn partial_impact_preserves_edge_diagnostics_and_rejects_unknown_limits() -> anyhow::Result<()>
+    {
+        let _guard = crate::impact::tests::lock_impact_counters();
+        let snapshot = issue_620_impact_snapshot();
+        let filters = ImpactFilters::new(None, vec![], vec![], 10, 1)?;
+        let token = CancellationToken::new();
+        let changes = paths_changed_set(["src/a.rs"], || false)?;
+        assert!(matches!(
+            impact_on_snapshot(&snapshot, "id:file:a", None, &filters, false, &token),
+            Err(DepgraphServiceError::ResourceLimitExceeded {
+                limit: DepgraphResourceLimit::ImpactEdges,
+                ..
+            })
+        ));
+        let single = impact_on_snapshot(&snapshot, "id:file:a", None, &filters, true, &token)?;
+        let set = changed_set_impact_on_snapshot(&snapshot, &changes, &filters, true, &token)?;
+        assert!(!single.complete);
+        assert!(!set.complete);
+        assert_eq!(single.impacts.len(), 2);
+        assert_eq!(set.impacts.len(), 2);
+        assert_eq!(single.diagnostics[0].code, "impact_edge_limit_reached");
+        assert_eq!(set.diagnostics[0].code, "impact_edge_limit_reached");
+        assert!(matches!(
+            check_incomplete_impact(&[], &filters, true),
+            Err(DepgraphServiceError::ResourceExhausted)
+        ));
+        token.cancel();
+        assert!(matches!(
+            changed_set_impact_on_snapshot(&snapshot, &changes, &filters, true, &token),
+            Err(DepgraphServiceError::Cancelled)
+        ));
+        Ok(())
+    }
+
     /// Issue #620 left `impact` failing on a Rust HIR snapshot of
     /// depgraph-cli itself: its preflight compared each record count with the
     /// 1,000,000 request work budget, and the snapshot has 1,020,958 evidence
@@ -3577,10 +3663,22 @@ mod tests {
         assert_eq!(explicit.impacts[2].changed_paths, ["src/a.rs"]);
         for filters in [&unfiltered, &session] {
             for changed in [None, Some(&changed_set)] {
-                let expected =
-                    impact_on_snapshot(&small, "id:file:a", changed, filters, &cancellation)?;
-                let actual =
-                    impact_on_snapshot(&large, "id:file:a", changed, filters, &cancellation)?;
+                let expected = impact_on_snapshot(
+                    &small,
+                    "id:file:a",
+                    changed,
+                    filters,
+                    false,
+                    &cancellation,
+                )?;
+                let actual = impact_on_snapshot(
+                    &large,
+                    "id:file:a",
+                    changed,
+                    filters,
+                    false,
+                    &cancellation,
+                )?;
                 assert_eq!(
                     expected
                         .impacts
@@ -3594,10 +3692,20 @@ mod tests {
                     serde_json::to_value(&expected).map_err(|_| DepgraphServiceError::Integrity)?
                 );
             }
-            let expected =
-                changed_set_impact_on_snapshot(&small, &changed_set, filters, &cancellation)?;
-            let actual =
-                changed_set_impact_on_snapshot(&large, &changed_set, filters, &cancellation)?;
+            let expected = changed_set_impact_on_snapshot(
+                &small,
+                &changed_set,
+                filters,
+                false,
+                &cancellation,
+            )?;
+            let actual = changed_set_impact_on_snapshot(
+                &large,
+                &changed_set,
+                filters,
+                false,
+                &cancellation,
+            )?;
             assert_eq!(expected.impacts.len(), 3);
             assert_eq!(
                 serde_json::to_value(&actual).map_err(|_| DepgraphServiceError::Integrity)?,

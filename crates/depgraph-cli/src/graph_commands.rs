@@ -319,16 +319,26 @@ pub(crate) fn impact(
     let cancellation = CancellationToken::new();
     let result = match source {
         ImpactSource::Selector(request) => {
-            let result = service.impact(&mut snapshot, &request, &cancellation)?;
+            let result = service.impact(
+                &mut snapshot,
+                &request.with_allow_partial(args.allow_partial),
+                &cancellation,
+            )?;
             print_impact(&snapshot, result.impact().into(), format)?;
             return Ok(0);
         }
-        ImpactSource::Changed(request) => {
-            service.impact_changed_set(&mut snapshot, &request, &cancellation)?
-        }
-        ImpactSource::Paths(input, filters) => {
-            service.impact_paths_set(&mut snapshot, path_lines(&input), &filters, &cancellation)?
-        }
+        ImpactSource::Changed(request) => service.impact_changed_set(
+            &mut snapshot,
+            &request.with_allow_partial(args.allow_partial),
+            &cancellation,
+        )?,
+        ImpactSource::Paths(input, filters) => service.impact_paths_set_with_options(
+            &mut snapshot,
+            path_lines(&input),
+            &filters,
+            args.allow_partial,
+            &cancellation,
+        )?,
     };
     print_impact(&snapshot, result.impact().into(), format)?;
     Ok(0)

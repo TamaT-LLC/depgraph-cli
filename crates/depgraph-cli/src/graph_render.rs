@@ -290,6 +290,13 @@ pub(crate) fn print_impact(
         },
         ImpactFormat::Json | ImpactFormat::Text => {
             let json = matches!(format, ImpactFormat::Json);
+            let complete = match impact {
+                PrImpact::Root(result) => result.complete,
+                PrImpact::ChangedSet(result) => result.complete,
+            };
+            if !json && !complete {
+                println!("partial result: traversal stopped at the node or edge limit");
+            }
             match impact {
                 PrImpact::Root(result) => {
                     print_graph_structured("impact", snapshot, result, json)?;
@@ -458,7 +465,11 @@ fn print_human_impact(result: &ImpactResult) {
     }
     println!(
         "result: impacted={} complete={} impacts={} depth={} profiles={} conditions={}",
-        result.root_impacted,
+        match (result.root_impacted, result.complete) {
+            (true, _) => "true",
+            (false, true) => "false",
+            (false, false) => "unknown",
+        },
         result.complete,
         result.impacts.len(),
         result
@@ -469,7 +480,7 @@ fn print_human_impact(result: &ImpactResult) {
         display_list(&result.filters.profiles),
         display_list(&result.filters.conditions),
     );
-    if !result.root_impacted {
+    if !result.root_impacted && result.complete {
         println!("selected node is not affected by the mapped changed set");
     }
     let labels = NodeLabels::new(

@@ -575,3 +575,89 @@ cat <<EVENTS
     );
     scan().args(["--fail-on", "error"]).assert().code(0);
 }
+
+#[test]
+fn impact_partial_results_are_opt_in_and_never_cached() {
+    let f = Fixture::new();
+    let paths = f._temp.path().join("paths.txt");
+    fs::write(&paths, "lib.go\n").unwrap();
+    for source in [
+        &["file:lib.go"][..],
+        &["--changed", "HEAD"],
+        &["file:lib.go", "--changed", "HEAD"],
+        &["--paths-from", paths.to_str().unwrap()],
+    ] {
+        let mut args = vec!["impact", "--max-nodes", "1"];
+        args.extend_from_slice(source);
+        f.cli(&args).assert().code(3);
+        let mut partial = args.clone();
+        partial.push("--allow-partial");
+        let json = f.json(&partial);
+        let data = &json["data"];
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["impacts"].as_array().unwrap().len(), 1);
+        assert_eq!(data["impacts"][0]["node"]["id"], "lib.go");
+        assert_eq!(data["impacts"][0]["depth"], 0);
+        assert!(
+            data["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "impact_node_limit_reached")
+        );
+        f.cli(&partial)
+            .assert()
+            .code(0)
+            .stdout(contains("partial result: traversal stopped"));
+        f.cli(&args).assert().code(3);
+    }
+    assert_eq!(
+        Store::open_read_only(&f.store)
+            .unwrap()
+            .impact_query_cache_entry_count()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        f.json(&["impact", "file:lib.go", "--allow-partial"]),
+        f.json(&["impact", "file:lib.go"])
+    );
+}
+
+#[test]
+fn incomplete_focus_search_leaves_impact_unknown() {
+    let f = Fixture::new();
+    f.cli(&[
+        "impact",
+        "file:mid.go",
+        "--changed",
+        "HEAD",
+        "--max-nodes",
+        "1",
+        "--allow-partial",
+    ])
+    .assert()
+    .code(0)
+    .stdout(contains("impacted=unknown complete=false"));
+}
+
+#[test]
+fn impact_reports_show_edge_limit_and_partial_status() {
+    let f = Fixture::new();
+    for format in ["markdown", "html"] {
+        f.cli(&[
+            "impact",
+            "--changed",
+            "HEAD",
+            "--max-edges",
+            "1",
+            "--allow-partial",
+            "--format",
+            format,
+        ])
+        .assert()
+        .code(0)
+        .stdout(contains("部分結果"))
+        .stdout(contains("impact traversal stopped after 1 unique edges"));
+    }
+}

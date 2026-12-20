@@ -374,6 +374,9 @@ pub(crate) struct WhyArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ImpactArgs {
+    /// Return partial results with exit code 0 when --max-nodes or --max-edges stops traversal.
+    #[arg(long)]
+    pub(crate) allow_partial: bool,
     #[command(flatten)]
     pub(crate) input: ImpactInput,
     #[arg(long)]

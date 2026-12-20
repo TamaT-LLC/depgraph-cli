@@ -188,17 +188,15 @@ transaction, recomputes the prospective completed snapshot ID, and preserves
 unchanged graph payloads and stable IDs. Failed, cancelled, or crash-recovered
 attempts never move the current snapshot pointer and are removed by the
 existing unreferenced-attempt garbage collector.
-Schema v13 adds a snapshot-, selector-, and filter-scoped impact result cache
-for warm queries issued by independent CLI processes. Cache payloads use a
-versioned content-addressed key and digest, are capped at 128 entries and 8 MiB
-per entry with transactional monotonic LRU ordering, and are discarded on
-contract, snapshot, JSON, or digest mismatch.
-Git changed-set impact bypasses this cache so dirty worktree state is always
-read afresh. Cache maintenance is best-effort, so a concurrent SQLite writer
-cannot make the impact query fail; an unrecorded LRU touch becomes a cache miss
-and uses the normal query path. A cache hit deserializes the same canonical
-`ImpactResult`, so ordering, depth/profile/condition/runtime filters, diagnostics,
-and JSON or human rendering are unchanged.
+
+スキーマ v13 で、スナップショット、セレクター、フィルターごとに結果を保存する
+`impact_query_cache` が追加されました。Store は最大 128 件、1 件あたり最大 8 MiB を保持し、
+利用順に基づいて古いものから削除します。読み出し時に契約バージョン、スナップショット ID、
+JSON、ダイジェストの検証に失敗した結果は使いません。
+現在の CLI の `impact` は、セレクター、
+`--changed`、`--paths-from` のいずれでもこのキャッシュを読み書きしません。
+`--allow-partial` で得た部分結果が後続の照会に再利用されることもありません。
+
 Runtime rows, the completed snapshot, its source mapping, and the current
 pointer are committed in one SQLite transaction; any failure rolls back the
 entire session and leaves the previous completed snapshot queryable. Existing
@@ -232,7 +230,13 @@ bookkeeping to the canonical graph.
 
 ## Impact and Git changed sets
 
-`impact <SELECTOR>` follows incoming dependencies from the selected node and reports a deterministic dependency path, rendered condition, profile correlation, and source evidence for every result. With `--changed <GIT_REF>`, depgraph reads both committed changes from `merge-base(GIT_REF, HEAD)..HEAD` and staged, unstaged, and untracked worktree changes without taking Git locks or invoking external diff/textconv helpers. Changed and renamed paths are correlated to file and semantic node identities through canonical node properties and stored evidence. The selector is the focus: it must depend on a mapped changed node, then reverse traversal reports the focus and its dependents. Repeatable `--profile`, `--condition`, `--phase`, `--session`, and `--environment` filters are exact; runtime environment matching includes its name, runtime, and region. `--depth`, `--max-nodes`, and `--max-edges` bound traversal, and exhausting the node or edge budget exits with code `3`.
+`impact <SELECTOR>` follows incoming dependencies from the selected node and reports a deterministic dependency path, rendered condition, profile correlation, and source evidence for every result. With `--changed <GIT_REF>`, depgraph reads both committed changes from `merge-base(GIT_REF, HEAD)..HEAD` and staged, unstaged, and untracked worktree changes without taking Git locks or invoking external diff/textconv helpers. Changed and renamed paths are correlated to file and semantic node identities through canonical node properties and stored evidence. The selector is the focus: it must depend on a mapped changed node, then reverse traversal reports the focus and its dependents. Repeatable `--profile`, `--condition`, `--phase`, `--session`, and `--environment` filters are exact; runtime environment matching includes its name, runtime, and region. `--depth` bounds reverse traversal depth.
+
+CLI の `impact` は、探索に `--max-nodes` または `--max-edges` の上限を超えるノードや辺が必要になると、既定では終了コード `3` で終了します。MCP の `graph_impact_get` は同じ場合に `RESOURCE_EXHAUSTED` を返します。
+
+CLI で `--allow-partial` を指定すると、探索を打ち切った時点の結果を終了コード `0` で返します。セレクター、`--changed`、両者の併用、`--paths-from` に対応します。たとえば `depgraph impact --changed HEAD --max-nodes 100 --allow-partial --json` を実行すると、打ち切り時は `data.complete` が `false` になり、`data.impacts` に到達済みの結果、`data.diagnostics` に `impact_node_limit_reached` または `impact_edge_limit_reached` が入ります。テキスト、Markdown、HTML でも部分結果であることと上限の診断を表示します。
+
+`data.complete` が `false` のとき、結果に含まれないノードの影響は未確定です。セレクターと `--changed` を併用し、変更ノードへの経路を確認する前に探索が止まると、`root_impacted: false` でも影響がないとは判断できません。前処理や依存経路の生成に対する固定上限の超過、キャンセル、整合性エラーは、`--allow-partial` を指定してもエラーになります。
 
 `impact --changed <GIT_REF>` without a selector runs in changed-set mode. Every node mapped from the changed paths becomes a depth-0 source, and a single multi-source reverse traversal over one Store read reports everything that depends on any of them. To populate `changed_paths`, a bounded reverse traversal then runs per changed path within the nodes already reached; if this attribution exceeds the service preprocessing work limit, the query fails with `ResourceExhausted` (exit code `3`) rather than returning partial attribution. JSON uses `data.mode = "changed_set"`. Each `impacts[]` entry carries the node, its `depth` (distance from the nearest changed node; changed nodes are 0), `changed_node_id`, `changed_paths` (every changed path reaching the node), and a `dependency_path` that runs from the impacted node to the changed node. Changes that map to no node are listed in `unmapped[]` with `status`, `old_path`, `new_path`, and a `reason` of `deleted` or `not_in_snapshot`. The result also includes `mappings`, `changed_nodes`, `diagnostics`, `complete`, `filters`, and `changed_set`. Filters, depth, and the same HEAD requirement apply: a scan `source_revision` that differs from HEAD exits with `2`. Omitting all three inputs (selector, `--changed`, `--paths-from`) exits with code `2`. Like other changed-set impact, this mode bypasses the impact result cache.
 
