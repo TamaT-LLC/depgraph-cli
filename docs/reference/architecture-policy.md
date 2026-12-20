@@ -3,6 +3,59 @@
 [Back to the README](../../README.en.md) · [Usage guide](../guide/usage.en.md)
 
 Architecture rules live in the versioned `[policy]` section of `.depgraph.toml`.
+
+## レイヤー間の直接依存を禁止する
+
+次の例では、`src/ui/` 以下のファイルから `src/data/` 以下のファイルへの直接依存をエラーにします。
+
+```toml
+[policy]
+schema_version = "1.0"
+layers = [
+  { name = "ui", glob = "src/ui/**" },
+  { name = "data", glob = "src/data/**" },
+]
+deny = [{ id = "no-ui-to-data", from = "ui", to = "data" }]
+```
+
+JSON では `[policy]` の中身をそのままオブジェクトにします。`schema_version` は
+`"1.0"` が必須です。`layers`、`deny`、`rules`、`suppressions` は省略すると空配列になります。
+
+- `layers` は最大 256 件です。各レイヤーには一意の名前と、リポジトリ相対パスの glob を 1 つ指定します。
+  他のレイヤーを参照する定義は許可しないため、循環定義も受け付けません。未使用の glob も検証します。
+- `deny` は最大 1,024 件です。`from` と `to` は定義済みのレイヤー名を指定します。
+  逆方向も禁止するには、別の ID でもう 1 件指定します。`severity` は既定の `"error"` と `"warning"` から選べます。
+- レイヤー名とルール ID は英数字で始まる 1〜128 文字の ASCII 英数字、`.`、`_`、`-` で書きます。
+  `deny` と通常の `rules` を通じて ID は一意にします。`suppressions[].rule_id` からも同じ ID を参照できます。
+  JSON Schema は書式と件数を検証します。名前の参照先と ID の重複は読み込み時に Rust 側で検証します。
+
+読み込み時に `deny` の各項目を 1 件の `layer_boundary` ルールに展開し、通常の `rules` の末尾に追加します。
+上の例を通常の記法で書くと次のようになります。
+
+```toml
+[policy]
+schema_version = "1.0"
+
+[[policy.rules]]
+id = "no-ui-to-data"
+kind = "layer_boundary"
+severity = "error"
+source = { kind = "file", field = "path", match = "glob", value = "src/ui/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "src/data/**", cardinality = "many" }
+profiles = {}
+condition = { op = "all", conditions = [] }
+precisions = ["exact", "observed"]
+resolution_statuses = ["resolved"]
+evidence = { kinds = ["source", "semantic"], minimum_spans = 1, primary_only = true }
+```
+
+全プロファイルが対象です。除外とスコープの追加制限はなく、一致するファイルが 0 件でもエラーになりません。
+対象は `resolved` かつ `exact` または `observed` の辺で、`source` または `semantic` の一次証拠が必要です。
+フィルターを変更する場合は通常の記法を使います。再出力、`normalized_identity()`、評価予算の計算は
+展開後のルールを使うため、上の 2 例は同じ扱いになります。
+
+## 条件と抑制を個別に指定する
+
 This example forbids production UI files from depending directly on internal
 data files and limits a suppression to one legacy source file:
 
@@ -90,3 +143,38 @@ suppressed-only results return `0`.
 
 The matching JSON Schema is
 [`schemas/depgraph-policy-v1.schema.json`](../../schemas/depgraph-policy-v1.schema.json).
+
+## CI で合否を判定する
+
+`depgraph_core::policy::PolicyResult` の `gate_passed` に、CI で失敗とする最小重大度を渡します。
+外部から読み込んだ結果は先に `result.validate()?` で検証します。
+
+```rust
+use depgraph_core::policy::PolicyFailOn;
+
+let fail_on = "warning".parse::<PolicyFailOn>()?;
+let passed = result.gate_passed(fail_on);
+```
+
+| しきい値 | 失敗条件 |
+| --- | --- |
+| `error`（既定） | 抑制されていないエラーが 1 件以上 |
+| `warning` | 抑制されていないエラーまたは警告が 1 件以上 |
+| `info` | v1 の違反はエラーと警告の 2 種類なので `warning` と同じ |
+
+`summary.errors` と `summary.warnings` は抑制されていない違反の件数です。
+`summary.suppressed` は抑制済みの件数で、どのしきい値でも合否に影響しません。
+`fail_on` は呼び出し側が指定する API 引数です。`[policy]` の設定や CLI オプションには追加されず、
+既存の `exit_code` は抑制されていないエラーがあるときだけ `1` になります。
+
+既存の違反を残したまま新たな違反を防ぐには、検証済みの基準結果 `baseline` と比較します。
+
+```rust
+let delta = result.gate_summary_since(&baseline);
+let passed = delta.gate_passed(fail_on);
+```
+
+`delta.errors` と `delta.warnings` は、現在抑制されていない違反のうち、
+基準に同じ違反 ID がないもの、抑制が解除されたもの、警告からエラーに上がったものを現在の重大度で数えます。
+違反 ID はルール ID、依存元、依存先、プロファイル、依存経路から決まるため、
+ルール ID や経路が変わった場合も新規として扱います。`delta.suppressed` は現在の抑制済み違反の総数です。

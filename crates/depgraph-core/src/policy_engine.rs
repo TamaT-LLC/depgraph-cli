@@ -7580,8 +7580,8 @@ mod tests {
 
     use super::*;
     use crate::policy::{
-        POLICY_SCHEMA_VERSION, PolicySelectorPattern, PolicySelectorScope, PolicySeverity,
-        PolicySuppressionScope, PolicyThreshold,
+        POLICY_SCHEMA_VERSION, PolicyFailOn, PolicySelectorPattern, PolicySelectorScope,
+        PolicySeverity, PolicySuppressionScope, PolicyThreshold,
     };
 
     fn node(id: &str, path: &str) -> NodeRecord {
@@ -9179,6 +9179,102 @@ mod tests {
         assert_eq!(
             applied.as_ref().map(|value| value.id.as_str()),
             Some("allow-renamed-api")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_deny_uses_the_existing_work_budget_and_gate_after_suppression() -> Result<()> {
+        let graph = snapshot(vec![edge("e1", "a", "b", "profile:production")]);
+        let input = r#"
+            schema_version = "1.0"
+            layers = [{ name = "ui", glob = "src/ui/**" }, { name = "data", glob = "src/data/**" }]
+            deny = [{ id = "boundary", from = "ui", to = "data" }]
+        "#;
+        let policy: PolicyConfig = toml::from_str(input)?;
+        let mut budget = PolicyEvaluationWork::new(usize::MAX);
+        let result = evaluate_policy_with_work("s", &graph, &policy, &mut budget, &mut || false)?;
+        assert_eq!(result.summary.errors, 1);
+        assert_eq!(result.exit_code, 1);
+        assert!(!result.gate_passed(PolicyFailOn::Error));
+        assert!(!result.gate_passed(PolicyFailOn::Warning));
+        assert!(!result.gate_passed(PolicyFailOn::Info));
+        let exhausted =
+            evaluate_policy_cancellable("s", &graph, &policy, budget.used - 1, || false)
+                .unwrap_err();
+        assert!(is_policy_evaluation_resource_exhausted(&exhausted));
+        let cancelled =
+            evaluate_policy_cancellable("s", &graph, &policy, budget.used, || true).unwrap_err();
+        assert!(is_policy_evaluation_cancelled(&cancelled));
+
+        let suppression = r#"
+            [[suppressions]]
+            id = "legacy"
+            rule_id = "boundary"
+            reason = "scheduled migration"
+            scope.source = { kind = "file", field = "path", match = "exact", value = "src/ui/a.ts", cardinality = "one" }
+        "#;
+        let mut policy: PolicyConfig = toml::from_str(&[input, suppression].concat())?;
+        let suppressed = evaluate_policy("s", &graph, &policy)?;
+        assert_eq!(suppressed.summary.suppressed, 1);
+        assert_eq!(suppressed.summary.errors, 0);
+        assert_eq!(suppressed.exit_code, 0);
+        assert!(suppressed.gate_passed(PolicyFailOn::Error));
+        assert!(suppressed.gate_passed(PolicyFailOn::Warning));
+        assert!(suppressed.gate_passed(PolicyFailOn::Info));
+        assert_eq!(result.gate_summary_since(&suppressed), result.summary);
+        assert_eq!(suppressed.gate_summary_since(&result), suppressed.summary);
+
+        let mut warning = policy.rules[0].clone();
+        warning.id = "warn".into();
+        warning.severity = PolicySeverity::Warning;
+        policy.rules.push(warning);
+        let mixed = evaluate_policy("s", &graph, &policy)?;
+        assert_eq!(mixed.summary.suppressed, 1);
+        assert_eq!(mixed.summary.warnings, 1);
+        assert_eq!(mixed.exit_code, 0);
+        assert!(mixed.gate_passed(PolicyFailOn::default()));
+        assert!(!mixed.gate_passed(PolicyFailOn::Warning));
+        assert!(!mixed.gate_passed(PolicyFailOn::Info));
+        assert_eq!(mixed.gate_summary_since(&suppressed), mixed.summary);
+        let unchanged = mixed.gate_summary_since(&mixed);
+        assert_eq!(unchanged.suppressed, 1);
+        assert!(unchanged.gate_passed(PolicyFailOn::Info));
+        mixed.validate()
+    }
+
+    #[test]
+    fn gate_summary_merges_by_violation_identity_and_counts_escalations() -> Result<()> {
+        let graph = snapshot(vec![
+            edge("ab", "a", "b", "profile:production"),
+            edge("ac", "a", "c", "profile:production"),
+        ]);
+        let mut policy = config(rule(PolicyRuleKind::LayerBoundary));
+        policy.rules[0].severity = PolicySeverity::Warning;
+        let baseline = evaluate_policy("before", &graph, &policy)?;
+        assert_eq!(baseline.summary.warnings, 2);
+        let graph = snapshot(vec![
+            edge("ac", "a", "c", "profile:production"),
+            edge("ad", "a", "d", "profile:production"),
+        ]);
+        let current = evaluate_policy("after", &graph, &policy)?;
+        let delta = current.gate_summary_since(&baseline);
+        assert_eq!(delta.warnings, 1);
+        assert!(delta.gate_passed(PolicyFailOn::Error));
+        assert!(!delta.gate_passed(PolicyFailOn::Warning));
+
+        policy.rules[0].severity = PolicySeverity::Error;
+        let escalated = evaluate_policy("after", &graph, &policy)?;
+        assert_eq!(escalated.gate_summary_since(&baseline).errors, 2);
+        assert!(
+            !escalated
+                .gate_summary_since(&current)
+                .gate_passed(PolicyFailOn::Error)
+        );
+        assert!(
+            current
+                .gate_summary_since(&escalated)
+                .gate_passed(PolicyFailOn::Info)
         );
         Ok(())
     }

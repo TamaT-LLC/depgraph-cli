@@ -5,13 +5,59 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schema_version",
-    "rules",
-    "suppressions"
+    "schema_version"
   ],
+  "if": {
+    "required": ["deny"],
+    "properties": {
+      "deny": { "minItems": 1 }
+    }
+  },
+  "then": {
+    "required": ["layers"],
+    "properties": {
+      "layers": { "minItems": 1 }
+    }
+  },
   "properties": {
     "schema_version": {
       "const": "1.0"
+    },
+    "layers": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "glob"],
+        "properties": {
+          "name": { "$ref": "#/$defs/contract_id" },
+          "glob": {
+            "$ref": "#/$defs/normalized_path_value",
+            "pattern": "^[^\\\\\\[\\]\\{\\}]+$"
+          }
+        }
+      }
+    },
+    "deny": {
+      "type": "array",
+      "maxItems": 1024,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "from", "to"],
+        "properties": {
+          "id": { "$ref": "#/$defs/contract_id" },
+          "from": { "$ref": "#/$defs/contract_id" },
+          "to": { "$ref": "#/$defs/contract_id" },
+          "severity": {
+            "$ref": "#/$defs/rule/properties/severity",
+            "default": "error"
+          }
+        }
+      }
     },
     "rules": {
       "type": "array",

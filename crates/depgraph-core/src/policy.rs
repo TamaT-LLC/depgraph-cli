@@ -1,10 +1,16 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
+};
 
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{
     Condition, EvidenceKind, Precision, ResolutionStatus, canonical_json, stable_id_from_value,
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IntoDeserializer, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::{Value, json};
 
 pub const POLICY_SCHEMA_VERSION: &str = "1.0";
@@ -15,13 +21,168 @@ pub const POLICY_SCHEMA: &str = include_str!(concat!(
 ));
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "PolicyObject<PolicyInput>")]
 pub struct PolicyConfig {
     pub schema_version: String,
-    #[serde(default)]
     pub rules: Vec<PolicyRule>,
-    #[serde(default)]
     pub suppressions: Vec<PolicySuppression>,
+}
+
+// 簡略記法は読み込み時だけ扱う。キャッシュ、再出力、評価には通常のルールだけを渡す。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyInput {
+    schema_version: String,
+    #[serde(default)]
+    rules: Vec<PolicyRule>,
+    #[serde(default)]
+    suppressions: Vec<PolicySuppression>,
+    #[serde(default, deserialize_with = "shorthand_items::<_, _, 256>")]
+    layers: Vec<FileLayer>,
+    #[serde(default, deserialize_with = "shorthand_items::<_, _, 1024>")]
+    deny: Vec<LayerDeny>,
+}
+
+// serde の構造体は位置指定の配列も受け付けるため、ポリシーと簡略記法の
+// 各要素はスキーマ通りオブジェクトに限定する。
+struct PolicyObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PolicyObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a policy, layer or deny object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer.deserialize_map(Object(PhantomData)).map(Self)
+    }
+}
+
+fn shorthand_items<'de, D, T, const MAX: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Items<T, const MAX: usize>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for Items<T, MAX> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "an array of at most {MAX} policy shorthand objects")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut items = Vec::new();
+            while let Some(PolicyObject(item)) = seq.next_element::<PolicyObject<T>>()? {
+                if items.len() == MAX {
+                    return Err(serde::de::Error::invalid_length(MAX + 1, &self));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_seq(Items::<T, MAX>(PhantomData))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLayer {
+    name: String,
+    glob: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayerDeny {
+    id: String,
+    from: String,
+    to: String,
+    #[serde(default = "default_deny_severity", deserialize_with = "deny_severity")]
+    severity: PolicySeverity,
+}
+
+fn default_deny_severity() -> PolicySeverity {
+    PolicySeverity::Error
+}
+
+fn deny_severity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PolicySeverity, D::Error> {
+    PolicySeverity::deserialize(String::deserialize(deserializer)?.into_deserializer())
+}
+
+impl TryFrom<PolicyObject<PolicyInput>> for PolicyConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(PolicyObject(input): PolicyObject<PolicyInput>) -> Result<Self> {
+        let mut config = Self {
+            schema_version: input.schema_version,
+            rules: input.rules,
+            suppressions: input.suppressions,
+        };
+        if input.layers.is_empty() && input.deny.is_empty() {
+            return Ok(config);
+        }
+        // レイヤーは他のレイヤーを参照できない。未使用の定義も複製前に検証する。
+        let mut layers = BTreeMap::new();
+        for layer in &input.layers {
+            validate_contract_id("policy layer", &layer.name)?;
+            let selector = PolicySelector {
+                kind: PolicySelectorKind::File,
+                field: PolicySelectorField::Path,
+                match_kind: PolicyMatchKind::Glob,
+                value: layer.glob.clone(),
+                cardinality: PolicySelectorCardinality::Many,
+                exclude: Vec::new(),
+                scope: PolicySelectorScope::default(),
+            };
+            selector
+                .validate()
+                .map_err(|error| anyhow::anyhow!("policy layer {:?} glob: {error}", layer.name))?;
+            if layers.insert(layer.name.as_str(), selector).is_some() {
+                bail!("policy layer {:?} is duplicated", layer.name);
+            }
+        }
+        for deny in input.deny {
+            let resolve = |name: &str| {
+                layers.get(name).cloned().with_context(|| {
+                    format!(
+                        "policy deny {:?} references unknown layer {name:?}",
+                        deny.id
+                    )
+                })
+            };
+            config.rules.push(PolicyRule {
+                source: resolve(&deny.from)?,
+                target: resolve(&deny.to)?,
+                id: deny.id,
+                kind: PolicyRuleKind::LayerBoundary,
+                severity: deny.severity,
+                profiles: PolicyProfileFilter::default(),
+                condition: PolicyCondition::default(),
+                precisions: vec![Precision::Exact, Precision::Observed],
+                resolution_statuses: vec![ResolutionStatus::Resolved],
+                evidence: PolicyEvidenceRequirement {
+                    kinds: vec![EvidenceKind::Source, EvidenceKind::Semantic],
+                    minimum_spans: 1,
+                    primary_only: true,
+                },
+                threshold: None,
+            });
+        }
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 impl Default for PolicyConfig {
@@ -165,6 +326,29 @@ pub enum PolicyRuleKind {
 pub enum PolicySeverity {
     Warning,
     Error,
+}
+
+/// CI の失敗しきい値。v1 の違反には info がないため、Info は Warning と同じ判定になる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyFailOn {
+    Info,
+    Warning,
+    #[default]
+    Error,
+}
+
+impl std::str::FromStr for PolicyFailOn {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "info" => Ok(Self::Info),
+            "warning" => Ok(Self::Warning),
+            "error" => Ok(Self::Error),
+            _ => bail!("invalid policy fail_on {value:?}; expected info, warning, or error"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -999,6 +1183,16 @@ pub struct PolicyViolation {
 }
 
 impl PolicyViolation {
+    fn order_key(&self) -> impl Ord + '_ {
+        (
+            &self.rule_id,
+            &self.source.id,
+            &self.target.id,
+            &self.profile_id,
+            &self.id,
+        )
+    }
+
     pub fn stable_id(
         rule_id: &str,
         source_id: &str,
@@ -1108,6 +1302,16 @@ pub struct PolicyResultSummary {
     pub suppressed: u64,
 }
 
+impl PolicyResultSummary {
+    #[must_use]
+    pub fn gate_passed(&self, fail_on: PolicyFailOn) -> bool {
+        match fail_on {
+            PolicyFailOn::Error => self.errors == 0,
+            PolicyFailOn::Warning | PolicyFailOn::Info => self.errors == 0 && self.warnings == 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyResult {
@@ -1121,6 +1325,34 @@ pub struct PolicyResult {
 }
 
 impl PolicyResult {
+    /// 評価済みの結果を CI 用に判定する。抑制済みの違反と API 変更の通知は対象外。
+    /// 外部から読み込んだ結果は、先に `validate()` で集計との整合性を確認する。
+    #[must_use]
+    pub fn gate_passed(&self, fail_on: PolicyFailOn) -> bool {
+        self.summary.gate_passed(fail_on)
+    }
+
+    /// 検証済みの基準結果から新規発生、抑制解除、重大度上昇した違反を集計する。
+    /// `suppressed` は現在の抑制済み違反の総数。比較は正規順のまま追加領域一定で行う。
+    #[must_use]
+    pub fn gate_summary_since(&self, baseline: &Self) -> PolicyResultSummary {
+        let mut previous = baseline.violations.iter().peekable();
+        summarize_violations(self.violations.iter().filter(|current| {
+            while previous
+                .peek()
+                .is_some_and(|old| old.order_key() < current.order_key())
+            {
+                previous.next();
+            }
+            current.suppression.is_some()
+                || previous.peek().is_none_or(|old| {
+                    old.id != current.id
+                        || old.suppression.is_some()
+                        || old.severity < current.severity
+                })
+        }))
+    }
+
     #[must_use]
     pub fn new(snapshot_id: impl Into<String>, violations: Vec<PolicyViolation>) -> Self {
         Self::with_api_changes(snapshot_id, Vec::new(), violations)
@@ -1150,22 +1382,7 @@ impl PolicyResult {
                     &right.id,
                 ))
         });
-        violations.sort_by(|left, right| {
-            (
-                &left.rule_id,
-                &left.source.id,
-                &left.target.id,
-                &left.profile_id,
-                &left.id,
-            )
-                .cmp(&(
-                    &right.rule_id,
-                    &right.source.id,
-                    &right.target.id,
-                    &right.profile_id,
-                    &right.id,
-                ))
-        });
+        violations.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
         let summary = summarize_violations(&violations);
         let exit_code = u8::from(summary.errors > 0);
         Self {
@@ -1236,22 +1453,7 @@ impl PolicyResult {
             }
         }
         let mut canonical = self.violations.clone();
-        canonical.sort_by(|left, right| {
-            (
-                &left.rule_id,
-                &left.source.id,
-                &left.target.id,
-                &left.profile_id,
-                &left.id,
-            )
-                .cmp(&(
-                    &right.rule_id,
-                    &right.source.id,
-                    &right.target.id,
-                    &right.profile_id,
-                    &right.id,
-                ))
-        });
+        canonical.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
         if canonical != self.violations {
             bail!("policy result violations are not in canonical order");
         }
@@ -1386,7 +1588,9 @@ fn escape_workflow_data(value: &str) -> String {
         .replace('\n', "%0A")
 }
 
-fn summarize_violations(violations: &[PolicyViolation]) -> PolicyResultSummary {
+fn summarize_violations<'a>(
+    violations: impl IntoIterator<Item = &'a PolicyViolation>,
+) -> PolicyResultSummary {
     let mut summary = PolicyResultSummary::default();
     for violation in violations {
         if violation.suppression.is_some() {
@@ -1601,11 +1805,207 @@ mod tests {
         let value: Value = serde_json::from_str(GOLDEN_POLICY)?;
         let policy: PolicyConfig = serde_json::from_value(value.clone())?;
         policy.validate()?;
+        assert_eq!(serde_json::to_value(&policy)?, value);
+        assert_eq!(
+            toml::from_str::<PolicyConfig>(&toml::to_string(&policy)?)?,
+            policy
+        );
 
         let schema: Value = serde_json::from_str(POLICY_SCHEMA)?;
         jsonschema::validator_for(&schema)?
             .validate(&value)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(())
+    }
+
+    fn layer_policy() -> Value {
+        json!({
+            "schema_version": "1.0",
+            "layers": [
+                {"name": "ui", "glob": "src/ui/**"},
+                {"name": "data", "glob": "src/data/**"}
+            ],
+            "deny": [{"id": "no-ui-to-data", "from": "ui", "to": "data"}]
+        })
+    }
+
+    #[test]
+    fn layer_policy_expands_to_the_same_rules_and_identity_in_json_and_toml() -> Result<()> {
+        let schema: Value = serde_json::from_str(POLICY_SCHEMA)?;
+        let validator = jsonschema::validator_for(&schema)?;
+        let short = layer_policy();
+        assert!(validator.is_valid(&short));
+        let parsed: PolicyConfig = serde_json::from_value(short.clone())?;
+        let config = crate::config::Config::parse(
+            r#"
+            [policy]
+            schema_version = "1.0"
+            layers = [
+              { name = "data", glob = "src/data/**" },
+              { name = "ui", glob = "src/ui/**" },
+            ]
+            deny = [{ id = "no-ui-to-data", from = "ui", to = "data", severity = "error" }]
+        "#,
+        )?;
+        let explicit: PolicyConfig = serde_json::from_value(json!({
+            "schema_version": "1.0",
+            "rules": [{
+                "id": "no-ui-to-data", "kind": "layer_boundary", "severity": "error",
+                "source": {"kind":"file","field":"path","match":"glob","value":"src/ui/**","cardinality":"many"},
+                "target": {"kind":"file","field":"path","match":"glob","value":"src/data/**","cardinality":"many"},
+                "profiles": {}, "condition": {"op":"all","conditions":[]},
+                "precisions": ["exact","observed"], "resolution_statuses": ["resolved"],
+                "evidence": {"kinds":["source","semantic"],"minimum_spans":1,"primary_only":true}
+            }]
+        }))?;
+        assert_eq!(parsed, explicit);
+        assert_eq!(
+            config.policy.normalized_identity()?,
+            explicit.normalized_identity()?
+        );
+        let serialized = serde_json::to_value(&parsed)?;
+        assert_eq!(serialized, serde_json::to_value(&explicit)?);
+        assert!(validator.is_valid(&serialized));
+
+        let mut mixed: Value = serde_json::from_str(GOLDEN_POLICY)?;
+        mixed["layers"] = short["layers"].clone();
+        mixed["deny"] = json!([
+            {"id":"a", "from":"ui", "to":"data", "severity":"warning"},
+            {"id":"b", "from":"data", "to":"ui"}
+        ]);
+        assert!(validator.is_valid(&mixed));
+        let first: PolicyConfig = serde_json::from_value(mixed.clone())?;
+        assert_eq!(first.rules.len(), 4);
+        assert_eq!(first.rules[2].severity, PolicySeverity::Warning);
+        mixed["deny"].as_array_mut().unwrap().reverse();
+        let second: PolicyConfig = serde_json::from_value(mixed)?;
+        assert_eq!(first.normalized_identity()?, second.normalized_identity()?);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_policy_rejects_ambiguous_or_missing_references() -> Result<()> {
+        let golden: Value = serde_json::from_str(GOLDEN_POLICY)?;
+        let mut policy = layer_policy();
+        policy["rules"] = golden["rules"].clone();
+        let error = |value| {
+            serde_json::from_value::<PolicyConfig>(value)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error(policy).contains("rule ID \"no-ui-to-data\" is duplicated"));
+        let mut policy = layer_policy();
+        policy["deny"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"no-ui-to-data", "from":"data", "to":"ui"}));
+        assert!(error(policy).contains("duplicated"));
+        let mut policy = layer_policy();
+        policy["layers"][1]["name"] = json!("ui");
+        assert!(error(policy).contains("layer \"ui\" is duplicated"));
+        for field in ["from", "to"] {
+            let mut policy = layer_policy();
+            policy["deny"][0][field] = json!("missing");
+            assert!(error(policy).contains("unknown layer \"missing\""));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shorthand_syntax_and_bounds_match_schema() -> Result<()> {
+        let schema: Value = serde_json::from_str(POLICY_SCHEMA)?;
+        let validator = jsonschema::validator_for(&schema)?;
+        let reject = |value: Value| {
+            assert!(
+                !validator.is_valid(&value),
+                "schema accepted invalid policy"
+            );
+            assert!(
+                serde_json::from_value::<PolicyConfig>(value)
+                    .map(|config| config.validate().is_err())
+                    .unwrap_or(true)
+            );
+        };
+        let mut missing = layer_policy();
+        missing.as_object_mut().unwrap().remove("schema_version");
+        reject(missing);
+        let short = layer_policy();
+        reject(json!(["1.0", [], [], short["layers"], short["deny"]]));
+        assert!(crate::config::Config::parse(
+            r#"policy = ["1.0", [], [], [{name="ui",glob="src/**"}], [{id="a",from="ui",to="ui"}]]"#
+        ).is_err());
+        assert!(
+            crate::config::Config::parse(
+                r#"
+            [policy]
+            schema_version = "1.0"
+            layers = [{name="ui",glob="src/**"}]
+            deny = [{id="a",from="ui",to="ui",severity={warning={}}}]
+        "#
+            )
+            .is_err()
+        );
+        for (field, invalid) in [
+            ("schema_version", json!("2.0")),
+            (
+                "layers",
+                json!([{"name":"a","ref":"b"}, {"name":"b","ref":"a"}]),
+            ),
+            ("layers", json!([{"name":"bad id","glob":"**"}])),
+            ("layers", json!([["ui", "src/**"], ["data", "src/**"]])),
+            ("deny", json!([["rule", "ui", "data"]])),
+            (
+                "deny",
+                json!([{"id":"a","from":"ui","to":"data","severity":{"warning":null}}]),
+            ),
+            (
+                "deny",
+                json!([{"id":"a","from":"ui","to":"data","severity":"info"}]),
+            ),
+            (
+                "deny",
+                json!([{"id":"a","from":"ui","to":"data","extra":true}]),
+            ),
+            ("deny", json!([{"id":"a","from":"ui"}])),
+            ("deny", json!([{"id":"?","from":"ui","to":"data"}])),
+            ("deny", Value::Null),
+        ] {
+            let mut policy = layer_policy();
+            policy[field] = invalid;
+            reject(policy);
+        }
+        for glob in [
+            "",
+            "/src",
+            "../src",
+            "a//b",
+            "src/[a]",
+            "src/{a}",
+            "src\\a",
+            &"a".repeat(1025),
+        ] {
+            let mut policy = layer_policy();
+            policy["layers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"unused","glob":glob}));
+            reject(policy);
+        }
+        for (field, max) in [("layers", 256), ("deny", 1024)] {
+            let mut policy = layer_policy();
+            let items = policy[field].as_array_mut().unwrap();
+            for i in items.len()..=max {
+                items.push(if field == "layers" {
+                    json!({"name":format!("l{i}"),"glob":"src/**"})
+                } else {
+                    json!({"id":format!("r{i}"),"from":"ui","to":"data"})
+                });
+            }
+            reject(policy.clone());
+            policy[field].as_array_mut().unwrap().pop();
+            assert!(validator.is_valid(&policy));
+            serde_json::from_value::<PolicyConfig>(policy)?.validate()?;
+        }
         Ok(())
     }
 
@@ -1860,6 +2260,26 @@ mod tests {
         let parsed: PolicyConfig = serde_json::from_value(invalid_public_api.clone())?;
         assert!(parsed.validate().is_err());
         assert!(validator.validate(&invalid_public_api).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn policy_gate_threshold_is_separate_from_violation_severity() -> Result<()> {
+        assert_eq!(PolicyFailOn::default(), PolicyFailOn::Error);
+        for (text, threshold) in [
+            ("info", PolicyFailOn::Info),
+            ("warning", PolicyFailOn::Warning),
+            ("error", PolicyFailOn::Error),
+        ] {
+            assert_eq!(text.parse::<PolicyFailOn>()?, threshold);
+            assert_eq!(
+                serde_json::from_value::<PolicyFailOn>(json!(text))?,
+                threshold
+            );
+            assert!(PolicyResult::new("empty", Vec::new()).gate_passed(threshold));
+        }
+        assert!("warn".parse::<PolicyFailOn>().is_err());
+        assert!(serde_json::from_value::<PolicySeverity>(json!("info")).is_err());
         Ok(())
     }
 
