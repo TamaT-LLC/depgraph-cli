@@ -10257,6 +10257,8 @@ fn verified_checkpoints_report_whether_a_fresh_run_agrees() {
     };
     let root = tempfile::tempdir().unwrap();
     write_pnpm_workers_project(root.path());
+    // Node.js のバージョン警告に依存せず、両段階に設定を実行しなかった診断を残す。
+    fs::write(root.path().join("vite.config.js"), "export default {};\n").unwrap();
     // The worker probes `node_modules`; it exists before the first scan so
     // only the package added below changes.
     fs::create_dir_all(root.path().join("node_modules")).unwrap();

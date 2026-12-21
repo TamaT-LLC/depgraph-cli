@@ -38,7 +38,22 @@ pub(crate) fn init(args: InitArgs, store: Option<PathBuf>) -> Result<u8> {
 }
 
 pub(crate) async fn scan(args: ScanArgs, store: Option<PathBuf>) -> Result<u8> {
+    run_scan(args, store).await.map_err(|error| {
+        if error
+            .chain()
+            .any(|cause| cause.is::<depgraph_core::config::ScanInputError>())
+        {
+            error.context(DepgraphServiceError::InvalidInput)
+        } else {
+            error
+        }
+    })
+}
+
+async fn run_scan(args: ScanArgs, store: Option<PathBuf>) -> Result<u8> {
     let ScanArgs {
+        exclude,
+        profile,
         path,
         strict,
         fail_on,
@@ -49,51 +64,64 @@ pub(crate) async fn scan(args: ScanArgs, store: Option<PathBuf>) -> Result<u8> {
     } = args;
     let root = canonical_directory(path)?;
     let store_path = store_path(store, &root)?;
+    let options = depgraph_core::scan::ScanOptions {
+        exclude,
+        profiles: profile,
+    };
     if plan || split_plan {
         let config = depgraph_core::Config::load(&root)?;
-        let plan =
-            depgraph_core::analysis_plan::plan_analysis_units(&root, &config, Some(&store_path))?;
-        if split_plan {
-            let split = depgraph_core::analysis_split::plan_default_split(&root, &config, &plan)?;
+        return options.with_plan(config, |config| {
+            let plan = depgraph_core::analysis_plan::plan_analysis_units(
+                &root,
+                config,
+                Some(&store_path),
+            )?;
+            if split_plan {
+                let split =
+                    depgraph_core::analysis_split::plan_default_split(&root, config, &plan)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&split)?);
+                } else {
+                    print_split_plan(&split);
+                }
+                return Ok(0);
+            }
             if json {
-                println!("{}", serde_json::to_string_pretty(&split)?);
+                println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
-                print_split_plan(&split);
+                println!("analysis plan: {}", plan.digest()?);
+                for unit in plan.executable_units() {
+                    println!(
+                        "{} {}: {} files, {} dependencies{}",
+                        unit.adapter.as_str(),
+                        unit.unit_root,
+                        unit.source_paths.len(),
+                        unit.dependency_ids.len(),
+                        if unit.unknown_dependencies {
+                            " (dependency scope incomplete)"
+                        } else {
+                            ""
+                        },
+                    );
+                    print_plan_unknown_references(unit);
+                }
             }
-            return Ok(0);
-        }
-        if json {
-            println!("{}", serde_json::to_string_pretty(&plan)?);
-        } else {
-            println!("analysis plan: {}", plan.digest()?);
-            for unit in plan.executable_units() {
-                println!(
-                    "{} {}: {} files, {} dependencies{}",
-                    unit.adapter.as_str(),
-                    unit.unit_root,
-                    unit.source_paths.len(),
-                    unit.dependency_ids.len(),
-                    if unit.unknown_dependencies {
-                        " (dependency scope incomplete)"
-                    } else {
-                        ""
-                    },
-                );
-                print_plan_unknown_references(unit);
-            }
-        }
-        return Ok(0);
+            Ok(0)
+        });
     }
     let service = store_write_service(&root, &store_path)?;
-    let result = service
-        .scan(&ScanRequest::new(
-            strict,
-            if no_cache {
-                ScanCacheMode::Disabled
-            } else {
-                ScanCacheMode::Enabled
-            },
-        ))
+    let result = options
+        .scan(
+            &service,
+            &ScanRequest::new(
+                strict,
+                if no_cache {
+                    ScanCacheMode::Disabled
+                } else {
+                    ScanCacheMode::Enabled
+                },
+            ),
+        )
         .await?;
     let mut outcome = result.into_outcome();
     // 解析失敗や strict の終了コード、core の昇格判定は変更しない。

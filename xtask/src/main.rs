@@ -1168,6 +1168,16 @@ fn test() -> Result<()> {
         "warnings",
     ]))?;
     run(Command::new("cargo").args(["test", "--workspace", "--locked"]))?;
+    run(Command::new("python3").args([
+        "-I",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "workers/python/tests",
+        "-v",
+    ]))?;
     run(Command::new("node").args([
         "--test",
         "npm/test/launcher.test.mjs",

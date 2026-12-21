@@ -132,6 +132,20 @@ of unresolved sites the request returns. A `--max-traversal` outside
 `1..=1000000` exits with code 2 and
 `invalid service input: max_traversal must be in 1..=1000000`.
 
+## スキャン対象の指定
+
+`scan --exclude <GLOB>` は、`.depgraph.toml` の `[scan]` にある `exclude` 配列に、今回の除外条件を追加します。
+リポジトリ直下の `fixtures` 以下は `fixtures` または `fixtures/**`、任意の階層の `fixtures` 以下は `**/fixtures/**` で指定します。
+不正な glob、絶対パス、`..` を含む指定は終了コード 2 になります。
+
+一致したパスは言語検出に使うファイル一覧から外れます。Go・Rust・Web では `scan --plan` のソース一覧から、Python ではワーカーに渡す `--inventory-file` からも外れます。
+例えば `fixtures/**` を指定すると、同ディレクトリ内の `.go`、`.rs`、`.ts`、`.py` のソースはスキャン結果のファイルノードに含まれません。
+
+`scan --profile <PROFILE>` は `rust`、`go`、`web`、`python`、または `[profiles]` の `web_environments` にある環境名（既定は `browser` と `server`）を受け付けます。
+複数指定すると対象を合わせます。`web` は設定済みの全環境を選びます。未知の名前や除外後に対象言語を検出できない指定は終了コード 2 になります。
+既定の Web 環境で `scan --strict --profile browser` を実行すると、`server` が対象から外れるため、`default-profile-matrix-incomplete` の診断を返し、終了コード 1 になります。
+除外条件と選択したプロファイルはスナップショットのキャッシュキーに反映されます。
+
 ## Profile planning
 
 `profiles plan` is read-only and uses only a bounded static inventory. Its human

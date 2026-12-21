@@ -12,6 +12,11 @@
 設定ファイルは必須ではありません。
 `depgraph init /path/to/repository`を実行したときだけ`.depgraph.toml`を書き込みます。
 
+テスト用データを毎回除外するには、`.depgraph.toml` の `[scan]` に `exclude = ["testdata/**", "fixtures/**"]` と書きます。
+今回だけリポジトリ直下の `fixtures` を除くには `--exclude fixtures` を使います。任意の階層の同名ディレクトリを除くには `--exclude '**/fixtures/**'` と指定します。
+除外したソースは言語検出に使われず、Go・Rust・Web・Python のスキャン結果にファイルノードとして残りません。
+`--profile` で解析する言語や Web 環境を絞り込めます。どちらのオプションも複数回指定できます。
+
 Go・Webのスキャンは、先にディレクトリとworkspaceを調べてから、解析単位とsource batchごとに処理します。
 同じ保存先で`scan`を再実行すると、入力とworkerの互換性を確かめたうえで、完了済みの処理を再利用します。
 既定では全体の時間制限はありません。
@@ -230,7 +235,7 @@ RustとWebの詳しい条件は[解析結果の完全性（英語）](../referen
 
 - セレクター、`--changed`、`--paths-from` のいずれも指定しない場合は 2 です。
 - `--changed` でスキャンの `source_revision` が HEAD と一致しない場合は 2 です。
-- 探索の上限を超えた場合は 3 です。
+- ノード数または辺数の上限で探索が止まると、既定では 3 です。`--allow-partial` を指定すると 0 で終了し、JSON の `data.complete` が `false` になります。このとき、結果にないノードへの影響は未確定です。
 
 ### パス一覧から影響とテストを調べる
 

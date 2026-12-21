@@ -1,4 +1,5 @@
 use assert_cmd::Command;
+use depgraph_core::worker::{AdapterKind, locate_worker};
 use depgraph_store::Store;
 use predicates::str::contains;
 use serde_json::{Value, json};
@@ -77,12 +78,25 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn empty() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let store = temp.path().join("graph.db");
+        Self {
+            _temp: temp,
+            root,
+            store,
+        }
+    }
+
+    fn new() -> Self {
+        let Self {
+            _temp: temp,
+            root,
+            store,
+        } = Self::empty();
         let git = |args: &[&str]| {
             let run = Command::new("git")
                 .current_dir(&root)
@@ -534,10 +548,8 @@ fn audit_reports_share_the_existing_audit_command() {
 }
 
 #[cfg(unix)]
-#[test]
-fn scan_gate_preserves_the_completed_warning_snapshot() {
+fn go_worker(f: &Fixture) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
     let worker = f.store.with_file_name("go-worker");
     let mut script = String::from(
         r#"#!/bin/sh
@@ -558,6 +570,14 @@ cat <<EVENTS
     script.push_str("EVENTS\n");
     fs::write(&worker, script).unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    worker
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_gate_preserves_the_completed_warning_snapshot() {
+    let f = Fixture::new();
+    let worker = go_worker(&f);
     let scan = || {
         let mut cmd = f.cli(&["scan", "--json", "--no-cache"]);
         cmd.env("DEPGRAPH_GO_WORKER", &worker);
@@ -660,4 +680,265 @@ fn impact_reports_show_edge_limit_and_partial_status() {
         .stdout(contains("部分結果"))
         .stdout(contains("impact traversal stopped after 1 unique edges"));
     }
+}
+
+#[test]
+fn strict_browser_scan_rejects_incomplete_default_matrix() {
+    let f = Fixture::empty();
+    fs::write(f.root.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+    fs::write(f.root.join("main.ts"), "export const kept = 1;\n").unwrap();
+    let run = f
+        .cli(&["scan", "--strict", "--profile", "browser", "--json"])
+        .assert()
+        .code(1);
+    let report: Value = serde_json::from_slice(&run.get_output().stdout).unwrap();
+    assert_eq!(report["status"], "policy_failed");
+    assert_eq!(
+        report["diagnostics"][0]["code"],
+        "default-profile-matrix-incomplete"
+    );
+    assert_eq!(report["diagnostics"][0]["severity"], "error");
+}
+
+fn check_source_exclusion(
+    adapter: AdapterKind,
+    manifest: (&str, &str),
+    kept: (&str, &str),
+    excluded: (&str, &str),
+) {
+    let f = Fixture::empty();
+    for (path, contents) in [manifest, kept, excluded] {
+        let file = f.root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, contents).unwrap();
+    }
+    let planned = |args: &[&str]| {
+        let plan = f.json(&[&["scan", "--plan"][..], args].concat());
+        plan["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|unit| unit["source_paths"].as_array().unwrap())
+            .map(|path| path.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let args = ["--exclude", "fixtures/**"];
+    let baseline = planned(&[]);
+    assert!(baseline.iter().any(|path| path == excluded.0));
+    assert_eq!(planned(&args), [kept.0]);
+
+    // cargo test -p depgraph-cli 単独では他言語のワーカーはビルドされない。
+    // cargo xtask build 後は各実ワーカーが Store に出力したファイルも照合する。
+    if let Err(error) = locate_worker(adapter) {
+        eprintln!("skipping {} worker output check: {error}", adapter.name());
+        return;
+    }
+    let graph_files = |args: &[&str]| {
+        let report = f.json(&[&["scan", "--no-cache"][..], args].concat());
+        let graph = Store::open(&f.store)
+            .unwrap()
+            .load_snapshot(report["scan_id"].as_str().unwrap())
+            .unwrap();
+        graph
+            .nodes
+            .into_iter()
+            .filter(|node| node.kind == "file")
+            .map(|node| node.display_name)
+            .collect::<Vec<_>>()
+    };
+    let baseline = graph_files(&[]);
+    assert!(baseline.iter().any(|path| path == kept.0));
+    assert!(baseline.iter().any(|path| path == excluded.0));
+    let filtered = graph_files(&args);
+    assert!(filtered.iter().any(|path| path == kept.0));
+    assert!(!filtered.iter().any(|path| path == excluded.0));
+    fs::write(
+        f.root.join(".depgraph.toml"),
+        "[scan]\nexclude = ['fixtures/**']\n",
+    )
+    .unwrap();
+    let configured = graph_files(&[]);
+    assert!(configured.iter().any(|path| path == kept.0));
+    assert!(!configured.iter().any(|path| path == excluded.0));
+}
+
+#[test]
+fn scan_excludes_go_source_from_plan_and_graph() {
+    check_source_exclusion(
+        AdapterKind::Go,
+        ("go.mod", "module demo.test/dg\n\ngo 1.26.1\n"),
+        ("app.go", "package app\nfunc Kept() {}\n"),
+        ("fixtures/demo.go", "package demo\nfunc Excluded() {}\n"),
+    );
+}
+
+#[test]
+fn scan_excludes_rust_source_from_plan_and_graph() {
+    check_source_exclusion(
+        AdapterKind::Rust,
+        (
+            "Cargo.toml",
+            "[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n",
+        ),
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("fixtures/demo.rs", "pub fn excluded() {}\n"),
+    );
+}
+
+#[test]
+fn scan_excludes_web_source_from_plan_and_graph() {
+    check_source_exclusion(
+        AdapterKind::Web,
+        ("package.json", r#"{"name":"demo","version":"1.0.0"}"#),
+        ("main.ts", "export const kept = 1;\n"),
+        ("fixtures/demo.ts", "export const excluded = 1;\n"),
+    );
+}
+
+#[test]
+fn scan_rejects_invalid_selectors_and_config() {
+    let f = Fixture::new();
+    f.cli(&["scan", "--exclude", "["]).assert().code(2);
+    f.cli(&["scan", "--exclude", "../fixtures/**"])
+        .assert()
+        .code(2);
+    f.cli(&["scan", "--plan", "--exclude", "/tmp/**"])
+        .assert()
+        .code(2);
+    f.cli(&["scan", "--profile", "go", "--profile", "missing"])
+        .assert()
+        .code(2)
+        .stderr(contains("unknown scan --profile"));
+    f.cli(&["scan", "--profile", "python"]).assert().code(2);
+    f.cli(&["scan", "--profile", "security policy"])
+        .assert()
+        .code(2);
+    f.cli(&["scan", "--exclude", "../security policy"])
+        .assert()
+        .code(2);
+    fs::write(f.root.join(".depgraph.toml"), "[scan]\nexclude=['[']\n").unwrap();
+    f.cli(&["scan"]).assert().code(2);
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_combines_exclusions_and_recomputes_the_python_snapshot() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join(".depgraph.toml"),
+        "[scan]\nexclude=['*.go', 'go.mod', 'testdata/**']\n",
+    )
+    .unwrap();
+    fs::create_dir(f.root.join("fixtures")).unwrap();
+    fs::create_dir(f.root.join("testdata")).unwrap();
+    for file in [
+        "app.py",
+        "fixtures/demo.py",
+        "testdata/extra.py",
+        "local.py",
+    ] {
+        fs::write(f.root.join(file), "value = 1\n").unwrap();
+    }
+    let scan = |args: &[&str], hit: bool| {
+        let run = f
+            .cli(&["scan", "--json"])
+            .args(args)
+            .env_remove("DEPGRAPH_PYTHON_WORKER")
+            .assert()
+            .code(0);
+        let out: Value = serde_json::from_slice(&run.get_output().stdout).unwrap();
+        let events = out["cache_events"].as_array().unwrap();
+        assert!(
+            events.iter().any(|event| event["layer"] == "semantic"
+                && event["outcome"] == if hit { "hit" } else { "stored" }),
+            "{events:?}"
+        );
+        let graph = Store::open(&f.store)
+            .unwrap()
+            .load_snapshot(out["scan_id"].as_str().unwrap())
+            .unwrap();
+        let mut paths: Vec<_> = graph
+            .nodes
+            .into_iter()
+            .filter(|node| node.kind == "file")
+            .map(|node| node.display_name)
+            .collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(scan(&[], false), ["app.py", "fixtures/demo.py", "local.py"]);
+    let args = ["--exclude", "fixtures/**", "--exclude", "local.py"];
+    assert_eq!(scan(&args, false), ["app.py"]);
+    assert_eq!(
+        scan(&["--exclude", "fixtures", "--exclude", "local.py"], false),
+        ["app.py"]
+    );
+    fs::write(f.root.join("fixtures/demo.py"), "changed = True\n").unwrap();
+    assert_eq!(scan(&args, true), ["app.py"]);
+    assert_eq!(
+        scan(&["--exclude", "local.py"], false),
+        ["app.py", "fixtures/demo.py"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_selects_only_requested_profiles_with_cli_under_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let worker = go_worker(&f);
+    let binary = f.root.join("depgraph");
+    fs::copy(env!("CARGO_BIN_EXE_depgraph"), &binary).unwrap();
+    let marker = f.root.join("executed");
+    let script = f.root.join("app.py");
+    fs::write(&script, format!("open({marker:?}, 'w').close()\n")).unwrap();
+    let fake = f.root.join("python3");
+    fs::write(
+        &fake,
+        format!("#!/bin/sh\ntouch '{0}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(f.root.clone()).chain(std::env::split_paths(&path)))
+            .unwrap();
+    let scan = || {
+        let mut cmd = Command::new(&binary);
+        cmd.current_dir(&f.root)
+            .arg("--store")
+            .arg(&f.store)
+            .args(["scan", "--json"])
+            .env("PATH", &path)
+            .env("DEPGRAPH_GO_WORKER", &worker)
+            .env_remove("DEPGRAPH_PYTHON_WORKER");
+        cmd
+    };
+    let languages = |args: &[&str]| {
+        let run = scan().args(args).assert().code(0);
+        let report: Value = serde_json::from_slice(&run.get_output().stdout).unwrap();
+        let graph = Store::open(&f.store)
+            .unwrap()
+            .load_snapshot(report["scan_id"].as_str().unwrap())
+            .unwrap();
+        let mut result: Vec<_> = graph
+            .profiles
+            .into_iter()
+            .map(|profile| profile.language)
+            .collect();
+        result.sort();
+        result
+    };
+    assert_eq!(languages(&[]), ["go", "python"]);
+    assert_eq!(languages(&["--profile", "python"]), ["python"]);
+    assert_eq!(languages(&["--profile", "go"]), ["go"]);
+    assert_eq!(
+        languages(&["--profile", "go", "--profile", "python"]),
+        ["go", "python"]
+    );
+    scan()
+        .env("DEPGRAPH_PYTHON_WORKER", &script)
+        .assert()
+        .code(4);
+    assert!(!marker.exists());
 }

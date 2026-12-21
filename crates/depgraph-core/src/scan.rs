@@ -39,7 +39,7 @@ use crate::{
         validate_scan_cache_hit_inputs,
     },
     cancellation::CancellationToken,
-    config::{Config, StoreConfig},
+    config::{Config, ScanInputError, StoreConfig},
     health::{
         HEALTH_ANALYZER_VERSION, HEALTH_FINDING_CONTRACT_VERSION, health_policy_config_digest,
     },
@@ -50,7 +50,7 @@ use crate::{
     },
     profile_selection_preview::plan_repository_profiles,
     profile_selection_rank::profile_selection_doctor_status,
-    repository_inventory::build_repository_file_inventory,
+    repository_inventory::{InventoryFilter, SCAN_FILTER, build_repository_file_inventory},
     service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
     worker::{
         AdapterKind, EncodedEvent, WorkerEvents, WorkerFailureKind, WorkerOutput, WorkerSpec,
@@ -480,6 +480,71 @@ fn preflight_workers(
     }
 }
 
+/// CLI の指定はこの呼び出しにだけ適用し、サービスのロック・キャンセル処理を共有する。
+#[derive(Default)]
+pub struct ScanOptions {
+    pub exclude: Vec<String>,
+    pub profiles: Vec<String>,
+}
+
+tokio::task_local! {
+    static SCAN_OPTIONS: ScanOptions;
+}
+
+impl ScanOptions {
+    pub async fn scan(
+        self,
+        service: &crate::service::DepgraphService,
+        request: &crate::service::ScanRequest,
+    ) -> crate::service::DepgraphServiceResult<crate::service::ScanServiceOutcome> {
+        SCAN_OPTIONS.scope(self, service.scan(request)).await
+    }
+
+    pub fn with_plan<T>(
+        &self,
+        mut config: Config,
+        plan: impl FnOnce(&Config) -> Result<T>,
+    ) -> Result<T> {
+        self.apply(&mut config)?;
+        let filter = InventoryFilter::new(&config)?;
+        SCAN_FILTER.sync_scope(filter, || plan(&config))
+    }
+
+    fn apply(&self, config: &mut Config) -> Result<()> {
+        config.scan.exclude.extend_from_slice(&self.exclude);
+        config.scan.exclude.sort();
+        config.scan.exclude.dedup();
+        if self.profiles.is_empty() {
+            return Ok(());
+        }
+        let mut available = config
+            .profiles
+            .web_environments
+            .iter()
+            .map(|env| env.trim().to_lowercase())
+            .filter(|env| !env.is_empty())
+            .collect::<BTreeSet<_>>();
+        // Web ワーカーも空の環境リストには既定値を使う。
+        if available.is_empty() {
+            available.extend(crate::config::ProfileConfig::default().web_environments);
+        }
+        let mut environments = BTreeSet::new();
+        for name in &self.profiles {
+            if AdapterKind::from_name(name).is_some() || name == "python" {
+                config.selected_languages.insert(name.clone());
+            } else if available.contains(name) {
+                environments.insert(name.clone());
+            } else {
+                return Err(ScanInputError::UnknownProfile(name.clone()).into());
+            }
+        }
+        if !environments.is_empty() && config.selected_languages.insert("web".to_owned()) {
+            config.profiles.web_environments = environments.into_iter().collect();
+        }
+        Ok(())
+    }
+}
+
 pub async fn run_scan(
     store: &mut Store,
     root: PathBuf,
@@ -588,16 +653,30 @@ async fn prepare_scan_with_cache_mode_and_cancellation(
         operation_id: mode.operation_id,
         operation_identity: mode.operation_identity,
     };
-    let mut outcome = run_scan_with_cache_mode_and_cancellation_inner(
-        store,
-        root,
-        config,
-        strict,
-        cache_mode,
-        cancellation,
-        &mut promotion,
-    )
-    .await?;
+    let mut effective = Cow::Borrowed(config);
+    SCAN_OPTIONS
+        .try_with(|options| {
+            if options.profiles.is_empty() && options.exclude.is_empty() {
+                return Ok(());
+            }
+            options.apply(effective.to_mut())
+        })
+        .unwrap_or(Ok(()))?;
+    let filter = InventoryFilter::new(&effective)?;
+    let mut outcome = SCAN_FILTER
+        .scope(
+            filter,
+            run_scan_with_cache_mode_and_cancellation_inner(
+                store,
+                root,
+                &effective,
+                strict,
+                cache_mode,
+                cancellation,
+                &mut promotion,
+            ),
+        )
+        .await?;
     if scan_profile_enabled() {
         let dependency_sites = outcome.coverage.dependency_sites;
         let performance = outcome
@@ -722,7 +801,10 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             );
         }
     };
-    let adapters = detect_adapters_from_paths(&initial_inventory.paths);
+    let mut adapters = detect_adapters_from_paths(&initial_inventory.paths);
+    if !config.selected_languages.is_empty() {
+        adapters.retain(|adapter| config.selected_languages.contains(adapter.name()));
+    }
     if cancellation.is_cancelled() {
         return cancel_scan(store, &scan_id);
     }
@@ -3985,6 +4067,28 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(counts, [None, Some(1), None, None]);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_profiles_restrict_configured_web_environments() -> Result<()> {
+        let config = Config::parse("[profiles]\nweb_environments = ['browser', 'edge']")?;
+        let select = |names: &[&str]| {
+            let options = ScanOptions {
+                exclude: vec![],
+                profiles: names.iter().map(|name| name.to_string()).collect(),
+            };
+            options.with_plan(config.clone(), |effective| {
+                Ok(effective.profiles.web_environments.clone())
+            })
+        };
+        assert_eq!(select(&["edge"])?, ["edge"]);
+        assert_eq!(
+            select(&["browser", "edge", "browser"])?,
+            ["browser", "edge"]
+        );
+        assert_eq!(select(&["web", "edge"])?, ["browser", "edge"]);
+        assert!(select(&["edge", "server"]).is_err());
         Ok(())
     }
 

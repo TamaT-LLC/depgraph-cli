@@ -201,6 +201,12 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ScanArgs {
+    /// Exclude a repository-relative glob. Repeat to add patterns to scan.exclude.
+    #[arg(long, value_name = "GLOB")]
+    pub(crate) exclude: Vec<String>,
+    /// Select rust, go, web, python or a configured Web environment. Repeat to combine.
+    #[arg(long, value_name = "PROFILE")]
+    pub(crate) profile: Vec<String>,
     #[arg(default_value = ".")]
     pub(crate) path: PathBuf,
     #[arg(long)]
