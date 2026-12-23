@@ -1,0 +1,566 @@
+use crate::cli_args::{
+    AuditArgs, CleanupArgs, HealthArgs, HealthNested, HotspotsArgs, InteractiveOutputArgs,
+    PolicyArgs, RuntimeCommands,
+};
+use crate::health_render;
+use crate::output::{
+    partial_page_budget, print_graph_page, print_graph_structured, print_interactive_page,
+    print_snapshot_json, print_structured,
+};
+use crate::service::{
+    canonical_directory, cli_snapshot_selector, health_snapshot_request,
+    repository_relative_cli_input, snapshot_read_service, store_path, store_write_service,
+};
+use anyhow::{Context, Result};
+use depgraph_agent_contract::AgentRuntimeOutcome;
+use depgraph_core::service::{
+    DepgraphServiceError, HealthAuditRequest, HealthFindingGetRequest, HealthFindingsRequest,
+    HealthHotspotsRequest, HealthSummaryRequest, MAX_HEALTH_FINDINGS, PolicyEvaluateRequest,
+    RuntimeValidateRequest, SnapshotLocator, SnapshotReadRequest,
+};
+use depgraph_core::{
+    CancellationToken, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES, DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS,
+    HotspotWeights, InteractiveQueryPageRequest, PolicyAnnotation, paginate_interactive_query,
+    render_github_annotations, validate_interactive_query_bounds,
+};
+use std::path::PathBuf;
+
+pub(crate) fn runtime(
+    command: RuntimeCommands,
+    store: Option<PathBuf>,
+    scan_id: Option<String>,
+) -> Result<u8> {
+    match command {
+        RuntimeCommands::Validate { trace, file, json } => {
+            let repository_root = canonical_directory(std::env::current_dir()?)?;
+            let store_path = store_path(store, &repository_root)?;
+            let service = snapshot_read_service(&repository_root, &store_path)?;
+            let request = RuntimeValidateRequest {
+                trace,
+                trace_file: file
+                    .map(|path| repository_relative_cli_input(&path))
+                    .transpose()?,
+                snapshot: cli_snapshot_selector(scan_id),
+            };
+            let found = service.runtime_validate(&request, &CancellationToken::new())?;
+            let result = found.trace();
+            print_structured("runtime.validate", found.scan_id().to_owned(), result, json)?;
+            if !json {
+                println!("runtime trace: valid");
+                println!("schema: {}", result.schema_version);
+                println!("session: {}", result.session.id);
+                println!(
+                    "profile: {}",
+                    result
+                        .profile_match
+                        .parent_profile_id
+                        .as_deref()
+                        .unwrap_or("unresolved")
+                );
+                println!(
+                    "events: {} ({} resolved, {} external, {} unresolved)",
+                    result.summary.events,
+                    result.summary.resolved_targets,
+                    result.summary.external_targets,
+                    result.summary.unresolved_targets
+                );
+                println!("redacted values: {}", result.summary.redacted_values);
+            }
+            Ok(0)
+        }
+        RuntimeCommands::Import {
+            trace_file,
+            trace,
+            json,
+        } => {
+            let root = canonical_directory(std::env::current_dir()?)?;
+            let store_path = store_path(store, &root)?;
+            let service = store_write_service(&root, &store_path)?;
+            let request = RuntimeValidateRequest {
+                trace,
+                trace_file: trace_file
+                    .map(|path| repository_relative_cli_input(&path))
+                    .transpose()?,
+                snapshot: cli_snapshot_selector(scan_id),
+            };
+            let imported = service.runtime_import(&request, &CancellationToken::new())?;
+            let result = AgentRuntimeOutcome::try_from(&imported)
+                .map_err(|_| anyhow::anyhow!("runtime import result is invalid"))?;
+            print_structured(
+                "runtime.import",
+                imported.scan_id().to_owned(),
+                &result,
+                json,
+            )?;
+            if !json {
+                println!("runtime session: {}", result.session_id().as_str());
+                println!("snapshot: {}", result.snapshot_id().as_str());
+                println!(
+                    "status: {}",
+                    match result.status() {
+                        depgraph_agent_contract::AgentRuntimeStatus::Completed => "completed",
+                        depgraph_agent_contract::AgentRuntimeStatus::Partial => "partial",
+                    }
+                );
+                println!("deduplicated: {}", result.deduplicated());
+            }
+            Ok(0)
+        }
+    }
+}
+
+pub(crate) fn policy(args: PolicyArgs, store: Option<PathBuf>) -> Result<u8> {
+    let PolicyArgs {
+        from,
+        to,
+        json,
+        github_annotations,
+    } = args;
+    let root = canonical_directory(std::env::current_dir()?)?;
+    let store_path = store_path(store, &root)?;
+    let service = snapshot_read_service(&root, &store_path)?;
+    let request =
+        PolicyEvaluateRequest::new(SnapshotLocator::parse(&from)?, SnapshotLocator::parse(&to)?);
+    let output = service
+        .policy_evaluate(&request, &CancellationToken::new())
+        .context("snapshot selector resolution failed")?;
+    let result = &output.result;
+    if github_annotations {
+        let annotations = output
+            .annotations
+            .iter()
+            .map(|annotation| PolicyAnnotation {
+                violation_id: annotation.violation_id.clone(),
+                rule_id: annotation.rule_id.clone(),
+                level: annotation.level,
+                path: annotation.path.clone(),
+                start_line: annotation.start_line,
+                start_column: annotation.start_column,
+                end_line: annotation.end_line,
+                end_column: annotation.end_column,
+                title: annotation.title.clone(),
+                message: annotation.message.clone(),
+            })
+            .collect::<Vec<_>>();
+        print!("{}", render_github_annotations(&annotations));
+    } else if json {
+        print_snapshot_json("policy", &output)?;
+    } else {
+        println!(
+            "policy: {} API changes, {} errors, {} warnings, {} suppressed",
+            result.api_changes.len(),
+            result.summary.errors,
+            result.summary.warnings,
+            result.summary.suppressed
+        );
+        for change in &result.api_changes {
+            let entity = change
+                .after
+                .as_ref()
+                .or(change.before.as_ref())
+                .context("public API change has no entity")?;
+            println!(
+                "API {:?} [{}] {}",
+                change.kind,
+                if change.breaking {
+                    "breaking"
+                } else {
+                    "compatible"
+                },
+                entity.locator
+            );
+        }
+        for violation in &result.violations {
+            let state = violation
+                .suppression
+                .as_ref()
+                .map_or("active", |_| "suppressed");
+            println!(
+                "policy {} [{}] {}: {} -> {}",
+                violation.rule_id,
+                state,
+                violation.message,
+                violation.source.locator,
+                violation.target.locator
+            );
+        }
+    }
+    Ok(result.exit_code)
+}
+
+pub(crate) fn health(
+    args: HealthArgs,
+    store: Option<PathBuf>,
+    scan_id: Option<String>,
+) -> Result<u8> {
+    let HealthArgs {
+        command,
+        json,
+        kind,
+        allow_partial,
+    } = args;
+    match command {
+        None => {
+            let kinds = if kind.is_empty() {
+                None
+            } else {
+                Some(
+                    health_render::parse_snapshot_kinds(&kind)
+                        .map_err(|_| DepgraphServiceError::InvalidInput)?,
+                )
+            };
+            let (service, mut snapshot) = health_snapshot_request(store, scan_id.as_deref())?;
+            let result = service.health_summary(
+                &mut snapshot,
+                &HealthSummaryRequest::try_new(kinds)?.with_allow_partial(allow_partial),
+                &CancellationToken::new(),
+            )?;
+            print_graph_structured(
+                "health",
+                &snapshot,
+                &health_render::CliHealthSummaryView {
+                    snapshot_id: result.snapshot_id().as_str(),
+                    scan_id: result.scan_id(),
+                    collection_digest: result.collection_digest(),
+                    counts_by_kind: result.counts_by_kind(),
+                    counts_by_confidence: result.counts_by_confidence(),
+                    coverage: result.coverage(),
+                    partial_ranges: result.partial(),
+                    execution: result.diagnostics(),
+                },
+                json,
+            )?;
+            if !json {
+                health_render::print_health_summary_human(&result);
+            }
+            Ok(0)
+        }
+        Some(HealthNested::List {
+            kind,
+            severity,
+            confidence,
+            baseline,
+            min_severity,
+            min_confidence,
+            allow_partial,
+            json,
+            output,
+        }) => run_health_findings(
+            store,
+            scan_id.as_deref(),
+            &kind,
+            &severity,
+            &confidence,
+            baseline.as_deref(),
+            min_severity.as_deref(),
+            min_confidence.as_deref(),
+            allow_partial,
+            json,
+            &output,
+        ),
+        Some(HealthNested::Show { finding_id, json }) => {
+            let (service, mut snapshot) = health_snapshot_request(store, scan_id.as_deref())?;
+            let result = service.health_finding_get(
+                &mut snapshot,
+                &HealthFindingGetRequest::try_new(finding_id)?,
+                &CancellationToken::new(),
+            )?;
+            print_graph_structured("health.show", &snapshot, &result.finding, json)?;
+            if !json {
+                health_render::print_findings_human(std::slice::from_ref(&result.finding));
+            }
+            Ok(0)
+        }
+    }
+}
+
+pub(crate) fn cleanup(
+    args: CleanupArgs,
+    store: Option<PathBuf>,
+    scan_id: Option<String>,
+) -> Result<u8> {
+    let CleanupArgs {
+        kind,
+        severity,
+        confidence,
+        baseline,
+        min_severity,
+        min_confidence,
+        allow_partial,
+        json,
+        output,
+    } = args;
+    run_health_findings(
+        store,
+        scan_id.as_deref(),
+        &kind,
+        &severity,
+        &confidence,
+        baseline.as_deref(),
+        min_severity.as_deref(),
+        min_confidence.as_deref(),
+        allow_partial,
+        json,
+        &output,
+    )
+}
+
+pub(crate) fn audit(
+    args: AuditArgs,
+    store: Option<PathBuf>,
+    scan_id: Option<String>,
+) -> Result<u8> {
+    let AuditArgs {
+        changed,
+        base_snapshot,
+        json,
+        output,
+    } = args;
+    let (service, mut snapshot) = health_snapshot_request(store, scan_id.as_deref())?;
+    let scope = service.start_health_audit_scope(
+        &mut snapshot,
+        &HealthAuditRequest::try_new(changed, base_snapshot)?,
+        &CancellationToken::new(),
+    )?;
+    let result = service.health_audit(&scope, &CancellationToken::new())?;
+    let after_scan_id = scope.after().scan_id();
+    if output.all {
+        print_structured(
+            "audit",
+            after_scan_id.to_owned(),
+            &health_render::CliHealthAuditView {
+                after_snapshot_id: result.after_snapshot_id().as_str(),
+                before_snapshot_id: result.before_snapshot_id().map(|id| id.as_str()),
+                changed_oid: result.changed_oid(),
+                collection_digest: result.collection_digest(),
+                findings: result.findings(),
+            },
+            json,
+        )?;
+        if !json {
+            health_render::print_findings_human(result.findings());
+        }
+    } else {
+        print_health_finding_page(
+            "audit",
+            after_scan_id,
+            result.after_snapshot_id().as_str(),
+            result.findings(),
+            &serde_json::json!({
+                "after_snapshot_id": result.after_snapshot_id().as_str(),
+                "before_snapshot_id": result.before_snapshot_id().map(|id| id.as_str()),
+                "changed_oid": result.changed_oid(),
+                "collection_digest": result.collection_digest(),
+            }),
+            &output,
+            json,
+            None,
+        )?;
+    }
+    Ok(0)
+}
+
+pub(crate) fn hotspots(
+    args: HotspotsArgs,
+    store: Option<PathBuf>,
+    scan_id: Option<String>,
+) -> Result<u8> {
+    let HotspotsArgs {
+        churn_commit_limit,
+        churn_path,
+        path_prefix,
+        node_kind,
+        weight_fan_in,
+        weight_fan_out,
+        weight_reverse_impact,
+        weight_git_churn,
+        weight_runtime,
+        json,
+        output,
+    } = args;
+    let weights = HotspotWeights::try_new(
+        weight_fan_in,
+        weight_fan_out,
+        weight_reverse_impact,
+        weight_git_churn,
+        weight_runtime,
+    )
+    .map_err(|_| DepgraphServiceError::InvalidInput)?;
+    let (service, mut snapshot) = health_snapshot_request(store, scan_id.as_deref())?;
+    let request = HealthHotspotsRequest::try_new(churn_commit_limit, churn_path, weights)?
+        .with_result_filter(path_prefix, node_kind)?;
+    let result = service.health_hotspots(&mut snapshot, &request, &CancellationToken::new())?;
+    if output.all {
+        print_graph_structured(
+            "hotspots",
+            &snapshot,
+            &health_render::CliHealthFindingsView {
+                snapshot_id: result.snapshot_id().as_str(),
+                scan_id: result.scan_id(),
+                collection_digest: result.collection_digest(),
+                findings: result.findings(),
+            },
+            json,
+        )?;
+        if !json {
+            health_render::print_findings_human(result.findings());
+        }
+    } else {
+        print_health_finding_page(
+            "hotspots",
+            result.scan_id(),
+            result.snapshot_id().as_str(),
+            result.findings(),
+            &hotspots_page_context(&request, result.collection_digest()),
+            &output,
+            json,
+            Some(&snapshot),
+        )?;
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_health_findings(
+    store: Option<PathBuf>,
+    scan_id: Option<&str>,
+    kind: &[String],
+    severity: &[String],
+    confidence: &[String],
+    baseline: Option<&std::path::Path>,
+    min_severity: Option<&str>,
+    min_confidence: Option<&str>,
+    allow_partial: bool,
+    json: bool,
+    output: &InteractiveOutputArgs,
+) -> Result<u8> {
+    let kinds = health_render::parse_snapshot_kinds(kind)
+        .map_err(|_| DepgraphServiceError::InvalidInput)?;
+    let severities = health_render::parse_severities(severity)
+        .map_err(|_| DepgraphServiceError::InvalidInput)?;
+    let confidences = health_render::parse_confidences(confidence)
+        .map_err(|_| DepgraphServiceError::InvalidInput)?;
+    let (service, mut snapshot) = health_snapshot_request(store, scan_id)?;
+    let request =
+        HealthFindingsRequest::try_new(kinds, severities, confidences, MAX_HEALTH_FINDINGS)?
+            .with_allow_partial(allow_partial);
+    let result = service.health_findings(&mut snapshot, &request, &CancellationToken::new())?;
+    if output.all {
+        print_graph_structured(
+            "health.list",
+            &snapshot,
+            &health_render::CliHealthListView {
+                snapshot_id: result.snapshot_id().as_str(),
+                scan_id: result.scan_id(),
+                collection_digest: result.collection_digest(),
+                findings: result.findings(),
+                partial_ranges: result.partial(),
+                execution: result.diagnostics(),
+            },
+            json,
+        )?;
+        if !json {
+            health_render::print_findings_human(result.findings());
+        }
+    } else {
+        print_health_finding_page(
+            "health.list",
+            result.scan_id(),
+            result.snapshot_id().as_str(),
+            result.findings(),
+            &serde_json::json!({
+                "collection_digest": result.collection_digest(),
+                "kinds": request.kinds().iter().map(|kind| kind.as_str()).collect::<Vec<_>>(),
+                "severities": request.severities().iter().map(|severity| severity.as_str()).collect::<Vec<_>>(),
+                "confidences": request.confidences().iter().map(|confidence| confidence.as_str()).collect::<Vec<_>>(),
+                "partial_ranges": result.partial(),
+                "execution": result.diagnostics(),
+            }),
+            output,
+            json,
+            Some(&snapshot),
+        )?;
+    }
+    if health_render::evaluate_baseline_gate(
+        baseline,
+        result.findings(),
+        min_severity,
+        min_confidence,
+        json,
+    )? {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
+}
+
+/// Page context for `depgraph hotspots`.
+///
+/// An unrestricted result keeps the pre-#543 context so its cursor bytes are
+/// unchanged; each result filter binds the cursor only when set.
+pub(crate) fn hotspots_page_context(
+    request: &HealthHotspotsRequest,
+    collection_digest: &str,
+) -> serde_json::Value {
+    let mut context = serde_json::json!({
+        "collection_digest": collection_digest,
+        "churn_commit_limit": request.churn_commit_limit(),
+        "churn_path_filter": request.churn_path_filter(),
+        "weights": request.weights().as_map(),
+    });
+    if !request.path_prefixes().is_empty() {
+        context["path_prefixes"] = serde_json::json!(request.path_prefixes());
+    }
+    if !request.node_kinds().is_empty() {
+        context["node_kinds"] = serde_json::json!(request.node_kinds());
+    }
+    context
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_health_finding_page(
+    command: &'static str,
+    scan_id: &str,
+    snapshot_id: &str,
+    findings: &[depgraph_core::HealthFinding],
+    context: &serde_json::Value,
+    output: &InteractiveOutputArgs,
+    json: bool,
+    snapshot: Option<&SnapshotReadRequest>,
+) -> Result<()> {
+    let max_items = output
+        .max_items
+        .unwrap_or(DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS);
+    let max_bytes = output
+        .max_bytes
+        .unwrap_or(DEFAULT_INTERACTIVE_QUERY_MAX_BYTES);
+    validate_interactive_query_bounds(max_items, max_bytes, None)?;
+    let page = paginate_interactive_query(
+        findings,
+        health_render::findings_page_summary(findings),
+        InteractiveQueryPageRequest {
+            command,
+            scan_id,
+            snapshot_id,
+            context,
+            cursor: output.cursor.as_deref(),
+            max_items,
+            max_bytes: snapshot.map_or(Ok(max_bytes), |snapshot| {
+                partial_page_budget(snapshot, max_bytes)
+            })?,
+            traversal_complete: true,
+            traversed_items: findings.len().try_into().unwrap_or(u64::MAX),
+            root: None,
+            diagnostics: Vec::new(),
+        },
+    )?;
+    if let Some(snapshot) = snapshot {
+        print_graph_page(&page, json, snapshot, max_bytes)?;
+    } else {
+        print_interactive_page(&page, json)?;
+    }
+    if !json {
+        health_render::print_findings_human(&page.items);
+    }
+    Ok(())
+}
