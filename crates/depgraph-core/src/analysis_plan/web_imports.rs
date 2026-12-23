@@ -299,6 +299,13 @@ fn escaped(text: &str, at: &mut usize) -> Option<char> {
     }
 }
 
+/// Modules a host runtime supplies instead of a package installation. Only the
+/// exact specifier is recognized: a misspelling or another scheme stays an
+/// unknown dependency rather than being promoted to a runtime boundary.
+pub(super) fn runtime_provided_module(specifier: &str) -> bool {
+    specifier == "cloudflare:workers"
+}
+
 pub(super) fn node_builtin(specifier: &str) -> bool {
     // Node's prefixed-only modules are handled by the node: namespace. The
     // unprefixed set is the shipped Node 24 baseline, not arbitrary subpaths.

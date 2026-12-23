@@ -140,13 +140,22 @@ impl WebInputs {
             if matches.get(1).is_some_and(|(other, _, _)| other == length) {
                 return Some((None, AnalysisDependencyResolution::Unknown));
             }
-            for target in *targets {
-                let target = target.replace('*', wildcard);
-                if let Some(path) = join_relative(base, &target)
-                    && let Some(owner) = source_owner(&path, files, units)
-                {
+            let paths = targets
+                .iter()
+                .filter_map(|target| join_relative(base, &target.replace('*', wildcard)));
+            for path in paths.clone() {
+                if let Some(owner) = source_owner(&path, files, units) {
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
                 }
+            }
+            // TypeScript falls back to ordinary resolution when no substitution
+            // names a file, so a runtime-provided module reaches the runtime.
+            if super::web_imports::runtime_provided_module(specifier)
+                && !paths
+                    .flat_map(|path| source_candidates(&path))
+                    .any(|path| files.contains_key(&path))
+            {
+                return None;
             }
             return Some((None, AnalysisDependencyResolution::Unknown));
         }
@@ -165,6 +174,19 @@ fn source_owner(
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],
 ) -> Option<String> {
+    source_candidates(path).into_iter().find_map(|path| {
+        files
+            .contains_key(&path)
+            .then(|| {
+                most_specific_executable(&path, AnalysisAdapter::Web, units)
+                    .map(|unit| unit.id.clone())
+            })
+            .flatten()
+    })
+}
+
+/// The files an import of `path` may name, in TypeScript's lookup order.
+fn source_candidates(path: &str) -> Vec<String> {
     let mut candidates = vec![path.to_owned()];
     for (extension, typescript) in [
         (".js", ".ts"),
@@ -195,15 +217,7 @@ fn source_owner(
     ] {
         candidates.push(format!("{path}{suffix}"));
     }
-    candidates.into_iter().find_map(|path| {
-        files
-            .contains_key(&path)
-            .then(|| {
-                most_specific_executable(&path, AnalysisAdapter::Web, units)
-                    .map(|unit| unit.id.clone())
-            })
-            .flatten()
-    })
+    candidates
 }
 
 fn load_paths(
