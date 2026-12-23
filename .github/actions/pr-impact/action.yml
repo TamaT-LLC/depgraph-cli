@@ -8,7 +8,7 @@ inputs:
   version:
     description: depgraph release version to download, without the leading "v".
     required: false
-    default: "0.6.4"
+    default: "0.7.8"
   depgraph-path:
     description: Use this depgraph binary instead of downloading a release. A relative path is resolved from the workspace root.
     required: false
@@ -26,15 +26,14 @@ inputs:
     default: ""
   impact-mode:
     description: >-
-      How impact is computed. `per-file` runs `depgraph impact path:<file>` once
-      per changed file. `changed-set` runs `depgraph impact --changed <merge-base>`
-      once for the whole pull request (depgraph 0.7.0 or later). `changed-set`
-      falls back to `per-file` with a warning when the depgraph binary has no
-      selector-less `impact --changed`, when a partial or strict-violating scan
-      is only readable as an `attempt:` snapshot, or when the call exhausts a
-      depgraph resource limit (exit 3).
+      By default, `changed-set` runs `depgraph impact --changed=<merge-base>`
+      once for the whole pull request. Select `per-file` to query each changed
+      file with `depgraph impact path:<file>`. The Action warns and falls back
+      to `per-file` when an older CLI requires a selector, when a partial or
+      strict-violating scan is only readable as an `attempt:` snapshot, or when
+      the changed-set query exhausts a service resource limit (exit 3).
     required: false
-    default: per-file
+    default: changed-set
   max-files:
     description: >-
       Maximum number of changed files to query in `per-file` mode; the rest are
@@ -104,7 +103,7 @@ runs:
           esac
         done
         case "$INPUT_IMPACT_MODE" in
-          per-file | changed-set) ;;
+          '' | per-file | changed-set) ;;
           *) echo "::error::impact-mode must be per-file or changed-set" >&2; exit 2 ;;
         esac
         # A job may call this Action more than once (for example one scan root
