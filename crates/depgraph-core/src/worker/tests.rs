@@ -8180,6 +8180,19 @@ async fn protocol_validation_does_not_starve_another_workers_pipe_reader() -> Re
 }
 
 #[test]
+fn web_runtime_preflight_honors_scan_exclude() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("fixtures"))?;
+    std::fs::write(root.path().join("fixtures/package.json"), "{}")?;
+    std::fs::write(
+        root.path().join(".depgraph.toml"),
+        "[scan]\nexclude = ['fixtures/**']",
+    )?;
+    assert_eq!(preflight_web_runtime(root.path())?, None);
+    Ok(())
+}
+
+#[test]
 fn web_runtime_preflight_skips_repositories_without_package_json() -> Result<()> {
     let temp = tempfile::tempdir()?;
     std::fs::write(temp.path().join("Cargo.toml"), "[workspace]")?;

@@ -76,6 +76,14 @@ pub(crate) struct InventoryFilter {
     languages: BTreeSet<String>,
 }
 
+/// スキャンの外で行う計画や事前確認にも、その処理の実効設定を適用する。
+pub(crate) fn with_inventory_filter<T>(
+    config: &crate::Config,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    SCAN_FILTER.sync_scope(InventoryFilter::new(config)?, run)
+}
+
 impl InventoryFilter {
     pub(crate) fn new(config: &crate::Config) -> Result<Self> {
         Ok(Self {

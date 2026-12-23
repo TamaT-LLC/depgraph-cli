@@ -40,7 +40,9 @@ use crate::{
     cache::{RuntimeVersionCache, ToolFingerprintMemo},
     cancellation::CancellationToken,
     config::{ProfileConfig, ScanConfig},
-    repository_inventory::{build_repository_file_inventory, write_repository_inventory_file},
+    repository_inventory::{
+        build_repository_file_inventory, with_inventory_filter, write_repository_inventory_file,
+    },
     validate_cross_language_worker_protocol, verify_release_compatibility,
 };
 
@@ -1303,7 +1305,9 @@ pub struct WebRuntimePreflight {
 /// sanitized PATH, a cleared environment, and a neutral working directory),
 /// so version-manager shims select the same Node.js the scan would get.
 pub fn preflight_web_runtime(root: &Path) -> Result<Option<WebRuntimePreflight>> {
-    if !detect_adapters(root, false)?.contains(&RepositoryAdapter::Scheduled(AdapterKind::Web)) {
+    let config = crate::Config::load(root)?;
+    let adapters = with_inventory_filter(&config, || detect_adapters(root, false))?;
+    if !adapters.contains(&RepositoryAdapter::Scheduled(AdapterKind::Web)) {
         return Ok(None);
     }
     let node = resolve_safe_executable("node", root).map_err(|_| {

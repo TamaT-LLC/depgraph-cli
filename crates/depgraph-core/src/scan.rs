@@ -50,7 +50,9 @@ use crate::{
     },
     profile_selection_preview::plan_repository_profiles,
     profile_selection_rank::profile_selection_doctor_status,
-    repository_inventory::{InventoryFilter, SCAN_FILTER, build_repository_file_inventory},
+    repository_inventory::{
+        InventoryFilter, SCAN_FILTER, build_repository_file_inventory, with_inventory_filter,
+    },
     service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
     worker::{
         AdapterKind, EncodedEvent, WorkerEvents, WorkerFailureKind, WorkerOutput, WorkerSpec,
@@ -506,8 +508,7 @@ impl ScanOptions {
         plan: impl FnOnce(&Config) -> Result<T>,
     ) -> Result<T> {
         self.apply(&mut config)?;
-        let filter = InventoryFilter::new(&config)?;
-        SCAN_FILTER.sync_scope(filter, || plan(&config))
+        with_inventory_filter(&config, || plan(&config))
     }
 
     fn apply(&self, config: &mut Config) -> Result<()> {

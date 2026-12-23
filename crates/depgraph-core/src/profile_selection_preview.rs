@@ -13,7 +13,7 @@ use crate::profile_selection_web::{
     WebProfilePlanningInput, WebRejectedProfileDeclaration, WebStaticProfileEvidence,
     generate_web_profile_candidates,
 };
-use crate::repository_inventory::build_repository_file_inventory;
+use crate::repository_inventory::{build_repository_file_inventory, with_inventory_filter};
 use crate::{
     AutomaticProfileSelectionRequest, Config, DEFAULT_PROFILE_SELECTION_CONTRACT_VERSION,
     DefaultProfileSelectionPlan, GoAutomaticBoundaryKind, GoHostContext, GoProfileAvailability,
@@ -144,7 +144,8 @@ pub fn plan_repository_profiles(
     config: &Config,
     profile_budget: Option<u32>,
 ) -> Result<RepositoryProfilePlanPreview> {
-    let inventory = build_repository_profile_planning_inventory(root)?;
+    let inventory =
+        with_inventory_filter(config, || build_repository_profile_planning_inventory(root))?;
     let evidence = family_evidence(&inventory);
     let mut language_families = evidence.keys().copied().collect::<Vec<_>>();
     language_families
@@ -714,6 +715,31 @@ mod tests {
             candidates[tracked.candidate_id.as_str()].kind,
             ProfileCandidateKind::Alternative
         );
+        Ok(())
+    }
+
+    #[test]
+    fn profile_preview_honors_scan_exclude_and_matches_the_scan_plan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("package.json"), r#"{"name":"app"}"#)?;
+        fs::write(
+            root.path().join(".depgraph.toml"),
+            "[scan]\nexclude = ['fixtures/**']",
+        )?;
+        let config = Config::load(root.path())?;
+        let baseline = plan_repository_profiles(root.path(), &config, None)?;
+        fs::create_dir(root.path().join("fixtures"))?;
+        fs::write(
+            root.path().join("fixtures/go.mod"),
+            "module example.test/demo\n",
+        )?;
+        let preview = plan_repository_profiles(root.path(), &config, None)?;
+        let scan = crate::scan::ScanOptions::default().with_plan(config, |effective| {
+            plan_repository_profiles(root.path(), effective, None)
+        })?;
+        assert_eq!(preview.plan.input.language_families, [ProfileLanguage::Web]);
+        assert_eq!(preview.plan.plan_id, baseline.plan.plan_id);
+        assert_eq!(preview.plan.plan_id, scan.plan.plan_id);
         Ok(())
     }
 
