@@ -46,9 +46,11 @@ the selected configuration:
    through the official GitHub release API. Verify the API-provided SHA-256 and
    canonical URL for the release archive/checksum, compiler-pack
    archive/checksum/requirement, and post-publish evidence.
-3. Reuse or atomically download those six assets under a shared
-   version/target OS cache. Extract bounded archives without absolute paths,
-   traversal, links, special entries, duplicates, or cross-package roots.
+3. 6つの配布物を OS のローカルデータ領域
+   (`ProjectDirs::data_local_dir()/mcp/artifacts/<version>/<target>`) で共有する。
+   検証済みのファイルは再利用し、ダウンロードしたファイルは検証後にアトミックに配置する。
+   展開時には件数とサイズを制限し、絶対パス、親ディレクトリへの移動、リンク、
+   特殊ファイル、重複、別パッケージのパスを拒否する。
 4. Run the existing package preflight against the extracted `depgraph` before
    scanning. The manifest, evidence, sibling MCP/runner/schema/workers, and
    compiler-pack tree must form one authenticated release closure.
@@ -84,17 +86,31 @@ depgraph mcp uninstall --host codex
 For a user-scoped binding, repeat `--scope user` on `status`, `update`, and
 `uninstall`. Omitting it selects project scope and therefore a different entry.
 
-`status` is non-repairing: it re-fetches official metadata and verifies the
-cached asset/evidence chain, extracted package, fixed Store/current snapshot,
-exact scoped entry, and MCP connection. `update` performs the same reconciliation
-as setup for the invoking CLI version and always refreshes the safe snapshot.
+`status` は修復を行わない。公式メタデータの取得前に選択した登録を調べ、
+CLI とのバージョン不一致、旧キャッシュへの参照、`depgraph-mcp` または
+`--compiler-pack-requirement` のファイル欠損を報告する。問題がなければ、
+公式メタデータ、配布物と証跡、展開済みパッケージ、Store と現在のスナップショット、
+MCP 接続、検証済みの設定との一致を確認する。
+
+Windows で `status` が示す修復コマンドは PowerShell で実行する。
+`--root` と、指定した場合の `--store` は、パス中の `$HOME` などを
+そのまま渡せるように単一引用符で囲んである。
+
+`setup` と `update` は、旧キャッシュのファイルが消えていても、登録が対象の
+リポジトリ、Store、ホスト向けに生成した読み取り専用の設定と一致すれば、
+検証と接続確認を終えてから現行 CLI 版のローカルデータ領域に登録を切り替える。
+`update` は毎回、安全なスキャンでスナップショットを更新する。
+
 Setup, update, and uninstall hold the same repository lifecycle lock in the
 validated Git metadata directory through the host configuration mutation, so
 setup cannot publish a binding after concurrent cleanup. Configuration mutation
-also requires the shared path-keyed lock described above. `uninstall` first
-confirms that the installed entry is the exact generated read-only launch tuple
-under the managed artifact cache, then always acquires the durable-operation
-runner exclusion followed by the Store writer exclusion. It fails before
+also requires the shared path-keyed lock described above.
+
+`uninstall` は、登録がある場合、新旧どちらの配置でも生成した読み取り専用の
+起動設定と完全に一致することを確認する。その後、常に永続操作のランナー、
+Store の書き込み処理の順で排他ロックを取得する。
+
+It fails before
 changing the host file while another lifecycle command, conflicting host-file
 mutation, runner, scan, daemon, or Store writer is active. The operation runner
 acquires its exclusion before its first journal open. Missing state directories
@@ -628,6 +644,7 @@ an older package or copy individual SQLite tables between versions.
 | The exact stable release or one of six setup assets is unavailable | Confirm that the invoking `depgraph --version` has a published non-prerelease GitHub Release with post-publish evidence and a compiler pack for this native target. Upgrade to a published stable CLI; do not substitute a nightly/local archive. |
 | Setup was interrupted or the cache failed verification | Rerun the same setup command. Unlocked stale lock files are reusable; partial temporary downloads/extractions are ignored. A digest, evidence, or package-closure mismatch must be repaired with the official release, never by editing cached metadata. |
 | `mcp status` reports drift or no current snapshot | Run `depgraph mcp update` with the same `--host`, `--scope`, root, and optional global Store. It revalidates artifacts/config and refreshes only the safe snapshot. |
+| ホストが `ENOENT` で起動できない、または `status` が旧版や旧キャッシュを報告する | 対象リポジトリで登録時と同じホストとスコープを指定する。例として `depgraph mcp status --host claude --scope user` を実行し、表示された設定ファイル、サーバー名、バージョン、パスを確認する。案内された `update` を実行後、同じ `status` で確認してホストを再起動する。独自の Store を使う場合は各コマンドで `mcp` の前に `--store` と絶対パスを指定する。 |
 | Setup/status succeeds but the host has no depgraph tools | Restart or refresh the selected host and inspect the exact configuration path and server name reported by setup. For project-scoped Claude Code, trust the checkout when prompted. Do not copy a repository-bound entry to another root. |
 | `status` cannot find a user-scoped entry | Repeat `--scope user`. User scope uses `depgraph-<repository-id>` in the host's user configuration; omitting the option checks the project-scoped `depgraph` entry instead. |
 | Claude Code fails to list tools with `request _meta is missing or has malformed required fields: io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities` | The registered `depgraph-mcp` may be outdated (observed with v0.6.1; v0.6.4 confirmed to connect). `mcp setup` binds the entry to the release matching the running CLI, so upgrade the CLI to v0.6.4 or later, confirm with `depgraph --version`, rerun `depgraph mcp setup --host claude` (plus `--scope user` for user scope), verify with `depgraph mcp status --host claude`, and restart or reload the host. |
