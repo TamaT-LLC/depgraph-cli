@@ -1,3 +1,4 @@
+pub mod affected_tests;
 mod analysis_canonical;
 mod analysis_checkpoint;
 pub mod analysis_execution;
@@ -20,6 +21,7 @@ pub mod compiler_precise_graph;
 pub mod config;
 pub mod cross_language;
 pub mod daemon;
+pub mod deleted_impact;
 mod doctor;
 pub mod edge_kind_selection;
 pub mod export;
@@ -44,6 +46,7 @@ pub mod profile_selection_web;
 pub mod query;
 mod release_compatibility;
 mod release_health;
+pub mod report;
 pub(crate) mod repository_inventory;
 pub mod runtime_trace;
 pub mod rust_build_observer;
@@ -210,6 +213,10 @@ pub const CROSS_LANGUAGE_RELEASE_SMOKE_FIXTURE_PATH: &str =
     "fixtures/cross-language-release-smoke-v1.json";
 pub const CROSS_LANGUAGE_RELEASE_SMOKE_FIXTURE: &str =
     include_str!("../../../fixtures/cross-language-release-smoke-v1.json");
+pub use affected_tests::{
+    AffectedTest, AffectedTestsResult, TestImpact, TestMatchReason, TestRunHint,
+    select_affected_tests, test_match_reason,
+};
 pub use cache::{
     BuildCacheInput, COMPILER_PRECISE_CACHE_CONTRACT_VERSION,
     COMPILER_PRECISE_CACHE_ENTRY_SCHEMA_VERSION, CompilerPreciseCacheInput,
@@ -283,6 +290,10 @@ pub use daemon::{
     acquire_store_writer_lock, coalesce_incremental_changes, start_daemon_with_runner,
     start_repository_daemon,
 };
+pub use deleted_impact::{
+    DeletedImpactNode, DeletedImpactResult, deleted_code_impact, deleted_code_impact_between,
+    deleted_paths,
+};
 pub use depgraph_store::GraphSnapshot;
 /// Lets a long-lived read server reuse verified seals and the reconstructed
 /// completed snapshot while the store files are unchanged (Issue #599).
@@ -313,8 +324,8 @@ pub use impact::{
     CHANGED_SET_IMPACT_MODE, ChangedNodeMapping, ChangedSetImpactNode, ChangedSetImpactResult,
     GitChange, GitChangedSet, IMPACT_QUERY_CACHE_SCHEMA_VERSION, ImpactDiagnostic, ImpactFilters,
     ImpactNode, ImpactResult, UNMAPPED_REASON_DELETED, UNMAPPED_REASON_NOT_IN_SNAPSHOT,
-    UnmappedChange, impact, impact_changed_set, impact_query_cache_key, map_changed_set,
-    read_git_changed_set,
+    UnmappedChange, impact, impact_changed_set, impact_paths_set, impact_query_cache_key,
+    map_changed_set, read_git_changed_set,
 };
 pub use incremental::{
     INCREMENTAL_PLAN_SCHEMA_VERSION, IncrementalChangeKind, IncrementalFileChange,
@@ -400,6 +411,11 @@ pub use query::{
     resolve_selector, traversal_page_items, traversal_summary, traverse, traverse_bounded_filtered,
     traverse_filtered, unresolved, unresolved_summary, validate_interactive_query_bounds, why,
     why_filtered,
+};
+pub use report::{
+    PrImpact, render_changed_set_impact_html, render_health_findings_sarif, render_health_sarif,
+    render_impact_html, render_policy_html, render_policy_markdown, render_policy_sarif,
+    render_pr_impact_markdown,
 };
 pub use runtime_trace::{
     MatchedRuntimeTraceLocator, RUNTIME_COLLECTOR_CONTRACT_VERSION, RUNTIME_COLLECTOR_SCHEMA,
