@@ -1542,10 +1542,16 @@ fn impact_schema_requires_exactly_one_target_and_keeps_changed_since_selector_on
     );
     let validator = jsonschema::draft202012::new(&input).unwrap();
     assert_eq!(input["additionalProperties"], false);
+    let fixed = format!("snapshot:sha256:{}", "a".repeat(64));
     for valid in [
         json!({"selector":"id:node:src"}),
+        json!({"selector":"id:node:src","snapshot":fixed}),
         json!({"selector":"file:src/lib.rs","changed_since":"HEAD"}),
         json!({"changed_ref":"origin/main","edge_kinds":["imports"]}),
+        json!({"changed_ref":"HEAD","snapshot":"current"}),
+        json!({"changed_ref":"HEAD","snapshot":"CuRrEnT"}),
+        json!({"paths":["src/lib.rs"],"snapshot":"issue-303"}),
+        json!({"paths":["src/lib.rs"],"snapshot":fixed}),
         json!({"paths":["src/lib.rs"],"exclude_edge_kinds":["imports"]}),
     ] {
         validator
@@ -1559,6 +1565,8 @@ fn impact_schema_requires_exactly_one_target_and_keeps_changed_since_selector_on
         json!({"paths":["src/lib.rs"],"changed_ref":"HEAD"}),
         json!({"paths":["src/lib.rs"],"changed_since":"HEAD"}),
         json!({"changed_ref":"HEAD","changed_since":"HEAD"}),
+        json!({"changed_ref":"HEAD","snapshot":"issue-303"}),
+        json!({"changed_ref":"HEAD","snapshot":fixed}),
         json!({"paths":[]}),
         json!({"paths":["/secret"]}),
         json!({"paths":["../secret"]}),

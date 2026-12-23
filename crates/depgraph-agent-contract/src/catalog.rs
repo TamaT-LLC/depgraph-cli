@@ -864,6 +864,8 @@ fn input_schema(spec: &ToolSpec) -> Map<String, Value> {
             {"required": ["paths"]}
         ]);
         schema["dependentRequired"] = json!({"changed_since": ["selector"]});
+        schema["if"] = json!({"required": ["changed_ref"]});
+        schema["then"] = json!({"properties": {"snapshot": current_snapshot_schema()}});
     }
     if spec.name == "profile_plan_get" {
         schema
@@ -1481,10 +1483,14 @@ fn repository_id_schema(tool_name: &str) -> Value {
     schema
 }
 
+fn current_snapshot_schema() -> Value {
+    json!({"type": "string", "pattern": "^[Cc][Uu][Rr][Rr][Ee][Nn][Tt]$"})
+}
+
 fn snapshot_selector_schema() -> Value {
     json!({
         "oneOf": [
-            {"type": "string", "pattern": "^[Cc][Uu][Rr][Rr][Ee][Nn][Tt]$"},
+            current_snapshot_schema(),
             scalar_schema::<SnapshotId>(),
             scalar_schema::<SnapshotName>()
         ]
