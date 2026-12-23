@@ -2,6 +2,7 @@ use crate::health_render;
 use crate::mcp_setup::{McpHost, McpScope};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use depgraph_agent_contract::CliAction;
+use depgraph_core::policy::PolicyFailOn;
 use depgraph_core::service::{MAX_HEALTH_CHURN_COMMITS, StructuralEdgeSelection};
 use depgraph_core::symbol_rollup::DependencyRollup;
 use depgraph_core::{DEFAULT_EPHEMERAL_TEMP_GRACE_DAYS, DEFAULT_ORPHAN_GRACE_DAYS};
@@ -111,8 +112,12 @@ pub(crate) enum Commands {
     Dependents(DependentsArgs),
     /// Explain a deterministic shortest dependency path.
     Why(WhyArgs),
-    /// Show reverse dependency impact for a selector or Git changed set.
+    /// Show reverse dependency impact for a selector, Git changed set or path list.
     Impact(ImpactArgs),
+    /// Find dependents of removed code in the base snapshot.
+    DeletedImpact(DeletedImpactArgs),
+    /// Select tests reached by reverse dependency traversal.
+    AffectedTests(AffectedTestsArgs),
     /// Find representative cycles at a graph level.
     Cycles(CyclesArgs),
     /// List unresolved dependency sites.
@@ -196,12 +201,21 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ScanArgs {
+    /// Exclude a repository-relative glob. Repeat to add patterns to scan.exclude.
+    #[arg(long, value_name = "GLOB")]
+    pub(crate) exclude: Vec<String>,
+    /// Select rust, go, web, python or a configured Web environment. Repeat to combine.
+    #[arg(long, value_name = "PROFILE")]
+    pub(crate) profile: Vec<String>,
     #[arg(default_value = ".")]
     pub(crate) path: PathBuf,
     #[arg(long)]
     pub(crate) strict: bool,
     #[arg(long)]
     pub(crate) json: bool,
+    /// Fail the CLI gate on policy violations at this severity or above.
+    #[arg(long, value_name = "error|warning|info", conflicts_with_all = ["plan", "split_plan"])]
+    pub(crate) fail_on: Option<PolicyFailOn>,
     /// Bypass cache lookup and storage for this scan.
     #[arg(long)]
     pub(crate) no_cache: bool,
@@ -366,12 +380,71 @@ pub(crate) struct WhyArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ImpactArgs {
+    /// Return partial results with exit code 0 when --max-nodes or --max-edges stops traversal.
+    #[arg(long)]
+    pub(crate) allow_partial: bool,
+    #[command(flatten)]
+    pub(crate) input: ImpactInput,
+    #[arg(long)]
+    pub(crate) json: bool,
+    #[arg(long, value_enum, conflicts_with = "json")]
+    pub(crate) format: Option<ImpactFormat>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct AffectedTestsArgs {
+    #[command(flatten)]
+    pub(crate) input: ImpactInput,
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("deletion_source")
+    .required(true)
+    .args(["changed", "paths_from", "target_scan_id"])))]
+pub(crate) struct DeletedImpactArgs {
+    /// Completed scan ID, current, snapshot:sha256:... or name:<snapshot name>.
+    #[arg(long, value_name = "ID")]
+    pub(crate) base_scan_id: String,
+    /// Include deletions and rename sources since the Git merge base.
+    #[arg(long, value_name = "GIT_REF")]
+    pub(crate) changed: Option<String>,
+    /// Read deleted paths, one per line (UTF-8, up to 16 MiB, - for stdin).
+    #[arg(long, value_name = "FILE")]
+    pub(crate) paths_from: Option<PathBuf>,
+    /// Compare completed snapshots and check which dependents still exist.
+    #[arg(long, value_name = "ID")]
+    pub(crate) target_scan_id: Option<String>,
+    #[command(flatten)]
+    pub(crate) filters: ImpactFilterArgs,
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ImpactInput {
     /// Graph node to focus on. Omit it with `--changed` to report the impact
     /// of every changed file at once.
     pub(crate) selector: Option<String>,
     /// Read committed and dirty worktree changes since the merge-base with this Git ref.
     #[arg(long, value_name = "GIT_REF")]
     pub(crate) changed: Option<String>,
+    /// Read repository-relative paths, one per line (UTF-8, up to 16 MiB, - for stdin).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["selector", "changed"])]
+    pub(crate) paths_from: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) filters: ImpactFilterArgs,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ImpactFilterArgs {
+    /// Follow only these edge kinds (repeatable).
+    #[arg(long, value_name = "KIND")]
+    pub(crate) edge_kind: Vec<String>,
+    /// Skip these edge kinds even if included by --edge-kind (repeatable).
+    #[arg(long, value_name = "KIND")]
+    pub(crate) exclude_edge_kind: Vec<String>,
     /// Limit reverse traversal depth from the selected graph node.
     #[arg(long)]
     pub(crate) depth: Option<usize>,
@@ -390,14 +463,20 @@ pub(crate) struct ImpactArgs {
     /// Traverse runtime evidence observed in this environment, runtime, or region.
     #[arg(long, value_name = "ENVIRONMENT")]
     pub(crate) environment: Vec<String>,
-    /// Stop with an explicit incomplete diagnostic after this many unique nodes.
+    /// Limit unique nodes visited during reverse traversal.
     #[arg(long, default_value_t = 10_000)]
     pub(crate) max_nodes: usize,
-    /// Stop with an explicit incomplete diagnostic after this many unique edges.
+    /// Limit unique edges visited during reverse traversal.
     #[arg(long, default_value_t = 50_000)]
     pub(crate) max_edges: usize,
-    #[arg(long)]
-    pub(crate) json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum ImpactFormat {
+    Text,
+    Json,
+    Markdown,
+    Html,
 }
 
 #[derive(Debug, Args)]
@@ -483,6 +562,20 @@ pub(crate) struct PolicyArgs {
     /// Emit GitHub Actions workflow commands for active violations.
     #[arg(long, conflicts_with = "json")]
     pub(crate) github_annotations: bool,
+    /// Fail on active violations at this severity or above (default: error).
+    #[arg(long, value_name = "error|warning|info")]
+    pub(crate) fail_on: Option<PolicyFailOn>,
+    #[arg(long, value_enum, conflicts_with_all = ["json", "github_annotations"])]
+    pub(crate) format: Option<PolicyFormat>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum PolicyFormat {
+    Text,
+    Json,
+    Sarif,
+    Html,
+    Markdown,
 }
 
 #[derive(Debug, Args)]
@@ -537,6 +630,9 @@ pub(crate) struct AuditArgs {
     /// Optional completed snapshot selector used as the before graph.
     #[arg(long, value_name = "SELECTOR")]
     pub(crate) base_snapshot: Option<String>,
+    /// SARIF includes the full audit and cannot be paginated.
+    #[arg(long, value_enum, conflicts_with = "json")]
+    pub(crate) format: Option<AuditFormat>,
     #[arg(long)]
     pub(crate) json: bool,
     #[command(flatten)]
@@ -798,6 +894,9 @@ pub(crate) enum SnapshotCommands {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HealthNested {
+    /// Audit changed code against a snapshot pair.
+    #[command(long_about = health_render::AUDIT_LONG_HELP)]
+    Audit(AuditArgs),
     /// List snapshot-scoped health findings.
     List {
         #[arg(long, value_name = "KIND")]
@@ -902,6 +1001,8 @@ pub(crate) fn catalog_action_for_command(command: &Commands) -> Option<CliAction
         Commands::Dependents(_) => Some(CliAction::Dependents),
         Commands::Why(_) => Some(CliAction::Why),
         Commands::Impact(_) => Some(CliAction::Impact),
+        // この二つの照会には、まだ対応する MCP アクションがない。
+        Commands::DeletedImpact(_) | Commands::AffectedTests(_) => None,
         Commands::Cycles(_) => Some(CliAction::Cycles),
         Commands::Unresolved(_) => Some(CliAction::Unresolved),
         Commands::Query(_) => Some(CliAction::Query),
@@ -919,6 +1020,7 @@ pub(crate) fn catalog_action_for_command(command: &Commands) -> Option<CliAction
         Commands::Export(_) => Some(CliAction::Export),
         Commands::Health(HealthArgs { command, .. }) => match command {
             None => Some(CliAction::HealthSummary),
+            Some(HealthNested::Audit(_)) => Some(CliAction::Audit),
             Some(HealthNested::List { .. }) => Some(CliAction::HealthFindings),
             Some(HealthNested::Show { .. }) => Some(CliAction::HealthFindingGet),
         },
@@ -977,6 +1079,13 @@ pub(crate) enum CycleLevelArg {
     Symbol,
     Type,
     Route,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum AuditFormat {
+    Text,
+    Json,
+    Sarif,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

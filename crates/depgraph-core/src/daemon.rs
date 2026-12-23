@@ -37,6 +37,7 @@ use crate::{
         HEALTH_ANALYZER_VERSION, HEALTH_FINDING_CONTRACT_VERSION, health_policy_config_digest,
     },
     open_store, plan_incremental_invalidation, plan_repository_profiles,
+    repository_inventory::{InventoryFilter, SCAN_FILTER},
     run_scan_with_cache_mode_and_cancellation,
     scan::{cancel_scan, complete_scan, git_source_revision},
     worker::{
@@ -831,7 +832,8 @@ impl DaemonScanRunner for RepositoryScanRunner {
         let config = self.config.clone();
         let strict = self.strict;
         let incremental_worker = self.incremental_worker.clone();
-        Box::pin(async move {
+        let filter = InventoryFilter::new(&config);
+        let run = async move {
             let attempt_started = Instant::now();
             if cancellation.is_cancelled() {
                 return Ok(DaemonScanOutcome {
@@ -1233,7 +1235,9 @@ impl DaemonScanRunner for RepositoryScanRunner {
                 analysis_coverage: outcome.analysis_coverage,
                 incremental_trace: None,
             })
-        })
+        };
+        // 通常のスキャンを経由しない差分ワーカーにも同じ除外条件を渡す。
+        Box::pin(async move { SCAN_FILTER.scope(filter?, run).await })
     }
 }
 
@@ -2824,6 +2828,70 @@ mod tests {
             .collect();
         assert!(!worker_delta_plan_is_eligible(&plan));
         assert!(build_worker_delta_request("oversized-request", &plan, &base)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daemon_delta_honors_scan_exclude_in_plan_and_worker_inventory() -> Result<()> {
+        struct InventoryWorker;
+        impl IncrementalWorkerExecutor for InventoryWorker {
+            fn run(
+                &self,
+                root: PathBuf,
+                config: Config,
+                request: WorkerDeltaRequest,
+                cancellation: CancellationToken,
+            ) -> IncrementalWorkerFuture {
+                Box::pin(async move {
+                    use crate::repository_inventory::{
+                        RepositoryFileInventory, write_repository_inventory_file,
+                    };
+                    let file = write_repository_inventory_file(&root)?;
+                    let inventory: RepositoryFileInventory =
+                        serde_json::from_reader(file.reopen()?)?;
+                    assert!(inventory.paths.iter().any(|path| path == "src/index.ts"));
+                    assert!(
+                        !inventory
+                            .paths
+                            .iter()
+                            .any(|path| path.starts_with("fixtures/"))
+                    );
+                    SuccessfulIncrementalWorker::default()
+                        .run(root, config, request, cancellation)
+                        .await
+                })
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let store_path = root.path().join("graph.db");
+        std::fs::create_dir(root.path().join("src"))?;
+        std::fs::write(root.path().join("src/index.ts"), "export const x = 1;")?;
+        let base = seed_incremental_store(root.path(), &store_path)?;
+        std::fs::create_dir(root.path().join("fixtures"))?;
+        std::fs::write(
+            root.path().join("fixtures/go.mod"),
+            "module example.test/demo\n",
+        )?;
+        let config = Config::parse("[scan]\nexclude = ['fixtures/**']")?;
+        let runner = RepositoryScanRunner::new(root.path().to_owned(), store_path, config, false)
+            .with_incremental_worker(Arc::new(InventoryWorker));
+        let outcome = runner
+            .run(
+                DaemonScanRequest {
+                    attempt_id: "excluded-manifest".to_owned(),
+                    changes: vec![IncrementalFileChange::modified("src/index.ts")],
+                    started_at: timestamp(),
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.base_snapshot_id.as_deref(), Some(base.as_str()));
+        assert_eq!(
+            outcome.incremental_trace.context("delta not used")?.mode,
+            "semantic_noop"
+        );
         Ok(())
     }
 

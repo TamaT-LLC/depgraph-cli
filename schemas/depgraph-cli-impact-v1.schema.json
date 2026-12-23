@@ -322,6 +322,8 @@
         "depth": { "type": "integer", "minimum": 0 },
         "phases": { "type": "array", "items": { "type": "string" } },
         "sessions": { "type": "array", "items": { "type": "string" } },
+        "edge_kinds": { "type": "array", "items": { "type": "string" } },
+        "exclude_edge_kinds": { "type": "array", "items": { "type": "string" } },
         "environments": { "type": "array", "items": { "type": "string" } }
       }
     },
@@ -346,7 +348,7 @@
         "status": {
           "enum": ["added", "modified", "deleted", "renamed", "copied", "type_changed", "unmerged", "untracked"]
         },
-        "sources": { "type": "array", "items": { "enum": ["committed", "worktree"] } },
+        "sources": { "type": "array", "items": { "enum": ["committed", "worktree", "paths"] } },
         "similarity": { "type": "integer", "minimum": 0, "maximum": 100 },
         "old_path": { "type": "string" },
         "new_path": { "type": "string" }

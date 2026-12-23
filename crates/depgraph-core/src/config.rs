@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::MAX_EVENT_LINE_BYTES;
@@ -13,6 +16,19 @@ pub const STORE_DIR_ENV: &str = "DEPGRAPH_STORE_DIR";
 pub const DEFAULT_RETAIN_ANONYMOUS_SNAPSHOTS: usize = 5;
 pub const DEFAULT_AUTO_VACUUM_FREELIST_PERCENT: u8 = 20;
 
+/// パターンや名前に含まれる文言でセキュリティ違反と誤判定しないための入力エラー。
+#[derive(Debug, thiserror::Error)]
+pub enum ScanInputError {
+    #[error("scan.exclude requires a repository-relative glob: {0:?}")]
+    InvalidPath(String),
+    #[error("invalid scan.exclude glob: {0}")]
+    InvalidGlob(#[from] ignore::Error),
+    #[error("unknown scan --profile selector {0:?}")]
+    UnknownProfile(String),
+    #[error("scan --profile selector {0:?} has no matching inputs")]
+    MissingProfile(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -23,6 +39,9 @@ pub struct Config {
     pub store: StoreConfig,
     pub strict: StrictConfig,
     pub profiles: ProfileConfig,
+    /// この実行で選択した言語。空なら検出した全言語を使う。
+    #[serde(skip)]
+    pub selected_languages: BTreeSet<String>,
     pub policy: PolicyConfig,
 }
 
@@ -37,6 +56,8 @@ pub struct StoreConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ScanConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
     pub worker_timeout_seconds: u64,
     /// Resident memory budget for each isolated worker process tree.
     pub max_worker_memory_bytes: u64,
@@ -98,6 +119,7 @@ impl Default for Config {
             store: StoreConfig::default(),
             strict: StrictConfig::default(),
             profiles: ProfileConfig::default(),
+            selected_languages: BTreeSet::new(),
             policy: PolicyConfig::default(),
         }
     }
@@ -125,6 +147,7 @@ impl Default for DaemonConfig {
 impl Default for ScanConfig {
     fn default() -> Self {
         Self {
+            exclude: Vec::new(),
             worker_timeout_seconds: 300,
             // A kill threshold, not a reservation. depgraph-cli's own Rust HIR
             // scan peaks at 3.2–3.5 GiB with the attested sysroot (#598).
@@ -200,6 +223,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        crate::repository_inventory::compile_excludes(&self.scan.exclude)?;
         if self.scan.worker_timeout_seconds == 0 {
             bail!("scan.worker_timeout_seconds must be at least 1");
         }

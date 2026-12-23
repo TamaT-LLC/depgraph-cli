@@ -12,6 +12,11 @@
 設定ファイルは必須ではありません。
 `depgraph init /path/to/repository`を実行したときだけ`.depgraph.toml`を書き込みます。
 
+テスト用データを毎回除外するには、`.depgraph.toml` の `[scan]` に `exclude = ["testdata/**", "fixtures/**"]` と書きます。
+今回だけリポジトリ直下の `fixtures` を除くには `--exclude fixtures` を使います。任意の階層の同名ディレクトリを除くには `--exclude '**/fixtures/**'` と指定します。
+除外したソースは言語検出に使われず、Go・Rust・Web・Python のスキャン結果にファイルノードとして残りません。
+`--profile` で解析する言語や Web 環境を絞り込めます。どちらのオプションも複数回指定できます。
+
 Go・Webのスキャンは、先にディレクトリとworkspaceを調べてから、解析単位とsource batchごとに処理します。
 同じ保存先で`scan`を再実行すると、入力とworkerの互換性を確かめたうえで、完了済みの処理を再利用します。
 既定では全体の時間制限はありません。
@@ -47,6 +52,8 @@ Go・Webのスキャンは、先にディレクトリとworkspaceを調べてか
 | 依存元 | `dependents <SELECTOR>` | 選択したノードへ入る依存関係 |
 | 依存理由 | `why <FROM> <TO>` | 二つのノードを結ぶ経路、条件、ソース位置 |
 | 変更影響 | `impact <SELECTOR>`、`impact --changed <GIT_REF>` | 逆向きの依存経路と影響を受けるノード。セレクターを省略すると、変更ファイル全体の影響範囲を 1 回で返す |
+| 削除前の依存元 | `deleted-impact --base-scan-id name:before --target-scan-id current` | 消えたノードと、削除前の依存元が比較先に残っているか |
+| 影響を受けるテスト | `affected-tests --changed <GIT_REF>` | テストファイル、変更からの深さ、起点、実行ヒント |
 | 循環依存 | `cycles` | パッケージ、ファイル、シンボル単位の循環 |
 | 解析できなかった箇所 | `unresolved` | 理由とソース位置を含む未解決台帳 |
 | 解析状態 | `doctor` | ワーカー、ツールチェーン、カバレッジ、キャッシュの状態 |
@@ -86,7 +93,7 @@ MCPの`graph_dependencies_list`と`graph_dependents_list`では、同じ意味�
 例えば Rust HIR を通した depgraph-cli 自身の Store では、`crates/depgraph-core/src/config.rs`の`dependents`は 12 ファイル、`impact`は 146 ファイルでした。`--rollup symbols`で symbol の依存をまとめると 17 ファイルになり、そのうち 5 ファイルは`dependents`の一覧にないファイルでした。
 
 - `dependents` / `deps`は、選んだノードに直接つながる辺だけを返します。既定では構造上の辺も除きます。
-- `impact`は、すべての種類の辺を逆向きに推移的にたどります。構造上の辺（モジュールがファイルを宣言する`declares`など）も、その先の semantic の辺もたどります。
+- `impact`は既定で、すべての種類の辺を逆向きに推移的にたどります。構造上の辺（モジュールがファイルを宣言する`declares`など）も、その先の semantic の辺もたどります。
 - Rust HIR と Web の semantic 解析が出す辺（`calls`、`type_uses`、`imports`など）は、symbol / type / module のノードに張られます。file のノードには張られません。そのため、ファイルを選んだ`dependents` / `deps`には symbol 単位の依存が出ません。
 - crate をまたぐ import（`use depgraph_core::...`）は、syntax 解析では相手の package に結び付き、file → file の辺になりません。re-export 越しの import（`pub use`を経由した`use`）は、同じ crate の中なら syntax 解析が re-export をたどって定義元の file に結び付けます。ただし、曖昧な glob や`cfg`ごとに先が変わる re-export など、たどれない場合は途中のモジュールの file に残ります。HIR ではこれらが module / type / symbol への semantic の辺になるので、ファイルの`dependents` / `deps`には出ません。
 
@@ -226,9 +233,17 @@ RustとWebの詳しい条件は[解析結果の完全性（英語）](../referen
 
 終了コードは次のとおりです。
 
-- セレクターも `--changed` も無い場合は 2 です。
-- スキャンの `source_revision` が HEAD と一致しない場合は 2 です。
-- 探索の上限を超えた場合は 3 です。
+- セレクター、`--changed`、`--paths-from` のいずれも指定しない場合は 2 です。
+- `--changed` でスキャンの `source_revision` が HEAD と一致しない場合は 2 です。
+- ノード数または辺数の上限で探索が止まると、既定では 3 です。`--allow-partial` を指定すると 0 で終了し、JSON の `data.complete` が `false` になります。このとき、結果にないノードへの影響は未確定です。
+
+### パス一覧から影響とテストを調べる
+
+`file:src/app.ts` はファイルの相対パスに完全一致します。複数ファイルをまとめて調べるには、リポジトリからの相対パスを 1 行ずつ書いたファイルを `--paths-from` に指定します。標準入力から読む場合は `--paths-from -` を使います。
+
+`affected-tests` はテストを実行しません。JSON の `data.tests` にある `depth` と `reached_from` で変更からの距離と起点を確認できます。グラフにない変更テストは `data.unmapped_test_files`、実行方法の候補は `data.run_hints` に入ります。
+
+`scan` と `policy` に `--fail-on warning` を指定すると、抑制されていない警告だけでも終了コード 1 を返します。警告だけのスキャンは完了し、その結果は引き続き参照できます。[CLI リファレンス](../reference/cli-behavior.md)にパス指定とレポート出力の実行例があります。
 
 ## CLIコマンド例
 

@@ -6,10 +6,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use ignore::{DirEntry, WalkBuilder};
+use ignore::{
+    DirEntry, WalkBuilder,
+    gitignore::{Gitignore, GitignoreBuilder},
+};
 use serde::{Deserialize, Serialize};
 
-use crate::worker::resolve_safe_executable;
+use crate::{config::ScanInputError, worker::resolve_safe_executable};
 
 pub(crate) const REPOSITORY_INVENTORY_CONTRACT_VERSION: &str =
     "depgraph-repository-file-inventory-v1";
@@ -37,6 +40,96 @@ pub(crate) struct RepositoryFileInventory {
     pub paths: Vec<String>,
 }
 
+pub(crate) fn compile_excludes(patterns: &[String]) -> Result<Gitignore, ScanInputError> {
+    let mut builder = GitignoreBuilder::new("");
+    builder.allow_unclosed_class(false);
+    for pattern in patterns {
+        if pattern.trim() != pattern
+            || pattern.contains(['\\', ':'])
+            || pattern.contains("..")
+            || pattern.chars().any(char::is_control)
+            || pattern
+                .split('/')
+                .any(|part| part.is_empty() || part == ".")
+        {
+            return Err(ScanInputError::InvalidPath(pattern.clone()));
+        }
+        // 先頭の / でルートに固定し、! や # を否定・コメントとして解釈させない。
+        builder.add_line(None, &format!("/{pattern}"))?;
+        // 一覧にはディレクトリ自体がない。リテラルの指定だけ配下にも広げ、
+        // fixtures/* のような glob の深さは変えない。
+        if !pattern.contains(['*', '?', '[', '{']) {
+            builder.add_line(None, &format!("/{pattern}/**"))?;
+        }
+    }
+    Ok(builder.build()?)
+}
+
+// 計画、ワーカー入力の直列化、キャッシュ検証は同じタスクで一覧を再取得する。
+// 並行する別のスキャンに条件を持ち越さない。
+tokio::task_local! {
+    pub(crate) static SCAN_FILTER: InventoryFilter;
+}
+
+pub(crate) struct InventoryFilter {
+    exclude: Gitignore,
+    languages: BTreeSet<String>,
+}
+
+/// スキャンの外で行う計画や事前確認にも、その処理の実効設定を適用する。
+pub(crate) fn with_inventory_filter<T>(
+    config: &crate::Config,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    SCAN_FILTER.sync_scope(InventoryFilter::new(config)?, run)
+}
+
+impl InventoryFilter {
+    pub(crate) fn new(config: &crate::Config) -> Result<Self> {
+        Ok(Self {
+            exclude: compile_excludes(&config.scan.exclude)?,
+            languages: config.selected_languages.clone(),
+        })
+    }
+
+    fn filter(&self, paths: &mut Vec<String>) -> Result<()> {
+        if !self.exclude.is_empty() || !self.languages.is_empty() {
+            paths.retain(|path| self.includes(path));
+        }
+        if !self.languages.is_empty() {
+            let detected = crate::worker::detect_adapters_from_paths(paths);
+            for name in &self.languages {
+                if !detected.iter().any(|adapter| adapter.name() == name) {
+                    return Err(ScanInputError::MissingProfile(name.clone()).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn includes(&self, path: &str) -> bool {
+        use crate::analysis_plan::{AnalysisAdapter, path_belongs_to_adapter};
+        if self.exclude.matched(path, false).is_ignore() {
+            return false;
+        }
+        if self.languages.is_empty() {
+            return true;
+        }
+        // 共通設定は残し、選択していない言語のソースとマニフェストを計画から外す。
+        let adapters = [
+            AnalysisAdapter::Rust,
+            AnalysisAdapter::Go,
+            AnalysisAdapter::Web,
+        ];
+        adapters
+            .iter()
+            .all(|&adapter| path_belongs_to_adapter(path, adapter))
+            || adapters.iter().any(|&adapter| {
+                self.languages.contains(adapter.as_str()) && path_belongs_to_adapter(path, adapter)
+            })
+    }
+}
+
 pub(crate) fn build_repository_file_inventory(root: &Path) -> Result<RepositoryFileInventory> {
     let root = root
         .canonicalize()
@@ -44,7 +137,11 @@ pub(crate) fn build_repository_file_inventory(root: &Path) -> Result<RepositoryF
     if !root.is_dir() {
         bail!("repository inventory root must be a directory");
     }
-    let paths = select_repository_inventory(git_inventory(&root)?, || fallback_inventory(&root))?;
+    let mut paths =
+        select_repository_inventory(git_inventory(&root)?, || fallback_inventory(&root))?;
+    SCAN_FILTER
+        .try_with(|filter| filter.filter(&mut paths))
+        .unwrap_or(Ok(()))?;
     Ok(RepositoryFileInventory {
         contract_version: REPOSITORY_INVENTORY_CONTRACT_VERSION.to_owned(),
         paths,
@@ -271,6 +368,85 @@ mod tests {
     use std::{cell::Cell, fs};
 
     use super::*;
+
+    #[test]
+    fn scan_exclusions_are_rooted_and_shared_by_discovery_and_worker_inventory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("fixtures/nested"))?;
+        fs::create_dir_all(root.path().join("src/fixtures"))?;
+        for path in [
+            "fixtures/nested/go.mod",
+            "fixtures/a.py",
+            "src/fixtures/a.py",
+            "skip.py",
+        ] {
+            fs::write(root.path().join(path), "")?;
+        }
+        let config = crate::Config::parse("[scan]\nexclude = ['fixtures/**']")?;
+        let options = crate::scan::ScanOptions {
+            exclude: vec!["skip.py".into()],
+            profiles: vec![],
+        };
+        let inventory: RepositoryFileInventory = options.with_plan(config, |_| {
+            assert_eq!(
+                crate::worker::detect_adapters(root.path(), false)?,
+                [crate::worker::repository::AdapterKind::Python]
+            );
+            Ok(serde_json::from_slice(&serialize_repository_inventory(
+                root.path(),
+            )?)?)
+        })?;
+        assert_eq!(inventory.paths, ["src/fixtures/a.py"]);
+        assert_eq!(build_repository_file_inventory(root.path())?.paths.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn literal_directory_excludes_descendants_without_broadening_globs() -> Result<()> {
+        let remaining = |pattern: &str| -> Result<Vec<String>> {
+            let mut config = crate::Config::default();
+            config.scan.exclude.push(pattern.into());
+            let mut paths = [
+                "fixtures/a.py",
+                "fixtures/nested/b.py",
+                "fixtures2/c.py",
+                "src/fixtures/d.py",
+            ]
+            .map(String::from)
+            .to_vec();
+            InventoryFilter::new(&config)?.filter(&mut paths)?;
+            Ok(paths)
+        };
+        assert_eq!(
+            remaining("fixtures")?,
+            ["fixtures2/c.py", "src/fixtures/d.py"]
+        );
+        assert_eq!(remaining("fixtures/**")?, remaining("fixtures")?);
+        assert_eq!(remaining("**/fixtures/**")?, ["fixtures2/c.py"]);
+        assert_eq!(
+            remaining("fixtures/*")?,
+            [
+                "fixtures/nested/b.py",
+                "fixtures2/c.py",
+                "src/fixtures/d.py"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_or_malformed_exclude_rejects_the_entire_config() {
+        let invalid = [
+            "", "../x", "x/../y", "/tmp/**", "C:/temp", r"x\y", "[bad", "{x,y",
+        ];
+        let rejected = invalid
+            .iter()
+            .filter(|glob| {
+                crate::Config::parse(&format!("[scan]\nexclude = ['safe/**', '{glob}']")).is_err()
+            })
+            .count();
+        assert_eq!(rejected, invalid.len());
+    }
 
     #[test]
     fn successful_git_inventory_does_not_evaluate_the_fallback() -> Result<()> {

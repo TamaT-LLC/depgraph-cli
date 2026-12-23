@@ -70,7 +70,7 @@ bound exits with code 3 and
 `request exhausted a service resource limit: preprocessing_work_items=<maximum>`.
 
 `deps` and `dependents` list the edges directly attached to the selected node,
-while `impact` follows every edge kind in reverse, transitively, structural
+while `impact` by default follows every edge kind in reverse, transitively, structural
 edges included, so `impact` of a file is usually much larger. Rust HIR and Web
 semantic edges (`calls`, `type_uses`, `imports`, `reexports`, and so on) attach
 to symbol, type, and module nodes and never to file nodes, so the edge list of
@@ -132,6 +132,20 @@ of unresolved sites the request returns. A `--max-traversal` outside
 `1..=1000000` exits with code 2 and
 `invalid service input: max_traversal must be in 1..=1000000`.
 
+## スキャン対象の指定
+
+`scan --exclude <GLOB>` は、`.depgraph.toml` の `[scan]` にある `exclude` 配列に、今回の除外条件を追加します。
+リポジトリ直下の `fixtures` 以下は `fixtures` または `fixtures/**`、任意の階層の `fixtures` 以下は `**/fixtures/**` で指定します。
+不正な glob、絶対パス、`..` を含む指定は終了コード 2 になります。
+
+一致したパスは言語検出に使うファイル一覧から外れます。Go・Rust・Web では `scan --plan` のソース一覧から、Python ではワーカーに渡す `--inventory-file` からも外れます。
+例えば `fixtures/**` を指定すると、同ディレクトリ内の `.go`、`.rs`、`.ts`、`.py` のソースはスキャン結果のファイルノードに含まれません。
+
+`scan --profile <PROFILE>` は `rust`、`go`、`web`、`python`、または `[profiles]` の `web_environments` にある環境名（既定は `browser` と `server`）を受け付けます。
+複数指定すると対象を合わせます。`web` は設定済みの全環境を選びます。未知の名前や除外後に対象言語を検出できない指定は終了コード 2 になります。
+既定の Web 環境で `scan --strict --profile browser` を実行すると、`server` が対象から外れるため、`default-profile-matrix-incomplete` の診断を返し、終了コード 1 になります。
+除外条件と選択したプロファイルはスナップショットのキャッシュキーに反映されます。
+
 ## Profile planning
 
 `profiles plan` is read-only and uses only a bounded static inventory. Its human
@@ -188,17 +202,15 @@ transaction, recomputes the prospective completed snapshot ID, and preserves
 unchanged graph payloads and stable IDs. Failed, cancelled, or crash-recovered
 attempts never move the current snapshot pointer and are removed by the
 existing unreferenced-attempt garbage collector.
-Schema v13 adds a snapshot-, selector-, and filter-scoped impact result cache
-for warm queries issued by independent CLI processes. Cache payloads use a
-versioned content-addressed key and digest, are capped at 128 entries and 8 MiB
-per entry with transactional monotonic LRU ordering, and are discarded on
-contract, snapshot, JSON, or digest mismatch.
-Git changed-set impact bypasses this cache so dirty worktree state is always
-read afresh. Cache maintenance is best-effort, so a concurrent SQLite writer
-cannot make the impact query fail; an unrecorded LRU touch becomes a cache miss
-and uses the normal query path. A cache hit deserializes the same canonical
-`ImpactResult`, so ordering, depth/profile/condition/runtime filters, diagnostics,
-and JSON or human rendering are unchanged.
+
+スキーマ v13 で、スナップショット、セレクター、フィルターごとに結果を保存する
+`impact_query_cache` が追加されました。Store は最大 128 件、1 件あたり最大 8 MiB を保持し、
+利用順に基づいて古いものから削除します。読み出し時に契約バージョン、スナップショット ID、
+JSON、ダイジェストの検証に失敗した結果は使いません。
+現在の CLI の `impact` は、セレクター、
+`--changed`、`--paths-from` のいずれでもこのキャッシュを読み書きしません。
+`--allow-partial` で得た部分結果が後続の照会に再利用されることもありません。
+
 Runtime rows, the completed snapshot, its source mapping, and the current
 pointer are committed in one SQLite transaction; any failure rolls back the
 entire session and leaves the previous completed snapshot queryable. Existing
@@ -232,11 +244,51 @@ bookkeeping to the canonical graph.
 
 ## Impact and Git changed sets
 
-`impact <SELECTOR>` follows incoming dependencies from the selected node and reports a deterministic dependency path, rendered condition, profile correlation, and source evidence for every result. With `--changed <GIT_REF>`, depgraph reads both committed changes from `merge-base(GIT_REF, HEAD)..HEAD` and staged, unstaged, and untracked worktree changes without taking Git locks or invoking external diff/textconv helpers. Changed and renamed paths are correlated to file and semantic node identities through canonical node properties and stored evidence. The selector is the focus: it must depend on a mapped changed node, then reverse traversal reports the focus and its dependents. Repeatable `--profile`, `--condition`, `--phase`, `--session`, and `--environment` filters are exact; runtime environment matching includes its name, runtime, and region. `--depth`, `--max-nodes`, and `--max-edges` bound traversal, and a reached safety limit is returned as `complete=false` with an explicit diagnostic rather than silently truncating results.
+`impact <SELECTOR>` follows incoming dependencies from the selected node and reports a deterministic dependency path, rendered condition, profile correlation, and source evidence for every result. With `--changed <GIT_REF>`, depgraph reads both committed changes from `merge-base(GIT_REF, HEAD)..HEAD` and staged, unstaged, and untracked worktree changes without taking Git locks or invoking external diff/textconv helpers. Changed and renamed paths are correlated to file and semantic node identities through canonical node properties and stored evidence. The selector is the focus: it must depend on a mapped changed node, then reverse traversal reports the focus and its dependents. Repeatable `--profile`, `--condition`, `--phase`, `--session`, and `--environment` filters are exact; runtime environment matching includes its name, runtime, and region. `--depth` bounds reverse traversal depth.
 
-`impact --changed <GIT_REF>` without a selector runs in changed-set mode. Every node mapped from the changed paths becomes a depth-0 source, and a single multi-source reverse traversal over one Store read reports everything that depends on any of them. To populate `changed_paths`, a bounded reverse traversal then runs per changed path within the nodes already reached; if this attribution exceeds the service preprocessing work limit, the query fails with `ResourceExhausted` (exit code `3`) rather than returning partial attribution. JSON uses `data.mode = "changed_set"`. Each `impacts[]` entry carries the node, its `depth` (distance from the nearest changed node; changed nodes are 0), `changed_node_id`, `changed_paths` (every changed path reaching the node), and a `dependency_path` that runs from the impacted node to the changed node. Changes that map to no node are listed in `unmapped[]` with `status`, `old_path`, `new_path`, and a `reason` of `deleted` or `not_in_snapshot`. The result also includes `mappings`, `changed_nodes`, `diagnostics`, `complete`, `filters`, and `changed_set`. Filters, depth, and the same HEAD requirement apply: a scan `source_revision` that differs from HEAD exits with `2`. Running with neither a selector nor `--changed` is a usage error with exit code `2`. Like other changed-set impact, this mode bypasses the impact result cache.
+CLI の `impact` は、探索に `--max-nodes` または `--max-edges` の上限を超えるノードや辺が必要になると、既定では終了コード `3` で終了します。MCP の `graph_impact_get` は同じ場合に `RESOURCE_EXHAUSTED` を返します。
+
+CLI で `--allow-partial` を指定すると、探索を打ち切った時点の結果を終了コード `0` で返します。セレクター、`--changed`、両者の併用、`--paths-from` に対応します。たとえば `depgraph impact --changed HEAD --max-nodes 100 --allow-partial --json` を実行すると、打ち切り時は `data.complete` が `false` になり、`data.impacts` に到達済みの結果、`data.diagnostics` に `impact_node_limit_reached` または `impact_edge_limit_reached` が入ります。テキスト、Markdown、HTML でも部分結果であることと上限の診断を表示します。
+
+`data.complete` が `false` のとき、結果に含まれないノードの影響は未確定です。セレクターと `--changed` を併用し、変更ノードへの経路を確認する前に探索が止まると、`root_impacted: false` でも影響がないとは判断できません。前処理や依存経路の生成に対する固定上限の超過、キャンセル、整合性エラーは、`--allow-partial` を指定してもエラーになります。
+
+`impact --changed <GIT_REF>` without a selector runs in changed-set mode. Every node mapped from the changed paths becomes a depth-0 source, and a single multi-source reverse traversal over one Store read reports everything that depends on any of them. To populate `changed_paths`, a bounded reverse traversal then runs per changed path within the nodes already reached; if this attribution exceeds the service preprocessing work limit, the query fails with `ResourceExhausted` (exit code `3`) rather than returning partial attribution. JSON uses `data.mode = "changed_set"`. Each `impacts[]` entry carries the node, its `depth` (distance from the nearest changed node; changed nodes are 0), `changed_node_id`, `changed_paths` (every changed path reaching the node), and a `dependency_path` that runs from the impacted node to the changed node. Changes that map to no node are listed in `unmapped[]` with `status`, `old_path`, `new_path`, and a `reason` of `deleted` or `not_in_snapshot`. The result also includes `mappings`, `changed_nodes`, `diagnostics`, `complete`, `filters`, and `changed_set`. Filters, depth, and the same HEAD requirement apply: a scan `source_revision` that differs from HEAD exits with `2`. Omitting all three inputs (selector, `--changed`, `--paths-from`) exits with code `2`. Like other changed-set impact, this mode bypasses the impact result cache.
 
 `impact`, with or without `--changed`, also does work that grows with the snapshot rather than with the result: a preflight over every node, site, edge, and evidence record, the edge adjacency of every edge that passes the filters, the runtime context index of `--session` / `--environment` over every evidence record, and the scan of every evidence record and profile correlation that collects the evidence of the returned paths. Like the scan of `deps`, `dependents`, and `why` above, each is bounded by the fixed 16,000,000 work items, while the work that grows with the changed set and the returned dependency paths stays bounded by a fixed 1,000,000. `--depth`, `--max-nodes`, and `--max-edges` widen neither. Either bound exits with code `3` and `request exhausted a service resource limit: preprocessing_work_items=<maximum>`.
+
+### 影響分析の入力と出力
+
+- `impact`、`affected-tests`、`deleted-impact` は `--edge-kind KIND` と `--exclude-edge-kind KIND` を複数回指定できます。同じ種別を両方に指定すると除外します。
+- `--paths-from FILE` は UTF-8 の相対パス一覧を最大 16 MiB まで読み、空行を無視します。`-` は標準入力です。`impact` と `affected-tests` ではセレクターや `--changed` と併用できません。Git を参照せず、`impact` の JSON では変更元が `sources: ["paths"]` になります。
+- `--scan-id attempt:<ID> impact --changed HEAD` は、セレクターを省略し、試行のリビジョンが HEAD と一致するときに使えます。JSON の `partial.analysis_complete` は `false` です。
+- `deleted-impact --base-scan-id ID` には `--target-scan-id ID`、`--changed REF`、`--paths-from FILE` のいずれか一つを指定します。ID は完了したスキャンの ID、`name:名前`、安定 ID、`current` に対応します。比較先を指定した場合のみ `still_present_in_target` が真偽値になります。Git の削除・移動元や指定パスを使う場合は JSON で `null`、テキストで `unknown` です。
+
+### レポートと終了コード
+
+`--format` は `--json` と排他です。`policy` の `--github-annotations` とも併用できません。
+
+| コマンド | 選べる形式 |
+| --- | --- |
+| `impact` | `text`、`json`、`markdown`、`html` |
+| `policy FROM TO` | `text`、`json`、`sarif`、`markdown`、`html` |
+| `audit --changed REF`、`health audit --changed REF` | `text`、`json`、`sarif` |
+
+監査の SARIF 2.1.0 は全件を出力し、ページ指定とは併用できません。
+`policy` の SARIF は抑制済みの違反を除外します。HTML と Markdown には抑制 ID が表示され、設定ファイルの抑制理由は含まれません。
+
+`policy` と `scan` の `--fail-on error` はエラーを、`warning` と `info` は警告以上を対象にします。抑制済みの違反は数えません。判定に通れば 0、違反があれば 1 です。解析自体の失敗は元の終了コードを保ちます。
+
+次の例では、比較元のスナップショットに `before` という名前を付けてあります。
+
+```sh
+depgraph impact file:src/app.ts --exclude-edge-kind contains --format markdown
+depgraph impact --paths-from paths.txt --format html > impact.html
+printf '%s\n' src/app.ts src/lib.ts | depgraph affected-tests --paths-from - --json
+
+depgraph scan --fail-on warning
+depgraph policy before current --fail-on warning --format sarif > policy.sarif
+depgraph health audit --changed origin/main --format sarif > audit.sarif
+```
 
 ## Watcher daemon
 
@@ -244,7 +296,7 @@ bookkeeping to the canonical graph.
 
 ## Selectors
 
-Selectors accept `id:`, `path:`, `package:`, `route:`, `symbol:`, and `type:` prefixes. `symbol:` and `type:` only match their respective node kind. `package:` matches workspace package instances and external dependency packages (by display name, `name@version`, or full `package://` locator), but not semantic `external://` boundaries. A bare or prefixed selector must resolve unambiguously; when candidates are reported, copy the complete stable ID (for example `symbol:sha256:...`) and retry as `id:<stable-id>`.
+Selectors accept `id:`, `file:`, `path:`, `package:`, `route:`, `symbol:`, and `type:` prefixes. `symbol:` and `type:` only match their respective node kind. `package:` matches workspace package instances and external dependency packages (by display name, `name@version`, or full `package://` locator), but not semantic `external://` boundaries. A bare or prefixed selector must resolve unambiguously; when candidates are reported, copy the complete stable ID (for example `symbol:sha256:...`) and retry as `id:<stable-id>`.
 
 External dependency packages as `package:` targets (by display name,
 `name@version`, or a full `package://` locator) are available in the `v0.6.4` release candidate but are

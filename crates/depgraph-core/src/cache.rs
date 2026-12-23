@@ -310,7 +310,15 @@ pub(crate) fn prepare_scan_cache_from_inventory(
             ));
         }
     };
-    let scan_contract = digest_serialized("scan-contract-v1", &config.scan);
+    // 除外と対象言語は構文解析の入力範囲を変える。環境の選択は semantic の profile に含める。
+    let scan_contract = if config.selected_languages.is_empty() {
+        digest_serialized("scan-contract-v1", &config.scan)
+    } else {
+        digest_serialized(
+            "scan-selection-v1",
+            &(&config.scan, &config.selected_languages),
+        )
+    };
 
     let syntax = CacheKey::new(
         CacheLayer::Syntax,
@@ -2571,6 +2579,38 @@ mod tests {
         fs::write(&root_source, "pub const VALUE: u8 = 2;\n").unwrap();
         let after = fingerprint_inventory(&named_root, None).unwrap();
         assert_ne!(before.all, after.all);
+    }
+
+    #[test]
+    fn scan_selection_changes_keys_even_if_paths_are_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("package.json"), "{}").unwrap();
+        let keys = |profiles: &[&str], exclude: &[&str]| {
+            let options = crate::scan::ScanOptions {
+                profiles: profiles.iter().map(|name| name.to_string()).collect(),
+                exclude: exclude.iter().map(|glob| glob.to_string()).collect(),
+            };
+            options
+                .with_plan(Config::default(), |config| {
+                    let ScanCachePreparation::Ready(plan) =
+                        prepare_scan_cache(root.path(), config, &[], None, "same-plan")
+                    else {
+                        panic!("expected cache plan")
+                    };
+                    Ok((plan.syntax.key, plan.semantic.unwrap().key))
+                })
+                .unwrap()
+        };
+        let browser = keys(&["browser"], &[]);
+        let server = keys(&["server"], &[]);
+        assert_eq!(browser.0, server.0);
+        assert_ne!(browser.1, server.1);
+        assert_ne!(browser.0, keys(&["browser"], &["absent/**"]).0);
+        assert_ne!(keys(&["web"], &[]).1, keys(&[], &[]).1);
+        assert_eq!(
+            keys(&["browser", "server"], &["a", "b"]),
+            keys(&["server", "browser", "server"], &["b", "a"])
+        );
     }
 
     #[test]

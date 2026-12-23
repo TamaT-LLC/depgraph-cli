@@ -2,6 +2,13 @@
 
 v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) に収録しています。
 
+## CLI で影響範囲とスキャン対象を絞り込む
+
+- `impact`、`deleted-impact`、`affected-tests` は、`--paths-from` でパス一覧を読み、`--edge-kind` と `--exclude-edge-kind` でたどる辺を選べます。`deleted-impact` は削除前の依存元を、`affected-tests` は影響を受けるテストと実行方法の候補を表示します。
+- `impact` と `policy` は Markdown と HTML に、`policy` と `audit` は SARIF に出力できます。`scan` と `policy` で `--fail-on warning` を指定すると、抑制されていない警告だけでも終了コード 1 を返します。
+- `impact` の探索がノード数または辺数の上限で止まると、既定では終了コード 3 を返します。`--allow-partial` を指定すると、終了コード 0 で到達済みの結果を返し、JSON の `data.complete` を `false` にします。
+- `scan --exclude` は `.depgraph.toml` の `[scan]` にある `exclude` 配列に今回の除外条件を追加します。`scan --profile` は対象言語や Web 環境を選びます。どちらも複数回指定できます。
+
 ## `cloudflare:workers` をランタイム提供の外部依存として扱う
 
 - Web の解析計画とワーカーは、specifier が `cloudflare:workers` と完全に一致する通常の import と type-only import を、ランタイムが提供する外部依存 `package://cloudflare:workers` として解決します。辺は `resolution_status: external`、`precision: exact` で、根拠位置を保持します。

@@ -1,10 +1,11 @@
 use crate::cli_args::{
-    CycleLevelArg, CyclesArgs, DependentsArgs, DepsArgs, ImpactArgs, InteractiveOutputArgs,
-    QueryArgs, UnresolvedArgs, WhyArgs,
+    AffectedTestsArgs, CycleLevelArg, CyclesArgs, DeletedImpactArgs, DependentsArgs, DepsArgs,
+    ImpactArgs, ImpactFilterArgs, ImpactFormat, ImpactInput, InteractiveOutputArgs, QueryArgs,
+    UnresolvedArgs, WhyArgs,
 };
 use crate::error::QuerySnapshotUnavailable;
 use crate::graph_render::{
-    NodeLabels, print_human_changed_set_impact, print_human_impact, print_path_steps,
+    NodeLabels, print_affected_tests, print_deleted_impact, print_impact, print_path_steps,
     print_query_plan, print_query_result, print_symbol_rollup, print_why_steps,
 };
 use crate::output::{
@@ -18,17 +19,18 @@ use crate::service::{
 use anyhow::{Context, Result};
 use depgraph_core::service::{
     BoundedQueryMode, BoundedQueryRequest, CyclesRequest, DependenciesRequest, DependencyDirection,
-    DepgraphServiceError, ExplainPathRequest, ImpactRequest, SnapshotReadRequest,
-    UnresolvedRequest,
+    DepgraphService, DepgraphServiceError, ExplainPathRequest, ImpactRequest, SnapshotLocator,
+    SnapshotReadRequest, UnresolvedRequest,
 };
 use depgraph_core::{
     CancellationToken, ChangedSetImpactRequest, CycleLevel, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES,
-    DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, DEFAULT_INTERACTIVE_QUERY_MAX_TRAVERSAL, GraphQueryFilter,
-    ImpactFilters, InteractiveQueryPage, InteractiveQueryPageRequest, TraversalPageItem,
-    paginate_interactive_query, traversal_summary, unresolved_summary,
-    validate_interactive_query_bounds,
+    DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, DEFAULT_INTERACTIVE_QUERY_MAX_TRAVERSAL,
+    DepgraphResourceLimit, GraphQueryFilter, ImpactFilters, InteractiveQueryPage,
+    InteractiveQueryPageRequest, TraversalPageItem, deleted_paths, paginate_interactive_query,
+    read_git_changed_set, traversal_summary, unresolved_summary, validate_interactive_query_bounds,
 };
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 pub(crate) fn deps(args: DepsArgs, store: Option<PathBuf>, scan_id: Option<String>) -> Result<u8> {
     let DepsArgs {
@@ -225,51 +227,191 @@ pub(crate) fn why(args: WhyArgs, store: Option<PathBuf>, scan_id: Option<String>
     Ok(0)
 }
 
+const MAX_PATH_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_paths(path: &Path) -> Result<String> {
+    let reader: Box<dyn Read> = if path == Path::new("-") {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(
+            std::fs::File::open(path)
+                .map_err(|_| DepgraphServiceError::InvalidInput)
+                .context("cannot open --paths-from file")?,
+        )
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_PATH_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("cannot read --paths-from input")?;
+    if bytes.len() as u64 > MAX_PATH_INPUT_BYTES {
+        return Err(DepgraphServiceError::resource_limit(
+            DepgraphResourceLimit::InputBytes,
+            MAX_PATH_INPUT_BYTES,
+            None,
+        ))
+        .context("--paths-from exceeds 16 MiB");
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| DepgraphServiceError::InvalidInput)
+        .context("--paths-from requires UTF-8")
+}
+
+fn path_lines(input: &str) -> impl Iterator<Item = &str> {
+    input.lines().filter(|line| !line.is_empty())
+}
+
+impl ImpactFilterArgs {
+    fn into_filters(self) -> Result<ImpactFilters> {
+        ImpactFilters::new(
+            self.depth,
+            self.profile,
+            self.condition,
+            self.max_nodes,
+            self.max_edges,
+        )?
+        .with_runtime_filters(self.phase, self.session, self.environment)?
+        .with_edge_kind_filters(self.edge_kind, self.exclude_edge_kind)
+    }
+}
+
+enum ImpactSource {
+    Selector(ImpactRequest),
+    Changed(ChangedSetImpactRequest),
+    Paths(String, ImpactFilters),
+}
+
+impl ImpactInput {
+    fn source(self, command: &str) -> Result<ImpactSource> {
+        let filters = self.filters.into_filters()?;
+        if let Some(path) = self.paths_from {
+            Ok(ImpactSource::Paths(read_paths(&path)?, filters))
+        } else if let Some(selector) = self.selector {
+            Ok(ImpactSource::Selector(ImpactRequest::try_new(
+                selector,
+                self.changed,
+                filters,
+            )?))
+        } else if let Some(changed) = self.changed {
+            Ok(ImpactSource::Changed(ChangedSetImpactRequest::try_new(
+                changed, filters,
+            )?))
+        } else {
+            anyhow::bail!(
+                "{command} requires a SELECTOR unless --changed <GIT_REF> is given or --paths-from <FILE> is used"
+            )
+        }
+    }
+}
+
 pub(crate) fn impact(
     args: ImpactArgs,
     store: Option<PathBuf>,
     scan_id: Option<String>,
 ) -> Result<u8> {
-    let ImpactArgs {
-        selector,
-        changed,
-        depth,
-        profile,
-        condition,
-        phase,
-        session,
-        environment,
-        max_nodes,
-        max_edges,
-        json,
-    } = args;
-    if selector.is_none() && changed.is_none() {
-        anyhow::bail!(IMPACT_SELECTOR_REQUIRED);
-    }
-    let filters = ImpactFilters::new(depth, profile, condition, max_nodes, max_edges)?
-        .with_runtime_filters(phase, session, environment)?;
+    let source = args.input.source("impact")?;
+    let format = args.format.unwrap_or(if args.json {
+        ImpactFormat::Json
+    } else {
+        ImpactFormat::Text
+    });
     let (service, mut snapshot) = graph_snapshot_request(store, scan_id.as_deref())?;
-    let Some(selector) = selector else {
-        let changed = changed.context(IMPACT_SELECTOR_REQUIRED)?;
-        let result = service.impact_changed_set(
-            &mut snapshot,
-            &ChangedSetImpactRequest::try_new(changed, filters)?,
-            &CancellationToken::new(),
-        )?;
-        print_graph_structured("impact", &snapshot, result.impact(), json)?;
-        if !json {
-            print_human_changed_set_impact(result.impact());
+    let cancellation = CancellationToken::new();
+    let result = match source {
+        ImpactSource::Selector(request) => {
+            let result = service.impact(
+                &mut snapshot,
+                &request.with_allow_partial(args.allow_partial),
+                &cancellation,
+            )?;
+            print_impact(&snapshot, result.impact().into(), format)?;
+            return Ok(0);
         }
-        return Ok(0);
+        ImpactSource::Changed(request) => service.impact_changed_set(
+            &mut snapshot,
+            &request.with_allow_partial(args.allow_partial),
+            &cancellation,
+        )?,
+        ImpactSource::Paths(input, filters) => service.impact_paths_set_with_options(
+            &mut snapshot,
+            path_lines(&input),
+            &filters,
+            args.allow_partial,
+            &cancellation,
+        )?,
     };
-    let result = service.impact(
-        &mut snapshot,
-        &ImpactRequest::try_new(selector, changed, filters)?,
-        &CancellationToken::new(),
-    )?;
-    print_graph_structured("impact", &snapshot, result.impact(), json)?;
-    if !json {
-        print_human_impact(result.impact());
+    print_impact(&snapshot, result.impact().into(), format)?;
+    Ok(0)
+}
+
+pub(crate) fn affected_tests(
+    args: AffectedTestsArgs,
+    store: Option<PathBuf>,
+    scan_id: Option<String>,
+) -> Result<u8> {
+    let source = args.input.source("affected-tests")?;
+    let (service, mut snapshot) = graph_snapshot_request(store, scan_id.as_deref())?;
+    let cancellation = CancellationToken::new();
+    let result = match source {
+        ImpactSource::Selector(request) => {
+            service.affected_tests(&mut snapshot, &request, &cancellation)?
+        }
+        ImpactSource::Changed(request) => {
+            service.affected_tests_changed_set(&mut snapshot, &request, &cancellation)?
+        }
+        ImpactSource::Paths(input, filters) => service.affected_tests_paths_set(
+            &mut snapshot,
+            path_lines(&input),
+            &filters,
+            &cancellation,
+        )?,
+    };
+    print_graph_structured("affected-tests", &snapshot, &result, args.json)?;
+    if !args.json {
+        print_affected_tests(&result)?;
+    }
+    Ok(0)
+}
+
+fn completed_snapshot(
+    service: &DepgraphService,
+    id: &str,
+    cancellation: &CancellationToken,
+) -> Result<SnapshotReadRequest> {
+    let locator = if let Some(name) = id.strip_prefix("name:") {
+        let locator = SnapshotLocator::parse(name)?;
+        if !matches!(locator, SnapshotLocator::Name(_)) {
+            return Err(DepgraphServiceError::InvalidInput.into());
+        }
+        locator
+    } else if id.starts_with("snapshot:") || id == "current" {
+        SnapshotLocator::parse(id)?
+    } else {
+        return Ok(service.start_snapshot_request_for_scan(id, cancellation)?);
+    };
+    Ok(service.start_snapshot_request_at_cancellable(&locator, cancellation)?)
+}
+
+pub(crate) fn deleted_impact(args: DeletedImpactArgs, store: Option<PathBuf>) -> Result<u8> {
+    let filters = args.filters.into_filters()?;
+    let root = canonical_directory(std::env::current_dir()?)?;
+    let service = snapshot_read_service(&root, &store_path(store, &root)?)?;
+    let cancellation = CancellationToken::new();
+    let mut base = completed_snapshot(&service, &args.base_scan_id, &cancellation)?;
+    let result = if let Some(id) = args.target_scan_id {
+        let mut target = completed_snapshot(&service, &id, &cancellation)?;
+        service.deleted_code_impact_between(&mut base, &mut target, &filters, &cancellation)?
+    } else if let Some(path) = args.paths_from {
+        let input = read_paths(&path)?;
+        service.deleted_code_impact(&mut base, path_lines(&input), &filters, &cancellation)?
+    } else {
+        let git_ref = args.changed.context("missing deletion selector")?;
+        let changes = read_git_changed_set(&root, &git_ref)?;
+        service.deleted_code_impact(&mut base, deleted_paths(&changes), &filters, &cancellation)?
+    };
+    print_graph_structured("deleted-impact", &base, &result, args.json)?;
+    if !args.json {
+        print_deleted_impact(&result);
     }
     Ok(0)
 }
@@ -442,9 +584,6 @@ pub(crate) fn query(
     print_query_result(found.projections(), result, json)?;
     Ok(0)
 }
-
-const IMPACT_SELECTOR_REQUIRED: &str =
-    "impact requires a SELECTOR unless --changed <GIT_REF> is given";
 
 #[allow(clippy::too_many_arguments)]
 fn interactive_dependencies_page(

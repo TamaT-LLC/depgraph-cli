@@ -1,6 +1,6 @@
 use crate::cli_args::{
-    AuditArgs, CleanupArgs, HealthArgs, HealthNested, HotspotsArgs, InteractiveOutputArgs,
-    PolicyArgs, RuntimeCommands,
+    AuditArgs, AuditFormat, CleanupArgs, HealthArgs, HealthNested, HotspotsArgs,
+    InteractiveOutputArgs, PolicyArgs, PolicyFormat, RuntimeCommands,
 };
 use crate::health_render;
 use crate::output::{
@@ -13,15 +13,19 @@ use crate::service::{
 };
 use anyhow::{Context, Result};
 use depgraph_agent_contract::AgentRuntimeOutcome;
+use depgraph_core::report::{
+    render_health_sarif, render_policy_html, render_policy_markdown, render_policy_sarif,
+};
 use depgraph_core::service::{
     DepgraphServiceError, HealthAuditRequest, HealthFindingGetRequest, HealthFindingsRequest,
     HealthHotspotsRequest, HealthSummaryRequest, MAX_HEALTH_FINDINGS, PolicyEvaluateRequest,
-    RuntimeValidateRequest, SnapshotLocator, SnapshotReadRequest,
+    RuntimeValidateRequest, ServicePolicyResult, SnapshotLocator, SnapshotReadRequest,
 };
 use depgraph_core::{
-    CancellationToken, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES, DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS,
-    HotspotWeights, InteractiveQueryPageRequest, PolicyAnnotation, paginate_interactive_query,
-    render_github_annotations, validate_interactive_query_bounds,
+    AppliedPolicySuppression, CancellationToken, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES,
+    DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, HotspotWeights, InteractiveQueryPageRequest,
+    POLICY_RESULT_SCHEMA_VERSION, PolicyAnnotation, PolicyResult, PolicyViolation,
+    paginate_interactive_query, render_github_annotations, validate_interactive_query_bounds,
 };
 use std::path::PathBuf;
 
@@ -109,21 +113,63 @@ pub(crate) fn runtime(
     }
 }
 
+// レポートが参照する違反と集計だけを移す。サービスが返さない条件や
+// 抑制理由を設定から再取得せず、この値は JSON 出力や再評価には使わない。
+fn policy_report_input(result: ServicePolicyResult) -> PolicyResult {
+    let violations = result
+        .violations
+        .into_iter()
+        .map(|v| PolicyViolation {
+            id: v.id,
+            rule_id: v.rule_id,
+            severity: v.severity,
+            message: v.message,
+            source: v.source,
+            target: v.target,
+            dependency_path: v.dependency_path,
+            profile_id: v.profile_id,
+            condition: Default::default(),
+            evidence: v.evidence,
+            change_id: v.change_id,
+            suppression: v.suppression.map(|s| AppliedPolicySuppression {
+                reason: format!("理由は取得不可（抑制 ID {}）", s.id),
+                id: s.id,
+            }),
+        })
+        .collect();
+    PolicyResult {
+        schema_version: POLICY_RESULT_SCHEMA_VERSION.to_owned(),
+        snapshot_id: result.snapshot_id,
+        api_changes: Vec::new(),
+        violations,
+        summary: result.summary,
+        exit_code: result.exit_code,
+    }
+}
+
 pub(crate) fn policy(args: PolicyArgs, store: Option<PathBuf>) -> Result<u8> {
     let PolicyArgs {
         from,
         to,
         json,
         github_annotations,
+        fail_on,
+        format,
     } = args;
     let root = canonical_directory(std::env::current_dir()?)?;
     let store_path = store_path(store, &root)?;
     let service = snapshot_read_service(&root, &store_path)?;
     let request =
         PolicyEvaluateRequest::new(SnapshotLocator::parse(&from)?, SnapshotLocator::parse(&to)?);
-    let output = service
+    let mut output = service
         .policy_evaluate(&request, &CancellationToken::new())
         .context("snapshot selector resolution failed")?;
+    // サービスは PolicyResult の集計をそのまま返す。gate_passed の委譲先を
+    // 使い、既存の JSON と注釈のために違反を再構築する必要をなくす。
+    if let Some(threshold) = fail_on {
+        output.result.exit_code = u8::from(!output.result.summary.gate_passed(threshold));
+    }
+    let exit_code = output.result.exit_code;
     let result = &output.result;
     if github_annotations {
         let annotations = output
@@ -143,49 +189,71 @@ pub(crate) fn policy(args: PolicyArgs, store: Option<PathBuf>) -> Result<u8> {
             })
             .collect::<Vec<_>>();
         print!("{}", render_github_annotations(&annotations));
-    } else if json {
-        print_snapshot_json("policy", &output)?;
     } else {
-        println!(
-            "policy: {} API changes, {} errors, {} warnings, {} suppressed",
-            result.api_changes.len(),
-            result.summary.errors,
-            result.summary.warnings,
-            result.summary.suppressed
-        );
-        for change in &result.api_changes {
-            let entity = change
-                .after
-                .as_ref()
-                .or(change.before.as_ref())
-                .context("public API change has no entity")?;
-            println!(
-                "API {:?} [{}] {}",
-                change.kind,
-                if change.breaking {
-                    "breaking"
-                } else {
-                    "compatible"
-                },
-                entity.locator
-            );
-        }
-        for violation in &result.violations {
-            let state = violation
-                .suppression
-                .as_ref()
-                .map_or("active", |_| "suppressed");
-            println!(
-                "policy {} [{}] {}: {} -> {}",
-                violation.rule_id,
-                state,
-                violation.message,
-                violation.source.locator,
-                violation.target.locator
-            );
+        match format.unwrap_or(if json {
+            PolicyFormat::Json
+        } else {
+            PolicyFormat::Text
+        }) {
+            PolicyFormat::Json => print_snapshot_json("policy", &output)?,
+            PolicyFormat::Sarif => println!(
+                "{}",
+                render_policy_sarif(&policy_report_input(output.result))
+            ),
+            PolicyFormat::Html => print!(
+                "{}",
+                render_policy_html(&policy_report_input(output.result))
+            ),
+            PolicyFormat::Markdown => print!(
+                "{}",
+                render_policy_markdown(&policy_report_input(output.result))
+            ),
+            PolicyFormat::Text => print_policy_text(result)?,
         }
     }
-    Ok(result.exit_code)
+    Ok(exit_code)
+}
+
+fn print_policy_text(result: &ServicePolicyResult) -> Result<()> {
+    println!(
+        "policy: {} API changes, {} errors, {} warnings, {} suppressed",
+        result.api_changes.len(),
+        result.summary.errors,
+        result.summary.warnings,
+        result.summary.suppressed
+    );
+    for change in &result.api_changes {
+        let entity = change
+            .after
+            .as_ref()
+            .or(change.before.as_ref())
+            .context("public API change has no entity")?;
+        println!(
+            "API {:?} [{}] {}",
+            change.kind,
+            if change.breaking {
+                "breaking"
+            } else {
+                "compatible"
+            },
+            entity.locator
+        );
+    }
+    for violation in &result.violations {
+        let state = violation
+            .suppression
+            .as_ref()
+            .map_or("active", |_| "suppressed");
+        println!(
+            "policy {} [{}] {}: {} -> {}",
+            violation.rule_id,
+            state,
+            violation.message,
+            violation.source.locator,
+            violation.target.locator
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn health(
@@ -234,6 +302,13 @@ pub(crate) fn health(
                 health_render::print_health_summary_human(&result);
             }
             Ok(0)
+        }
+        Some(HealthNested::Audit(mut args)) => {
+            if !kind.is_empty() || allow_partial || (json && args.format.is_some()) {
+                return Err(DepgraphServiceError::InvalidInput.into());
+            }
+            args.json |= json;
+            audit(args, store, scan_id)
         }
         Some(HealthNested::List {
             kind,
@@ -314,8 +389,16 @@ pub(crate) fn audit(
         changed,
         base_snapshot,
         json,
+        format,
         output,
     } = args;
+    let json = json || matches!(format, Some(AuditFormat::Json));
+    let sarif = matches!(format, Some(AuditFormat::Sarif));
+    if sarif
+        && (output.max_items.is_some() || output.max_bytes.is_some() || output.cursor.is_some())
+    {
+        anyhow::bail!("--format sarif cannot be combined with pagination options");
+    }
     let (service, mut snapshot) = health_snapshot_request(store, scan_id.as_deref())?;
     let scope = service.start_health_audit_scope(
         &mut snapshot,
@@ -323,6 +406,10 @@ pub(crate) fn audit(
         &CancellationToken::new(),
     )?;
     let result = service.health_audit(&scope, &CancellationToken::new())?;
+    if sarif {
+        println!("{}", render_health_sarif(&result));
+        return Ok(0);
+    }
     let after_scan_id = scope.after().scan_id();
     if output.all {
         print_structured(
