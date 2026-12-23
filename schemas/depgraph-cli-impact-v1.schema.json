@@ -1,0 +1,380 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/TamaT-LLC/depgraph-cli/schemas/depgraph-cli-impact-v1.schema.json",
+  "title": "depgraph CLI impact v1",
+  "description": "impact --json の依存元と依存経路。セレクターの有無で data の型が変わる。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "command", "scan_id", "data"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "command": { "const": "impact" },
+    "scan_id": { "type": "string" },
+    "data": { "oneOf": [{ "$ref": "#/$defs/ImpactResult" }, { "$ref": "#/$defs/ChangedSetImpactResult" }] },
+    "partial": { "$ref": "#/$defs/Partial" }
+  },
+  "$defs": {
+    "AnalysisCoverageSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "plan_id",
+        "input_digest",
+        "expected_units",
+        "completed_units",
+        "failed_units",
+        "unanalysed_units",
+        "cancelled_units",
+        "semantic_complete_units",
+        "complete",
+        "reasons"
+      ],
+      "properties": {
+        "contract_version": {
+          "enum": [
+            "depgraph-analysis-unit-legacy",
+            "depgraph-analysis-unit-v1",
+            "depgraph-analysis-unit-v2",
+            "depgraph-analysis-unit-mixed"
+          ]
+        },
+        "plan_id": { "type": ["string", "null"] },
+        "input_digest": { "type": ["string", "null"] },
+        "expected_units": { "type": "integer", "minimum": 0 },
+        "completed_units": { "type": "integer", "minimum": 0 },
+        "failed_units": { "type": "integer", "minimum": 0 },
+        "unanalysed_units": { "type": "integer", "minimum": 0 },
+        "cancelled_units": { "type": "integer", "minimum": 0 },
+        "semantic_complete_units": { "type": "integer", "minimum": 0 },
+        "complete": { "type": "boolean" },
+        "reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "Condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "conditions"],
+          "properties": {
+            "op": { "enum": ["all", "any"] },
+            "conditions": { "type": "array", "items": { "$ref": "#/$defs/Condition" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "condition"],
+          "properties": { "op": { "const": "not" }, "condition": { "$ref": "#/$defs/Condition" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key", "value"],
+          "properties": { "op": { "const": "eq" }, "key": { "type": "string" }, "value": true }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key", "values"],
+          "properties": {
+            "op": { "const": "in" },
+            "key": { "type": "string" },
+            "values": { "type": "array", "items": true }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key"],
+          "properties": { "op": { "const": "defined" }, "key": { "type": "string" } }
+        }
+      ]
+    },
+    "Partial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contract_version", "attempt_id", "status", "analysis_complete", "analysis_coverage"],
+      "properties": {
+        "contract_version": { "const": "depgraph-partial-result-v1" },
+        "attempt_id": { "type": "string" },
+        "status": { "enum": ["partial", "failed", "cancelled", "policy_failed", "security_failed"] },
+        "analysis_complete": { "const": false },
+        "analysis_coverage": { "oneOf": [{ "$ref": "#/$defs/AnalysisCoverageSummary" }, { "type": "null" }] }
+      }
+    },
+    "NodeRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "locator", "display_name", "properties"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "locator": { "type": "string" },
+        "display_name": { "type": "string" },
+        "properties": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "PathStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "edge",
+        "condition_text",
+        "evidence",
+        "effective_profile_id",
+        "correlation_status",
+        "observed_difference_reasons",
+        "phase_coverage"
+      ],
+      "properties": {
+        "edge": { "$ref": "#/$defs/EdgeRecord" },
+        "condition_text": { "type": "string" },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/EvidenceRecord" } },
+        "effective_profile_id": { "type": ["string", "null"] },
+        "correlation_status": { "enum": ["matched", "additional", "conflict", "unobserved", null] },
+        "observed_difference_reasons": { "type": "array", "items": { "type": "string" } },
+        "phase_coverage": { "type": "object", "additionalProperties": { "$ref": "#/$defs/PhaseCoverageRecord" } }
+      }
+    },
+    "PhaseCoverageRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_ids",
+        "sites",
+        "edges",
+        "evidence",
+        "resolved",
+        "candidates",
+        "external",
+        "unresolved",
+        "completeness"
+      ],
+      "properties": {
+        "profile_ids": { "type": "array", "items": { "type": "string" } },
+        "sites": { "type": "integer", "minimum": 0 },
+        "edges": { "type": "integer", "minimum": 0 },
+        "evidence": { "type": "integer", "minimum": 0 },
+        "resolved": { "type": "integer", "minimum": 0 },
+        "candidates": { "type": "integer", "minimum": 0 },
+        "external": { "type": "integer", "minimum": 0 },
+        "unresolved": { "type": "integer", "minimum": 0 },
+        "completeness": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "EdgeRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "site_id",
+        "source",
+        "target",
+        "kind",
+        "phase",
+        "environment",
+        "profile_id",
+        "resolution_status",
+        "precision",
+        "condition",
+        "generated"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "site_id": { "type": ["string", "null"] },
+        "source": { "type": "string" },
+        "target": { "type": "string" },
+        "kind": { "type": "string" },
+        "phase": { "enum": ["source", "semantic", "build", "runtime"] },
+        "environment": { "type": "string" },
+        "profile_id": { "type": "string" },
+        "resolution_status": { "enum": ["resolved", "candidates", "external", "unresolved"] },
+        "precision": { "enum": ["exact", "overapprox", "heuristic", "observed"] },
+        "condition": { "$ref": "#/$defs/Condition" },
+        "generated": { "type": "boolean" }
+      }
+    },
+    "EvidenceRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owner_type",
+        "owner_id",
+        "ordinal",
+        "kind",
+        "extractor",
+        "extractor_version",
+        "path",
+        "start_line",
+        "start_column",
+        "end_line",
+        "end_column",
+        "detail",
+        "properties"
+      ],
+      "properties": {
+        "owner_type": { "const": "edge" },
+        "owner_id": { "type": "string" },
+        "ordinal": { "type": "integer" },
+        "kind": { "enum": ["source", "semantic", "build", "runtime"] },
+        "extractor": { "type": "string" },
+        "extractor_version": { "type": "string" },
+        "path": { "type": "string" },
+        "start_line": { "type": "integer", "minimum": 0 },
+        "start_column": { "type": "integer", "minimum": 0 },
+        "end_line": { "type": "integer", "minimum": 0 },
+        "end_column": { "type": "integer", "minimum": 0 },
+        "detail": { "type": ["string", "null"] },
+        "properties": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "ImpactResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "root_impacted",
+        "complete",
+        "filters",
+        "mappings",
+        "changed_nodes",
+        "diagnostics",
+        "impacts"
+      ],
+      "properties": {
+        "root": { "$ref": "#/$defs/NodeRecord" },
+        "root_impacted": { "type": "boolean" },
+        "complete": { "type": "boolean" },
+        "filters": { "$ref": "#/$defs/ImpactFilters" },
+        "mappings": { "type": "array", "items": { "$ref": "#/$defs/ChangedNodeMapping" } },
+        "changed_nodes": { "type": "array", "items": { "$ref": "#/$defs/NodeRecord" } },
+        "diagnostics": { "type": "array", "items": { "$ref": "#/$defs/ImpactDiagnostic" } },
+        "impacts": { "type": "array", "items": { "$ref": "#/$defs/ImpactNode" } },
+        "changed_set": { "$ref": "#/$defs/GitChangedSet" }
+      }
+    },
+    "ChangedSetImpactResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "complete",
+        "filters",
+        "mappings",
+        "changed_nodes",
+        "diagnostics",
+        "changed_set",
+        "unmapped",
+        "impacts"
+      ],
+      "properties": {
+        "mode": { "const": "changed_set" },
+        "complete": { "type": "boolean" },
+        "filters": { "$ref": "#/$defs/ImpactFilters" },
+        "mappings": { "type": "array", "items": { "$ref": "#/$defs/ChangedNodeMapping" } },
+        "changed_nodes": { "type": "array", "items": { "$ref": "#/$defs/NodeRecord" } },
+        "diagnostics": { "type": "array", "items": { "$ref": "#/$defs/ImpactDiagnostic" } },
+        "changed_set": { "$ref": "#/$defs/GitChangedSet" },
+        "unmapped": { "type": "array", "items": { "$ref": "#/$defs/UnmappedChange" } },
+        "impacts": { "type": "array", "items": { "$ref": "#/$defs/ChangedSetImpactNode" } }
+      }
+    },
+    "ImpactNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "depth", "changed_node_id", "dependency_path"],
+      "properties": {
+        "node": { "$ref": "#/$defs/NodeRecord" },
+        "depth": { "type": "integer", "minimum": 0 },
+        "changed_node_id": { "type": "string" },
+        "dependency_path": { "type": "array", "items": { "$ref": "#/$defs/PathStep" } }
+      }
+    },
+    "ChangedSetImpactNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "depth", "changed_node_id", "dependency_path", "changed_paths"],
+      "properties": {
+        "node": { "$ref": "#/$defs/NodeRecord" },
+        "depth": { "type": "integer", "minimum": 0 },
+        "changed_node_id": { "type": "string" },
+        "dependency_path": { "type": "array", "items": { "$ref": "#/$defs/PathStep" } },
+        "changed_paths": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ImpactDiagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": { "code": { "type": "string" }, "message": { "type": "string" } }
+    },
+    "ImpactFilters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profiles", "conditions", "max_nodes", "max_edges"],
+      "properties": {
+        "profiles": { "type": "array", "items": { "type": "string" } },
+        "conditions": { "type": "array", "items": { "type": "string" } },
+        "max_nodes": { "type": "integer", "minimum": 1 },
+        "max_edges": { "type": "integer", "minimum": 1 },
+        "depth": { "type": "integer", "minimum": 0 },
+        "phases": { "type": "array", "items": { "type": "string" } },
+        "sessions": { "type": "array", "items": { "type": "string" } },
+        "environments": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "GitChangedSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requested_ref", "resolved_ref", "merge_base", "head", "repository_prefix", "changes"],
+      "properties": {
+        "requested_ref": { "type": "string" },
+        "resolved_ref": { "type": "string" },
+        "merge_base": { "type": "string" },
+        "head": { "type": "string" },
+        "repository_prefix": { "type": "string" },
+        "changes": { "type": "array", "items": { "$ref": "#/$defs/GitChange" } }
+      }
+    },
+    "GitChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "sources"],
+      "properties": {
+        "status": {
+          "enum": ["added", "modified", "deleted", "renamed", "copied", "type_changed", "unmerged", "untracked"]
+        },
+        "sources": { "type": "array", "items": { "enum": ["committed", "worktree"] } },
+        "similarity": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "old_path": { "type": "string" },
+        "new_path": { "type": "string" }
+      }
+    },
+    "ChangedNodeMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["change", "old_node_ids", "new_node_ids", "correlated_node_ids"],
+      "properties": {
+        "change": { "$ref": "#/$defs/GitChange" },
+        "old_node_ids": { "type": "array", "items": { "type": "string" } },
+        "new_node_ids": { "type": "array", "items": { "type": "string" } },
+        "correlated_node_ids": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "UnmappedChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": {
+          "enum": ["added", "modified", "deleted", "renamed", "copied", "type_changed", "unmerged", "untracked"]
+        },
+        "reason": { "enum": ["deleted", "not_in_snapshot"] },
+        "old_path": { "type": "string" },
+        "new_path": { "type": "string" }
+      }
+    }
+  }
+}

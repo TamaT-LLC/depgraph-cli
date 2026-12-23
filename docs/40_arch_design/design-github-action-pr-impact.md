@@ -8,9 +8,8 @@
 ## 結論
 
 PR に「この変更で影響を受けるルートとパッケージ」を根拠つきで自動コメントする Action を、現行の CLI だけで試作できる。
-試作の既定（`impact-mode: per-file`）は、変更ファイルごとに `depgraph impact path:<file> --json` を呼んで Action 側で集約する。
-PR #550 で CLI に「セレクター省略の `impact --changed`」が入ったので、`impact-mode: changed-set` を選ぶと 1 回の呼び出しで同じ形の report を作る。
-この CLI 機能は v0.7.0 で公開予定のため、既定はまだ `per-file` にしてある。v0.7.0 の公開後に既定を `changed-set` に切り替える（「`changed-set` への既定の切り替え手順」節）。
+既定では depgraph 0.7.8 を取得し、`impact-mode: changed-set` で変更ファイル全体の影響を 1 回の `depgraph impact --changed=<merge-base> --json` で調べる。
+古い CLI がセレクターを要求する場合、scan を `attempt:` で読む場合、またはサービスのリソース上限を超えた場合は、警告を出してファイル単位の `per-file` に切り替える。
 
 fork PR では `pull_request_target` を使わない。
 `pull_request` の read-only ジョブで解析してコメント本文を artifact にし、コメント投稿は `workflow_run` で起動する別 workflow が担う。
@@ -39,8 +38,7 @@ v0.6.4 までのリリース版では、`impact <SELECTOR>` はセレクター�
 `--changed <ref>` を付けても、意味論は「セレクターを焦点にする」ものになる。
 セレクターから順方向に変更ノードへ届けば `root_impacted=true` となり、`impacts` はセレクター自身の逆方向到達集合である（`crates/depgraph-core/src/impact.rs:1230-1351`、`docs/reference/cli-behavior.md:122`）。
 このため v0.6.4 までは、変更ファイル全体を起点にした影響範囲を 1 コマンドでは出せない。
-PR #550（未リリース、v0.7.0 予定）でセレクター省略の `impact --changed` が入った。
-使い方は [changed-set（depgraph 0.7.0 以降）](#changed-setdepgraph-070-以降) の節を参照する。
+[v0.7.0](../releases/v0.7.0.md) からセレクターを省略して `impact --changed` を実行できる（「試作の方式」の changed-set 節）。
 
 ### --changed まわりの制約
 
@@ -48,9 +46,8 @@ PR #550（未リリース、v0.7.0 予定）でセレクター省略の `impact 
 scan の `source_revision` と HEAD が一致しないと exit 2 になる（`service_graph.rs:513-516`）。
 Action は head.sha を checkout して、その同じ revision を scan する必要がある。
 
-上限を超えると `complete=false` になる。
-`docs/reference/cli-behavior.md:122` は「部分結果を `complete=false` で返す」と書くが、サービス層は `ResourceExhausted` を返し、CLI では exit 3 になる（`service_graph.rs:538-540`）。
-文書と実装が食い違っているため、Action からは上限超過の部分結果が得られず、そのファイルは `error` として終了コードと先頭のメッセージつきでコメントに残る。
+`impact --changed` が exit 3 で終了し、標準エラーの先頭行がサービスのリソース上限超過を示すと、Action は `per-file` で再試行する。
+ほかの exit 3 では削除以外の全ファイルを `error` にする。
 
 ### audit --changed は件数しか出ない
 
@@ -96,12 +93,12 @@ Action は 2 つの方式を持ち、入力 `impact-mode` で選ぶ。
 どちらも `depgraph-pr-impact-report-v0` の同じ形の `report.json` を書き、`render.mjs` は方式を区別しない。
 `report.json` の `impact_mode` に、要求した方式（`requested`）、実際に使った方式（`used`）、戻した理由（`fallback_reason`）を記録する。
 
-### per-file（既定）
+### per-file（明示指定またはフォールバック）
 
 流れは次のとおり（実装は `collect.mjs`）。
 
-1. `git diff --name-status -z --find-renames --relative <merge-base> <head>` で変更ファイルを列挙する。base は `base-ref` と head の merge-base に解決する。リネームとコピーは新しいパスで扱い、削除されたファイルは照会しない。head だけを scan するので、削除されたファイルのノードはグラフにない。report では `changed_files[].status` を `deleted` として残し、件数を数えられるようにする。コメントでは削除されたファイルの影響（消えたルートなど）を計算していないと件数付きで明記し、「影響を受けるノードは見つかりませんでした」は削除されたファイルを除く変更に限って書く。変更が削除だけのときは、この一文を出さない。
-2. `depgraph scan`（`strict` が true なら `--strict`）を head.sha で実行する。Store は `--store` で固定する。
+1. `depgraph scan`（`strict` が true なら `--strict`）を head.sha で実行する。Store は `--store` で固定する。
+2. `git diff --name-status -z --find-renames --relative <merge-base> <head>` で変更ファイルを列挙する。base は `base-ref` と head の merge-base に解決する。リネームとコピーは新しいパスで扱い、削除されたファイルは照会しない。head だけを scan するので、削除されたファイルのノードはグラフにない。report では `changed_files[].status` を `deleted` として残し、件数を数えられるようにする。コメントでは削除されたファイルの影響（消えたルートなど）を計算していないと件数付きで明記し、「影響を受けるノードは見つかりませんでした」は削除されたファイルを除く変更に限って書く。変更が削除だけのときは、この一文を出さない。
 3. 変更ファイルごとに `depgraph impact path:<file> --json` を呼ぶ。`profiles`、`max-nodes`、`max-edges` はここで渡す。
 4. `depth > 0` の影響ノードを id で重複排除する。同じノードに複数のファイルから届くときは、最も浅い経路を残し、起点のファイルを `reached_from` に集める。kind が `route` と `package_instance` のものを一覧にし、それ以外は件数の内訳だけ出す。
 5. 根拠は `impacts[].dependency_path` の各 PathStep の edge kind と evidence を使う。
@@ -113,7 +110,7 @@ Action は 2 つの方式を持ち、入力 `impact-mode` で選ぶ。
 
 - `path:` セレクターは完全一致ではなく、見つからないときにサフィックス一致へフォールバックする。別ファイルの impact が exit 0 で返りうるので、`data.root` が変更ファイル自身かを確認し、違えば unmapped にする。exit 2 の ambiguous のときは、候補から完全一致を探して `id:` で再試行する。ファイルノードの locator は Go が `file:<path>`、web が `file://<path>` で、形が揃っていない。
 - impact の exit 2 はセレクターの不一致に限らず、入力検証エラーや snapshot が無いときにも返る。stderr の 1 行目が `selector "..." did not match any node` か `selector "..." is ambiguous;` のときだけ unmapped にし、それ以外の exit 2 は error として終了コードとメッセージ先頭を残す。error があると report は不完全扱いになり、コメントは「影響は見つかりませんでした」と断定しない。
-- strict 違反（status `policy_failed`、exit 1）や部分結果（status `partial`、exit 3）の scan は completed として保存されず、既定の impact は exit 2 になり、全ファイルが unmapped に見える。このため `scan.json` の `scan_id` を使い、`--scan-id=attempt:<scan_id>` でその scan を明示して照会する。
+- strict 違反（status `policy_failed`、exit 1）や部分結果（status `partial`、exit 3）の scan では、`scan.json` の `scan_id` を使い、`--scan-id=attempt:<scan_id>` でその scan を明示して照会する。
 - impact の envelope には `partial` が加わっている。`impacts` には変更ファイル自身が depth 0 で入るので除く。`dependency_path` は影響ノードから変更ファイルへ向かう順である。同じ位置の evidence が重複して返るので、表示時に取り除く。
 
 Action の失敗条件は、scan が使えるグラフを作れなかったとき（状態 `failed`）だけにした。
@@ -128,7 +125,7 @@ warm impact は 1 回数十 ms と測定されている（`docs/releases/v0.4.0-
 グラフに対応づけられなかったファイル（ドキュメントや設定ファイルなど）は、コメント末尾の折りたたみに理由つきで出す。
 黙って捨てると、影響なしと誤読されるからである。
 
-### changed-set（depgraph 0.7.0 以降）
+### changed-set（既定、depgraph 0.7.0 以降）
 
 `depgraph impact --changed=<merge-base> --json` を 1 回だけ呼ぶ（`collectChangedSet`）。
 CLI は変更ファイルに対応する全ノードを depth 0 の始点にして逆方向 BFS を 1 回行い、各ノードに最小の depth、最短の `dependency_path`、届く変更パスの全部（`changed_paths`）を付けて返す（`crates/depgraph-core/src/impact.rs` の `impact_changed_set_cancellable`）。
@@ -141,7 +138,7 @@ Action はこの結果を per-file と同じ「ファイルごとの結果」に
 - depth 0 の変更ノードのうち、kind が `route` と `package_instance` のものだけは depth 0 のまま影響ノードに残す。ページのファイルを変えたときのルートや、`package.json` を変えたときのパッケージは、CLI では変更ノード自身（depth 0）になる。除くとコメントのルート表とパッケージ表から消えてしまう。根拠の経路は空になり、コメントには「経路の根拠は記録されていません」と出る。
 - `data.diagnostics` のうち `changed_path_unmapped` は `unmapped` の状態と重複するので除き、残りはパスなしで `diagnostics` に入れる。
 - 呼び出しが失敗したとき（HEAD と `source_revision` の不一致の exit 2 など）は、削除以外の全ファイルを終了コードとメッセージつきの `error` にし、report を不完全扱いにする。`complete=false` の結果も不完全扱いにする（現在の CLI は `complete=false` のとき exit 3 を返す）。
-- ただし exit 3 で stderr が `request exhausted a service resource limit` のとき（上限超過）は per-file に戻す（次の小節）。per-file でもファイルごとに上限を超えれば、そのファイルが `error` になり report は不完全扱いになる。
+- ただし exit 3 で標準エラーの先頭行が `request exhausted a service resource limit` を示す場合は、末尾に `: impact_nodes=1` などの上限情報が付く場合も含め、per-file に戻す（次の小節）。per-file でもファイルごとに上限を超えれば、そのファイルが `error` になり report は不完全扱いになる。
 - 1 回の呼び出しなので `max-files` は使わない。超過分を `skipped` にしても計算時間は減らず、計算済みの結果を捨てるだけになるからである。探索の大きさは `max-nodes` / `max-edges` で抑える。
 
 per-file との違いは 2 つある。
@@ -154,12 +151,11 @@ per-file との違いは 2 つある。
 #### changed-set を使えないときの振る舞い
 
 `impact-mode: changed-set` でも、次の場合は `::warning::` を出して per-file に戻す。
-エラーで止めずに戻すのは、戻しても report の形と正しさは変わらず、遅くなるだけだからである。
-`changed-set` を既定にした後も、古い `version` や `depgraph-path` を指定した利用者の workflow を壊さずに済む。
+切り替えた場合は `impact_mode.used` が `per-file` になり、`max-files` の上限が適用される。
 
 - 取得した depgraph が、セレクター省略の `impact --changed` に対応していない（v0.6.4 など）。判定はバージョン番号ではなく機能で行う。`depgraph impact --help` の Usage 行で、セレクターが `[SELECTOR]`（省略可）か `<SELECTOR>`（必須）かを見る（`supportsChangedSetImpact`）。main からビルドしたバイナリは、次のリリースまで前のバージョン番号を名乗るためである。念のため、呼び出しが clap の「必須引数が無い」エラー（exit 2）を返したときも同じく戻す。
 - scan が部分結果（exit 3）や strict 違反（exit 1）で、`--scan-id=attempt:<scan_id>` でしか読めない。`impact --changed` は current snapshot でしか動かない（`service_graph.rs` の `impact_changed_set` が `is_current()` 以外を `InvalidInput` にする）。per-file は `--changed` を使わないので attempt を読める。
-- 呼び出しが exit 3 の上限超過（`request exhausted a service resource limit`）で終わった。変更パスとノードの対応付け（`path_node_index_cancellable`）は snapshot の全 node、site、edge、evidence を 1 件ずつ数え、固定の上限 `MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS`（1,000,000）を超えると失敗する。`--max-nodes` / `--max-edges` では緩められない。このリポジトリ全体の snapshot は合計約 105 万件（node 7.1 万、site 21.7 万、edge 24.4 万、evidence 52.2 万）で、変更が 1 ファイルでも必ず exit 3 になる。CLI 側の課題として「CLI 側に足りない機能」の 1 番に書いた。
+- 呼び出しが exit 3 の上限超過（`request exhausted a service resource limit`）で終わった。現行の `path_node_index_cancellable` は、変更パスとそれに一致した索引項目を作業量に数える。snapshot の全レコード数だけで上限超過が決まるわけではない。
 
 ## Action の入出力
 
@@ -170,9 +166,9 @@ per-file との違いは 2 つある。
 | `base-ref` | 比較元。PR の `base.sha` を推奨する。merge-base を取るため `fetch-depth: 0` か、base までの履歴が要る |
 | `strict` | true で `scan --strict`。exit 1 はコメントで報告するだけで、ジョブは落とさない |
 | `profiles` | 改行区切りで `impact` の `--profile` に渡す。scan 側のプロファイル指定は CLI の不足機能（後述） |
-| `version` / `depgraph-path` | 使う CLI のバージョン（既定 `0.6.4`）、または用意済みバイナリのパス。後者を指定すると取得しない |
-| `impact-mode` | `per-file`（既定）か `changed-set`。`changed-set` は depgraph 0.7.0 以降で 1 回の呼び出しにし、使えないときは警告して `per-file` に戻す。それ以外の値は Validate inputs で exit 2 |
-| `max-files` / `max-nodes` / `max-edges` | per-file の呼び出し回数（既定 200。changed-set では使わない）と、`impact` の探索上限。探索上限は CLI と同じ 1〜1,000,000 で、範囲外は collect の開始前に失敗させる |
+| `version` / `depgraph-path` | 使う CLI のバージョン（既定 `0.7.8`）、または用意済みバイナリのパス。後者を指定すると取得しない |
+| `impact-mode` | `changed-set`（既定）は変更集合を一括で照会する。`per-file` を指定すると最初からファイルごとに照会する。それ以外の値は Validate inputs で exit 2 |
+| `max-files` / `max-nodes` / `max-edges` | per-file で照会するファイル数の上限（既定 200。フォールバック時も適用）と、`impact` の探索上限。探索上限は CLI と同じ 1〜1,000,000 で、範囲外は collect の開始前に失敗させる |
 | `post-comment` / `github-token` | 同一リポジトリの PR で、同じジョブからコメントするとき（既定は false）。トークンに `pull-requests: write` が要る。`github-token` はリリース取得にも使う |
 | `pr-number` | コメント先の PR 番号。既定は `github.event.pull_request.number` |
 | `comment-author` | 更新対象にするコメントの投稿者。`github-actions[bot]` に加えて指定できる |
@@ -299,7 +295,7 @@ PR の作者がパスやノード名を通じて、リンクやメンション�
 </details>
 
 ---
-<sub>depgraph 0.6.4 による静的解析の結果です。プロジェクトのコードは実行していません。 base 89abcde → head 0123abc</sub>
+<sub>depgraph 0.7.8 による静的解析の結果です。プロジェクトのコードは実行していません。 base 89abcde → head 0123abc</sub>
 ````
 
 コメントの上限は 65536 文字だが、実装は余裕を見て 60000 文字を上限にしている。
@@ -384,9 +380,9 @@ CLI との結合は、Action の `version` 入力で CLI のバージョンを�
 
 優先度の高い順に並べる。1 番は対応済みで、2 番と 3 番が入れば試作の補正の大半が要らなくなる。
 
-1. 変更集合全体を起点にする `impact --changed`（セレクター省略）。#550 で main に入り、v0.7.0 で公開予定。Action は `impact-mode: changed-set` で使う（「試作の方式」節）。残る課題は 3 つある。変更パスの対応付けが snapshot の全レコード数を固定の上限 1,000,000 と比べるため、このリポジトリ規模（約 105 万件）では変更の大きさによらず exit 3 になること（`impact --changed` 全般の問題で、Action は per-file に戻る）。`--scan-id=attempt:` と組み合わせられないこと（部分結果や strict 違反の scan では per-file に戻る）。変更ファイル自身が別の変更から届くことを depth 0 以外で表せないこと。
+1. 変更集合全体を起点にする `impact --changed`（セレクター省略）は v0.7.0 で公開され、Action の既定になった。`--scan-id=attempt:` と組み合わせられないことと、変更ファイル自身が別の変更から届くことを depth 0 以外で表せないことが課題として残る。
 2. 完全一致のファイルセレクター（`file:` など）、またはサフィックス一致のフォールバックを無効にするオプション。
-3. strict 違反や部分結果の scan に対する impact。`attempt:` を自動で参照するか、採用する scan id を明示できるようにする。今は既定の照会が exit 2 になり、全ファイルが unmapped に見える。
+3. strict 違反や部分結果の scan に対する impact。`attempt:` を自動で参照するか、採用する scan id を明示できるようにする。Action は現在、`per-file` で `--scan-id=attempt:<scan_id>` を指定する。
 4. 上限超過や部分結果でも `complete=false` で結果を返し、ドキュメントとの食い違いを解消する。部分結果時、Go のファイル単位 impact が import 先へ伝わらない問題も含む。
 5. base 側の削除とリネームの検出。head だけ scan すると、消えたルートが見えない。base も scan して diff を取る補助が要る。
 6. `contains` エッジ経由で、所属パッケージが常に影響ありになるノイズ。エッジ種別での除外フィルタを足す。
@@ -411,13 +407,11 @@ CLI との結合は、Action の `version` 入力で CLI のバージョンを�
 
 ## `changed-set` への既定の切り替え手順
 
-v0.7.0（セレクター省略の `impact --changed` を含む最初のリリース）が公開されたら、次の順で既定を切り替える。1 つの PR にまとめてよい。
+`action.yml` の既定値は `version: "0.7.8"` と `impact-mode: changed-set` に切り替えた。次の手順で確認する。
 
-1. `action.yml` の `version` の既定値を `0.7.0` にする。リリースに `.sha256` サイドカーがあることと、`install.sh` で取得と検証ができることを確かめる。
-2. `action.yml` の `impact-mode` の既定値を `changed-set` にし、説明文の「(depgraph 0.7.0 or later)」と既定の記述を直す。`per-file` は、古い `version` を指定する利用者と attempt の scan のために残す。
-3. `scripts/tests/pr-impact.test.mjs` を更新する。`impactMode` を省略した collectReport が changed-set で動くこと、`per-file` を明示したときに従来どおり動くことを確かめるテストに直す。`node --test scripts/tests/pr-impact.test.mjs` と `cargo xtask test` を通す。
-4. この設計メモの「結論」「試作の方式」「Action の入出力」の既定値の記述と、フッター例の CLI バージョンを更新する。
-5. このリポジトリの dry-run（`.github/workflows/depgraph-pr-impact.yml`）は Action を base から取るので、切り替えの PR がマージされた後の PR から changed-set で動く。マージ後の最初の PR で Step Summary の件数と、artifact の `report.json` の `impact_mode.used` が `changed-set` であることを確かめる。
+1. [v0.7.8 のリリース](https://github.com/TamaT-LLC/depgraph-cli/releases/tag/v0.7.8) で対応する target の `.tar.gz` と同名の `.tar.gz.sha256` を確認する。`DEPGRAPH_VERSION=0.7.8 bash .github/actions/pr-impact/install.sh` で取得とチェックサム検証を行い、`depgraph 0.7.8` と表示されることを確かめる。
+2. `node --test scripts/tests/pr-impact.test.mjs` と `cargo xtask test` を実行する。Action の既定値と、`collectReport` が `impactMode` 省略時に一括照会し、`per-file` 指定時にファイルごとに照会することを検証する。
+3. このリポジトリの dry-run は Action を base から取得する。マージ後の最初の PR で Step Summary の件数と artifact の `report.json` を照合する。`impact_mode.requested` と通常時の `used` は `changed-set` になる。`used` が `per-file` なら、警告と `fallback_reason` を確認する。
 
 ## 未決事項と次の一手
 

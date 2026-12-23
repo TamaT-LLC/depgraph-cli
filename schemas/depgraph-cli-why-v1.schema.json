@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/TamaT-LLC/depgraph-cli/schemas/depgraph-cli-why-v1.schema.json",
+  "title": "depgraph CLI why v1",
+  "description": "why --json が出力する始点、終点、経路の有無と各ステップ。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "command", "scan_id", "data"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "command": { "const": "why" },
+    "scan_id": { "type": "string" },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to", "path_found", "steps"],
+      "properties": {
+        "from": { "$ref": "#/$defs/NodeRecord" },
+        "to": { "$ref": "#/$defs/NodeRecord" },
+        "path_found": { "type": "boolean" },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/PathStep" } }
+      }
+    },
+    "partial": { "$ref": "#/$defs/Partial" }
+  },
+  "$defs": {
+    "AnalysisCoverageSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "plan_id",
+        "input_digest",
+        "expected_units",
+        "completed_units",
+        "failed_units",
+        "unanalysed_units",
+        "cancelled_units",
+        "semantic_complete_units",
+        "complete",
+        "reasons"
+      ],
+      "properties": {
+        "contract_version": {
+          "enum": [
+            "depgraph-analysis-unit-legacy",
+            "depgraph-analysis-unit-v1",
+            "depgraph-analysis-unit-v2",
+            "depgraph-analysis-unit-mixed"
+          ]
+        },
+        "plan_id": { "type": ["string", "null"] },
+        "input_digest": { "type": ["string", "null"] },
+        "expected_units": { "type": "integer", "minimum": 0 },
+        "completed_units": { "type": "integer", "minimum": 0 },
+        "failed_units": { "type": "integer", "minimum": 0 },
+        "unanalysed_units": { "type": "integer", "minimum": 0 },
+        "cancelled_units": { "type": "integer", "minimum": 0 },
+        "semantic_complete_units": { "type": "integer", "minimum": 0 },
+        "complete": { "type": "boolean" },
+        "reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "Condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "conditions"],
+          "properties": {
+            "op": { "enum": ["all", "any"] },
+            "conditions": { "type": "array", "items": { "$ref": "#/$defs/Condition" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "condition"],
+          "properties": { "op": { "const": "not" }, "condition": { "$ref": "#/$defs/Condition" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key", "value"],
+          "properties": { "op": { "const": "eq" }, "key": { "type": "string" }, "value": true }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key", "values"],
+          "properties": {
+            "op": { "const": "in" },
+            "key": { "type": "string" },
+            "values": { "type": "array", "items": true }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key"],
+          "properties": { "op": { "const": "defined" }, "key": { "type": "string" } }
+        }
+      ]
+    },
+    "Partial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contract_version", "attempt_id", "status", "analysis_complete", "analysis_coverage"],
+      "properties": {
+        "contract_version": { "const": "depgraph-partial-result-v1" },
+        "attempt_id": { "type": "string" },
+        "status": { "enum": ["partial", "failed", "cancelled", "policy_failed", "security_failed"] },
+        "analysis_complete": { "const": false },
+        "analysis_coverage": { "oneOf": [{ "$ref": "#/$defs/AnalysisCoverageSummary" }, { "type": "null" }] }
+      }
+    },
+    "NodeRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "locator", "display_name", "properties"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "locator": { "type": "string" },
+        "display_name": { "type": "string" },
+        "properties": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "PathStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "edge",
+        "condition_text",
+        "evidence",
+        "effective_profile_id",
+        "correlation_status",
+        "observed_difference_reasons",
+        "phase_coverage"
+      ],
+      "properties": {
+        "edge": { "$ref": "#/$defs/EdgeRecord" },
+        "condition_text": { "type": "string" },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/EvidenceRecord" } },
+        "effective_profile_id": { "type": ["string", "null"] },
+        "correlation_status": { "enum": ["matched", "additional", "conflict", "unobserved", null] },
+        "observed_difference_reasons": { "type": "array", "items": { "type": "string" } },
+        "phase_coverage": { "type": "object", "additionalProperties": { "$ref": "#/$defs/PhaseCoverageRecord" } }
+      }
+    },
+    "PhaseCoverageRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_ids",
+        "sites",
+        "edges",
+        "evidence",
+        "resolved",
+        "candidates",
+        "external",
+        "unresolved",
+        "completeness"
+      ],
+      "properties": {
+        "profile_ids": { "type": "array", "items": { "type": "string" } },
+        "sites": { "type": "integer", "minimum": 0 },
+        "edges": { "type": "integer", "minimum": 0 },
+        "evidence": { "type": "integer", "minimum": 0 },
+        "resolved": { "type": "integer", "minimum": 0 },
+        "candidates": { "type": "integer", "minimum": 0 },
+        "external": { "type": "integer", "minimum": 0 },
+        "unresolved": { "type": "integer", "minimum": 0 },
+        "completeness": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "EdgeRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "site_id",
+        "source",
+        "target",
+        "kind",
+        "phase",
+        "environment",
+        "profile_id",
+        "resolution_status",
+        "precision",
+        "condition",
+        "generated"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "site_id": { "type": ["string", "null"] },
+        "source": { "type": "string" },
+        "target": { "type": "string" },
+        "kind": { "type": "string" },
+        "phase": { "enum": ["source", "semantic", "build", "runtime"] },
+        "environment": { "type": "string" },
+        "profile_id": { "type": "string" },
+        "resolution_status": { "enum": ["resolved", "candidates", "external", "unresolved"] },
+        "precision": { "enum": ["exact", "overapprox", "heuristic", "observed"] },
+        "condition": { "$ref": "#/$defs/Condition" },
+        "generated": { "type": "boolean" }
+      }
+    },
+    "EvidenceRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owner_type",
+        "owner_id",
+        "ordinal",
+        "kind",
+        "extractor",
+        "extractor_version",
+        "path",
+        "start_line",
+        "start_column",
+        "end_line",
+        "end_column",
+        "detail",
+        "properties"
+      ],
+      "properties": {
+        "owner_type": { "const": "edge" },
+        "owner_id": { "type": "string" },
+        "ordinal": { "type": "integer" },
+        "kind": { "enum": ["source", "semantic", "build", "runtime"] },
+        "extractor": { "type": "string" },
+        "extractor_version": { "type": "string" },
+        "path": { "type": "string" },
+        "start_line": { "type": "integer", "minimum": 0 },
+        "start_column": { "type": "integer", "minimum": 0 },
+        "end_line": { "type": "integer", "minimum": 0 },
+        "end_column": { "type": "integer", "minimum": 0 },
+        "detail": { "type": ["string", "null"] },
+        "properties": { "type": "object", "additionalProperties": true }
+      }
+    }
+  }
+}
