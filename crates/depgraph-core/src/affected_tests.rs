@@ -120,6 +120,13 @@ pub fn test_match_reason(
     if path.is_some_and(fixture_path) {
         return None;
     }
+    // Cargo の test は通常の lib / bin でも有効なため、ターゲット種別で判定する。
+    if node.kind == "build_unit"
+        && property(node, "language") == Some("rust")
+        && let Some(kind) = property(node, "target_kind")
+    {
+        return (kind == "test").then_some(TestMatchReason::TestTarget);
+    }
     if node
         .properties
         .get("test")
@@ -418,18 +425,29 @@ mod tests {
         graph.nodes = [
             ("core", "file", json!({"path":"src/lib.rs"})),
             ("helper", "file", json!({"path":"src/helper.ts"})),
-            ("go", "file", json!({"path":"pkg/api_test.go","package_name":"api_test","package_path":"example.com/api"})),
+            ("go", "file", json!({"path":"pkg/api_test.go","package_name":"api_test","package_path":"example.com/api","test":true})),
             ("xtest", "build_unit", json!({"language":"go","package_path":"example.com/api","variant":"xtest"})),
-            ("rust", "build_unit", json!({"language":"rust","target_kind":"test","target_name":"smoke","src_path":"crates/a/tests/smoke.rs","package":"a"})),
+            ("lib", "build_unit", json!({"language":"rust","target_kind":"lib","test":true,"src_path":"src/lib.rs","package":"a"})),
+            ("bin", "build_unit", json!({"language":"rust","target_kind":"bin","test":true,"src_path":"src/main.rs","package":"a"})),
+            ("rust", "build_unit", json!({"language":"rust","target_kind":"test","test":true,"target_name":"smoke","src_path":"crates/a/tests/smoke.rs","package":"a"})),
             ("unit", "symbol", json!({"language":"rust","source_path":"src/unit.rs","test":true,"package":"a"})),
             ("web", "file", json!({"path":"app/view.spec.tsx","package_id":"package"})),
             ("package","package_instance",json!({"name":"view","workspace_path":"app"})),
             ("python", "file", json!({"path":"test_view.py"})),
             ("environment", "file", json!({"path":"suite.js"})),
         ].map(|(id, kind, properties)| NodeRecord { properties, ..node(id, kind, None) }).to_vec();
-        graph.edges = ["go", "xtest", "rust", "unit", "helper", "environment"]
-            .map(|id| edge(id, id, "core", "prod"))
-            .to_vec();
+        graph.edges = [
+            "go",
+            "xtest",
+            "lib",
+            "bin",
+            "rust",
+            "unit",
+            "helper",
+            "environment",
+        ]
+        .map(|id| edge(id, id, "core", "prod"))
+        .to_vec();
         graph.edges.last_mut().unwrap().environment = "test".into();
         graph.edges.push(edge("web", "web", "helper", "prod"));
         graph.edges.push(edge("python", "python", "helper", "prod"));
@@ -521,6 +539,8 @@ mod tests {
                 ["src/lib.rs", "test_view.py", "test_view.py"],
                 ImpactFilters::new(None, vec![], vec![], 20, 20)?,
             )?;
+            assert!(result.impacts.iter().any(|item| item.node.id == "lib"));
+            assert!(result.impacts.iter().any(|item| item.node.id == "bin"));
             Ok(select_affected_tests(
                 graph,
                 TestImpact::ChangedSet(&result),
@@ -538,7 +558,7 @@ mod tests {
             [
                 ("python", 0, TestMatchReason::TestPath),
                 ("environment", 1, TestMatchReason::TestEnvironment),
-                ("go", 1, TestMatchReason::TestPath),
+                ("go", 1, TestMatchReason::TestProperty),
                 ("rust", 1, TestMatchReason::TestTarget),
                 ("unit", 1, TestMatchReason::TestProperty),
                 ("xtest", 1, TestMatchReason::TestTarget),
