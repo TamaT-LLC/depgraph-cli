@@ -332,7 +332,7 @@ class Graph:
                 return self.modules[f"{base}.{member}"], "resolved"
             if base in self.modules:
                 target = self.modules[base]
-                implicit_base = member and spec.lstrip(".") == member
+                implicit_base = member not in (None, "*") and spec.lstrip(".") == member
                 if not implicit_base or member in self.attributes.get(target, ()):
                     return target, "resolved"
             if not spec.startswith("."):
@@ -389,7 +389,7 @@ class Graph:
 def parse_source(text):
     try:
         return ast.parse(text)
-    except (SyntaxError, ValueError, RecursionError, OverflowError):
+    except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError):
         return None
 
 

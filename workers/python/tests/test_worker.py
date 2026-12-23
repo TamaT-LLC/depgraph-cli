@@ -86,6 +86,16 @@ class WorkerTest(unittest.TestCase):
             ".other.item": ("resolved", "pkg/other.py"),
         })
 
+    def test_relative_star_import_targets_package_initializer(self):
+        self.put("pkg/__init__.pyi")
+        self.put("pkg/sub/__init__.py")
+        self.put("pkg/sub/user.py", "from . import *\nfrom .. import *")
+        self.scan()
+        self.assertEqual(self.targets(), {
+            ".*": ("resolved", "pkg/sub/__init__.py"),
+            "..*": ("resolved", "pkg/__init__.pyi"),
+        })
+
     def test_initializer_import_does_not_define_its_own_target(self):
         self.put("pkg/__init__.py", "from . import missing")
         self.scan()
@@ -140,6 +150,17 @@ class WorkerTest(unittest.TestCase):
                                           "<dynamic>": ("unresolved", "<dynamic>")})
         self.assertEqual((self.coverage["resolved"], self.coverage["unresolved"]), (2, 2))
         self.assertEqual([d["code"] for d in self.diagnostics], ["dynamic_import"] * 2)
+
+    def test_deep_expression_skips_only_the_affected_file(self):
+        self.put("deep.py", "-" * 100000 + "1")
+        self.put("ok.py", "import os")
+        self.scan()
+        self.assertEqual(self.files["deep.py"]["reason"], "syntax_error")
+        self.assertTrue(self.files["deep.py"]["skipped"])
+        self.assertFalse(self.files["ok.py"]["skipped"])
+        self.assertEqual(self.targets(), {"os": ("external", "os")})
+        self.assertEqual([(d["path"], d["code"]) for d in self.diagnostics],
+                         [("deep.py", "syntax_error")])
 
     def test_errors_and_symbols(self):
         self.put("bad.py", "def (")
