@@ -55,10 +55,9 @@ const OPTIONAL_SELECTOR_USAGE = /^Usage:.*\bimpact\b.*\[SELECTOR\]/m;
 // What an older CLI prints when the selector is missing anyway.
 const SELECTOR_REQUIRED_PATTERN = /required arguments were not provided[\s\S]*<SELECTOR>/;
 const IMPACT_EXIT_RESOURCE = 3;
-// `DepgraphServiceError::ResourceExhausted`. Changed-set mapping indexes every
-// node, site, edge, and evidence record against one fixed work ceiling, so a
-// large snapshot exhausts it whatever the pull request changed.
-const RESOURCE_EXHAUSTED_PATTERN = /^request exhausted a service resource limit$/;
+// ResourceLimit adds the exhausted bound (e.g. ": impact_nodes=1")
+// to the generic ResourceExhausted message.
+const RESOURCE_EXHAUSTED_PATTERN = /^request exhausted a service resource limit(?:$|: )/;
 // The comment tables list these kinds. A changed-set result reports a route
 // or package the change itself maps to (a changed page, a changed manifest) as
 // a depth-0 changed node, where per-file reports it as impacted at depth 1.
@@ -119,7 +118,7 @@ export function buildChangedSetImpactArgs({ store, changedRef, profiles = [], ma
 }
 
 export function parseImpactMode(raw) {
-  const mode = String(raw ?? "").trim() || IMPACT_MODE_PER_FILE;
+  const mode = String(raw ?? "").trim() || IMPACT_MODE_CHANGED_SET;
   if (!IMPACT_MODES.includes(mode)) throw new Error(`impact-mode must be one of ${IMPACT_MODES.join(", ")}`);
   return mode;
 }
