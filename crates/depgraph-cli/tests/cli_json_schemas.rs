@@ -117,6 +117,41 @@ fn graph_contracts_share_identical_record_definitions() {
 }
 
 #[test]
+fn scan_api_changes_require_the_entities_for_each_kind() {
+    let scan = schema(SCAN);
+    let item = &scan["$defs"]["PolicyResult"]["properties"]["api_changes"]["items"];
+    let entity = json!({"id":"s", "kind":"symbol", "locator":"pkg::f"});
+    for (kind, before, after) in [
+        ("added", false, true),
+        ("removed", true, false),
+        ("changed", true, true),
+    ] {
+        let mut change = json!({
+            "id":"change", "rule_id":"public-api", "kind":kind, "breaking":kind != "added",
+            "condition":{"op":"all","conditions":[]},
+            "evidence":[{"kind":"source","path":"lib.rs","start_line":1,"start_column":1,
+                         "end_line":1,"end_column":2}]
+        });
+        if kind == "changed" {
+            change["changed_fields"] = json!(["signature"]);
+        }
+        for (field, required) in [("before", before), ("after", after)] {
+            if required {
+                change[field] = entity.clone();
+            }
+        }
+        validate(&scan, item, &change).unwrap();
+        for field in ["before", "after"] {
+            let mut invalid = change.clone();
+            if invalid.as_object_mut().unwrap().remove(field).is_none() {
+                invalid[field] = entity.clone();
+            }
+            assert!(validate(&scan, item, &invalid).is_err(), "{invalid}");
+        }
+    }
+}
+
+#[test]
 fn rejects_missing_unknown_and_invalid_nested_fields() {
     let why = schema(WHY);
     let node = json!({"id":"a","kind":"file","locator":"a","display_name":"a","properties":{"extra":[1,null]}});

@@ -328,7 +328,21 @@
         "before": { "$ref": "#/$defs/PolicyEntity" },
         "after": { "$ref": "#/$defs/PolicyEntity" },
         "profile_id": { "type": "string" }
-      }
+      },
+      "oneOf": [
+        {
+          "properties": { "kind": { "const": "added" }, "before": false },
+          "required": ["after"]
+        },
+        {
+          "properties": { "kind": { "const": "removed" }, "after": false },
+          "required": ["before"]
+        },
+        {
+          "properties": { "kind": { "const": "changed" } },
+          "required": ["before", "after"]
+        }
+      ]
     }
   }
 }
