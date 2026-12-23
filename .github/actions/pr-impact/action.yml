@@ -103,7 +103,7 @@ runs:
           esac
         done
         case "$INPUT_IMPACT_MODE" in
-          per-file | changed-set) ;;
+          '' | per-file | changed-set) ;;
           *) echo "::error::impact-mode must be per-file or changed-set" >&2; exit 2 ;;
         esac
         # A job may call this Action more than once (for example one scan root

@@ -1017,7 +1017,7 @@ test("collectReport rejects an unknown impact mode before running git", async ()
   assert.deepEqual(calls, []);
 });
 
-test("the Validate inputs step rejects an unknown impact-mode", () => {
+test("the Validate inputs step accepts an empty impact-mode and rejects unknown modes", () => {
   const script = compositeStepScript(readFileSync(ACTION_YML, "utf8"), "paths");
   const runnerTemp = mkdtempSync(join(tmpdir(), "pr-impact-runner-"));
   try {
@@ -1033,6 +1033,7 @@ test("the Validate inputs step rejects an unknown impact-mode", () => {
           INPUT_IMPACT_MODE: mode,
         },
       });
+    assert.equal(run("").status, 0);
     assert.equal(run("changed-set").status, 0);
     const rejected = run("changed_set");
     assert.equal(rejected.status, 2);
