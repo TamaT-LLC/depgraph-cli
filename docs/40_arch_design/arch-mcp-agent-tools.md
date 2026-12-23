@@ -440,6 +440,28 @@ MCP toolへ公開する。
 | Pagination and runtime | 各cursorはcontract、tool、repository、resolved snapshot ID、normalized selector/changed-set/filter/level/kind/budget、およびcollection digestへbindする。handlerはread admission、deadline、rate/concurrency/queue limitとrequest cancellationを維持し、service/Git child pollingもcooperative cancellationに従う |
 | Frontend parity and artifacts | CLI三commandとMCP三handlerは同じservice methodを呼ぶ。real stdio/CLI process testがimpact node、cycle path、unresolved site IDを比較し、successをadvertised exact schemaとchecked-in shared schemaの双方で検証する。catalog/schema/contract JSONとdigestはrepository-native golden更新commandで固定する |
 
+### `graph_impact_get` の起点と辺の絞り込み
+
+`selector`、`changed_ref`、`paths` のうち一つを指定する。複数指定、全て省略、明示的な `null`、未知の引数は `INVALID_ARGUMENT` になる。入力スキーマの `oneOf` と `dependentRequired` に加え、サーバーでも組み合わせを検証する。
+
+| 入力例 | 影響解析の起点 |
+| --- | --- |
+| `{"selector":"file:src/lib.rs"}` | 相対パスでファイルを完全一致で選ぶ。従来の `id:` なども使える。応答は `root`、`root_impacted`、`impacts` を持つ `AgentImpactResponse`。既存の `changed_since` を併用できるのはこの単一ノード指定だけ。 |
+| `{"changed_ref":"origin/main"}` | CLI の `impact --changed origin/main` と同じく、指定 ref と HEAD の共通祖先から HEAD までの変更、HEAD に対する作業ツリーの変更、無視対象外の未追跡ファイルをまとめて調べる。 |
+| `{"paths":["src/a.rs","src/b.rs"]}` | 空でないリポジトリ相対パスの配列を渡す。最大 100,000 件で、重複を除いて `impact_paths_set` に渡す。Git は不要で、名前付きの完了済みスナップショットも選べる。 |
+
+MCP v1 の `snapshot_id` は完了済みスナップショットの安定 ID を表す。`graph_impact_get` では `attempt:` を受け付けない。`changed_ref` と `changed_since` は `snapshot` の省略時か `current` のときに使える。HEAD がスキャン時のリビジョンと異なる場合は `SNAPSHOT_WORKTREE_MISMATCH` を返す。
+
+`changed_ref` と `paths` の応答は `AgentChangedSetImpactResponse` で、`mode` は `changed_set` となる。`changed_paths` は変更レコード数、`mapped_nodes` は変更に対応したノード数、`unmapped_count` は対応するノードがなかった変更レコード数を表す。`impacts.items` には起点を深さ 0 として、最も近い起点までの `depth`、`changed_node_id`、`dependency_path` と、そのノードに影響した相対パスの配列 `changed_paths` が入る。結果は深さ、ノード ID の順に並び、`limit` と `cursor` でページを取得できる。
+
+三つの指定方法で `edge_kinds` と `exclude_edge_kinds` が使える。各配列は重複なしで最大 64 件。`edge_kinds` の省略時や空配列では構造上の辺を含む全種別が対象になる。両方に指定した種別は除外する。探索時に絞り込むため、起点は残り、除外した辺の先には進まない。カーソルは両方のフィルターに結び付く。
+
+### スナップショットと HEAD の比較
+
+`include_freshness: true` を渡すと、`get_context` の `result.snapshot.details`（`full` と `summary`）と `snapshot_get` の `result` に、判定できた場合だけ `head_matches_snapshot` が入る。現在の Git HEAD と `source_revision` が一致すると `true`、異なると `false` になる。未コミットの変更があっても HEAD が同じなら `true` になる。
+
+既定では Git を起動せず、このフィールドを省略する。比較を指定しても Git が使えない場合、Git 管理外、リビジョン不明、照会のタイムアウト時はフィールドを省略する。HEAD の照会には 1 秒のタイムアウトを設け、読み取り要求全体の既定の期限は 30 秒のままとする。
+
 ### Issue #303 acceptance mapping
 
 | Acceptance criterion | Evidence |
@@ -935,7 +957,7 @@ Agentがファイルを開かずに「なぜ依存しているか」を説明で
 | `graph_path_get` `detail` | 任意入力`detail`（`full` / `summary` / `paths`、既定`full`）。`full`は従来の`AgentPathResponse`とbyte単位で同じ。`summary`は`AgentPathSummaryResponse`（`common`と`AgentEdgeSummary`のsteps）、`paths`は`AgentPathPathsResponse`（`AgentDependencyPath`のsteps、重複は除かない）。出力schemaは`AgentPathOutput`の`oneOf`。軽い形はfull projectionから作るので、経路のtopology検査を共有する。depgraph-cli自身のsyntax-only scanで`crates/depgraph-mcp/src/main.rs`から`crates/depgraph-core/src/lib.rs`への経路は、full 4,710 byte、summary 2,157 byte、paths 1,453 byteだった |
 | Deferred (second PR) | ファイル単位のimports辺からimport名への集約、fan-in専用のranking、`get_context`の`profile_ids`省略は、2つ目のPR（#592）では出力契約の設計判断が要るため見送った。3つ目のPRで、いずれも既存の出力を変えない形（任意入力の値、別shapeの`oneOf`分岐、新しいread tool）で入れた（下の3行） |
 | `agent_edges_list` `detail: "imports"` | `detail`に値`imports`を足す。応答は`AgentEdgesImportsResponse`（`detail: "imports"`、`groups: Page<AgentImportGroup>`）で、`AgentEdgesOutput`の`oneOf`の3つ目の分岐。groupはファイル単位の`(source, target)`の組で、`source_id`、`target_id`、`source_path?` / `target_path?`（`AgentNode`と同じpath射影）、`edge_kinds`（昇順・重複なし）、`edge_count`、`imports`（`AgentImportEvidence`の重複を除いて昇順、最大256件）、`import_count`（切り詰め前の件数）を持つ。`edge_kinds`省略時は`imports` / `lazy_imports` / `reexports` / `requires` / `side_effect_imports`を対象にする。同じsourceと同じsite specifierのedgeを1つのimport文として扱い、複数のnodeに届く場合は、file node、なければsemantic以外のphaseのedgeが届くnode（外部importのpackage）、なければedge数が最少のnodeを組のtargetにして、他のedge（TypeScriptのsymbol / type / external宣言へのsemantic辺）をその組に入れる。specifierのないedgeは単独の組。名前は、組のedgeとsiteのevidenceに加え、同じsourceで組のspecifierを持つ全siteのevidenceから集めるので、`direction: "incoming"`でも各importerの名前が出る。名前を持つ事実が同じspecifierにあるとき、名前のない事実（import文のsyntax evidence）は除く。core `list_import_groups_page`は組を`(source, target)`順に並べてページを切ってから名前を射影する。cursorは`detail: "imports"`に束縛される。hub fileは数百の名前をimportするため、このdetailのページは`limit`に加えて48 KiB（`AGENT_IMPORT_GROUPS_PAGE_BYTES`）で切り、`next_cursor`を返す。1組だけで1ページを超える場合（長いspecifierや名前が256件近くある場合）は、その組の`imports`を末尾から削って`AGENT_IMPORT_GROUP_BYTES`（ページ予算から最大cursor長と余白を引いた値）に収め、`import_count`は総数のまま残す。削り方は組の内容だけで決まるので、どのページも少なくとも1組を返し、ページングは止まらない。depgraph-cli自身のStoreで、`crates/depgraph-core/src/lib.rs`の出辺（imports / reexports 974本）から名前を得るのに、`detail: "full"`（`limit: 100`）では10回・応答計約1.83 MBだったのが、`imports`では110組を4回・計約340 KBで得られる |
-| `get_context` `detail` | 任意入力`detail`（`summary` / `full`、既定`full`）。`full`は従来の`AgentContext`とbyte単位で同じ。`summary`は`AgentContextSummary`（`detail: "summary"`）で、current snapshotの`profile_ids`を`profile_count`に置き換えた`AgentCompletedSnapshotSummary`を返す。`snapshot_get` / `snapshot_list`と共有する`AgentCompletedSnapshot`は変えない。出力schemaは`AgentContextOutput`の`oneOf`。depgraph-cli自身のStore（profile 89個）で応答は18,164 byteから3,438 byteになった |
+| `get_context` `detail` | 任意入力`detail`（`summary` / `full`、既定`full`）。鮮度比較を指定しない場合の`full`は従来の`AgentContext`とbyte単位で同じ。`summary`は`AgentContextSummary`（`detail: "summary"`）で、current snapshotの`profile_ids`を`profile_count`に置き換えた`AgentCompletedSnapshotSummary`を返す。`snapshot_get` / `snapshot_list`は引き続き`profile_ids`を返す。出力schemaは`AgentContextOutput`の`oneOf`。depgraph-cli自身のStore（profile 89個）で応答は18,164 byteから3,438 byteになった |
 | `graph_fan_in_list` | 新しいread tool（capability `read`、CLI actionなし）。入力は`snapshot`、`node_kinds`（省略時`file`）、`edge_kinds`（省略時は`graph_dependents_list`の既定と同じく構造辺以外の全種別）、`path_prefixes`（`health_hotspots_list`と同じdirectory境界の前方一致）、`cursor`、`limit`。各nodeのfan-inを、選んだedgeでそのnodeに直接依存する重複なしのsource node数として数え（self-loopは除く）、`fan_in`降順、`edge_count`降順、`node_id`昇順に並べる。itemは`AgentFanInItem`（`node_id`、`kind`、`path?`、`fan_in`、`edge_count`）。hotspotのfan-in（構造辺を含む全edge recordの件数）とは定義が違い、同じnodeの`graph_dependents_list`（`detail: "paths"`）の重複なしsource数と一致する（depgraph-cli自身のStoreで`workers/web/src/types.ts`は38、`crates/depgraph-core/src/lib.rs`は28で一致した）。hotspotのscoreや上限は使わないので、hotspotの上限の扱いと独立している。path_prefixesはranking後に適用するため、各itemの`fan_in` / `edge_count`の値は変わらない（`total_items`は絞り込み後の件数） |
 | Deterministic artifacts | shared schema、catalog JSON、各SHA-256 fixtureを再生成する。schemaには`AgentEdgesOutput`、`AgentEdgesSummaryResponse`、`AgentEdgeDetail`とその成功envelopeが増える。3つ目のPRで`AgentContextOutput` / `AgentContextSummary` / `AgentCompletedSnapshotSummary` / `AgentCurrentSnapshotSummary` / `AgentContextDetail`、`AgentEdgesImportsResponse` / `AgentImportGroup`、`AgentFanInItem`とそのpage / 成功envelopeが増え、catalogのtoolは40個になる |
 
@@ -1019,7 +1041,7 @@ Issue #620の修正後も、`graph_impact_get`（CLI `impact`。`changed_since` 
 
 ## Issue #623 symbol rollup of dependency lists
 
-Rust HIRとWebのsemantic解析が出す辺（`calls`、`type_uses`、`imports`、`reexports`など）はsymbol / type / moduleのノードに張られ、fileのノードには張られない。そのためfileを選んだ`graph_dependents_list` / `graph_dependencies_list`（CLI `dependents` / `deps`）には、symbol単位の依存が出ない。crateをまたぐimport（syntax解析ではpackageに結び付く）と、Issue #622でもたどれないre-export越しのimport（曖昧なglob、`cfg`ごとに先が変わるものなど）も同じ。`graph_impact_get`はすべての種類の辺（構造上の辺を含む）を逆向きに推移的にたどるので、同じfileでも結果が大きく違う（HIRを通したdepgraph-cli自身のStoreで`crates/depgraph-core/src/config.rs`の`dependents`は12ファイル、`impact`は146ファイル）。既定の出力は変えず、任意入力`rollup: "symbols"`（CLI `--rollup symbols`）を付けたときだけ、symbolの依存をfile単位にまとめた`symbol_rollup`を返す。
+Rust HIRとWebのsemantic解析が出す辺（`calls`、`type_uses`、`imports`、`reexports`など）はsymbol / type / moduleのノードに張られ、fileのノードには張られない。そのためfileを選んだ`graph_dependents_list` / `graph_dependencies_list`（CLI `dependents` / `deps`）には、symbol単位の依存が出ない。crateをまたぐimport（syntax解析ではpackageに結び付く）と、Issue #622でもたどれないre-export越しのimport（曖昧なglob、`cfg`ごとに先が変わるものなど）も同じ。`graph_impact_get`は既定ですべての種類の辺（構造上の辺を含む）を逆向きに推移的にたどるので、同じfileでも結果が大きく違う（HIRを通したdepgraph-cli自身のStoreで`crates/depgraph-core/src/config.rs`の`dependents`は12ファイル、`impact`は146ファイル）。既定の出力は変えず、任意入力`rollup: "symbols"`（CLI `--rollup symbols`）を付けたときだけ、symbolの依存をfile単位にまとめた`symbol_rollup`を返す。
 
 | Area | Evidence |
 | --- | --- |

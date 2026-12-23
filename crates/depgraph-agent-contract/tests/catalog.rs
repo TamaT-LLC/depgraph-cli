@@ -630,15 +630,19 @@ fn issue_303_graph_tools_advertise_exact_closed_immediate_contracts() {
         (
             "graph_impact_get",
             vec![
+                "changed_ref",
                 "changed_since",
                 "conditions",
                 "contract_version",
                 "cursor",
                 "depth",
+                "edge_kinds",
                 "environments",
+                "exclude_edge_kinds",
                 "limit",
                 "max_edges",
                 "max_nodes",
+                "paths",
                 "phases",
                 "profiles",
                 "repository_id",
@@ -646,7 +650,7 @@ fn issue_303_graph_tools_advertise_exact_closed_immediate_contracts() {
                 "sessions",
                 "snapshot",
             ],
-            "#/$defs/AgentImpactResponse",
+            "#/$defs/AgentImpactOutput",
         ),
         (
             "graph_cycles_list",
@@ -1523,5 +1527,60 @@ fn find_property<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
             .or_else(|| object.values().find_map(|child| find_property(child, name))),
         Value::Array(items) => items.iter().find_map(|item| find_property(item, name)),
         _ => None,
+    }
+}
+
+#[test]
+fn impact_schema_requires_exactly_one_target_and_keeps_changed_since_selector_only() {
+    let catalog = ToolCatalog::for_capabilities(&DepgraphCapabilitySet::read_only()).unwrap();
+    let input = Value::Object(
+        catalog
+            .tool("graph_impact_get")
+            .unwrap()
+            .input_schema()
+            .clone(),
+    );
+    let validator = jsonschema::draft202012::new(&input).unwrap();
+    assert_eq!(input["additionalProperties"], false);
+    let fixed = format!("snapshot:sha256:{}", "a".repeat(64));
+    for valid in [
+        json!({"selector":"id:node:src"}),
+        json!({"selector":"id:node:src","snapshot":fixed}),
+        json!({"selector":"file:src/lib.rs","changed_since":"HEAD"}),
+        json!({"changed_ref":"origin/main","edge_kinds":["imports"]}),
+        json!({"changed_ref":"HEAD","snapshot":"current"}),
+        json!({"changed_ref":"HEAD","snapshot":"CuRrEnT"}),
+        json!({"paths":["src/lib.rs"],"snapshot":"issue-303"}),
+        json!({"paths":["src/lib.rs"],"snapshot":fixed}),
+        json!({"paths":["src/lib.rs"],"exclude_edge_kinds":["imports"]}),
+    ] {
+        validator
+            .validate(&valid)
+            .unwrap_or_else(|err| panic!("{valid}: {err}"));
+    }
+    for invalid in [
+        json!({}),
+        json!({"selector":"id:node:src","paths":["src/lib.rs"]}),
+        json!({"selector":"id:node:src","changed_ref":"HEAD"}),
+        json!({"paths":["src/lib.rs"],"changed_ref":"HEAD"}),
+        json!({"paths":["src/lib.rs"],"changed_since":"HEAD"}),
+        json!({"changed_ref":"HEAD","changed_since":"HEAD"}),
+        json!({"changed_ref":"HEAD","snapshot":"issue-303"}),
+        json!({"changed_ref":"HEAD","snapshot":fixed}),
+        json!({"paths":[]}),
+        json!({"paths":["/secret"]}),
+        json!({"paths":["../secret"]}),
+        json!({"changed_ref":""}),
+        json!({"changed_ref":"--all"}),
+        json!({"changed_ref":null}),
+        json!({"selector":"file:../secret"}),
+        json!({"selector":"file:///secret"}),
+        json!({"selector":"id:node:src","paths":null}),
+        json!({"changed_ref":"HEAD","edge_kinds":["imports","imports"]}),
+        json!({"changed_ref":"HEAD","exclude_edge_kinds":["bad kind"]}),
+        json!({"changed_ref":"HEAD","edge_kinds":null}),
+        json!({"changed_ref":"HEAD","private":true}),
+    ] {
+        assert!(!validator.is_valid(&invalid), "{invalid}");
     }
 }

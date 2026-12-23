@@ -584,6 +584,74 @@ graph_page!(GraphEdgesPageResult, EdgeProjection);
 graph_page!(GraphEvidencePageResult, EvidenceProjection);
 
 impl DepgraphService {
+    /// スキャン時のコミットと現在の HEAD だけを比較する。未コミットの差分は調べない。
+    pub async fn head_matches_snapshot(
+        &self,
+        snapshot: &CompletedSnapshotView,
+        cancellation: &CancellationToken,
+    ) -> Option<bool> {
+        use std::{process::Stdio, time::Duration};
+        use tokio::io::AsyncReadExt as _;
+
+        let revision = snapshot.source_revision()?;
+        if cancellation.is_cancelled()
+            || !matches!(revision.len(), 40 | 64)
+            || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let root = self.config().canonical_root();
+        let git = crate::worker::resolve_safe_executable("git", root).ok()?;
+        let mut command = tokio::process::Command::new(git);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                command.env_remove(key);
+            }
+        }
+        let probe = async {
+            let mut child = command
+                .args([
+                    "--no-pager",
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-C",
+                ])
+                .arg(root)
+                .args(["rev-parse", "--verify", "HEAD"])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()?;
+            // SHA-256 と改行を超える出力は読み続けずに破棄する。
+            let mut bytes = Vec::new();
+            child
+                .stdout
+                .take()?
+                .take(67)
+                .read_to_end(&mut bytes)
+                .await
+                .ok()?;
+            if bytes.len() > 66 || !child.wait().await.ok()?.success() {
+                return None;
+            }
+            let head = std::str::from_utf8(&bytes).ok()?.trim_end();
+            (matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| head.eq_ignore_ascii_case(revision))
+        };
+        tokio::select! {
+            () = cancellation.cancelled() => None,
+            result = tokio::time::timeout(Duration::from_secs(1), probe) => result.ok().flatten(),
+        }
+    }
+
     pub fn get_context(&self) -> DepgraphServiceResult<DepgraphContext> {
         self.get_context_cancellable(&CancellationToken::new())
     }

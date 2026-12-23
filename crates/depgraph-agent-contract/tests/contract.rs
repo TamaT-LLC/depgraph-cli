@@ -2009,6 +2009,41 @@ fn repository_paths_reject_non_portable_and_escaping_forms() {
     }
 }
 
+fn changed_set_sample() -> depgraph_agent_contract::AgentImpactOutput {
+    serde_json::from_value(json!({
+        "mode": "changed_set", "changed_paths": 2, "mapped_nodes": 1, "unmapped_count": 1,
+        "impacts": {
+            "items": [{
+                "node": node(), "depth": 0, "dependency_path": [],
+                "changed_node_id": "node:src", "changed_paths": ["src/lib.rs"]
+            }],
+            "returned_items": 1, "total_items": 1, "complete": true
+        }
+    }))
+    .expect("変更集合の応答")
+}
+
+#[test]
+fn changed_set_rejects_unknown_fields_unsafe_paths_and_inconsistent_paths() {
+    let sample = json!(changed_set_sample());
+    for (field, value) in [
+        ("changed_paths", json!(["/private/source"])),
+        ("changed_node_id", json!("node:other")),
+        ("depth", json!(1)),
+        ("properties", json!({})),
+    ] {
+        let mut invalid = sample.clone();
+        invalid["impacts"]["items"][0][field] = value;
+        assert!(
+            serde_json::from_value::<depgraph_agent_contract::AgentImpactOutput>(invalid).is_err(),
+            "{field}"
+        );
+    }
+    let mut invalid = sample;
+    invalid["root"] = json!(node());
+    assert!(serde_json::from_value::<depgraph_agent_contract::AgentImpactOutput>(invalid).is_err());
+}
+
 fn contract_samples() -> Value {
     let repository_id: LogicalRepositoryId = parse("repo-1");
     let snapshot_id: SnapshotId = parse(SNAPSHOT_ID);
@@ -2052,6 +2087,7 @@ fn contract_samples() -> Value {
         "agent_evidence": evidence(),
         "agent_evidence_import": evidence_with_import(),
         "agent_impact": impact(),
+        "agent_changed_set": changed_set_sample(),
         "agent_impact_response": impact_response(),
         "agent_cycle": cycle(),
         "agent_unresolved": unresolved(),

@@ -919,6 +919,10 @@ impl InteractiveMcp {
         for capability in capabilities {
             command.args(["--capability", capability]);
         }
+        Self::start_command(command)
+    }
+
+    fn start_command(mut command: Command) -> Self {
         let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -12491,5 +12495,284 @@ fn issue_623_rollup_symbols_adds_symbol_rollup_to_every_detail() {
             );
         }
     }
+    mcp.finish();
+}
+
+#[test]
+fn impact_changed_set_matches_paths_and_reports_head_freshness() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository");
+    let store = temp.path().join("store.sqlite");
+    let head = prepare_issue_303_repository(&root);
+    seed_issue_303_store(&store, &root, &head);
+    let before = store_invariant(&store);
+    let mut mcp = InteractiveMcp::start(&root, &store);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let tools = mcp.request(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
+    let shared: Value = serde_json::from_slice(include_bytes!(
+        "../../../schemas/depgraph-mcp-tools-v1.schema.json"
+    ))
+    .unwrap();
+    let shared = jsonschema::draft202012::new(&shared).unwrap();
+    let mut id = 2;
+    let mut call = |name: &str, args: Value| {
+        id += 1;
+        let response = interactive_tool_call(&mut mcp, id, name, args);
+        assert_tool_text_matches_structured(&response);
+        let content = &response["structuredContent"];
+        let schema = &tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["outputSchema"];
+        jsonschema::draft202012::new(schema)
+            .unwrap()
+            .validate(content)
+            .unwrap();
+        shared.validate(content).unwrap();
+        assert!(!content.to_string().contains(root.to_str().unwrap()));
+        assert!(!content.to_string().contains("PROCESS_303_"));
+        content.clone()
+    };
+    let tool = "graph_impact_get";
+    let path = "src/dependent-a.rs";
+    let clean = call(tool, json!({"changed_ref":"HEAD"}));
+    assert_eq!(clean["result"]["impacts"]["total_items"], 0, "{clean}");
+    fs::write(root.join(path), "// dirty\n").unwrap();
+    let legacy = call("get_context", json!({}));
+    let details = &legacy["result"]["snapshot"]["details"];
+    assert_eq!(details["source_revision"], head);
+    assert!(details.get("head_matches_snapshot").is_none());
+    for detail in ["full", "summary"] {
+        let context = call(
+            "get_context",
+            json!({"include_freshness":true,"detail":detail}),
+        );
+        assert_eq!(
+            context["result"]["snapshot"]["details"]["head_matches_snapshot"], true,
+            "{context}"
+        );
+    }
+    let snapshot = json!({"snapshot":"issue-303","include_freshness":true});
+    assert_eq!(
+        call("snapshot_get", snapshot.clone())["result"]["head_matches_snapshot"],
+        true
+    );
+    let git = call(tool, json!({"changed_ref":"HEAD","edge_kinds":["imports"]}));
+    let explicit = call(tool, json!({"paths":[path,path],"snapshot":"issue-303"}));
+    let result = &git["result"];
+    assert_eq!(result["mode"], "changed_set", "{git}");
+    assert_eq!(result, &explicit["result"]);
+    assert!(result.get("root").is_none());
+    assert_eq!(result["changed_paths"], 1);
+    assert_eq!(result["mapped_nodes"], 1);
+    assert_eq!(result["unmapped_count"], 0);
+    let items = &result["impacts"]["items"];
+    assert_eq!(items.as_array().unwrap().len(), 2);
+    assert_eq!(items[0]["node"]["id"], "node:dependent-a");
+    assert_eq!(items[1]["node"]["id"], "node:dependent-b");
+    assert_eq!(items[1]["changed_paths"], json!([path]));
+    assert_eq!(items[1]["dependency_path"][0]["edge"]["kind"], "imports");
+    let cli = AssertCommand::cargo_bin("depgraph")
+        .unwrap()
+        .current_dir(&root)
+        .arg("--store")
+        .arg(&store)
+        .args(["impact", "--changed", "HEAD", "--json"])
+        .assert()
+        .code(0);
+    let cli: Value = serde_json::from_slice(&cli.get_output().stdout).unwrap();
+    let projection = |rows: &Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                json!([
+                    row["node"]["id"],
+                    row["depth"],
+                    row["changed_node_id"],
+                    row["changed_paths"]
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(projection(items), projection(&cli["data"]["impacts"]));
+    let multiple = call(tool, json!({"paths":[path,"src/dependent-b.rs"]}));
+    let dependent = &multiple["result"]["impacts"]["items"][1];
+    assert_eq!(dependent["node"]["id"], "node:dependent-b");
+    assert_eq!(dependent["depth"], 0);
+    assert_eq!(
+        dependent["changed_paths"],
+        json!([path, "src/dependent-b.rs"])
+    );
+
+    let oversized = call(tool, json!({"changed_ref":"HEAD","max_nodes":1_000_001}));
+    assert_eq!(oversized["error"]["code"], "INVALID_ARGUMENT");
+    assert_eq!(oversized["error"]["details"]["argument"], "max_nodes");
+    let filtered = call(
+        tool,
+        json!({"changed_ref":"HEAD","edge_kinds":["imports"],"exclude_edge_kinds":["imports"]}),
+    );
+    assert_eq!(filtered["result"]["impacts"]["total_items"], 1);
+    let selector = call(
+        tool,
+        json!({"selector":"file:src/dependent-a.rs","edge_kinds":["calls"]}),
+    );
+    assert_eq!(
+        selector["result"]["root"]["id"], "node:dependent-a",
+        "{selector}"
+    );
+    assert_eq!(selector["result"]["impacts"]["total_items"], 1);
+    assert_eq!(
+        call(tool, json!({"paths":[path],"max_nodes":1}))["error"]["code"],
+        "RESOURCE_EXHAUSTED"
+    );
+    let named = call(tool, json!({"changed_ref":"HEAD","snapshot":"issue-303"}));
+    assert_eq!(named["error"]["code"], "INVALID_ARGUMENT");
+
+    issue_303_git(&root, &["add", path]);
+    issue_303_git(&root, &["commit", "--quiet", "-m", "advance"]);
+    let stale = call("get_context", json!({"include_freshness":true}));
+    assert_eq!(
+        stale["result"]["snapshot"]["details"]["head_matches_snapshot"],
+        false
+    );
+    assert_eq!(
+        call("snapshot_get", snapshot)["result"]["head_matches_snapshot"],
+        false
+    );
+    assert_eq!(
+        call(tool, json!({"changed_ref":"HEAD"}))["error"]["code"],
+        "SNAPSHOT_WORKTREE_MISMATCH"
+    );
+    mcp.finish();
+    assert_eq!(before, store_invariant(&store));
+}
+
+#[test]
+fn impact_paths_without_git_bind_cursors_and_reject_invalid_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository");
+    fs::create_dir(&root).unwrap();
+    let store = temp.path().join("store.sqlite");
+    seed_issue_303_store(&store, &root, &"a".repeat(40));
+    let mut mcp = InteractiveMcp::start(&root, &store);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let snapshot = interactive_tool_call(
+        &mut mcp,
+        2,
+        "snapshot_get",
+        json!({"snapshot":"current","include_freshness":true}),
+    );
+    assert_eq!(snapshot["isError"], false);
+    assert!(
+        snapshot["structuredContent"]["result"]
+            .get("head_matches_snapshot")
+            .is_none()
+    );
+    let context = interactive_tool_call(
+        &mut mcp,
+        3,
+        "get_context",
+        json!({"include_freshness":true}),
+    );
+    assert_eq!(context["isError"], false);
+    assert!(
+        context["structuredContent"]["result"]["snapshot"]["details"]
+            .get("head_matches_snapshot")
+            .is_none()
+    );
+    let mut id = 3;
+    let mut call = |args| {
+        id += 1;
+        interactive_tool_call(&mut mcp, id, "graph_impact_get", args)["structuredContent"].clone()
+    };
+    let path = "src/dependent-a.rs";
+    let first = call(json!({"paths":[path,"missing.rs"],"limit":1}));
+    assert_eq!(first["result"]["unmapped_count"], 1, "{first}");
+    let cursor = first["result"]["impacts"]["next_cursor"]
+        .as_str()
+        .expect("2 件目のカーソル");
+    let second = call(json!({"paths":["missing.rs",path,path],"cursor":cursor}));
+    assert_eq!(
+        second["result"]["impacts"]["items"][0]["node"]["id"], "node:dependent-b",
+        "{second}"
+    );
+    for mismatch in [
+        json!({"paths":[path,"other.rs"],"cursor":cursor}),
+        json!({"paths":[path,"missing.rs"],"edge_kinds":["imports"],"cursor":cursor}),
+        json!({"paths":[path,"missing.rs"],"exclude_edge_kinds":["calls"],"cursor":cursor}),
+    ] {
+        assert_eq!(call(mismatch)["error"]["code"], "CURSOR_MISMATCH");
+    }
+    for invalid in [
+        json!({}),
+        json!({"paths":[]}),
+        json!({"paths":["../secret"]}),
+        json!({"paths":["/secret"]}),
+        json!({"paths":[path],"changed_ref":"HEAD"}),
+        json!({"changed_ref":"HEAD","selector":"id:node:root"}),
+        json!({"paths":[path],"selector":"id:node:root"}),
+        json!({"paths":[path],"changed_since":"HEAD"}),
+        json!({"changed_ref":"HEAD","changed_since":"HEAD"}),
+        json!({"changed_ref":"--help"}),
+        json!({"paths":[path],"edge_kinds":["imports","imports"]}),
+        json!({"paths":[path],"exclude_edge_kinds":["bad kind"]}),
+        json!({"paths":[path],"edge_kinds":null}),
+        json!({"paths":[path],"selector":null}),
+        json!({"selector":"file:../secret"}),
+        json!({"selector":"file:///secret"}),
+        json!({"paths":[path],"unexpected":true}),
+    ] {
+        let rejected = call(invalid.clone());
+        assert_eq!(
+            rejected["error"]["code"], "INVALID_ARGUMENT",
+            "{invalid}: {rejected}"
+        );
+        assert!(rejected.get("result").is_none());
+    }
+    mcp.finish();
+}
+
+#[test]
+fn snapshot_freshness_is_unknown_without_git_on_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository");
+    let store = temp.path().join("store.sqlite");
+    let head = prepare_issue_303_repository(&root);
+    seed_issue_303_store(&store, &root, &head);
+    let empty = temp.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let mut cmd = command(&root, &store, requirement().path());
+    cmd.env("PATH", &empty);
+    let mut mcp = InteractiveMcp::start_command(cmd);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let snapshot = interactive_tool_call(
+        &mut mcp,
+        2,
+        "snapshot_get",
+        json!({"snapshot":"current","include_freshness":true}),
+    );
+    assert_eq!(snapshot["isError"], false, "{snapshot}");
+    assert_eq!(
+        snapshot["structuredContent"]["result"]["source_revision"],
+        head
+    );
+    assert!(
+        snapshot["structuredContent"]["result"]
+            .get("head_matches_snapshot")
+            .is_none()
+    );
+    let impact = interactive_tool_call(
+        &mut mcp,
+        3,
+        "graph_impact_get",
+        json!({"paths":["src/dependent-a.rs"]}),
+    );
+    assert_eq!(
+        impact["structuredContent"]["result"]["impacts"]["total_items"], 2,
+        "{impact}"
+    );
     mcp.finish();
 }

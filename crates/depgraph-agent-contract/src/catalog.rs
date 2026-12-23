@@ -16,7 +16,7 @@ use crate::{
     AgentDaemonStatus, AgentDependenciesOutput, AgentDependencyRollup, AgentDoctor,
     AgentEdgeDetail, AgentEdgesOutput, AgentEvidence, AgentFanInItem, AgentGraphExportResponse,
     AgentHealthAudit, AgentHealthFindingDetail, AgentHealthFindingsPage, AgentHealthHotspots,
-    AgentHealthSummary, AgentId, AgentImpactResponse, AgentLabel, AgentLocator, AgentNamedSnapshot,
+    AgentHealthSummary, AgentId, AgentImpactOutput, AgentLabel, AgentLocator, AgentNamedSnapshot,
     AgentNode, AgentNodeSummary, AgentOperation, AgentPathOutput, AgentPolicyEvaluationResponse,
     AgentProfilePlan, AgentQueryRow, AgentRepositoryInitOutcome, AgentRepositoryList,
     AgentRuntimeValidationResponse, AgentSite, AgentSnapshotDiffResponse, AgentToken,
@@ -332,7 +332,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
     tool_spec!(
         "get_context",
         "Get logical repository identity, enabled capabilities, and current snapshot context. repository_id is optional on every tool and defaults to the repository this server is bound to; the returned repository_id, repository_list, and INVALID_ARGUMENT error.details.available_repository_ids all report the valid value. The current snapshot lists every analysis profile_id, which can be most of the response in a multi-language repository; pass detail=summary to state profile_count instead (snapshot_get still lists the IDs).",
-        ["detail"],
+        ["detail", "include_freshness"],
         [],
         READ,
         ToolAuthorization::FixedCapabilities,
@@ -419,7 +419,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
     tool_spec!(
         "snapshot_get",
         "Show one immutable completed snapshot and its provenance.",
-        ["snapshot"],
+        ["snapshot", "include_freshness"],
         [CliAction::SnapshotShow],
         READ,
         ToolAuthorization::FixedCapabilities,
@@ -521,11 +521,15 @@ const TOOL_SPECS: &[ToolSpec] = &[
     ),
     tool_spec!(
         "graph_impact_get",
-        "Compute bounded reverse dependency impact for a selector.",
+        "逆方向の影響を調べます。selector（単一ノード）、changed_ref（Git の比較基準）、paths（Git 不要の相対パス集合）のいずれか一つを指定してください。changed_since は selector 専用です。変更集合では各ノードの changed_paths と未対応の変更件数 unmapped_count を返します。",
         [
             "selector",
             "snapshot",
             "changed_since",
+            "changed_ref",
+            "paths",
+            "edge_kinds",
+            "exclude_edge_kinds",
             "depth",
             "profiles",
             "conditions",
@@ -853,6 +857,16 @@ fn input_schema(spec: &ToolSpec) -> Map<String, Value> {
         "required": required,
         "additionalProperties": false
     });
+    if spec.name == "graph_impact_get" {
+        schema["oneOf"] = json!([
+            {"required": ["selector"]},
+            {"required": ["changed_ref"]},
+            {"required": ["paths"]}
+        ]);
+        schema["dependentRequired"] = json!({"changed_since": ["selector"]});
+        schema["if"] = json!({"required": ["changed_ref"]});
+        schema["then"] = json!({"properties": {"snapshot": current_snapshot_schema()}});
+    }
     if spec.name == "profile_plan_get" {
         schema
             .as_object_mut()
@@ -934,7 +948,7 @@ fn output_schema(spec: &ToolSpec) -> Map<String, Value> {
             return exact_success_output_schema::<AgentPathOutput>(spec.name);
         }
         "graph_impact_get" => {
-            return exact_success_output_schema::<AgentImpactResponse>(spec.name);
+            return exact_success_output_schema::<AgentImpactOutput>(spec.name);
         }
         "graph_cycles_list" => {
             return exact_success_output_schema::<Page<AgentCycle>>(spec.name);
@@ -1191,6 +1205,25 @@ fn field_schema(tool_name: &str, field: &str) -> Value {
         "direction" => {
             json!({"type": "string", "enum": ["both", "incoming", "outgoing"]})
         }
+        "include_freshness" => json!({
+            "type": "boolean", "default": false,
+            "description": "現在の Git HEAD と source_revision を比較し、判定できたときだけスナップショットに head_matches_snapshot を追加します。未コミットの変更は調べません。"
+        }),
+        "edge_kinds" | "exclude_edge_kinds" if tool_name == "graph_impact_get" => json!({
+            "type": "array", "maxItems": MAX_DEPENDENCY_EDGE_KINDS,
+            "uniqueItems": true, "items": scalar_schema::<AgentToken>(),
+            "description": "edge_kinds が空または省略なら構造上の辺を含む全種別をたどります。exclude_edge_kinds の除外が優先されます。"
+        }),
+        "changed_ref" => json!({
+            "type": "string", "minLength": 1, "maxLength": 256, "x-depgraph-maxUtf8Bytes": 256,
+            "pattern": r"^[^\s/\\-][^\s\\]*$",
+            "description": "HEAD との merge-base からの変更をまとめて調べる Git ref。current スナップショットのリビジョンと HEAD の一致が必要です。"
+        }),
+        "paths" => json!({
+            "type": "array", "minItems": 1, "maxItems": 100000,
+            "items": scalar_schema::<RepositoryRelativePath>(),
+            "description": "リポジトリ相対パスを重複排除して変更の起点にします。Git は不要です。"
+        }),
         "edge_kinds" if tool_name == "agent_edges_list" => json!({
             "type": "array",
             "maxItems": MAX_DEPENDENCY_EDGE_KINDS,
@@ -1256,6 +1289,17 @@ fn field_schema(tool_name: &str, field: &str) -> Value {
         "selector" if matches!(tool_name, "graph_export" | "export_file") => {
             scalar_schema::<AgentLocator>()
         }
+        "selector" if tool_name == "graph_impact_get" => json!({
+            "oneOf": [
+                node_selector_schema(),
+                {
+                    "type":"string", "maxLength": 4096,
+                    "pattern": r"^file:[^/\\:\u0000-\u001F\u007F]+(?:/[^/\\:\u0000-\u001F\u007F]+)*$",
+                    "not": {"pattern": r"(?:^file:|/)\.{1,2}(?:/|$)"},
+                    "description": "file:src/lib.rs のようなリポジトリ相対パスでファイルを完全一致で選びます。"
+                }
+            ]
+        }),
         "selector" => node_selector_schema(),
         "from" | "to" if matches!(tool_name, "snapshot_diff_get" | "policy_evaluate") => {
             snapshot_selector_schema()
@@ -1439,10 +1483,14 @@ fn repository_id_schema(tool_name: &str) -> Value {
     schema
 }
 
+fn current_snapshot_schema() -> Value {
+    json!({"type": "string", "pattern": "^[Cc][Uu][Rr][Rr][Ee][Nn][Tt]$"})
+}
+
 fn snapshot_selector_schema() -> Value {
     json!({
         "oneOf": [
-            {"type": "string", "pattern": "^[Cc][Uu][Rr][Rr][Ee][Nn][Tt]$"},
+            current_snapshot_schema(),
             scalar_schema::<SnapshotId>(),
             scalar_schema::<SnapshotName>()
         ]
@@ -1460,7 +1508,7 @@ fn required_input_fields(tool_name: &str) -> &'static [&'static str] {
         "agent_node_get" | "agent_edges_list" => &["node_id"],
         "agent_evidence_list" => &["site_id"],
         "snapshot_get" => &["snapshot"],
-        "graph_dependencies_list" | "graph_dependents_list" | "graph_impact_get" => &["selector"],
+        "graph_dependencies_list" | "graph_dependents_list" => &["selector"],
         "graph_path_get" | "snapshot_diff_get" | "policy_evaluate" => &["from", "to"],
         "graph_export" => &["format"],
         "operation_get" | "operation_result" | "operation_cancel" => &["operation_id"],
