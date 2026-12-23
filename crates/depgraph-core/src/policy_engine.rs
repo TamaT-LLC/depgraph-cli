@@ -18,6 +18,7 @@ use crate::{
         PolicyPattern, PolicyProfileFilter, PolicyResult, PolicyRule, PolicyRuleKind,
         PolicySelector, PolicySelectorCardinality, PolicySelectorField, PolicySelectorKind,
         PolicySuppression, PolicyViolation, PublicApiChange, PublicApiChangeKind,
+        ViolationComparisonKey,
     },
     query::CycleLevel,
 };
@@ -150,15 +151,6 @@ fn charge_json_value_work(
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct BoundaryViolationComparisonKey {
-    rule_id: String,
-    source_id: String,
-    target_id: String,
-    profile_id: Option<String>,
-    dependency_node_path: Vec<(String, String)>,
-}
-
 /// Return current evaluator IDs representing boundary-violation occurrences
 /// whose semantic-path multiplicity increased from the before result.
 ///
@@ -210,7 +202,7 @@ fn new_boundary_violation_ids_bounded(
         }
     }
 
-    let mut before_by_key = BTreeMap::<BoundaryViolationComparisonKey, Vec<String>>::new();
+    let mut before_by_key = BTreeMap::<ViolationComparisonKey, Vec<String>>::new();
     for violation in &before.violations {
         work.step(is_cancelled)?;
         if violation.suppression.is_some()
@@ -219,19 +211,14 @@ fn new_boundary_violation_ids_bounded(
             continue;
         }
         let key = boundary_violation_comparison_key_bounded(violation, work, is_cancelled)?;
-        charge_ordered_collection_work(
-            before_by_key.len(),
-            boundary_violation_key_bytes(&key),
-            work,
-            is_cancelled,
-        )?;
+        charge_ordered_collection_work(before_by_key.len(), key.bytes(), work, is_cancelled)?;
         work.steps(violation.id.len().saturating_add(1), is_cancelled)?;
         before_by_key
             .entry(key)
             .or_default()
             .push(violation.id.clone());
     }
-    let mut after_by_key = BTreeMap::<BoundaryViolationComparisonKey, Vec<String>>::new();
+    let mut after_by_key = BTreeMap::<ViolationComparisonKey, Vec<String>>::new();
     for violation in &after.violations {
         work.step(is_cancelled)?;
         if violation.suppression.is_some()
@@ -240,12 +227,7 @@ fn new_boundary_violation_ids_bounded(
             continue;
         }
         let key = boundary_violation_comparison_key_bounded(violation, work, is_cancelled)?;
-        charge_ordered_collection_work(
-            after_by_key.len(),
-            boundary_violation_key_bytes(&key),
-            work,
-            is_cancelled,
-        )?;
+        charge_ordered_collection_work(after_by_key.len(), key.bytes(), work, is_cancelled)?;
         work.steps(violation.id.len().saturating_add(1), is_cancelled)?;
         after_by_key
             .entry(key)
@@ -259,12 +241,7 @@ fn new_boundary_violation_ids_bounded(
         ids.sort();
         let mut before_id_counts = BTreeMap::<String, usize>::new();
         let mut remaining_before = 0usize;
-        charge_ordered_collection_work(
-            before_by_key.len(),
-            boundary_violation_key_bytes(&key),
-            work,
-            is_cancelled,
-        )?;
+        charge_ordered_collection_work(before_by_key.len(), key.bytes(), work, is_cancelled)?;
         for id in before_by_key.remove(&key).unwrap_or_default() {
             work.step(is_cancelled)?;
             charge_ordered_collection_work(before_id_counts.len(), id.len(), work, is_cancelled)?;
@@ -307,20 +284,18 @@ fn new_boundary_violation_ids_bounded(
     Ok(new_ids)
 }
 
-fn boundary_violation_comparison_key_bounded(
-    violation: &PolicyViolation,
+fn boundary_violation_comparison_key_bounded<'a>(
+    violation: &'a PolicyViolation,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<BoundaryViolationComparisonKey> {
+) -> Result<ViolationComparisonKey<'a>> {
     work.step(is_cancelled)?;
-    let mut dependency_node_path = Vec::new();
     for step in &violation.dependency_path {
         work.step(is_cancelled)?;
         work.steps(
             step.source_id.len().saturating_add(step.target_id.len()),
             is_cancelled,
         )?;
-        dependency_node_path.push((step.source_id.clone(), step.target_id.clone()));
     }
     work.steps(
         violation
@@ -331,27 +306,7 @@ fn boundary_violation_comparison_key_bounded(
             .saturating_add(violation.profile_id.as_deref().map_or(0, str::len)),
         is_cancelled,
     )?;
-    Ok(BoundaryViolationComparisonKey {
-        rule_id: violation.rule_id.clone(),
-        source_id: violation.source.id.clone(),
-        target_id: violation.target.id.clone(),
-        profile_id: violation.profile_id.clone(),
-        dependency_node_path,
-    })
-}
-
-fn boundary_violation_key_bytes(key: &BoundaryViolationComparisonKey) -> usize {
-    key.rule_id
-        .len()
-        .saturating_add(key.source_id.len())
-        .saturating_add(key.target_id.len())
-        .saturating_add(key.profile_id.as_deref().map_or(0, str::len))
-        .saturating_add(
-            key.dependency_node_path
-                .iter()
-                .map(|(source, target)| source.len().saturating_add(target.len()))
-                .sum::<usize>(),
-        )
+    Ok(violation.comparison_key())
 }
 
 fn violation_sort_key_bytes(violation: &PolicyViolation) -> usize {
@@ -8359,6 +8314,11 @@ mod tests {
         )?;
         assert_ne!(result.violations[0].id, moved_edge.violations[0].id);
         assert!(new_boundary_violation_ids(&result, &moved_edge, &policy).is_empty());
+        assert!(
+            moved_edge
+                .gate_summary_since(&result)
+                .gate_passed(PolicyFailOn::Error)
+        );
 
         let added_parallel_edge = evaluate_policy(
             "snapshot:parallel-edge",
@@ -8388,6 +8348,25 @@ mod tests {
         let moved_and_added = new_boundary_violation_ids(&result, &added_parallel_edge, &policy);
         assert_eq!(moved_and_added.len(), 1);
         assert!(moved_and_added.is_subset(&all_after_ids));
+        assert_eq!(added_parallel_edge.gate_summary_since(&result).errors, 1);
+        assert_eq!(
+            added_parallel_edge.gate_summary_since(&moved_edge).errors,
+            1
+        );
+
+        // 完全一致する後者を先に確保し、先頭の警告だけを新規として数える。
+        let mut parallel = added_parallel_edge.violations.clone();
+        let retained = PolicyResult::new("before", vec![parallel[1].clone()]);
+        parallel[0].severity = PolicySeverity::Warning;
+        let changed = PolicyResult::new("after", parallel);
+        changed.validate()?;
+        let delta = changed.gate_summary_since(&retained);
+        assert_eq!((delta.errors, delta.warnings), (0, 1));
+
+        let mut warning_policy = policy.clone();
+        warning_policy.rules[0].severity = PolicySeverity::Warning;
+        let warning = evaluate_policy("before", &graph, &warning_policy)?;
+        assert_eq!(moved_edge.gate_summary_since(&warning).errors, 1);
 
         let new_target = evaluate_policy(
             "snapshot:new-target",
@@ -8417,6 +8396,11 @@ mod tests {
         let suppressed = evaluate_policy("snapshot:fixture", &graph, &suppressed_policy)?;
         assert_eq!(suppressed.summary.suppressed, 1);
         assert!(new_boundary_violation_ids(&empty, &suppressed, &suppressed_policy).is_empty());
+        assert_eq!(moved_edge.gate_summary_since(&suppressed).errors, 1);
+        assert_eq!(
+            suppressed.gate_summary_since(&moved_edge),
+            suppressed.summary
+        );
         Ok(())
     }
 

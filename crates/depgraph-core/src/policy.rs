@@ -1182,7 +1182,46 @@ pub struct PolicyViolation {
     pub suppression: Option<AppliedPolicySuppression>,
 }
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ViolationComparisonKey<'a> {
+    rule_id: &'a str,
+    source_id: &'a str,
+    target_id: &'a str,
+    profile_id: Option<&'a str>,
+    dependency_node_path: Vec<(&'a str, &'a str)>,
+}
+
+impl ViolationComparisonKey<'_> {
+    pub(crate) fn bytes(&self) -> usize {
+        self.rule_id
+            .len()
+            .saturating_add(self.source_id.len())
+            .saturating_add(self.target_id.len())
+            .saturating_add(self.profile_id.map_or(0, str::len))
+            .saturating_add(
+                self.dependency_node_path
+                    .iter()
+                    .map(|(source, target)| source.len().saturating_add(target.len()))
+                    .sum::<usize>(),
+            )
+    }
+}
+
 impl PolicyViolation {
+    // 監査とゲートで同じ経路を対応付ける。位置由来の辺 ID は含めない。
+    pub(crate) fn comparison_key(&self) -> ViolationComparisonKey<'_> {
+        ViolationComparisonKey {
+            rule_id: &self.rule_id,
+            source_id: &self.source.id,
+            target_id: &self.target.id,
+            profile_id: self.profile_id.as_deref(),
+            dependency_node_path: self
+                .dependency_path
+                .iter()
+                .map(|step| (step.source_id.as_str(), step.target_id.as_str()))
+                .collect(),
+        }
+    }
     fn order_key(&self) -> impl Ord + '_ {
         (
             &self.rule_id,
@@ -1333,23 +1372,32 @@ impl PolicyResult {
     }
 
     /// 検証済みの基準結果から新規発生、抑制解除、重大度上昇した違反を集計する。
-    /// `suppressed` は現在の抑制済み違反の総数。比較は正規順のまま追加領域一定で行う。
+    /// `suppressed` は現在の抑制済み違反の総数。
     #[must_use]
     pub fn gate_summary_since(&self, baseline: &Self) -> PolicyResultSummary {
-        let mut previous = baseline.violations.iter().peekable();
-        summarize_violations(self.violations.iter().filter(|current| {
-            while previous
-                .peek()
-                .is_some_and(|old| old.order_key() < current.order_key())
-            {
-                previous.next();
-            }
-            current.suppression.is_some()
-                || previous.peek().is_none_or(|old| {
-                    old.id != current.id
-                        || old.suppression.is_some()
-                        || old.severity < current.severity
-                })
+        // 同じ経路の別の違反が、後続の完全一致を消費しないよう先に ID を照合する。
+        let mut previous: BTreeMap<_, _> = baseline
+            .violations
+            .iter()
+            .map(|old| (old.id.as_str(), old))
+            .collect();
+        let pairs: Vec<_> = self
+            .violations
+            .iter()
+            .map(|current| (current, previous.remove(current.id.as_str())))
+            .collect();
+
+        // 残りは同じ経路ごとに双方の ID 昇順で 1 件ずつ対応付ける。
+        let mut moved = BTreeMap::<_, Vec<_>>::new();
+        for old in previous.into_values().rev() {
+            moved.entry(old.comparison_key()).or_default().push(old);
+        }
+        summarize_violations(pairs.into_iter().filter_map(|(current, exact)| {
+            let old = exact.or_else(|| moved.get_mut(&current.comparison_key())?.pop());
+            (current.suppression.is_some()
+                || old
+                    .is_none_or(|old| old.suppression.is_some() || old.severity < current.severity))
+            .then_some(current)
         }))
     }
 
