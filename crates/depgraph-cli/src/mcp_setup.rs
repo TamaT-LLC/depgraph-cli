@@ -1387,9 +1387,9 @@ fn verify_cached_assets(
         let asset = release.asset(&name)?;
         if !verified_cached_asset(&layout.asset_path(&name), asset)? {
             bail!(
-                "MCP setup asset {} is missing or does not match the official release; rerun `{}`",
+                "MCP setup asset {} is missing or does not match the official release; rerun {}",
                 asset.name,
-                repair_command(request, binding)
+                repair_hint(request, binding)
             );
         }
     }
@@ -2455,19 +2455,43 @@ fn preflight_host_ownership(
     inspect_owned_launch(host, layout).map(Some)
 }
 
-fn repair_command(request: &McpWorkflowRequest, binding: &DepgraphServiceConfig) -> String {
-    let quote = |path: &Path| quoted_path_for(&path.to_string_lossy(), ShellQuoting::current());
+fn repair_hint(request: &McpWorkflowRequest, binding: &DepgraphServiceConfig) -> String {
+    repair_hint_for(request, binding.canonical_root(), ShellQuoting::current())
+}
+
+fn powershell_literal(text: &str) -> String {
+    let mut literal = String::from("'");
+    for ch in text.chars() {
+        // PowerShell は曲線の引用符も単一引用符として扱う。
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+            literal.push(ch);
+        }
+        literal.push(ch);
+    }
+    literal.push('\'');
+    literal
+}
+
+fn repair_hint_for(request: &McpWorkflowRequest, root: &Path, quoting: ShellQuoting) -> String {
+    let quote = |path: &Path| match quoting {
+        ShellQuoting::Posix => quoted_path_for(&path.to_string_lossy(), quoting),
+        ShellQuoting::Windows => powershell_literal(&path.to_string_lossy()),
+    };
     let store = request
         .explicit_store
         .as_deref()
         .map(|path| format!(" --store {}", quote(path)))
         .unwrap_or_default();
-    format!(
+    let command = format!(
         "depgraph{store} mcp update --host {} --scope {} --root {}",
         request.host.as_str(),
         request.scope.as_str(),
-        quote(binding.canonical_root())
-    )
+        quote(root)
+    );
+    match quoting {
+        ShellQuoting::Posix => format!("`{command}`"),
+        ShellQuoting::Windows => format!("`{command}` (PowerShell)"),
+    }
 }
 
 fn diagnose_host_launch(
@@ -2488,9 +2512,9 @@ fn diagnose_host_launch(
     )?
     else {
         bail!(
-            "MCP server {server_name} is not installed in {}; run `{}`",
+            "MCP server {server_name} is not installed in {}; run {}",
             config_path.display(),
-            repair_command(request, binding)
+            repair_hint(request, binding)
         );
     };
     let installed = launch.layout;
@@ -2514,12 +2538,12 @@ fn diagnose_host_launch(
     }
     if !problems.is_empty() {
         bail!(
-            "MCP server {server_name} in {} (version {})\ncommand: {}\n{}\nRepair with `{}`",
+            "MCP server {server_name} in {} (version {})\ncommand: {}\n{}\nRepair with {}",
             config_path.display(),
             installed.version,
             command.display(),
             problems.join("\n"),
-            repair_command(request, binding)
+            repair_hint(request, binding)
         );
     }
     Ok(())
@@ -5006,6 +5030,21 @@ mod tests {
         assert_eq!(
             command,
             "'/Users/me/Library/Application Support/depgraph/releases/0.6.4/depgraph' --store '/Users/me/Library/Application Support/depgraph/graph.db' scan '/work/it'\\''s repo' --json"
+        );
+    }
+
+    #[test]
+    fn windows_repair_hint_preserves_literal_root_and_store_in_powershell() {
+        let request = McpWorkflowRequest {
+            host: McpHost::Codex,
+            scope: McpScope::User,
+            requested_root: PathBuf::from("."),
+            explicit_store: Some(PathBuf::from(r"C:\%TEMP%\$env:TEMP\it's a store.db")),
+        };
+        let root = Path::new(r"C:\work\repo-$HOME\team’s $(1+2)");
+        assert_eq!(
+            repair_hint_for(&request, root, ShellQuoting::Windows),
+            r"`depgraph --store 'C:\%TEMP%\$env:TEMP\it''s a store.db' mcp update --host codex --scope user --root 'C:\work\repo-$HOME\team’’s $(1+2)'` (PowerShell)"
         );
     }
 
