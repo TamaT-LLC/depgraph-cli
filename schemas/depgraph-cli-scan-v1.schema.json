@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/TamaT-LLC/depgraph-cli/schemas/depgraph-cli-scan-v1.schema.json",
+  "title": "depgraph CLI scan v1",
+  "description": "scan --json が出力する ScanOutcome。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["scan_id", "status", "exit_code", "coverage", "diagnostics", "cache_events"],
+  "properties": {
+    "scan_id": { "type": "string" },
+    "status": { "enum": ["completed", "partial", "failed", "cancelled", "policy_failed", "security_failed"] },
+    "exit_code": { "enum": [0, 1, 3, 4] },
+    "coverage": { "$ref": "#/$defs/CoverageRecord" },
+    "diagnostics": { "type": "array", "items": { "$ref": "#/$defs/DiagnosticRecord" } },
+    "cache_events": { "type": "array", "items": { "$ref": "#/$defs/CacheEventRecord" } },
+    "error": { "type": "string" },
+    "policy": { "$ref": "#/$defs/PolicyResult" },
+    "performance": { "$ref": "#/$defs/ScanPerformance" },
+    "analysis": { "$ref": "#/$defs/AnalysisExecutionProgress" },
+    "analysis_coverage": { "$ref": "#/$defs/AnalysisCoverageSummary" }
+  },
+  "$defs": {
+    "AnalysisCoverageSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "plan_id",
+        "input_digest",
+        "expected_units",
+        "completed_units",
+        "failed_units",
+        "unanalysed_units",
+        "cancelled_units",
+        "semantic_complete_units",
+        "complete",
+        "reasons"
+      ],
+      "properties": {
+        "contract_version": {
+          "enum": [
+            "depgraph-analysis-unit-legacy",
+            "depgraph-analysis-unit-v1",
+            "depgraph-analysis-unit-v2",
+            "depgraph-analysis-unit-mixed"
+          ]
+        },
+        "plan_id": { "type": ["string", "null"] },
+        "input_digest": { "type": ["string", "null"] },
+        "expected_units": { "type": "integer", "minimum": 0 },
+        "completed_units": { "type": "integer", "minimum": 0 },
+        "failed_units": { "type": "integer", "minimum": 0 },
+        "unanalysed_units": { "type": "integer", "minimum": 0 },
+        "cancelled_units": { "type": "integer", "minimum": 0 },
+        "semantic_complete_units": { "type": "integer", "minimum": 0 },
+        "complete": { "type": "boolean" },
+        "reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "Condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "conditions"],
+          "properties": {
+            "op": { "enum": ["all", "any"] },
+            "conditions": { "type": "array", "items": { "$ref": "#/$defs/Condition" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "condition"],
+          "properties": { "op": { "const": "not" }, "condition": { "$ref": "#/$defs/Condition" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key", "value"],
+          "properties": { "op": { "const": "eq" }, "key": { "type": "string" }, "value": true }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key", "values"],
+          "properties": {
+            "op": { "const": "in" },
+            "key": { "type": "string" },
+            "values": { "type": "array", "items": true }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "key"],
+          "properties": { "op": { "const": "defined" }, "key": { "type": "string" } }
+        }
+      ]
+    },
+    "CoverageRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profiles",
+        "files_discovered",
+        "files_analyzed",
+        "files_skipped",
+        "dependency_sites",
+        "resolved",
+        "candidates",
+        "external",
+        "unresolved",
+        "unsupported_syntax",
+        "project_code_executed",
+        "completeness",
+        "reasons"
+      ],
+      "properties": {
+        "profiles": { "type": "integer", "minimum": 0 },
+        "files_discovered": { "type": "integer", "minimum": 0 },
+        "files_analyzed": { "type": "integer", "minimum": 0 },
+        "files_skipped": { "type": "integer", "minimum": 0 },
+        "dependency_sites": { "type": "integer", "minimum": 0 },
+        "resolved": { "type": "integer", "minimum": 0 },
+        "candidates": { "type": "integer", "minimum": 0 },
+        "external": { "type": "integer", "minimum": 0 },
+        "unresolved": { "type": "integer", "minimum": 0 },
+        "unsupported_syntax": { "type": "integer", "minimum": 0 },
+        "project_code_executed": { "type": "boolean" },
+        "completeness": { "type": "array", "items": { "type": "string" } },
+        "reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "DiagnosticRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ordinal",
+        "id",
+        "severity",
+        "code",
+        "message",
+        "path",
+        "adapter",
+        "start_line",
+        "start_column",
+        "end_line",
+        "end_column",
+        "properties"
+      ],
+      "properties": {
+        "ordinal": { "type": "integer" },
+        "id": { "type": "string" },
+        "severity": { "enum": ["info", "warning", "error"] },
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "path": { "type": ["string", "null"] },
+        "adapter": { "type": ["string", "null"] },
+        "start_line": { "type": ["integer", "null"], "minimum": 0 },
+        "start_column": { "type": ["integer", "null"], "minimum": 0 },
+        "end_line": { "type": ["integer", "null"], "minimum": 0 },
+        "end_column": { "type": ["integer", "null"], "minimum": 0 },
+        "properties": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "CacheEventRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["layer", "cache_key", "outcome", "reason", "created_at"],
+      "properties": {
+        "layer": { "enum": ["syntax", "semantic", "build", "compiler-precise"] },
+        "cache_key": { "type": ["string", "null"] },
+        "outcome": { "enum": ["hit", "miss", "reject", "stored"] },
+        "reason": { "type": "string" },
+        "created_at": { "type": "string" }
+      }
+    },
+    "ScanPerformance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["phases"],
+      "properties": {
+        "phases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["phase", "duration_ms", "items", "bytes"],
+            "properties": {
+              "phase": { "type": "string" },
+              "duration_ms": { "type": "integer", "minimum": 0 },
+              "items": { "type": "integer", "minimum": 0 },
+              "bytes": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "AnalysisExecutionProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["units"],
+      "properties": {
+        "units": { "type": "array", "items": { "$ref": "#/$defs/AnalysisUnitProgress" } },
+        "stop_reason": { "type": "string" }
+      }
+    },
+    "AnalysisUnitProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unit_id", "adapter", "status", "reused", "stage", "duration_ms", "protocol_events"],
+      "properties": {
+        "unit_id": { "type": "string" },
+        "adapter": { "type": "string" },
+        "status": { "enum": ["queued", "running", "completed", "failed", "cancelled"] },
+        "reused": { "type": "boolean" },
+        "stage": { "enum": ["repository", "syntax", "typed", "semantic"] },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "protocol_events": { "type": "integer", "minimum": 0 },
+        "failure_reason": { "type": "string" },
+        "loader": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "PolicyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "snapshot_id", "violations", "summary", "exit_code"],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "snapshot_id": { "type": "string" },
+        "violations": { "type": "array", "items": { "$ref": "#/$defs/PolicyViolation" } },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["errors", "warnings", "suppressed"],
+          "properties": {
+            "errors": { "type": "integer", "minimum": 0 },
+            "warnings": { "type": "integer", "minimum": 0 },
+            "suppressed": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "exit_code": { "enum": [0, 1] },
+        "api_changes": { "type": "array", "items": { "$ref": "#/$defs/PublicApiChange" } }
+      }
+    },
+    "PolicyEntity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "locator"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "enum": ["package", "file", "symbol", "type", "route", "component"] },
+        "locator": { "type": "string" }
+      }
+    },
+    "PolicyEvidenceSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path", "start_line", "start_column", "end_line", "end_column"],
+      "properties": {
+        "kind": { "enum": ["source", "semantic", "build", "runtime"] },
+        "path": { "type": "string" },
+        "start_line": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "start_column": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "end_line": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "end_column": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+      }
+    },
+    "PolicyViolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "rule_id",
+        "severity",
+        "message",
+        "source",
+        "target",
+        "dependency_path",
+        "condition",
+        "evidence"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "rule_id": { "type": "string" },
+        "severity": { "enum": ["warning", "error"] },
+        "message": { "type": "string" },
+        "source": { "$ref": "#/$defs/PolicyEntity" },
+        "target": { "$ref": "#/$defs/PolicyEntity" },
+        "dependency_path": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source_id", "edge_id", "target_id"],
+            "properties": {
+              "source_id": { "type": "string" },
+              "edge_id": { "type": "string" },
+              "target_id": { "type": "string" }
+            }
+          }
+        },
+        "condition": { "$ref": "#/$defs/Condition" },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/PolicyEvidenceSpan" } },
+        "profile_id": { "type": "string" },
+        "change_id": { "type": "string" },
+        "suppression": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "reason"],
+          "properties": { "id": { "type": "string" }, "reason": { "type": "string" } }
+        }
+      }
+    },
+    "PublicApiChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "rule_id", "kind", "breaking", "condition", "evidence"],
+      "properties": {
+        "id": { "type": "string" },
+        "rule_id": { "type": "string" },
+        "kind": { "enum": ["added", "removed", "changed"] },
+        "breaking": { "type": "boolean" },
+        "condition": { "$ref": "#/$defs/Condition" },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/PolicyEvidenceSpan" } },
+        "changed_fields": { "type": "array", "items": { "type": "string" } },
+        "before": { "$ref": "#/$defs/PolicyEntity" },
+        "after": { "$ref": "#/$defs/PolicyEntity" },
+        "profile_id": { "type": "string" }
+      },
+      "oneOf": [
+        {
+          "properties": { "kind": { "const": "added" }, "before": false },
+          "required": ["after"]
+        },
+        {
+          "properties": { "kind": { "const": "removed" }, "after": false },
+          "required": ["before"]
+        },
+        {
+          "properties": { "kind": { "const": "changed" } },
+          "required": ["before", "after"]
+        }
+      ]
+    }
+  }
+}
