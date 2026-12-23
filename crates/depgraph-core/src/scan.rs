@@ -54,9 +54,9 @@ use crate::{
     service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
     worker::{
         AdapterKind, EncodedEvent, WorkerEvents, WorkerFailureKind, WorkerOutput, WorkerSpec,
-        detect_adapters_from_paths, is_security_error, locate_workers,
-        probe_worker_version_with_cancellation_and_memo, resolve_safe_executable,
-        worker_capabilities,
+        detect_adapters_from_paths, execute_python_worker, is_security_error, locate_workers,
+        preflight_python_worker, probe_worker_version_with_cancellation_and_memo,
+        repository::AdapterKind as RepositoryAdapter, resolve_safe_executable, worker_capabilities,
     },
 };
 
@@ -343,7 +343,7 @@ fn restore_deferred_analysis_failures<T>(
 
 #[derive(Debug)]
 struct ScanFailure {
-    adapter: AdapterKind,
+    adapter: RepositoryAdapter,
     detail: String,
     kind: WorkerFailureKind,
     security_violation: bool,
@@ -356,13 +356,13 @@ impl ScanFailure {
     }
 
     fn with_classification(
-        adapter: AdapterKind,
+        adapter: impl Into<RepositoryAdapter>,
         detail: String,
         kind: WorkerFailureKind,
         security_violation: bool,
     ) -> Self {
         Self {
-            adapter,
+            adapter: adapter.into(),
             detail,
             kind,
             security_violation,
@@ -727,18 +727,55 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         return cancel_scan(store, &scan_id);
     }
 
-    let mut located = locate_workers(adapters)
+    let python_detected = adapters.contains(&RepositoryAdapter::Python);
+    let scheduled = adapters.into_iter().filter_map(|adapter| match adapter {
+        RepositoryAdapter::Scheduled(kind) => Some(kind),
+        RepositoryAdapter::Python => None,
+    });
+    let mut located = locate_workers(scheduled)
         .into_iter()
         .collect::<BTreeMap<_, _>>();
     let located_adapters = located.keys().copied().collect::<Vec<_>>();
     let WorkerPreflight {
-        workers_to_run,
+        mut workers_to_run,
         mut failures,
     } = preflight_workers(located_adapters, |adapter| {
         located
             .remove(&adapter)
             .expect("located map contains every requested adapter")
     });
+    let python = if python_detected && !failures.iter().any(|f| f.security_violation) {
+        match preflight_python_worker(&root, &cancellation).await {
+            Ok(spec) => Some(spec),
+            Err(error) => {
+                let detail = format!("{error:#}");
+                let security = is_security_error(&detail);
+                if security {
+                    workers_to_run.clear();
+                }
+                if !security && !strict && !workers_to_run.is_empty() {
+                    add_core_diagnostic(
+                        store,
+                        &scan_id,
+                        "warning",
+                        "python-worker-unavailable",
+                        &detail,
+                        "python-worker-unavailable",
+                    )?;
+                } else {
+                    failures.push(ScanFailure::with_classification(
+                        RepositoryAdapter::Python,
+                        detail,
+                        WorkerFailureKind::Launch,
+                        security,
+                    ));
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Scoped to this scan: shared across preflight cache setup, worker probes,
     // analysis scheduling, unit validations, and postflight verification.
     let tool_fingerprints = ToolFingerprintMemo::default();
@@ -782,7 +819,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     }
     if cache_mode == ScanCacheMode::Disabled {
         record_cache_rejection(store, &scan_id, "disabled-by-request")?;
-    } else if !failures.is_empty() {
+    } else if !failures.is_empty() || (python_detected && python.is_none()) {
         record_cache_rejection(store, &scan_id, "worker-preflight-failed")?;
     } else {
         let (preparation, captured_inventory) = prepare_scan_cache_with(
@@ -797,7 +834,10 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             true,
         );
         preflight_inventory = captured_inventory;
-        match preparation {
+        match preparation
+            .with_python(python.as_ref(), &tool_fingerprints, &root, &cancellation)
+            .await
+        {
             ScanCachePreparation::Rejected(rejection) => {
                 record_cache_preparation_rejection(store, &scan_id, &rejection)?;
             }
@@ -1009,9 +1049,13 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         );
     }
     let analysis_input_proof = schedule.input_proof;
-    let mut ledger_records =
-        analysis_ledger_records(&scan_id, &schedule.work, analysis_plan.as_ref());
-    let unit_count = schedule.work.len();
+    let mut ledger_records = analysis_ledger_records(
+        &scan_id,
+        &schedule.work,
+        analysis_plan.as_ref(),
+        python.is_some(),
+    );
+    let unit_count = ledger_records.len();
     let analysis_contract = analysis_contract_version(&ledger_records);
     store.initialize_analysis_unit_ledger(
         &scan_id,
@@ -1022,6 +1066,13 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             .map(|plan| plan.input_digest.as_str()),
         &ledger_records,
     )?;
+    // 再分割で増える行の後に Python の進捗と台帳を同じ順で追加する。
+    let python_work = python.as_ref().map(|spec| {
+        let record = ledger_records
+            .pop()
+            .expect("Python is the final repository unit");
+        (spec, record)
+    });
     let profiling = scan_profile_enabled();
     let mut performance_phases = Vec::new();
     let mut protocol_event_count = 0_u64;
@@ -1293,7 +1344,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                     .into_iter()
                     .unzip();
                 let replacement_records =
-                    analysis_ledger_records(&scan_id, &replacement_work, Some(plan));
+                    analysis_ledger_records(&scan_id, &replacement_work, Some(plan), false);
                 let superseded_records = superseded
                     .iter()
                     .map(|index| ledger_records[*index].clone())
@@ -1489,6 +1540,133 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let analysis_unit_failures = analysis_unit_failures
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((spec, record)) = python_work {
+        let mut progress = crate::analysis_execution::AnalysisUnitProgress {
+            unit_id: record.unit_id.clone(),
+            adapter: record.adapter.clone(),
+            status: "cancelled".into(),
+            reused: false,
+            stage: record.stage.clone(),
+            duration_ms: 0,
+            protocol_events: 0,
+            failure_reason: None,
+            loader: BTreeMap::new(),
+            diagnosis: None,
+        };
+        if !cancellation.is_cancelled()
+            && !failures.iter().any(|failure| failure.security_violation)
+        {
+            let started = Instant::now();
+            let output = execute_python_worker(
+                spec,
+                &root,
+                &scan_id,
+                &config.scan,
+                &config.profiles,
+                &initial_inventory.paths,
+                &cancellation,
+            )
+            .await;
+            let ingest_started = Instant::now();
+            if let Some(peak) = output.peak_memory_bytes {
+                progress.loader.insert(
+                    crate::analysis_execution::WORKER_PEAK_MEMORY_KEY.into(),
+                    peak.to_string(),
+                );
+            }
+            progress.protocol_events = output.events.len() as u64;
+            protocol_event_count += progress.protocol_events;
+            // Python は構文解析のみで、リポジトリ単位のチェックポイントを持たない。
+            let completions = output
+                .events
+                .select(|name| matches!(name, "profile_completed" | "scan_completed"))
+                .collect::<Vec<_>>();
+            let mut diagnosis = crate::analysis_unit_diagnosis::diagnose_worker_events(
+                &completions,
+                &output.events,
+                false,
+            );
+            diagnosis.checkpoint = "not-stored:no-checkpoint-key".into();
+            progress.diagnosis = Some(diagnosis);
+            let security = output.security_violation;
+            let kind = output.failure_kind.unwrap_or(WorkerFailureKind::Other);
+            // 任意の Python 解析だけが失敗した場合、途中までのイベントを保存しない。
+            // 失敗した単位は進捗に残し、昇格する他言語の台帳とキャッシュから外す。
+            let optional_failure = output.error.is_some()
+                && !security
+                && !strict
+                && !cancellation.is_cancelled()
+                && failures.is_empty()
+                && analysis.units.iter().any(|unit| unit.status == "completed");
+            let result = if optional_failure {
+                store.save_adapter_log(
+                    &scan_id,
+                    spec.adapter.name(),
+                    &output.stderr,
+                    output.stderr_truncated,
+                )?;
+                Err(anyhow::anyhow!("python worker failed: {}", kind.as_str()))
+            } else {
+                match bind_worker_output_to_profile_plan(output, &profile_plan) {
+                    Ok(output) => ingest_worker_output(
+                        store,
+                        &scan_id,
+                        output,
+                        Some(&mut global_upserts),
+                        None,
+                        None,
+                        None,
+                    ),
+                    Err(binding) => {
+                        store.save_adapter_log(
+                            &scan_id,
+                            spec.adapter.name(),
+                            &binding.stderr,
+                            binding.stderr_truncated,
+                        )?;
+                        Err(binding.error)
+                    }
+                }
+            };
+            ingest_ms += elapsed_ms(ingest_started);
+            progress.duration_ms = elapsed_ms(started);
+            match result {
+                Ok(()) => progress.status = "completed".into(),
+                Err(error) => {
+                    let detail = format!("{error:#}");
+                    progress.status = "failed".into();
+                    progress.failure_reason = Some(analysis_unit_error_detail(&detail));
+                    if optional_failure {
+                        store.resplit_analysis_unit_ledger(
+                            &scan_id,
+                            std::slice::from_ref(&record),
+                            &[],
+                        )?;
+                        superseded_indices.insert(analysis.units.len());
+                        add_core_diagnostic(
+                            store,
+                            &scan_id,
+                            "warning",
+                            "python-worker-failed",
+                            &detail,
+                            "python-worker-failed",
+                        )?;
+                        whole_snapshot_cache_allowed = false;
+                    } else {
+                        failures.push(ScanFailure::with_classification(
+                            RepositoryAdapter::Python,
+                            detail,
+                            kind,
+                            security,
+                        ));
+                    }
+                }
+            }
+        }
+        ledger_records.push(record);
+        analysis.units.push(progress);
+        publish_progress(&analysis);
+    }
     let ingest_started = Instant::now();
     let allow_semantic_join = failures.is_empty() && !cancellation.is_cancelled();
     if let Err(error) = finalize_analysis_unit_completions(
@@ -1772,7 +1950,10 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 .0
             }
         };
-        match preparation {
+        match preparation
+            .with_python(python.as_ref(), &tool_fingerprints, &root, &cancellation)
+            .await
+        {
             ScanCachePreparation::Ready(observed)
                 if observed.syntax == expected.syntax
                     && observed.semantic == expected.semantic
@@ -1930,10 +2111,10 @@ struct WorkerBindingRejection {
     stderr_truncated: bool,
 }
 
-fn bind_worker_output_to_profile_plan(
-    mut output: WorkerOutput,
+fn bind_worker_output_to_profile_plan<A>(
+    mut output: WorkerOutput<A>,
     plan: &DefaultProfileSelectionPlan,
-) -> std::result::Result<WorkerOutput, WorkerBindingRejection> {
+) -> std::result::Result<WorkerOutput<A>, WorkerBindingRejection> {
     match bind_worker_output_to_profile_plan_inner(&mut output, plan) {
         Ok(()) => Ok(output),
         Err(error) => Err(WorkerBindingRejection {
@@ -1944,8 +2125,8 @@ fn bind_worker_output_to_profile_plan(
     }
 }
 
-fn bind_worker_output_to_profile_plan_inner(
-    output: &mut WorkerOutput,
+fn bind_worker_output_to_profile_plan_inner<A>(
+    output: &mut WorkerOutput<A>,
     plan: &DefaultProfileSelectionPlan,
 ) -> Result<()> {
     validate_profile_selection_plan(plan)?;
@@ -2872,20 +3053,20 @@ fn check_global_upsert(
 fn ingest_worker_output(
     store: &mut Store,
     scan_id: &str,
-    output: WorkerOutput,
+    output: WorkerOutput<impl Into<RepositoryAdapter>>,
     global_upserts: Option<&mut BTreeMap<(String, String), [u8; 32]>>,
     file_coverage_ledgers: Option<&mut BTreeMap<(String, String), FileCoverageLedger>>,
     unit_file_paths: Option<&mut AnalysisUnitFilePaths>,
     pending_analysis_unit_completions: Option<&mut PendingAnalysisUnitCompletions>,
 ) -> Result<()> {
+    let adapter = output.adapter.into();
     store.save_adapter_log(
         scan_id,
-        output.adapter.name(),
+        adapter.name(),
         &output.stderr,
         output.stderr_truncated,
     )?;
     let worker_error = output.error.clone();
-    let adapter = output.adapter;
     // Node, site, edge, and diagnostic events stay compact and are parsed once
     // on the fly inside the Store transaction stream; a large stream held as
     // JSON values dominated the core's memory (#598). The few events before and
@@ -2957,7 +3138,9 @@ fn ingest_worker_output(
     }
     let mut file_coverage_delta: BTreeMap<(String, String), FileCoverageLedger> = BTreeMap::new();
     let mut unit_file_path_delta = AnalysisUnitFilePaths::new();
-    if let Some(existing) = file_coverage_ledgers.as_deref() {
+    if let RepositoryAdapter::Scheduled(adapter) = adapter
+        && let Some(existing) = file_coverage_ledgers.as_deref()
+    {
         // File coverage reads the profile declarations and rewrites only file
         // and scan completions, none of which is a graph event.
         let head_len = head.len();
@@ -3047,7 +3230,8 @@ fn ingest_worker_output(
         }
     }
     let mut pending_delta = PendingAnalysisUnitCompletions::new();
-    if pending_analysis_unit_completions.is_some()
+    if let RepositoryAdapter::Scheduled(adapter) = adapter
+        && pending_analysis_unit_completions.is_some()
         && let Some((unit_id, stage)) = analysis_unit_identity(&head)
     {
         let key = (adapter, unit_id, stage);
@@ -3633,13 +3817,21 @@ fn analysis_ledger_records(
     scan_id: &str,
     work: &[AnalysisWorkItem],
     plan: Option<&AnalysisPlan>,
+    include_python: bool,
 ) -> Vec<AnalysisUnitLedgerRecord> {
     work.iter()
         .map(|item| {
-            let request = item.request.as_ref();
+            (
+                item.unit_id.as_str(),
+                item.spec.adapter.name(),
+                item.request.as_ref(),
+            )
+        })
+        .chain(include_python.then_some(("python:repository", "python", None)))
+        .map(|(unit_id, adapter, request)| {
             let logical_unit_id = request
                 .and_then(|request| request["unit_id"].as_str())
-                .unwrap_or(item.unit_id.as_str());
+                .unwrap_or(unit_id);
             let unit = plan.and_then(|plan| plan.unit(logical_unit_id));
             let source_paths = request_paths(request, "source_paths");
             let mut context_paths = request_paths(request, "context_paths");
@@ -3683,7 +3875,7 @@ fn analysis_ledger_records(
                 scan_id: scan_id.to_owned(),
                 contract_version,
                 unit_id: logical_unit_id.to_owned(),
-                adapter: item.spec.adapter.name().to_owned(),
+                adapter: adapter.to_owned(),
                 unit_root,
                 stage,
                 chunk_id,

@@ -2210,6 +2210,43 @@ fn bundled_workers_are_confined_and_checksum_verified() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn embedded_python_inside_a_verified_release_ignores_script_overrides() -> Result<()> {
+    const ROOT: &str = "DEPGRAPH_TEST_PYTHON_RELEASE_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        // 配布版と同じプロセス設定で検証し、他のテストには影響させない。
+        require_release_manifest();
+        let root = Path::new(&root);
+        let cancellation = CancellationToken::new();
+        let spec = preflight_python_worker(root, &cancellation).await?;
+        assert_eq!(spec.artifact_path, canonical_current_executable()?);
+        let version = probe_worker_version_with_cancellation(&spec, root, &cancellation).await?;
+        assert!(version.starts_with("depgraph-python-worker "));
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let release = temp.path().join("release");
+    let fixture = write_test_release_manifest(&release, Vec::new(), Vec::new())?;
+    let executable = release.join("bin/depgraph");
+    std::fs::copy(std::env::current_exe()?, &executable)?;
+    update_test_manifest(&fixture.manifest, |manifest| {
+        manifest["core"] = manifest_artifact("bin/depgraph", &std::fs::read(&executable)?);
+        Ok(())
+    })?;
+    let output = std::process::Command::new(executable)
+        .args([
+            "--exact",
+            "worker::tests::embedded_python_inside_a_verified_release_ignores_script_overrides",
+        ])
+        .env(ROOT, &release)
+        .env("DEPGRAPH_PYTHON_WORKER", release.join("missing.py"))
+        .output()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(String::from_utf8(output.stdout)?.contains("1 passed"));
+    Ok(())
+}
+
 #[test]
 fn bundled_workers_require_the_exact_bounded_query_contract_fixture() -> Result<()> {
     let temp = tempfile::tempdir()?;

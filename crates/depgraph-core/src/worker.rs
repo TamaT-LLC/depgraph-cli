@@ -160,6 +160,38 @@ impl AdapterKind {
     }
 }
 
+/// 分割計画に対応するアダプタと、全体を一括処理する Python を区別する。
+pub mod repository {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum AdapterKind {
+        Scheduled(super::AdapterKind),
+        Python,
+    }
+
+    impl AdapterKind {
+        pub fn name(self) -> &'static str {
+            match self {
+                Self::Scheduled(adapter) => adapter.name(),
+                Self::Python => "python",
+            }
+        }
+    }
+
+    impl From<super::AdapterKind> for AdapterKind {
+        fn from(adapter: super::AdapterKind) -> Self {
+            Self::Scheduled(adapter)
+        }
+    }
+
+    impl PartialEq<super::AdapterKind> for AdapterKind {
+        fn eq(&self, other: &super::AdapterKind) -> bool {
+            *self == Self::Scheduled(*other)
+        }
+    }
+}
+
+use repository::AdapterKind as RepositoryAdapter;
+
 /// Whether the core asks this adapter's worker for the `compact-evidence-v1`
 /// encoding of a full scan stream, and so decodes that encoding (#578).
 ///
@@ -202,8 +234,8 @@ pub(crate) fn worker_capabilities(handshake: &str) -> Vec<String> {
 }
 
 #[derive(Debug, Clone)]
-pub struct WorkerSpec {
-    pub adapter: AdapterKind,
+pub struct WorkerSpec<A = AdapterKind> {
+    pub adapter: A,
     pub program: OsString,
     pub leading_args: Vec<OsString>,
     pub display: String,
@@ -215,8 +247,8 @@ pub struct WorkerSpec {
 }
 
 #[derive(Debug)]
-pub struct WorkerOutput {
-    pub adapter: AdapterKind,
+pub struct WorkerOutput<A = AdapterKind> {
+    pub adapter: A,
     pub events: WorkerEvents,
     pub stderr: String,
     pub stderr_truncated: bool,
@@ -303,29 +335,46 @@ fn select_worker_failure_kind(kinds: &[WorkerFailureKind]) -> Option<WorkerFailu
         .find(|candidate| kinds.contains(candidate))
 }
 
-pub fn detect_adapters(root: &Path, _follow_symlinks: bool) -> Result<Vec<AdapterKind>> {
+pub fn detect_adapters(root: &Path, _follow_symlinks: bool) -> Result<Vec<RepositoryAdapter>> {
     let inventory = build_repository_file_inventory(root)?;
     Ok(detect_adapters_from_paths(&inventory.paths))
 }
 
-pub(crate) fn detect_adapters_from_paths(paths: &[String]) -> Vec<AdapterKind> {
+pub(crate) fn detect_adapters_from_paths(paths: &[String]) -> Vec<RepositoryAdapter> {
     let mut detected = BTreeSet::new();
     for relative in paths {
         let name = relative.rsplit('/').next().unwrap_or(relative.as_str());
         match name {
             "Cargo.toml" => {
-                detected.insert(AdapterKind::Rust);
+                detected.insert(RepositoryAdapter::Scheduled(AdapterKind::Rust));
             }
             "go.mod" | "go.work" => {
-                detected.insert(AdapterKind::Go);
+                detected.insert(RepositoryAdapter::Scheduled(AdapterKind::Go));
             }
             "package.json" => {
-                detected.insert(AdapterKind::Web);
+                detected.insert(RepositoryAdapter::Scheduled(AdapterKind::Web));
+            }
+            _ if is_python_input(relative) => {
+                detected.insert(RepositoryAdapter::Python);
             }
             _ => {}
         }
     }
     detected.into_iter().collect()
+}
+
+fn is_python_input(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    (name.ends_with(".py")
+        || name.ends_with(".pyi")
+        || matches!(name, "pyproject.toml" | "setup.cfg")
+        || (name.starts_with("requirements") && name.ends_with(".txt")))
+        && !relative.split('/').any(|part| {
+            matches!(
+                part,
+                "dist" | "build" | ".venv" | "venv" | ".tox" | "__pycache__"
+            )
+        })
 }
 
 /// Set once by a packaged release executable before it locates any worker.
@@ -344,6 +393,74 @@ pub fn require_release_manifest() {
 /// Whether [`require_release_manifest`] has been called in this process.
 pub fn release_manifest_required() -> bool {
     RELEASE_MANIFEST_REQUIRED.load(Ordering::SeqCst)
+}
+
+const PYTHON_FLAGS: [&str; 3] = ["-I", "-B", "-S"];
+pub(crate) const PYTHON_SOURCE: &str =
+    include_str!("../../../workers/python/depgraph_python_worker.py");
+
+pub(crate) fn locate_python_worker() -> Result<WorkerSpec<RepositoryAdapter>> {
+    if !cfg!(unix) {
+        bail!("python worker requires POSIX");
+    }
+    let executable = canonical_current_executable()?;
+    let directory = executable
+        .parent()
+        .context("missing executable directory")?;
+    let mut leading_args = PYTHON_FLAGS.map(OsString::from).to_vec();
+    // 配布版は検証済みの実行ファイルに埋め込んだソースだけを使う。
+    // 開発版でも対象リポジトリからスクリプトを自動で読み込まない。
+    let script = if let Some(manifest) = release_manifest_path(directory) {
+        locate_verified_bundled_workers_for_executable(&manifest, Some(&executable))
+            .context("security policy violation: bundled release verification failed")?;
+        None
+    } else {
+        deny_missing_release_manifest(release_manifest_required(), directory)?;
+        std::env::var_os("DEPGRAPH_PYTHON_WORKER")
+    };
+    let artifact_path = if let Some(script) = script {
+        let path = PathBuf::from(script)
+            .canonicalize()
+            .context("DEPGRAPH_PYTHON_WORKER does not name a readable worker")?;
+        if !path.is_file() {
+            bail!("DEPGRAPH_PYTHON_WORKER does not name a regular file");
+        }
+        leading_args.push(path.as_os_str().to_owned());
+        path
+    } else {
+        leading_args.extend(["-c".into(), PYTHON_SOURCE.into()]);
+        executable
+    };
+    Ok(WorkerSpec {
+        adapter: RepositoryAdapter::Python,
+        program: "python3".into(),
+        leading_args,
+        display: "depgraph-python-worker".into(),
+        artifact_path,
+        runtime_requirement: None,
+        expected_version: None,
+        release_attested: false,
+        attested_rust_sysroot: None,
+    })
+}
+
+pub(crate) async fn preflight_python_worker(
+    root: &Path,
+    cancellation: &CancellationToken,
+) -> Result<WorkerSpec<RepositoryAdapter>> {
+    let spec = locate_python_worker()?;
+    validate_worker_root_confinement(&spec, root)?;
+    let version =
+        probe_toolchain_version_with_cancellation("python3", "--version", root, cancellation)
+            .await?;
+    if !version
+        .strip_prefix("Python ")
+        .and_then(parse_version_triplet)
+        .is_some_and(|(major, minor, _)| major == 3 && minor >= 11)
+    {
+        bail!("python worker requires Python 3.11 or later");
+    }
+    Ok(spec)
 }
 
 pub fn locate_worker(adapter: AdapterKind) -> Result<WorkerSpec> {
@@ -1186,7 +1303,7 @@ pub struct WebRuntimePreflight {
 /// sanitized PATH, a cleared environment, and a neutral working directory),
 /// so version-manager shims select the same Node.js the scan would get.
 pub fn preflight_web_runtime(root: &Path) -> Result<Option<WebRuntimePreflight>> {
-    if !detect_adapters(root, false)?.contains(&AdapterKind::Web) {
+    if !detect_adapters(root, false)?.contains(&RepositoryAdapter::Scheduled(AdapterKind::Web)) {
         return Ok(None);
     }
     let node = resolve_safe_executable("node", root).map_err(|_| {
@@ -1802,7 +1919,12 @@ pub async fn execute_worker(
     profiles: ProfileConfig,
 ) -> WorkerOutput {
     let adapter = spec.adapter;
-    match execute_worker_inner(&spec, &root, &scan_id, &config, &profiles).await {
+    let result = execute_worker_inner(&spec, &root, &scan_id, &config, &profiles).await;
+    worker_output(adapter, result)
+}
+
+fn worker_output<A>(adapter: A, result: Result<WorkerExecution>) -> WorkerOutput<A> {
+    match result {
         Ok(execution) => WorkerOutput {
             adapter,
             events: execution.events,
@@ -1827,6 +1949,56 @@ pub async fn execute_worker(
             }
         }
     }
+}
+
+pub(crate) async fn execute_python_worker(
+    spec: &WorkerSpec<RepositoryAdapter>,
+    root: &Path,
+    scan_id: &str,
+    config: &ScanConfig,
+    profiles: &ProfileConfig,
+    paths: &[String],
+    cancellation: &CancellationToken,
+) -> WorkerOutput<RepositoryAdapter> {
+    let result = async {
+        // 検出とキャッシュが参照した一覧から抽出し、実行時の再列挙を防ぐ。
+        let inventory = crate::repository_inventory::RepositoryFileInventory {
+            contract_version: crate::repository_inventory::REPOSITORY_INVENTORY_CONTRACT_VERSION
+                .into(),
+            paths: paths
+                .iter()
+                .filter(|path| is_python_input(path))
+                .cloned()
+                .collect(),
+        };
+        let mut file = tempfile::Builder::new()
+            .prefix("depgraph-python-inventory-")
+            .tempfile()?;
+        let mut writer = BufWriter::new(file.as_file_mut());
+        serde_json::to_writer(&mut writer, &inventory)?;
+        writer.flush()?;
+        drop(writer);
+        execute_worker_inner_with_request(
+            spec,
+            root,
+            scan_id,
+            config,
+            profiles,
+            WorkerRequestFiles {
+                delta_request: None,
+                inventory: Some(file.path()),
+                build_cache: None,
+                runtime_versions: None,
+            },
+            async {
+                cancellation.cancelled().await;
+                Ok(())
+            },
+        )
+        .await
+    }
+    .await;
+    worker_output(spec.adapter, result)
 }
 
 pub(crate) struct WorkerUnitInput {
@@ -1863,31 +2035,7 @@ pub(crate) async fn execute_worker_unit(spec: WorkerSpec, input: WorkerUnitInput
         },
     )
     .await;
-    match result {
-        Ok(execution) => WorkerOutput {
-            adapter,
-            events: execution.events,
-            stderr: execution.stderr,
-            stderr_truncated: execution.stderr_truncated,
-            error: execution.error,
-            failure_kind: execution.failure_kind,
-            security_violation: execution.security_violation,
-            peak_memory_bytes: execution.peak_memory_bytes,
-        },
-        Err(error) => {
-            let error = format!("{error:#}");
-            WorkerOutput {
-                adapter,
-                events: WorkerEvents::default(),
-                stderr: error.clone(),
-                stderr_truncated: false,
-                failure_kind: Some(WorkerFailureKind::Launch),
-                security_violation: is_security_error(&error),
-                error: Some(error),
-                peak_memory_bytes: None,
-            }
-        }
-    }
+    worker_output(adapter, result)
 }
 
 pub(crate) async fn execute_worker_delta_with_cancellation(
@@ -1966,7 +2114,7 @@ async fn execute_worker_inner(
 }
 
 async fn execute_worker_inner_with_cancellation<F>(
-    spec: &WorkerSpec,
+    spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
     root: &Path,
     scan_id: &str,
     config: &ScanConfig,
@@ -2002,7 +2150,7 @@ struct WorkerRequestFiles<'a> {
 }
 
 async fn execute_worker_inner_with_request<F>(
-    spec: &WorkerSpec,
+    spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
     root: &Path,
     scan_id: &str,
     config: &ScanConfig,
@@ -2013,6 +2161,7 @@ async fn execute_worker_inner_with_request<F>(
 where
     F: Future<Output = std::io::Result<()>>,
 {
+    let adapter = spec.adapter.into();
     let delta_request = input.delta_request;
     let program = resolve_worker_program(spec, root)?;
     tokio::pin!(cancellation);
@@ -2052,19 +2201,6 @@ where
     } else {
         None
     };
-    let repository_inventory_path = input
-        .inventory
-        .or_else(|| generated_inventory.as_ref().map(|file| file.path()))
-        .context("worker repository inventory is unavailable")?;
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let inventory_parent = repository_inventory_path
-        .parent()
-        .context("repository inventory file has no parent")?
-        .canonicalize()
-        .context("failed to canonicalize repository inventory directory")?;
-    if inventory_parent.starts_with(&canonical_root) {
-        bail!("security policy violation: repository inventory file is inside the scan root");
-    }
     let mut delta_request_file = None;
     if let Some(request) = delta_request {
         request.validate().context("invalid worker delta request")?;
@@ -2099,14 +2235,47 @@ where
         .arg(root)
         .arg("--scan-id")
         .arg(scan_id)
-        .arg("--inventory-file")
-        .arg(repository_inventory_path)
         .current_dir(&neutral_cwd.path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_clear();
+    let repository_inventory_path = input
+        .inventory
+        .or_else(|| generated_inventory.as_ref().map(|file| file.path()))
+        .context("worker repository inventory is unavailable")?;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let inventory_parent = repository_inventory_path
+        .parent()
+        .context("repository inventory file has no parent")?
+        .canonicalize()
+        .context("failed to canonicalize repository inventory directory")?;
+    if inventory_parent.starts_with(&canonical_root) {
+        bail!("security policy violation: repository inventory file is inside the scan root");
+    }
+    command
+        .arg("--inventory-file")
+        .arg(repository_inventory_path);
+    if adapter == RepositoryAdapter::Python {
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+    } else {
+        copy_safe_environment(&mut command, root)?;
+        command
+            .env("DEPGRAPH_SAFE_MODE", "1")
+            .env(
+                "DEPGRAPH_PROFILE_CONFIG",
+                serde_json::to_string(profiles)
+                    .context("serialize worker profile configuration")?,
+            )
+            .env("GOPROXY", "off")
+            .env("GOSUMDB", "off")
+            .env("GOTOOLCHAIN", "local")
+            .env("GOPACKAGESDRIVER", "off")
+            .env("GOFLAGS", "-mod=readonly")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS", "cargo:token");
+    }
     if let Some(file) = delta_request_file.as_ref() {
         command.arg("--delta-request").arg(file.path());
     }
@@ -2115,21 +2284,7 @@ where
         use std::os::unix::process::CommandExt as _;
         command.as_std_mut().process_group(0);
     }
-    copy_safe_environment(&mut command, root)?;
-    command
-        .env("DEPGRAPH_SAFE_MODE", "1")
-        .env(
-            "DEPGRAPH_PROFILE_CONFIG",
-            serde_json::to_string(profiles).context("serialize worker profile configuration")?,
-        )
-        .env("GOPROXY", "off")
-        .env("GOSUMDB", "off")
-        .env("GOTOOLCHAIN", "local")
-        .env("GOPACKAGESDRIVER", "off")
-        .env("GOFLAGS", "-mod=readonly")
-        .env("CARGO_NET_OFFLINE", "true")
-        .env("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS", "cargo:token");
-    if spec.adapter == AdapterKind::Go {
+    if adapter == AdapterKind::Go {
         // Go's soft runtime limit excludes some resident memory, and go list
         // children share the worker's hard process-tree RSS budget. Reserve
         // headroom so GC starts before the 250ms RSS watch reaches that budget.
@@ -2140,20 +2295,19 @@ where
             config.worker_timeout_seconds.to_string(),
         );
     }
-    if delta_request.is_none() && requests_compact_evidence(spec.adapter.name()) {
+    if delta_request.is_none() && requests_compact_evidence(adapter.name()) {
         command.env(COMPACT_EVIDENCE_REQUEST_ENV, COMPACT_EVIDENCE_ENCODING_V1);
     }
-    if spec.adapter == AdapterKind::Rust
-        && std::env::var("DEPGRAPH_SCAN_PROFILE").as_deref() == Ok("1")
+    if adapter == AdapterKind::Rust && std::env::var("DEPGRAPH_SCAN_PROFILE").as_deref() == Ok("1")
     {
         command.env("DEPGRAPH_SCAN_PROFILE", "1");
     }
-    if spec.adapter == AdapterKind::Go
+    if adapter == AdapterKind::Go
         && let Some(build_cache) = input.build_cache
     {
         command.env(GO_BUILD_CACHE_ENV, build_cache);
     }
-    if spec.adapter == AdapterKind::Rust && spec.release_attested {
+    if adapter == AdapterKind::Rust && spec.release_attested {
         let sysroot = spec.attested_rust_sysroot.as_ref().context(
             "security policy violation: verified Rust worker has no attested sysroot component",
         )?;
@@ -2161,7 +2315,7 @@ where
             .env(RUST_RELEASE_GATE_ENV, RUST_RELEASE_GATE_VERIFIED)
             .env(RUST_SYSROOT_ROOT_ENV, sysroot);
     }
-    if spec.adapter == AdapterKind::Web && spec.release_attested {
+    if adapter == AdapterKind::Web && spec.release_attested {
         command.env(
             TYPESCRIPT_RELEASE_GATE_ENV,
             TYPESCRIPT_RELEASE_GATE_VERIFIED,
@@ -2183,7 +2337,7 @@ where
         .context("worker stderr pipe is unavailable")?;
     let stdout_task = tokio::spawn(read_capped(stdout, config.max_protocol_bytes));
     let (progress_sender, progress_receiver) = tokio::sync::watch::channel(0_u64);
-    let observe_progress = input.inventory.is_some();
+    let observe_progress = input.inventory.is_some() && adapter != RepositoryAdapter::Python;
     let stderr_task = if observe_progress {
         tokio::spawn(crate::worker_progress::read_progress_stderr(
             stderr,
@@ -2298,7 +2452,7 @@ where
     let max_protocol_bytes = config.max_protocol_bytes;
     let expected_version = spec.expected_version.clone();
     let release_attested = spec.release_attested;
-    let adapter = spec.adapter;
+
     let (events, delta, parsed_error, parsed_failure_kind, parsed_security_violation) =
         run_protocol_validation(move || {
             if let Some(request) = delta_request.as_ref() {
@@ -2493,16 +2647,24 @@ pub(crate) fn sanitize_path_value(raw: &OsStr, root: &Path) -> Result<OsString> 
         .context("security policy violation: could not construct a safe PATH")
 }
 
-fn resolve_worker_program(spec: &WorkerSpec, root: &Path) -> Result<OsString> {
+fn resolve_worker_program(
+    spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
+    root: &Path,
+) -> Result<OsString> {
     validate_worker_root_confinement(spec, root)?;
-    if spec.adapter == AdapterKind::Web {
+    if spec.adapter.into() == RepositoryAdapter::Python {
+        resolve_safe_executable("python3", root).map(PathBuf::into_os_string)
+    } else if spec.adapter.into() == AdapterKind::Web {
         resolve_safe_executable("node", root).map(PathBuf::into_os_string)
     } else {
         Ok(spec.program.clone())
     }
 }
 
-pub(crate) fn validate_worker_root_confinement(spec: &WorkerSpec, root: &Path) -> Result<()> {
+pub(crate) fn validate_worker_root_confinement<A: Copy + Into<RepositoryAdapter>>(
+    spec: &WorkerSpec<A>,
+    root: &Path,
+) -> Result<()> {
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let artifact = spec.artifact_path.canonicalize().with_context(|| {
         format!(
@@ -2511,6 +2673,18 @@ pub(crate) fn validate_worker_root_confinement(spec: &WorkerSpec, root: &Path) -
         )
     })?;
     if spec.expected_version.is_none() && artifact.starts_with(&canonical_root) {
+        // 埋め込み版の artifact は起動済みの CLI 自身。外部スクリプトを読む
+        // 起動や python3 の PATH 検査にはこの例外を適用しない。
+        if spec.adapter.into() == RepositoryAdapter::Python
+            && spec.program == "python3"
+            && spec
+                .leading_args
+                .iter()
+                .eq(PYTHON_FLAGS.into_iter().chain(["-c", PYTHON_SOURCE]))
+            && artifact == canonical_current_executable()?
+        {
+            return Ok(());
+        }
         bail!(
             "security policy violation: development worker artifact {} is inside the scan root",
             artifact.display()
@@ -2778,7 +2952,12 @@ where
         use std::os::unix::process::CommandExt as _;
         command.as_std_mut().process_group(0);
     }
-    copy_safe_environment(&mut command, root)?;
+    if arguments.starts_with(&PYTHON_FLAGS.map(OsString::from)) {
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+    } else {
+        copy_safe_environment(&mut command, root)?;
+    }
+
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to start {}", Path::new(program).display()))?;
@@ -2890,7 +3069,7 @@ fn platform_neutral_working_directory() -> PathBuf {
 }
 
 pub(crate) async fn probe_worker_version_with_cancellation(
-    spec: &WorkerSpec,
+    spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
     root: &Path,
     cancellation: &CancellationToken,
 ) -> Result<String> {
@@ -2898,7 +3077,7 @@ pub(crate) async fn probe_worker_version_with_cancellation(
 }
 
 pub(crate) async fn probe_worker_version_with_cancellation_and_memo(
-    spec: &WorkerSpec,
+    spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
     root: &Path,
     cancellation: &CancellationToken,
     memo: Option<&ToolFingerprintMemo>,
@@ -2952,14 +3131,14 @@ pub(crate) async fn probe_toolchain_version_with_cancellation(
     root: &Path,
     cancellation: &CancellationToken,
 ) -> Result<String> {
+    let mut arguments = Vec::new();
+    if program == "python3" {
+        arguments.extend(PYTHON_FLAGS.map(OsString::from));
+    }
+    arguments.push(OsString::from(argument));
     let program = resolve_safe_executable(program, root)?;
-    let output = run_probe_with_cancellation(
-        program.as_os_str(),
-        &[OsString::from(argument)],
-        root,
-        cancellation,
-    )
-    .await?;
+    let output =
+        run_probe_with_cancellation(program.as_os_str(), &arguments, root, cancellation).await?;
     if !output.status.success() {
         bail!("{program:?} version probe failed");
     }

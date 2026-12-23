@@ -96,6 +96,39 @@ class WorkerTest(unittest.TestCase):
             "..*": ("resolved", "pkg/__init__.pyi"),
         })
 
+    def test_skipped_initializers_never_supply_attributes(self):
+        self.put("pkg/__init__.py", "def " + "x" * 1025 + "(): pass\nvalue = 1")
+        self.put("pkg/Consumer.py", "from . import value")
+        self.put("stub/__init__.pyi", "y" * 1025 + ": int\nother: int")
+        self.put("stub/user.py", "from . import other")
+        self.scan()
+        self.assertEqual([(d["path"], d["code"]) for d in self.diagnostics],
+                         [("pkg/__init__.py", "fact_limit"), ("stub/__init__.pyi", "fact_limit")])
+        self.assertEqual(self.targets(), {".value": ("unresolved", ".value"),
+                                          ".other": ("unresolved", ".other")})
+        self.assertEqual(self.coverage["files_skipped"], 2)
+
+    def test_package_attribute_limit_is_shared_and_file_atomic(self):
+        self.put("a/__init__.py", "".join(f"v{i}=1\n" for i in range(49_999)))
+        self.put("b/__init__.py", "one=1\ntwo=2")
+        self.put("b/use.py", "from . import one")
+        self.put("c/__init__.py", "last=1")
+        self.put("c/use.py", "from . import last")
+        self.scan()
+        self.assertEqual([(d["path"], d["code"]) for d in self.diagnostics],
+                         [("b/__init__.py", "fact_limit")])
+        self.assertEqual(self.targets(), {".one": ("unresolved", ".one"),
+                                          ".last": ("resolved", "c/__init__.py")})
+
+    def test_dot_stem_does_not_abort_scan_or_shadow_package(self):
+        self.put("..py")
+        self.put("pkg/..pyi")
+        self.put("main.py", "import os, pkg")
+        self.scan()
+        self.assertEqual(set(self.files), {"..py", "pkg/..pyi", "main.py"})
+        self.assertEqual(self.coverage["files_analyzed"], 3)
+        self.assertEqual(self.targets(), {"os": ("external", "os"), "pkg": ("unresolved", "pkg")})
+
     def test_initializer_import_does_not_define_its_own_target(self):
         self.put("pkg/__init__.py", "from . import missing")
         self.scan()
@@ -151,6 +184,15 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual((self.coverage["resolved"], self.coverage["unresolved"]), (2, 2))
         self.assertEqual([d["code"] for d in self.diagnostics], ["dynamic_import"] * 2)
 
+    def test_distribution_matching_preserves_leading_and_trailing_separators(self):
+        self.put("requirements.txt", "requests\nFoo.-_Bar")
+        self.put("main.py", "import _requests, requests_, foo__bar, foo_bar")
+        self.scan()
+        self.assertEqual(self.targets(), {
+            "_requests": ("unresolved", "_requests"), "requests_": ("unresolved", "requests_"),
+            "foo__bar": ("external", "foo-bar"), "foo_bar": ("external", "foo-bar"),
+        })
+
     def test_deep_expression_skips_only_the_affected_file(self):
         self.put("deep.py", "-" * 100000 + "1")
         self.put("ok.py", "import os")
@@ -185,7 +227,9 @@ class WorkerTest(unittest.TestCase):
         for path in ("setup.py", "sitecustomize.py", "json.py", "pkg/__init__.py"):
             self.put(path, 'open("executed", "w").close()')
         self.put("run.py", "import pkg")
-        for directory in (".git", ".venv", "venv", ".tox", "__pycache__", "node_modules"):
+        for directory in (".git", ".venv", "venv", ".tox", "__pycache__", "node_modules",
+                          ".cache", ".depgraph", ".hg", ".next", ".output", ".svn",
+                          ".turbo", ".astro", "target", "dist", "build"):
             self.put(directory + "/bad.py", "invalid syntax")
         outside = self.root.parent / "secret.py"
         outside.write_text("import should_never_appear")
@@ -200,6 +244,35 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.files["huge.py"]["reason"], "file_limit")
         self.assertEqual({d["properties"]["entry"] for d in self.diagnostics
                           if d["code"] == "symlink_rejected"}, {"escape", "escape.py"})
+
+    def test_generated_files_do_not_spend_inventory_budget(self):
+        self.put("target/debug/ignored.py")
+        self.put("ignored.py")
+        self.put("z/app.py")
+        listing = self.root.parent / "inventory.json"
+        paths = [f"target/debug/{i}.py" for i in range(50_001)]
+        paths.extend(["target/debug/ignored.py", "z/app.py"])
+        listing.write_text(json.dumps(dict(contract_version="depgraph-repository-file-inventory-v1",
+                                           paths=paths)))
+        output = self.invoke("--root", ".", "--scan-id", "test", "--inventory-file", listing)
+        events = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual([e["path"] for e in events if e["event"] == "file_completed"], ["z/app.py"])
+        self.assertEqual(events[-1]["coverage"]["reasons"], [])
+
+    def test_inventory_cannot_follow_links_or_escape(self):
+        self.put("main.py")
+        (self.root / "link").symlink_to(self.root.parent)
+        listing = self.root.parent / "inventory.json"
+        def write(paths):
+            listing.write_text(json.dumps(dict(contract_version="depgraph-repository-file-inventory-v1",
+                                               paths=paths)))
+        args = ("--root", ".", "--scan-id", "test", "--inventory-file", listing)
+        write(["link/secret.py", "main.py"])
+        events = [json.loads(line) for line in self.invoke(*args).splitlines()]
+        self.assertEqual(events[-1]["coverage"]["reasons"], ["symlink_rejected"])
+        self.assertEqual(events[-1]["coverage"]["files_analyzed"], 1)
+        write(["../secret.py"])
+        self.assertEqual(self.invoke(*args, code=2), b"")
 
     def test_determinism(self):
         self.put("日本.py", "import os\nimport os")

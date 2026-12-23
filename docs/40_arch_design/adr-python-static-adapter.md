@@ -2,11 +2,11 @@
 
 ## 決定と範囲
 
-第1段階では [独立ワーカー](../../workers/python/README.md) が Python のソースと依存宣言を読み、protocol v1.0 のフルスキャンを出力する。Python 3.11 以降の POSIX 環境を対象とする。コアへの登録と配布は次段階で扱う。
+`depgraph-core` は [Python ワーカー](../../workers/python/depgraph_python_worker.py) を実行ファイルに埋め込む。ワーカーは Python のソースと依存宣言を読み、protocol v1.0 のフルスキャンを出力する。POSIX 環境で Python 3.11 以降の 3 系を使う。
 
 ## 安全な走査
 
-信頼できる Python を `-I` で起動する。解析対象のモジュールを import せず、`setup.py` も他のソースと同じく UTF-8 の文字列として `ast.parse` に渡す。パッケージのインストール、設定に書かれたコマンドの実行、依存先 URL の取得は行わない。
+コアは解析対象の外から `python3` を解決し、ルート外の作業ディレクトリで `-I -B -S` を指定して起動する。環境変数を消去し、`PYTHONDONTWRITEBYTECODE=1` を設定する。`-I` はこの環境変数も無視するため、`-B` でバイトコードの書き込みを止める。`-S` は起動時の `site` の読み込みを防ぐ。解析対象のモジュールを import せず、`setup.py` も他のソースと同じく UTF-8 の文字列として `ast.parse` に渡す。パッケージのインストール、設定に書かれたコマンドの実行、依存先 URL の取得は行わない。
 
 解析とシリアライズには `ast`、`tomllib`、`configparser`、`pathlib`、`json`、`hashlib` を使う。ワーカー全体では、この6つに加えて標準の `sys` と `os` を使う。`sys` から引数、隔離状態、標準入出力、標準モジュール名の一覧を取得し、バイトコードの書き込みを無効にする。`os` はディレクトリの列挙とファイル記述子を使った入出力を担う。
 
@@ -14,21 +14,25 @@
 
 | 対象 | 上限と扱い |
 | --- | --- |
-| ディレクトリ | ルート直下から32階層。全体で50,000エントリ。列挙途中に上限を超えたディレクトリの内容は採用しない |
-| 除外名 | `.git`、`.venv`、`venv`、`.tox`、`__pycache__`、`node_modules` |
+| ディレクトリ | ルート直下から32階層。除外名はエントリ数に含めない |
+| コアと共通の除外名 | `.cache`、`.depgraph`、`.git`、`.hg`、`.next`、`.output`、`.svn`、`.turbo`、`.astro`、`node_modules`、`target` |
+| Python の検出と解析で追加する除外名 | `build`、`dist`、`.venv`、`venv`、`.tox`、`__pycache__` |
+| コアから渡す一覧 | JSON は64 MiB まで。対象ファイルとその親ディレクトリを重複なく数え、50,000エントリを超えると一覧を拒否する |
+| 一覧を指定しない単独実行 | 列挙は全体で50,000エントリまで。途中で上限を超えたディレクトリは `entry_limit` を記録し、その内容を採用しない |
 | 入力 | 1ファイル 1 MiB、読み込む内容の合計 64 MiB。UTF-8 の BOM は許容する |
 | 抽出結果 | 依存宣言、トップレベル定義、import の合計50,000件。名前や import 指定は1,024文字まで。上限を超えるファイルは解析を省略する |
+| パッケージ属性の索引 | 抽出結果とは別に、初期化ファイルごとに重複を除いた属性名を全体で50,000件、各1,024文字まで保持する。どちらの上限でも、解析を省略したファイルの属性は登録しない |
 
-これらの上限はプロセス全体のメモリや時間を保証しない。次段階の起動側でも実行時間と出力量を制限する。
+コアは他のワーカーと同じプロセス監視を使う。`[scan]` の `worker_timeout_seconds` と `max_worker_memory_bytes` で実行を制限し、標準出力は `max_protocol_bytes`、各行は `max_protocol_line_bytes`、標準エラーの保持量は `max_stderr_bytes` で制限する。
 
 ## グラフと精度
 
 - ルート、マニフェストのあるディレクトリ、`__init__.py` または `__init__.pyi` のあるディレクトリを `package_instance` とする。`contains` で親パッケージ、子パッケージ、ファイル、シンボルを結ぶ。構造上の所属にはファイル先頭の位置を使う。
 - `pyproject.toml` の `project` と `tool.poetry`、`setup.cfg` の `metadata.name` と `options.install_requires`、`requirements*.txt` の依存名を読む。依存宣言はパッケージから `external_system` への `depends_on` とする。証拠の範囲はマニフェスト全体で、同じ名前の宣言も出現順で区別する。バージョンや環境マーカーは評価せず、別ファイルを参照する `-r` などは診断して除外する。
 - `.py` と `.pyi` のトップレベルの関数、非同期関数、クラスは `symbol` の `symbol_kind` を `function` または `class` とする。位置は AST の定義本体に従い、行と UTF-8 バイト列の列番号は1始まり、終端は範囲外とする。`test_*`、`*_test` のファイル名（拡張子を除く）と `tests/` 配下には `file.properties.test=true` を付ける。
-- モジュール索引はルート相対パスから先頭の `src/`、拡張子、末尾の `__init__` を取り除いて作る。同名なら相対パスのソート順で最初のファイルを採用する。相対 import は現在のパッケージを基準にする。`from a import b` は `a.b` を優先し、見つからなければ `a` に結ぶ。
+- モジュール索引はルート相対パスから先頭の `src/`、拡張子、末尾の `__init__` を取り除いて作る。`..py` のように識別子にならない要素を含むファイルは解析するが、索引には登録しない。同名なら相対パスのソート順で最初のファイルを採用する。相対 import は現在のパッケージを基準にする。`from a import b` は `a.b` を優先し、見つからなければ `a` に結ぶ。
 - `from . import b` では子モジュールを優先する。子がなく、`__init__.py` または `__init__.pyi` の直下に名前 `b` の単純代入、型注釈、関数・クラス定義、明示的な import があれば、その初期化ファイルに結ぶ。初期化ファイル自身の同名の `from . import b` は属性の存在を示す根拠から除く。どちらも確認できない場合は未解決とする。条件分岐内の定義や動的な属性生成は追跡しない。
-- ローカルに一致すれば `resolved` とする。絶対 import の先頭名が標準モジュール名、または最寄りのマニフェスト群の依存名と一致すれば `external` とする。配布名は小文字化し、連続するピリオド、ハイフン、下線をハイフン1個にまとめる。配布名と import 名が異なる場合の対応表や、実行時の検索パス変更は扱わない。
+- ローカルに一致すれば `resolved` とする。絶対 import の先頭名が標準モジュール名、または最寄りのマニフェスト群の依存名と一致すれば `external` とする。配布名と import 名を照合するときは小文字化し、連続するピリオド、ハイフン、下線をハイフン1個にまとめる。両端の区切りは残すため、`_requests` と `requests_` は `requests` に一致しない。配布名と import 名が異なる場合の対応表や、実行時の検索パス変更は扱わない。
 - `importlib.import_module` と `__import__` の直接呼び出しで文字列リテラルを解決する。前者はリテラルのパッケージを伴う相対指定にも対応する。非リテラルなど対象を確定できない呼び出しには `dynamic_import` 診断を付ける。別名の追跡や変数の評価は行わない。
 
 依存の精度は静的な推定を表す `heuristic`、所属関係は `exact`、いずれも `phase=source` とする。分岐条件を評価せず全出現を拾う。各 import には `dependency_site` と同じ証拠を持つ `imports` 辺が1本ある。外部の端点は `external_system`、未解決の端点は `unknown_target` とし、未解決サイトには理由を付ける。
@@ -42,8 +46,21 @@
 
 `scan_started`、`profile_declared` の後にノード、サイト、辺、診断と `file_completed` を出す。証拠はサイトと辺に埋め込む。構文エラーはファイル単位で診断し、`files_skipped` と `unsupported_syntax` に加算して続行する。`profile_completed` と `scan_completed` に同じ集計を載せる。診断がなければ `syntax-complete` とし、未解決数は別に集計する。意味解析の完全性は宣言しない。
 
-## 次段階のコア統合契約
+## コアへの統合
 
-単体テスト（`python3 -I -m unittest discover -s workers/python/tests -v`）と実出力の検証（`cargo run -p depgraph-protocol --example validate_ndjson -- --safe`）は、次段階の `depgraph-core` 統合（Part 2）で CI に組み込む。
+`worker::detect_adapters` はリポジトリのファイル一覧を調べる。`.py`、`.pyi`、`pyproject.toml`、`setup.cfg`、`requirements*.txt` のいずれかが上記の除外ディレクトリの外にあれば `worker::repository::AdapterKind::Python` を選ぶ。該当しないスキャンでは Python のバージョン確認も解析も行わない。
 
-次段階で `AdapterKind::Python` から信頼済みのインタープリタを `-IB`、`PYTHONDONTWRITEBYTECODE=1` で起動し、`--root` と `--scan-id` を渡す。コアでは終了コード、要求した ID、`adapter=python` を確認し、標準出力を `validate_safe_ndjson` に渡す。途中終了や検証失敗を成功として保存しない。部分結果では診断とカバレッジを保持し、テスト選択にはファイルの `test` 属性と `imports` の逆方向の到達関係を利用する。
+分割計画が扱う `worker::AdapterKind` は Rust、Go、Web の3種類を維持する。Python は他言語の処理後に `python:repository` の1単位で起動し、`--root`、`--scan-id`、`--inventory-file` を渡す。コアは検出に使った一覧から Python の入力だけを抽出し、`depgraph-repository-file-inventory-v1` 形式で渡す。ワーカーは一覧にないファイルを探索しない。絶対パス、空のパス要素、`.`、`..`、バックスラッシュ、NUL を含むパスは拒否する。
+
+スナップショット全体のキャッシュキーは、上記の Python 入力を含むファイルの内容、ワーカーのソースのハッシュとバージョン応答、`python3` の実行ファイルのハッシュとバージョンを反映する。解析前後で照合し、実行環境を確認できなければキャッシュを使わない。Go や Web のワーカーが `analysis-source-batch-v1` に対応している場合は従来どおり解析単位ごとに再利用を判定する。Python の解析単位の分割、差分実行、チェックポイント再利用には対応しない。
+
+既定では埋め込んだソースを `-c` で渡す。この起動方法に限り、起動済みの実行ファイルがスキャンルート内にあっても許可する。`python3` は引き続きルート外から選ぶ。開発時は `DEPGRAPH_PYTHON_WORKER` でルート外のスクリプトを指定できる。配布マニフェストがある場合は既存の検証を通し、上書きを使わない。コアはプロセスの終了状態と、イベントのスキャン ID、アダプタ名、ルート、安全モードを検査する。異常終了やプロトコル違反のある試行を成功として昇格させない。構文エラーはワーカーが診断とカバレッジに記録し、通常スキャンでは他のファイルのグラフを保存する。
+
+通常の混在スキャンで Python の実行環境や指定ワーカーが見つからない場合は、`python-worker-unavailable` の警告を残して他言語の解析を続ける。他言語の解析が成功して Python ワーカーだけが異常終了した場合は、Python の出力を破棄し、`python-worker-failed` の警告と他言語の結果を保存する。どちらの場合もスナップショット全体をキャッシュに保存しない。Python だけのスキャンと厳格モードでは起動失敗や異常終了を `worker-failure` として扱う。安全ポリシー違反は警告に降格しない。
+
+`doctor` は `toolchains` の `python3` にインタープリタのバージョン、`python-worker` にワーカーのプロトコル確認結果を載せる。確認に失敗した項目は `unavailable` になる。`AgentDoctor` の `workers` は最大3件のため既存の3言語を維持する。
+
+## 検証
+
+- `python3 -I -m unittest discover -s workers/python/tests -v` でワーカー単体の抽出結果、生成物の除外、一覧のパス検証を確認する。
+- `cargo test -p depgraph-core --test python_adapter_e2e` で、検出、SQLite への保存、`impact` と `why` の依存経路、プロジェクトコードの非実行、環境診断、起動時の安全境界、混在時の部分的な失敗、キャッシュの再利用と無効化を確認する。
