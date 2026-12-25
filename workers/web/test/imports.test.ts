@@ -2084,6 +2084,10 @@ snapshots:
   const other = await select(`${beforeApplication}${peer2}`);
   assert.deepEqual(other.locators, ["pnpm:lib@1.0.0(peer@2.0.0)"]);
 
+  // The lockfile of a single project had no importers before version 9.
+  const withoutImporters = peer1.replace(/importers:\n\n {2}\.:\n(?: {4,}.*\n)+/u, "dependencies:\n  lib:\n    specifier: ^1.0.0\n    version: 1.0.0\n");
+  assert.deepEqual((await select(`---\n${withoutImporters}`)).instances, single.instances);
+
   // An environment document alone locks nothing for the application.
   // pnpm ends that document with a marker even when nothing follows.
   for (const lock of [beforeApplication, `---\n${environment}`]) {

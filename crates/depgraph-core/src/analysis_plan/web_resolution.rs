@@ -438,12 +438,12 @@ fn is_pnpm_environment_document(lines: &[&str]) -> bool {
 /// Checks the lines of one importer: its own key, then everything below it.
 /// Only the keys directly below an importer are sections: a package can have the
 /// name of one. An inline mapping that is not empty can hold any section.
-fn has_no_application_section(importer: &[&str]) -> bool {
-    let [importer, below @ ..] = importer else {
+fn has_no_application_section(importer_lines: &[&str]) -> bool {
+    let [key_line, below @ ..] = importer_lines else {
         return true;
     };
-    let importer = importer.trim_end();
-    let key = importer.strip_suffix("{}").unwrap_or(importer).trim_end();
+    let key_line = key_line.trim_end();
+    let key = key_line.strip_suffix("{}").unwrap_or(key_line).trim_end();
     let section_indent = below.first().map(|line| indent_of(line));
     key.ends_with(':')
         && !key.contains('{')

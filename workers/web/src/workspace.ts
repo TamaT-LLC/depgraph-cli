@@ -1149,7 +1149,7 @@ function pnpmImporterBlocks(lines: readonly string[]): readonly (readonly string
  */
 function hasNoApplicationSection([importer = "", ...below]: readonly string[]): boolean {
   const sectionIndent = indentOf(below[0] ?? "");
-  return /^[^{]*:\s*(?:\{\})?\s*$/u.test(importer) && !below.some((line) => indentOf(line) === sectionIndent
+  return /^[^{]*:(?:\s*\{\})?\s*$/u.test(importer) && !below.some((line) => indentOf(line) === sectionIndent
     && /^\s+(?:\{|(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:)/u.test(line));
 }
 

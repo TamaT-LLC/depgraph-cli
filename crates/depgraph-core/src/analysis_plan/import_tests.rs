@@ -384,6 +384,10 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             ),
             [Unknown, External],
         ),
+        (
+            APPLICATION.replace("importers:\n\n  .:\n    dependencies:", "dependencies:"),
+            [Unknown, External],
+        ),
         // Every importer has an indentation of its own for its sections.
         (
             APPLICATION.replace(
