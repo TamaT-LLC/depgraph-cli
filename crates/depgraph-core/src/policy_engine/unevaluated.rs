@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    AdmittedEdge, PolicyEvaluationWork, SnapshotPolicyIndex, active_edge_bounded,
+    AdmittedEdge, PolicyEvaluationWork, SnapshotPolicyIndex, active_edge_bounded, evidence_kind,
     is_policy_evaluation_cancelled, is_policy_evaluation_resource_exhausted, node_package,
     policy_entity, policy_evidence_span, profile_matches_bounded, selector_matches_node_bounded,
     string_property,
@@ -29,19 +29,21 @@ use crate::policy::{
 };
 
 /// Site evidence property written by `withUnlocatedPackages` in the Web worker.
-const UNLOCATED_PACKAGES_PROPERTY: &str = "unlocated_packages";
+pub(super) const UNLOCATED_PACKAGES_PROPERTY: &str = "unlocated_packages";
 
-/// Text that the entries may copy from the snapshot in total: many rules can
-/// select one reference, and each entry repeats its paths. This leaves most of
+/// Total for the specifiers, reasons, locators, and paths of the entries: many
+/// rules can select one reference, and each entry repeats its paths. The entry
+/// limit alone bounds the IDs and evidence positions. This leaves most of
 /// `DEFAULT_SERVICE_MAX_OUTPUT_BYTES` to the violations and the JSON around the
 /// text, because `policy` drops the whole list when its output is too large.
 pub(super) const MAX_UNEVALUATED_REFERENCE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Deserialize)]
-struct UnlocatedPackage {
-    package_id: String,
-    missing_paths: Vec<String>,
-    /// The worker recorded only the leading paths.
+struct UnlocatedPackage<'a> {
+    package_id: &'a str,
+    #[serde(borrow)]
+    missing_paths: Vec<&'a str>,
+    /// Some paths are too long to record or lie outside the package.
     #[serde(default)]
     missing_paths_incomplete: bool,
 }
@@ -50,8 +52,8 @@ struct UnlocatedReference<'a> {
     site: &'a SiteRecord,
     source: &'a NodeRecord,
     evidence: &'a EvidenceRecord,
-    packages: Vec<(&'a NodeRecord, Vec<String>)>,
-    /// The worker cut the paths or an edge was unusable, so a rule that selects
+    packages: Vec<(&'a NodeRecord, Vec<&'a str>)>,
+    /// The worker left out paths or an edge was unusable, so a rule that selects
     /// the source may lack an entry or a path.
     incomplete: bool,
     /// Rule conditions can test the phase and environment, which only edges have.
@@ -63,11 +65,11 @@ impl<'a> UnlocatedReference<'a> {
     fn new(
         site: &'a SiteRecord,
         evidence: &'a EvidenceRecord,
-        property: &Value,
+        property: &'a Value,
         index: &SnapshotPolicyIndex<'a>,
     ) -> Option<Self> {
         let node = |id: &str| index.nodes.get(id).copied();
-        let packages = Vec::<UnlocatedPackage>::deserialize(property).ok()?;
+        let packages = Vec::<UnlocatedPackage<'a>>::deserialize(property).ok()?;
         Some(Self {
             site,
             source: node(&site.source)?,
@@ -77,7 +79,7 @@ impl<'a> UnlocatedReference<'a> {
                 .any(|package| package.missing_paths_incomplete),
             packages: packages
                 .into_iter()
-                .map(|package| Some((node(&package.package_id)?, package.missing_paths)))
+                .map(|package| Some((node(package.package_id)?, package.missing_paths)))
                 .collect::<Option<_>>()?,
             edges: Vec::new(),
         })
@@ -89,7 +91,7 @@ struct UnevaluatedCandidate<'a> {
     rule: &'a PolicyRule,
     reference: &'a UnlocatedReference<'a>,
     package: &'a NodeRecord,
-    missing_paths: &'a [String],
+    missing_paths: &'a [&'a str],
 }
 
 impl UnevaluatedCandidate<'_> {
@@ -107,8 +109,9 @@ impl UnevaluatedCandidate<'_> {
         let texts = [&site.specifier, &site.reason].into_iter().flatten();
         texts
             .chain([&source.locator, &self.package.locator])
-            .chain(self.missing_paths)
-            .map(String::len)
+            .map(String::as_str)
+            .chain(self.missing_paths.iter().copied())
+            .map(str::len)
             .sum()
     }
 
@@ -127,9 +130,13 @@ impl UnevaluatedCandidate<'_> {
             specifier: site.specifier.clone().unwrap_or_default(),
             reason: site.reason.clone().unwrap_or_default(),
             target_package: policy_entity(self.package, PolicySelectorKind::Package),
-            missing_paths: self.missing_paths.to_vec(),
+            missing_paths: self
+                .missing_paths
+                .iter()
+                .map(|&path| path.to_owned())
+                .collect(),
             profile_id: site.profile_id.clone(),
-            evidence: vec![policy_evidence_span(evidence)?],
+            evidence: vec![policy_evidence_span(evidence, evidence_kind(evidence)?)?],
         })
     }
 }
@@ -190,21 +197,19 @@ pub(super) fn list_unevaluated_references_bounded(
     for rule in &rules {
         let added =
             add_candidates_bounded(rule, &references, &mut candidates, &mut work, is_cancelled);
-        let rule_incomplete = unless_exhausted(added)?;
-        let exhausted = rule_incomplete.is_none();
-        let full = candidates.len() > MAX_UNEVALUATED_POLICY_REFERENCES;
-        if full {
-            candidates
-                .select_nth_unstable_by(MAX_UNEVALUATED_POLICY_REFERENCES, compare_candidates);
-            candidates.truncate(MAX_UNEVALUATED_POLICY_REFERENCES);
-        }
-        incomplete |= rule_incomplete.unwrap_or(true) || full;
-        if exhausted || full {
+        let Some(rule_incomplete) = unless_exhausted(added)? else {
+            incomplete = true;
+            break;
+        };
+        incomplete |= rule_incomplete;
+        if candidates.len() > MAX_UNEVALUATED_POLICY_REFERENCES {
+            incomplete = true;
             break;
         }
     }
     candidates.sort_unstable_by(compare_candidates);
     candidates.dedup_by(|left, right| compare_candidates(left, right).is_eq());
+    candidates.truncate(MAX_UNEVALUATED_POLICY_REFERENCES);
     let mut unevaluated = Vec::with_capacity(candidates.len());
     let mut remaining_bytes = MAX_UNEVALUATED_REFERENCE_TEXT_BYTES;
     for candidate in &candidates {
@@ -257,6 +262,11 @@ fn unlocated_references_bounded<'a>(
             continue;
         };
         if let Some(reference) = UnlocatedReference::new(site, evidence, property, index) {
+            let packages = reference.packages.iter();
+            work.steps(
+                packages.map(|(_, paths)| 1 + paths.len()).sum(),
+                is_cancelled,
+            )?;
             positions.insert(site.id.as_str(), references.len());
             references.push(reference);
         } else {
@@ -375,13 +385,13 @@ impl<'a> MissingPathMatcher<'a> {
     fn matches_any_bounded(
         &mut self,
         package: &'a NodeRecord,
-        missing_paths: &'a [String],
+        missing_paths: &'a [&'a str],
         work: &mut PolicyEvaluationWork,
         is_cancelled: &mut impl FnMut() -> bool,
     ) -> Result<bool> {
-        for path in missing_paths {
+        for &path in missing_paths {
             work.step(is_cancelled)?;
-            let key = (package.id.as_str(), path.as_str());
+            let key = (package.id.as_str(), path);
             let matches = match self.matches.get(&key) {
                 Some(&matches) => matches,
                 None => {

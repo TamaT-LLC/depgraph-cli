@@ -52,8 +52,10 @@ const MODULE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
 /** A workspace package that a reference names without an edge to any file of it. */
 export interface UnlocatedPackage {
   readonly package: PackageRecord;
-  /** Repository-relative paths that were looked for: no scanned file, or a file outside the package. */
+  /** Repository-relative paths in the package that were looked for and are not scanned files. */
   readonly missingPaths: readonly string[];
+  /** The search also led outside the package, where a file gets no edge, built or not. */
+  readonly missingPathsIncomplete: boolean;
 }
 
 export interface Resolution {
@@ -2483,12 +2485,15 @@ export class ModuleResolver {
     conditionNames: string[];
     reason: string | null;
     missingPaths: readonly string[];
+    missingPathsIncomplete: boolean;
   }> {
     const subpath = subpathOf(specifier, record.name);
     const missingPaths: string[] = [];
+    let missingPathsIncomplete = false;
     const findFiles = (target: string): string[] => {
       const found = this.#packageFiles(record, target, typeOnly);
       missingPaths.push(...found.missingPaths);
+      missingPathsIncomplete ||= found.missingPathsIncomplete;
       return found.files;
     };
     const selection = await packageEntrySelection(
@@ -2504,8 +2509,7 @@ export class ModuleResolver {
     for (const target of selection.targets) {
       for (const file of findFiles(target.value)) {
         if (!isWithinRoot(record.absolutePath, file)) {
-          // The file exists, but it gets no edge from here.
-          missingPaths.push(normalizeRelative(path.relative(this.#root, file)));
+          missingPathsIncomplete = true;
           continue;
         }
         const conditions = conditionsByFile.get(file) ?? [];
@@ -2523,6 +2527,7 @@ export class ModuleResolver {
           ? "package_export_target_partially_unavailable"
           : selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found",
         missingPaths,
+        missingPathsIncomplete,
       };
     }
     const conditionNames = [...new Set(resolvedDeclarations.flatMap((target) => target.conditions))].sort(compareUtf8);
@@ -2536,6 +2541,7 @@ export class ModuleResolver {
         ? selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found"
         : resolvedDeclarations.length < selection.targets.length ? "package_export_target_partially_unavailable" : null),
       missingPaths,
+      missingPathsIncomplete,
     };
   }
 
@@ -2545,7 +2551,7 @@ export class ModuleResolver {
       if (target.kind === "external_package") return [];
       return [target.kind === "file" ? owningPackage(this.#workspace, target.absolutePath) : target.package];
     });
-    return [...unlocatedPackages, ...located.map((record) => ({ package: record, missingPaths: [] }))];
+    return [...unlocatedPackages, ...located.map((record) => ({ package: record, missingPaths: [], missingPathsIncomplete: false }))];
   }
 
   /** The base and, transitively, what the manifests of directories name, as `#resolveFileBase` follows them. */
@@ -2568,16 +2574,18 @@ export class ModuleResolver {
     record: PackageRecord,
     target: string,
     typeOnly: boolean,
-  ): { files: string[]; missingPaths: string[] } {
+  ): { files: string[]; missingPaths: string[]; missingPathsIncomplete: boolean } {
     const files = this.#resolveFileBase(path.resolve(record.absolutePath, target), new Set(), 0, !typeOnly, typeOnly);
-    if (files.length > 0) return { files, missingPaths: [] };
+    if (files.length > 0) return { files, missingPaths: [], missingPathsIncomplete: false };
     const outputBase = path.resolve(record.absolutePath, typeOnly ? target : target.replace(/[?#].*$/u, ""));
+    const bases = this.#lookupBases(outputBase);
     return {
       files,
-      missingPaths: this.#lookupBases(outputBase)
+      missingPathsIncomplete: bases.some((base) => !isWithinRoot(record.absolutePath, base)),
+      missingPaths: bases
         .flatMap((base) => outputPaths(base))
         // A type-only lookup skips some files that exist, such as .astro.
-        .filter((output) => isWithinRoot(this.#root, output) && !this.#fileSet.has(output))
+        .filter((output) => isWithinRoot(record.absolutePath, output) && !this.#fileSet.has(output))
         .map((output) => normalizeRelative(path.relative(this.#root, output))),
     };
   }
@@ -2593,7 +2601,7 @@ export class ModuleResolver {
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
     const unlocated = mergeUnlocatedPackages(resolved.flatMap((entry, index) => (
-      entry.targets.length > 0 ? [] : [{ package: workspaceMatches[index]!, missingPaths: entry.missingPaths }]
+      entry.targets.length > 0 ? [] : [{ ...entry, package: workspaceMatches[index]! }]
     )));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
@@ -3009,14 +3017,14 @@ export class ModuleResolver {
       || "package_import_target_not_found"
     );
     const resolveOwnFile = (target: string): Resolution => {
-      const { files, missingPaths } = this.#packageFiles(owner, target, effectiveTypes);
+      const { files, ...missing } = this.#packageFiles(owner, target, effectiveTypes);
       return files.length === 0
         ? {
           status: "unresolved",
           precision: "heuristic",
           targets: [],
           reason: "package_import_target_not_found",
-          unlocatedPackages: [{ package: owner, missingPaths }],
+          unlocatedPackages: [{ package: owner, ...missing }],
         }
         : {
           status: "resolved",
@@ -3333,6 +3341,7 @@ function mergeUnlocatedPackages(entries: readonly UnlocatedPackage[]): Pick<Reso
       .map(([record, group]) => ({
         package: record,
         missingPaths: [...new Set(group.flatMap((entry) => entry.missingPaths))].sort(compareUtf8),
+        missingPathsIncomplete: group.some((entry) => entry.missingPathsIncomplete),
       })),
   };
 }

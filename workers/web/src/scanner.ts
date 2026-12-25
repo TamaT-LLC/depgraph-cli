@@ -150,7 +150,7 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
 type UnlocatedPackageItem = {
   package_id: string;
   missing_paths: string[];
-  /** Only the leading paths are recorded. */
+  /** Paths that are too long to record or lie outside the package are left out. */
   missing_paths_incomplete?: true;
 };
 
@@ -1282,10 +1282,11 @@ class GraphBuilder {
     };
     const unlocated = unlocatedPackages.map((entry): UnlocatedPackageItem => {
       const missingPaths = entry.missingPaths.filter(takeFromLimit);
+      const incomplete = entry.missingPathsIncomplete || missingPaths.length < entry.missingPaths.length;
       return {
         package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
         missing_paths: missingPaths,
-        ...(missingPaths.length < entry.missingPaths.length ? { missing_paths_incomplete: true } : {}),
+        ...(incomplete ? { missing_paths_incomplete: true } : {}),
       };
     });
     return { ...evidence, properties: { ...evidence.properties, unlocated_packages: unlocated } };

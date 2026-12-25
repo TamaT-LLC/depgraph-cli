@@ -25,7 +25,9 @@ use crate::{
 
 mod unevaluated;
 
-use unevaluated::{FileBoundaryRule, list_unevaluated_references_bounded};
+use unevaluated::{
+    FileBoundaryRule, UNLOCATED_PACKAGES_PROPERTY, list_unevaluated_references_bounded,
+};
 
 /// What an evaluation computes. A configuration alone asks for violations only.
 #[derive(Clone, Copy)]
@@ -886,14 +888,28 @@ fn validate_snapshot_values_bounded(
     }
     for evidence in &snapshot.evidence {
         work.step(is_cancelled)?;
-        validate_json_value_bounded_with_buf(
-            &evidence.properties,
-            description,
-            MAX_SNAPSHOT_JSON_DEPTH,
-            &mut pending,
-            work,
-            is_cancelled,
-        )?;
+        // The list of unevaluated references pays for its property, so that long
+        // paths do not use up the budget of the rules.
+        let properties = evidence.properties.as_object();
+        let own_values = properties
+            .filter(|properties| properties.contains_key(UNLOCATED_PACKAGES_PROPERTY))
+            .map(|properties| {
+                let entries = properties.iter();
+                entries
+                    .filter(|(key, _)| *key != UNLOCATED_PACKAGES_PROPERTY)
+                    .map(|(_, value)| value)
+                    .collect()
+            });
+        for value in own_values.unwrap_or_else(|| vec![&evidence.properties]) {
+            validate_json_value_bounded_with_buf(
+                value,
+                description,
+                MAX_SNAPSHOT_JSON_DEPTH,
+                &mut pending,
+                work,
+                is_cancelled,
+            )?;
+        }
     }
     for diagnostic in &snapshot.diagnostics {
         work.step(is_cancelled)?;
@@ -1962,10 +1978,7 @@ fn node_policy_evidence_bounded(
             record.kind.len().saturating_add(record.path.len()),
             is_cancelled,
         )?;
-        let span = policy_evidence_span(record)?;
-        if requirement.kinds.contains(&span.kind) {
-            spans.push(span);
-        }
+        spans.extend(required_evidence_span(record, requirement)?);
     }
     if requirement.kinds.contains(&EvidenceKind::Source)
         && let Some(path) = string_property(&node.properties, &["source_path", "path"])
@@ -7287,14 +7300,30 @@ fn select_evidence_from_index_bounded(
     select_evidence_from_slice_bounded(requirement, records, work, is_cancelled)
 }
 
-fn policy_evidence_span(record: &EvidenceRecord) -> Result<PolicyEvidenceSpan> {
+fn evidence_kind(record: &EvidenceRecord) -> Result<EvidenceKind> {
+    serde_json::from_value(Value::String(record.kind.clone())).with_context(|| {
+        format!(
+            "{} {:?} evidence has unknown kind {:?}",
+            record.owner_type, record.owner_id, record.kind
+        )
+    })
+}
+
+/// `None` for a kind that the rule does not require.
+fn required_evidence_span(
+    record: &EvidenceRecord,
+    requirement: &PolicyEvidenceRequirement,
+) -> Result<Option<PolicyEvidenceSpan>> {
+    let kind = evidence_kind(record)?;
+    let is_required = requirement.kinds.contains(&kind);
+    is_required
+        .then(|| policy_evidence_span(record, kind))
+        .transpose()
+}
+
+fn policy_evidence_span(record: &EvidenceRecord, kind: EvidenceKind) -> Result<PolicyEvidenceSpan> {
     Ok(PolicyEvidenceSpan {
-        kind: serde_json::from_value(Value::String(record.kind.clone())).with_context(|| {
-            format!(
-                "{} {:?} evidence has unknown kind {:?}",
-                record.owner_type, record.owner_id, record.kind
-            )
-        })?,
+        kind,
         path: record.path.clone(),
         start_line: u32::try_from(record.start_line)?,
         start_column: u32::try_from(record.start_column)?,
@@ -7348,10 +7377,7 @@ fn select_evidence_from_slice_bounded(
             record.kind.len().saturating_add(record.path.len()),
             is_cancelled,
         )?;
-        let span = policy_evidence_span(record)?;
-        if requirement.kinds.contains(&span.kind) {
-            spans.push(span);
-        }
+        spans.extend(required_evidence_span(record, requirement)?);
     }
     canonicalize_evidence_bounded(&mut spans, work, is_cancelled)?;
     Ok(spans)
@@ -7374,10 +7400,7 @@ fn node_policy_evidence(
         if requirement.primary_only && record.ordinal != 0 {
             continue;
         }
-        let span = policy_evidence_span(record)?;
-        if requirement.kinds.contains(&span.kind) {
-            spans.push(span);
-        }
+        spans.extend(required_evidence_span(record, requirement)?);
     }
     if requirement.kinds.contains(&EvidenceKind::Source)
         && let Some(path) = string_property(&node.properties, &["source_path", "path"])
@@ -8217,6 +8240,17 @@ mod tests {
         last.rule_id = "later-rule".to_owned();
         bounded.unevaluated_references.push(last);
         assert!(bounded.validate().is_err());
+
+        // The rules do not pay for the paths, however many there are.
+        let work_of_rules = |graph: &GraphSnapshot| {
+            let mut work = PolicyEvaluationWork::new(usize::MAX);
+            evaluate_policy_with_work("snapshot", graph, &config, &mut work, &mut || false)
+                .map(|_| work.used)
+        };
+        let mut many_paths = graph.clone();
+        many_paths.evidence[1].properties["unlocated_packages"][0]["missing_paths"] =
+            json!(vec!["packages/lib/dist/index.js"; 1_000]);
+        assert_eq!(work_of_rules(&many_paths)?, work_of_rules(&graph)?);
 
         // The list has a work budget of its own, as large as that of the rules.
         let mut work = PolicyEvaluationWork::new(usize::MAX);

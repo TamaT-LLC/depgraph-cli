@@ -2284,14 +2284,12 @@ test("references to a workspace package without a located file name the package 
     "#a0": undefined,
     "#a39": [lib],
     // A main entry outside its package gets no edge, built or not.
-    "@demo/outside": [{ package_id: packageNode("@demo/outside").id, missing_paths: ["output/built.js"] }],
-    "@demo/unbuilt-outside": [target(
-      "@demo/unbuilt-outside",
-      "output/gone.js",
-      "packages/unbuilt-outside/index.js",
-      "packages/unbuilt-outside/index/index.js",
-    )],
-    "@demo/root": [target("@demo/root", "packages/root.js", "packages/root/index.js", "packages/root/index/index.js")],
+    "@demo/outside": [{ ...target("@demo/outside"), missing_paths_incomplete: true }],
+    "@demo/unbuilt-outside": [{
+      ...target("@demo/unbuilt-outside", "packages/unbuilt-outside/index.js", "packages/unbuilt-outside/index/index.js"),
+      missing_paths_incomplete: true,
+    }],
+    "@demo/root": [target("@demo/root", "packages/root/index.js", "packages/root/index/index.js")],
     "./missing": undefined,
     published: undefined,
   };
