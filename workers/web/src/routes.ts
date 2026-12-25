@@ -513,14 +513,24 @@ function nextSpecialFileEntry(file: string, root: string, convention: string, ne
   };
 }
 
+/** The directory that holds the routers. Next reads `src` only when the project root has neither `app` nor `pages`. */
+function nextRouterParent(record: PackageRecord, fileIndex: RouteFileIndex): string | undefined {
+  return [record.absolutePath, path.join(record.absolutePath, "src")].find((directory) => (
+    ["app", "pages"].some((router) => filesUnderDirectory(fileIndex, path.join(directory, router)).length > 0)
+  ));
+}
+
 function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: string, config: StaticRouteConfig): RouteEntry[] {
   const packageRootFiles = fileIndex.byDir.get(record.absolutePath) ?? [];
   if (!hasDependency(record, ["next"]) && !packageRootFiles.some((file) => /^next\.config\./u.test(path.basename(file)))) return [];
   const entries: RouteEntry[] = [];
+  const routerParent = nextRouterParent(record, fileIndex);
   for (const directory of [record.absolutePath, path.join(record.absolutePath, "src")]) {
+    const canHoldRootFiles = routerParent === undefined || routerParent === directory;
     for (const file of fileIndex.byDir.get(directory) ?? []) {
       const filename = path.basename(file);
-      const convention = nextRootSpecialModule(filename) ?? nextRootSpecialFile(filename, config.nextPageExtensions);
+      const convention = nextRootSpecialModule(filename)
+        ?? (canHoldRootFiles ? nextRootSpecialFile(filename, config.nextPageExtensions) : null);
       if (convention !== null) entries.push(nextSpecialFileEntry(file, root, convention));
     }
   }

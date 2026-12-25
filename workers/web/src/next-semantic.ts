@@ -164,7 +164,7 @@ function isComponentEntry(entry: RouteEntry): boolean {
   return [
     "page", "layout", "template", "loading", "error", "global-error",
     "not-found", "forbidden", "unauthorized", "global-not-found", "default",
-    "route", "api-route", "_app", "_document", "_error",
+    "route", "api-route",
   ].includes(entry.entryKind);
 }
 

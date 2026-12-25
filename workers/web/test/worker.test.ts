@@ -3442,7 +3442,9 @@ test("Next intercepting routes move to parent/root and root special files become
     "src/app/a/b/@modal/(...)root/page.tsx",
     "src/app/default-mdx/page.mdx",
     "src/proxy.ts",
-    "instrumentation.ts",
+    "src/instrumentation.ts",
+    // Next reads this name only from `src` here, because the routers are there.
+    "instrumentation.js",
   ];
   await Promise.all(files.map((file) => mkdir(path.dirname(path.join(root, file)), { recursive: true })));
   await Promise.all([
@@ -3461,7 +3463,8 @@ test("Next intercepting routes move to parent/root and root special files become
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const routeSites = result.events.filter((event) => event.site?.kind === "route_entry").map((event) => event.site);
   assert.ok(routeSites.some((site) => site.specifier === "/_next/special/proxy" && nodeById.get(site.source)?.display_name === "src/proxy.ts"));
-  assert.ok(routeSites.some((site) => site.specifier === "/_next/special/instrumentation" && nodeById.get(site.source)?.display_name === "instrumentation.ts"));
+  assert.ok(routeSites.some((site) => site.specifier === "/_next/special/instrumentation" && nodeById.get(site.source)?.display_name === "src/instrumentation.ts"));
+  assert.ok(!routeSites.some((site) => nodeById.get(site.source)?.display_name === "instrumentation.js"));
 });
 
 test("Next compound pageExtensions remove the full suffix in App and Pages routes", async (context) => {
@@ -3474,7 +3477,7 @@ test("Next compound pageExtensions remove the full suffix in App and Pages route
     "app/dashboard/page.page.tsx",
     "app/settings/page.custom",
     "app/ignored/page.tsx",
-    "src/middleware.page.tsx",
+    "middleware.page.tsx",
     "proxy.custom",
     "instrumentation.ts",
   ];
@@ -4001,6 +4004,28 @@ test("Next route groups and special files follow the router directory, not the n
   // Next loads this file in the browser only.
   const clientLoads = events.filter((event) => event.edge?.kind === "loads" && routes.get(event.edge.source)?.properties.source_path.endsWith("instrumentation-client.js"));
   assert.deepEqual(clientLoads.map(({ edge }) => [edge.environment, routes.get(edge.source)?.properties.environment]), [["browser", "browser"]]);
+});
+
+test("Next loads a wrapped _app, and root files only from the directory that holds the routers", async (context) => {
+  const root = await writeRepository("depgraph-next-root-files-", {
+    "package.json": JSON.stringify({ name: "next-root-files", dependencies: { next: "16.5.3" } }),
+    "proxy.js": "export function proxy() {}\n",
+    "instrumentation-client.js": "export {};\n",
+    "src/instrumentation.js": "export function register() {}\n",
+    "src/pages/_app.jsx": "const wrap = (value) => value;\nfunction MyApp() { return null; }\nexport default wrap(MyApp);\n",
+    "src/pages/about.jsx": component("About"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-root-files", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["loads", "parent_route"]), [
+    "loads next:pages:_app:/_next/special/_app -> src/pages/_app.jsx",
+    "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.js",
+    "loads next:root:instrumentation:/_next/special/instrumentation -> src/instrumentation.js",
+    "parent_route next:pages:page:/about -> next:pages:_app:/_next/special/_app",
+  ]);
+  // Wrapping the App is common, so it must not mark the whole profile as incomplete.
+  assert.ok(!diagnosticCodes(events).includes("web.next_component_export_unresolved"));
 });
 
 test("Next pages use _document as the parent when there is no _app", async (context) => {
