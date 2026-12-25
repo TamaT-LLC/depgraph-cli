@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 
 use super::{
     BuildAttemptRecord, BuildGraphDelta, CompletedScanSnapshot, CoverageRecord, DiagnosticRecord,
-    SnapshotSource, Store, completed_snapshot_seal_table_exists, create_completed_snapshot,
-    ensure_scan_staging, incremental::scan_is_semantic_noop_overlay, is_sha256_hex,
-    load_diagnostics, promote_completed_snapshot, promote_completed_snapshot_with_seal_state,
-    required_str, validate_build_union, validate_delta_attempt_metadata,
-    verify_completed_snapshot_seal,
+    SnapshotSource, Store, completed_snapshot_seal_table_exists,
+    create_and_maybe_promote_scan_snapshot, create_completed_snapshot, ensure_scan_staging,
+    incremental::scan_is_semantic_noop_overlay, is_sha256_hex, load_diagnostics,
+    promote_completed_snapshot, promote_completed_snapshot_with_seal_state, required_str,
+    validate_build_union, validate_delta_attempt_metadata, verify_completed_snapshot_seal,
 };
 
 pub const CACHE_CONTRACT_VERSION: u32 = 2;
@@ -1055,6 +1055,7 @@ impl Store {
 
     /// 同じ root では検証済みのスナップショットに別名を追加する。
     /// 別 root のヒットではグラフだけを再利用し、所有者と履歴は分離する。
+    /// 対象の root が同じグラフを所有済みなら、その複製に別名を追加する。
     pub fn promote_validated_scan_cache_hit(
         &mut self,
         scan_id: &str,
@@ -1074,7 +1075,7 @@ impl Store {
         if hit.target_scan_id != scan_id {
             bail!("cache hit was validated for a different scan");
         }
-        let tx = self
+        let mut tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let observed_data_version: i64 =
@@ -1122,36 +1123,30 @@ impl Store {
         if executed {
             bail!("a scan that executed project code cannot be promoted in safe mode");
         }
-        if !same_root {
+        let imported_identity = if same_root {
+            None
+        } else {
             if !seal_still_verified && completed_snapshot_seal_table_exists(&tx)? {
                 verify_completed_snapshot_seal(&tx, &hit.snapshot_id)?;
             }
-            Self::clone_scan_rows(&tx, source, scan_id)?;
-        }
+            Some(Self::import_scan_rows(
+                &mut tx,
+                source,
+                scan_id,
+                revision.as_deref(),
+            )?)
+        };
         let completed_at = now();
         let updated_scan = tx.execute(
             "UPDATE scans SET status='completed', completed_at=?2, project_code_executed=0
               WHERE id=?1",
             params![scan_id, completed_at],
         )?;
-        let promoted_id = if same_root {
-            let inserted_source = tx.execute(
-                "INSERT INTO snapshot_sources(
-                    source_kind, source_attempt_id, snapshot_id, promoted_at
-                 ) VALUES ('scan', ?1, ?2, ?3)",
-                params![scan_id, hit.snapshot_id, completed_at],
-            )?;
-            let expected_writes = (updated_scan + inserted_source) as u64;
-            if changes_at_tx_start.checked_add(expected_writes) != Some(tx.total_changes()) {
-                seal_still_verified = false;
-            }
-            promote_completed_snapshot_with_seal_state(&tx, &hit.snapshot_id, seal_still_verified)?;
-            hit.snapshot_id.clone()
-        } else {
+        let promoted_id = if let Some(identity) = imported_identity {
             // 別 root から取り込む完全なグラフには、その時点での Store
             // 全体の親を付けない。同じ内容の再ヒットで同じ ID を解決し、
             // 昇格の競合判定にだけスキャン開始時のポインタを使う。
-            let id = create_completed_snapshot(
+            let (id, _) = create_and_maybe_promote_scan_snapshot(
                 &tx,
                 SnapshotSource {
                     source_kind: "scan",
@@ -1164,6 +1159,8 @@ impl Store {
                     source_revision: revision.as_deref(),
                     created_at: &completed_at,
                 },
+                false,
+                Some(identity),
             )?;
             if !super::snapshot::promote_completed_snapshot_if_current_parent(
                 &tx,
@@ -1174,6 +1171,19 @@ impl Store {
                 bail!("current snapshot changed before cross-repository cache promotion");
             }
             id
+        } else {
+            let inserted_source = tx.execute(
+                "INSERT INTO snapshot_sources(
+                    source_kind, source_attempt_id, snapshot_id, promoted_at
+                 ) VALUES ('scan', ?1, ?2, ?3)",
+                params![scan_id, hit.snapshot_id, completed_at],
+            )?;
+            let expected_writes = (updated_scan + inserted_source) as u64;
+            if changes_at_tx_start.checked_add(expected_writes) != Some(tx.total_changes()) {
+                seal_still_verified = false;
+            }
+            promote_completed_snapshot_with_seal_state(&tx, &hit.snapshot_id, seal_still_verified)?;
+            hit.snapshot_id.clone()
         };
         let before_success = tx.total_changes();
         tx.execute(
@@ -1261,31 +1271,50 @@ impl Store {
             .completed_snapshot(snapshot_id)?
             .context("validated cache snapshot disappeared")?;
         let tx = self.connection.transaction()?;
+        ensure_scan_staging(&tx, target_scan_id)?;
         Self::clone_scan_rows(&tx, source, target_scan_id)?;
         tx.commit()?;
         Ok(())
     }
 
+    /// 別 root のグラフを取り込み、対象の root でのスナップショット ID を返す。
+    ///
+    /// 同じ ID のスナップショットがあれば、複製した行は取り消す。残すと
+    /// 別名の試行に属する到達不能な行になり、スナップショットが保護されて
+    /// いる間は GC でも回収できない。
+    fn import_scan_rows(
+        tx: &mut rusqlite::Transaction<'_>,
+        source: super::CompletedSnapshotRecord,
+        target_scan_id: &str,
+        source_revision: Option<&str>,
+    ) -> Result<(String, Vec<String>)> {
+        ensure_scan_staging(tx, target_scan_id)?;
+        let savepoint = tx.savepoint()?;
+        Self::clone_scan_rows(&savepoint, source, target_scan_id)?;
+        let identity = super::snapshot::completed_snapshot_identity(
+            &savepoint,
+            target_scan_id,
+            None,
+            &[],
+            None,
+            source_revision,
+        )?;
+        if super::load_completed_snapshot_record(&savepoint, &identity.0)?.is_some() {
+            savepoint.finish()?;
+        } else {
+            savepoint.commit()?;
+        }
+        Ok(identity)
+    }
+
+    /// 呼び出し側は、対象のスキャンが staging であることを先に確認する。
     fn clone_scan_rows(
-        tx: &rusqlite::Transaction<'_>,
-        mut source: super::CompletedSnapshotRecord,
+        tx: &Connection,
+        source: super::CompletedSnapshotRecord,
         target_scan_id: &str,
     ) -> Result<()> {
-        let mut overlay_scan_ids = Vec::new();
-        while scan_is_semantic_noop_overlay(tx, &source.scan_id)? {
-            overlay_scan_ids.push(source.scan_id.clone());
-            let parent_snapshot_id = source
-                .parent_snapshot_id
-                .as_deref()
-                .context("semantic no-op cache snapshot has no parent")?;
-            source = super::load_completed_snapshot_record(tx, parent_snapshot_id)?
-                .context("semantic no-op cache parent disappeared")?;
-            if source.source_kind != "scan" {
-                bail!("semantic cache overlay parent is not a completed scan snapshot");
-            }
-        }
+        let (source, overlay_scan_ids) = resolve_semantic_noop_base(tx, source)?;
         let source_scan_id = source.scan_id;
-        ensure_scan_staging(tx, target_scan_id)?;
         let source_status: String = tx.query_row(
             "SELECT status FROM scans WHERE id=?1",
             [&source_scan_id],
@@ -1515,6 +1544,34 @@ impl Store {
     fn cache_payload_digest(&self, layer: CacheLayer, snapshot_id: &str) -> Result<String> {
         cache_payload_digest_on(&self.connection, layer, snapshot_id)
     }
+}
+
+/// semantic no-op overlay をたどり、グラフの行を持つスナップショットと、
+/// その上に重なる overlay のスキャンを新しい順に返す。
+pub(super) fn resolve_semantic_noop_base(
+    connection: &Connection,
+    mut source: super::CompletedSnapshotRecord,
+) -> Result<(super::CompletedSnapshotRecord, Vec<String>)> {
+    let mut overlay_scan_ids = Vec::new();
+    let mut visited = BTreeSet::new();
+    while scan_is_semantic_noop_overlay(connection, &source.scan_id)? {
+        if !visited.insert(source.id.clone()) {
+            bail!(
+                "completed snapshot parent cycle detected while resolving a semantic no-op overlay"
+            );
+        }
+        overlay_scan_ids.push(source.scan_id.clone());
+        let parent_snapshot_id = source
+            .parent_snapshot_id
+            .as_deref()
+            .context("semantic no-op cache snapshot has no parent")?;
+        source = super::load_completed_snapshot_record(connection, parent_snapshot_id)?
+            .context("semantic no-op cache parent disappeared")?;
+        if source.source_kind != "scan" {
+            bail!("semantic cache overlay parent is not a completed scan snapshot");
+        }
+    }
+    Ok((source, overlay_scan_ids))
 }
 
 fn cache_entry_metadata_rejection_check(
@@ -1972,6 +2029,8 @@ fn now() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use serde_json::json;
 
@@ -2299,6 +2358,205 @@ mod tests {
         assert_eq!(source.edges, target.edges);
         assert_eq!(source.adapter_logs.len(), 1);
         assert!(target.adapter_logs.is_empty());
+        Ok(())
+    }
+
+    const GRAPH_TABLES: [&str; 9] = [
+        "profiles",
+        "nodes",
+        "sites",
+        "edges",
+        "evidence",
+        "diagnostics",
+        "file_coverage",
+        "coverage",
+        "profile_coverage",
+    ];
+
+    fn graph_row_counts(store: &Store) -> Result<Vec<(&'static str, i64)>> {
+        GRAPH_TABLES
+            .into_iter()
+            .map(|table| {
+                let count = store.connection.query_row(
+                    &format!("SELECT COUNT(*) FROM {table}"),
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((table, count))
+            })
+            .collect()
+    }
+
+    fn promote_fixture_hit(store: &mut Store, scan_id: &str, root: &Path) -> Result<String> {
+        let (syntax, semantic) = scan_cache_keys();
+        store.start_scan(scan_id, root, false)?;
+        let hit = store
+            .lookup_scan_cache(&syntax, &semantic, scan_id)?
+            .context("cache hit")?;
+        store.promote_validated_scan_cache_hit(scan_id, &hit)?;
+        store
+            .snapshot_id_for_source("scan", scan_id)?
+            .context("promoted snapshot")
+    }
+
+    fn cached_alpha_fixture(alpha: &Path) -> Result<(Store, String)> {
+        let mut store = Store::open_in_memory()?;
+        let snapshot = complete_fixture_scan(&mut store, "source", alpha);
+        let (syntax, semantic) = scan_cache_keys();
+        store.store_snapshot_cache(&syntax, &snapshot, Some("source"), None)?;
+        store.store_snapshot_cache(&semantic, &snapshot, Some("source"), None)?;
+        Ok((store, snapshot))
+    }
+
+    #[test]
+    fn repeated_cross_root_cache_hits_reuse_the_target_roots_graph_rows() -> Result<()> {
+        let alpha = tempfile::tempdir()?;
+        let bravo = tempfile::tempdir()?;
+        let (mut store, a) = cached_alpha_fixture(alpha.path())?;
+        let one_graph = graph_row_counts(&store)?;
+        for (table, count) in &one_graph {
+            assert!(
+                *count > 0,
+                "{table} の行がない fixture では増殖を検出できない"
+            );
+        }
+
+        let b = promote_fixture_hit(&mut store, "bravo-0", bravo.path())?;
+        assert_ne!(a, b);
+        let two_graphs = graph_row_counts(&store)?;
+        let doubled = one_graph
+            .iter()
+            .map(|(table, count)| (*table, count * 2))
+            .collect::<Vec<_>>();
+        assert_eq!(two_graphs, doubled, "root ごとに 1 組だけ複製する");
+        store.create_snapshot_name("bravo-name", &b)?;
+
+        for round in 1..=5 {
+            let alias_a = format!("alpha-{round}");
+            let alias_b = format!("bravo-{round}");
+            assert_eq!(promote_fixture_hit(&mut store, &alias_a, alpha.path())?, a);
+            assert_eq!(promote_fixture_hit(&mut store, &alias_b, bravo.path())?, b);
+            assert_eq!(graph_row_counts(&store)?, two_graphs, "round {round}");
+            assert_eq!(store.current_snapshot_id()?.as_ref(), Some(&b));
+            assert_eq!(store.latest_successful_id()?.as_ref(), Some(&alias_b));
+            let scan = store.scan(&alias_b)?.context("alias scan")?;
+            assert_eq!(scan.status, "completed");
+            assert!(!scan.project_code_executed);
+            verify_completed_snapshot_seal(&store.connection, &b)?;
+            assert!(store.verify_snapshot_integrity(&b)?.valid);
+            let graph = store.load_snapshot(&alias_b)?;
+            assert_eq!(graph.nodes.len(), 2);
+            assert_eq!(graph.edges.len(), 1);
+            assert!(graph.adapter_logs.is_empty(), "alpha のログを見せない");
+            for alias in [&alias_a, &alias_b] {
+                let summary = store.scan_attempt_summary(alias)?;
+                assert_eq!(&summary.scan.id, alias);
+                assert_eq!(summary.coverage, store.load_snapshot(alias)?.coverage);
+                assert_eq!(summary.profile_count, 1);
+                assert_eq!(summary.file_coverage.len(), 1);
+                assert_eq!(summary.diagnostics.total, 1);
+                assert_eq!(summary.adapter_logs.len(), usize::from(alias == &alias_a));
+            }
+        }
+        let snapshots: i64 =
+            store
+                .connection
+                .query_row("SELECT COUNT(*) FROM completed_snapshots", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(snapshots, 2);
+        let owner = store.completed_snapshot(&b)?.context("bravo")?;
+        assert_eq!(owner.scan_id, "bravo-0");
+        assert_eq!(store.snapshot_id_for_name("bravo-name")?, Some(b));
+        Ok(())
+    }
+
+    #[test]
+    fn prune_reclaims_a_cross_root_copy_once_its_root_moves_on() -> Result<()> {
+        let alpha = tempfile::tempdir()?;
+        let bravo = tempfile::tempdir()?;
+        let (mut store, a) = cached_alpha_fixture(alpha.path())?;
+        let one_graph = graph_row_counts(&store)?;
+        let copy = promote_fixture_hit(&mut store, "bravo-0", bravo.path())?;
+        for round in 1..=5 {
+            promote_fixture_hit(&mut store, &format!("alpha-{round}"), alpha.path())?;
+            promote_fixture_hit(&mut store, &format!("bravo-{round}"), bravo.path())?;
+        }
+        let prune = crate::SnapshotRetentionOptions {
+            keep_recent_anonymous: 0,
+            ..Default::default()
+        };
+
+        let doubled = one_graph
+            .iter()
+            .map(|(table, count)| (*table, count * 2))
+            .collect::<Vec<_>>();
+        // bravo の current である間も、alpha へ切り替えた後も複製を残す。
+        assert_eq!(store.prune_anonymous_snapshots(prune)?.snapshots_deleted, 0);
+        assert_eq!(graph_row_counts(&store)?, doubled);
+        promote_fixture_hit(&mut store, "alpha-last", alpha.path())?;
+        assert_eq!(store.prune_anonymous_snapshots(prune)?.snapshots_deleted, 0);
+        assert!(store.verify_snapshot_integrity(&copy)?.valid);
+
+        let next = complete_fixture_scan(&mut store, "bravo-next", bravo.path());
+        assert_ne!(next, copy);
+        let report = store.prune_anonymous_snapshots(prune)?;
+        assert_eq!(report.deleted_snapshot_ids, vec![copy.clone()]);
+        assert_eq!(
+            report.scans_deleted, 6,
+            "複製元と別名の試行をすべて回収する"
+        );
+        assert!(store.completed_snapshot(&copy)?.is_none());
+        assert_eq!(graph_row_counts(&store)?, doubled);
+        assert!(store.verify_snapshot_integrity(&a)?.valid);
+        assert!(store.verify_snapshot_integrity(&next)?.valid);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_root_reuse_rejects_a_corrupt_copy_and_rolls_back() -> Result<()> {
+        let alpha = tempfile::tempdir()?;
+        let bravo = tempfile::tempdir()?;
+        let (mut store, a) = cached_alpha_fixture(alpha.path())?;
+        let b = promote_fixture_hit(&mut store, "bravo-0", bravo.path())?;
+        promote_fixture_hit(&mut store, "alpha-1", alpha.path())?;
+        let rows = graph_row_counts(&store)?;
+
+        let (syntax, semantic) = scan_cache_keys();
+        store.start_scan("bravo-1", bravo.path(), false)?;
+        let hit = store
+            .lookup_scan_cache(&syntax, &semantic, "bravo-1")?
+            .context("cache hit")?;
+        let error = store
+            .promote_validated_scan_cache_hit_with_precommit("bravo-1", &hit, || {
+                bail!("filesystem proof changed")
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("pre-commit validation failed"),
+            "{error:#}"
+        );
+        assert_eq!(store.snapshot_id_for_source("scan", "bravo-1")?, None);
+        assert_eq!(store.scan("bravo-1")?.context("bravo-1")?.status, "staging");
+
+        let changed = store.connection.execute(
+            "UPDATE nodes SET display_name='tampered',
+                    raw_json=json_set(raw_json, '$.display_name', 'tampered')
+              WHERE scan_id='bravo-0' AND id='file:source'",
+            [],
+        )?;
+        assert_eq!(changed, 1);
+        let hit = store
+            .lookup_scan_cache(&syntax, &semantic, "bravo-1")?
+            .context("alpha は壊れていない")?;
+        store
+            .promote_validated_scan_cache_hit("bravo-1", &hit)
+            .expect_err("壊れた複製は再利用しない");
+        assert_eq!(store.snapshot_id_for_source("scan", "bravo-1")?, None);
+        assert_eq!(store.current_snapshot_id()?, Some(a));
+        assert_eq!(store.latest_successful_id()?.as_deref(), Some("alpha-1"));
+        assert_eq!(graph_row_counts(&store)?, rows);
+        assert!(store.completed_snapshot(&b)?.is_some());
         Ok(())
     }
 

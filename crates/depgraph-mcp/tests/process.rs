@@ -1461,6 +1461,21 @@ fn check_shared_current(root: &Path, path: &Path, expected: &str) {
     assert_eq!(context["structuredContent"]["snapshot_id"], expected);
 }
 
+fn shared_coverage_rows(path: &Path) -> i64 {
+    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM coverage", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn shared_latest_attempt(root: &Path, path: &Path, scan: &str) -> Value {
+    let doctor = call_issue_300_tool(root, path, "doctor_get", json!({}));
+    let mut attempt = doctor["structuredContent"]["result"]["latest_attempt"].clone();
+    let id = attempt.as_object_mut().unwrap().remove("scan_id");
+    assert_eq!(id, Some(json!(scan)));
+    attempt
+}
+
 #[test]
 fn shared_cache_rewind_preserves_the_other_roots_current() {
     let temp = tempfile::tempdir().unwrap();
@@ -1558,11 +1573,15 @@ fn shared_cache_identical_checkouts_own_their_snapshots_and_diagnostics() {
         assert_eq!(report.to_string().contains("alpha-private"), root == &a);
         mcp.finish();
     }
+    assert_eq!(shared_coverage_rows(&path), 2, "root ごとに 1 組");
+    let attempt_b = shared_latest_attempt(&b, &path, &scan_b);
     assert_eq!(shared_scan(&b, &path, "same", true).1, b1);
     let (alias_a, again_a) = shared_scan(&a, &path, "same", true);
-    let (_, again_b) = shared_scan(&b, &path, "same", true);
+    let (alias_b, again_b) = shared_scan(&b, &path, "same", true);
     assert_eq!(again_a, a1);
     assert_eq!(again_b, b1);
+    assert_eq!(shared_coverage_rows(&path), 2, "別名の試行は行を複製しない");
+    assert_eq!(shared_latest_attempt(&b, &path, &alias_b), attempt_b);
     check_shared_current(&a, &path, &a1);
     check_shared_current(&b, &path, &b1);
     let doctor = call_issue_300_tool(&a, &path, "doctor_get", json!({}));

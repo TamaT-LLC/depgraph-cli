@@ -861,7 +861,7 @@ pub fn inspect_store_metadata_read_only(path: &Path) -> Result<StoreMetadataInsp
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use serde_json::json;
@@ -1092,7 +1092,7 @@ mod tests {
         Ok(())
     }
 
-    fn build_runtime_delta(
+    pub(crate) fn build_runtime_delta(
         store: &Store,
         base_snapshot_id: &str,
         session_id: &str,
