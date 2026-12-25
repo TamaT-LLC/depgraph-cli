@@ -367,10 +367,12 @@ export function aggregateReport({
     strict,
   };
   if (scan.message) scanReport.message = scan.message;
-  const noAttemptResults = scanReport.status === "policy_violation"
-    && changedFiles.some((file) => file.status !== "deleted")
-    && !changedFiles.some((file) => file.status === "ok");
-  if (scan.queryable === false || scanReport.status === "failed" || noAttemptResults) {
+  // 照会に一度も成功しなければ、scan が成功していても 0 件とは言えない。
+  // strict の attempt は空のことがあるため、未対応のファイルだけでも未判定にする。
+  const noResults = !changedFiles.some((file) => file.status === "ok")
+    && changedFiles.some((file) => file.status === "error"
+      || (scanReport.status === "policy_violation" && file.status !== "deleted"));
+  if (scan.queryable === false || scanReport.status === "failed" || noResults) {
     scanReport.impact_available = false;
     incomplete = true;
   }

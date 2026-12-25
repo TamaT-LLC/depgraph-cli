@@ -284,6 +284,44 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual((self.nodes, self.edges, self.sites), (nodes, edges, sites))
         self.assertEqual(self.coverage["completeness"], ["syntax-complete"])
 
+    def test_file_nodes_carry_the_hash_of_their_raw_bytes(self):
+        contents = {
+            "abc.py": b"abc",
+            "empty.py": b"",
+            "bom_crlf.py": b"\xef\xbb\xbfx = 1\r\n",
+            "lf.py": b"x = 1\n",
+            "broken.py": b"def (",
+            "latin.py": b"# \xe9\n",
+            "pyproject.toml": b"[project]\nname = 'demo'\n",
+        }
+        for path, raw in contents.items():
+            (self.root / path).write_bytes(raw)
+        self.put("huge.py", "#" * (2**20 + 1))
+        self.scan()
+        files = {n["properties"]["path"]: n for n in self.nodes.values() if n["kind"] == "file"}
+        self.assertEqual(self.files["latin.py"]["reason"], "invalid_utf8")
+        # 上限を超えて読み切れないファイルには、不完全なハッシュを付けない。
+        self.assertEqual(self.files["huge.py"]["reason"], "file_limit")
+        self.assertNotIn("content_hash", files.pop("huge.py")["properties"])
+        # 既存の Go / Rust / Web ワーカーと同じ値を固定する。
+        self.assertEqual(files["abc.py"]["properties"]["content_hash"],
+                         "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        self.assertEqual({path: n["properties"]["content_hash"] for path, n in files.items()},
+                         {path: "sha256:" + hashlib.sha256(raw).hexdigest()
+                          for path, raw in contents.items()})
+
+    def test_content_changes_update_the_hash_but_not_the_file_id(self):
+        def file():
+            self.scan()
+            node, = [n for n in self.nodes.values() if n["kind"] == "file"]
+            return node["id"], node["properties"]["content_hash"]
+        self.put("a.py", "def run():\n    return 1\n")
+        before = file()
+        self.put("a.py", "def run():\n    return 2\n")
+        after = file()
+        self.assertEqual(before[0], after[0])
+        self.assertNotEqual(before[1], after[1])
+
     def test_limits_and_special_files(self):
         self.put("d/" * 33 + "nested.py")
         self.put("root.py")
