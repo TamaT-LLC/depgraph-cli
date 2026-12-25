@@ -420,7 +420,7 @@ cat <<EVENTS
                     site["target_ids"] = json!(["unknown:lib"]);
                     site["reason"] = json!("package_export_target_not_found");
                     site["evidence"][0]["properties"] = json!({"unlocated_targets":{
-                        "packages":[{"package_id":"package:lib","missing_paths":["gen/lib.go"]}],
+                        "packages":[{"package_id":"package:lib","paths":["gen/lib.go"]}],
                         "complete":true
                     }});
                 }

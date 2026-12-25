@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isWithinRoot, readUtf8, normalizeRelative } from "./fs";
+import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
@@ -1370,6 +1370,9 @@ export function packageProperties(record: PackageRecord, manager: string): Recor
     manifest_path: record.manifestPath,
     locator: record.locator,
     workspace: true,
+    // Such a manifest can only describe a directory of the package around it,
+    // as `{"type":"module"}` does. Core then counts its files for both.
+    ...(stringValue(record.manifest.name, "") === "" ? { unnamed_manifest: true } : {}),
   };
 }
 
@@ -1454,16 +1457,4 @@ export function owningPackage(workspace: Workspace, absoluteFile: string): Packa
   if (exact !== undefined) return exact;
   const slash = absoluteFile.lastIndexOf(path.sep);
   return slash < 0 ? lookup.fallback : lookupPackageForDirectory(lookup, absoluteFile.slice(0, slash));
-}
-
-/**
- * The package that a manifest belongs to: itself, unless it has no name and only
- * describes a directory of the package around it, such as `{"type":"module"}`.
- * An outermost manifest is a package even without a name.
- */
-export function packageOfManifest(workspace: Workspace, record: PackageRecord): PackageRecord {
-  if (stringValue(record.manifest.name, "") !== "") return record;
-  const outer = owningPackage(workspace, path.dirname(record.absolutePath));
-  const isOutermost = outer === record || !isWithinRoot(outer.absolutePath, record.absolutePath);
-  return isOutermost ? record : packageOfManifest(workspace, outer);
 }

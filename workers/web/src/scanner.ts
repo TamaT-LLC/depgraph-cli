@@ -86,7 +86,6 @@ import {
 import {
   discoverWorkspace,
   owningPackage,
-  packageOfManifest,
   packageProperties,
   selectPackageInstallCandidates,
   type DependencySection,
@@ -149,7 +148,7 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
 
 /** The site evidence property `unlocated_targets`, which core reads. */
 type UnlocatedTargetsProperty = {
-  packages: Array<{ package_id: string; missing_paths: string[] }>;
+  packages: Array<{ package_id: string; paths: string[] }>;
   /** Nothing is left out. */
   complete: boolean;
 };
@@ -158,7 +157,7 @@ type UnlocatedTargetsProperty = {
  * Total for the paths of one site. Core rejects a scan with an event line above
  * 1 MiB, and `depgraph unresolved` prints the evidence of a site as one item.
  */
-const MAX_RECORDED_MISSING_PATHS_BYTES = 16 * 1024;
+const MAX_RECORDED_PATHS_BYTES = 16 * 1024;
 
 class GraphBuilder {
   nodes = new Map<string, GraphNode>();
@@ -1192,17 +1191,12 @@ class GraphBuilder {
   }
 
   addPackageNode(record: PackageRecord): GraphNode {
-    const enclosing = packageOfManifest(this.#workspace, record);
     return this.addNode({
       id: record.id,
       kind: "package_instance",
       locator: `package://${record.locator}`,
       display_name: record.name,
-      properties: {
-        ...packageProperties(record, record.manager),
-        // Without a name of its own: core counts its files for the enclosing package too.
-        ...(enclosing === record ? {} : { enclosing_package_id: enclosing.id }),
-      },
+      properties: packageProperties(record, record.manager),
     });
   }
 
@@ -1279,15 +1273,15 @@ class GraphBuilder {
    */
   withUnlocatedTargets(evidence: Evidence, { unlocated }: Resolution): Evidence {
     if (unlocated === undefined) return evidence;
-    let remainingBytes = MAX_RECORDED_MISSING_PATHS_BYTES;
+    let remainingBytes = MAX_RECORDED_PATHS_BYTES;
     // The first path that does not fit ends the list for all packages.
-    const fitsRemainingBytes = (missingPath: string): boolean => {
-      remainingBytes -= Buffer.byteLength(missingPath);
+    const fitsRemainingBytes = (recordedPath: string): boolean => {
+      remainingBytes -= Buffer.byteLength(recordedPath);
       return remainingBytes >= 0;
     };
     const packages = unlocated.packages.map((entry) => ({
       package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
-      missing_paths: entry.missingPaths.filter(fitsRemainingBytes),
+      paths: entry.paths.filter(fitsRemainingBytes),
     }));
     const property: UnlocatedTargetsProperty = { packages, complete: unlocated.complete && remainingBytes >= 0 };
     return { ...evidence, properties: { ...evidence.properties, unlocated_targets: property } };

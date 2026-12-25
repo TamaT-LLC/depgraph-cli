@@ -20,7 +20,6 @@ import {
 import {
   selectPackageInstallCandidates,
   owningPackage,
-  packageOfManifest,
   type LockInstance,
   type PackageRecord,
   type PackageInstallSelection,
@@ -50,11 +49,14 @@ const MODULE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
   ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".astro",
 ]);
 
-/** A workspace package that a reference names, or that would own a file it leads to, without an edge to any file of it. */
+/** A workspace package that a reference leads to without an edge to any file of it. */
 export interface UnlocatedPackage {
   readonly package: PackageRecord;
-  /** Repository-relative paths of the package that were looked for and are not scanned files. */
-  readonly missingPaths: readonly string[];
+  /**
+   * Repository-relative paths that the lookup tried, or files that it found but
+   * that get no edge. They can lie outside the package.
+   */
+  readonly paths: readonly string[];
 }
 
 /** Where a reference without an edge can lead in the workspace. */
@@ -2501,10 +2503,10 @@ export class ModuleResolver {
     targetConditions?: Condition[];
     conditionNames: string[];
     reason: string | null;
-    searches: UnlocatedTargets[];
+    unlocated: UnlocatedTargets;
   }> {
     const subpath = subpathOf(specifier, record.name);
-    const found = new Map<string, { files: string[]; unlocated: UnlocatedTargets }>();
+    const found = new Map<string, { files: string[]; paths: string[] }>();
     const findFiles = (target: string): string[] => {
       const result = found.get(target) ?? this.#packageFiles(record, target, typeOnly);
       found.set(target, result);
@@ -2528,10 +2530,8 @@ export class ModuleResolver {
         conditionsByFile.set(file, conditions);
       }
     }
-    const searches = [
-      { packages: [{ package: record, missingPaths: [] }], complete: selection.searchComplete },
-      ...[...found.values()].map((result) => result.unlocated),
-    ];
+    const paths = [...found.values()].flatMap((result) => result.paths);
+    const unlocated = { packages: [{ package: record, paths }], complete: selection.searchComplete };
     const files = [...conditionsByFile.keys()].sort(compareUtf8);
     const resolvedDeclarations = [...conditionsByFile.values()].flat();
     if (resolvedDeclarations.length < selection.targets.length) {
@@ -2541,7 +2541,7 @@ export class ModuleResolver {
         reason: resolvedDeclarations.length > 0
           ? "package_export_target_partially_unavailable"
           : selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found",
-        searches,
+        unlocated,
       };
     }
     const conditionNames = [...new Set(resolvedDeclarations.flatMap((target) => target.conditions))].sort(compareUtf8);
@@ -2554,23 +2554,23 @@ export class ModuleResolver {
       reason: selection.reason ?? (files.length === 0
         ? selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found"
         : resolvedDeclarations.length < selection.targets.length ? "package_export_target_partially_unavailable" : null),
-      searches,
+      unlocated,
     };
   }
 
   /** Where the targets of a resolution lead when all of them are dropped. */
   #unlocatedTargetsOf({ targets, unlocated }: Resolution): UnlocatedTargets[] {
     if (targets.length === 0) return [unlocated ?? UNKNOWN_TARGETS];
-    const located = targets.flatMap((target) => {
+    const packages = targets.flatMap((target) => {
       if (target.kind === "external_package") return [];
-      return [target.kind === "file" ? this.#packageOfFile(target.absolutePath) : target.package];
+      if (target.kind === "workspace_package") return [{ package: target.package, paths: [] }];
+      return [{ package: owningPackage(this.#workspace, target.absolutePath), paths: [this.#repositoryPath(target.absolutePath)] }];
     });
-    const packages = located.map((record) => ({ package: record, missingPaths: [] }));
     return [{ packages, complete: true }, ...(unlocated === undefined ? [] : [unlocated])];
   }
 
-  #packageOfFile(file: string): PackageRecord {
-    return packageOfManifest(this.#workspace, owningPackage(this.#workspace, file));
+  #repositoryPath(file: string): string {
+    return normalizeRelative(path.relative(this.#root, file));
   }
 
   /** The base and, transitively, what the manifests of directories name, as `#resolveFileBase` follows them. */
@@ -2595,38 +2595,16 @@ export class ModuleResolver {
     return candidates.length > 0 ? candidates : [base];
   }
 
-  #packageFiles(
-    record: PackageRecord,
-    target: string,
-    typeOnly: boolean,
-  ): { files: string[]; unlocated: UnlocatedTargets } {
+  /** The file of a package target, with the paths that lead to it or were tried without success. */
+  #packageFiles(record: PackageRecord, target: string, typeOnly: boolean): { files: string[]; paths: string[] } {
     const base = path.resolve(record.absolutePath, target);
     const files = this.#resolveFileBase(base, new Set(), 0, !typeOnly, typeOnly);
-    if (files.length > 0) {
-      const packages = files.map((file) => ({ package: this.#packageOfFile(file), missingPaths: [] }));
-      return { files, unlocated: { packages, complete: true } };
-    }
-    const bases = this.#lookupBases(base);
-    const missingFiles = bases
-      .flatMap((item) => this.#lookupCandidates(item, typeOnly).filter((file) => (
-        // `main: "."` also looks for a file beside the package.
-        item !== record.absolutePath || isWithinRoot(item, file)
-      )))
-      // An .astro file that a type-only lookup skips can exist.
-      .filter((file) => isWithinRoot(this.#root, file) && !this.#fileSet.has(file));
-    return {
-      files,
-      unlocated: {
-        packages: [
-          { package: packageOfManifest(this.#workspace, record), missingPaths: [] },
-          ...missingFiles.map((file) => ({
-            package: this.#packageOfFile(file),
-            missingPaths: [normalizeRelative(path.relative(this.#root, file))],
-          })),
-        ],
-        complete: bases.every((item) => isWithinRoot(this.#root, item)),
-      },
-    };
+    const tried = files.length > 0
+      ? files
+      : this.#lookupBases(base).flatMap((item) => this.#lookupCandidates(item, typeOnly));
+    // No rule selects a file outside the repository.
+    const paths = tried.filter((file) => isWithinRoot(this.#root, file)).map((file) => this.#repositoryPath(file));
+    return { files, paths };
   }
 
   async #resolveWorkspacePackages(
@@ -2639,7 +2617,7 @@ export class ModuleResolver {
       this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind)
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
-    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry) => entry.targets.length > 0 ? [] : entry.searches));
+    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry) => entry.targets.length > 0 ? [] : entry.unlocated));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
       return {
@@ -3054,14 +3032,14 @@ export class ModuleResolver {
       || "package_import_target_not_found"
     );
     const resolveOwnFile = (target: string): Resolution => {
-      const { files, unlocated } = this.#packageFiles(owner, target, effectiveTypes);
+      const { files, paths } = this.#packageFiles(owner, target, effectiveTypes);
       return files.length === 0
         ? {
           status: "unresolved",
           precision: "heuristic",
           targets: [],
           reason: "package_import_target_not_found",
-          unlocated,
+          unlocated: { packages: [{ package: owner, paths }], complete: true },
         }
         : {
           status: "resolved",
@@ -3360,7 +3338,7 @@ export class ModuleResolver {
   }
 }
 
-/** One entry per package, in a canonical order. Absent when nothing is unlocated. */
+/** One entry per package, in a canonical order. Absent only when a complete search leads to no package. */
 function mergeUnlocatedTargets(searches: readonly UnlocatedTargets[]): Pick<Resolution, "unlocated"> {
   const entries = searches.flatMap((search) => search.packages);
   const complete = searches.every((search) => search.complete);
@@ -3369,7 +3347,7 @@ function mergeUnlocatedTargets(searches: readonly UnlocatedTargets[]): Pick<Reso
     .sort(([left], [right]) => compareById(left, right))
     .map(([record, group]) => ({
       package: record,
-      missingPaths: [...new Set(group.flatMap((entry) => entry.missingPaths))].sort(compareUtf8),
+      paths: [...new Set(group.flatMap((entry) => entry.paths))].sort(compareUtf8),
     }));
   return { unlocated: { packages, complete } };
 }

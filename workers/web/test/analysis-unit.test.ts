@@ -594,7 +594,7 @@ test("a source batch keeps the package that only its site evidence names", async
   assert.ok(packageNode);
   assert.deepEqual(site?.evidence[0]?.properties?.unlocated_targets, {
     packages: [
-      { package_id: packageNode.id, missing_paths: ["d.ts", "js", "jsx", "ts", "tsx"].map((suffix) => `packages/undeclared/dist/index.${suffix}`) },
+      { package_id: packageNode.id, paths: ["d.ts", "js", "jsx", "ts", "tsx"].map((suffix) => `packages/undeclared/dist/index.${suffix}`) },
     ],
     complete: true,
   });

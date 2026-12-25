@@ -159,12 +159,12 @@ depgraph scan . --json | jq '.policy.unevaluated_references // []'
 | `rule_id`、`severity` | 評価が不完全になり得るルール |
 | `source`、`evidence` | 参照元のファイルと位置 |
 | `specifier`、`reason`、`site_id` | 参照の文字列、理由、参照の ID。未解決の参照では `depgraph unresolved --json` と共通 |
-| `target_package` | 参照先の workspace パッケージ。探したパスが別の workspace パッケージのものなら、そのパッケージも 1 件になる |
+| `target_package` | 参照先の workspace パッケージ |
 | `missing_paths` | 探したが、スキャン対象のファイルになかったパス。スクリプトの公開先では、解決時に代わりに使う `.ts` や `.d.ts` なども並べる。JSON 以外の出力では先頭の 3 件と残りの件数を表示する。公開していないサブパスなど探すパスがないときと、ファイルはあっても辺を作れないときは空 |
 | `profile_id` | 参照を見つけたプロファイル |
 
 - 対象は、`target` が `file` の `layer_boundary` と `forbidden_dependency` です。`deny` から展開したルールも含みます。
-- `target` が、参照先のパッケージにあるファイルか `missing_paths` のどれかを選ぶルールだけを出力します。
+- `target` が、参照先のパッケージにあるファイル、`missing_paths` のパス、見つかっても辺を作れなかったファイルのどれかを選ぶルールだけを出力します。
   ほかのパッケージだけを禁止するルールには出しません。
   参照元と同じパッケージを指す `#` import でも、パッケージのファイルを選ぶルールをすべて出力します。
 - `source`、`profiles`、`condition` は通常の辺と同じように適用します。

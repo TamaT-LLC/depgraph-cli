@@ -7806,7 +7806,7 @@ mod tests {
                 "unlocated_targets": {
                     "packages": [{
                         "package_id": "package:lib",
-                        "missing_paths": ["packages/lib/dist/index.js"],
+                        "paths": ["packages/lib/dist/index.js"],
                     }],
                     "complete": true,
                 },
@@ -8092,8 +8092,12 @@ mod tests {
             "package:lib-src",
             "npm:workspace:src@0.0.0#packages/lib/src",
         );
-        nested.properties["enclosing_package_id"] = json!("package:lib");
+        nested.properties["workspace_path"] = json!("packages/lib/src");
+        nested.properties["unnamed_manifest"] = json!(true);
         graph.nodes.push(nested);
+        let lib = graph.nodes.iter_mut().find(|node| node.id == "package:lib");
+        lib.context("the fixture has a package")?.properties["workspace_path"] =
+            json!("packages/lib");
         let mut rule = rule(PolicyRuleKind::LayerBoundary);
         rule.target = selector("packages/lib/src/**");
         let result = evaluate_policy("snapshot", &graph, &config(rule))?;
@@ -8102,6 +8106,55 @@ mod tests {
             result.unevaluated_references[0].target_package.id,
             "package:lib"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_owner_of_a_path_follows_from_the_package_directories() -> Result<()> {
+        let mut graph = unlocated_package_fixture();
+        for (name, directory) in [("root", "."), ("nested", "packages/lib/nested")] {
+            let mut package = package_node(
+                &format!("package:{name}"),
+                &format!("npm:workspace:{name}@1.0.0#{directory}"),
+            );
+            package.properties["workspace_path"] = json!(directory);
+            graph.nodes.push(package);
+        }
+        graph.nodes.push(node("built", "output/built.js"));
+        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["paths"] = json!([
+            "output/built.js",
+            "output/gone.js",
+            "packages/lib/nested/dist/index.js",
+        ]);
+        let scoped = |path: &str, package: &str| PolicySelector {
+            scope: PolicySelectorScope {
+                paths: Vec::new(),
+                packages: vec![PolicyPattern {
+                    match_kind: PolicyMatchKind::Glob,
+                    value: format!("npm:workspace:{package}@1.0.0#**"),
+                }],
+            },
+            ..selector(path)
+        };
+        for (path, owner, other) in [
+            ("output/**", "root", "nested"),
+            ("packages/lib/nested/dist/**", "nested", "root"),
+        ] {
+            for (package, listed) in [(owner, 1), (other, 0)] {
+                let mut rule = rule(PolicyRuleKind::LayerBoundary);
+                rule.target = scoped(path, package);
+                let result = evaluate_policy("snapshot", &graph, &config(rule))?;
+                let references = result.unevaluated_references;
+                assert_eq!(references.len(), listed, "{path} {package}");
+                for reference in references {
+                    // A scanned file is not missing.
+                    assert_eq!(
+                        reference.missing_paths,
+                        ["output/gone.js", "packages/lib/nested/dist/index.js"]
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -8173,8 +8226,8 @@ mod tests {
                 json!({"packages": packages, "complete": complete});
             graph
         };
-        let package = json!({"package_id": "package:lib", "missing_paths": []});
-        let unknown = json!({"package_id": "package:gone", "missing_paths": []});
+        let package = json!({"package_id": "package:lib", "paths": []});
+        let unknown = json!({"package_id": "package:gone", "paths": []});
         let mut without_claim = with_targets(json!([package]), true);
         let targets = &mut without_claim.evidence[1].properties["unlocated_targets"];
         targets
@@ -8245,8 +8298,7 @@ mod tests {
         const LISTED: usize = MAX_UNEVALUATED_REFERENCES_TEXT_BYTES / PATH_BYTES - 1;
         let mut graph = unlocated_package_fixture();
         let path = format!("packages/lib/{}.js", "p".repeat(PATH_BYTES));
-        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
-            json!([path]);
+        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["paths"] = json!([path]);
         let mut config = unevaluated_reference_config();
         let rule = config.rules[0].clone();
         config.rules = (0..LISTED + 2)
@@ -8315,7 +8367,7 @@ mod tests {
                 .map(|_| work.used)
         };
         let mut many_paths = graph.clone();
-        many_paths.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
+        many_paths.evidence[1].properties["unlocated_targets"]["packages"][0]["paths"] =
             json!(vec!["packages/lib/dist/index.js"; 1_000]);
         assert_eq!(work_of_rules(&many_paths)?, work_of_rules(&graph)?);
 

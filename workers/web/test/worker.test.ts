@@ -2233,9 +2233,9 @@ test("references to a workspace package without a located file name the package 
     const suffixes = file.endsWith(".js") ? scriptSuffixes : file.endsWith(".*") ? [...scriptSuffixes, "json", "astro"] : [];
     return suffixes.length === 0 ? [file] : suffixes.map((suffix) => file.replace(/(js|\*)$/u, suffix));
   };
-  const target = (name: string, ...missingPaths: string[]) => ({
+  const target = (name: string, ...paths: string[]) => ({
     package_id: packageNode(name).id,
-    missing_paths: missingPaths.flatMap(lookedFor).sort(),
+    paths: paths.flatMap(lookedFor).sort(),
   });
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
   const byId = (...packages: Array<ReturnType<typeof target>>) => (
@@ -2253,7 +2253,7 @@ test("references to a workspace package without a located file name the package 
     "@demo/lib/source": undefined,
     "@demo/lib/private": [target("@demo/lib")],
     // Both conditions lose their edge when the target of one is missing.
-    "@demo/lib/mixed": [target("@demo/lib", "packages/lib/dist/server.js")],
+    "@demo/lib/mixed": [target("@demo/lib", "packages/lib/dist/server.js", "packages/lib/src/index.ts")],
     "@demo/lib/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
     // The range could also select a published package, which stays a candidate.
     "@demo/ranged": [target("@demo/ranged", "packages/ranged/dist/index.js", "packages/ranged/index.*", "packages/ranged/index/index.*")],
@@ -2273,7 +2273,7 @@ test("references to a workspace package without a located file name the package 
       "packages/legacy/dist/lib.css/index.*",
     )],
     // The file exists, but a type-only import cannot load it.
-    "@demo/legacy/component": [target("@demo/legacy")],
+    "@demo/legacy/component": [target("@demo/legacy", "packages/legacy/src/Card.astro")],
     "@demo/legacy/unbuilt-component": [target("@demo/legacy", "packages/legacy/dist/Card.astro")],
     "#card": [target("app", "packages/app/dist/card.json")],
     "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
@@ -2299,26 +2299,28 @@ test("references to a workspace package without a located file name the package 
     "@demo/lib/many": [target("@demo/lib", ...longOutputs.slice(0, 26).map((output) => `packages/lib/dist/${output}`))],
     "#lib": [lib],
     // One missing condition drops the edge to the located package as well.
-    "#partial": byId(target("@demo/source"), lib),
+    "#partial": byId(target("@demo/source", "packages/source/index.ts"), lib),
     "#own": [target("app", "packages/app/dist/own.js")],
     "#fallback": [target("app", "packages/app/dist/own.js")],
     // The server environment has no target, which drops the browser one.
-    "#browser": [target("@demo/source")],
+    "#browser": [target("@demo/source", "packages/source/index.ts")],
     // The search of the server conditions stops at its depth limit.
-    "#deep": [target("@demo/source")],
+    "#deep": [target("@demo/source", "packages/source/index.ts")],
     "#a0": [],
     "#c0": [],
     "#a39": [lib],
     // Several packages are listed in the order of their IDs.
-    "@demo/lib/nested": byId(target("@demo/lib"), target("@demo/nested", "packages/lib/nested/dist/index.js")),
-    "@demo/lib/nested-source": byId(target("@demo/lib", "packages/lib/dist/server.js"), target("@demo/nested")),
+    "@demo/lib/nested": [target("@demo/lib", "packages/lib/nested/dist/index.js")],
+    "@demo/lib/nested-source": [target("@demo/lib", "packages/lib/dist/server.js", "packages/lib/nested/src/index.ts")],
     // A main entry outside its package gets no edge, built or not.
-    "@demo/outside": byId(target("@demo/outside"), target("root")),
-    "@demo/unbuilt-outside": byId(
-      target("@demo/unbuilt-outside", "packages/unbuilt-outside/index.*", "packages/unbuilt-outside/index/index.*"),
-      target("root", "output/gone.js"),
-    ),
-    "@demo/root": [target("@demo/root", "packages/root/index.*", "packages/root/index/index.*")],
+    "@demo/outside": [{ ...target("@demo/outside"), paths: ["output/built.js"] }],
+    "@demo/unbuilt-outside": [target(
+      "@demo/unbuilt-outside",
+      "output/gone.js",
+      "packages/unbuilt-outside/index.*",
+      "packages/unbuilt-outside/index/index.*",
+    )],
+    "@demo/root": [target("@demo/root", "packages/root.*", "packages/root/index.*", "packages/root/index/index.*")],
     "./missing": undefined,
     published: undefined,
   };
@@ -2335,12 +2337,8 @@ test("references to a workspace package without a located file name the package 
     );
   }
   assert.equal(sites.find((site) => site.specifier === "@demo/ranged")?.resolution_status, "candidates");
-  // A manifest without a name describes a directory of the package around it.
-  const enclosingPackages = events.flatMap((event) => (
-    event.node?.properties?.enclosing_package_id === undefined ? [] : [[event.node.display_name, event.node.properties.enclosing_package_id]]
-  ));
-  const ranged = packageNode("@demo/ranged").id;
-  assert.deepEqual(enclosingPackages.sort(), [["button", ranged], ["menu", ranged], ["nested", ranged]]);
+  const unnamed = events.flatMap(({ node }) => node?.properties?.unnamed_manifest === true ? [node.properties.workspace_path] : []);
+  assert.deepEqual(unnamed.sort(), ["packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
 });
 
 test("external package exports reject private and missing subpaths", async (context) => {
