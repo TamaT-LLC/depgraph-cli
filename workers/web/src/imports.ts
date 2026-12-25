@@ -728,10 +728,17 @@ function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
   return tokens[clauseEnd]?.kind === SyntaxKind.FromKeyword && clauseEnd + 1 < tokens.length ? clauseEnd : -1;
 }
 
-/** Whether the declaration at the index is an `export *`, which needs a module. */
-function exportsWholeModule(tokens: readonly Token[], declarationIndex: number): boolean {
-  const isTypeOnly = tokens[declarationIndex + 1]?.kind === SyntaxKind.TypeKeyword;
-  return tokens[declarationIndex + (isTypeOnly ? 2 : 1)]?.kind === SyntaxKind.AsteriskToken;
+/** Whether the `export` at the index needs a module: `export *`, or a list of names with `from` after it. */
+function exportsFromModule(tokens: readonly Token[], declarationIndex: number, clauseEnd: number): boolean {
+  const clause = tokens.slice(declarationIndex + 1, clauseEnd + 1);
+  const exported = clause.slice(Math.max(0, clause.findIndex(({ kind }) => kind !== SyntaxKind.TypeKeyword)));
+  return exported[0]?.kind === SyntaxKind.AsteriskToken || listsNamesFrom(exported);
+}
+
+function listsNamesFrom(tokens: readonly Token[]): boolean {
+  if (tokens[0]?.kind !== SyntaxKind.OpenBraceToken) return false;
+  const end = tokens.findIndex(({ kind }) => kind === SyntaxKind.CloseBraceToken);
+  return tokens[end + 1]?.kind === SyntaxKind.FromKeyword;
 }
 
 /** The index of `require` in `import name = require("module")`, or -1. */
@@ -840,10 +847,9 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd) {
+    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd && !isMemberName(tokens, index)) {
       clauseEnd = moduleClauseEnd(tokens, index);
-      // Every other form can also export something of the module itself.
-      if (exportsWholeModule(tokens, index) && moduleFromIndex(tokens, clauseEnd) < 0) addIncompleteClause(index, clauseEnd);
+      if (moduleFromIndex(tokens, clauseEnd) < 0 && exportsFromModule(tokens, index, clauseEnd)) addIncompleteClause(index, clauseEnd);
     }
     if (token.kind === SyntaxKind.ImportKeyword && index >= clauseEnd) {
       const first = tokens[index + 1];

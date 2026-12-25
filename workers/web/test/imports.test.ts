@@ -1541,13 +1541,15 @@ test("a malformed module clause still leads to its module", () => {
 });
 
 test("a template literal names no module", () => {
-  for (const clause of ["import foo", "import { a }", "export *", "export type * as a"]) {
+  for (const clause of ["import foo", "import { a }", "export *", "export type * as a", "export { a }", "export type { a as b }"]) {
     const { dependencies, parseErrors } = extractDependencies("/repo/template.ts", "template.ts", `${clause} from \`./module\`\n`);
     assert.deepEqual(dependencies, [], clause);
     assert.match(parseErrors[0]?.message ?? "", /module string literal expected/u, clause);
   }
   const tagged = extractDependencies("/repo/tagged.ts", "tagged.ts", "export default from`./module`\n");
   assert.deepEqual([tagged.dependencies, tagged.parseErrors], [[], []]);
+  const member = extractDependencies("/repo/member.ts", "member.ts", "export const total = rates.export * quantity;\nexport { total };\n");
+  assert.deepEqual([member.dependencies, member.parseErrors], [[], []]);
 });
 
 test("the body of an exported declaration is not a list of names", () => {
