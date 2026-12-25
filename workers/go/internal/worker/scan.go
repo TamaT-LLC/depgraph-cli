@@ -561,13 +561,10 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 		if analysisUnit != nil && analysisUnit.Stage != AnalysisUnitStageSyntax && progress != nil {
 			progress("go_typed_load", "progress", 0)
 		}
-		switch {
-		case options.loaderMode == goLoaderModePackage:
-			goPackages = loadGoPackagesInventoryPackageScope(absRoot, modules, options.loaderTargets, options.bodyPaths, goPackagesWork, configuredTags, options.buildCacheDir, progress)
-		case analysisUnit != nil && analysisUnit.Stage != AnalysisUnitStageSyntax:
-			goPackages = loadGoPackagesInventoryForModulesProgress(absRoot, loadModules, modules, goPackagesWork, configuredTags, progress)
-		default:
-			goPackages = loadGoPackagesInventoryForModules(absRoot, loadModules, modules, goPackagesWork, configuredTags)
+		if options.loaderMode == goLoaderModePackage {
+			goPackages = loadGoPackagesInventoryPackageScopeWith(absRoot, modules, options.loaderTargets, options.bodyPaths, goPackagesWork, configuredTags, options.buildCacheDir, inventory, progress)
+		} else {
+			goPackages = loadGoPackagesInventoryForModules(absRoot, loadModules, modules, goPackagesWork, configuredTags, inventory, progress)
 		}
 		if analysisUnit != nil && analysisUnit.Stage != AnalysisUnitStageSyntax && progress != nil {
 			progress("go_typed_load", "completed", goPackages.PackageCount)
@@ -2575,7 +2572,9 @@ func (s *scannerState) resolveEmbedPattern(source *sourceFile, pattern string) (
 	}
 	results := make([]string, 0, len(resultSet))
 	for match := range resultSet {
-		results = append(results, match)
+		if !s.inventory.excluded(relativePath(s.root, match)) {
+			results = append(results, match)
+		}
 	}
 	sort.Strings(results)
 	if len(results) == 0 {

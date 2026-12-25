@@ -218,6 +218,88 @@ func TestScanWorkspaceFixture(t *testing.T) {
 	}
 }
 
+func TestInventoryRejectsUnsafeOrOverlappingExclusions(t *testing.T) {
+	for _, excluded := range []string{"../escape.go", "/absolute.go", "app/file.go", "app/.git/config"} {
+		t.Run(excluded, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "inventory.json")
+			data, err := json.Marshal(repositoryInventoryDocument{
+				ContractVersion: repositoryInventoryContractVersion,
+				Paths:           []string{"app/file.go"},
+				ExcludedPaths:   []string{excluded},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, file, string(data))
+			if _, err := readRepositoryInventory(file); err == nil {
+				t.Fatalf("invalid excluded path accepted: %q", excluded)
+			}
+		})
+	}
+}
+
+func TestInventoryWithoutExplicitExcludesLoadsGeneratedGoSources(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/generated\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, ".gitignore"), "*.pb.go\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nfunc Run() { Generated() }\n")
+	writeTestFile(t, filepath.Join(root, "api.pb.go"), "package app\nfunc Generated() {}\n")
+	result, err := scan(root, &repositoryInventory{paths: []string{"go.mod", "main.go"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	properties := result.Profile.Properties
+	if properties["go_packages_status"] != "loaded" || properties["go_packages_typed_files"] != "2" {
+		t.Fatalf("generated code missing from typed load: %+v diagnostics=%+v", properties, result.Diagnostics)
+	}
+}
+
+func TestExplicitExcludesPreserveGeneratedGoSources(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "app", "main.go"), "package app\nimport _ \"embed\"\n//go:embed data/*.txt\nvar data string\nfunc Kept() { Generated() }\n")
+	writeTestFile(t, filepath.Join(root, "app", "api.pb.go"), "package app\nfunc Generated() {}\n")
+	writeTestFile(t, filepath.Join(root, "app", "hide.go"), "package app\nfunc Hidden() {}\nfunc Generated() {}\n")
+	writeTestFile(t, filepath.Join(root, "app", "data", "keep.txt"), "keep")
+	writeTestFile(t, filepath.Join(root, "app", "data", "hide.txt"), "hidden")
+	paths := []string{"app/main.go"}
+	file := filepath.Join(t.TempDir(), "inventory.json")
+	writeTestFile(t, file, `{"contract_version":"depgraph-repository-file-inventory-v1","paths":["app/main.go","app/data/keep.txt","go.mod"],"excluded_paths":["app/hide.go","app/data/hide.txt"]}`)
+	inventory, err := readRepositoryInventory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := AnalysisUnitRequest{
+		ContractVersion: AnalysisUnitContractVersion, UnitID: "analysis-unit:visible",
+		Adapter: AdapterName, UnitRoot: ".", SourcePaths: paths, ContextPaths: paths,
+		Stage: AnalysisUnitStageTyped, ChunkID: "chunk-visible", ChunkCount: 1,
+		ContextFingerprint: "context-sha256:visible",
+		Split:              splitTestPackageBinding("package", "whole", paths, []string{"app"}, nil),
+	}
+	for _, mode := range []string{"module", "package"} {
+		t.Run(mode, func(t *testing.T) {
+			var unit *AnalysisUnitRequest
+			var options scanOptions
+			if mode == "package" {
+				unit = &request
+				options = request.scanOptions("")
+			}
+			result, err := scanWithOptions(root, inventory, unit, nil, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			properties := result.Profile.Properties
+			if properties["go_packages_status"] != "loaded" || properties["go_packages_active_files"] != "2" || properties["go_packages_typed_files"] != "2" || properties["go_packages_embed_files"] != "1" {
+				t.Fatalf("unexpected Go loader inputs: %+v diagnostics=%+v", properties, result.Diagnostics)
+			}
+			data, err := json.Marshal(result)
+			if err != nil || bytes.Contains(data, []byte("Hidden")) || bytes.Contains(data, []byte("hide.go")) || bytes.Contains(data, []byte("hide.txt")) {
+				t.Fatalf("excluded source entered the graph: %v %s", err, data)
+			}
+		})
+	}
+}
+
 func TestScanWithInventoryExcludesIgnoredNestedWorkspace(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, ".branches", "feature"), 0o755); err != nil {
@@ -956,6 +1038,17 @@ func TestScanDoesNotTraverseGoWorkPathOutsideRoot(t *testing.T) {
 	if !found {
 		t.Fatal("missing path confinement diagnostic")
 	}
+}
+
+func TestEmbedCannotReintroduceExcludedGoSources(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport _ \"embed\"\n//go:embed data/*.go\nvar data string\n")
+	writeTestFile(t, filepath.Join(root, "data", "hide.go"), "package data\nfunc Hidden() {}\n")
+	result, err := scan(root, &repositoryInventory{paths: []string{"main.go"}, excludedPaths: []string{"data/hide.go"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSiteStatus(t, result.Sites, "embed", "data/*.go", "unresolved")
 }
 
 func TestEmbedSymlinkCannotEscapeRoot(t *testing.T) {

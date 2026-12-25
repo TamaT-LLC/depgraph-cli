@@ -1502,16 +1502,75 @@ pub(crate) fn fingerprint_toolchains_with(
             }
             AdapterKind::Go => {
                 identities.insert("go", tool_identity(memo, root, "go", &["version"], check)?);
+                identities.insert("go-extra-sources", go_source_fingerprint(root, check)?);
             }
             AdapterKind::Web => {
                 identities.insert(
                     "node",
                     tool_identity(memo, root, "node", &["--version"], check)?,
                 );
+                identities.insert("web-repository", web_repository_fingerprint(root)?);
             }
         }
     }
     Ok(digest_serialized("toolchain-framework-v1", &identities))
+}
+
+// 再利用の判定はスキャン内で共有し、書き込みと公開の前には読み直す。
+fn go_source_fingerprint(root: &Path, check: ToolOutputCheck) -> Result<String, ()> {
+    let compute = || {
+        let paths = crate::repository_inventory::go_supplemental_sources(root).map_err(|_| ())?;
+        if paths.len() > CACHE_MAX_FILES {
+            return Err(());
+        }
+        let mut remaining = CACHE_MAX_TOTAL_BYTES;
+        let mut sources = Vec::with_capacity(paths.len());
+        for relative in paths {
+            let bytes = depgraph_protocol::read_bounded_repository_file(
+                root,
+                Path::new(&relative),
+                remaining.min(CACHE_MAX_FILE_BYTES) as usize,
+            )
+            .map_err(|_| ())?;
+            remaining = remaining.checked_sub(bytes.len() as u64).ok_or(())?;
+            sources.push((relative, digest_bytes("go-source-v1", &bytes)));
+        }
+        Ok(digest_serialized("go-extra-sources-v1", &sources))
+    };
+    if check == ToolOutputCheck::Memoized
+        && let Ok(result) = crate::repository_inventory::SCAN_FILTER
+            .try_with(|filter| filter.go_source_digest.get_or_init(compute).clone())
+    {
+        return result;
+    }
+    compute()
+}
+
+// Web の workspace.ts は一覧外の .git/config からノードと辺の ID を決める。
+// URL の抽出規則を二重実装せず、実行キーとスナップショットの両方に入力の
+// ダイジェストだけを含める。設定がない場合も修正前のキーとは区別する。
+fn web_repository_fingerprint(root: &Path) -> Result<String, ()> {
+    let config = Path::new(".git/config");
+    match fs::symlink_metadata(root.join(config)) {
+        Ok(_) => {
+            let bytes = depgraph_protocol::read_bounded_repository_file(
+                root,
+                config,
+                CACHE_MAX_FILE_BYTES as usize,
+            )
+            .map_err(|_| ())?;
+            Ok(digest_bytes("web-git-config-v1", &bytes))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok("no-git-config".to_owned())
+        }
+        Err(_) => Err(()),
+    }
 }
 
 fn tool_identity(
@@ -2176,6 +2235,84 @@ mod tests {
             before, after,
             "worker node-ID changes must invalidate old syntax and semantic cache entries"
         );
+    }
+
+    #[test]
+    fn go_source_key_tracks_regeneration_but_not_explicit_exclusions() -> anyhow::Result<()> {
+        use crate::repository_inventory::with_inventory_filter;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("go.mod"), "module example.test/app\n")?;
+        fs::write(root.join(".gitignore"), "*.pb.go\n")?;
+        let generated = root.join("api.pb.go");
+        let excluded = root.join("hide.pb.go");
+        let config = Config::parse("[scan]\nexclude = ['hide.*']")?;
+        // 毎回別のスキャンとして評価する。Go コマンドもワーカーも起動しない。
+        let key = || {
+            with_inventory_filter(&config, || {
+                let memoized =
+                    go_source_fingerprint(root, ToolOutputCheck::Memoized).expect("Go input");
+                let fresh =
+                    go_source_fingerprint(root, ToolOutputCheck::Rerun).expect("Go recheck");
+                assert_eq!(memoized, fresh);
+                Ok(fresh)
+            })
+        };
+        let empty = key()?;
+        fs::write(&generated, "package app\nfunc A() {}\n")?;
+        let before = key()?;
+        assert_ne!(before, empty);
+        fs::write(&excluded, "package app\nfunc Duplicate() {}\n")?;
+        fs::write(root.join("hide.txt"), "excluded asset")?;
+        assert_eq!(key()?, before);
+        fs::write(&generated, "package app\nfunc B() {}\n")?;
+        let changed = key()?;
+        assert_ne!(changed, before);
+        fs::rename(&generated, root.join("renamed.pb.go"))?;
+        assert_ne!(key()?, changed);
+        fs::remove_file(root.join("renamed.pb.go"))?;
+        assert_eq!(key()?, empty);
+        Ok(())
+    }
+
+    #[test]
+    fn web_execution_identity_tracks_origin_even_when_tools_are_memoized() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let memo = ToolFingerprintMemo::default();
+        let worker = WorkerSpec {
+            adapter: AdapterKind::Web,
+            program: "node".into(),
+            leading_args: vec![],
+            display: "Web fixture".into(),
+            artifact_path: root.path().join("worker.mjs"),
+            runtime_requirement: None,
+            expected_version: None,
+            release_attested: false,
+            attested_rust_sysroot: None,
+        };
+        let workers = [(AdapterKind::Web, worker)];
+        let identity = || {
+            fingerprint_toolchains_with(&memo, root.path(), &workers, ToolOutputCheck::Memoized)
+                .expect("Web execution identity")
+        };
+        let unbound = identity();
+        fs::create_dir(root.path().join(".git"))?;
+        let config = root.path().join(".git/config");
+        fs::write(
+            &config,
+            "[remote \"origin\"]\nurl=https://example.test/one\n",
+        )?;
+        let first = identity();
+        assert_ne!(first, unbound);
+        fs::write(
+            &config,
+            "[remote \"origin\"]\nurl=https://example.test/two\n",
+        )?;
+        assert_ne!(first, identity());
+        fs::remove_file(config)?;
+        assert_eq!(identity(), unbound);
+        Ok(())
     }
 
     #[test]

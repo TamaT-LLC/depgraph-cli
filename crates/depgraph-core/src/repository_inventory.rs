@@ -3,6 +3,7 @@ use std::{
     fs,
     path::{Component, Path},
     process::Command,
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, bail};
@@ -74,6 +75,7 @@ tokio::task_local! {
 pub(crate) struct InventoryFilter {
     exclude: Gitignore,
     languages: BTreeSet<String>,
+    pub(crate) go_source_digest: OnceLock<Result<String, ()>>,
 }
 
 /// スキャンの外で行う計画や事前確認にも、その処理の実効設定を適用する。
@@ -89,6 +91,7 @@ impl InventoryFilter {
         Ok(Self {
             exclude: compile_excludes(&config.scan.exclude)?,
             languages: config.selected_languages.clone(),
+            go_source_digest: OnceLock::new(),
         })
     }
 
@@ -217,7 +220,7 @@ fn git_inventory(root: &Path) -> Result<Option<Vec<String>>> {
         let absolute = root.join(relative);
         match fs::symlink_metadata(&absolute) {
             Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
-                paths.insert(relative.replace('\\', "/"));
+                paths.insert(relative.to_owned());
             }
             Ok(_) => {
                 // A nested repository or worktree is represented by its
@@ -239,6 +242,71 @@ fn git_inventory(root: &Path) -> Result<Option<Vec<String>>> {
 }
 
 fn fallback_inventory(root: &Path) -> Result<Vec<String>> {
+    walk_inventory(root, None)
+}
+
+fn is_go_source(path: &str) -> bool {
+    path.ends_with(".go") || path.ends_with(".s") || path.ends_with(".S")
+}
+
+// ワーカーの解析対象には追加せず、Go コンパイラが読む一覧外の生成コードだけを
+// キャッシュの追加入力にする。明示除外は overlay で消えるため対象にしない。
+pub(crate) fn go_supplemental_sources(root: &Path) -> Result<Vec<String>> {
+    let inventory = build_repository_file_inventory(root)?;
+    let modules = inventory
+        .paths
+        .iter()
+        .filter(|p| p.as_str() == "go.mod" || p.ends_with("/go.mod"))
+        .filter_map(|p| Path::new(p).parent())
+        .collect::<BTreeSet<_>>();
+    if modules.is_empty() {
+        return Ok(Vec::new());
+    }
+    walk_inventory(
+        root,
+        Some(&|path| {
+            is_go_source(path)
+                && inventory
+                    .paths
+                    .binary_search_by(|p| p.as_str().cmp(path))
+                    .is_err()
+                && Path::new(path).ancestors().any(|dir| modules.contains(dir))
+                && !SCAN_FILTER
+                    .try_with(|filter| filter.exclude.matched(path, false).is_ignore())
+                    .unwrap_or(false)
+        }),
+    )
+}
+
+fn inventory_relative_path<'a>(
+    root: &Path,
+    path: &'a Path,
+    supplemental: bool,
+) -> Result<Option<&'a str>> {
+    let relative = path
+        .strip_prefix(root)
+        .context("repository inventory path escaped its root")?;
+    match relative.to_str() {
+        Some(path) => Ok(Some(path)),
+        None if supplemental => Ok(None),
+        None => bail!("repository inventory path is not UTF-8"),
+    }
+}
+
+fn unreadable_descendant(error: &ignore::Error) -> bool {
+    use std::io::ErrorKind;
+
+    error.depth().is_some_and(|depth| depth > 0)
+        && matches!(
+            error.io_error().map(std::io::Error::kind),
+            Some(ErrorKind::PermissionDenied | ErrorKind::NotFound | ErrorKind::NotADirectory)
+        )
+}
+
+fn walk_inventory(
+    root: &Path,
+    unignored_selection: Option<&dyn Fn(&str) -> bool>,
+) -> Result<Vec<String>> {
     let mut builder = WalkBuilder::new(root);
     builder
         .follow_links(false)
@@ -252,17 +320,26 @@ fn fallback_inventory(root: &Path) -> Result<Vec<String>> {
             let root = root.to_path_buf();
             move |entry| include_fallback_entry(&root, entry)
         });
+    let supplemental = unignored_selection.is_some();
+    if supplemental {
+        // go/packages は Git の対象外のファイルも読む。明示除外との重なりも拾う。
+        builder.standard_filters(false);
+    }
     let mut paths = BTreeSet::new();
     let mut entry_count = 0_usize;
     let mut total_bytes = 0_usize;
     for entry in builder.build() {
-        let entry = entry.context("failed to inspect repository file inventory")?;
         entry_count = entry_count
             .checked_add(1)
             .context("repository inventory entry count overflow")?;
         if entry_count > MAX_REPOSITORY_INVENTORY_FILES {
             bail!("repository inventory exceeds its closed entry-count limit");
         }
+        // 補完走査で開けない子も上限には数える。通常の一覧とルートは常に厳密に扱う。
+        let entry = match entry {
+            Err(error) if supplemental && unreadable_descendant(&error) => continue,
+            other => other.context("failed to inspect repository file inventory")?,
+        };
         if entry.path() == root {
             continue;
         }
@@ -272,15 +349,18 @@ fn fallback_inventory(root: &Path) -> Result<Vec<String>> {
         if !file_type.is_file() && !file_type.is_symlink() {
             continue;
         }
-        let relative = entry
-            .path()
-            .strip_prefix(root)
-            .context("repository inventory path escaped its root")?;
-        let relative = relative
-            .to_str()
-            .context("repository inventory path is not UTF-8")?
-            .replace('\\', "/");
-        if excluded_relative_path(&relative)? {
+        let Some(relative) = inventory_relative_path(root, entry.path(), supplemental)? else {
+            continue;
+        };
+        // POSIX の '\' はファイル名の一部。区切りに変換すると別のパスと同一になる。
+        #[cfg(windows)]
+        let normalized = relative.replace('\\', "/");
+        #[cfg(windows)]
+        let relative = normalized.as_str();
+        if unignored_selection.is_some_and(|matches| !matches(relative)) {
+            continue;
+        }
+        if excluded_relative_path(relative)? {
             continue;
         }
         total_bytes = total_bytes
@@ -289,7 +369,7 @@ fn fallback_inventory(root: &Path) -> Result<Vec<String>> {
         if total_bytes > MAX_REPOSITORY_INVENTORY_BYTES {
             bail!("repository inventory exceeds its closed byte limit");
         }
-        paths.insert(relative);
+        paths.insert(relative.to_owned());
         if paths.len() > MAX_REPOSITORY_INVENTORY_FILES {
             bail!("repository inventory exceeds its closed file-count limit");
         }
@@ -317,8 +397,12 @@ fn include_fallback_entry(root: &Path, entry: &DirEntry) -> bool {
     fs::symlink_metadata(entry.path().join(".git")).is_err()
 }
 
+fn has_invalid_inventory_chars(relative: &str) -> bool {
+    relative.contains('\\') || relative.chars().any(char::is_control)
+}
+
 fn excluded_relative_path(relative: &str) -> Result<bool> {
-    if relative.is_empty() || relative.contains('\\') || relative.chars().any(char::is_control) {
+    if relative.is_empty() || has_invalid_inventory_chars(relative) {
         bail!("repository inventory path is not a canonical slash-separated relative path");
     }
     let path = Path::new(relative);
@@ -342,15 +426,59 @@ fn excluded_relative_path(relative: &str) -> Result<bool> {
     }))
 }
 
-pub(crate) fn serialize_repository_inventory(root: &Path) -> Result<Vec<u8>> {
-    let inventory = build_repository_file_inventory(root)?;
-    serde_json::to_vec(&inventory).context("failed to serialize repository inventory")
+pub(crate) fn serialize_repository_inventory(
+    root: &Path,
+    go_excludes: &[String],
+) -> Result<Vec<u8>> {
+    let mut inventory = build_repository_file_inventory(root)?;
+    if go_excludes.is_empty() {
+        return serde_json::to_vec(&inventory).context("failed to serialize repository inventory");
+    }
+    // Go 専用の拡張。ほかのワーカーの厳密な v1 契約には追加しない。
+    #[derive(Serialize)]
+    struct GoInventory {
+        #[serde(flatten)]
+        inventory: RepositoryFileInventory,
+        excluded_paths: Vec<String>,
+    }
+    let matcher = compile_excludes(go_excludes)?;
+    let excluded_paths = walk_inventory(
+        &root.canonicalize()?,
+        Some(&|path| {
+            // 通常の一覧にないデータ名だけを読み飛ばす。ソースを黙って落とすと
+            // overlay で除外できず、キャッシュの追加入力にも含まれない。
+            matcher.matched(path, false).is_ignore()
+                && (is_go_source(path) || !has_invalid_inventory_chars(path))
+        }),
+    )?;
+    // スキャンのタスク外から直接ワーカーを呼んだ場合にも同じ条件を適用する。
+    inventory
+        .paths
+        .retain(|path| !matcher.matched(path, false).is_ignore());
+    if inventory.paths.len() + excluded_paths.len() > MAX_REPOSITORY_INVENTORY_FILES {
+        bail!("repository inventory exceeds its closed file-count limit");
+    }
+    let bytes = serde_json::to_vec(&GoInventory {
+        inventory,
+        excluded_paths,
+    })?;
+    if bytes.len() > MAX_REPOSITORY_INVENTORY_BYTES {
+        bail!("repository inventory exceeds its closed byte limit");
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn write_repository_inventory_file(root: &Path) -> Result<tempfile::NamedTempFile> {
+    write_worker_inventory_file(root, &[])
+}
+
+pub(crate) fn write_worker_inventory_file(
+    root: &Path,
+    go_excludes: &[String],
+) -> Result<tempfile::NamedTempFile> {
     use std::io::Write as _;
 
-    let bytes = serialize_repository_inventory(root)?;
+    let bytes = serialize_repository_inventory(root, go_excludes)?;
     let mut file = tempfile::Builder::new()
         .prefix("depgraph-repository-inventory-")
         .tempfile()
@@ -394,11 +522,46 @@ mod tests {
             );
             Ok(serde_json::from_slice(&serialize_repository_inventory(
                 root.path(),
+                &[],
             )?)?)
         })?;
         assert_eq!(inventory.paths, ["src/fixtures/a.py"]);
         assert_eq!(build_repository_file_inventory(root.path())?.paths.len(), 4);
         Ok(())
+    }
+
+    #[test]
+    fn go_loader_separates_ignored_inputs_from_explicit_exclusions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("generated"))?;
+        fs::write(root.path().join(".gitignore"), "generated/\n")?;
+        for path in [
+            "go.mod",
+            "main.go",
+            "generated/keep.pb.go",
+            "generated/hide.pb.go",
+            "generated/hide.txt",
+        ] {
+            fs::write(root.path().join(path), "")?;
+        }
+        let config = crate::Config::parse("[scan]\nexclude = ['generated/hide.*']")?;
+        with_inventory_filter(&config, || {
+            let bytes = serialize_repository_inventory(root.path(), &config.scan.exclude)?;
+            let go: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(
+                go["paths"],
+                serde_json::json!([".gitignore", "go.mod", "main.go"])
+            );
+            assert_eq!(
+                go["excluded_paths"],
+                serde_json::json!(["generated/hide.pb.go", "generated/hide.txt"])
+            );
+            assert_eq!(
+                go_supplemental_sources(root.path())?,
+                ["generated/keep.pb.go"]
+            );
+            Ok(())
+        })
     }
 
     #[test]
@@ -487,6 +650,117 @@ mod tests {
             !inventory
                 .iter()
                 .any(|path| path.contains("nested/repository"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn supplemental_walk_preserves_root_and_link_errors() {
+        let denied = |depth| ignore::Error::WithDepth {
+            depth,
+            err: Box::new(ignore::Error::Io(
+                std::io::ErrorKind::PermissionDenied.into(),
+            )),
+        };
+        assert!(unreadable_descendant(&denied(1)));
+        assert!(!unreadable_descendant(&denied(0)));
+        assert!(!unreadable_descendant(&ignore::Error::WithDepth {
+            depth: 1,
+            err: Box::new(ignore::Error::Loop {
+                ancestor: "root".into(),
+                child: "root/loop".into(),
+            }),
+        }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_supplemental_inventory_skips_non_utf8_names() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        // 非 UTF-8 名を作成できないファイルシステムでも同じ変換を検証する。
+        let root = Path::new("/project");
+        let path = root.join(std::ffi::OsStr::from_bytes(b"ignored/\xff.txt"));
+        assert_eq!(inventory_relative_path(root, &path, true)?, None);
+        assert!(
+            inventory_relative_path(root, &path, false)
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
+        assert!(inventory_relative_path(root, Path::new("/other/file"), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    fn supplemental_walk_continues_past_non_utf8_ignored_files() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("ignored"))?;
+        fs::write(root.join(".gitignore"), "ignored/\n")?;
+        fs::write(root.join("go.mod"), "module example.test/app\n")?;
+        fs::write(
+            root.join(std::ffi::OsStr::from_bytes(b"ignored/\xff.txt")),
+            "",
+        )?;
+        fs::write(root.join("ignored/generated.go"), "package app\n")?;
+        fs::write(root.join("ignored/drop.txt"), "data")?;
+        assert_eq!(go_supplemental_sources(root)?, ["ignored/generated.go"]);
+        let bytes = serialize_repository_inventory(root, &["ignored/*.txt".into()])?;
+        let go: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            go["excluded_paths"],
+            serde_json::json!(["ignored/drop.txt"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_exclusions_skip_unrepresentable_ignored_data_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let git = Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .output()?;
+        assert_eq!(git.status.code(), Some(0), "{git:?}");
+        fs::write(root.join(".gitignore"), "generated/\n")?;
+        fs::write(root.join("go.mod"), "module example.test/app\n")?;
+        fs::create_dir(root.join("generated"))?;
+        for name in [r"a\b.txt", "Icon\r", "hide.go", "hide.txt"] {
+            fs::write(root.join("generated").join(name), "")?;
+        }
+        let excludes = ["generated".into()];
+        let bytes = serialize_repository_inventory(&root, &excludes)?;
+        let go: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(go["paths"], serde_json::json!([".gitignore", "go.mod"]));
+        assert_eq!(
+            go["excluded_paths"],
+            serde_json::json!(["generated/hide.go", "generated/hide.txt"])
+        );
+
+        fs::write(root.join(r"generated/a\b.go"), "package app\n")?;
+        assert!(serialize_repository_inventory(&root, &excludes).is_err());
+        assert!(go_supplemental_sources(&root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn fallback_rejects_a_literal_backslash_before_it_aliases_a_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("src"))?;
+        for path in ["package.json", "src/a.ts", r"src\a.ts"] {
+            fs::write(root.path().join(path), path)?;
+        }
+        let error = build_repository_file_inventory(root.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("canonical slash-separated"),
+            "{error:#}"
         );
         Ok(())
     }
