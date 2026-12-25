@@ -1523,6 +1523,7 @@ test("module clauses accept keywords and strings as names", () => {
     ["reexport", "./keywords", 1],
     ["reexport", "./namespace", 1],
   ]);
+  assert.deepEqual(result.parseErrors, []);
 });
 
 test("a malformed module clause still leads to its module", () => {
@@ -1531,6 +1532,25 @@ test("a malformed module clause still leads to its module", () => {
     const { dependencies } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
     assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./module"], clause);
   }
+  // Where the clause cannot go on, the file is not reported as fully analyzed.
+  for (const clause of ["import foo()", "import a = b", "import foo { a }"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
+    assert.deepEqual(dependencies, [], clause);
+    assert.match(parseErrors[0]?.message ?? "", /expected/u, clause);
+  }
+});
+
+test("the body of an exported declaration is not a list of names", () => {
+  const source = [
+    "export class C {",
+    "  label = from`not-a-module`",
+    '  loaded = require("./loaded")',
+    '  render() { return <p>from "./text"</p> }',
+    "}",
+    "",
+  ].join("\n");
+  const { dependencies } = extractDependencies("/repo/body.tsx", "body.tsx", source);
+  assert.deepEqual(dependencies.map(({ kind, specifier }) => [kind, specifier]), [["require", "./loaded"]]);
 });
 
 test("a module clause does not reach a later statement", () => {

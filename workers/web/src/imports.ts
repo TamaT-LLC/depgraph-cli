@@ -662,6 +662,13 @@ const AFTER_MODULE_CLAUSE: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.EqualsToken,
   SyntaxKind.OpenParenToken,
 ]);
+/** What a list of names follows. After anything else, `{` opens a body, as in `export class C {`. */
+const BEFORE_NAME_LIST: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.ImportKeyword,
+  SyntaxKind.ExportKeyword,
+  SyntaxKind.TypeKeyword,
+  SyntaxKind.CommaToken,
+]);
 /** What follows a listed name, as `import` in `{ default as import }`. */
 const AFTER_LISTED_NAME: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.AsKeyword,
@@ -675,14 +682,22 @@ function startsDeclaration(token: Token, next: Token, insideBraces: boolean): bo
   return !insideBraces || !AFTER_LISTED_NAME.has(next.kind);
 }
 
-/** Any other token stays in the clause, so that a malformed clause still leads to its module. */
-function leavesModuleClause({ kind }: Token, insideBraces: boolean): boolean {
-  return insideBraces ? kind === SyntaxKind.SemicolonToken : AFTER_MODULE_CLAUSE.has(kind);
+function opensBody(tokens: readonly Token[], index: number): boolean {
+  return tokens[index]!.kind === SyntaxKind.OpenBraceToken && !BEFORE_NAME_LIST.has(tokens[index - 1]!.kind);
 }
 
-function endsModuleClause(token: Token, next: Token, insideBraces: boolean): boolean {
-  if (token.kind === SyntaxKind.FromKeyword && isStringToken(next)) return true;
-  return startsDeclaration(token, next, insideBraces) || leavesModuleClause(token, insideBraces);
+/** Any other token stays in the clause, so that a malformed clause still leads to its module. */
+function leavesModuleClause(tokens: readonly Token[], index: number, insideBraces: boolean): boolean {
+  const { kind } = tokens[index]!;
+  if (insideBraces) return kind === SyntaxKind.SemicolonToken;
+  return AFTER_MODULE_CLAUSE.has(kind) || opensBody(tokens, index);
+}
+
+/** `next` is the token after the one at the index. */
+function endsModuleClause(tokens: readonly Token[], index: number, next: Token, insideBraces: boolean): boolean {
+  const token = tokens[index]!;
+  if (token.kind === SyntaxKind.FromKeyword && next.kind === SyntaxKind.StringLiteral) return true;
+  return startsDeclaration(token, next, insideBraces) || leavesModuleClause(tokens, index, insideBraces);
 }
 
 function isInsideBracesAfter({ kind }: Token, insideBraces: boolean): boolean {
@@ -699,7 +714,7 @@ function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): nu
   let insideBraces = false;
   let index = declarationIndex + 1;
   // Both `from` and a listed name need a token after them.
-  while (index + 1 < tokens.length && !endsModuleClause(tokens[index]!, tokens[index + 1]!, insideBraces)) {
+  while (index + 1 < tokens.length && !endsModuleClause(tokens, index, tokens[index + 1]!, insideBraces)) {
     insideBraces = isInsideBracesAfter(tokens[index]!, insideBraces);
     index += 1;
   }
@@ -708,7 +723,8 @@ function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): nu
 
 /** The index of the `from` before the module specifier of the declaration, or -1. */
 function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
-  return tokens[clauseEnd]?.kind === SyntaxKind.FromKeyword ? clauseEnd : -1;
+  // A `from` ends a clause only before a string, or as the last token.
+  return tokens[clauseEnd]?.kind === SyntaxKind.FromKeyword && clauseEnd + 1 < tokens.length ? clauseEnd : -1;
 }
 
 /** The index of `require` in `import name = require("module")`, or -1. */
@@ -805,9 +821,20 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   // The standalone TS 7 tokenizer intentionally does not expose parse
   // diagnostics. Validate the declaration forms that define dependency sites
   // so balanced-but-invalid input cannot be reported as syntax-complete.
+  const addIncompleteImport = (declarationIndex: number, clauseEnd: number): void => {
+    const from = tokens.slice(declarationIndex + 1, clauseEnd + 1).findIndex(({ kind }) => kind === SyntaxKind.FromKeyword);
+    if (from < 0) {
+      add("FromKeyword expected in import declaration", tokens[clauseEnd] ?? tokens[declarationIndex]!);
+      return;
+    }
+    const fromIndex = declarationIndex + 1 + from;
+    add("module string literal expected after FromKeyword", tokens[fromIndex + 1] ?? tokens[fromIndex]!);
+  };
+  let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ImportKeyword) {
+    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd) clauseEnd = moduleClauseEnd(tokens, index);
+    if (token.kind === SyntaxKind.ImportKeyword && index >= clauseEnd) {
       const first = tokens[index + 1];
       if (
         first === undefined
@@ -829,27 +856,8 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
         && (tokens[cursor + 2]?.kind === SyntaxKind.Identifier || tokens[cursor + 2]?.kind === SyntaxKind.RequireKeyword)
         && tokens[cursor + 2]?.value === "require"
       ) continue;
-      let fromIndex = -1;
-      let boundary = tokens.length;
-      for (; cursor < tokens.length; cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.FromKeyword) {
-          fromIndex = cursor;
-          break;
-        }
-        if (
-          candidate.kind === SyntaxKind.SemicolonToken
-          || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))
-        ) {
-          boundary = cursor;
-          break;
-        }
-      }
-      if (fromIndex < 0) {
-        add("FromKeyword expected in import declaration", tokens[Math.min(boundary, tokens.length - 1)] ?? token);
-      } else if (!isStringToken(tokens[fromIndex + 1])) {
-        add("module string literal expected after FromKeyword", tokens[fromIndex + 1] ?? tokens[fromIndex]!);
-      }
+      clauseEnd = moduleClauseEnd(tokens, index);
+      if (moduleFromIndex(tokens, clauseEnd) < 0) addIncompleteImport(index, clauseEnd);
       continue;
     }
     if (token.kind === SyntaxKind.ConstKeyword || token.kind === SyntaxKind.LetKeyword || token.kind === SyntaxKind.VarKeyword) {
@@ -921,8 +929,8 @@ export function extractDependencies(
   let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    // Searching from a listed name would read the rest of its clause again.
-    const isListedName = index < clauseEnd;
+    // An `import` or `export` in a clause is a listed name. Searching from it would read the clause again.
+    const isInsideClause = index < clauseEnd;
     if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
       // `import.meta` is a meta-property, not a declaration or dynamic import.
       // Do not let a later `from`-shaped token in the same statement turn it
@@ -963,7 +971,7 @@ export function extractDependencies(
       if (close !== null) index = close;
       continue;
     }
-    if (token.kind === SyntaxKind.ImportKeyword && !isListedName) {
+    if (token.kind === SyntaxKind.ImportKeyword && !isInsideClause) {
       const first = tokens[index + 1];
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
       if (parserRange >= 0) matchedTypeOnlyRanges.add(parserRange);
@@ -985,7 +993,7 @@ export function extractDependencies(
       }
       continue;
     }
-    if (token.kind === SyntaxKind.ExportKeyword && !isListedName) {
+    if (token.kind === SyntaxKind.ExportKeyword && !isInsideClause) {
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
       if (parserRange >= 0) matchedTypeOnlyRanges.add(parserRange);
       clauseEnd = moduleClauseEnd(tokens, index);
