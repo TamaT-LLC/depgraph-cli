@@ -2312,6 +2312,12 @@ test("references to a workspace package without a located file name the package 
     assert.deepEqual(site.evidence[0].properties?.unlocated_packages, expected[site.specifier], site.specifier);
   }
   assert.equal(sites.find((site) => site.specifier === "@demo/ranged")?.resolution_status, "candidates");
+  // A manifest without a name describes a directory of the package around it.
+  const enclosingPackages = events.flatMap((event) => (
+    event.node?.properties?.enclosing_package_id === undefined ? [] : [[event.node.display_name, event.node.properties.enclosing_package_id]]
+  ));
+  const ranged = packageNode("@demo/ranged").id;
+  assert.deepEqual(enclosingPackages.sort(), [["button", ranged], ["menu", ranged], ["nested", ranged]]);
 });
 
 test("external package exports reject private and missing subpaths", async (context) => {

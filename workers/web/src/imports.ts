@@ -19,6 +19,7 @@ import {
 } from "./types";
 import {
   selectPackageInstallCandidates,
+  enclosingNamedPackage,
   owningPackage,
   type LockInstance,
   type PackageRecord,
@@ -2489,17 +2490,14 @@ export class ModuleResolver {
     targetConditions?: Condition[];
     conditionNames: string[];
     reason: string | null;
-    missing: MissingPaths;
+    missing: readonly MissingPaths[];
   }> {
     const subpath = subpathOf(specifier, record.name);
-    let missing = NO_MISSING_PATHS;
+    const found = new Map<string, { files: string[]; missing: MissingPaths }>();
     const findFiles = (target: string): string[] => {
-      const found = this.#packageFiles(record, target, typeOnly);
-      missing = {
-        missingPaths: [...missing.missingPaths, ...found.missing.missingPaths],
-        missingPathsIncomplete: missing.missingPathsIncomplete || found.missing.missingPathsIncomplete,
-      };
-      return found.files;
+      const result = found.get(target) ?? this.#packageFiles(record, target, typeOnly);
+      found.set(target, result);
+      return result.files;
     };
     const selection = await packageEntrySelection(
       record.manifest,
@@ -2511,10 +2509,11 @@ export class ModuleResolver {
     // Only the missing paths matter here: a dropped target gets no edge.
     for (const target of selection.droppedTargets ?? []) findFiles(target.value);
     const conditionsByFile = new Map<string, ConditionalStringTarget[]>();
+    let leavesPackage = false;
     for (const target of selection.targets) {
       for (const file of findFiles(target.value)) {
         if (!isWithinRoot(record.absolutePath, file)) {
-          missing = { ...missing, missingPathsIncomplete: true };
+          leavesPackage = true;
           continue;
         }
         const conditions = conditionsByFile.get(file) ?? [];
@@ -2522,6 +2521,10 @@ export class ModuleResolver {
         conditionsByFile.set(file, conditions);
       }
     }
+    const missing = [
+      { missingPaths: [], missingPathsIncomplete: leavesPackage },
+      ...[...found.values()].map((result) => result.missing),
+    ];
     const files = [...conditionsByFile.keys()].sort(compareUtf8);
     const resolvedDeclarations = [...conditionsByFile.values()].flat();
     if (resolvedDeclarations.length < selection.targets.length) {
@@ -2595,10 +2598,10 @@ export class ModuleResolver {
     };
   }
 
-  /** A nested manifest without a name only describes a directory of the package. */
   #belongsToPackage(record: PackageRecord, file: string): boolean {
     const owner = owningPackage(this.#workspace, file);
-    return owner === record || (isWithinRoot(record.absolutePath, file) && owner.manifest.name === undefined);
+    return isWithinRoot(record.absolutePath, file)
+      && [owner, enclosingNamedPackage(this.#workspace, owner)].includes(record);
   }
 
   async #resolveWorkspacePackages(
@@ -2612,7 +2615,7 @@ export class ModuleResolver {
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
     const unlocated = mergeUnlocatedPackages(resolved.flatMap((entry, index) => (
-      entry.targets.length > 0 ? [] : [{ package: workspaceMatches[index]!, ...entry.missing }]
+      entry.targets.length > 0 ? [] : entry.missing.map((missing) => ({ package: workspaceMatches[index]!, ...missing }))
     )));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
@@ -3098,10 +3101,11 @@ export class ModuleResolver {
     ));
     const nestedReasons = nestedResolutions.flatMap(({ reason }) => reason ?? []);
     if (entries.length === 0 || nestedFailed) {
-      const dropped = Object.groupBy(selection.droppedTargets ?? [], ({ value }) => value.startsWith("#") ? "imports" : "files");
-      await Promise.all((dropped.files ?? []).map((target) => resolveTarget(target.value)));
-      // Following these too would double the work at each level of a chain.
-      const skipped = (dropped.imports ?? []).map(() => ({ package: owner, missingPaths: [], missingPathsIncomplete: true }));
+      // Following every `#` target would double the work at each level of a chain.
+      const isSkipped = ({ value }: ConditionalStringTarget): boolean => value.startsWith("#") && !targetCache.has(value);
+      const dropped = selection.droppedTargets ?? [];
+      const skipped = dropped.filter(isSkipped);
+      await Promise.all(dropped.filter((target) => !skipped.includes(target)).map((target) => resolveTarget(target.value)));
       const tried = await Promise.all(targetCache.values());
       return {
         status: "unresolved",
@@ -3114,7 +3118,7 @@ export class ModuleResolver {
         ),
         ...mergeUnlocatedPackages([
           ...tried.flatMap((resolution) => this.#packagesOfDroppedResolution(resolution)),
-          ...skipped,
+          ...skipped.map(() => ({ package: owner, missingPaths: [], missingPathsIncomplete: true })),
         ]),
       };
     }

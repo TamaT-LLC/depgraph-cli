@@ -85,6 +85,7 @@ import {
 } from "./types";
 import {
   discoverWorkspace,
+  enclosingNamedPackage,
   owningPackage,
   packageProperties,
   selectPackageInstallCandidates,
@@ -150,7 +151,10 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
 type UnlocatedPackageItem = {
   package_id: string;
   missing_paths: string[];
-  /** Some paths are left out: the search led out of the package, or they exceed the total for the site. */
+  /**
+   * Some paths are left out: the search led to another package or to a `#`
+   * import that was not followed, or they exceed the total for the site.
+   */
   missing_paths_incomplete?: true;
 };
 
@@ -1192,12 +1196,17 @@ class GraphBuilder {
   }
 
   addPackageNode(record: PackageRecord): GraphNode {
+    const enclosing = enclosingNamedPackage(this.#workspace, record);
     return this.addNode({
       id: record.id,
       kind: "package_instance",
       locator: `package://${record.locator}`,
       display_name: record.name,
-      properties: packageProperties(record, record.manager),
+      properties: {
+        ...packageProperties(record, record.manager),
+        // Core counts the files as those of the package that an import names.
+        ...(enclosing === record ? {} : { enclosing_package_id: enclosing.id }),
+      },
     });
   }
 

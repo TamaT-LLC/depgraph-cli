@@ -195,8 +195,14 @@ pub(super) fn list_unevaluated_references_bounded(
     rules.sort_unstable_by_key(|rule| &rule.rule.id);
     let mut candidates = Vec::new();
     for rule in &rules {
-        let added =
-            add_candidates_bounded(rule, &references, &mut candidates, &mut work, is_cancelled);
+        let added = add_candidates_bounded(
+            rule,
+            index,
+            &references,
+            &mut candidates,
+            &mut work,
+            is_cancelled,
+        );
         let Some(rule_incomplete) = unless_exhausted(added)? else {
             incomplete = true;
             break;
@@ -303,6 +309,7 @@ fn add_candidates_bounded<'a>(
         source_ids,
         target_nodes,
     }: &'a FileBoundaryRule<'a>,
+    index: &SnapshotPolicyIndex<'a>,
     references: &'a [UnlocatedReference<'a>],
     candidates: &mut Vec<UnevaluatedCandidate<'a>>,
     work: &mut PolicyEvaluationWork,
@@ -312,7 +319,13 @@ fn add_candidates_bounded<'a>(
     let mut packages_with_target_files = BTreeSet::new();
     for node in target_nodes {
         work.step(is_cancelled)?;
-        packages_with_target_files.extend(string_property(&node.properties, &["package_id"]));
+        let package_id = string_property(&node.properties, &["package_id"]);
+        let package = package_id.and_then(|id| index.nodes.get(id));
+        packages_with_target_files.extend(package_id);
+        packages_with_target_files.extend(package.and_then(|package| {
+            // Set by the Web worker for a nested manifest without a name.
+            string_property(&package.properties, &["enclosing_package_id"])
+        }));
     }
     let mut missing_paths_matcher = MissingPathMatcher {
         target: &rule.target,

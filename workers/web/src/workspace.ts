@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readUtf8, normalizeRelative } from "./fs";
+import { isWithinRoot, readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
@@ -1454,4 +1454,15 @@ export function owningPackage(workspace: Workspace, absoluteFile: string): Packa
   if (exact !== undefined) return exact;
   const slash = absoluteFile.lastIndexOf(path.sep);
   return slash < 0 ? lookup.fallback : lookupPackageForDirectory(lookup, absoluteFile.slice(0, slash));
+}
+
+/**
+ * The package that a manifest belongs to: itself, unless it has no name and only
+ * describes a directory of the package around it, such as `{"type":"module"}`.
+ */
+export function enclosingNamedPackage(workspace: Workspace, record: PackageRecord): PackageRecord {
+  if (typeof record.manifest.name === "string") return record;
+  const outer = owningPackage(workspace, path.dirname(record.absolutePath));
+  const isOutside = outer === record || !isWithinRoot(outer.absolutePath, record.absolutePath);
+  return isOutside ? record : enclosingNamedPackage(workspace, outer);
 }

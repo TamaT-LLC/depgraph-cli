@@ -888,21 +888,29 @@ fn validate_snapshot_values_bounded(
     }
     for evidence in &snapshot.evidence {
         work.step(is_cancelled)?;
-        // Only the list of unevaluated references reads this property, and it
-        // has a work budget of its own.
-        let has_unlocated_packages = evidence
-            .properties
-            .get(UNLOCATED_PACKAGES_PROPERTY)
-            .is_some();
-        let properties = match evidence.properties.as_object() {
-            Some(properties) if has_unlocated_packages => properties
-                .iter()
-                .filter(|(key, _)| *key != UNLOCATED_PACKAGES_PROPERTY)
-                .map(|(_, value)| value)
-                .collect(),
-            _ => vec![&evidence.properties],
+        let Some(unlocated_packages) = evidence.properties.get(UNLOCATED_PACKAGES_PROPERTY) else {
+            validate_json_value_bounded_with_buf(
+                &evidence.properties,
+                description,
+                MAX_SNAPSHOT_JSON_DEPTH,
+                &mut pending,
+                work,
+                is_cancelled,
+            )?;
+            continue;
         };
-        for value in properties {
+        // Only the list of unevaluated references reads this property, so its
+        // size must not use up the budget of the rules.
+        validate_json_value_bounded_with_buf(
+            unlocated_packages,
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            &mut PolicyEvaluationWork::new(usize::MAX),
+            is_cancelled,
+        )?;
+        let properties = evidence.properties.as_object().into_iter().flatten();
+        for (_, value) in properties.filter(|(key, _)| *key != UNLOCATED_PACKAGES_PROPERTY) {
             validate_json_value_bounded_with_buf(
                 value,
                 description,
@@ -8076,6 +8084,44 @@ mod tests {
             ..rule(PolicyRuleKind::PublicApiChange)
         });
         config
+    }
+
+    #[test]
+    fn files_under_a_nested_manifest_without_a_name_belong_to_the_enclosing_package() -> Result<()>
+    {
+        let mut graph = unlocated_package_fixture();
+        let file = graph.nodes.iter_mut().find(|node| node.id == "lib");
+        file.context("the fixture has a source file")?.properties["package_id"] =
+            json!("package:lib-src");
+        let mut nested = package_node(
+            "package:lib-src",
+            "npm:workspace:src@0.0.0#packages/lib/src",
+        );
+        nested.properties["enclosing_package_id"] = json!("package:lib");
+        graph.nodes.push(nested);
+        let mut rule = rule(PolicyRuleKind::LayerBoundary);
+        rule.target = selector("packages/lib/src/**");
+        let result = evaluate_policy("snapshot", &graph, &config(rule))?;
+        assert_eq!(result.unevaluated_references.len(), 1);
+        assert_eq!(
+            result.unevaluated_references[0].target_package.id,
+            "package:lib"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deeply_nested_evidence_is_rejected_under_every_key() -> Result<()> {
+        for key in ["unlocated_packages", "other"] {
+            let mut graph = unlocated_package_fixture();
+            graph.evidence[1].properties = json!({
+                key: (0..=MAX_SNAPSHOT_JSON_DEPTH).fold(json!(0), |value, _| json!([value])),
+            });
+            let error = evaluate_policy("snapshot", &graph, &unevaluated_reference_config())
+                .expect_err(key);
+            assert!(error.to_string().contains("nested deeper than"), "{error}");
+        }
+        Ok(())
     }
 
     #[test]
