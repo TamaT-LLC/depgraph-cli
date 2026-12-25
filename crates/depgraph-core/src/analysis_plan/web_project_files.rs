@@ -11,12 +11,14 @@ const CONFIG_DIRECTORY_VARIABLE: &str = "${configDir}";
 /// Directories that a wildcard in `include` never enters.
 const IMPLICITLY_EXCLUDED: [&str; 3] = ["node_modules", "bower_components", "jspm_packages"];
 
-/// The lists that a config sets, each inherited on its own.
+/// The options that decide the files of a project, each inherited on its own.
 #[derive(Clone, Default)]
 pub(super) struct FileLists {
     files: Option<Vec<PathPattern>>,
     include: Option<Vec<PathPattern>>,
     exclude: Option<Vec<PathPattern>>,
+    out_dir: Option<PathPattern>,
+    declaration_dir: Option<PathPattern>,
 }
 
 /// A pattern as written, with the directory of the config that declares it.
@@ -29,21 +31,22 @@ struct PathPattern {
 impl FileLists {
     /// The lists that a config itself sets.
     pub(super) fn read(directory: &str, config: &Value) -> Self {
+        let path_pattern = |pattern: &str| PathPattern {
+            directory: directory.to_owned(),
+            pattern: pattern.replace('\\', "/"),
+        };
         let declared = |option: &str| {
             let patterns = config[option].as_array()?.iter().filter_map(Value::as_str);
-            Some(
-                patterns
-                    .map(|pattern| PathPattern {
-                        directory: directory.to_owned(),
-                        pattern: pattern.replace('\\', "/"),
-                    })
-                    .collect(),
-            )
+            Some(patterns.map(path_pattern).collect())
         };
+        let output_directory =
+            |option: &str| config["compilerOptions"][option].as_str().map(path_pattern);
         Self {
             files: declared("files"),
             include: declared("include"),
             exclude: declared("exclude"),
+            out_dir: output_directory("outDir"),
+            declaration_dir: output_directory("declarationDir"),
         }
     }
 
@@ -53,30 +56,39 @@ impl FileLists {
             files: later.files.or(self.files),
             include: later.include.or(self.include),
             exclude: later.exclude.or(self.exclude),
+            out_dir: later.out_dir.or(self.out_dir),
+            declaration_dir: later.declaration_dir.or(self.declaration_dir),
         }
     }
 
     /// The files of the project whose own config is in `config_directory`.
     pub(super) fn project_files(&self, config_directory: &str) -> ProjectFiles {
-        let resolve = |patterns: &Option<Vec<PathPattern>>| {
+        let resolve = |patterns: &[PathPattern]| {
             patterns
                 .iter()
-                .flatten()
                 .filter_map(|pattern| pattern.segments(config_directory))
                 .collect::<Vec<_>>()
         };
         let include = if self.include.is_none() && self.files.is_none() {
             Vec::from_iter(repository_segments(config_directory, "**/*"))
         } else {
-            resolve(&self.include)
+            resolve(self.include.as_deref().unwrap_or_default())
         };
         ProjectFiles {
-            listed: resolve(&self.files)
+            listed: resolve(self.files.as_deref().unwrap_or_default())
                 .iter()
                 .map(|segments| segments.join("/"))
                 .collect(),
             included: include.into_iter().filter_map(include_pattern).collect(),
-            excluded: resolve(&self.exclude),
+            excluded: match &self.exclude {
+                Some(exclude) => resolve(exclude),
+                // Then TypeScript leaves out the directories that the project writes to.
+                None => [&self.out_dir, &self.declaration_dir]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|directory| directory.segments(config_directory))
+                    .collect(),
+            },
         }
     }
 }
@@ -184,7 +196,7 @@ mod tests {
         ))
         .expect("shared cases");
         let cases = cases.as_array().expect("a list of cases");
-        assert_eq!(cases.len(), 11);
+        assert_eq!(cases.len(), 13);
         for case in cases {
             let mut lists = FileLists::default();
             let mut directory = "";

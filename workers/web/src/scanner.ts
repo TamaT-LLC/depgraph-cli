@@ -1727,10 +1727,12 @@ async function refineTypeScriptDependencyDelta(
       continue;
     }
     const condition = aggregateConditions(targetConditions);
-    const status = hasExternal ? "external" : targets.length > 1 ? "candidates" : "resolved";
+    // One target can still be uncertain, as when only some projects have the path alias.
+    const isCandidate = targets.length > 1 || (resolution.status === "candidates" && resolution.targets.length === 1);
+    const status = hasExternal ? "external" : isCandidate ? "candidates" : "resolved";
     const precision = hasExternal
       ? resolution.precision === "exact" ? "exact" : "heuristic"
-      : targets.length > 1 ? "overapprox" : "exact";
+      : isCandidate ? "overapprox" : "exact";
     refined.push({
       ...site,
       status,

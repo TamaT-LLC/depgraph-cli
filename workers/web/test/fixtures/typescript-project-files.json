@@ -6,6 +6,24 @@
     "omits": ["main.ts", "application/main.ts", "app/node_modules/x/index.ts", "app/.cache/x.ts", "app/src/.hidden.ts"]
   },
   {
+    "name": "without exclude, the output directories are left out",
+    "configs": [
+      { "directory": "base", "config": { "compilerOptions": { "outDir": "types", "declarationDir": "types" } } },
+      { "directory": ".", "config": { "compilerOptions": { "outDir": "${configDir}/dist" } } }
+    ],
+    "contains": ["src/main.ts", "base/dist/main.ts"],
+    "omits": ["dist/main.js", "dist/deep/main.js", "base/types/main.d.ts"]
+  },
+  {
+    "name": "an exclude list replaces the output directories",
+    "configs": [
+      { "directory": ".", "config": { "exclude": [] } },
+      { "directory": ".", "config": { "compilerOptions": { "outDir": "dist" } } }
+    ],
+    "contains": ["dist/main.js"],
+    "omits": []
+  },
+  {
     "name": "an empty file list contains nothing",
     "configs": [{ "directory": ".", "config": { "files": [] } }],
     "contains": [],

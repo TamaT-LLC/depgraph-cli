@@ -199,7 +199,7 @@ impl WebInputs {
 }
 
 /// Every project of the source counts. The projects disagree when they name two
-/// owners or when only some have the alias, and one with unknown options might.
+/// owners or when only some find a file, and one with unknown options might.
 /// Then no single unit is the target.
 pub(super) fn resolve_alias(
     path_options: &[Option<&PathOptions>],
@@ -215,12 +215,16 @@ pub(super) fn resolve_alias(
     let owners = targets
         .iter()
         .filter_map(|(owner, _)| owner.as_ref())
-        .collect::<BTreeSet<_>>();
+        .collect::<Vec<_>>();
     match owners.first() {
-        Some(owner) if owners.len() == 1 && targets.len() == path_options.len() => Some((
-            Some((*owner).clone()),
-            AnalysisDependencyResolution::Resolved,
-        )),
+        Some(owner)
+            if owners.len() == path_options.len() && owners.iter().all(|other| other == owner) =>
+        {
+            Some((
+                Some((*owner).clone()),
+                AnalysisDependencyResolution::Resolved,
+            ))
+        }
         Some(_) => Some((None, AnalysisDependencyResolution::Unknown)),
         None => targets.into_iter().next(),
     }
@@ -471,13 +475,16 @@ impl ProjectLoader<'_> {
                 config.base_url = parent_config.base_url;
             }
             if parent_config.patterns_defined {
+                // These replace whatever an earlier parent sets, read or not.
+                interpreted = !is_cut_short;
                 config.patterns_defined = true;
                 config.patterns = parent_config.patterns;
                 config.origin = parent_config.origin;
             }
         }
         if let Some(patterns) = declared_patterns(&value) {
-            // As in the worker, these replace whatever an unread parent sets.
+            // These replace whatever a parent sets, read or not. TypeScript
+            // rejects a config that was cut short, so its options stay unknown.
             interpreted = !is_cut_short;
             config.patterns_defined = true;
             config.patterns = Rc::new(patterns);

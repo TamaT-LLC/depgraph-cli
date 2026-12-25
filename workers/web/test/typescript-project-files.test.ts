@@ -14,7 +14,7 @@ interface ProjectFilesCase {
 const cases = JSON.parse(await readFile(new URL("./fixtures/typescript-project-files.json", import.meta.url), "utf8")) as ProjectFilesCase[];
 
 test("project files follow files, include and exclude", () => {
-  assert.equal(cases.length, 11);
+  assert.equal(cases.length, 13);
   for (const { name, configs, contains, omits } of cases) {
     const containsFile = projectFileMatcher(configs);
     assert.deepEqual([...contains, ...omits].filter(containsFile), contains, name);

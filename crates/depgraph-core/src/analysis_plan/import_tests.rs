@@ -821,3 +821,31 @@ fn an_alias_that_only_one_containing_project_has_leaves_the_target_open() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn only_a_parent_after_the_one_with_the_aliases_can_replace_them() -> Result<()> {
+    for (parents, is_known) in [
+        (r#"["@example/base.json","./paths.json"]"#, true),
+        (r#"["./paths.json","@example/base.json"]"#, false),
+    ] {
+        let config = format!(r#"{{"extends":{parents}}}"#);
+        let plan = plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", config.as_str()),
+            (
+                "apps/web/paths.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+            ),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let expected = if is_known {
+            (
+                Some(executable(&plan, "packages/one").id.clone()),
+                AnalysisDependencyResolution::Resolved,
+            )
+        } else {
+            (None, AnalysisDependencyResolution::Unknown)
+        };
+        assert_eq!(only_web_import(&plan), expected, "{parents}");
+    }
+    Ok(())
+}

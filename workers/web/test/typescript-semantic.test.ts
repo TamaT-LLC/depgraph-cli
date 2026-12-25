@@ -4127,6 +4127,29 @@ test("scanner preserves typeof value targets through module export refinement", 
   }
 });
 
+test("a semantic import stays a candidate when only some projects have its alias", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-project-alias-"));
+  context.after(async () => await rm(root, { recursive: true, force: true }));
+  const sources = {
+    "package.json": '{"name":"projects-fixture","version":"1.0.0","type":"module"}',
+    "tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.client.json"},{"path":"./tsconfig.server.json"}]}',
+    "tsconfig.client.json": '{"compilerOptions":{"paths":{"@/*":["./*"]}}}',
+    "tsconfig.server.json": "{}",
+    "main.ts": 'import * as x from "@/x";\nexport const value = x.value;\n',
+    "x.ts": "export const value = 1;\n",
+  };
+  const files = [];
+  for (const [relativePath, text] of Object.entries(sources)) {
+    const file = path.join(root, relativePath);
+    await writeFile(file, text);
+    files.push(file);
+  }
+  const model = await scan(root, files);
+  const semantic = model.sites.filter((site) => site.specifier === "@/x" && site.evidence.some(({ kind }) => kind === "semantic"));
+  assert.ok(semantic.length > 0, JSON.stringify(model.diagnostics));
+  assert.deepEqual([...new Set(semantic.map((site) => `${site.resolution_status} ${site.reason}`))], ["candidates path_alias_differs_between_projects"]);
+});
+
 test("semantic asset imports distinguish file dependencies from missing type declarations", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-assets-"));
   context.after(async () => await rm(root, { recursive: true, force: true }));

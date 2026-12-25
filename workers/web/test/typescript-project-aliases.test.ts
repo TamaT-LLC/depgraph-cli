@@ -107,7 +107,7 @@ test("projects that disagree about an alias leave candidates", async (context) =
   });
   assert.deepEqual(await resolve("common/main.ts", "@/x"), ["candidates", "server/x.ts", "web/x.ts"]);
   assert.deepEqual(await resolve("web/x.ts", "@/x"), ["resolved", "web/x.ts"]);
-  assert.deepEqual(await resolve("common/main.ts", "@/only"), ["resolved", "web/only.ts"]);
+  assert.deepEqual(await resolve("common/main.ts", "@/only"), ["candidates", "web/only.ts"]);
   assert.deepEqual(resolver.typeScriptStaticConfig([{ sourceFile: path.join(root, "common/main.ts"), specifier: "@/x" }]).paths, {});
 });
 
@@ -131,6 +131,53 @@ test("an alias is exact only when every project that contains the file has it", 
     const main = path.join(root, "src/main.ts");
     assert.equal((await resolver.resolve(importOf("@/x"), main, workspace.packages[0]!)).reason, reason);
   }
+});
+
+test("a project without the alias adds its own target for the import", async (context) => {
+  const contents = (entry: string): Contents => ({
+    "package.json": { ...PACKAGE, workspaces: ["packages/*"], dependencies: { "@app/lib": "workspace:*" }, imports: { "#lib": "@app/lib" } },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { compilerOptions: { paths: { "@app/lib": ["./packages/lib/index.ts"] } }, include: ["src"] },
+    "tsconfig.server.json": { include: ["src"] },
+    "packages/lib/package.json": { name: "@app/lib", version: "1.0.0", exports: entry },
+    "packages/lib/index.ts": "export {};",
+    "packages/lib/server.ts": "export {};",
+    "src/main.ts": "export {};",
+  });
+  const different = await resolverFor(context, contents("./server.ts"));
+  const same = await resolverFor(context, contents("./index.ts"));
+  // The outcome is the same through the `imports` of the package.
+  for (const specifier of ["@app/lib", "#lib"]) {
+    assert.deepEqual(await different.resolve("src/main.ts", specifier), ["candidates", "packages/lib/index.ts", "packages/lib/server.ts"]);
+    assert.deepEqual(await same.resolve("src/main.ts", specifier), ["resolved", "packages/lib/index.ts"]);
+  }
+});
+
+test("a package import through an uncertain alias stays uncertain", async (context) => {
+  const { resolve } = await resolverFor(context, {
+    "package.json": { ...PACKAGE, imports: { "#x": "@/x" } },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { compilerOptions: aliasTo("./src"), include: ["src"] },
+    "tsconfig.server.json": { include: ["src"] },
+    "src/x.ts": "export {};",
+    "src/main.ts": "export {};",
+  });
+  assert.deepEqual(await resolve("src/main.ts", "#x"), ["candidates", "src/x.ts"]);
+});
+
+test("only a parent after the one with the aliases can replace them", async (context) => {
+  const outcome = async (parents: readonly string[]) => {
+    const { resolver, resolve } = await resolverFor(context, {
+      "package.json": PACKAGE,
+      "tsconfig.json": { extends: parents },
+      "tsconfig.paths.json": { compilerOptions: aliasTo("./src") },
+      "src/x.ts": "export {};",
+      "main.ts": "export {};",
+    });
+    return [await resolve("main.ts", "@/x"), Object.keys(resolver.typeScriptStaticConfig().paths).includes("@/*")];
+  };
+  assert.deepEqual(await outcome(["@example/base.json", "./tsconfig.paths.json"]), [["resolved", "src/x.ts"], true]);
+  assert.deepEqual(await outcome(["./tsconfig.paths.json", "@example/base.json"]), [["candidates", "src/x.ts"], false]);
 });
 
 test("a config keeps its own aliases for files that no project contains", async (context) => {

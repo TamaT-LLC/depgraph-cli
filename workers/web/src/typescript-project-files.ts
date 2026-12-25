@@ -98,13 +98,28 @@ function inheritedPatterns(chain: readonly ProjectConfig[], option: "files" | "i
   const declaring = chain.findLast(({ config }) => Array.isArray(config[option]));
   if (declaring === undefined) return undefined;
   const values = (declaring.config[option] as unknown[]).filter((value): value is string => typeof value === "string");
-  return values.flatMap((value) => {
-    const isConfigRelative = value.startsWith(CONFIG_DIRECTORY_VARIABLE);
-    const directory = isConfigRelative ? chain.at(-1)!.directory : declaring.directory;
-    const relative = isConfigRelative ? `.${value.slice(CONFIG_DIRECTORY_VARIABLE.length)}` : value;
-    const segments = repositorySegments(directory, relative);
-    return segments === null ? [] : [segments];
+  return values.flatMap((value) => patternSegments(chain, declaring, value));
+}
+
+/** The segments of a path that one config of the chain declares. Empty for one outside the repository. */
+function patternSegments(chain: readonly ProjectConfig[], declaring: ProjectConfig, value: string): string[][] {
+  const isConfigRelative = value.startsWith(CONFIG_DIRECTORY_VARIABLE);
+  const directory = isConfigRelative ? chain.at(-1)!.directory : declaring.directory;
+  const relative = isConfigRelative ? `.${value.slice(CONFIG_DIRECTORY_VARIABLE.length)}` : value;
+  const segments = repositorySegments(directory, relative);
+  return segments === null ? [] : [segments];
+}
+
+/** Without `exclude`, TypeScript leaves out the directories that the project writes to. */
+function outputDirectories(chain: readonly ProjectConfig[]): string[][] {
+  return ["outDir", "declarationDir"].flatMap((option) => {
+    const declaring = chain.findLast(({ config }) => typeof compilerOption(config, option) === "string");
+    return declaring === undefined ? [] : patternSegments(chain, declaring, compilerOption(declaring.config, option) as string);
   });
+}
+
+function compilerOption({ compilerOptions }: Record<string, unknown>, option: string): unknown {
+  return (compilerOptions as Record<string, unknown> | null | undefined)?.[option];
 }
 
 /** `null` for a path outside the repository, which matches no file of it. */
@@ -136,7 +151,7 @@ export function projectFileMatcher(chain: readonly ProjectConfig[]): (relativePa
   const listed = new Set(files?.map((segments) => segments.join("/")));
   const include = inheritedPatterns(chain, "include") ?? (files === undefined ? [repositorySegments(chain.at(-1)!.directory, "**/*")!] : []);
   const included = include.flatMap(includePattern).map((pattern) => ({ pattern, start: literalStart(pattern) }));
-  const excluded = inheritedPatterns(chain, "exclude") ?? [];
+  const excluded = inheritedPatterns(chain, "exclude") ?? outputDirectories(chain);
   return (relativePath) => {
     if (listed.has(relativePath)) return true;
     // Most files are far from most of the projects that a config references.
