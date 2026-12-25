@@ -2714,8 +2714,32 @@ fn add_static_source_imports(
             let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
                 .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
                 .flatten();
+            let is_local_name = alias.is_some()
+                || (adapter == AnalysisAdapter::Web
+                    && context.web.name_index.contains_key(&(
+                        context
+                            .web
+                            .scopes
+                            .get(&owner_id)
+                            .unwrap_or(&owner.unit_root)
+                            .clone(),
+                        web_import_package_name(&specifier).to_owned(),
+                    )));
+            let project_file = (adapter == AnalysisAdapter::Web && !is_certain)
+                .then(|| project_root_file(path, &specifier, files))
+                .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
+            } else if let Some(file) = project_file {
+                executable_index.lookup(&file, adapter).map_or(
+                    (None, AnalysisDependencyResolution::Unknown),
+                    |unit| {
+                        (
+                            Some(unit.id.clone()),
+                            AnalysisDependencyResolution::Resolved,
+                        )
+                    },
+                )
             } else if adapter == AnalysisAdapter::Web
                 && (web_imports::node_builtin(&specifier)
                     || web_imports::runtime_provided_module(&specifier))
@@ -2780,8 +2804,10 @@ fn add_static_source_imports(
                     &go_resolution,
                 )
             };
-            // Text that only looks like an import must not count as an unknown dependency.
-            if !is_certain && resolution != AnalysisDependencyResolution::Resolved {
+            // Text that only looks like an import must not count as an unknown
+            // dependency. It counts when the repository has something of that name.
+            if !is_certain && resolution != AnalysisDependencyResolution::Resolved && !is_local_name
+            {
                 continue;
             }
             references
@@ -2942,7 +2968,7 @@ fn extract_go_imports(root: &Path, path: &str) -> Result<Vec<String>> {
 struct SourceImports {
     certain: Vec<String>,
     /// Read from text that may not be code, so these count only when they
-    /// resolve to a unit. Such a dependency at worst reruns more than needed.
+    /// name something in the repository. At worst that reruns more than needed.
     possible: Vec<String>,
 }
 
@@ -2989,6 +3015,22 @@ fn quoted_value(value: &str) -> Option<String> {
     let value = &value[first + 1..];
     let end = value.find(quote)?;
     Some(value[..end].to_owned())
+}
+
+/// The file that a path from the project root, such as `/src/a.ts`, names. The
+/// project root is the closest directory above the source that has the file.
+fn project_root_file(
+    source_path: &str,
+    specifier: &str,
+    files: &BTreeMap<String, FileKind>,
+) -> Option<String> {
+    let relative = specifier.strip_prefix('/')?;
+    source_path
+        .rmatch_indices('/')
+        .map(|(slash, _)| &source_path[..slash])
+        .chain([REPOSITORY_ROOT])
+        .filter_map(|directory| join_relative(directory, relative))
+        .find(|candidate| files.contains_key(candidate))
 }
 
 fn resolve_source_import(

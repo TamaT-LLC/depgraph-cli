@@ -1,5 +1,4 @@
 import type { AttributeNode, ElementNode, Node as AstroNode, RootNode } from "@astrojs/compiler/types";
-import { sourceOffset } from "./source-positions";
 
 /** Code of an Astro template, as offsets into the source text. */
 export interface AstroTemplateCode {
@@ -28,6 +27,7 @@ interface VisitContext {
 
 interface Collector extends AstroTemplateSources {
   source: string;
+  sourceOffset(byteOffset: number): number;
 }
 
 /** The compiler does not process scripts below these elements, unless an expression is in between. */
@@ -42,8 +42,24 @@ const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], "name" | "value" | "
   "template-literal": "raw",
 };
 
-function startOffset(source: string, { position }: AstroNode | AttributeNode): number {
-  return position === undefined ? 0 : sourceOffset(source, position.start);
+/**
+ * The compiler reports UTF-8 byte offsets. Its line numbers also count
+ * characters such as U+2028 as line breaks, so only the offsets are used.
+ * Reading them in document order decodes the source once.
+ */
+function createByteOffsetReader(source: string): (byteOffset: number) => number {
+  const bytes = Buffer.from(source, "utf8");
+  if (bytes.length === source.length) return (byteOffset) => byteOffset;
+  let last = { byteOffset: 0, offset: 0 };
+  return (byteOffset) => {
+    const from = byteOffset < last.byteOffset ? { byteOffset: 0, offset: 0 } : last;
+    last = { byteOffset, offset: from.offset + bytes.toString("utf8", from.byteOffset, byteOffset).length };
+    return last.offset;
+  };
+}
+
+function startByteOffset(node: AstroNode | AttributeNode): number {
+  return node.position?.start.offset ?? 0;
 }
 
 function attributesOf(node: AstroNode): readonly AttributeNode[] {
@@ -57,7 +73,7 @@ function childrenOf(node: AstroNode): readonly AstroNode[] {
 /** Records code that can load a module. `node` starts at or before the code. */
 function addCode(collector: Collector, kind: AstroTemplateCode["kind"], code: string, node: AstroNode | AttributeNode): void {
   if (!MODULE_LOAD_KEYWORD.test(code)) return;
-  const start = collector.source.indexOf(code, startOffset(collector.source, node));
+  const start = collector.source.indexOf(code, collector.sourceOffset(startByteOffset(node)));
   if (start >= 0) collector.code.push({ kind, start, end: start + code.length });
 }
 
@@ -72,7 +88,7 @@ function isLiteralAttribute({ kind, value }: AttributeNode): boolean {
 
 function addScriptSource(collector: Collector, attribute: AttributeNode): void {
   if (!isLiteralAttribute(attribute) || UNBUNDLED_SCRIPT_SOURCE.test(attribute.value)) return;
-  const start = startOffset(collector.source, attribute);
+  const start = collector.sourceOffset(startByteOffset(attribute));
   const rawValue = attribute.raw ?? "";
   collector.scriptSources.push({
     specifier: attribute.value,
@@ -122,7 +138,7 @@ function visit(collector: Collector, node: AstroNode, context: VisitContext): vo
 
 /** Finds the code outside the frontmatter that can load modules, in the order of the template. */
 export function collectAstroTemplateSources(root: RootNode, source: string): AstroTemplateSources {
-  const collector: Collector = { code: [], scriptSources: [], source };
+  const collector: Collector = { code: [], scriptSources: [], source, sourceOffset: createByteOffsetReader(source) };
   visit(collector, root, { inExpression: false, isBelowUnprocessedElement: false });
   return { code: collector.code, scriptSources: collector.scriptSources };
 }

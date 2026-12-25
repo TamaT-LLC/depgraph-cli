@@ -42,12 +42,6 @@ export function sourcePosition(source: string, offset: number): SourcePosition {
   return sourcePositionFromLineStarts(sourceLineStarts(source), clamped);
 }
 
-/** The offset of a position that the Astro compiler reports. */
-export function sourceOffset(source: string, { line, column }: SourcePosition): number {
-  const lineStart = sourceLineStarts(source)[line - 1] ?? source.length;
-  return Math.min(source.length, lineStart + Math.max(0, column - 1));
-}
-
 export function sourceSpanFromLineStarts(
   starts: readonly number[],
   startOffset: number,

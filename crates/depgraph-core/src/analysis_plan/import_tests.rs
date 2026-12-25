@@ -235,6 +235,62 @@ fn astro_script_sources_tie_the_page_to_the_package_they_load() -> Result<()> {
 }
 
 #[test]
+fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"workspace","workspaces":["packages/*"]}"#,
+    )?;
+    write(
+        temp.path(),
+        "packages/docs/package.json",
+        r#"{"name":"docs"}"#,
+    )?;
+    // This manifest makes a unit of its own, but the project root stays above it.
+    write(
+        temp.path(),
+        "packages/docs/src/pages/package.json",
+        r#"{"type":"module"}"#,
+    )?;
+    write(
+        temp.path(),
+        "packages/docs/src/scripts/entry.ts",
+        "export {};\n",
+    )?;
+    write(
+        temp.path(),
+        "packages/docs/src/pages/index.astro",
+        "<p>Don't</p>\n<script src=\"/src/scripts/entry.ts\"></script>\n",
+    )?;
+    write(
+        temp.path(),
+        "packages/docs/src/components/Card.astro",
+        "<p>Don't</p>\n<script>import \"@site/duplicate\";</script>\n",
+    )?;
+    for name in ["duplicate-a", "duplicate-b"] {
+        write(
+            temp.path(),
+            &format!("packages/{name}/package.json"),
+            r#"{"name":"@site/duplicate"}"#,
+        )?;
+    }
+    let plan = plan(temp.path())?;
+    let docs = executable(&plan, "packages/docs").id.clone();
+    let pages = executable(&plan, "packages/docs/src/pages");
+    let entry = references(pages, "/src/scripts/entry.ts");
+    assert_eq!(entry.len(), 1);
+    assert_eq!(entry[0].target_unit_id.as_ref(), Some(&docs));
+    let duplicate = references(executable(&plan, "packages/docs"), "@site/duplicate");
+    assert_eq!(duplicate.len(), 1);
+    assert_eq!(
+        duplicate[0].resolution,
+        AnalysisDependencyResolution::Unknown
+    );
+    Ok(())
+}
+
+#[test]
 fn astro_text_that_only_looks_like_an_import_is_not_an_unknown_dependency() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(temp.path(), "package.json", r#"{"name":"site"}"#)?;

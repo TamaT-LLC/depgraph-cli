@@ -1879,6 +1879,13 @@ test("Astro extraction matches the scripts that the Astro compiler processes", a
   }
 });
 
+test("Astro extraction finds code after characters that the compiler counts as line breaks", () => {
+  for (const separator of ["\u2028", "\u2029", "\r"]) {
+    const dependencies = astroDependencies(`<p>a${separator}b</p>\n<script>import "./a";</script>\n<p>x</p>`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./a"], JSON.stringify(separator));
+  }
+});
+
 test("Astro extraction leaves out sources that Astro does not bundle and text that only looks like code", () => {
   assert.deepEqual(astroDependencies([
     '<script src="/public.js"></script>',
