@@ -4,7 +4,7 @@
 // pull request, so none of them may open HTML, links, code spans, or mentions.
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isEntryPoint } from "./entrypoint.mjs";
 
 export const COMMENT_MARKER = "<!-- depgraph-pr-impact -->";
 export const DEFAULT_MAX_LENGTH = 60000;
@@ -82,7 +82,7 @@ function scanLabel(scan) {
     case "ok":
       return scan.strict ? "scan 成功（strict: 違反なし）" : "scan 成功";
     case "policy_violation":
-      return "scan 完了（strict: ポリシー違反あり）";
+      return scan.strict ? "scan でポリシー違反あり（strict）" : "scan でポリシー違反あり";
     case "partial":
       return "scan 部分結果";
     default:
@@ -103,9 +103,9 @@ function scanNotices(report) {
       "> 以下の影響範囲は解析できた部分だけから計算しており、漏れがありえます。",
     );
   } else if (scan.status === "policy_violation") {
-    lines.push("> [!WARNING]", `> strict モードの scan でポリシー違反が検出されました（exit 1）${detail}`);
+    lines.push("> [!WARNING]", `> ${scan.strict ? "strict モードの " : ""}scan でポリシー違反が検出されました（exit 1）${detail}`);
   }
-  if (report.incomplete && scan.status !== "failed" && scan.status !== "partial") {
+  if (report.incomplete && scan.impact_available !== false && scan.status !== "failed" && scan.status !== "partial") {
     if (lines.length > 0) lines.push("");
     lines.push("> [!NOTE]", "> 一部のファイルは解析できなかったか上限で打ち切られたため、影響範囲は完全ではありません。");
   }
@@ -114,6 +114,9 @@ function scanNotices(report) {
 
 function summaryLine(report) {
   const { totals } = report;
+  if (report.scan.impact_available === false) {
+    return `変更ファイル ${totals.changed} 件 / 影響範囲は未判定 / ${scanLabel(report.scan)}`;
+  }
   return [
     `変更ファイル ${totals.changed} 件`,
     `影響ルート ${totals.routes} 件`,
@@ -252,8 +255,8 @@ export function renderComment(report, { repository, maxLength = DEFAULT_MAX_LENG
   const notices = scanNotices(report);
   if (notices.length > 0) head.push(...notices, "");
   const notAnalyzed = report.changed_files.some((file) => file.status === "not_analyzed");
-  if (report.scan.status !== "failed" && notAnalyzed) {
-    head.push("scan 結果を照会できなかったため、影響範囲は計算していません。", "");
+  if (report.scan.status !== "failed" && (report.scan.impact_available === false || notAnalyzed)) {
+    head.push("変更ファイルに対応するノードを照会できなかったため、影響範囲は計算していません。", "");
   } else if (report.scan.status !== "failed") {
     // Only head is scanned, so deleted files have no nodes to query; a "no
     // impact" claim must not cover them.
@@ -266,6 +269,8 @@ export function renderComment(report, { repository, maxLength = DEFAULT_MAX_LENG
     } else if (failed && routes.length === 0 && packages.length === 0) {
       // A file whose impact query failed may hide impacts; do not claim none.
       head.push("影響範囲を照会できなかったファイルがあるため、影響がないとは判断できません。", "");
+    } else if (report.incomplete && routes.length === 0 && packages.length === 0) {
+      head.push("解析が不完全なため、影響がないとは判断できません。", "");
     } else if (report.impacted.length === 0) {
       head.push(`${scope}影響を受けるノードは見つかりませんでした。`, "");
     } else if (routes.length === 0 && packages.length === 0) {
@@ -324,7 +329,7 @@ function main() {
   console.log(`depgraph pr-impact: wrote ${body.length} characters to the comment body`);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (isEntryPoint(import.meta.url)) {
   try {
     main();
   } catch (error) {

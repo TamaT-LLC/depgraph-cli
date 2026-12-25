@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -492,7 +492,7 @@ test("collectReport inspects a partial scan attempt and marks the report incompl
 });
 
 test("collectReport reads a strict policy_failed attempt because it is never stored as completed", async () => {
-  const { runGit } = fakeGit(["M", "a.ts", ""].join("\0"));
+  const { runGit } = fakeGit(["M", "src/a.ts", ""].join("\0"));
   const depgraphCalls = [];
   const report = await collectReport({
     baseRef: "main",
@@ -511,7 +511,61 @@ test("collectReport reads a strict policy_failed attempt because it is never sto
   assert.equal(depgraphCalls[0][2], "--scan-id=attempt:04f90e9e-be7f-47d7");
   assert.equal(report.scan.status, "policy_violation");
   assert.match(report.scan.message, /unresolved=1/);
+  assert.equal(report.changed_files[0].status, "ok");
   assert.equal(report.incomplete, false);
+});
+
+test("strict の解析前の失敗は attempt ID があっても空グラフを照会しない", async () => {
+  const { runGit } = fakeGit("M\0src/a.ts\0D\0gone.ts\0");
+  const report = await collectReport({
+    baseRef: "main", store: "/s", strict: true, scanExitCode: 1,
+    scanOutput: { scan_id: "s", status: "policy_failed", coverage: { profiles: 0, files_analyzed: 0 },
+      error: "strict default profile selection is incomplete" },
+    runGit, runDepgraph: async () => assert.fail("空グラフを照会した"),
+  });
+  assert.equal(report.scan.status, "policy_violation");
+  assert.equal(report.incomplete, true);
+  assert.deepEqual(report.changed_files.map((file) => file.status), ["not_analyzed", "deleted"]);
+  const body = renderComment(report);
+  assert.match(body, /ポリシー違反/);
+  assert.match(body, /影響範囲は計算していません/);
+  assert.doesNotMatch(body, /scan 完了|影響ルート 0 件|見つかりませんでした/);
+});
+
+test("strict の attempt で全件が未対応か照会エラーなら影響なしと表示しない", async () => {
+  const { runGit } = fakeGit("M\0src/a.ts\0");
+  for (const stderr of ['error: selector "path:src/a.ts" did not match any node', "error: scan s was not found"]) {
+    const report = await collectReport({
+      baseRef: "main", store: "/s", strict: true, scanExitCode: 1,
+      scanOutput: { scan_id: "s", status: "policy_failed" }, runGit,
+      runDepgraph: async () => ({ exitCode: 2, stderr }),
+    });
+    assert.equal(report.incomplete, true);
+    assert.doesNotMatch(renderComment(report), /影響ルート 0 件|見つかりませんでした/);
+  }
+});
+
+test("attempt ID がなく変更ファイルもない場合でも未解析を表示する", async () => {
+  const { runGit } = fakeGit("");
+  const report = await collectReport({
+    baseRef: "main", store: "/s", strict: true, scanExitCode: 1, runGit,
+    runDepgraph: async () => assert.fail(),
+  });
+  assert.equal(report.incomplete, true);
+  assert.match(renderComment(report), /影響範囲は計算していません/);
+  assert.doesNotMatch(renderComment(report), /見つかりませんでした/);
+});
+
+test("CLI が拒否する attempt ID を二重に接頭辞付きで渡さない", async () => {
+  const { runGit } = fakeGit("M\0src/a.ts\0");
+  for (const id of ["attempt:nested", "x".repeat(257)]) {
+    const report = await collectReport({
+      baseRef: "main", store: "/s", strict: true, scanExitCode: 1,
+      scanOutput: { scan_id: id, status: "policy_failed" }, runGit,
+      runDepgraph: async () => assert.fail("無効な attempt ID で照会した"),
+    });
+    assert.equal(report.changed_files[0].status, "not_analyzed");
+  }
 });
 
 test("collectReport does not query a strict violation whose attempt id is missing", async () => {
@@ -1330,6 +1384,36 @@ test("Action defaults to depgraph 0.7.8 and changed-set impact", () => {
   const action = readFileSync(ACTION_YML, "utf8");
   assert.match(action, /^  version:\n(?:    .*\n)*?    default: "0\.7\.8"$/m);
   assert.match(action, /^  impact-mode:\n(?:    .*\n)*?    default: changed-set$/m);
+});
+
+test("Action のパスにシンボリックリンクがあっても集計と描画を実行する", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pr-impact execution "));
+  try {
+    const actionPath = join(cwd, "trusted action");
+    symlinkSync(new URL(".", ACTION_YML), actionPath, "dir");
+    const env = {
+      PATH: process.env.PATH, DEPGRAPH_BIN: "unused", DEPGRAPH_STORE: join(cwd, "store.db"),
+      BASE_REF: "HEAD", SCAN_EXIT_CODE: "1", STRICT: "true", SCAN_STDERR_PATH: join(cwd, "scan.stderr"),
+      REPORT_PATH: join(cwd, "report.json"), COMMENT_PATH: join(cwd, "comment.md"), GITHUB_OUTPUT: join(cwd, "outputs"),
+    };
+    execFileSync("git", ["init", "--quiet"], { cwd });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+      "commit", "--no-gpg-sign", "--allow-empty", "-m", "base"], { cwd });
+    writeFileSync(env.SCAN_STDERR_PATH, "error: scan interrupted\n");
+    execFileSync(process.execPath, [join(actionPath, "collect.mjs")], { cwd, env });
+    const report = JSON.parse(readFileSync(env.REPORT_PATH, "utf8"));
+    assert.equal(report.incomplete, true);
+    const outputs = readOutputs(readFileSync(env.GITHUB_OUTPUT, "utf8"));
+    assert.equal(outputs["scan-status"], "policy_violation");
+    assert.equal(outputs["impacted-count"], "");
+    execFileSync(process.execPath, [join(actionPath, "render.mjs")], { cwd, env });
+    const body = readFileSync(env.COMMENT_PATH, "utf8");
+    assert.match(body, /scan interrupted/);
+    assert.doesNotMatch(body, /影響ルート 0 件|見つかりませんでした/);
+    assert.match(readFileSync(ACTION_YML, "utf8").split("id: collect")[1], /SCAN_STDERR_PATH: .*scan-stderr-path/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 // Pull the `run: |` block of the step with the given id out of the composite

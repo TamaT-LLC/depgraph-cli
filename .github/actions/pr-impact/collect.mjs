@@ -13,7 +13,7 @@
 
 import { execFile } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isEntryPoint } from "./entrypoint.mjs";
 
 export const REPORT_SCHEMA_VERSION = "depgraph-pr-impact-report-v0";
 
@@ -367,7 +367,13 @@ export function aggregateReport({
     strict,
   };
   if (scan.message) scanReport.message = scan.message;
-  if (scanReport.status === "failed") incomplete = true;
+  const noAttemptResults = scanReport.status === "policy_violation"
+    && changedFiles.some((file) => file.status !== "deleted")
+    && !changedFiles.some((file) => file.status === "ok");
+  if (scan.queryable === false || scanReport.status === "failed" || noAttemptResults) {
+    scanReport.impact_available = false;
+    incomplete = true;
+  }
 
   const report = {
     schema_version: REPORT_SCHEMA_VERSION,
@@ -412,8 +418,10 @@ const ATTEMPT_STATUSES = new Map([
 function scanAttemptId(scanExitCode, scanOutput) {
   const expected = ATTEMPT_STATUSES.get(scanExitCode);
   if (!expected || !scanOutput || scanOutput.status !== expected) return undefined;
+  // strict はワーカー起動前にも終了し、空の attempt を保存する。
+  if (scanExitCode === SCAN_EXIT_POLICY_VIOLATION && scanOutput.coverage?.files_analyzed === 0) return undefined;
   const id = scanOutput.scan_id;
-  return typeof id === "string" && ATTEMPT_ID_PATTERN.test(id) ? id : undefined;
+  return typeof id === "string" && id.length <= 256 && !id.startsWith("attempt:") && ATTEMPT_ID_PATTERN.test(id) ? id : undefined;
 }
 
 function positiveInteger(name, value, maximum) {
@@ -442,19 +450,14 @@ async function resolveHistory(runGit, args, what) {
   }
 }
 
-/**
- * The impact mode this run can use. `changed-set` falls back to `per-file`
- * with a reason when depgraph cannot answer it: the scan is only readable as an
- * `attempt:` (a changed-set query needs the current completed snapshot), or the
- * CLI predates the selector-less `impact --changed`.
- */
+// attempt での --changed に対応しないリリースとも互換性を保つ。
 async function resolveImpactMode(requested, { attemptId, runDepgraph }) {
   if (requested !== IMPACT_MODE_CHANGED_SET) return { requested, used: requested };
   if (attemptId !== undefined) {
     return {
       requested,
       used: IMPACT_MODE_PER_FILE,
-      fallback_reason: "the scan is only readable as attempt:<scan_id>, which impact --changed does not accept",
+      fallback_reason: "using per-file queries for compatibility with older CLIs on attempt:<scan_id>",
     };
   }
   if (!supportsChangedSetImpact(await runDepgraph(["impact", "--help"]))) {
@@ -546,10 +549,15 @@ export async function collectReport({
 
   const attemptId = scanAttemptId(scanExitCode, scanOutput);
   const message = scanMessage ?? (scanOutput && typeof scanOutput.error === "string" ? messageHead(shortenAbsolutePaths(scanOutput.error)) : undefined);
-  const scan = { exitCode: scanExitCode, partial: attemptId !== undefined && scanExitCode === SCAN_EXIT_WORKER_FAILURE, message };
   // A non-zero scan leaves only an attempt behind; without its id an impact
   // query cannot read what this scan produced, so it must not be issued.
   const canQuery = scanExitCode === SCAN_EXIT_OK || attemptId !== undefined;
+  const scan = {
+    exitCode: scanExitCode,
+    partial: attemptId !== undefined && scanExitCode === SCAN_EXIT_WORKER_FAILURE,
+    queryable: canQuery,
+    message,
+  };
   const options = { store, profiles, maxNodes: nodeLimit, maxEdges: edgeLimit, attemptId };
 
   const fallBack = (mode) => {
@@ -611,8 +619,12 @@ async function main() {
   if (!depgraph || !env.DEPGRAPH_STORE || !reportPath) {
     throw new Error("DEPGRAPH_BIN, DEPGRAPH_STORE, and REPORT_PATH are required");
   }
-  const scanExitCode = Number.parseInt(env.SCAN_EXIT_CODE ?? "", 10);
-  if (!Number.isInteger(scanExitCode)) throw new Error("SCAN_EXIT_CODE must be an integer");
+  if (!/^\d+$/.test(env.SCAN_EXIT_CODE ?? "")) throw new Error("SCAN_EXIT_CODE must be an integer");
+  const scanExitCode = Number(env.SCAN_EXIT_CODE);
+  const scanOutput = readScanOutput(env.SCAN_OUTPUT_PATH);
+  const scanMessage = scanExitCode !== 0 && !scanOutput?.error && env.SCAN_STDERR_PATH
+    ? messageHead(shortenAbsolutePaths(readFileSync(env.SCAN_STDERR_PATH, "utf8")))
+    : undefined;
 
   const runGit = async (args) => {
     const result = await execFileResult("git", args, {});
@@ -633,7 +645,8 @@ async function main() {
     maxNodes: env.MAX_NODES,
     maxEdges: env.MAX_EDGES,
     scanExitCode,
-    scanOutput: readScanOutput(env.SCAN_OUTPUT_PATH),
+    scanOutput,
+    scanMessage,
     strict: env.STRICT === "true",
     depgraphVersion: env.DEPGRAPH_VERSION ?? "unknown",
     runGit,
@@ -641,15 +654,16 @@ async function main() {
     onWarning: (text) => console.log(`::warning::${text}`),
   });
   writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+  const count = report.scan.impact_available === false ? "" : report.totals.impacted;
   if (env.GITHUB_OUTPUT) {
-    appendFileSync(env.GITHUB_OUTPUT, `impacted-count=${report.totals.impacted}\nscan-status=${report.scan.status}\n`);
+    appendFileSync(env.GITHUB_OUTPUT, `impacted-count=${count}\nscan-status=${report.scan.status}\n`);
   }
   console.log(
-    `depgraph pr-impact: ${report.totals.changed} changed file(s), ${report.totals.impacted} impacted node(s), scan ${report.scan.status}, impact-mode ${report.impact_mode.used}`,
+    `depgraph pr-impact: ${report.totals.changed} changed file(s), ${count === "" ? "impact unavailable" : count + " impacted node(s)"}, scan ${report.scan.status}, impact-mode ${report.impact_mode.used}`,
   );
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (isEntryPoint(import.meta.url)) {
   main().catch((error) => {
     console.error(`depgraph pr-impact collect: ${error.message}`);
     process.exit(1);

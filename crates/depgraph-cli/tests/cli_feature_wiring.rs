@@ -275,6 +275,27 @@ fn impact_filters_paths_exact_file_and_attempt() {
 }
 
 #[test]
+fn empty_graph_filters_are_usage_errors() {
+    let f = Fixture::new();
+    for args in [
+        &["impact", "file:lib.go"][..],
+        &["deps", "file:lib.go"],
+        &["dependents", "file:lib.go"],
+        &["why", "file:mid.go", "file:lib.go"],
+        &["export", "--format", "json"],
+    ] {
+        for flag in ["phase", "profile", "session", "environment"] {
+            f.cli(args)
+                .arg(format!("--{flag}"))
+                .arg(if flag == "phase" { "" } else { "  " })
+                .assert()
+                .code(2)
+                .stderr(contains(format!("{flag} filter must not be empty")));
+        }
+    }
+}
+
+#[test]
 fn incompatible_options_are_usage_errors() {
     let f = Fixture::new();
     for args in [
@@ -407,6 +428,107 @@ fn deleted_nodes_and_dependents_use_the_base_graph() {
     .assert()
     .code(0)
     .stdout(contains("deleted_nodes=1 impacts=0"));
+}
+
+#[test]
+fn python_exact_rename_keeps_the_caller_of_a_deleted_file() {
+    let f = Fixture::empty();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&f.root)
+            .args([
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Test",
+            ])
+            .args(args)
+            .assert()
+            .code(0);
+    };
+    git(&["init", "--quiet"]);
+    fs::write(f.root.join("gone.py"), "value = 1\n").unwrap();
+    fs::write(
+        f.root.join("old.py"),
+        "import gone\ndef run(): return gone.value\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--no-gpg-sign", "-m", "before"]);
+    let scan = || {
+        let run = f
+            .cli(&["scan", "--json"])
+            .env_remove("DEPGRAPH_PYTHON_WORKER")
+            .assert()
+            .code(0);
+        let out: Value = serde_json::from_slice(&run.get_output().stdout).unwrap();
+        out["scan_id"].as_str().unwrap().to_owned()
+    };
+    let base = scan();
+    git(&["mv", "old.py", "new.py"]);
+    git(&["rm", "gone.py"]);
+    let changes = depgraph_core::read_git_changed_set(&f.root, "HEAD").unwrap();
+    assert!(
+        changes
+            .changes
+            .iter()
+            .any(|change| change.status == "renamed" && change.similarity == Some(100))
+    );
+    let check_move = || {
+        let target = scan();
+        let result = f.json(&[
+            "deleted-impact",
+            "--base-scan-id",
+            &base,
+            "--target-scan-id",
+            &target,
+        ]);
+        let deleted = result["data"]["deleted_nodes"].as_array().unwrap();
+        assert_eq!(
+            deleted
+                .iter()
+                .map(|node| node["properties"]["path"].as_str())
+                .collect::<Vec<_>>(),
+            [Some("gone.py")]
+        );
+        let caller = result["data"]["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["node"]["properties"]["path"] == "old.py")
+            .expect("移動前の依存元");
+        assert_eq!(caller["still_present_in_target"], true);
+    };
+    check_move();
+    git(&["commit", "--no-gpg-sign", "-m", "after"]);
+    check_move();
+}
+
+#[test]
+fn changed_tests_omit_deleted_and_renamed_sources_even_if_reached_indirectly() {
+    let f = Fixture::new();
+    fs::remove_file(f.root.join("direct_test.go")).unwrap();
+    Command::new("git")
+        .current_dir(&f.root)
+        .args(["mv", "indirect_test.go", "moved_test.go"])
+        .assert()
+        .code(0);
+    for args in [
+        &["affected-tests", "--changed", "HEAD"][..],
+        &["affected-tests", "file:lib.go", "--changed", "HEAD"],
+    ] {
+        let result = f.json(args);
+        assert_eq!(result["data"]["file_paths"], json!(["moved_test.go"]));
+        assert_eq!(result["data"]["tests"], json!([]));
+        assert_eq!(
+            result["data"]["unmapped_test_files"],
+            json!(["moved_test.go"])
+        );
+        assert_eq!(
+            result["data"]["run_hints"],
+            json!([{"runner":"go","package_path":"."}])
+        );
+    }
 }
 
 #[test]
