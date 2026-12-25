@@ -153,6 +153,25 @@ test("a project without the alias adds its own target for the import", async (co
   }
 });
 
+test("a project without the alias keeps a declared package that is not installed", async (context) => {
+  const { resolver, root, workspace } = await resolverFor(context, {
+    "package.json": { ...PACKAGE, workspaces: ["packages/*"], dependencies: { react: "^19.0.0", "@app/lib": "workspace:*" } },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { compilerOptions: { paths: { react: ["./shim.ts"], "@app/lib": ["./shim.ts"] } }, include: ["."] },
+    "tsconfig.server.json": {},
+    "packages/lib/package.json": { name: "@app/lib", version: "1.0.0", exports: "./dist/index.js" },
+    "shim.ts": "export {};",
+    "main.ts": "export {};",
+  });
+  const resolve = (specifier: string) => resolver.resolve(importOf(specifier), path.join(root, "main.ts"), workspace.packages[0]!);
+  const react = await resolve("react");
+  assert.deepEqual([react.status, react.targets.map(({ kind }) => kind)], ["candidates", ["external_package", "file"]]);
+  // The package is there without its built file, so the lookup that found nothing is recorded.
+  const library = await resolve("@app/lib");
+  assert.deepEqual([library.status, library.targets.map(({ kind }) => kind)], ["candidates", ["file"]]);
+  assert.deepEqual(library.unlocated?.packages.map((entry) => entry.missingPaths.includes("packages/lib/dist/index.js")), [true]);
+});
+
 test("a package import through an uncertain alias stays uncertain", async (context) => {
   const { resolve } = await resolverFor(context, {
     "package.json": { ...PACKAGE, imports: { "#x": "@/x" } },

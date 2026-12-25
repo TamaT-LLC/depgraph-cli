@@ -1727,8 +1727,7 @@ async function refineTypeScriptDependencyDelta(
       continue;
     }
     const condition = aggregateConditions(targetConditions);
-    // One target can still be uncertain, as when only some projects have the path alias.
-    const isCandidate = targets.length > 1 || (resolution.status === "candidates" && resolution.targets.length === 1);
+    const isCandidate = targets.length > 1 || resolution.mayHaveOtherTargets === true;
     const status = hasExternal ? "external" : isCandidate ? "candidates" : "resolved";
     const precision = hasExternal
       ? resolution.precision === "exact" ? "exact" : "heuristic"

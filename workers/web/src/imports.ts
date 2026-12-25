@@ -93,6 +93,8 @@ export interface Resolution {
    * recorded then: relative and computed references do not name a package.
    */
   unlocated?: UnlocatedTargets;
+  /** The reference can lead elsewhere in a way that no target shows, as when an alias comes from a config that was not read. */
+  mayHaveOtherTargets?: boolean;
 }
 
 interface FileLookup {
@@ -160,6 +162,9 @@ interface LoadedConfig extends ProjectConfig {
   /** Stands for a parent that was not read, whose options are not known. */
   isUnread: boolean;
 }
+
+/** The file that an `extends` entry names, or why it is not read. */
+type ExtendedConfig = { file: string; reason?: undefined } | { file?: undefined; reason: string };
 
 interface ParsedAliasRules {
   rules: readonly AliasRule[];
@@ -2197,10 +2202,11 @@ function knowsPaths(chain: readonly LoadedConfig[]): boolean {
   return chain.slice(chain.findLastIndex(declaresPaths) + 1).every(({ isUnread }) => !isUnread);
 }
 
+const UNKNOWN_CONFIG_REASON = "path_alias_config_unresolved";
 const DIFFERING_PROJECTS_REASON = "path_alias_differs_between_projects";
 
 function aliasUncertainty(projects: readonly TypeScriptProject[], isAgreed: boolean): string | null {
-  if (projects.some(({ knowsRules }) => !knowsRules)) return "path_alias_config_unresolved";
+  if (projects.some(({ knowsRules }) => !knowsRules)) return UNKNOWN_CONFIG_REASON;
   return isAgreed ? null : DIFFERING_PROJECTS_REASON;
 }
 
@@ -2527,6 +2533,24 @@ export class ModuleResolver {
     return parsed.rules;
   }
 
+  /** The file that an `extends` entry of a config in the directory names, or why it is not read. */
+  #parentConfigPath(directory: string, parent: string): ExtendedConfig {
+    const portableParent = portableRelativePath(parent);
+    if (portableParent === null) return { reason: "absolute config extends was not loaded in safe mode" };
+    if (!portableParent.startsWith(".")) return { reason: "package-based config extends was not loaded in safe mode" };
+    const named = resolvePortableRepositoryPath(directory, portableParent);
+    if (named === null) return { reason: "extended config escapes the repository" };
+    return this.#extendedFile(named);
+  }
+
+  #extendedFile(named: string): ExtendedConfig {
+    // As in TypeScript, `./tsconfig.base` names `tsconfig.base.json`.
+    const file = [named, `${named}.json`]
+      .map((relativePath) => path.join(this.#root, ...relativePath.split("/")))
+      .find((candidate) => this.#fileSet.has(candidate));
+    return file === undefined ? { reason: "extended config is missing or a symlink" } : { file };
+  }
+
   /** `reportPath` names the config that a problem in this one is reported against. */
   async #loadConfigChain(reportIssue: ConfigIssueReporter, configPath: string, seen: ReadonlySet<string>, extendedBy?: string): Promise<LoadedConfig[]> {
     const absolute = path.resolve(configPath);
@@ -2559,33 +2583,11 @@ export class ModuleResolver {
       ? [config.extends]
       : Array.isArray(config.extends) ? config.extends.filter((item): item is string => typeof item === "string") : [];
     for (const parent of extended) {
-      const portableParent = portableRelativePath(parent);
-      if (portableParent === null) {
-        report(`absolute config extends was not loaded in safe mode: ${parent}`);
-        parents.push(unread);
-        continue;
-      }
-      if (!portableParent.startsWith(".")) {
-        report(`package-based config extends was not loaded in safe mode: ${parent}`);
-        parents.push(unread);
-        continue;
-      }
-      let parentRelative = resolvePortableRepositoryPath(directory, portableParent);
-      if (parentRelative === null) {
-        report(`extended config escapes the repository: ${parent}`);
-        parents.push(unread);
-        continue;
-      }
-      // As in TypeScript, `./tsconfig.base` names `tsconfig.base.json`.
-      const inRepository = (relativePath: string): string => path.join(this.#root, ...relativePath.split("/"));
-      if (!parentRelative.endsWith(".json") && !this.#fileSet.has(inRepository(parentRelative))) parentRelative += ".json";
-      const parentPath = inRepository(parentRelative);
-      if (!this.#fileSet.has(parentPath)) {
-        report(`extended config is missing or a symlink: ${parent}`);
-        parents.push(unread);
-        continue;
-      }
-      const parentChain = await this.#loadConfigChain(reportIssue, parentPath, new Set([...seen, absolute]), reportPath);
+      const parentPath = this.#parentConfigPath(directory, parent);
+      if (parentPath.reason !== undefined) report(`${parentPath.reason}: ${parent}`);
+      const parentChain = parentPath.file === undefined
+        ? []
+        : await this.#loadConfigChain(reportIssue, parentPath.file, new Set([...seen, absolute]), reportPath);
       parents.push(...(parentChain.length === 0 ? [unread] : parentChain));
     }
     return [...parents, { directory, config, reportPath, isUnread: false }];
@@ -3059,7 +3061,8 @@ export class ModuleResolver {
     if (!isDeclarationPackageSpecifier(specifier)) return null;
     const owner = owningPackage(this.#workspace, sourceFile);
     // Repository aliases and workspace sources already have their own confined inventory.
-    return this.#resolveAlias(specifier, sourceFile, true) === null ? owner : null;
+    const aliases = this.#resolveAlias(specifier, sourceFile, true);
+    return aliases === null || isOverriddenInPart(aliases) ? owner : null;
   }
 
   async #installedDeclarationRecord(specifier: string, sourceFile: string, owner: PackageRecord): Promise<ExternalPackageManifest | null> {
@@ -3377,16 +3380,17 @@ export class ModuleResolver {
     const condition = canonicalizeCondition({ op: "any", conditions: targetConditions });
     const conditionNames = [...new Set(selection.targets.flatMap((target) => target.conditions))].sort(compareUtf8);
     const hasHeuristic = entries.some((entry) => entry.precision === "heuristic");
-    const hasCandidates = entries.length > 1 || nestedResolutions.some(({ status }) => status === "candidates");
+    const mayHaveOtherTargets = nestedResolutions.some((resolution) => resolution.mayHaveOtherTargets);
     const reasons = [...new Set([
       ...(conditionNames.length > 0 ? [`package_import_conditions=${conditionNames.join(",")}`] : []),
       ...nestedReasons,
     ])].sort(compareUtf8);
     return {
       status: entries.length === 1 && entries[0]!.target.kind === "external_package" ? "external"
-        : hasCandidates ? "candidates" : "resolved",
+        : entries.length > 1 || mayHaveOtherTargets ? "candidates" : "resolved",
       precision: hasHeuristic ? "heuristic" : entries.length === 1 ? entries[0]!.precision : "overapprox",
       targets: entries.map((entry) => entry.target),
+      ...(mayHaveOtherTargets ? { mayHaveOtherTargets } : {}),
       targetConditions,
       condition,
       reason: reasons.length > 0 ? reasons.join(",") : entries.length === 1 ? null : "multiple_package_import_targets",
@@ -3492,7 +3496,11 @@ export class ModuleResolver {
       || (!useTypesCondition && aliases.files.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
       return builtinResolution(specifier);
     }
-    if (aliases !== null) return aliases.coversEveryProject ? resolutionOfAlias(aliases) : withOrdinaryTargets(aliases, await resolveWithoutAliases());
+    if (aliases !== null) {
+      if (!isOverriddenInPart(aliases)) return resolutionOfAlias(aliases);
+      const { resolution, isLocated } = await resolveWithoutAliases();
+      return withOrdinaryTargets(aliases, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier)));
+    }
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
       [...new Set([
         ...(aliasMissed ? ["path_alias_target_not_found"] : []),
@@ -3628,7 +3636,13 @@ function resolutionOfAlias({ files, uncertainty }: ProjectAliasLookup): Resoluti
     ...(uncertainty === null ? { status: "resolved", precision: "exact" } : { status: "candidates", precision: "overapprox" }),
     targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
     reason: uncertainty,
+    ...(uncertainty === UNKNOWN_CONFIG_REASON ? { mayHaveOtherTargets: true } : {}),
   };
+}
+
+/** Whether the alias finds a file in some of the projects only. */
+function isOverriddenInPart({ files, coversEveryProject }: ProjectAliasLookup): boolean {
+  return files.length > 0 && !coversEveryProject;
 }
 
 /** The outcome of an import where no path alias applies. */
@@ -3647,10 +3661,18 @@ function isExactInEveryProject({ uncertainty }: ProjectAliasLookup, ordinary: Re
   return ordinary.precision === "exact" && uncertainty === DIFFERING_PROJECTS_REASON;
 }
 
-/** Adds what the import means in the projects that find no file through the alias. */
-function withOrdinaryTargets(aliases: ProjectAliasLookup, { resolution, isLocated }: OrdinaryResolution): Resolution {
-  const ofAlias = resolutionOfAlias(aliases);
-  if (!isLocated) return ofAlias;
+/**
+ * Adds what the import means in the projects that find no file through the
+ * alias. `isKnown` is `false` for a package that is only a guess from the name.
+ */
+function withOrdinaryTargets(aliases: ProjectAliasLookup, resolution: Resolution, isKnown: boolean): Resolution {
+  const unlocated = resolution.unlocated === undefined ? {} : { unlocated: resolution.unlocated };
+  const ofAlias = { ...resolutionOfAlias(aliases), ...unlocated };
+  if (!isKnown || resolution.targets.length === 0) return { ...ofAlias, mayHaveOtherTargets: true };
+  return mergedTargets(aliases, ofAlias, resolution);
+}
+
+function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution): Resolution {
   const byTarget = Map.groupBy([ofAlias, resolution].flatMap(conditionedTargetsOf), ({ target }) => resolvedTargetKey(target));
   if (byTarget.size === 1 && isExactInEveryProject(aliases, resolution)) return resolution;
   const entries = [...byTarget].sort(([left], [right]) => compareUtf8(left, right)).map(([, group]) => group);

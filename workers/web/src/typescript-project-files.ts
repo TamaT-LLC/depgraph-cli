@@ -10,87 +10,81 @@ const CONFIG_DIRECTORY_VARIABLE = "${configDir}";
 /** Directories that a wildcard in `include` never enters. */
 const IMPLICITLY_EXCLUDED: ReadonlySet<string> = new Set(["node_modules", "bower_components", "jspm_packages"]);
 
-/** Whether the text continues with the pattern at the offset, where `?` is any character. */
-function continuesWith(text: string, offset: number, pattern: string): boolean {
-  if (!pattern.includes("?")) return text.startsWith(pattern, offset);
-  return offset + pattern.length <= text.length
-    && Array.from({ length: pattern.length }, (_, index) => index)
-      .every((index) => pattern[index] === "?" || pattern[index] === text[offset + index]);
+/** One segment of a pattern, compiled once for the many paths that it is compared with. */
+interface SegmentPattern {
+  readonly isGlobstar: boolean;
+  /** Also decides which segments a `**` can stand for. */
+  readonly matches: (segment: string) => boolean;
 }
 
-/** Finds each part in order at its first place. A later place cannot match more, so there is no backtracking. */
-function containsInOrder(text: string, parts: readonly string[]): boolean {
-  let offset = 0;
-  return parts.every((part) => {
-    while (offset + part.length <= text.length && !continuesWith(text, offset, part)) offset += 1;
-    offset += part.length;
-    return offset <= text.length;
-  });
-}
+const WILDCARD = /[*?]/u;
 
-/** Matches the text between the `*` of a pattern that has at least one. */
-function matchesParts(parts: readonly string[], segment: string): boolean {
-  const start = parts[0]!;
-  const end = parts.at(-1)!;
-  const endOffset = segment.length - end.length;
-  return start.length <= endOffset
-    && continuesWith(segment, 0, start)
-    && continuesWith(segment, endOffset, end)
-    && containsInOrder(segment.slice(start.length, endOffset), parts.slice(1, -1));
-}
-
-/** Matches `*` and `?` against the whole segment. */
-function matchesWildcards(pattern: string, segment: string): boolean {
-  const parts = pattern.split("*");
-  if (parts.length > 1) return matchesParts(parts, segment);
-  return segment.length === pattern.length && continuesWith(segment, 0, pattern);
-}
-
-/** Whether a segment with a wildcard in `include` skips the name: `*` does not mean hidden files or installed packages. */
-function isHiddenFrom(pattern: string, segment: string): boolean {
-  return IMPLICITLY_EXCLUDED.has(segment) || (segment.startsWith(".") && /^[*?]/u.test(pattern));
-}
-
-function matchesIncludedSegment(pattern: string, segment: string): boolean {
-  if (!/[*?]/u.test(pattern)) return pattern === segment;
-  return !isHiddenFrom(pattern, segment) && matchesWildcards(pattern, segment);
-}
-
-/** Adds the positions after a `**`, which can also match no segment. */
-function withSkippedGlobstars(pattern: readonly string[], positions: Iterable<number>): Set<number> {
-  const reached = new Set(positions);
-  // The loop also visits the positions that it adds.
-  for (const position of reached) if (pattern[position] === "**") reached.add(position + 1);
-  return reached;
-}
-
-/** The positions in the pattern after one more path segment. */
-function advance(
-  pattern: readonly string[],
-  positions: ReadonlySet<number>,
-  matches: (expected: string) => boolean,
-): Set<number> {
-  const next = [...positions]
-    .filter((position) => position < pattern.length && matches(pattern[position]!))
-    .map((position) => pattern[position] === "**" ? position : position + 1);
-  return withSkippedGlobstars(pattern, next);
-}
-
-function includesPath(pattern: readonly string[], segments: readonly string[]): boolean {
-  let positions = withSkippedGlobstars(pattern, [0]);
-  for (const segment of segments) {
-    positions = advance(pattern, positions, (expected) => matchesIncludedSegment(expected, segment));
+/** The next row of the table, whose entry `n` tells whether the pattern so far matches the first `n` characters. */
+function afterCharacter(matched: readonly boolean[], expected: string, text: string): boolean[] {
+  if (expected === "*") {
+    const first = matched.indexOf(true);
+    return matched.map((_, length) => first >= 0 && length >= first);
   }
-  return positions.has(pattern.length);
+  return matched.map((_, length) => length > 0 && matched[length - 1]! && (expected === "?" || expected === text[length - 1]));
+}
+
+/** Most patterns have one `*`, as in `*.ts`, and need no table. */
+function oneStarMatcher(pattern: string): SegmentPattern["matches"] {
+  const [start, end] = pattern.split("*") as [string, string];
+  const shortest = start.length + end.length;
+  return (segment) => segment.length >= shortest && segment.startsWith(start) && segment.endsWith(end);
+}
+
+/** Matches `*` and `?` against the whole segment, without backtracking. */
+function wildcardMatcher(pattern: string): SegmentPattern["matches"] {
+  if (!WILDCARD.test(pattern)) return (segment) => segment === pattern;
+  if (/^\*+$/u.test(pattern)) return () => true;
+  if (/^[^*?]*\*[^*?]*$/u.test(pattern)) return oneStarMatcher(pattern);
+  const characters = pattern.split("");
+  return (segment) => characters.reduce(
+    (matched, expected) => afterCharacter(matched, expected, segment),
+    Array.from({ length: segment.length + 1 }, (_, length) => length === 0),
+  )[segment.length]!;
+}
+
+/** A wildcard in `include` does not mean hidden files or installed packages. */
+function includedSegmentMatcher(pattern: string): SegmentPattern["matches"] {
+  const matches = wildcardMatcher(pattern);
+  if (!WILDCARD.test(pattern)) return matches;
+  const skipsHidden = /^[*?]/u.test(pattern);
+  return (segment) => !IMPLICITLY_EXCLUDED.has(segment) && !(skipsHidden && segment.startsWith(".")) && matches(segment);
+}
+
+function compiled(pattern: readonly string[], matcher: typeof wildcardMatcher): SegmentPattern[] {
+  return pattern.map((segment) => ({ isGlobstar: segment === "**", matches: matcher(segment) }));
+}
+
+function afterGlobstar(matched: readonly boolean[], matches: SegmentPattern["matches"], segments: readonly string[]): boolean[] {
+  const next = [matched[0]!];
+  for (const [index, segment] of segments.entries()) next.push(matched[index + 1]! || (next[index]! && matches(segment)));
+  return next;
+}
+
+function afterSegment(matched: readonly boolean[], { isGlobstar, matches }: SegmentPattern, segments: readonly string[]): boolean[] {
+  if (isGlobstar) return afterGlobstar(matched, matches, segments);
+  return [false, ...segments.map((segment, index) => matched[index]! && matches(segment))];
+}
+
+/** Whether the pattern matches the first `n` segments, for each `n`. */
+function matchedPrefixes(pattern: readonly SegmentPattern[], segments: readonly string[]): boolean[] {
+  return pattern.reduce(
+    (matched, expected) => afterSegment(matched, expected, segments),
+    [true, ...segments.map(() => false)],
+  );
+}
+
+function includesPath(pattern: readonly SegmentPattern[], segments: readonly string[]): boolean {
+  return matchedPrefixes(pattern, segments)[segments.length]!;
 }
 
 /** `exclude` also covers everything below a directory that it matches. */
-function excludesPath(pattern: readonly string[], segments: readonly string[]): boolean {
-  let positions = withSkippedGlobstars(pattern, [0]);
-  return segments.some((segment) => {
-    positions = advance(pattern, positions, (expected) => matchesWildcards(expected, segment));
-    return positions.has(pattern.length);
-  });
+function excludesPath(pattern: readonly SegmentPattern[], segments: readonly string[]): boolean {
+  return matchedPrefixes(pattern, segments).includes(true, 1);
 }
 
 /** The value of an option in the last config of the chain that sets it, with paths relative to the repository. */
@@ -150,8 +144,10 @@ export function projectFileMatcher(chain: readonly ProjectConfig[]): (relativePa
   const files = inheritedPatterns(chain, "files");
   const listed = new Set(files?.map((segments) => segments.join("/")));
   const include = inheritedPatterns(chain, "include") ?? (files === undefined ? [repositorySegments(chain.at(-1)!.directory, "**/*")!] : []);
-  const included = include.flatMap(includePattern).map((pattern) => ({ pattern, start: literalStart(pattern) }));
-  const excluded = inheritedPatterns(chain, "exclude") ?? outputDirectories(chain);
+  const included = include.flatMap(includePattern).map((pattern) => (
+    { pattern: compiled(pattern, includedSegmentMatcher), start: literalStart(pattern) }
+  ));
+  const excluded = (inheritedPatterns(chain, "exclude") ?? outputDirectories(chain)).map((pattern) => compiled(pattern, wildcardMatcher));
   return (relativePath) => {
     if (listed.has(relativePath)) return true;
     // Most files are far from most of the projects that a config references.
