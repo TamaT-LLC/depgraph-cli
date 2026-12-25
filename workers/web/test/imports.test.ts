@@ -1194,7 +1194,7 @@ test("a workspace directory whose name cannot be published gets no published can
   const resolver = await ModuleResolver.create(workspace, files);
   const { status, precision, reason, targets } = await resolver.resolve(rawDependency("_components"), files[3]!, workspace.packages.find(({ name }) => name === "root")!);
   assert.deepEqual(targets.map((target) => target.kind === "file" ? target.absolutePath : target.kind), [files[2]]);
-  assert.deepEqual([status, precision, reason], ["resolved", "heuristic", "package_declaration_not_found"]);
+  assert.deepEqual([status, precision, reason], ["resolved", "heuristic", "package_exports_conditions=main"]);
 });
 
 test("a query on a package subpath leads to the file only outside TypeScript", async (context) => {
