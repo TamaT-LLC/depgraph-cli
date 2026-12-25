@@ -1134,7 +1134,7 @@ test("only a specifier that can name an npm package, or that the repository list
     const { status, reason } = await resolver.resolve(rawDependency(specifier), path.join(root, "src", "main.ts"), workspace.packages[0]!);
     return [status, reason];
   };
-  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "node_modules/x", "@/x?raw", "node_modules?raw"]) {
+  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "raw-loader?esModule=false!./x", "node_modules/x", "@/x?raw", "node_modules?raw"]) {
     assert.deepEqual([specifier, ...await resolved(specifier)], [specifier, "unresolved", "package_name_invalid"]);
   }
   // The scan read the alias, so the reason also names the missing target.
@@ -1148,6 +1148,33 @@ test("only a specifier that can name an npm package, or that the repository list
     assert.deepEqual(await resolved(`~locked${suffix}`), ["external", "external_package_files_unavailable"], suffix);
     assert.deepEqual(await resolved(`~installed${suffix}`), ["external", "package_exports_conditions=main"], suffix);
   }
+});
+
+test("a query on a package subpath leads to the file only outside TypeScript", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-package-query-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents = new Map([
+    ["package.json", JSON.stringify({ name: "root", workspaces: ["packages/*"] })],
+    ["packages/app/package.json", JSON.stringify({ name: "app", dependencies: { "@fx/ui": "workspace:*" } })],
+    ["packages/app/main.ts", "export {};\n"],
+    ["packages/ui/package.json", JSON.stringify({ name: "@fx/ui", version: "1.0.0" })],
+    ["packages/ui/component.ts", "export {};\n"],
+  ]);
+  for (const [relative, content] of contents) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const files = [...contents.keys()].map((relative) => path.join(root, relative));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const app = workspace.packages.find((record) => record.name === "app")!;
+  const targetsOf = async (useTypesCondition: boolean) => {
+    const dependency = rawDependency("@fx/ui/component?raw", { useTypesCondition });
+    const { targets } = await resolver.resolve(dependency, path.join(root, "packages/app/main.ts"), app);
+    return targets.map((target) => target.kind === "file" ? path.relative(root, target.absolutePath) : target.kind);
+  };
+  assert.deepEqual(await targetsOf(false), ["packages/ui/component.ts"]);
+  assert.deepEqual(await targetsOf(true), []);
 });
 
 test("mixed package export-map and condition keys fail closed", async (context) => {

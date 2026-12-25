@@ -1081,11 +1081,6 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
   }
 }
 
-function packageNameOf(specifier: string): string {
-  if (specifier.startsWith("@")) return specifier.split("/").slice(0, 2).join("/");
-  return specifier.split("/")[0] ?? specifier;
-}
-
 /**
  * Whether a package on npm can have the name, including old names with
  * capitals. `@/x`, `~/x` and `$lib/x` have the shape of a path alias. A few old
@@ -1102,9 +1097,18 @@ function hasScheme(specifier: string): boolean {
   return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
 }
 
-/** Drops a bundler query such as `?raw`, or a fragment, which names no package. A loader or a host reads its own. */
+/**
+ * Drops a bundler query such as `?raw`, or a fragment, which names no package.
+ * A scheme reads its own query, and so does a loader in `loader?option!./x`.
+ */
 function withoutQuery(specifier: string): string {
-  return hasScheme(specifier) ? specifier : specifier.replace(/[?#].*$/u, "");
+  return hasScheme(specifier) || specifier.includes("!") ? specifier : specifier.replace(/[?#].*$/u, "");
+}
+
+function packageNameOf(specifierWithQuery: string): string {
+  const specifier = withoutQuery(specifierWithQuery);
+  if (specifier.startsWith("@")) return specifier.split("/").slice(0, 2).join("/");
+  return specifier.split("/")[0] ?? specifier;
 }
 
 function subpathOf(specifier: string): string {
@@ -3344,7 +3348,7 @@ export class ModuleResolver {
     if (aliases?.files.length === 0) {
       const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
       const isLocated = leadsToFileOrBuiltin(fallback)
-        || (fallback.targets.length > 0 && await this.#isInstalled(owner, withoutQuery(specifier), bareLookupDirectory));
+        || (fallback.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
       if (isLocated) return fallback;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]) };
@@ -3381,8 +3385,9 @@ export class ModuleResolver {
         aliasMissed,
       );
     }
-    const packageSpecifier = withoutQuery(specifier);
-    const packageName = packageNameOf(packageSpecifier);
+    const packageName = packageNameOf(specifier);
+    // As for relative specifiers, TypeScript looks for a file whose name has the query.
+    const packageSpecifier = useTypesCondition ? specifier : withoutQuery(specifier);
     const selfReferenceEnabled = owner.name === packageName
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
@@ -3406,8 +3411,8 @@ export class ModuleResolver {
     if (
       isUnlisted
       && !canNamePackage(packageName)
-      && !hasScheme(packageSpecifier)
-      && !await this.#isInstalled(owner, packageSpecifier, bareLookupDirectory)
+      && !hasScheme(specifier)
+      && !await this.#isInstalled(owner, specifier, bareLookupDirectory)
     ) {
       return {
         status: "unresolved",
