@@ -77,8 +77,8 @@ export interface Workspace {
 export interface PackageInstallSelection {
   workspacePackages: PackageRecord[];
   externalInstances: readonly LockInstance[];
-  /** The dependency declares the path of the package, whose own name can differ or be absent. */
-  matchedByPath: boolean;
+  /** The dependency is declared as local (`workspace:`, `file:`, `link:`, or `portal:`), so it means these packages. */
+  declaredLocal: boolean;
   precision: "exact" | "overapprox" | "heuristic";
   reason: string | null;
 }
@@ -194,9 +194,9 @@ function semverSatisfiesAlternative(version: Semver, range: string): boolean | n
   return null;
 }
 
-/** The directory or archive that a dependency declares by its path instead of a package name. */
+/** The directory or archive that a `file:`, `link:`, or `portal:` dependency names. */
 export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
-  const reference = declared.match(/^(?:(?:file|link|portal):|workspace:(?=\.))(.+)$/u)?.[1];
+  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
   if (reference === undefined) return undefined;
   try {
     return path.resolve(owner.absolutePath, decodeURIComponent(reference));
@@ -211,9 +211,10 @@ function explicitLocalPackages(
   namedLocal: PackageRecord[],
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
+  if (declared.startsWith("workspace:")) return namedLocal;
   const target = declaredLocalPath(owner, declared);
-  if (target !== undefined) return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
-  return declared.startsWith("workspace:") ? namedLocal : null;
+  if (target === undefined) return null;
+  return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
 }
 
 export function selectPackageInstallCandidates(
@@ -232,7 +233,7 @@ export function selectPackageInstallCandidates(
       return {
         workspacePackages: explicit,
         externalInstances: [],
-        matchedByPath: declaredLocalPath(owner, declared) !== undefined,
+        declaredLocal: true,
         precision: explicit.length === 1 ? "exact" : explicit.length > 1 ? "overapprox" : "heuristic",
         reason: explicit.length === 1 ? null : explicit.length > 1 ? "multiple_explicit_workspace_package_instances" : "explicit_local_package_target_not_found",
       };
@@ -250,7 +251,7 @@ export function selectPackageInstallCandidates(
   const correlated = correlatedImporterInstances(locked, name, declared, lockedImport);
   if (correlated.length === 1) {
     return {
-      workspacePackages: [], externalInstances: correlated, matchedByPath: false, precision: "exact",
+      workspacePackages: [], externalInstances: correlated, declaredLocal: false, precision: "exact",
       reason: "package_instance_from_lockfile_importer",
     };
   }
@@ -275,7 +276,7 @@ export function selectPackageInstallCandidates(
   return {
     workspacePackages: localMatches,
     externalInstances,
-    matchedByPath: false,
+    declaredLocal: false,
     precision: candidateCount > 1 ? "overapprox" : uncertain || lockedMatches.length === 0 ? "heuristic" : "exact",
     reason: mixed
       ? "workspace_and_external_package_candidates"
@@ -1378,11 +1379,12 @@ export function hasPackageName({ manifest }: PackageRecord): boolean {
 
 /**
  * A manifest such as `{"type":"module"}` configures a directory of the package
- * around it, so core counts its files for both. An application without a name
- * has dependencies or scripts.
+ * around it, so core counts its files for both. An application without a name is
+ * private or has dependencies or scripts.
  */
 function onlyConfiguresDirectory(record: PackageRecord): boolean {
-  return !hasPackageName(record) && record.dependencies.size === 0 && !Object.hasOwn(record.manifest, "scripts");
+  const isApplication = record.manifest.private === true || record.dependencies.size > 0 || Object.hasOwn(record.manifest, "scripts");
+  return !hasPackageName(record) && !isApplication;
 }
 
 export function packageProperties(record: PackageRecord, manager: string): Record<string, JsonValue> {

@@ -280,7 +280,13 @@ pub(super) fn list_unevaluated_references_bounded(
     maximum_work: usize,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<(Vec<PolicyUnevaluatedReference>, bool)> {
-    if rules.is_empty() {
+    let has_unlocated_targets = |evidence: &EvidenceRecord| {
+        evidence
+            .properties
+            .get(UNLOCATED_TARGETS_PROPERTY)
+            .is_some()
+    };
+    if rules.is_empty() || !snapshot.evidence.iter().any(has_unlocated_targets) {
         return Ok((Vec::new(), false));
     }
     let mut work = PolicyEvaluationWork::new(maximum_work);

@@ -14,7 +14,7 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `scan` と `policy` は、workspace パッケージのファイルが見つからず、`layer_boundary` と `forbidden_dependency` のファイル境界を評価できなかった参照を `unevaluated_references` に出力します（#705）。ルール ID、参照元、specifier、未解決の理由、パッケージ、見つからなかったパスを示します。公開先の `dist` が未生成のときに、違反 0 件と評価漏れを区別できます。一覧は先頭の 1,000 件までで、パスの長さにも上限があります。載っていない参照やパスがあるかもしれないときは、`unevaluated_references_incomplete` を `true` にします。
 - 違反には数えないため、`summary`、終了コード、`--fail-on` の判定は変わりません。1 件もなければ JSON の項目を省きます。
 - 結果の `schema_version` は `1.0` のままです。知らない項目を拒む v0.7.8 以前の `depgraph-core` の `PolicyResult` では、この項目を含む JSON を読み込めません。
-- `link:`、`file:`、`portal:` の依存名がパッケージの `name` と違うとき、`renamed/browser` のようなサブパスの公開先を正しく調べます。`workspace:../lib` のように相対パスで書いた依存も、そのパスのパッケージとして解決します。
+- `link:`、`file:`、`portal:` の依存名がパッケージの `name` と違うとき、`renamed/browser` のようなサブパスの公開先を正しく調べます。
 - 対象、CI での使い方、含まれない出力は [Architecture policy contract](../reference/architecture-policy.md) に記載します。
 
 ## `cloudflare:workers` をランタイム提供の外部依存として扱う

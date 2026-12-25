@@ -83,8 +83,10 @@ export interface Resolution {
   /** Per-target conditions, in the same order as targets. */
   targetConditions?: Condition[];
   /**
-   * Also present when other candidates of the same reference were found. When a
-   * reference without targets lacks it, nobody has established where it leads.
+   * Also present when other candidates of the same reference were found. Without
+   * it, a `#` import that drops the resolution counts its search as incomplete.
+   * Nothing is recorded for the reference itself: relative and computed
+   * references do not name a package.
    */
   unlocated?: UnlocatedTargets;
 }
@@ -2083,8 +2085,7 @@ export class ModuleResolver {
   readonly #nodeModulesPackageProbe = new Map<string, Promise<{ lexicalBoundary: boolean; record: ExternalPackageManifest | null }>>();
   readonly #confinedFileCache = new Map<string, Promise<string | null>>();
   readonly #parsedJsoncConfigs = new Map<string, Promise<Record<string, unknown> | null>>();
-  /** The packages that any manifest of the workspace depends on. */
-  readonly #declaredPackageNames: ReadonlySet<string>;
+  readonly #packageByPath: ReadonlyMap<string, PackageRecord>;
   readonly #resolveCache = new Map<string, Promise<Resolution>>();
   readonly #declarationIssues = new Map<string, ResolverIssue>();
   readonly #directoryPackageEntries = new Map<string, string[]>();
@@ -2094,7 +2095,7 @@ export class ModuleResolver {
     this.#root = workspace.root;
     this.#workspace = workspace;
     this.#fileSet = new Set(allFiles.map((file) => path.resolve(file)));
-    this.#declaredPackageNames = new Set(workspace.packages.flatMap((record) => [...record.dependencies.keys()]));
+    this.#packageByPath = new Map(workspace.packages.map((record) => [record.relativePath, record]));
     this.#sourceOwnerIds = new Set(allFiles
       .filter((file) => WEB_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase()))
       .map((file) => owningPackage(workspace, path.resolve(file)).id));
@@ -2576,12 +2577,12 @@ export class ModuleResolver {
 
   /**
    * A local dependency can declare a package of the repository that the scan does
-   * not know, for example `link:../lib/dist` before a build. An archive holds a
-   * published package.
+   * not know, for example `link:../lib/dist` before a build. `workspace:` always
+   * does; a path can lead out of the repository or to an archive.
    */
-  #canLeadIntoRepository(owner: PackageRecord, declared: string): boolean {
-    const target = declaredLocalPath(owner, declared) ?? owner.absolutePath;
-    return isWithinRoot(this.#root, target) && !/\.t(?:ar\.)?gz$/u.test(target);
+  #declaresRepositoryPackage(owner: PackageRecord, declared: string): boolean {
+    const target = declaredLocalPath(owner, declared);
+    return target === undefined || (isWithinRoot(this.#root, target) && !/\.t(?:ar\.)?gz$/u.test(target));
   }
 
   /** Where the targets of a resolution lead when all of them are dropped. */
@@ -2642,7 +2643,7 @@ export class ModuleResolver {
     workspaceMatches: PackageRecord[],
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
-    matchedByPath = false,
+    declaredLocal = false,
   ): Promise<Resolution> {
     const resolved = await Promise.all(workspaceMatches.map((record) => (
       this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind)
@@ -2651,7 +2652,7 @@ export class ModuleResolver {
     const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => {
       const record = workspaceMatches[index]!;
       // A package without a name otherwise matches by its directory name, which no specifier means.
-      const importable = matchedByPath || hasPackageName(record);
+      const importable = declaredLocal || hasPackageName(record);
       if (entry.targets.length > 0 || !importable) return [];
       return [this.#unlocatedTargetsOfLookup(record, entry.candidates, entry.searchComplete)];
     }));
@@ -3255,7 +3256,7 @@ export class ModuleResolver {
     // TypeScript falls back to ordinary resolution when a pattern finds no file.
     if (aliases !== null && aliases.length === 0) {
       const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
-      return afterMissedAlias(fallback, this.#declaredPackageNames);
+      return afterMissedAlias(fallback, [owner, this.#packageByPath.get(owner.workspaceRoot)]);
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
@@ -3315,7 +3316,7 @@ export class ModuleResolver {
         precision: "heuristic",
         targets: [],
         reason: unresolvedReason(selection.reason),
-        unlocated: this.#canLeadIntoRepository(owner, declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
+        unlocated: declared !== null && this.#declaresRepositoryPackage(owner, declared) ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
       };
     }
     const resolutions: Resolution[] = [];
@@ -3325,7 +3326,7 @@ export class ModuleResolver {
         selection.workspacePackages,
         useTypesCondition,
         moduleKind,
-        selection.matchedByPath,
+        selection.declaredLocal,
       ));
     }
     if (selection.externalInstances.length > 0) {
@@ -3399,12 +3400,13 @@ export class ModuleResolver {
 /**
  * The missing file of a path alias is not recorded. It matters when the fallback
  * finds nothing either: no target, or only a package that is not installed and
- * that no manifest depends on. The lockfile alone can hold an unrelated package
- * of the same name.
+ * that neither the owner nor the root of its workspace depends on. The lockfile
+ * and other manifests can hold an unrelated package of the same name.
  */
-function afterMissedAlias(fallback: Resolution, declaredPackageNames: ReadonlySet<string>): Resolution {
+function afterMissedAlias(fallback: Resolution, dependents: ReadonlyArray<PackageRecord | undefined>): Resolution {
   const found = fallback.targets.some((target) => (
-    target.kind !== "external_package" || fallback.precision === "exact" || declaredPackageNames.has(target.name)
+    target.kind !== "external_package" || fallback.precision === "exact"
+      || dependents.some((record) => record?.dependencies.has(target.name))
   ));
   return found ? fallback : { ...fallback, unlocated: { ...(fallback.unlocated ?? NO_UNLOCATED_TARGETS), complete: false } };
 }
