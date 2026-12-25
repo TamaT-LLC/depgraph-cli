@@ -5,7 +5,6 @@ import {
   isArrowFunction,
   isBlock,
   isCallExpression,
-  isClassDeclaration,
   isExpressionStatement,
   isExportAssignment,
   isFunctionExpression,
@@ -396,9 +395,7 @@ function syntaxExportDefinitionKeys(
     const end = statement.getEnd();
     if (exportName === "default") {
       if (hasModifier(statement, SyntaxKind.ExportKeyword) && hasModifier(statement, SyntaxKind.DefaultKeyword)) {
-        // A class stands for its members. A function does not export what its body declares.
-        const candidates = localDefinitions.filter(({ owner }) => owner.kind === "file" || isClassDeclaration(statement));
-        for (const definition of candidates) {
+        for (const definition of localDefinitions) {
           if (definition.startOffset >= start && definition.endOffset <= end) keys.add(definition.key);
         }
       } else if (isExportAssignment(statement) && !statement.isExportEquals) {
@@ -461,6 +458,19 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     exportProofKey(proof.relativePath, proof.exportPath),
     proof.definitionKeys,
   ]));
+  const isTopLevelClass = (key: string): boolean => {
+    const definition = definitions.get(key);
+    return definition?.graphKind === "type" && definition.owner.kind === "file";
+  };
+  /**
+   * A function does not export what its body declares, nor the members of a
+   * class in there. The members of a class at the top of a module stand for the
+   * class, which is a type.
+   */
+  const isExportable = ({ graphKind, owner }: TypeScriptRawDefinitionDelta["definitions"][number]): boolean => (
+    graphKind === "symbol" && (owner.kind === "file" || isTopLevelClass(owner.key))
+  );
+  const exportableKeys = new Set(input.definitions.definitions.filter(isExportable).map((definition) => definition.key));
   const exportedDefinitionKeys = (relativePath: string, exportName: string): string[] => {
     const proven = proofKeys.get(exportProofKey(relativePath, [exportName])) ?? [];
     return [...new Set([
@@ -470,7 +480,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         input.sourceFiles.get(relativePath),
         definitionsByPath.get(relativePath) ?? [],
       ),
-    ].filter((key) => definitions.get(key)?.graphKind === "symbol"))].sort(compareUtf8);
+    ].filter((key) => exportableKeys.has(key)))].sort(compareUtf8);
   };
   const metadata = new Map<string, SourceMetadata>();
   const metadataFor = (relativePath: string): SourceMetadata | null => {

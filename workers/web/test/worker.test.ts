@@ -3522,6 +3522,7 @@ test("Next Pages Router API routes resolve their default export handler", async 
     "pages/api/renamed.js": "function renamed(req, res) { res.end(); }\nexport { renamed as default };\n",
     "pages/api/service.js": "class Service { service() {} }\nconst service = () => new Service().service();\nexport default service;\n",
     "pages/api/job.js": "export default function job() { class Job { run() {} } new Job().run(); }\n",
+    "pages/api/anonymous.js": "export default async () => { class Task { start() {} } new Task().start(); };\n",
     "pages/api/typed.ts": "function typed() {}\nexport default (typed as Function) satisfies Function;\n",
     "pages/api/shared.js": "export { default } from \"../../server/shared\";\n",
     "server/shared.js": "\n\n\nexport default function shared(req, res) { res.end(); }\n",
@@ -3553,6 +3554,7 @@ test("Next Pages Router API routes resolve their default export handler", async 
     "route_entry handler -> next:pages:api-route:/api/hello",
     "route_entry job -> next:pages:api-route:/api/job",
     "route_entry named -> next:pages:api-route:/api/named",
+    "route_entry pages/api/anonymous.js -> next:pages:api-route:/api/anonymous",
     "route_entry renamed -> next:pages:api-route:/api/renamed",
     "route_entry service -> next:pages:api-route:/api/service",
     "route_entry shared -> next:pages:api-route:/api/shared",
@@ -3561,7 +3563,11 @@ test("Next Pages Router API routes resolve their default export handler", async 
   // The evidence of a re-exported handler stays inside the file that it names.
   const reexported = edges.filter((edge) => edge.evidence[0].path === "pages/api/shared.js");
   assert.deepEqual(reexported.map((edge) => edge.evidence[0].start_line), [1, 1]);
-  assert.ok(!events.some((event) => event.diagnostic?.code === "web.next_component_export_unresolved"));
+  // An anonymous function has no name to link, and the class in its body is not the handler.
+  assert.deepEqual(
+    events.filter((event) => event.diagnostic?.code === "web.next_component_export_unresolved").map((event) => event.diagnostic.path),
+    ["pages/api/anonymous.js"],
+  );
   // A Pages Router handler branches on the method at run time, so no edge claims one.
   const methodRenders = edges.filter((edge) => edge.kind === "renders" && JSON.stringify(edge.condition).includes('"next.method"'));
   assert.deepEqual(methodRenders.map((edge) => names.get(edge.target)).sort(), ["GET", "handle"]);
