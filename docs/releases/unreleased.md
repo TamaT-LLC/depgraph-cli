@@ -84,3 +84,8 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - PATH の `go` がワーカーより新しい言語バージョンで、型情報を読み切れなかったときは、診断 `go_toolchain_newer_than_worker` に両方のバージョンと対処を出します。
 - `golang.org/x/tools` を v0.54.0 に更新しました。`go_call_graph = "vta"` を使うスキャンのプロファイルに記録する解析器の識別子は、`vta@v0.54.0` に変わります。
 - Go 1.27 でビルドしたバイナリは macOS 13 以降を必要とします。
+
+## Deno の設定ファイルを特別扱いしない
+
+- depgraph は Deno に対応しません。`deno.json` と `deno.jsonc` を `package.json` や `tsconfig.json` と同じプロジェクトの設定ファイルとみなす扱いをやめました。
+- これらをソースから import するように変えたとき、`audit` が `public-api-change` を報告しなくなります。`scan` と `health` の結果は変わりません。
