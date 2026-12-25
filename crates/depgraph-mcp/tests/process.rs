@@ -1658,6 +1658,45 @@ fn explicit_store_cli_reads_dedicated_store_from_another_cwd_but_mcp_stays_bound
         .code(2);
 }
 
+/// Windows の 8.3 短縮名と同じく、同じディレクトリを指す別表記で記録された
+/// Store を、正規化した root で起動した MCP が読めることを確かめる。
+#[test]
+fn mcp_matches_a_store_recorded_with_a_non_canonical_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir(&bravo).unwrap();
+    let mut notations = vec![
+        ("parent", temp.path().join("bravo/../alpha")),
+        ("separator", PathBuf::from(format!("{}/", alpha.display()))),
+    ];
+    #[cfg(unix)]
+    {
+        let link = temp.path().join("alpha-link");
+        std::os::unix::fs::symlink(&alpha, &link).unwrap();
+        notations.push(("symlink", link));
+    }
+    for (name, recorded) in notations {
+        let path = temp.path().join(format!("{name}.sqlite"));
+        let snapshot = seed_issue_302_store(&path, &recorded);
+        let context = call_issue_300_tool(
+            &alpha.canonicalize().unwrap(),
+            &path,
+            "get_context",
+            json!({}),
+        );
+        let content = &context["structuredContent"];
+        assert_eq!(content["result"]["snapshot"]["available"], true, "{name}");
+        assert_eq!(content["snapshot_id"], json!(snapshot), "{name}");
+
+        // 別表記を解決しても、別のディレクトリには一致しない。
+        let foreign = call_issue_300_tool(&bravo, &path, "get_context", json!({}));
+        let available = &foreign["structuredContent"]["result"]["snapshot"]["available"];
+        assert_eq!(available, false, "{name}");
+    }
+}
+
 #[test]
 fn shared_store_doctor_isolates_attempts_and_cache_events_before_limiting() {
     let temp = tempfile::tempdir().unwrap();

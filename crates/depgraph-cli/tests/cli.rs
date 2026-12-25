@@ -1465,6 +1465,49 @@ fn node_reference_collector_trace_passes_runtime_validate_and_import() {
 }
 
 #[test]
+fn runtime_import_reaches_an_explicit_dedicated_store_from_another_cwd() {
+    let temporary = tempfile::tempdir().unwrap();
+    let repository = temporary.path().join("repository");
+    let elsewhere = temporary.path().join("elsewhere");
+    fs::create_dir(&repository).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    let trace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../depgraph-core/tests/fixtures/runtime-trace-v1.golden.json");
+    fs::copy(&trace, elsewhere.join("runtime-trace.json")).unwrap();
+    let import = |store_path: &Path| {
+        Command::cargo_bin("depgraph")
+            .unwrap()
+            .current_dir(&elsewhere)
+            .arg("--store")
+            .arg(store_path)
+            .args(["runtime", "import", "runtime-trace.json", "--json"])
+            .assert()
+    };
+
+    let dedicated = temporary.path().join("dedicated.sqlite");
+    seed_runtime_trace_snapshot(&dedicated, &repository);
+    let output = import(&dedicated).code(0);
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(report["scan_id"], "runtime-base");
+
+    // 別の root も記録した共用 Store には、cwd の外から書き込めない。
+    let shared = temporary.path().join("shared.sqlite");
+    seed_runtime_trace_snapshot(&shared, &repository);
+    let mut store = depgraph_store::Store::open(&shared).unwrap();
+    store
+        .start_scan("other-root", &temporary.path().join("other"), false)
+        .unwrap();
+    let before = store.current_snapshot_id().unwrap();
+    assert!(before.is_some());
+    drop(store);
+    import(&shared)
+        .code(2)
+        .stderr(predicate::str::contains("not found"));
+    let store = depgraph_store::Store::open_read_only(&shared).unwrap();
+    assert_eq!(store.current_snapshot_id().unwrap(), before);
+}
+
+#[test]
 fn runtime_import_is_atomic_deduplicated_queryable_and_deterministic() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
@@ -3624,6 +3667,81 @@ fn compiler_precise_refuses_missing_consent_before_paths_pack_or_store() {
             "--build`, `--allow-project-code`, and `--rust-compiler-precise",
         ));
     assert!(!store.exists());
+}
+
+fn write_buildable_crate(directory: &Path) {
+    fs::create_dir_all(directory.join("src")).unwrap();
+    fs::write(
+        directory.join("Cargo.toml"),
+        "[workspace]\n\n[package]\nname='supervisor-fixture'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        directory.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"supervisor-fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(directory.join("src/lib.rs"), "").unwrap();
+}
+
+#[test]
+fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
+    let temporary = tempfile::tempdir().unwrap();
+    let monorepo = temporary.path().join("monorepo");
+    let package = monorepo.join("apps/app");
+    // 文字列としては monorepo で始まるが、別のディレクトリ。
+    let sibling = temporary.path().join("monorepo-other");
+    for directory in [&monorepo, &package, &sibling] {
+        write_buildable_crate(directory);
+    }
+    let resolve = |store_path: &Path, root: &Path| {
+        Command::cargo_bin("depgraph")
+            .unwrap()
+            .arg("--store")
+            .arg(store_path)
+            .args(["resolve", "--build"])
+            .arg(root)
+            .args(["--allow-project-code", "--json"])
+            .assert()
+    };
+
+    let store_path = temporary.path().join("monorepo.sqlite");
+    seed_safe_rust_scan(
+        &store_path,
+        &monorepo.canonicalize().unwrap(),
+        "apps/app/Cargo.toml",
+    );
+    let inside = resolve(&store_path, &package).code(0);
+    let report: serde_json::Value = serde_json::from_slice(&inside.get_output().stdout).unwrap();
+    assert_eq!(report["data"]["status"], "completed", "{report}");
+    assert_eq!(report["data"]["build_evidence"], "promoted", "{report}");
+    let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
+    let promoted = store.current_snapshot_id().unwrap().unwrap();
+    let scan_id = store
+        .completed_snapshot(&promoted)
+        .unwrap()
+        .unwrap()
+        .scan_id;
+    assert_eq!(scan_id, "safe-rust-scan");
+    drop(store);
+
+    // 走査した root と同じでも配下でもない対象は、実行前に拒否する。
+    for (name, scanned, target) in [
+        ("sibling", &monorepo, &sibling),
+        ("parent", &package, &monorepo),
+    ] {
+        let store_path = temporary.path().join(format!("{name}.sqlite"));
+        seed_safe_rust_scan(&store_path, &scanned.canonicalize().unwrap(), "Cargo.toml");
+        let current = |store: &depgraph_store::Store| store.current_snapshot_id().unwrap();
+        let before = current(&depgraph_store::Store::open_read_only(&store_path).unwrap());
+        assert!(before.is_some());
+        resolve(&store_path, target)
+            .code(2)
+            .stderr(predicate::str::contains("not found"));
+        let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
+        assert_eq!(current(&store), before, "{name}");
+        assert!(store.latest_build_audit().unwrap().is_none(), "{name}");
+    }
 }
 
 #[test]
@@ -8047,6 +8165,86 @@ fn issue_458_snapshot_queries_remain_available_after_the_repository_moves() {
         ])
         .assert()
         .success();
+}
+
+/// 配布物は `depgraph-v0.8.0` のような別名で置かれる。`--store` の扱いを
+/// 実行ファイルの名前から推測していると、別名では照会が拒否される。
+#[test]
+fn explicit_store_works_from_another_cwd_under_any_executable_name() {
+    let temporary = tempfile::tempdir().unwrap();
+    let repository = temporary.path().join("repository");
+    let elsewhere = temporary.path().join("elsewhere");
+    let links = temporary.path().join("links");
+    for directory in [&repository, &elsewhere, &links] {
+        fs::create_dir(directory).unwrap();
+    }
+    fs::write(repository.join("README.md"), "fixture\n").unwrap();
+    let binary = PathBuf::from(Command::cargo_bin("depgraph").unwrap().get_program());
+    let versioned = |name: &str| links.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+
+    // Linux の current_exe はリンク先を返すため、改名したコピーでも確かめる。
+    let renamed = versioned("depgraph-renamed");
+    fs::copy(&binary, &renamed).unwrap();
+    let mut executables = vec![binary.clone(), renamed];
+    #[cfg(unix)]
+    {
+        let link = versioned("depgraph-v0.8.0");
+        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        executables.push(link);
+    }
+
+    for (index, executable) in executables.iter().enumerate() {
+        let store_path = temporary.path().join(format!("store-{index}.sqlite"));
+        let run = |cwd: &Path, args: &[&str], code: i32| {
+            let assertion = Command::new(executable)
+                .current_dir(cwd)
+                .arg("--store")
+                .arg(&store_path)
+                .args(args)
+                .assert()
+                .code(code);
+            assertion.get_output().stdout.clone()
+        };
+        let json = |bytes: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        let root = repository.to_str().unwrap();
+        let scan = json(run(&elsewhere, &["scan", root, "--json"], 0));
+        assert_eq!(scan["status"], "completed", "{}", executable.display());
+
+        let created = json(run(
+            &elsewhere,
+            &["snapshot", "create", "base", "--json"],
+            0,
+        ));
+        let snapshot_id = &created["data"]["snapshot"]["id"];
+        assert!(snapshot_id.is_string());
+        let current = json(run(
+            &elsewhere,
+            &["snapshot", "show", "current", "--json"],
+            0,
+        ));
+        assert_eq!(&current["data"]["id"], snapshot_id);
+        let exported = json(run(&elsewhere, &["export", "--format", "json"], 0));
+        assert!(exported["nodes"].is_array());
+
+        // root を明示した doctor は、専用 Store でもその root に限る。
+        let foreign_root = elsewhere.to_str().unwrap();
+        let doctor = json(run(
+            &elsewhere,
+            &["doctor", "--root", foreign_root, "--json"],
+            0,
+        ));
+        assert!(doctor.get("latest_successful_scan_id").is_none());
+
+        // 2 つ目の root が加わった共用 Store では、cwd の所属だけを使う。
+        run(&elsewhere, &["scan", ".", "--json"], 0);
+        run(temporary.path(), &["snapshot", "show", "current"], 2);
+        let own = json(run(
+            &repository,
+            &["snapshot", "show", "current", "--json"],
+            0,
+        ));
+        assert_eq!(&own["data"]["id"], snapshot_id);
+    }
 }
 
 #[test]

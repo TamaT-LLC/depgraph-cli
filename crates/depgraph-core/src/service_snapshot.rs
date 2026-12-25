@@ -195,45 +195,13 @@ impl SnapshotReadRequest {
 }
 
 impl DepgraphService {
-    // CLI の照会は cwd を仮の root としてサービスを作る。明示された
-    // --store がこの接続先と一致する場合だけ専用 Store の読み取りを許す。
-    // argv[0] は使わず、別ホスト、明示 root、別の接続先は常に除外する。
-    fn is_explicit_cli_store(&self) -> bool {
-        use std::{env, path::PathBuf};
-        let config = self.config();
-        if !env::current_exe().is_ok_and(|exe| exe.file_stem() == Some("depgraph".as_ref()))
-            || !env::current_dir()
-                .and_then(|cwd| cwd.canonicalize())
-                .is_ok_and(|cwd| cwd == config.canonical_root())
-        {
-            return false;
-        }
-        let mut args = env::args_os().skip(1);
-        let mut explicit = None;
-        while let Some(arg) = args.next() {
-            if arg == "--" {
-                break;
-            }
-            if arg == "--root" || arg.as_encoded_bytes().starts_with(b"--root=") {
-                return false;
-            }
-            if arg == "--store" {
-                explicit = args.next().map(PathBuf::from);
-            } else if let Some(path) = arg.to_str().and_then(|s| s.strip_prefix("--store=")) {
-                explicit = Some(PathBuf::from(path));
-            }
-        }
-        explicit
-            .and_then(|path| path.canonicalize().ok())
-            .as_deref()
-            == Some(config.store_path())
-    }
-
+    /// 呼び出し元が専用 Store の読み取りを許可していれば、その Store の唯一の
+    /// root に固定する。それ以外は、サービスの root に固定する。
     pub(crate) fn bind_selected_store(
         &self,
         store: &mut depgraph_store::Store,
     ) -> DepgraphServiceResult<()> {
-        if self.is_explicit_cli_store()
+        if self.config().dedicated_store_reads()
             && self.config().repository_root_seal().matches_live_root()
             && store
                 .try_restrict_to_sole_scan_root()
@@ -256,6 +224,24 @@ impl DepgraphService {
             .map_err(DepgraphServiceError::store_operation)
     }
 
+    /// build の対象は、基準のスキャンの root と同じか、その配下にあればよい。
+    /// モノレポの root をスキャンした Store で、各パッケージを build できる。
+    pub(crate) fn bind_build_base(
+        &self,
+        store: &mut depgraph_store::Store,
+        base_scan_id: Option<&str>,
+    ) -> DepgraphServiceResult<()> {
+        if let Some(scan_id) = base_scan_id
+            && self.config().repository_root_seal().matches_live_root()
+            && store
+                .try_restrict_to_enclosing_scan_root(scan_id, self.config().canonical_root())
+                .map_err(DepgraphServiceError::store_operation)?
+        {
+            return Ok(());
+        }
+        self.bind_snapshot_root(store)
+    }
+
     pub(crate) fn open_snapshot_store(
         &self,
         migration_compatible: bool,
@@ -265,16 +251,7 @@ impl DepgraphService {
         } else {
             self.read_store_factory().open()?
         };
-        if migration_compatible
-            || self
-                .config()
-                .capabilities()
-                .contains(crate::DepgraphCapability::StoreWrite)
-        {
-            self.bind_snapshot_root(read_store.store())?;
-        } else {
-            self.bind_selected_store(read_store.store())?;
-        }
+        self.bind_selected_store(read_store.store())?;
         Ok(read_store)
     }
 

@@ -314,6 +314,7 @@ pub struct DepgraphServiceConfig {
     store_parent_identity: Option<crate::service_repository::RepositoryFileIdentity>,
     capabilities: DepgraphCapabilitySet,
     limits: DepgraphServiceLimits,
+    dedicated_store_reads: bool,
 }
 
 /// Opaque server-side seal for one exact repository root.
@@ -384,7 +385,24 @@ impl DepgraphServiceConfig {
             store_parent_identity,
             capabilities,
             limits,
+            dedicated_store_reads: false,
         })
+    }
+
+    /// Let reads follow the only scan root of a dedicated Store.
+    ///
+    /// For a caller whose user named the Store explicitly and whose repository
+    /// root is only the working directory. A Store that records more than one
+    /// scan root stays bound to this configuration's root. Hosts that serve one
+    /// fixed repository, such as the MCP server, must leave this off.
+    #[must_use]
+    pub const fn with_dedicated_store_reads(mut self) -> Self {
+        self.dedicated_store_reads = true;
+        self
+    }
+
+    pub(crate) const fn dedicated_store_reads(&self) -> bool {
+        self.dedicated_store_reads
     }
 
     #[must_use]
