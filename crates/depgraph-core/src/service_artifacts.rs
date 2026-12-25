@@ -834,7 +834,8 @@ impl DepgraphService {
             exit_code: evaluated.exit_code,
         };
         // The unevaluated references follow from the snapshot and the policy, so
-        // the identity does not depend on whether the caller asked for them.
+        // neither digest depends on whether the caller asked for them or the
+        // output limit left room for them.
         result.result_id = stable_id_from_value(
             "policy-evaluation",
             &serde_json::json!({

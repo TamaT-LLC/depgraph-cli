@@ -2105,6 +2105,7 @@ test("references to a workspace package without a located file name the package 
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
+        "#card": "./dist/card.json",
         "#fallback": ["./dist/own.js", "./src/own.ts"],
         "#partial": { browser: "@demo/source", default: "@demo/lib" },
         "#browser": { browser: "@demo/source" },
@@ -2141,6 +2142,8 @@ test("references to a workspace package without a located file name the package 
       'import "@demo/legacy/generated";',
       'import "@demo/legacy/styles";',
       'import type { Card } from "@demo/legacy/component";',
+      'import type { Unbuilt } from "@demo/legacy/unbuilt-component";',
+      'import type { OwnCard } from "#card";',
       'import "@demo/undeclared";',
       'import "@demo/ranged/button";',
       'import "@demo/ranged/dist/worker.js?worker";',
@@ -2200,6 +2203,7 @@ test("references to a workspace package without a located file name the package 
         "./generated": "./dist/routes.gen",
         "./styles": "./dist/lib.css",
         "./component": "./src/Card.astro",
+        "./unbuilt-component": "./dist/Card.astro",
       },
     }),
     "packages/legacy/src/Card.astro": "<p />\n",
@@ -2270,6 +2274,8 @@ test("references to a workspace package without a located file name the package 
     )],
     // The file exists, but a type-only import cannot load it.
     "@demo/legacy/component": [target("@demo/legacy")],
+    "@demo/legacy/unbuilt-component": [target("@demo/legacy", "packages/legacy/dist/Card.astro")],
+    "#card": [target("app", "packages/app/dist/card.json")],
     "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
     // A path alias without a file falls back to the package of the same name.
     "alias-only": undefined,

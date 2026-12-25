@@ -1200,7 +1200,7 @@ class GraphBuilder {
       display_name: record.name,
       properties: {
         ...packageProperties(record, record.manager),
-        // Core counts the files as those of the package that an import names.
+        // Without a name of its own: core counts its files for the enclosing package too.
         ...(enclosing === record ? {} : { enclosing_package_id: enclosing.id }),
       },
     });

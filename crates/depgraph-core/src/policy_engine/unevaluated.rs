@@ -1,11 +1,11 @@
 //! Boundary rules that a missing workspace file leaves incomplete.
 //!
-//! A worker can know which workspace package a reference names and still have no
-//! edge to a file of it: the file does not exist, for example before a build, or
-//! another condition of the same import failed. A boundary rule then reports
-//! nothing for the reference. The worker names the package in the evidence of the
-//! site, and this module lists the reference for each rule that selects files of
-//! the package.
+//! A worker can know which workspace packages a reference leads to and still
+//! have no edge to a file of them: the file does not exist, for example before a
+//! build, or another condition of the same import failed. A boundary rule then
+//! reports nothing for the reference. The worker names the packages in the
+//! evidence of the site, and this module lists the reference for each rule that
+//! selects files of one of them.
 
 use std::{
     cmp::Ordering,
@@ -31,9 +31,13 @@ use crate::policy::{
 /// Site evidence property written by `withUnlocatedTargets` in the Web worker.
 pub(super) const UNLOCATED_TARGETS_PROPERTY: &str = "unlocated_targets";
 
+/// Package node property written by `addPackageNode` in the Web worker for a
+/// nested manifest without a name. Its files also count for this package.
+const ENCLOSING_PACKAGE_PROPERTY: &str = "enclosing_package_id";
+
 /// Total for the specifiers, reasons, locators, and paths of the entries: many
 /// rules can select one reference, and each entry repeats its paths. The entry
-/// limit alone bounds the IDs and evidence positions. This leaves most of
+/// limit alone bounds the IDs. This leaves most of
 /// `DEFAULT_SERVICE_MAX_OUTPUT_BYTES` to the violations and the JSON around the
 /// text, because `policy` drops the whole list when its output is too large.
 pub(super) const MAX_UNEVALUATED_REFERENCES_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -109,10 +113,15 @@ impl UnevaluatedCandidate<'_> {
     }
 
     fn text_bytes(&self) -> usize {
-        let UnlocatedReference { site, source, .. } = self.reference;
+        let UnlocatedReference {
+            site,
+            source,
+            evidence,
+            ..
+        } = self.reference;
         let texts = [&site.specifier, &site.reason].into_iter().flatten();
         texts
-            .chain([&source.locator, &self.package.locator])
+            .chain([&source.locator, &self.package.locator, &evidence.path])
             .map(String::as_str)
             .chain(self.missing_paths.iter().copied())
             .map(str::len)
@@ -326,10 +335,9 @@ fn add_candidates_bounded<'a>(
         if let Some(package_id) = string_property(&node.properties, &["package_id"])
             && packages_with_target_files.insert(package_id)
         {
-            // The Web worker names the package around a nested manifest without a name.
             let package = index.nodes.get(package_id);
             packages_with_target_files.extend(package.and_then(|package| {
-                string_property(&package.properties, &["enclosing_package_id"])
+                string_property(&package.properties, &[ENCLOSING_PACKAGE_PROPERTY])
             }));
         }
     }

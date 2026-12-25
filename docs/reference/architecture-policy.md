@@ -160,7 +160,7 @@ depgraph scan . --json | jq '.policy.unevaluated_references // []'
 | `source`、`evidence` | 参照元のファイルと位置 |
 | `specifier`、`reason`、`site_id` | 参照の文字列、理由、参照の ID。未解決の参照では `depgraph unresolved --json` と共通 |
 | `target_package` | 参照先の workspace パッケージ。探したパスが別の workspace パッケージのものなら、そのパッケージも 1 件になる |
-| `missing_paths` | 探したが、スキャン対象のファイルになかったパス。スクリプトの公開先では、解決時に代わりに使う `.ts` や `.d.ts` なども並べる。JSON 以外の出力では先頭の 3 件と残りの件数を表示する。公開していないサブパスや、条件付き `#` import の別の条件だけが見つからないときは空 |
+| `missing_paths` | 探したが、スキャン対象のファイルになかったパス。スクリプトの公開先では、解決時に代わりに使う `.ts` や `.d.ts` なども並べる。JSON 以外の出力では先頭の 3 件と残りの件数を表示する。公開していないサブパスなど探すパスがないときと、ファイルはあっても辺を作れないときは空 |
 | `profile_id` | 参照を見つけたプロファイル |
 
 - 対象は、`target` が `file` の `layer_boundary` と `forbidden_dependency` です。`deny` から展開したルールも含みます。
