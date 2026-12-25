@@ -26,7 +26,7 @@ use crate::{
 mod unevaluated;
 
 pub(crate) use unevaluated::UNLOCATED_TARGETS_PROPERTY;
-use unevaluated::{FileBoundaryRule, list_unevaluated_references_bounded};
+use unevaluated::{FileBoundaryRule, list_unevaluated_references_bounded, unless_exhausted};
 
 /// What an evaluation computes. A configuration alone asks for violations only.
 #[derive(Clone, Copy)]
@@ -478,7 +478,8 @@ fn evaluate_policy_with_work<'a>(
     // manually assembled value cannot recurse through `Value::clone()` even
     // when the policy has no PublicApiChange rule (the diff path performs the
     // corresponding `from`-side preflight before cloning).
-    validate_snapshot_values_bounded(snapshot, "snapshot", work, is_cancelled)?;
+    let mut list_work = PolicyEvaluationWork::new(work.maximum);
+    validate_snapshot_values_bounded(snapshot, "snapshot", work, &mut list_work, is_cancelled)?;
     let index = SnapshotPolicyIndex::new_bounded(snapshot, work, is_cancelled)?;
     let mut file_boundary_rules = Vec::new();
     let mut violations = BTreeMap::new();
@@ -651,7 +652,7 @@ fn evaluate_policy_with_work<'a>(
             snapshot,
             &index,
             file_boundary_rules,
-            work.maximum,
+            &mut list_work,
             is_cancelled,
         )?;
     let result = PolicyResult {
@@ -816,10 +817,15 @@ fn boundary_policy_config_bounded(
 // operator contract is stricter than arbitrary profile/node metadata.
 const MAX_SNAPSHOT_JSON_DEPTH: usize = 128;
 
+/// Only the list of unevaluated references interprets the unlocated targets, so they
+/// use up `unlocated_targets_work`, which cannot fail the rules. When it runs out,
+/// the rest stays unchecked. The diff can still clone it: callers that limit the work
+/// load their snapshots through serde_json, which has the same depth limit.
 fn validate_snapshot_values_bounded(
     snapshot: &GraphSnapshot,
     description: &str,
     work: &mut PolicyEvaluationWork,
+    unlocated_targets_work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<()> {
     let mut pending = Vec::with_capacity(16);
@@ -887,30 +893,42 @@ fn validate_snapshot_values_bounded(
     }
     for evidence in &snapshot.evidence {
         work.step(is_cancelled)?;
-        let mut validate = |value, work: &mut PolicyEvaluationWork| {
+        let Some(unlocated_targets) = evidence.properties.get(UNLOCATED_TARGETS_PROPERTY) else {
             validate_json_value_bounded_with_buf(
-                value,
+                &evidence.properties,
                 description,
                 MAX_SNAPSHOT_JSON_DEPTH,
                 &mut pending,
                 work,
                 is_cancelled,
-            )
-        };
-        let Some(unlocated_targets) = evidence.properties.get(UNLOCATED_TARGETS_PROPERTY) else {
-            validate(&evidence.properties, work)?;
+            )?;
             continue;
         };
-        // Only the list of unevaluated references reads this property, so its
-        // size must not use up the budget of the rules.
-        validate(
-            unlocated_targets,
-            &mut PolicyEvaluationWork::new(usize::MAX),
-        )?;
-        let properties = evidence.properties.as_object().into_iter().flatten();
-        for (_, value) in properties.filter(|(key, _)| *key != UNLOCATED_TARGETS_PROPERTY) {
-            validate(value, work)?;
+        pending.push((unlocated_targets, 1));
+        unless_exhausted(validate_pending_json_bounded(
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            unlocated_targets_work,
+            is_cancelled,
+        ))?;
+        // A check that ran out of work leaves values behind.
+        pending.clear();
+        // The rules pay for the object and its other entries as usual.
+        work.step(is_cancelled)?;
+        for (key, value) in evidence.properties.as_object().into_iter().flatten() {
+            if key != UNLOCATED_TARGETS_PROPERTY {
+                work.steps(json_key_work(key), is_cancelled)?;
+                pending.push((value, 1));
+            }
         }
+        validate_pending_json_bounded(
+            description,
+            MAX_SNAPSHOT_JSON_DEPTH,
+            &mut pending,
+            work,
+            is_cancelled,
+        )?;
     }
     for diagnostic in &snapshot.diagnostics {
         work.step(is_cancelled)?;
@@ -988,7 +1006,22 @@ fn validate_json_value_bounded_with_buf<'a>(
         _ => {}
     }
     pending.clear();
-    pending.push((value, 0_usize));
+    pending.push((value, 0));
+    validate_pending_json_bounded(description, maximum_depth, pending, work, is_cancelled)
+}
+
+fn json_key_work(key: &str) -> usize {
+    key.len().div_ceil(64).max(1)
+}
+
+/// Validates the pending values, each with its depth, and everything in them.
+fn validate_pending_json_bounded(
+    description: &str,
+    maximum_depth: usize,
+    pending: &mut Vec<(&Value, usize)>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<()> {
     while let Some((value, depth)) = pending.pop() {
         work.step(is_cancelled)?;
         if depth > maximum_depth {
@@ -1003,7 +1036,7 @@ fn validate_json_value_bounded_with_buf<'a>(
             }
             Value::Object(values) => {
                 for (key, value) in values {
-                    work.steps(key.len().div_ceil(64).max(1), is_cancelled)?;
+                    work.steps(json_key_work(key), is_cancelled)?;
                     pending.push((value, depth.saturating_add(1)));
                 }
             }
@@ -1287,7 +1320,14 @@ fn evaluate_policy_diff_with_work<'a>(
     // path so it is also safe when the later diff clone is reached; the `to`
     // side is preflighted at the start of `evaluate_policy_with_work`.
     if has_public_api_changes {
-        validate_snapshot_values_bounded(from, "from snapshot", work, is_cancelled)?;
+        let mut unlocated_targets_work = PolicyEvaluationWork::new(work.maximum);
+        validate_snapshot_values_bounded(
+            from,
+            "from snapshot",
+            work,
+            &mut unlocated_targets_work,
+            is_cancelled,
+        )?;
     }
     let current = evaluate_policy_with_work(to_snapshot_id, to, plan, work, is_cancelled)?;
     if !has_public_api_changes {
@@ -8264,15 +8304,47 @@ mod tests {
     }
 
     #[test]
-    fn deeply_nested_evidence_is_rejected_under_every_key() -> Result<()> {
-        for key in [UNLOCATED_TARGETS_PROPERTY, "other"] {
+    fn the_nesting_limit_is_the_same_under_every_key_of_the_evidence() -> Result<()> {
+        let evaluate_nested = |key: &str, levels| {
             let mut graph = unlocated_package_fixture();
-            graph.evidence[1].properties = json!({
-                key: (0..=MAX_SNAPSHOT_JSON_DEPTH).fold(json!(0), |value, _| json!([value])),
-            });
-            let error = evaluate_policy("snapshot", &graph, &unevaluated_reference_config())
-                .expect_err(key);
+            graph.evidence[1].properties[key] =
+                (0..levels).fold(json!(0), |value, _| json!([value]));
+            evaluate_policy("snapshot", &graph, &unevaluated_reference_config())
+        };
+        for key in [UNLOCATED_TARGETS_PROPERTY, "other"] {
+            // The number is one level below the arrays, and they are below the evidence.
+            evaluate_nested(key, MAX_SNAPSHOT_JSON_DEPTH - 1)?;
+            let error = evaluate_nested(key, MAX_SNAPSHOT_JSON_DEPTH).expect_err(key);
             assert!(error.to_string().contains("nested deeper than"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlocated_targets_of_any_size_only_use_up_the_budget_of_the_list() -> Result<()> {
+        const MAXIMUM_WORK: usize = 10_000;
+        let mut graph = unlocated_package_fixture();
+        graph.evidence[1].properties[UNLOCATED_TARGETS_PROPERTY]["files"] =
+            json!(vec!["a.js"; 20 * MAXIMUM_WORK]);
+        let config = unevaluated_reference_config();
+        for (plan, incomplete) in [
+            (PolicyEvaluationPlan::from(&config), false),
+            (
+                PolicyEvaluationPlan::with_unevaluated_references(&config),
+                true,
+            ),
+        ] {
+            // Every step of work asks once whether the evaluation was cancelled.
+            let mut steps = 0;
+            let result =
+                evaluate_policy_cancellable("snapshot", &graph, plan, MAXIMUM_WORK, || {
+                    steps += 1;
+                    false
+                })?;
+            assert!(steps <= 2 * MAXIMUM_WORK, "{steps}");
+            assert!(result.unevaluated_references.is_empty());
+            assert_eq!(result.unevaluated_references_incomplete, incomplete);
+            assert_eq!(result.exit_code, 0);
         }
         Ok(())
     }

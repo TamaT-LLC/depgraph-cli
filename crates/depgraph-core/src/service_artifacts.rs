@@ -863,17 +863,19 @@ impl DepgraphService {
             annotations: projected_annotations,
             collection_digest,
         };
-        let bounded = enforce_output_bound(self, &response, cancellation);
+        // The informational list gives way to the violations. The size check leaves out
+        // the flag that tells so: a result that fits without it must not fail.
+        let mut incomplete = std::mem::take(&mut response.result.unevaluated_references_incomplete);
+        let mut bounded = enforce_output_bound(self, &response, cancellation);
         if matches!(bounded, Err(DepgraphServiceError::ResourceExhausted))
             && !response.result.unevaluated_references.is_empty()
         {
-            // The informational list gives way to the violations.
             response.result.unevaluated_references.clear();
-            response.result.unevaluated_references_incomplete = true;
-            enforce_output_bound(self, &response, cancellation)?;
-        } else {
-            bounded?;
+            incomplete = true;
+            bounded = enforce_output_bound(self, &response, cancellation);
         }
+        bounded?;
+        response.result.unevaluated_references_incomplete = incomplete;
         Ok(response)
     }
 
