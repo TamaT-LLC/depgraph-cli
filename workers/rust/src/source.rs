@@ -233,6 +233,9 @@ pub(crate) enum Occurrence {
         name: String,
         inline: bool,
         inline_ancestors: Vec<String>,
+        /// The `#[path]` of each module in `inline_ancestors`, which moves the
+        /// directory that the files declared inside it are searched in.
+        inline_ancestor_paths: Vec<Option<String>>,
         path_override: Option<String>,
         condition: Condition,
         span: SourceSpan,
@@ -389,6 +392,7 @@ pub(crate) fn collect_occurrences(file: &syn::File) -> Vec<Occurrence> {
         occurrences: Vec::new(),
         inherited_conditions: Vec::new(),
         inline_modules: Vec::new(),
+        inline_module_paths: Vec::new(),
         type_use_frames: Vec::new(),
         dedup_by_span: HashMap::new(),
     };
@@ -423,6 +427,7 @@ struct Collector {
     occurrences: Vec<Occurrence>,
     inherited_conditions: Vec<Condition>,
     inline_modules: Vec<String>,
+    inline_module_paths: Vec<Option<String>>,
     type_use_frames: Vec<TypeUseFrame>,
     /// O(1) span-bucketed index into `occurrences` for deduplicating macro,
     /// derive, build-env, unsupported-attribute, and include occurrences.
@@ -1334,6 +1339,7 @@ impl<'ast> Visit<'ast> for Collector {
                     name: node.ident.to_string(),
                     inline,
                     inline_ancestors: self.inline_modules.clone(),
+                    inline_ancestor_paths: self.inline_module_paths.clone(),
                     path_override: Some(path_override),
                     condition: Condition::All {
                         conditions: vec![condition.clone(), predicate],
@@ -1346,6 +1352,7 @@ impl<'ast> Visit<'ast> for Collector {
                 name: node.ident.to_string(),
                 inline,
                 inline_ancestors: self.inline_modules.clone(),
+                inline_ancestor_paths: self.inline_module_paths.clone(),
                 path_override: None,
                 condition: Condition::All {
                     conditions: vec![
@@ -1365,6 +1372,7 @@ impl<'ast> Visit<'ast> for Collector {
                 name: node.ident.to_string(),
                 inline,
                 inline_ancestors: self.inline_modules.clone(),
+                inline_ancestor_paths: self.inline_module_paths.clone(),
                 path_override: direct_path,
                 condition: condition.clone(),
                 span: SourceSpan::from_span(node.span()),
@@ -1372,11 +1380,13 @@ impl<'ast> Visit<'ast> for Collector {
         }
         if let Some((_, items)) = &node.content {
             self.inline_modules.push(node.ident.to_string());
+            self.inline_module_paths.push(path_override(&node.attrs));
             self.inherited_conditions.push(condition);
             for item in items {
                 self.visit_item(item);
             }
             self.inherited_conditions.pop();
+            self.inline_module_paths.pop();
             self.inline_modules.pop();
         }
     }

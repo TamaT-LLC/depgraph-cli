@@ -142,6 +142,29 @@ struct ModuleContext {
     path: Vec<String>,
 }
 
+/// Where rustc searches for the files of the modules that a file declares.
+/// It depends on how the file itself was loaded, not only on its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ChildModuleDirectory {
+    /// Beside the file: a crate root, an `x/mod.rs`, or a file that a `#[path]`
+    /// attribute names.
+    Beside,
+    /// In the directory named after the file: an `x.rs` that `mod x;` names.
+    NamedAfterFile,
+}
+
+struct ModuleFileCandidate {
+    rel_path: String,
+    child_directory: ChildModuleDirectory,
+}
+
+/// An out-of-line `mod` declaration that names an inventoried file.
+struct ModuleFileEdge {
+    file: ModuleFileCandidate,
+    inline_ancestors: Vec<String>,
+    name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ModuleKey {
     package_index: usize,
@@ -327,6 +350,10 @@ struct State {
     syntax_type_nodes: BTreeMap<SyntaxTypeKey, Vec<SyntaxTypeCandidate>>,
     rust_prelude_policies: BTreeMap<usize, RustPreludePolicy>,
     source_module_contexts: BTreeMap<(usize, String), BTreeSet<ModuleContext>>,
+    /// How each module of `source_module_contexts` loads its file. One file can
+    /// be both a crate root and the `x.rs` of a `mod x;`.
+    child_module_directories:
+        BTreeMap<(usize, String), BTreeSet<(ModuleContext, ChildModuleDirectory)>>,
     dependency_resolutions: BTreeMap<(usize, String), TargetResolution>,
     semantic_type_use_occurrences: BTreeSet<TypeUseOccurrenceKey>,
     semantic_call_occurrences: BTreeSet<CallOccurrenceKey>,
@@ -846,6 +873,7 @@ impl State {
             syntax_type_nodes: BTreeMap::new(),
             rust_prelude_policies: BTreeMap::new(),
             source_module_contexts: BTreeMap::new(),
+            child_module_directories: BTreeMap::new(),
             dependency_resolutions: BTreeMap::new(),
             semantic_type_use_occurrences: BTreeSet::new(),
             semantic_call_occurrences: BTreeSet::new(),
@@ -1677,19 +1705,27 @@ impl State {
                 })
                 .with_context(|| format!("map semantic crate {} to Cargo package", krate.key))?;
             let scope = format!("{}:{}", krate.target_kind, krate.target_name);
-            let mut module_nodes = BTreeMap::new();
-            let mut ambiguous_module_paths = BTreeSet::new();
+            // rust-analyzer names a module without the `r#` of its declaration.
+            let mut nodes_by_path: BTreeMap<Vec<String>, BTreeSet<&String>> = BTreeMap::new();
             for (key, node_ids) in &self.module_nodes {
                 if key.package_index != package_index || key.scope != scope {
                     continue;
                 }
+                let path = key
+                    .path
+                    .iter()
+                    .map(|segment| without_raw_prefix(segment).to_owned())
+                    .collect();
+                nodes_by_path.entry(path).or_default().extend(node_ids);
+            }
+            let mut module_nodes = BTreeMap::new();
+            let mut ambiguous_module_paths = BTreeSet::new();
+            for (path, node_ids) in nodes_by_path {
                 if node_ids.len() == 1 {
-                    module_nodes.insert(
-                        key.path.clone(),
-                        node_ids.iter().next().expect("one module node").clone(),
-                    );
+                    module_nodes
+                        .insert(path, (*node_ids.first().expect("one module node")).clone());
                 } else if !node_ids.is_empty() {
-                    ambiguous_module_paths.insert(key.path.clone());
+                    ambiguous_module_paths.insert(path);
                 }
             }
             if !module_nodes.contains_key(&Vec::new())
@@ -1954,10 +1990,11 @@ impl State {
                         scope: scope.clone(),
                         path: Vec::new(),
                     };
-                    self.source_module_contexts
-                        .entry((package_index, target.src_path.clone()))
-                        .or_default()
-                        .insert(root_context);
+                    self.record_module_context(
+                        (package_index, target.src_path.clone()),
+                        root_context,
+                        ChildModuleDirectory::Beside,
+                    );
                     self.module_nodes
                         .entry(ModuleKey {
                             package_index,
@@ -2216,15 +2253,29 @@ impl State {
             {
                 continue;
             }
-            self.source_module_contexts
-                .entry(key)
-                .or_default()
-                .extend(inferred_module_contexts(
-                    &packages[package_index],
-                    &source.rel_path,
-                ));
+            let child_directory = child_directory_from_file_name(&source.rel_path);
+            for context in inferred_module_contexts(&packages[package_index], &source.rel_path) {
+                self.record_module_context(key.clone(), context, child_directory);
+            }
         }
         self.propagate_module_contexts(sources);
+    }
+
+    /// Returns whether this way of loading the file was not known yet.
+    fn record_module_context(
+        &mut self,
+        file: (usize, String),
+        context: ModuleContext,
+        child_directory: ChildModuleDirectory,
+    ) -> bool {
+        self.source_module_contexts
+            .entry(file.clone())
+            .or_default()
+            .insert(context.clone());
+        self.child_module_directories
+            .entry(file)
+            .or_default()
+            .insert((context, child_directory))
     }
 
     fn propagate_module_contexts(&mut self, sources: &[SourceUnit]) {
@@ -2234,72 +2285,89 @@ impl State {
                 sources_by_key.insert((package_index, source.rel_path.as_str()), index);
             }
         }
-        let mut outgoing_cache: HashMap<usize, Vec<(String, Vec<String>, String)>> = HashMap::new();
+        let mut outgoing_cache: HashMap<(usize, ChildModuleDirectory), Vec<ModuleFileEdge>> =
+            HashMap::new();
         let mut worklist = VecDeque::new();
-        for ((package_index, rel_path), contexts) in &self.source_module_contexts {
-            for context in contexts {
+        for ((package_index, rel_path), modules) in &self.child_module_directories {
+            for (context, child_directory) in modules {
                 worklist.push_back((
                     (*package_index, rel_path.clone()),
                     context.clone(),
+                    *child_directory,
                     vec![rel_path.clone()],
                 ));
             }
         }
-        while let Some(((package_index, rel_path), context, ancestry)) = worklist.pop_front() {
+        while let Some(((package_index, rel_path), context, child_directory, ancestry)) =
+            worklist.pop_front()
+        {
             let Some(&source_index) = sources_by_key.get(&(package_index, rel_path.as_str()))
             else {
                 continue;
             };
-            let edges = outgoing_cache.entry(source_index).or_insert_with(|| {
-                let source = &sources[source_index];
-                let mut edges = Vec::new();
-                for occurrence in &source.occurrences {
-                    let Occurrence::Module {
-                        name,
-                        inline: false,
-                        inline_ancestors,
-                        path_override,
-                        ..
-                    } = occurrence
-                    else {
-                        continue;
-                    };
-                    let (_, candidates) = module_file_candidates(
-                        &source.rel_path,
-                        name,
-                        inline_ancestors,
-                        path_override.as_deref(),
-                    );
-                    for candidate in candidates {
-                        let candidate = slash_path(&normalize_path(&candidate));
-                        if self.file_nodes.contains_key(&candidate) {
-                            edges.push((candidate, inline_ancestors.clone(), name.clone()));
+            let edges = outgoing_cache
+                .entry((source_index, child_directory))
+                .or_insert_with(|| {
+                    let source = &sources[source_index];
+                    let mut edges = Vec::new();
+                    for occurrence in &source.occurrences {
+                        let Occurrence::Module {
+                            name,
+                            inline: false,
+                            inline_ancestors,
+                            inline_ancestor_paths,
+                            path_override,
+                            ..
+                        } = occurrence
+                        else {
+                            continue;
+                        };
+                        for file in module_file_candidates(
+                            &source.rel_path,
+                            child_directory,
+                            name,
+                            inline_ancestors,
+                            inline_ancestor_paths,
+                            path_override.as_deref(),
+                        ) {
+                            if self.file_nodes.contains_key(&file.rel_path) {
+                                edges.push(ModuleFileEdge {
+                                    file,
+                                    inline_ancestors: inline_ancestors.clone(),
+                                    name: name.clone(),
+                                });
+                            }
                         }
                     }
-                }
-                edges
-            });
-            for (candidate, inline_ancestors, name) in edges.iter() {
+                    edges
+                });
+            for edge in edges.iter() {
+                let candidate = &edge.file.rel_path;
                 if *candidate == rel_path || ancestry.iter().any(|visited| visited == candidate) {
                     continue;
                 }
                 let mut path = context.path.clone();
-                path.extend(inline_ancestors.iter().cloned());
-                path.push(name.clone());
+                path.extend(edge.inline_ancestors.iter().cloned());
+                path.push(edge.name.clone());
                 let child = ModuleContext {
                     scope: context.scope.clone(),
                     path,
                 };
-                if self
-                    .source_module_contexts
-                    .entry((package_index, candidate.clone()))
-                    .or_default()
-                    .insert(child.clone())
-                {
+                let child_file = (package_index, candidate.clone());
+                if self.record_module_context(
+                    child_file.clone(),
+                    child.clone(),
+                    edge.file.child_directory,
+                ) {
                     let mut child_ancestry = Vec::with_capacity(ancestry.len() + 1);
                     child_ancestry.extend(ancestry.iter().cloned());
                     child_ancestry.push(candidate.clone());
-                    worklist.push_back(((package_index, candidate.clone()), child, child_ancestry));
+                    worklist.push_back((
+                        child_file,
+                        child,
+                        edge.file.child_directory,
+                        child_ancestry,
+                    ));
                 }
             }
         }
@@ -2340,9 +2408,9 @@ impl State {
                     name,
                     inline,
                     inline_ancestors,
-                    path_override: _,
                     condition,
                     span,
+                    ..
                 } = occurrence
                 else {
                     continue;
@@ -3027,6 +3095,7 @@ impl State {
                         name,
                         inline: false,
                         inline_ancestors,
+                        inline_ancestor_paths,
                         path_override,
                         condition,
                         span,
@@ -3035,6 +3104,7 @@ impl State {
                             source,
                             name,
                             inline_ancestors,
+                            inline_ancestor_paths,
                             path_override.as_deref(),
                             *span,
                         )?;
@@ -3840,20 +3910,52 @@ impl State {
         (!files.is_empty()).then_some((files, hops))
     }
 
+    /// Every way the file is loaded, or its file name when it is not known to be
+    /// part of a module tree.
+    fn child_directories_of(&self, source: &SourceUnit) -> BTreeSet<ChildModuleDirectory> {
+        let directories: BTreeSet<_> = source
+            .package_index
+            .and_then(|package_index| {
+                self.child_module_directories
+                    .get(&(package_index, source.rel_path.clone()))
+            })
+            .into_iter()
+            .flatten()
+            .map(|(_, child_directory)| *child_directory)
+            .collect();
+        if directories.is_empty() {
+            BTreeSet::from([child_directory_from_file_name(&source.rel_path)])
+        } else {
+            directories
+        }
+    }
+
     fn resolve_module_file(
         &mut self,
         source: &SourceUnit,
         name: &str,
         inline_ancestors: &[String],
+        inline_ancestor_paths: &[Option<String>],
         path_override: Option<&str>,
         span: SourceSpan,
     ) -> Result<(String, TargetResolution)> {
-        let (specifier, candidates) =
-            module_file_candidates(&source.rel_path, name, inline_ancestors, path_override);
-        let target_ids: Vec<_> = candidates
-            .iter()
-            .map(|candidate| slash_path(&normalize_path(candidate)))
-            .filter_map(|candidate| self.file_nodes.get(&candidate).cloned())
+        let specifier = path_override.unwrap_or(name).to_owned();
+        let target_ids: Vec<_> = self
+            .child_directories_of(source)
+            .into_iter()
+            .flat_map(|child_directory| {
+                module_file_candidates(
+                    &source.rel_path,
+                    child_directory,
+                    name,
+                    inline_ancestors,
+                    inline_ancestor_paths,
+                    path_override,
+                )
+            })
+            .filter_map(|candidate| self.file_nodes.get(&candidate.rel_path).cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let resolution = match target_ids.len() {
             0 => {
@@ -5056,39 +5158,71 @@ fn target_scope(target: &crate::manifest::Target) -> String {
     format!("{}:{}", target.kind, target.name)
 }
 
-fn module_file_candidates(
-    source_rel_path: &str,
-    name: &str,
-    inline_ancestors: &[String],
-    path_override: Option<&str>,
-) -> (String, Vec<PathBuf>) {
-    let source_path = Path::new(source_rel_path);
-    let parent = source_path.parent().unwrap_or(Path::new(""));
-    if let Some(path_override) = path_override {
-        return (
-            path_override.to_owned(),
-            vec![normalize_path(&parent.join(path_override))],
-        );
-    }
-    let file_name = source_path
+/// `mod r#type;` declares the module `type` and reads `type.rs`.
+fn without_raw_prefix(module_name: &str) -> &str {
+    module_name.strip_prefix("r#").unwrap_or(module_name)
+}
+
+fn child_directory_from_file_name(source_rel_path: &str) -> ChildModuleDirectory {
+    match Path::new(source_rel_path)
         .file_name()
         .and_then(OsStr::to_str)
-        .unwrap_or("");
-    let mut base = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
-        parent.to_path_buf()
-    } else {
-        parent.join(source_path.file_stem().unwrap_or_default())
-    };
-    for inline in inline_ancestors {
-        base.push(inline);
+    {
+        Some("lib.rs" | "main.rs" | "mod.rs") => ChildModuleDirectory::Beside,
+        _ => ChildModuleDirectory::NamedAfterFile,
     }
-    (
-        name.to_owned(),
-        vec![
-            base.join(format!("{name}.rs")),
-            base.join(name).join("mod.rs"),
-        ],
-    )
+}
+
+/// The files that rustc would read for an out-of-line `mod` declaration.
+///
+/// The directory named after a file applies to its plain `mod x;` and to
+/// everything inside its inline modules, but not to a `#[path]` directly in the
+/// file, which is relative to the directory of the file.
+fn module_file_candidates(
+    source_rel_path: &str,
+    child_directory: ChildModuleDirectory,
+    name: &str,
+    inline_ancestors: &[String],
+    inline_ancestor_paths: &[Option<String>],
+    path_override: Option<&str>,
+) -> Vec<ModuleFileCandidate> {
+    let source_path = Path::new(source_rel_path);
+    let mut directory = source_path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut directory_of_file = match child_directory {
+        ChildModuleDirectory::Beside => None,
+        ChildModuleDirectory::NamedAfterFile => source_path.file_stem(),
+    };
+    for (ancestor, ancestor_path) in inline_ancestors.iter().zip(inline_ancestor_paths) {
+        let directory_of_file = directory_of_file.take();
+        if let Some(ancestor_path) = ancestor_path {
+            directory.push(ancestor_path);
+        } else {
+            directory.extend(directory_of_file);
+            directory.push(without_raw_prefix(ancestor));
+        }
+    }
+    let candidate = |path: PathBuf, child_directory| ModuleFileCandidate {
+        rel_path: slash_path(&normalize_path(&path)),
+        child_directory,
+    };
+    if let Some(path_override) = path_override {
+        return vec![candidate(
+            directory.join(path_override),
+            ChildModuleDirectory::Beside,
+        )];
+    }
+    directory.extend(directory_of_file);
+    let name = without_raw_prefix(name);
+    vec![
+        candidate(
+            directory.join(format!("{name}.rs")),
+            ChildModuleDirectory::NamedAfterFile,
+        ),
+        candidate(
+            directory.join(name).join("mod.rs"),
+            ChildModuleDirectory::Beside,
+        ),
+    ]
 }
 
 fn inferred_module_contexts(package: &Package, source_rel_path: &str) -> BTreeSet<ModuleContext> {
