@@ -648,7 +648,8 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
     "package.json": JSON.stringify({ name: "next-api-batch", dependencies: { next: "16.5.3" } }),
     "pages/api/own.ts": "export default function own() {}\n",
     "pages/api/shared.ts": 'export { default } from "../../server/shared";\n',
-    "server/shared.ts": "export default function shared() {}\n",
+    "app/api/mixed/route.ts": 'export { GET } from "../../../server/shared";\nexport function POST() {}\n',
+    "server/shared.ts": "export default function shared() {}\nexport function GET() {}\n",
   };
   for (const [relative, content] of Object.entries(contents)) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
@@ -656,22 +657,27 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
   }
   const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
     contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-api-batch", adapter: "web",
-    unit_root: ".", source_paths: ["pages/api/own.ts", "pages/api/shared.ts"],
-    context_paths: ["pages/api/own.ts", "pages/api/shared.ts", "server/shared.ts"], auxiliary_paths: ["package.json"],
+    unit_root: ".", source_paths: ["app/api/mixed/route.ts", "pages/api/own.ts", "pages/api/shared.ts"],
+    context_paths: ["app/api/mixed/route.ts", "pages/api/own.ts", "pages/api/shared.ts", "server/shared.ts"], auxiliary_paths: ["package.json"],
     stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
     context_fingerprint: "d".repeat(64),
   }));
   const names = new Map(model.nodes.map((node) => [node.id, node.display_name]));
-  // The directives of the other file are unknown here, so the batch reports that route as incomplete.
+  // The directives of the other file are unknown here, so the batch reports these routes as incomplete.
   assert.deepEqual(
-    model.diagnostics.filter((diagnostic) => diagnostic.code.startsWith("web.next_")).map((diagnostic) => [diagnostic.code, diagnostic.path]),
-    [["web.next_component_export_unresolved", "pages/api/shared.ts"]],
+    model.diagnostics.filter((diagnostic) => diagnostic.code.startsWith("web.next_")).map((diagnostic) => [diagnostic.code, diagnostic.path]).sort(),
+    [
+      ["web.next_component_export_unresolved", "app/api/mixed/route.ts"],
+      ["web.next_component_export_unresolved", "pages/api/shared.ts"],
+    ],
   );
   assert.deepEqual(
     model.edges.filter((edge) => edge.phase === "semantic" && ["renders", "route_entry"].includes(edge.kind))
       .map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(),
     [
+      "renders next:app:route:/api/mixed -> POST",
       "renders next:pages:api-route:/api/own -> own",
+      "route_entry POST -> next:app:route:/api/mixed",
       "route_entry own -> next:pages:api-route:/api/own",
       "route_entry pages/api/shared.ts -> next:pages:api-route:/api/shared",
     ],

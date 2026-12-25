@@ -5,6 +5,7 @@ import {
   isArrowFunction,
   isBlock,
   isCallExpression,
+  isClassDeclaration,
   isExpressionStatement,
   isExportAssignment,
   isFunctionExpression,
@@ -395,7 +396,9 @@ function syntaxExportDefinitionKeys(
     const end = statement.getEnd();
     if (exportName === "default") {
       if (hasModifier(statement, SyntaxKind.ExportKeyword) && hasModifier(statement, SyntaxKind.DefaultKeyword)) {
-        for (const definition of localDefinitions) {
+        // A class stands for its members. A function does not export what its body declares.
+        const candidates = localDefinitions.filter(({ owner }) => owner.kind === "file" || isClassDeclaration(statement));
+        for (const definition of candidates) {
           if (definition.startOffset >= start && definition.endOffset <= end) keys.add(definition.key);
         }
       } else if (isExportAssignment(statement) && !statement.isExportEquals) {
@@ -562,8 +565,10 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const route = addNode(frameworkRoute(entry, owner, kind));
     const exportsHttpMethods = entry.entryKind === "route";
     const components: GraphNode[] = [];
+    const exportsInOtherUnits: string[] = [];
     for (const exportName of nextEntryExportNames(entry)) {
       const keys = exportedDefinitionKeys(entry.relativeFile, exportName);
+      if (!keys.every(isDefinedInUnit)) exportsInOtherUnits.push(exportName);
       for (const key of keys.filter(isDefinedInUnit)) {
         const component = componentFor(key, componentEntryKind(entry, kind, exportName), kind);
         if (component) {
@@ -661,6 +666,17 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           );
         }
       }
+    }
+    if (components.length > 0 && exportsInOtherUnits.length > 0) {
+      addDiagnostic({
+        severity: "warning",
+        code: "web.next_component_export_unresolved",
+        message: `Next route ${entry.relativeFile} re-exports ${exportsInOtherUnits.join(", ")} from a file of another analysis unit; the route has no edge to it`,
+        path: entry.relativeFile,
+        profile_id: PROFILE_ID,
+        evidence: [evidence(entry.relativeFile, defaultEntrySpan(entry), "next_component_export_unresolved")[1]!],
+        properties: { framework_semantic_issue: true },
+      });
     }
     if (entryMetadata?.runtime?.dynamic) {
       addDiagnostic({
