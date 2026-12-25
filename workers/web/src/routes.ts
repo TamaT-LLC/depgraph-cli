@@ -8,6 +8,8 @@ export interface RouteEntry {
   framework: "next" | "astro" | "tanstack-router" | "tanstack-start";
   pattern: string;
   routeId?: string;
+  /** The Next.js router whose directory holds the file. Files at the project root have none. */
+  nextRouter?: "app" | "pages";
   absoluteFile: string;
   relativeFile: string;
   entryKind: string;
@@ -498,6 +500,7 @@ function nextSpecialFileEntry(file: string, root: string, convention: string, sc
     absoluteFile: file,
     relativeFile,
     entryKind: convention,
+    ...(scope === "pages-special" ? { nextRouter: "pages" as const } : {}),
     generated: false,
     evidence: evidence(relativeFile, "next-filesystem-routes", false, `convention=${convention};scope=${scope};url_route=false`),
   };
@@ -538,6 +541,7 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
         absoluteFile: file,
         relativeFile,
         entryKind: staticMetadata ? "static-metadata" : base,
+        nextRouter: "app",
         generated: false,
         evidence: evidence(relativeFile, "next-filesystem-routes", false, `convention=${staticMetadata ?? base};basePath=${config.nextBasePath || "/"}`),
       });
@@ -563,6 +567,7 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
         absoluteFile: file,
         relativeFile,
         entryKind: routeSegments[0] === "api" ? "api-route" : "page",
+        nextRouter: "pages",
         generated: false,
         evidence: evidence(relativeFile, "next-filesystem-routes", false, `router=pages;basePath=${config.nextBasePath || "/"}`),
       });

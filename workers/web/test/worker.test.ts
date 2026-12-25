@@ -3958,6 +3958,20 @@ test("Next files loaded by name have an incoming edge and wrap every Pages Route
   assert.deepEqual(events.filter((event) => event.edge?.kind === "parent_route" && routeIds.has(event.edge.source)), []);
 });
 
+test("Next files below pages keep the Pages Router when their path contains an app directory", async (context) => {
+  const root = await writeRepository("depgraph-next-pages-app-directory-", {
+    "packages/app/package.json": JSON.stringify({ name: "site", dependencies: { next: "16.5.3" } }),
+    "packages/app/pages/_app.jsx": component("App"),
+    "packages/app/pages/app/settings.jsx": component("Settings"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-pages-app-directory", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["parent_route"]), [
+    "parent_route next:pages:page:/app/settings -> next:pages:_app:/_next/special/_app",
+  ]);
+});
+
 test("Next pages use _document as the parent when there is no _app", async (context) => {
   const root = await writeRepository("depgraph-next-document-only-", {
     "package.json": JSON.stringify({ name: "next-document", dependencies: { next: "16.5.3" } }),

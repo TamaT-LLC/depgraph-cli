@@ -136,13 +136,6 @@ function sourceMetadata(sourceFile: SourceFile, source: string): SourceMetadata 
   return { sourceFile, directives, runtime };
 }
 
-function routerKind(entry: RouteEntry): RouteContext["routerKind"] {
-  const portable = `/${entry.relativeFile.replaceAll("\\", "/")}`;
-  if (portable.includes("/src/app/") || portable.includes("/app/")) return "app";
-  if (portable.includes("/src/pages/") || portable.includes("/pages/")) return "pages";
-  return "root";
-}
-
 function routeSyntax(entry: RouteEntry, kind: RouteContext["routerKind"]): {
   groups: string[];
   slots: string[];
@@ -359,7 +352,7 @@ function claimRoutes(entries: readonly RouteEntry[], ownerOf: (entry: RouteEntry
     .sort(compareRouteSource)
     .map((entry) => {
       const owner = ownerOf(entry);
-      const kind = routerKind(entry);
+      const kind = entry.nextRouter ?? "root";
       const claimed = frameworkRoute(entry, owner, kind);
       const route = routes.get(claimed.id) ?? claimed;
       routes.set(route.id, route);
