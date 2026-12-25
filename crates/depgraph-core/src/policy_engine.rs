@@ -817,14 +817,15 @@ fn boundary_policy_config_bounded(
 // operator contract is stricter than arbitrary profile/node metadata.
 const MAX_SNAPSHOT_JSON_DEPTH: usize = 128;
 
-/// Only the list of unevaluated references reads the unlocated targets, so they use
-/// up `list_work`, which cannot fail the rules. Without enough of it, the rest of
-/// the targets stays unchecked, and the list cannot read them either.
+/// Only the list of unevaluated references interprets the unlocated targets, so they
+/// use up `unlocated_targets_work`, which cannot fail the rules. When it runs out,
+/// the rest stays unchecked. The diff can still clone it: callers that limit the work
+/// load their snapshots through serde_json, which has the same depth limit.
 fn validate_snapshot_values_bounded(
     snapshot: &GraphSnapshot,
     description: &str,
     work: &mut PolicyEvaluationWork,
-    list_work: &mut PolicyEvaluationWork,
+    unlocated_targets_work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<()> {
     let mut pending = Vec::with_capacity(16);
@@ -892,9 +893,7 @@ fn validate_snapshot_values_bounded(
     }
     for evidence in &snapshot.evidence {
         work.step(is_cancelled)?;
-        let properties = evidence.properties.as_object();
-        let unlocated_targets = properties.and_then(|all| all.get(UNLOCATED_TARGETS_PROPERTY));
-        let (Some(properties), Some(unlocated_targets)) = (properties, unlocated_targets) else {
+        let Some(unlocated_targets) = evidence.properties.get(UNLOCATED_TARGETS_PROPERTY) else {
             validate_json_value_bounded_with_buf(
                 &evidence.properties,
                 description,
@@ -905,20 +904,22 @@ fn validate_snapshot_values_bounded(
             )?;
             continue;
         };
-        pending.clear();
         pending.push((unlocated_targets, 1));
         unless_exhausted(validate_pending_json_bounded(
             description,
             MAX_SNAPSHOT_JSON_DEPTH,
             &mut pending,
-            list_work,
+            unlocated_targets_work,
             is_cancelled,
         ))?;
+        // A check that ran out of work leaves values behind.
         pending.clear();
+        // The rules pay for the object and its other entries as usual.
         work.step(is_cancelled)?;
-        for (key, value) in properties {
+        for (key, value) in evidence.properties.as_object().into_iter().flatten() {
             if key != UNLOCATED_TARGETS_PROPERTY {
-                push_json_entry_bounded(key, value, 1, &mut pending, work, is_cancelled)?;
+                work.steps(json_key_work(key), is_cancelled)?;
+                pending.push((value, 1));
             }
         }
         validate_pending_json_bounded(
@@ -1009,17 +1010,8 @@ fn validate_json_value_bounded_with_buf<'a>(
     validate_pending_json_bounded(description, maximum_depth, pending, work, is_cancelled)
 }
 
-fn push_json_entry_bounded<'a>(
-    key: &str,
-    value: &'a Value,
-    depth: usize,
-    pending: &mut Vec<(&'a Value, usize)>,
-    work: &mut PolicyEvaluationWork,
-    is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<()> {
-    work.steps(key.len().div_ceil(64).max(1), is_cancelled)?;
-    pending.push((value, depth));
-    Ok(())
+fn json_key_work(key: &str) -> usize {
+    key.len().div_ceil(64).max(1)
 }
 
 /// Validates the pending values, each with its depth, and everything in them.
@@ -1044,8 +1036,8 @@ fn validate_pending_json_bounded(
             }
             Value::Object(values) => {
                 for (key, value) in values {
-                    let depth = depth.saturating_add(1);
-                    push_json_entry_bounded(key, value, depth, pending, work, is_cancelled)?;
+                    work.steps(json_key_work(key), is_cancelled)?;
+                    pending.push((value, depth.saturating_add(1)));
                 }
             }
             Value::String(value) => work.steps(value.len() / 64, is_cancelled)?,
@@ -1328,12 +1320,12 @@ fn evaluate_policy_diff_with_work<'a>(
     // path so it is also safe when the later diff clone is reached; the `to`
     // side is preflighted at the start of `evaluate_policy_with_work`.
     if has_public_api_changes {
-        let mut list_work = PolicyEvaluationWork::new(work.maximum);
+        let mut unlocated_targets_work = PolicyEvaluationWork::new(work.maximum);
         validate_snapshot_values_bounded(
             from,
             "from snapshot",
             work,
-            &mut list_work,
+            &mut unlocated_targets_work,
             is_cancelled,
         )?;
     }

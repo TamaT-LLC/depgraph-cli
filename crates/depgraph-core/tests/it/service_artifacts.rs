@@ -227,6 +227,7 @@ fn seed_unlocated_reference(store: &mut Store, root: &Path) -> Result<String> {
             }
         }),
         edge,
+        edge_event("edge:a-b", "file:a", "file:b"),
     ];
     ingest_scan(store, root, "unlocated-scan", "revision-3", body)
 }
@@ -726,6 +727,7 @@ fn unevaluated_references_are_returned_only_on_request() -> Result<()> {
         [("artifact-rule-a", "site:a-b")]
     );
     assert_eq!(omitted.result_id, included.result_id);
+    assert_eq!(omitted.violations.len(), 1);
     assert_eq!(omitted.violations, included.violations);
     assert_eq!(omitted.summary, included.summary);
 
@@ -734,23 +736,21 @@ fn unevaluated_references_are_returned_only_on_request() -> Result<()> {
     let request = PolicyEvaluateRequest::new(SnapshotLocator::Current, SnapshotLocator::Current);
     let without_list = serde_json::to_vec(&evaluate(request.clone())?)?.len();
     let evaluate_within = |maximum| {
-        service_with_output_limit(&root, &store_path, maximum)?
-            .policy_evaluate(
-                &request.clone().with_unevaluated_references(),
-                &CancellationToken::new(),
-            )
-            .map_err(anyhow::Error::from)
+        let service = service_with_output_limit(&root, &store_path, maximum)?;
+        anyhow::Ok(service.policy_evaluate(
+            &request.clone().with_unevaluated_references(),
+            &CancellationToken::new(),
+        ))
     };
     for maximum in [without_list, without_list + 100] {
-        let tight = evaluate_within(maximum)?.result;
+        let tight = evaluate_within(maximum)??.result;
         assert!(tight.unevaluated_references.is_empty(), "{maximum}");
         assert!(tight.unevaluated_references_incomplete, "{maximum}");
         assert_eq!(tight.violations, omitted.violations, "{maximum}");
     }
-    let error = evaluate_within(without_list - 1).expect_err("the violations do not fit");
     assert!(matches!(
-        error.downcast_ref(),
-        Some(DepgraphServiceError::ResourceExhausted)
+        evaluate_within(without_list - 1)?,
+        Err(DepgraphServiceError::ResourceExhausted)
     ));
     Ok(())
 }
