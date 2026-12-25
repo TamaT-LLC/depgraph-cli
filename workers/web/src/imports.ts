@@ -19,6 +19,7 @@ import {
 } from "./types";
 import {
   LOCKFILE_IMPORTER_REASONS,
+  UNKNOWN_VERSION,
   UNLISTED_PACKAGE_REASON,
   selectPackageInstallCandidates,
   declaredLocalPath,
@@ -2130,6 +2131,11 @@ function buildResolveCacheKey(
   return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}`;
 }
 
+/** The published packages beside a workspace package, without one that is only assumed from the name. */
+function withoutAssumed({ workspacePackages, externalInstances }: PackageInstallSelection): LockInstance[] {
+  return externalInstances.filter(({ version }) => workspacePackages.length === 0 || version !== UNKNOWN_VERSION);
+}
+
 export class ModuleResolver {
   readonly #root: string;
   readonly #workspace: Workspace;
@@ -3426,12 +3432,14 @@ export class ModuleResolver {
           : scopedPackages.get(packageName) ?? []).map((record) => record.id))
         : new Set(),
     );
+    const isImpossibleName = !canNamePackage(packageName) && !hasScheme(specifier);
+    const externalInstances = isImpossibleName ? withoutAssumed(selection) : selection.externalInstances;
     const isInstalledOnly = selection.reason === UNLISTED_PACKAGE_REASON
       && await this.#isInstalled(owner, specifier, bareLookupDirectory);
     // An installation shows that the package exists, although nothing lists it.
     const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
     const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
-    if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
+    if (isUnlisted && isImpossibleName) {
       return {
         status: "unresolved",
         precision: "heuristic",
@@ -3460,13 +3468,13 @@ export class ModuleResolver {
         selection.declaredLocal,
       ));
     }
-    if (selection.externalInstances.length > 0) {
+    if (externalInstances.length > 0) {
       resolutions.push(await this.#resolveExternalPackage(
         externalSpecifier,
         packageName,
         owner,
         bareLookupDirectory,
-        selection.externalInstances,
+        externalInstances,
         useTypesCondition,
         moduleKind,
       ));

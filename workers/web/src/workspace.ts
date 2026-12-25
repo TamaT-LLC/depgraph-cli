@@ -64,6 +64,9 @@ export const LOCKFILE_IMPORTER_REASONS: ReadonlySet<string | null> = new Set([
   "package_instance_from_lockfile_override",
 ]);
 
+/** The version of an external package that is only assumed from its name, because nothing declares or locks it. */
+export const UNKNOWN_VERSION = "unknown";
+
 /** The importer does not declare the package, the lockfile does not list it, and no workspace package has its name. */
 export const UNLISTED_PACKAGE_REASON = "package_not_declared_or_locked";
 
@@ -298,8 +301,8 @@ export function selectPackageInstallCandidates(
   const externalInstances = lockedMatches.length > 0
     ? lockedMatches
     : [{
-      version: declared ?? "unknown",
-      locator: `${owner.manager}:${name}@${declared ?? "unknown"}`,
+      version: declared ?? UNKNOWN_VERSION,
+      locator: `${owner.manager}:${name}@${declared ?? UNKNOWN_VERSION}`,
     }];
   const candidateCount = localMatches.length + externalInstances.length;
   const mixed = localMatches.length > 0 && externalInstances.length > 0;

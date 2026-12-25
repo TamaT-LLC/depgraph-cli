@@ -1157,6 +1157,26 @@ test("only a specifier that can name an npm package, or that the repository list
   }
 });
 
+test("a workspace directory whose name cannot be published gets no published candidate", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-unpublishable-name-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents = new Map([
+    ["package.json", JSON.stringify({ name: "root", workspaces: ["packages/*"] })],
+    ["packages/_components/package.json", JSON.stringify({ name: "_components", main: "index.js" })],
+    ["packages/_components/index.js", "export {};\n"],
+    ["main.ts", "export {};\n"],
+  ]);
+  const files = [...contents.keys()].map((relative) => path.join(root, relative));
+  for (const [index, content] of [...contents.values()].entries()) {
+    await mkdir(path.dirname(files[index]!), { recursive: true });
+    await writeFile(files[index]!, content);
+  }
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const { targets } = await resolver.resolve(rawDependency("_components"), files[3]!, workspace.packages.find(({ name }) => name === "root")!);
+  assert.deepEqual(targets.map((target) => target.kind === "file" ? target.absolutePath : target.kind), [files[2]]);
+});
+
 test("a query on a package subpath leads to the file only outside TypeScript", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-package-query-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
