@@ -3,7 +3,7 @@ import { builtinModules, isBuiltin } from "node:module";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
-import { isFile, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
@@ -114,6 +114,12 @@ interface AliasRule {
   replacements: string[];
   virtualReplacements: string[];
   basePath: string;
+}
+
+interface LoadedConfig {
+  configPath: string;
+  config: Record<string, unknown>;
+  reportPath: string;
 }
 
 export interface ResolverIssue {
@@ -1048,6 +1054,8 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
     nextNonTrivia[index] = followingKind;
     if (!trivia.has(token.kind)) followingKind = token.kind;
   }
+  // TypeScript reads a config without any token as an empty object.
+  if (followingKind === undefined) return {};
   const mask = (value: string): string => value.replace(/[^\r\n]/g, " ");
   let stripped = "";
   let cursor = 0;
@@ -2101,7 +2109,8 @@ export class ModuleResolver {
   readonly #resolveCache = new Map<string, Promise<Resolution>>();
   readonly #declarationIssues = new Map<string, ResolverIssue>();
   readonly #directoryPackageEntries = new Map<string, string[]>();
-  readonly issues: ResolverIssue[] = [];
+  readonly #configIssues = new Map<string, ResolverIssue>();
+  readonly #unresolvedConfigOwners = new Set<string>();
 
   private constructor(workspace: Workspace, allFiles: string[]) {
     this.#root = workspace.root;
@@ -2316,7 +2325,7 @@ export class ModuleResolver {
     for (const configName of ["tsconfig.json", "jsconfig.json"]) {
       const configPath = path.join(record.absolutePath, configName);
       if (!this.#fileSet.has(path.resolve(configPath))) continue;
-      const chain = await this.#loadConfigChain(configPath, new Set());
+      const chain = await this.#loadConfigChain(record, configPath, new Set());
       // `compilerOptions.paths` is one option: a child declaration replaces
       // the complete parent object. Its substitutions are relative to the
       // config which declared `paths` in the bundled TS 7 resolver; baseUrl is
@@ -2330,7 +2339,7 @@ export class ModuleResolver {
       });
       const rules: AliasRule[] = [];
       if (declaration !== undefined) {
-        const { config, configPath: sourcePath } = declaration;
+        const { config, configPath: sourcePath, reportPath } = declaration;
         const typed = config.compilerOptions as Record<string, unknown>;
         const sourceDirectory = normalizeRelative(path.relative(this.#root, path.dirname(sourcePath)));
         const baseRelative = sourceDirectory === "" ? "." : sourceDirectory;
@@ -2338,14 +2347,11 @@ export class ModuleResolver {
         if (paths !== null && typeof paths === "object" && !Array.isArray(paths)) {
           for (const [pattern, replacements] of Object.entries(paths)) {
             if (!Array.isArray(replacements) || !replacements.every((item) => typeof item === "string")) {
-              this.issues.push({ path: normalizeRelative(path.relative(this.#root, sourcePath)), reason: `invalid path alias replacements for ${pattern}` });
+              this.#reportConfigIssue(record, reportPath, `invalid path alias replacements for ${pattern}`);
               continue;
             }
             if (replacements.some((replacement) => replacement.split("*").length > 2)) {
-              this.issues.push({
-                path: normalizeRelative(path.relative(this.#root, sourcePath)),
-                reason: `path alias replacement contains multiple wildcards: ${pattern}`,
-              });
+              this.#reportConfigIssue(record, reportPath, `path alias replacement contains multiple wildcards: ${pattern}`);
               continue;
             }
             const admitted = replacements
@@ -2357,18 +2363,12 @@ export class ModuleResolver {
                 entry.replacement !== null && entry.virtual !== null
               ));
             if (admitted.length !== replacements.length) {
-              this.issues.push({
-                path: normalizeRelative(path.relative(this.#root, sourcePath)),
-                reason: `path alias replacement escapes the repository: ${pattern}`,
-              });
+              this.#reportConfigIssue(record, reportPath, `path alias replacement escapes the repository: ${pattern}`);
             }
             if (admitted.length > 0) {
               const normalizedPattern = pattern.replaceAll("\\", "/");
               if (normalizedPattern.split("*").length > 2) {
-                this.issues.push({
-                  path: normalizeRelative(path.relative(this.#root, sourcePath)),
-                  reason: `path alias pattern contains multiple wildcards: ${pattern}`,
-                });
+                this.#reportConfigIssue(record, reportPath, `path alias pattern contains multiple wildcards: ${pattern}`);
                 continue;
               }
               rules.push({
@@ -2380,7 +2380,7 @@ export class ModuleResolver {
             }
           }
         } else {
-          this.issues.push({ path: normalizeRelative(path.relative(this.#root, sourcePath)), reason: "compilerOptions.paths is not a static object" });
+          this.#reportConfigIssue(record, reportPath, "compilerOptions.paths is not a static object");
         }
       }
       if (rules.length > 0) {
@@ -2395,18 +2395,20 @@ export class ModuleResolver {
     }
   }
 
-  async #loadConfigChain(configPath: string, seen: Set<string>): Promise<Array<{ configPath: string; config: Record<string, unknown> }>> {
+  /** `reportPath` names the config that a problem in this one is reported against. */
+  async #loadConfigChain(record: PackageRecord, configPath: string, seen: ReadonlySet<string>, extendedBy?: string): Promise<LoadedConfig[]> {
     const absolute = path.resolve(configPath);
     const relative = normalizeRelative(path.relative(this.#root, absolute));
-    if (!isWithinRoot(this.#root, absolute) || !this.#fileSet.has(absolute)) {
-      this.issues.push({ path: relative, reason: "extended config is outside the repository, missing, or a symlink" });
-      return [];
-    }
+    // An analysis unit owns metadata by file name, so a problem in a parent
+    // with another name is reported against the config that extends it.
+    const reportPath = extendedBy === undefined || isTypeScriptConfigPath(relative) ? relative : extendedBy;
+    const report = (reason: string): void => {
+      this.#reportConfigIssue(record, reportPath, reportPath === relative ? reason : `${relative}: ${reason}`);
+    };
     if (seen.has(absolute)) {
-      this.issues.push({ path: relative, reason: "cyclic tsconfig/jsconfig extends chain" });
+      report("cyclic tsconfig/jsconfig extends chain");
       return [];
     }
-    seen.add(absolute);
     let configPromise = this.#parsedJsoncConfigs.get(absolute);
     if (configPromise === undefined) {
       configPromise = readUtf8(this.#root, absolute).then((source) => (source === null ? null : parseStaticJsonc(source)));
@@ -2414,36 +2416,57 @@ export class ModuleResolver {
     }
     const config = await configPromise;
     if (config === null) {
-      this.issues.push({ path: relative, reason: "config is not valid static JSONC" });
+      report("config is not valid static JSONC");
       return [];
     }
     this.#staticConfigFiles.add(relative);
-    const parents: Array<{ configPath: string; config: Record<string, unknown> }> = [];
+    const parents: LoadedConfig[] = [];
     const extended = typeof config.extends === "string"
       ? [config.extends]
       : Array.isArray(config.extends) ? config.extends.filter((item): item is string => typeof item === "string") : [];
     for (const parent of extended) {
       const portableParent = portableRelativePath(parent);
       if (portableParent === null) {
-        this.issues.push({ path: relative, reason: `absolute config extends was not loaded in safe mode: ${parent}` });
+        report(`absolute config extends was not loaded in safe mode: ${parent}`);
         continue;
       }
       if (!portableParent.startsWith(".")) {
-        this.issues.push({ path: relative, reason: `package-based config extends was not loaded in safe mode: ${parent}` });
+        report(`package-based config extends was not loaded in safe mode: ${parent}`);
         continue;
       }
       const configDirectory = normalizeRelative(path.relative(this.#root, path.dirname(absolute)));
       let parentRelative = resolvePortableRepositoryPath(configDirectory, portableParent);
       if (parentRelative === null) {
-        this.issues.push({ path: relative, reason: `extended config escapes the repository: ${parent}` });
+        report(`extended config escapes the repository: ${parent}`);
         continue;
       }
-      if (path.posix.extname(parentRelative) === "") parentRelative += ".json";
-      const parentPath = path.join(this.#root, ...parentRelative.split("/"));
-      parents.push(...await this.#loadConfigChain(parentPath, new Set(seen)));
+      // As in TypeScript, `./tsconfig.base` names `tsconfig.base.json`.
+      const inRepository = (relativePath: string): string => path.join(this.#root, ...relativePath.split("/"));
+      if (!parentRelative.endsWith(".json") && !this.#fileSet.has(inRepository(parentRelative))) parentRelative += ".json";
+      const parentPath = inRepository(parentRelative);
+      if (!this.#fileSet.has(parentPath)) {
+        report(`extended config is missing or a symlink: ${parent}`);
+        continue;
+      }
+      parents.push(...await this.#loadConfigChain(record, parentPath, new Set([...seen, absolute]), reportPath));
     }
-    parents.push({ configPath: absolute, config });
+    parents.push({ configPath: absolute, config, reportPath });
     return parents;
+  }
+
+  /** Packages that share a config share its issues, each of which is reported once. */
+  #reportConfigIssue(record: PackageRecord, reportPath: string, reason: string): void {
+    this.#unresolvedConfigOwners.add(record.id);
+    this.#configIssues.set(`${reportPath}\0${reason}`, { path: reportPath, reason });
+  }
+
+  configIssues(): Iterable<ResolverIssue> {
+    return this.#configIssues.values();
+  }
+
+  /** Whether some option of the package's TypeScript config chain was not applied. */
+  hasUnresolvedConfig(record: PackageRecord): boolean {
+    return this.#unresolvedConfigOwners.has(record.id);
   }
 
   #isInventoryAsset(file: string): boolean {
