@@ -9,6 +9,13 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `impact` の探索がノード数または辺数の上限で止まると、既定では終了コード 3 を返します。`--allow-partial` を指定すると、終了コード 0 で到達済みの結果を返し、JSON の `data.complete` を `false` にします。
 - `scan --exclude` は `.depgraph.toml` の `[scan]` にある `exclude` 配列に今回の除外条件を追加します。`scan --profile` は対象言語や Web 環境を選びます。どちらも複数回指定できます。
 
+## 境界ルールで評価できなかった参照を表示する
+
+- `scan` と `policy` は、workspace パッケージのファイルが見つからず、`layer_boundary` と `forbidden_dependency` のファイル境界を評価できなかった参照を `unevaluated_references` に出力します（#705）。ルール ID、参照元、specifier、未解決の理由、パッケージ、見つからなかったパスを示します。公開先の `dist` が未生成のときに、違反 0 件と評価漏れを区別できます。一覧は先頭の 1,000 件までで、載せきれない参照があるときは `unevaluated_references_incomplete` を `true` にします。
+- 違反には数えないため、`summary`、終了コード、`--fail-on` の判定は変わりません。1 件もなければ JSON の項目を省きます。
+- 結果の `schema_version` は `1.0` のままです。知らない項目を拒む v0.7.8 以前の `depgraph-core` の `PolicyResult` では、この項目を含む JSON を読み込めません。
+- 対象、CI での使い方、含まれない出力は [Architecture policy contract](../reference/architecture-policy.md) に記載します。
+
 ## `cloudflare:workers` をランタイム提供の外部依存として扱う
 
 - Web の解析計画とワーカーは、specifier が `cloudflare:workers` と完全に一致する通常の import と type-only import を、ランタイムが提供する外部依存 `package://cloudflare:workers` として解決します。辺は `resolution_status: external`、`precision: exact` で、根拠位置を保持します。

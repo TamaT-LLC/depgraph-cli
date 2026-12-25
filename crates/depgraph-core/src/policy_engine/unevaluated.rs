@@ -1,0 +1,376 @@
+//! Boundary rules that a missing workspace file leaves incomplete.
+//!
+//! A worker can know which workspace package a reference names and still have no
+//! edge to a file of it: the file does not exist, for example before a build, or
+//! another condition of the same import failed. A boundary rule then reports
+//! nothing for the reference. The worker names the package in the evidence of the
+//! site, and this module lists the reference for each rule that selects files of
+//! the package.
+
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap},
+};
+
+use anyhow::Result;
+use depgraph_store::{EvidenceRecord, GraphSnapshot, NodeRecord, SiteRecord};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    AdmittedEdge, PolicyEvaluationWork, SnapshotPolicyIndex, active_edge_bounded,
+    is_policy_evaluation_cancelled, is_policy_evaluation_resource_exhausted, node_package,
+    policy_entity, policy_evidence_span, profile_matches_bounded, selector_matches_node_bounded,
+    string_property,
+};
+use crate::policy::{
+    MAX_UNEVALUATED_POLICY_REFERENCES, PolicyRule, PolicyRuleKind, PolicySelector,
+    PolicySelectorKind, PolicyUnevaluatedReference, unevaluated_reference_order_key,
+};
+
+/// Site evidence property written by `withUnlocatedPackages` in the Web worker.
+const UNLOCATED_PACKAGES_PROPERTY: &str = "unlocated_packages";
+
+#[derive(Deserialize)]
+struct UnlocatedPackage {
+    package_id: String,
+    missing_paths: Vec<String>,
+}
+
+struct UnlocatedReference<'a> {
+    site: &'a SiteRecord,
+    source: &'a NodeRecord,
+    evidence: &'a EvidenceRecord,
+    packages: Vec<(&'a NodeRecord, Vec<String>)>,
+    /// Rule conditions can test the phase and environment, which only edges have.
+    edges: Vec<AdmittedEdge<'a>>,
+}
+
+impl<'a> UnlocatedReference<'a> {
+    /// `None` when the snapshot lacks a node or the property is malformed.
+    fn new(
+        site: &'a SiteRecord,
+        evidence: &'a EvidenceRecord,
+        property: &Value,
+        index: &SnapshotPolicyIndex<'a>,
+    ) -> Option<Self> {
+        let node = |id: &str| index.nodes.get(id).copied();
+        let packages = Vec::<UnlocatedPackage>::deserialize(property).ok()?;
+        Some(Self {
+            site,
+            source: node(&site.source)?,
+            evidence,
+            packages: packages
+                .into_iter()
+                .map(|package| Some((node(&package.package_id)?, package.missing_paths)))
+                .collect::<Option<_>>()?,
+            edges: Vec::new(),
+        })
+    }
+}
+
+/// A reference and one of its packages that leave a rule incomplete.
+struct UnevaluatedCandidate<'a> {
+    rule: &'a PolicyRule,
+    reference: &'a UnlocatedReference<'a>,
+    package: &'a NodeRecord,
+    missing_paths: &'a [String],
+}
+
+impl UnevaluatedCandidate<'_> {
+    fn order_key(&self) -> impl Ord + '_ {
+        unevaluated_reference_order_key(
+            &self.rule.id,
+            &self.reference.source.locator,
+            &self.reference.site.id,
+            &self.package.id,
+        )
+    }
+
+    fn to_unevaluated_reference(&self) -> Result<PolicyUnevaluatedReference> {
+        let UnlocatedReference {
+            site,
+            source,
+            evidence,
+            ..
+        } = self.reference;
+        Ok(PolicyUnevaluatedReference {
+            rule_id: self.rule.id.clone(),
+            site_id: site.id.clone(),
+            severity: self.rule.severity,
+            source: policy_entity(source, self.rule.source.kind),
+            specifier: site.specifier.clone().unwrap_or_default(),
+            reason: site.reason.clone().unwrap_or_default(),
+            target_package: policy_entity(self.package, PolicySelectorKind::Package),
+            missing_paths: self.missing_paths.to_vec(),
+            profile_id: site.profile_id.clone(),
+            evidence: vec![policy_evidence_span(evidence)?],
+        })
+    }
+}
+
+/// A layer-boundary or forbidden-dependency rule whose target selects files,
+/// with what its selectors resolved to.
+pub(super) struct FileBoundaryRule<'a> {
+    rule: &'a PolicyRule,
+    source_ids: BTreeSet<&'a str>,
+    target_nodes: Vec<&'a NodeRecord>,
+}
+
+impl<'a> FileBoundaryRule<'a> {
+    /// `None` for any other rule.
+    pub(super) fn new(
+        rule: &'a PolicyRule,
+        source_ids: BTreeSet<&'a str>,
+        target_nodes: Vec<&'a NodeRecord>,
+    ) -> Option<Self> {
+        let forbids_files = matches!(
+            rule.kind,
+            PolicyRuleKind::LayerBoundary | PolicyRuleKind::ForbiddenDependency
+        ) && rule.target.kind == PolicySelectorKind::File;
+        forbids_files.then_some(Self {
+            rule,
+            source_ids,
+            target_nodes,
+        })
+    }
+}
+
+/// Lists the references that leave a rule incomplete, in canonical order, and
+/// tells whether entries are lacking. The list is informational: it has a work
+/// budget of its own, and running out of it or finding data that cannot be
+/// reported leaves entries out instead of failing the evaluation.
+pub(super) fn list_unevaluated_references_bounded(
+    snapshot: &GraphSnapshot,
+    index: &SnapshotPolicyIndex<'_>,
+    mut rules: Vec<FileBoundaryRule<'_>>,
+    maximum_work: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<(Vec<PolicyUnevaluatedReference>, bool)> {
+    if rules.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let mut work = PolicyEvaluationWork::new(maximum_work);
+    let collected = unlocated_references_bounded(snapshot, index, &mut work, is_cancelled);
+    let Some((references, mut incomplete)) = unless_exhausted(collected)? else {
+        return Ok((Vec::new(), true));
+    };
+    if references.is_empty() {
+        return Ok((Vec::new(), incomplete));
+    }
+    // The canonical order starts with the rule, so once the list is full, no
+    // later rule can add to it.
+    rules.sort_unstable_by_key(|rule| &rule.rule.id);
+    let mut candidates = Vec::new();
+    for rule in &rules {
+        let checked =
+            add_candidates_bounded(rule, &references, &mut candidates, &mut work, is_cancelled);
+        let exhausted = unless_exhausted(checked)?.is_none();
+        let full = candidates.len() > MAX_UNEVALUATED_POLICY_REFERENCES;
+        if full {
+            candidates
+                .select_nth_unstable_by(MAX_UNEVALUATED_POLICY_REFERENCES, compare_candidates);
+            candidates.truncate(MAX_UNEVALUATED_POLICY_REFERENCES);
+        }
+        if exhausted || full {
+            incomplete = true;
+            break;
+        }
+    }
+    candidates.sort_unstable_by(compare_candidates);
+    candidates.dedup_by(|left, right| compare_candidates(left, right).is_eq());
+    let mut unevaluated = Vec::with_capacity(candidates.len());
+    for candidate in &candidates {
+        let reference = candidate.to_unevaluated_reference();
+        match reference.and_then(|reference| reference.validate().map(|()| reference)) {
+            Ok(reference) => unevaluated.push(reference),
+            Err(_) => incomplete = true,
+        }
+    }
+    Ok((unevaluated, incomplete))
+}
+
+fn unless_exhausted<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(error) if is_policy_evaluation_resource_exhausted(&error) => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn compare_candidates(
+    left: &UnevaluatedCandidate<'_>,
+    right: &UnevaluatedCandidate<'_>,
+) -> Ordering {
+    left.order_key().cmp(&right.order_key())
+}
+
+/// Joins the evidence that names unlocated packages with its site and edges, and
+/// tells whether some of it was unusable.
+fn unlocated_references_bounded<'a>(
+    snapshot: &'a GraphSnapshot,
+    index: &SnapshotPolicyIndex<'a>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<(Vec<UnlocatedReference<'a>>, bool)> {
+    let mut incomplete = false;
+    let mut references = Vec::new();
+    let mut positions = HashMap::new();
+    for site in &snapshot.sites {
+        work.step(is_cancelled)?;
+        let site_evidence = index.evidence_by_owner.get(&("site", site.id.as_str()));
+        let Some((evidence, property)) = site_evidence.into_iter().flatten().find_map(|evidence| {
+            let property = evidence.properties.get(UNLOCATED_PACKAGES_PROPERTY)?;
+            Some((*evidence, property))
+        }) else {
+            continue;
+        };
+        if let Some(reference) = UnlocatedReference::new(site, evidence, property, index) {
+            positions.insert(site.id.as_str(), references.len());
+            references.push(reference);
+        } else {
+            incomplete = true;
+        }
+    }
+    if references.is_empty() {
+        return Ok((references, incomplete));
+    }
+    for edge in &snapshot.edges {
+        work.step(is_cancelled)?;
+        let site_id = edge.site_id.as_deref();
+        if let Some(&position) = site_id.and_then(|site_id| positions.get(site_id)) {
+            match active_edge_bounded(edge, index, work, is_cancelled) {
+                Ok(active) => references[position].edges.extend(active),
+                // A condition beyond the size limits also reports exhaustion.
+                Err(error) if is_policy_evaluation_cancelled(&error) || work.is_exhausted() => {
+                    return Err(error);
+                }
+                Err(_) => incomplete = true,
+            }
+        }
+    }
+    Ok((references, incomplete))
+}
+
+/// Finds the references that leave a rule incomplete. The precision, resolution
+/// status, and evidence filters do not apply: they describe an edge to the
+/// missing file, which does not exist.
+fn add_candidates_bounded<'a>(
+    FileBoundaryRule {
+        rule,
+        source_ids,
+        target_nodes,
+    }: &'a FileBoundaryRule<'a>,
+    references: &'a [UnlocatedReference<'a>],
+    candidates: &mut Vec<UnevaluatedCandidate<'a>>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<()> {
+    let mut packages_with_target_files = BTreeSet::new();
+    for node in target_nodes {
+        work.step(is_cancelled)?;
+        packages_with_target_files.extend(string_property(&node.properties, &["package_id"]));
+    }
+    let mut missing_paths_matcher = MissingPathMatcher {
+        target: &rule.target,
+        matches: HashMap::new(),
+    };
+    for reference in references {
+        work.step(is_cancelled)?;
+        let site = reference.site;
+        if !source_ids.contains(site.source.as_str())
+            || !profile_matches_bounded(&rule.profiles, &site.profile_id, work, is_cancelled)?
+        {
+            continue;
+        }
+        let mut packages = Vec::new();
+        for (package, missing_paths) in &reference.packages {
+            if packages_with_target_files.contains(package.id.as_str())
+                || missing_paths_matcher.matches_any_bounded(
+                    package,
+                    missing_paths,
+                    work,
+                    is_cancelled,
+                )?
+            {
+                packages.push((package, missing_paths));
+            }
+        }
+        // The condition is the most expensive check, so it comes last.
+        if !packages.is_empty()
+            && condition_matches_bounded(rule, &reference.edges, work, is_cancelled)?
+        {
+            candidates.extend(packages.into_iter().map(|(package, missing_paths)| {
+                UnevaluatedCandidate {
+                    rule,
+                    reference,
+                    package,
+                    missing_paths,
+                }
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn condition_matches_bounded(
+    rule: &PolicyRule,
+    edges: &[AdmittedEdge<'_>],
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<bool> {
+    for edge in edges {
+        if !edge
+            .matched_rule_environments_bounded(&rule.condition, work, is_cancelled)?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A rule can select only unbuilt output, which has no node in the graph. Many
+/// references name the same missing path, so each path is matched once.
+struct MissingPathMatcher<'a> {
+    target: &'a PolicySelector,
+    matches: HashMap<(&'a str, &'a str), bool>,
+}
+
+impl<'a> MissingPathMatcher<'a> {
+    fn matches_any_bounded(
+        &mut self,
+        package: &'a NodeRecord,
+        missing_paths: &'a [String],
+        work: &mut PolicyEvaluationWork,
+        is_cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<bool> {
+        for path in missing_paths {
+            work.step(is_cancelled)?;
+            let key = (package.id.as_str(), path.as_str());
+            let matches = match self.matches.get(&key) {
+                Some(&matches) => matches,
+                None => {
+                    let file = missing_file(package, path);
+                    let matches =
+                        selector_matches_node_bounded(&file, self.target, work, is_cancelled)?;
+                    self.matches.insert(key, matches);
+                    matches
+                }
+            };
+            if matches {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn missing_file(package: &NodeRecord, path: &str) -> NodeRecord {
+    NodeRecord {
+        id: String::new(),
+        kind: "file".to_owned(),
+        locator: format!("file://{path}"),
+        display_name: path.to_owned(),
+        properties: json!({ "path": path, "package_locator": node_package(package) }),
+    }
+}

@@ -24,8 +24,9 @@ use depgraph_core::service::{
 use depgraph_core::{
     AppliedPolicySuppression, CancellationToken, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES,
     DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, HotspotWeights, InteractiveQueryPageRequest,
-    POLICY_RESULT_SCHEMA_VERSION, PolicyAnnotation, PolicyResult, PolicyViolation,
-    paginate_interactive_query, render_github_annotations, validate_interactive_query_bounds,
+    POLICY_RESULT_SCHEMA_VERSION, PolicyAnnotation, PolicyResult, PolicyUnevaluatedReference,
+    PolicyViolation, paginate_interactive_query, render_github_annotations,
+    validate_interactive_query_bounds,
 };
 use std::path::PathBuf;
 
@@ -113,7 +114,7 @@ pub(crate) fn runtime(
     }
 }
 
-// レポートが参照する違反と集計だけを移す。サービスが返さない条件や
+// レポートが参照する違反、評価できなかった参照、集計だけを移す。サービスが返さない条件や
 // 抑制理由を設定から再取得せず、この値は JSON 出力や再評価には使わない。
 fn policy_report_input(result: ServicePolicyResult) -> PolicyResult {
     let violations = result
@@ -142,6 +143,8 @@ fn policy_report_input(result: ServicePolicyResult) -> PolicyResult {
         snapshot_id: result.snapshot_id,
         api_changes: Vec::new(),
         violations,
+        unevaluated_references: result.unevaluated_references,
+        unevaluated_references_incomplete: result.unevaluated_references_incomplete,
         summary: result.summary,
         exit_code: result.exit_code,
     }
@@ -159,8 +162,16 @@ pub(crate) fn policy(args: PolicyArgs, store: Option<PathBuf>) -> Result<u8> {
     let root = canonical_directory(std::env::current_dir()?)?;
     let store_path = store_path(store, &root)?;
     let service = snapshot_read_service(&root, &store_path)?;
-    let request =
+    let format = format.unwrap_or(if json {
+        PolicyFormat::Json
+    } else {
+        PolicyFormat::Text
+    });
+    let mut request =
         PolicyEvaluateRequest::new(SnapshotLocator::parse(&from)?, SnapshotLocator::parse(&to)?);
+    if !github_annotations && !matches!(format, PolicyFormat::Sarif) {
+        request = request.with_unevaluated_references();
+    }
     let mut output = service
         .policy_evaluate(&request, &CancellationToken::new())
         .context("snapshot selector resolution failed")?;
@@ -190,11 +201,7 @@ pub(crate) fn policy(args: PolicyArgs, store: Option<PathBuf>) -> Result<u8> {
             .collect::<Vec<_>>();
         print!("{}", render_github_annotations(&annotations));
     } else {
-        match format.unwrap_or(if json {
-            PolicyFormat::Json
-        } else {
-            PolicyFormat::Text
-        }) {
+        match format {
             PolicyFormat::Json => print_snapshot_json("policy", &output)?,
             PolicyFormat::Sarif => println!(
                 "{}",
@@ -212,6 +219,41 @@ pub(crate) fn policy(args: PolicyArgs, store: Option<PathBuf>) -> Result<u8> {
         }
     }
     Ok(exit_code)
+}
+
+/// Shared by `scan` and `policy`: a rule without violations is not proven clean
+/// for these references.
+pub(crate) fn print_unevaluated_references(
+    references: &[PolicyUnevaluatedReference],
+    incomplete: bool,
+) {
+    if references.is_empty() && !incomplete {
+        return;
+    }
+    println!("policy unevaluated references: {}", references.len());
+    for reference in references {
+        // Unlike locators, the reason, specifier, and paths can hold control
+        // characters from scanned manifests, so they are escaped.
+        let missing = if reference.missing_paths.is_empty() {
+            String::new()
+        } else {
+            format!("; missing {:?}", reference.missing_paths)
+        };
+        let position = reference.evidence.first().map_or_else(String::new, |span| {
+            format!(":{}:{}", span.start_line, span.start_column)
+        });
+        println!(
+            "policy {} [unevaluated] {}: {}{position} -> {} ({:?}{missing})",
+            reference.rule_id,
+            reference.reason.escape_debug(),
+            reference.source.locator,
+            reference.target_package.locator,
+            reference.specifier,
+        );
+    }
+    if incomplete {
+        println!("policy unevaluated references: the list is incomplete");
+    }
 }
 
 fn print_policy_text(result: &ServicePolicyResult) -> Result<()> {
@@ -253,6 +295,10 @@ fn print_policy_text(result: &ServicePolicyResult) -> Result<()> {
             violation.target.locator
         );
     }
+    print_unevaluated_references(
+        &result.unevaluated_references,
+        result.unevaluated_references_incomplete,
+    );
     Ok(())
 }
 

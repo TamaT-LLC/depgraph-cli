@@ -20,10 +20,10 @@ use crate::{
     policy::{
         PolicyAnnotation, PolicyAnnotationLevel, PolicyEntity, PolicyEvidenceSpan, PolicyPathStep,
         PolicyResultSummary, PolicyRuleKind, PolicySelectorKind, PolicySeverity,
-        PublicApiChangeKind, policy_annotations,
+        PolicyUnevaluatedReference, PublicApiChangeKind, policy_annotations,
     },
     policy_engine::{
-        evaluate_policy_diff_cancellable, is_policy_evaluation_cancelled,
+        PolicyEvaluationPlan, evaluate_policy_diff_cancellable, is_policy_evaluation_cancelled,
         is_policy_evaluation_resource_exhausted,
     },
     service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
@@ -429,12 +429,25 @@ impl SnapshotDiffResult {
 pub struct PolicyEvaluateRequest {
     from: SnapshotLocator,
     to: SnapshotLocator,
+    include_unevaluated_references: bool,
 }
 
 impl PolicyEvaluateRequest {
     #[must_use]
     pub const fn new(from: SnapshotLocator, to: SnapshotLocator) -> Self {
-        Self { from, to }
+        Self {
+            from,
+            to,
+            include_unevaluated_references: false,
+        }
+    }
+
+    /// Also returns the references that a boundary rule could not evaluate, for
+    /// callers that show them.
+    #[must_use]
+    pub const fn with_unevaluated_references(mut self) -> Self {
+        self.include_unevaluated_references = true;
+        self
     }
 
     #[must_use]
@@ -508,6 +521,10 @@ pub struct ServicePolicyResult {
     pub snapshot_id: String,
     pub api_changes: Vec<ServicePolicyApiChange>,
     pub violations: Vec<ServicePolicyViolation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unevaluated_references: Vec<PolicyUnevaluatedReference>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unevaluated_references_incomplete: bool,
     pub summary: PolicyResultSummary,
     pub exit_code: u8,
 }
@@ -725,12 +742,17 @@ impl DepgraphService {
             )?;
         }
         check_cancelled(cancellation)?;
+        let plan = if request.include_unevaluated_references {
+            PolicyEvaluationPlan::with_unevaluated_references(&policy)
+        } else {
+            PolicyEvaluationPlan::from(&policy)
+        };
         let evaluated = evaluate_policy_diff_cancellable(
             &from_id,
             &from,
             &to_id,
             &to,
-            &policy,
+            plan,
             MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
             || cancellation.is_cancelled(),
         )
@@ -806,9 +828,13 @@ impl DepgraphService {
             snapshot_id: evaluated.snapshot_id,
             api_changes,
             violations,
+            unevaluated_references: evaluated.unevaluated_references,
+            unevaluated_references_incomplete: evaluated.unevaluated_references_incomplete,
             summary: evaluated.summary,
             exit_code: evaluated.exit_code,
         };
+        // The unevaluated references follow from the snapshot and the policy, so
+        // the identity does not depend on whether the caller asked for them.
         result.result_id = stable_id_from_value(
             "policy-evaluation",
             &serde_json::json!({
@@ -829,14 +855,24 @@ impl DepgraphService {
                 "annotations": projected_annotations,
             }),
         );
-        let response = PolicyEvaluationResult {
+        let mut response = PolicyEvaluationResult {
             from_snapshot_id: from_id,
             to_snapshot_id: to_id,
             result,
             annotations: projected_annotations,
             collection_digest,
         };
-        enforce_output_bound(self, &response, cancellation)?;
+        let bounded = enforce_output_bound(self, &response, cancellation);
+        if matches!(bounded, Err(DepgraphServiceError::ResourceExhausted))
+            && !response.result.unevaluated_references.is_empty()
+        {
+            // The informational list gives way to the violations.
+            response.result.unevaluated_references.clear();
+            response.result.unevaluated_references_incomplete = true;
+            enforce_output_bound(self, &response, cancellation)?;
+        } else {
+            bounded?;
+        }
         Ok(response)
     }
 

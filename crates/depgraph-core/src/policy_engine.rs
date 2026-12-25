@@ -23,6 +23,36 @@ use crate::{
     query::CycleLevel,
 };
 
+mod unevaluated;
+
+use unevaluated::{FileBoundaryRule, list_unevaluated_references_bounded};
+
+/// What an evaluation computes. A configuration alone asks for violations only.
+#[derive(Clone, Copy)]
+pub(crate) struct PolicyEvaluationPlan<'a> {
+    config: &'a PolicyConfig,
+    include_unevaluated_references: bool,
+}
+
+impl<'a> From<&'a PolicyConfig> for PolicyEvaluationPlan<'a> {
+    fn from(config: &'a PolicyConfig) -> Self {
+        Self {
+            config,
+            include_unevaluated_references: false,
+        }
+    }
+}
+
+impl<'a> PolicyEvaluationPlan<'a> {
+    /// Also lists the references that a boundary rule could not evaluate.
+    pub(crate) const fn with_unevaluated_references(config: &'a PolicyConfig) -> Self {
+        Self {
+            config,
+            include_unevaluated_references: true,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("policy evaluation exhausted its bounded work budget")]
 pub(crate) struct PolicyEvaluationWorkExhausted;
@@ -55,11 +85,15 @@ impl PolicyEvaluationWork {
         Self { used: 0, maximum }
     }
 
+    const fn is_exhausted(&self) -> bool {
+        self.used >= self.maximum
+    }
+
     fn step(&mut self, is_cancelled: &mut impl FnMut() -> bool) -> Result<()> {
         if is_cancelled() {
             return Err(PolicyEvaluationCancelled.into());
         }
-        if self.used >= self.maximum {
+        if self.is_exhausted() {
             return Err(PolicyEvaluationWorkExhausted.into());
         }
         self.used += 1;
@@ -383,35 +417,45 @@ fn charge_public_api_stable_id_work(
 ///
 /// Selector cardinality is resolved before any rule is evaluated. Every rule then
 /// operates on the same admitted edge contract: profile, condition, precision,
-/// resolution status, and source evidence must all match.
+/// resolution status, and source evidence must all match. The result also lists
+/// the references that a boundary rule could not evaluate.
 pub fn evaluate_policy(
     snapshot_id: impl Into<String>,
     snapshot: &GraphSnapshot,
     config: &PolicyConfig,
 ) -> Result<PolicyResult> {
-    evaluate_policy_cancellable(snapshot_id, snapshot, config, usize::MAX, || false)
+    evaluate_policy_cancellable(
+        snapshot_id,
+        snapshot,
+        PolicyEvaluationPlan::with_unevaluated_references(config),
+        usize::MAX,
+        || false,
+    )
 }
 
 /// Evaluate a policy while bounding the potentially quadratic RuntimeBoundary
-/// selector traversal and observing cooperative cancellation.
-pub(crate) fn evaluate_policy_cancellable(
+/// selector traversal and observing cooperative cancellation. The plan decides
+/// whether the result lists the references that a rule could not evaluate.
+pub(crate) fn evaluate_policy_cancellable<'a>(
     snapshot_id: impl Into<String>,
     snapshot: &GraphSnapshot,
-    config: &PolicyConfig,
+    plan: impl Into<PolicyEvaluationPlan<'a>>,
     maximum_work: usize,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<PolicyResult> {
     let mut work = PolicyEvaluationWork::new(maximum_work);
-    evaluate_policy_with_work(snapshot_id, snapshot, config, &mut work, &mut is_cancelled)
+    evaluate_policy_with_work(snapshot_id, snapshot, plan, &mut work, &mut is_cancelled)
 }
 
-fn evaluate_policy_with_work(
+fn evaluate_policy_with_work<'a>(
     snapshot_id: impl Into<String>,
     snapshot: &GraphSnapshot,
-    config: &PolicyConfig,
+    plan: impl Into<PolicyEvaluationPlan<'a>>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<PolicyResult> {
+    let plan = plan.into();
+    let config = plan.config;
     work.step(is_cancelled)?;
     work.steps(
         config.rules.len().saturating_add(config.suppressions.len()),
@@ -435,6 +479,7 @@ fn evaluate_policy_with_work(
     // corresponding `from`-side preflight before cloning).
     validate_snapshot_values_bounded(snapshot, "snapshot", work, is_cancelled)?;
     let index = SnapshotPolicyIndex::new_bounded(snapshot, work, is_cancelled)?;
+    let mut file_boundary_rules = Vec::new();
     let mut violations = BTreeMap::new();
 
     for rule in &config.rules {
@@ -566,6 +611,9 @@ fn evaluate_policy_with_work(
                 unreachable!("public API rules are handled by the snapshot-diff evaluator")
             }
         };
+        if plan.include_unevaluated_references {
+            file_boundary_rules.extend(FileBoundaryRule::new(rule, source_ids, targets));
+        }
         for violation in evaluated {
             work.step(is_cancelled)?;
             charge_ordered_collection_work(
@@ -597,7 +645,19 @@ fn evaluate_policy_with_work(
         is_cancelled,
     )?;
     work.step(is_cancelled)?;
-    let result = PolicyResult::new(snapshot_id, ordered);
+    let (unevaluated_references, unevaluated_references_incomplete) =
+        list_unevaluated_references_bounded(
+            snapshot,
+            &index,
+            file_boundary_rules,
+            work.maximum,
+            is_cancelled,
+        )?;
+    let result = PolicyResult {
+        unevaluated_references,
+        unevaluated_references_incomplete,
+        ..PolicyResult::new(snapshot_id, ordered)
+    };
     work.step(is_cancelled)?;
     charge_sort_key_bytes_work(
         result.violations.len(),
@@ -621,7 +681,8 @@ fn evaluate_policy_with_work(
 }
 
 /// Evaluate snapshot-local rules against `to` and public API change rules
-/// against the deterministic diff from `from` to `to`.
+/// against the deterministic diff from `from` to `to`. The result also lists the
+/// references in `to` that a boundary rule could not evaluate.
 pub fn evaluate_policy_diff(
     from_snapshot_id: &str,
     from: &GraphSnapshot,
@@ -634,7 +695,7 @@ pub fn evaluate_policy_diff(
         from,
         to_snapshot_id,
         to,
-        config,
+        PolicyEvaluationPlan::with_unevaluated_references(config),
         usize::MAX,
         || false,
     )
@@ -642,12 +703,12 @@ pub fn evaluate_policy_diff(
 
 /// Evaluate a snapshot diff with the same bounded RuntimeBoundary evaluator
 /// used by the graph service.
-pub(crate) fn evaluate_policy_diff_cancellable(
+pub(crate) fn evaluate_policy_diff_cancellable<'a>(
     from_snapshot_id: &str,
     from: &GraphSnapshot,
     to_snapshot_id: &str,
     to: &GraphSnapshot,
-    config: &PolicyConfig,
+    plan: impl Into<PolicyEvaluationPlan<'a>>,
     maximum_work: usize,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<PolicyResult> {
@@ -657,7 +718,7 @@ pub(crate) fn evaluate_policy_diff_cancellable(
         from,
         to_snapshot_id,
         to,
-        config,
+        plan,
         &mut work,
         &mut is_cancelled,
     )
@@ -1187,15 +1248,17 @@ fn changed_fields_bounded(
     Ok(output)
 }
 
-fn evaluate_policy_diff_with_work(
+fn evaluate_policy_diff_with_work<'a>(
     from_snapshot_id: &str,
     from: &GraphSnapshot,
     to_snapshot_id: &str,
     to: &GraphSnapshot,
-    config: &PolicyConfig,
+    plan: impl Into<PolicyEvaluationPlan<'a>>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<PolicyResult> {
+    let plan = plan.into();
+    let config = plan.config;
     config.validate()?;
     let mut has_public_api_changes = false;
     for rule in &config.rules {
@@ -1209,7 +1272,7 @@ fn evaluate_policy_diff_with_work(
     if has_public_api_changes {
         validate_snapshot_values_bounded(from, "from snapshot", work, is_cancelled)?;
     }
-    let current = evaluate_policy_with_work(to_snapshot_id, to, config, work, is_cancelled)?;
+    let current = evaluate_policy_with_work(to_snapshot_id, to, plan, work, is_cancelled)?;
     if !has_public_api_changes {
         return Ok(current);
     }
@@ -1432,7 +1495,11 @@ fn evaluate_policy_diff_with_work(
             is_cancelled,
         )?;
     }
-    let result = PolicyResult::with_api_changes(to_snapshot_id, api_changes, violation_values);
+    let result = PolicyResult {
+        unevaluated_references: current.unevaluated_references,
+        unevaluated_references_incomplete: current.unevaluated_references_incomplete,
+        ..PolicyResult::with_api_changes(to_snapshot_id, api_changes, violation_values)
+    };
     work.step(is_cancelled)?;
     charge_sort_key_bytes_work(
         result.api_changes.len(),
@@ -1895,24 +1962,10 @@ fn node_policy_evidence_bounded(
             record.kind.len().saturating_add(record.path.len()),
             is_cancelled,
         )?;
-        let kind: EvidenceKind = serde_json::from_value(Value::String(record.kind.clone()))
-            .with_context(|| {
-                format!(
-                    "node {:?} evidence has unknown kind {:?}",
-                    node.id, record.kind
-                )
-            })?;
-        if !requirement.kinds.contains(&kind) {
-            continue;
+        let span = policy_evidence_span(record)?;
+        if requirement.kinds.contains(&span.kind) {
+            spans.push(span);
         }
-        spans.push(PolicyEvidenceSpan {
-            kind,
-            path: record.path.clone(),
-            start_line: u32::try_from(record.start_line)?,
-            start_column: u32::try_from(record.start_column)?,
-            end_line: u32::try_from(record.end_line)?,
-            end_column: u32::try_from(record.end_column)?,
-        });
     }
     if requirement.kinds.contains(&EvidenceKind::Source)
         && let Some(path) = string_property(&node.properties, &["source_path", "path"])
@@ -3357,6 +3410,54 @@ fn admitted_edges_with_options_bounded<'a>(
     )
 }
 
+/// The edge with the environments in which it exists, before any rule applies.
+/// The evidence is empty and the condition is as recorded: a caller that admits
+/// the edge to a rule adds the evidence and makes the condition canonical.
+fn active_edge_bounded<'a>(
+    edge: &'a EdgeRecord,
+    index: &SnapshotPolicyIndex<'a>,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Option<AdmittedEdge<'a>>> {
+    let empty_facts = BTreeMap::new();
+    let condition = parse_condition_bounded(&edge.condition, &edge.id, work, is_cancelled)?;
+    let base = index.profile_base_contexts.get(edge.profile_id.as_str());
+    let envs = edge_environments_bounded(edge, work, is_cancelled)?;
+    let mut active_envs = Vec::with_capacity(envs.len());
+    for env in envs {
+        work.step(is_cancelled)?;
+        let context = EdgeContext {
+            base: base.map(Rc::as_ref),
+            edge,
+            environment: env,
+            facts: &empty_facts,
+        };
+        if evaluate_edge_condition_bounded(&condition, &context, work, is_cancelled)? != Some(false)
+        {
+            active_envs.push(env);
+        }
+    }
+    if active_envs.is_empty() {
+        return Ok(None);
+    }
+    let mut facts = BTreeMap::new();
+    add_condition_facts_bounded(
+        &condition,
+        base.map(Rc::as_ref),
+        &mut facts,
+        work,
+        is_cancelled,
+    )?;
+    Ok(Some(AdmittedEdge {
+        edge,
+        condition,
+        evidence: Vec::new(),
+        context_base: base.cloned(),
+        facts,
+        environments: active_envs,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn admitted_edges_with_index_bounded<'a>(
     snapshot: &'a GraphSnapshot,
@@ -3376,7 +3477,6 @@ fn admitted_edges_with_index_bounded<'a>(
     }
     let allowed_precisions = serialized_names_bounded(&rule.precisions, work, is_cancelled)?;
     let allowed_statuses = serialized_names_bounded(&rule.resolution_statuses, work, is_cancelled)?;
-    let empty_facts = BTreeMap::new();
     let mut admitted = Vec::new();
 
     for edge in &snapshot.edges {
@@ -3394,60 +3494,15 @@ fn admitted_edges_with_index_bounded<'a>(
             continue;
         }
 
-        let condition = parse_condition_bounded(&edge.condition, &edge.id, work, is_cancelled)?;
-        let base = index.profile_base_contexts.get(edge.profile_id.as_str());
-        let envs = edge_environments_bounded(edge, work, is_cancelled)?;
-        let mut active_envs = Vec::with_capacity(envs.len());
-        for env in envs {
-            work.step(is_cancelled)?;
-            let context = EdgeContext {
-                base: base.map(Rc::as_ref),
-                edge,
-                environment: env,
-                facts: &empty_facts,
-            };
-            if evaluate_edge_condition_bounded(&condition, &context, work, is_cancelled)?
-                != Some(false)
-            {
-                active_envs.push(env);
-            }
-        }
-        if active_envs.is_empty() {
+        let Some(mut active) = active_edge_bounded(edge, index, work, is_cancelled)? else {
             continue;
-        }
-        let mut facts = BTreeMap::new();
-        add_condition_facts_bounded(
-            &condition,
-            base.map(Rc::as_ref),
-            &mut facts,
-            work,
-            is_cancelled,
-        )?;
+        };
         if apply_rule_condition {
-            let mut matched_envs = Vec::with_capacity(active_envs.len());
-            for env in active_envs {
-                work.step(is_cancelled)?;
-                let context = EdgeContext {
-                    base: base.map(Rc::as_ref),
-                    edge,
-                    environment: env,
-                    facts: &facts,
-                };
-                if evaluate_condition_bounded_inner(
-                    &rule.condition,
-                    &context,
-                    false,
-                    work,
-                    is_cancelled,
-                )? == Some(true)
-                {
-                    matched_envs.push(env);
-                }
-            }
-            if matched_envs.is_empty() {
+            active.environments =
+                active.matched_rule_environments_bounded(&rule.condition, work, is_cancelled)?;
+            if active.environments.is_empty() {
                 continue;
             }
-            active_envs = matched_envs;
         }
 
         let spans = select_evidence_from_index_bounded(
@@ -3462,12 +3517,9 @@ fn admitted_edges_with_index_bounded<'a>(
         }
         work.step(is_cancelled)?;
         admitted.push(AdmittedEdge {
-            edge,
-            condition: canonical_condition_bounded(&condition, work, is_cancelled)?,
+            condition: canonical_condition_bounded(&active.condition, work, is_cancelled)?,
             evidence: spans,
-            context_base: base.cloned(),
-            facts,
-            environments: active_envs,
+            ..active
         });
     }
     charge_sort_key_bytes_work(
@@ -5335,7 +5387,6 @@ fn optional_profile_matches(filter: &PolicyProfileFilter, profile_id: Option<&st
     )
 }
 
-#[allow(dead_code)]
 fn policy_entity(node: &NodeRecord, kind: PolicySelectorKind) -> PolicyEntity {
     PolicyEntity {
         id: node.id.clone(),
@@ -7208,7 +7259,7 @@ fn select_evidence_bounded(
     } else {
         edge_records
     };
-    select_evidence_from_slice_bounded(edge, requirement, records, work, is_cancelled)
+    select_evidence_from_slice_bounded(requirement, records, work, is_cancelled)
 }
 
 fn select_evidence_from_index_bounded(
@@ -7233,11 +7284,26 @@ fn select_evidence_from_index_bounded(
     } else {
         edge_records
     };
-    select_evidence_from_slice_bounded(edge, requirement, records, work, is_cancelled)
+    select_evidence_from_slice_bounded(requirement, records, work, is_cancelled)
+}
+
+fn policy_evidence_span(record: &EvidenceRecord) -> Result<PolicyEvidenceSpan> {
+    Ok(PolicyEvidenceSpan {
+        kind: serde_json::from_value(Value::String(record.kind.clone())).with_context(|| {
+            format!(
+                "{} {:?} evidence has unknown kind {:?}",
+                record.owner_type, record.owner_id, record.kind
+            )
+        })?,
+        path: record.path.clone(),
+        start_line: u32::try_from(record.start_line)?,
+        start_column: u32::try_from(record.start_column)?,
+        end_line: u32::try_from(record.end_line)?,
+        end_column: u32::try_from(record.end_column)?,
+    })
 }
 
 fn select_evidence_from_slice_bounded(
-    edge: &EdgeRecord,
     requirement: &PolicyEvidenceRequirement,
     records: &[&EvidenceRecord],
     work: &mut PolicyEvaluationWork,
@@ -7282,24 +7348,10 @@ fn select_evidence_from_slice_bounded(
             record.kind.len().saturating_add(record.path.len()),
             is_cancelled,
         )?;
-        let kind: EvidenceKind = serde_json::from_value(Value::String(record.kind.clone()))
-            .with_context(|| {
-                format!(
-                    "edge {:?} evidence has unknown kind {:?}",
-                    edge.id, record.kind
-                )
-            })?;
-        if !requirement.kinds.contains(&kind) {
-            continue;
+        let span = policy_evidence_span(record)?;
+        if requirement.kinds.contains(&span.kind) {
+            spans.push(span);
         }
-        spans.push(PolicyEvidenceSpan {
-            kind,
-            path: record.path.clone(),
-            start_line: u32::try_from(record.start_line)?,
-            start_column: u32::try_from(record.start_column)?,
-            end_line: u32::try_from(record.end_line)?,
-            end_column: u32::try_from(record.end_column)?,
-        });
     }
     canonicalize_evidence_bounded(&mut spans, work, is_cancelled)?;
     Ok(spans)
@@ -7322,24 +7374,10 @@ fn node_policy_evidence(
         if requirement.primary_only && record.ordinal != 0 {
             continue;
         }
-        let kind: EvidenceKind = serde_json::from_value(Value::String(record.kind.clone()))
-            .with_context(|| {
-                format!(
-                    "node {:?} evidence has unknown kind {:?}",
-                    node.id, record.kind
-                )
-            })?;
-        if !requirement.kinds.contains(&kind) {
-            continue;
+        let span = policy_evidence_span(record)?;
+        if requirement.kinds.contains(&span.kind) {
+            spans.push(span);
         }
-        spans.push(PolicyEvidenceSpan {
-            kind,
-            path: record.path.clone(),
-            start_line: u32::try_from(record.start_line)?,
-            start_column: u32::try_from(record.start_column)?,
-            end_line: u32::try_from(record.end_line)?,
-            end_column: u32::try_from(record.end_column)?,
-        });
     }
     if requirement.kinds.contains(&EvidenceKind::Source)
         && let Some(path) = string_property(&node.properties, &["source_path", "path"])
@@ -7530,13 +7568,14 @@ fn public_api_change_kind_name(kind: PublicApiChangeKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use depgraph_protocol::{Precision, ResolutionStatus};
-    use depgraph_store::{CoverageRecord, ProfileMatrixRecord, ScanRecord};
+    use depgraph_store::{CoverageRecord, ProfileMatrixRecord, ScanRecord, SiteRecord};
     use serde_json::json;
 
     use super::*;
     use crate::policy::{
-        POLICY_SCHEMA_VERSION, PolicyFailOn, PolicySelectorPattern, PolicySelectorScope,
-        PolicySeverity, PolicySuppressionScope, PolicyThreshold,
+        MAX_UNEVALUATED_POLICY_REFERENCES, POLICY_SCHEMA_VERSION, PolicyFailOn,
+        PolicyResultSummary, PolicySelectorPattern, PolicySelectorScope, PolicySeverity,
+        PolicySuppressionScope, PolicyThreshold, PolicyUnevaluatedReference,
     };
 
     fn node(id: &str, path: &str) -> NodeRecord {
@@ -7726,6 +7765,428 @@ mod tests {
             rules: vec![rule],
             suppressions: Vec::new(),
         }
+    }
+
+    /// `src/ui/a.ts` names the workspace package `lib`, whose declared output
+    /// was never built.
+    fn unlocated_package_fixture() -> GraphSnapshot {
+        let mut reference = edge("a-imports-lib", "a", "unknown", "profile:production");
+        reference.resolution_status = "unresolved".to_owned();
+        reference.precision = "heuristic".to_owned();
+        let mut graph = snapshot(vec![reference]);
+        graph.evidence.push(EvidenceRecord {
+            owner_type: "site".to_owned(),
+            properties: json!({
+                "unlocated_packages": [{
+                    "package_id": "package:lib",
+                    "missing_paths": ["packages/lib/dist/index.js"],
+                }],
+            }),
+            ..evidence("site:a-imports-lib", 0)
+        });
+        graph.nodes.push(NodeRecord {
+            locator: "package://npm:workspace:@demo/lib@1.0.0#packages/lib".to_owned(),
+            ..package_node("package:lib", "npm:workspace:@demo/lib@1.0.0#packages/lib")
+        });
+        for (id, path, package) in [
+            ("lib", "packages/lib/src/index.ts", "lib"),
+            ("other", "packages/other/src/index.ts", "other"),
+        ] {
+            let mut file = node(id, path);
+            file.properties = json!({
+                "path": path,
+                "package_id": format!("package:{package}"),
+                "package_locator": format!("npm:workspace:@demo/{package}@1.0.0#packages/{package}"),
+            });
+            graph.nodes.push(file);
+        }
+        graph.nodes.push(NodeRecord {
+            id: "unknown".to_owned(),
+            kind: "unknown_target".to_owned(),
+            locator: "unknown://web/unresolved-dependency".to_owned(),
+            display_name: "Unresolved web dependency".to_owned(),
+            properties: json!({}),
+        });
+        graph.sites.push(SiteRecord {
+            id: "site:a-imports-lib".to_owned(),
+            source: "a".to_owned(),
+            kind: "import".to_owned(),
+            specifier: Some("@demo/lib".to_owned()),
+            profile_id: "profile:production".to_owned(),
+            resolution_status: "unresolved".to_owned(),
+            precision: "heuristic".to_owned(),
+            condition: json!({"op":"all","conditions":[]}),
+            target_ids: vec!["unknown".to_owned()],
+            reason: Some("package_export_target_not_found".to_owned()),
+        });
+        graph
+    }
+
+    fn rule_targeting(target: PolicySelector) -> PolicyRule {
+        PolicyRule {
+            target,
+            ..rule(PolicyRuleKind::LayerBoundary)
+        }
+    }
+
+    #[test]
+    fn unlocated_package_reference_is_listed_without_becoming_a_violation() -> Result<()> {
+        let config = config(rule_targeting(selector("packages/lib/**")));
+        let result = evaluate_policy("snapshot", &unlocated_package_fixture(), &config)?;
+
+        assert_eq!(
+            result.unevaluated_references,
+            [PolicyUnevaluatedReference {
+                rule_id: "fixture-rule".to_owned(),
+                site_id: "site:a-imports-lib".to_owned(),
+                severity: PolicySeverity::Error,
+                source: PolicyEntity {
+                    id: "a".to_owned(),
+                    kind: PolicySelectorKind::File,
+                    locator: "file://src/ui/a.ts".to_owned(),
+                },
+                specifier: "@demo/lib".to_owned(),
+                reason: "package_export_target_not_found".to_owned(),
+                target_package: PolicyEntity {
+                    id: "package:lib".to_owned(),
+                    kind: PolicySelectorKind::Package,
+                    locator: "package://npm:workspace:@demo/lib@1.0.0#packages/lib".to_owned(),
+                },
+                missing_paths: vec!["packages/lib/dist/index.js".to_owned()],
+                profile_id: "profile:production".to_owned(),
+                evidence: vec![PolicyEvidenceSpan {
+                    kind: EvidenceKind::Source,
+                    path: "src/source.ts".to_owned(),
+                    start_line: 1,
+                    start_column: 1,
+                    end_line: 1,
+                    end_column: 2,
+                }],
+            }]
+        );
+        assert!(result.violations.is_empty());
+        assert_eq!(result.summary, PolicyResultSummary::default());
+        assert_eq!(result.exit_code, 0);
+        assert!(result.gate_passed(PolicyFailOn::Info));
+
+        // The same reference with a located file is an ordinary violation.
+        let mut located = unlocated_package_fixture();
+        located.edges[0].target = "lib".to_owned();
+        located.edges[0].resolution_status = "resolved".to_owned();
+        located.edges[0].precision = "exact".to_owned();
+        located.evidence.retain(|item| item.owner_type == "edge");
+        let result = evaluate_policy("snapshot", &located, &config)?;
+        assert_eq!(result.violations.len(), 1);
+        assert!(result.unevaluated_references.is_empty());
+        assert!(
+            serde_json::to_value(&result)?
+                .get("unevaluated_references")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_rules_that_can_select_the_unlocated_package_list_the_reference() -> Result<()> {
+        let excluded = |value: &str| PolicySelector {
+            exclude: vec![PolicySelectorPattern {
+                field: PolicySelectorField::Path,
+                match_kind: PolicyMatchKind::Glob,
+                value: value.to_owned(),
+            }],
+            ..selector("packages/**")
+        };
+        let scoped = |package: &str| PolicySelector {
+            scope: PolicySelectorScope {
+                paths: Vec::new(),
+                packages: vec![PolicyPattern {
+                    match_kind: PolicyMatchKind::Prefix,
+                    value: format!("npm:workspace:@demo/{package}@"),
+                }],
+            },
+            ..selector("packages/*/dist/**")
+        };
+        let base = || rule_targeting(selector("packages/lib/**"));
+        for (label, rule, listed) in [
+            ("files of the package", base(), true),
+            (
+                "forbidden dependency",
+                PolicyRule {
+                    kind: PolicyRuleKind::ForbiddenDependency,
+                    ..base()
+                },
+                true,
+            ),
+            (
+                "only the unbuilt output",
+                rule_targeting(selector("packages/lib/dist/**")),
+                true,
+            ),
+            (
+                "no file of the package",
+                rule_targeting(selector("packages/lib/internal/**")),
+                false,
+            ),
+            (
+                "another package",
+                rule_targeting(selector("packages/other/**")),
+                false,
+            ),
+            (
+                "package excluded",
+                rule_targeting(excluded("packages/lib/**")),
+                false,
+            ),
+            (
+                "output excluded",
+                rule_targeting(excluded("packages/lib/dist/**")),
+                true,
+            ),
+            ("package scope", rule_targeting(scoped("lib")), true),
+            (
+                "other package scope",
+                rule_targeting(scoped("other")),
+                false,
+            ),
+            (
+                "other source",
+                PolicyRule {
+                    source: selector("src/data/**"),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "other profile",
+                PolicyRule {
+                    profiles: PolicyProfileFilter {
+                        include: Vec::new(),
+                        exclude: vec![PolicyPattern {
+                            match_kind: PolicyMatchKind::Exact,
+                            value: "profile:production".to_owned(),
+                        }],
+                    },
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "other condition",
+                PolicyRule {
+                    condition: PolicyCondition::Eq {
+                        key: "phase".to_owned(),
+                        value: json!("semantic"),
+                    },
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "cycle",
+                PolicyRule {
+                    kind: PolicyRuleKind::Cycle,
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "package target",
+                rule_targeting(PolicySelector {
+                    kind: PolicySelectorKind::Package,
+                    field: PolicySelectorField::Locator,
+                    ..selector("**")
+                }),
+                false,
+            ),
+        ] {
+            let result = evaluate_policy("snapshot", &unlocated_package_fixture(), &config(rule))?;
+            assert_eq!(
+                result.unevaluated_references.len(),
+                usize::from(listed),
+                "{label}"
+            );
+            assert!(result.violations.is_empty(), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partly_located_reference_keeps_its_violation_and_is_listed_once() -> Result<()> {
+        let mut graph = unlocated_package_fixture();
+        let candidate = |id: &str, target: &str| EdgeRecord {
+            id: id.to_owned(),
+            target: target.to_owned(),
+            resolution_status: "candidates".to_owned(),
+            ..graph.edges[0].clone()
+        };
+        graph.edges = vec![candidate("to-lib", "lib"), candidate("to-other", "other")];
+        graph
+            .evidence
+            .extend(["to-lib", "to-other"].map(|id| evidence(id, 0)));
+        let config = config(PolicyRule {
+            precisions: vec![Precision::Heuristic],
+            resolution_statuses: vec![ResolutionStatus::Candidates],
+            ..rule_targeting(selector("packages/**"))
+        });
+        let result = evaluate_policy("snapshot", &graph, &config)?;
+        assert_eq!(result.violations.len(), 2);
+        assert_eq!(result.unevaluated_references.len(), 1);
+
+        graph.edges.reverse();
+        graph.nodes.reverse();
+        assert_eq!(evaluate_policy("snapshot", &graph, &config)?, result);
+        Ok(())
+    }
+
+    fn unevaluated_reference_config() -> PolicyConfig {
+        let mut config = config(rule_targeting(selector("packages/lib/**")));
+        config.rules.push(PolicyRule {
+            id: "public-api".to_owned(),
+            target: PolicySelector {
+                kind: PolicySelectorKind::Symbol,
+                field: PolicySelectorField::Locator,
+                ..selector("**")
+            },
+            ..rule(PolicyRuleKind::PublicApiChange)
+        });
+        config
+    }
+
+    #[test]
+    fn unevaluated_references_survive_the_public_api_diff_and_reject_duplicates() -> Result<()> {
+        let graph = unlocated_package_fixture();
+        let config = unevaluated_reference_config();
+        let result = evaluate_policy_diff("from", &graph, "to", &graph, &config)?;
+        assert_eq!(result.unevaluated_references.len(), 1);
+        assert!(!result.unevaluated_references_incomplete);
+
+        let mut duplicated = result.clone();
+        duplicated
+            .unevaluated_references
+            .push(result.unevaluated_references[0].clone());
+        assert!(duplicated.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reference_that_cannot_be_reported_does_not_fail_the_rules() -> Result<()> {
+        let mut graph = unlocated_package_fixture();
+        for node in &mut graph.nodes {
+            if node.id == "package:lib" {
+                node.locator.push('\n');
+            }
+        }
+        let result = evaluate_policy("snapshot", &graph, &unevaluated_reference_config())?;
+        assert!(result.unevaluated_references.is_empty());
+        assert!(result.unevaluated_references_incomplete);
+        assert_eq!(result.exit_code, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_faulty_reference_is_left_out_and_the_others_are_listed() -> Result<()> {
+        let config = unevaluated_reference_config();
+        let mut intact = unlocated_package_fixture();
+        intact.sites.push(SiteRecord {
+            id: "site:intact".to_owned(),
+            ..intact.sites[0].clone()
+        });
+        intact.edges.push(EdgeRecord {
+            id: "intact".to_owned(),
+            site_id: Some("site:intact".to_owned()),
+            ..intact.edges[0].clone()
+        });
+        intact.evidence.push(EvidenceRecord {
+            owner_id: "site:intact".to_owned(),
+            ..intact.evidence[1].clone()
+        });
+        let with_packages = |packages: Value| {
+            let mut graph = intact.clone();
+            graph.evidence[1].properties["unlocated_packages"] = packages;
+            graph
+        };
+        let package = json!({"package_id": "package:lib", "missing_paths": []});
+        let unknown = json!({"package_id": "package:gone", "missing_paths": []});
+        let mut oversized_condition = intact.clone();
+        oversized_condition.edges[0].condition = json!({"op": "defined", "key": "k".repeat(200)});
+        for (label, graph, listed) in [
+            (
+                "repeated package",
+                with_packages(json!([package, package])),
+                2,
+            ),
+            ("unknown package", with_packages(json!([unknown])), 1),
+            (
+                "malformed property",
+                with_packages(json!(["package:lib"])),
+                1,
+            ),
+            ("oversized condition", oversized_condition, 1),
+        ] {
+            let result = evaluate_policy("snapshot", &graph, &config)?;
+            assert_eq!(result.unevaluated_references.len(), listed, "{label}");
+            assert_eq!(
+                result.unevaluated_references_incomplete,
+                listed == 1,
+                "{label}"
+            );
+            assert_eq!(result.exit_code, 0, "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_or_costly_reference_list_is_cut_without_failing_the_rules() -> Result<()> {
+        let config = unevaluated_reference_config();
+        let mut graph = unlocated_package_fixture();
+        for index in 0..MAX_UNEVALUATED_POLICY_REFERENCES {
+            let name = format!("copy-{index:04}");
+            let site_id = format!("site:{name}");
+            graph.sites.push(SiteRecord {
+                id: site_id.clone(),
+                ..graph.sites[0].clone()
+            });
+            graph.edges.push(EdgeRecord {
+                id: name,
+                site_id: Some(site_id.clone()),
+                ..graph.edges[0].clone()
+            });
+            graph.evidence.push(EvidenceRecord {
+                owner_id: site_id,
+                ..graph.evidence[1].clone()
+            });
+        }
+        let mut bounded = evaluate_policy_diff("from", &graph, "to", &graph, &config)?;
+        assert_eq!(
+            bounded.unevaluated_references.len(),
+            MAX_UNEVALUATED_POLICY_REFERENCES
+        );
+        assert_eq!(
+            bounded.unevaluated_references[0].site_id,
+            "site:a-imports-lib"
+        );
+        assert!(bounded.unevaluated_references_incomplete);
+        bounded.validate()?;
+        let mut last = bounded.unevaluated_references[0].clone();
+        last.rule_id = "later-rule".to_owned();
+        bounded.unevaluated_references.push(last);
+        assert!(bounded.validate().is_err());
+
+        // The list has a work budget of its own, as large as that of the rules.
+        let mut work = PolicyEvaluationWork::new(usize::MAX);
+        let violations =
+            evaluate_policy_with_work("snapshot", &graph, &config, &mut work, &mut || false)?;
+        let starved = evaluate_policy_cancellable(
+            "snapshot",
+            &graph,
+            PolicyEvaluationPlan::with_unevaluated_references(&config),
+            work.used,
+            || false,
+        )?;
+        assert!(starved.unevaluated_references_incomplete);
+        assert_eq!(starved.violations, violations.violations);
+        assert_eq!(starved.exit_code, violations.exit_code);
+        Ok(())
     }
 
     fn runtime_boundary_broad_fixture(

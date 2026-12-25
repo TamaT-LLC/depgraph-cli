@@ -2092,6 +2092,177 @@ test("TypeScript path mappings normalize Windows separators before repository co
   )));
 });
 
+test("references to a workspace package without a located file name the package in their evidence", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-unlocated-package-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const sources: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
+    "packages/app/package.json": JSON.stringify({
+      name: "app",
+      version: "1.0.0",
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0" },
+      imports: {
+        "#lib": "@demo/lib",
+        "#own": "./dist/own.js",
+        "#fallback": ["./dist/own.js", "./src/own.ts"],
+        "#partial": { browser: "@demo/source", default: "@demo/lib" },
+        "#browser": { browser: "@demo/source" },
+        "#deep": {
+          browser: "@demo/source",
+          default: Array.from({ length: 100 }).reduce<unknown>((value) => ({ default: value }), "@demo/lib"),
+        },
+      },
+    }),
+    "packages/app/tsconfig.json": JSON.stringify({
+      compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"] } },
+    }),
+    "packages/app/src/own.ts": "export const own = 1;\n",
+    "packages/app/src/main.ts": [
+      'import "@demo/lib";',
+      'import "@demo/lib/conditional";',
+      'import "@demo/lib/fallback";',
+      'import "@demo/lib/source";',
+      'import "@demo/lib/private";',
+      'import "@demo/lib/mixed";',
+      'import "@demo/lib/browser";',
+      'import "@demo/ranged";',
+      'import "@demo/legacy";',
+      'import type { Legacy } from "@demo/legacy/types";',
+      'import "@demo/legacy/generated";',
+      'import "@demo/legacy/styles";',
+      'import type { Card } from "@demo/legacy/component";',
+      'import "@demo/undeclared";',
+      'import "@demo/ranged/button";',
+      'import "@demo/ranged/dist/worker.js?worker";',
+      'import "#lib";',
+      'import "#own";',
+      'import "#fallback";',
+      'import "#partial";',
+      'import "#browser";',
+      'import "#deep";',
+      'import "@demo/root";',
+      'import type { Typed } from "@demo/lib/typed";',
+      'import "alias-only";',
+      'import "./missing";',
+      'import "published";',
+    ].join("\n"),
+    "packages/lib/package.json": JSON.stringify({
+      name: "@demo/lib",
+      version: "1.0.0",
+      exports: {
+        ".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
+        "./conditional": { browser: "./dist/browser.js", default: "./dist/server.js" },
+        "./fallback": ["./dist/fallback.js", "./src/index.ts"],
+        "./source": "./src/index.ts",
+        "./mixed": { browser: "./src/index.ts", default: "./dist/server.js" },
+        "./browser": { browser: "./dist/browser.js" },
+        "./typed": ["./dist/typed.d.ts", "./src/typed.ts"],
+      },
+    }),
+    "packages/lib/src/index.ts": "export const value = 1;\n",
+    "packages/lib/src/typed.ts": "export type Typed = number;\n",
+    "packages/ranged/package.json": JSON.stringify({ name: "@demo/ranged", version: "1.0.0", main: "dist/index.js" }),
+    "packages/ranged/button/package.json": JSON.stringify({ main: "../dist/button.js" }),
+    "packages/ranged/src/index.ts": "export const value = 1;\n",
+    "packages/legacy/package.json": JSON.stringify({
+      name: "@demo/legacy",
+      version: "1.0.0",
+      exports: {
+        ".": "./dist/main",
+        "./types": "./dist/types",
+        "./generated": "./dist/routes.gen",
+        "./styles": "./dist/lib.css",
+        "./component": "./src/Card.astro",
+      },
+    }),
+    "packages/legacy/src/Card.astro": "<p />\n",
+    "packages/undeclared/package.json": JSON.stringify({ name: "@demo/undeclared", version: "1.0.0", exports: "./dist/index.js" }),
+    "packages/root/package.json": JSON.stringify({ name: "@demo/root", version: "1.0.0", main: "." }),
+    "packages/source/package.json": JSON.stringify({ name: "@demo/source", version: "1.0.0", exports: "./index.ts" }),
+    "packages/source/index.ts": "export const value = 1;\n",
+  };
+  for (const [relative, source] of Object.entries(sources)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+
+  const { events } = await run("unlocated-package", root);
+  const packageNode = (name: string) => {
+    const node = events.find((event) => event.node?.kind === "package_instance" && event.node.display_name === name)?.node;
+    assert.ok(node, name);
+    return node;
+  };
+  const target = (name: string, ...missingPaths: string[]) => ({
+    package_id: packageNode(name).id,
+    // Each script is listed with the declaration that the lookup prefers.
+    missing_paths: missingPaths.flatMap((file) => file.endsWith(".js") ? [file.replace(/js$/u, "d.ts"), file] : [file]).sort(),
+  });
+  const lib = target("@demo/lib", "packages/lib/dist/index.js");
+  const expected: Record<string, unknown> = {
+    "@demo/lib": [lib],
+    "@demo/lib/conditional": [target("@demo/lib", "packages/lib/dist/browser.js", "packages/lib/dist/server.js")],
+    // Node takes the first runtime entry even when its file is absent;
+    // TypeScript moves on to the next one.
+    "@demo/lib/fallback": [target("@demo/lib", "packages/lib/dist/fallback.js")],
+    "@demo/lib/typed": undefined,
+    "@demo/lib/source": undefined,
+    "@demo/lib/private": [target("@demo/lib")],
+    // Both conditions lose their edge when the target of one is missing.
+    "@demo/lib/mixed": [target("@demo/lib", "packages/lib/dist/server.js")],
+    "@demo/lib/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
+    // The range could also select a published package, which stays a candidate.
+    "@demo/ranged": [target("@demo/ranged", "packages/ranged/dist/index.js", "packages/ranged/index.js", "packages/ranged/index/index.js")],
+    "@demo/legacy": [target("@demo/legacy", "packages/legacy/dist/main.js", "packages/legacy/dist/main/index.js")],
+    "@demo/legacy/types": [target("@demo/legacy", "packages/legacy/dist/types.js", "packages/legacy/dist/types/index.js")],
+    // The suffix can belong to the module name or name an asset.
+    "@demo/legacy/generated": [target(
+      "@demo/legacy",
+      "packages/legacy/dist/routes.gen",
+      "packages/legacy/dist/routes.gen.js",
+      "packages/legacy/dist/routes.gen/index.js",
+    )],
+    "@demo/legacy/styles": [target(
+      "@demo/legacy",
+      "packages/legacy/dist/lib.css",
+      "packages/legacy/dist/lib.css.js",
+      "packages/legacy/dist/lib.css/index.js",
+    )],
+    // The file exists, but a type-only import cannot load it.
+    "@demo/legacy/component": [target("@demo/legacy")],
+    "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
+    // A path alias without a file falls back to the package of the same name.
+    "alias-only": undefined,
+    "@demo/undeclared": [target("@demo/undeclared", "packages/undeclared/dist/index.js")],
+    // A nested manifest names the file of a directory import.
+    "@demo/ranged/button": [target(
+      "@demo/ranged",
+      "packages/ranged/button.js",
+      "packages/ranged/button/index.js",
+      "packages/ranged/dist/button.js",
+    )],
+    "#lib": [lib],
+    // One missing condition drops the edge to the located package as well.
+    "#partial": [target("@demo/source"), lib].sort((left, right) => left.package_id < right.package_id ? -1 : 1),
+    "#own": [target("app", "packages/app/dist/own.js")],
+    "#fallback": [target("app", "packages/app/dist/own.js")],
+    // The server environment has no target, which drops the browser one.
+    "#browser": [target("@demo/source")],
+    // The search of the server conditions stops at its depth limit.
+    "#deep": [target("@demo/source")],
+    "@demo/root": [target("@demo/root", "packages/root/index.js", "packages/root/index/index.js")],
+    "./missing": undefined,
+    published: undefined,
+  };
+  const sites = events
+    .filter((event) => event.site?.evidence[0].kind === "source" && event.site.evidence[0].path === "packages/app/src/main.ts")
+    .map((event) => event.site);
+  assert.deepEqual(sites.map((site) => site.specifier).sort(), Object.keys(expected).sort());
+  for (const site of sites) {
+    assert.deepEqual(site.evidence[0].properties?.unlocated_packages, expected[site.specifier], site.specifier);
+  }
+  assert.equal(sites.find((site) => site.specifier === "@demo/ranged")?.resolution_status, "candidates");
+});
+
 test("external package exports reject private and missing subpaths", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-external-exports-"));
   context.after(async () => rm(root, { recursive: true, force: true }));

@@ -146,6 +146,9 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
   return [...unique.entries()].sort(([leftKey], [rightKey]) => compareUtf8(leftKey, rightKey)).map(([, item]) => item);
 }
 
+/** An item of the site evidence property `unlocated_packages`, which core reads. */
+type UnlocatedPackageItem = { package_id: string; missing_paths: string[] };
+
 class GraphBuilder {
   nodes = new Map<string, GraphNode>();
   readonly sites = new Map<string, DependencySite>();
@@ -1253,6 +1256,20 @@ class GraphBuilder {
     });
   }
 
+  /**
+   * Names the packages in the evidence and adds their nodes to the graph, which
+   * has no edge to a missing file. Core reports the architecture rules that it
+   * could not evaluate for the reference.
+   */
+  withUnlocatedPackages(evidence: Evidence, { unlocatedPackages }: Resolution): Evidence {
+    if (unlocatedPackages === undefined) return evidence;
+    const unlocated = unlocatedPackages.map((entry): UnlocatedPackageItem => ({
+      package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
+      missing_paths: [...entry.missingPaths],
+    }));
+    return { ...evidence, properties: { ...evidence.properties, unlocated_packages: unlocated } };
+  }
+
   dependency(
     source: GraphNode,
     raw: Pick<RawDependency, "kind" | "edgeKind" | "specifier" | "evidence">,
@@ -1287,7 +1304,7 @@ class GraphBuilder {
       condition,
       precision: resolution.precision,
       reason: resolution.reason,
-      evidence: [raw.evidence],
+      evidence: [this.withUnlocatedPackages(raw.evidence, resolution)],
     });
     for (const target of targets) {
       const edgeId = stableId("edge", {
@@ -1983,10 +2000,18 @@ function analysisUnitOwnedNodeIds(model: ScanModel, ownedPaths: ReadonlySet<stri
   return new Set(model.nodes.filter((node) => analysisUnitNodeIsOwned(node, ownedPaths)).map((node) => node.id));
 }
 
-function addAnalysisUnitSiteEndpoints(retainedNodeIds: Set<string>, sites: readonly DependencySite[]): void {
+function unlocatedPackageIds(evidence: readonly Evidence[]): string[] {
+  return evidence
+    .flatMap((item) => (item.properties?.unlocated_packages ?? []) as UnlocatedPackageItem[])
+    .map((item) => item.package_id);
+}
+
+/** Site evidence also names packages that no edge of the site reaches. */
+function addAnalysisUnitSiteNodes(retainedNodeIds: Set<string>, sites: readonly DependencySite[]): void {
   for (const site of sites) {
     retainedNodeIds.add(site.source);
     for (const target of site.target_ids) retainedNodeIds.add(target);
+    for (const packageId of unlocatedPackageIds(site.evidence)) retainedNodeIds.add(packageId);
   }
 }
 
@@ -2004,7 +2029,7 @@ function analysisUnitInitialNodeIds(
   edges: readonly GraphEdge[],
 ): Set<string> {
   const retainedNodeIds = analysisUnitOwnedNodeIds(model, ownedPaths);
-  addAnalysisUnitSiteEndpoints(retainedNodeIds, sites);
+  addAnalysisUnitSiteNodes(retainedNodeIds, sites);
   addAnalysisUnitEdgeEndpoints(retainedNodeIds, edges);
   return retainedNodeIds;
 }

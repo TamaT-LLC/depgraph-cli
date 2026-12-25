@@ -38,96 +38,107 @@ fn service_with_output_limit(
     )?))
 }
 
-fn seed_snapshot(
+/// Records a completed scan with `body` between its profile and completion.
+fn ingest_scan(
     store: &mut Store,
     root: &Path,
     scan_id: &str,
     revision: &str,
-    target: bool,
+    body: Vec<Value>,
 ) -> Result<String> {
     store.start_scan_with_revision(scan_id, root, false, Some(revision))?;
+    let unresolved = body
+        .iter()
+        .filter(|event| event["event"] == "dependency_site")
+        .count();
     let coverage = json!({
         "profiles": 1,
         "files_discovered": 0,
         "files_analyzed": 0,
         "files_skipped": 0,
-        "dependency_sites": 0,
+        "dependency_sites": unresolved,
         "resolved": 0,
         "candidates": 0,
         "external": 0,
-        "unresolved": 0,
+        "unresolved": unresolved,
         "unsupported_syntax": 0,
         "project_code_executed": false,
         "completeness": ["syntax-complete"],
         "reasons": []
     });
-    let common = |event: &str, seq: u64| {
+    let mut events = vec![
         json!({
-            "event": event,
-            "protocol_version": "1.0",
-            "scan_id": scan_id,
-            "adapter": "issue-305-fixture",
-            "adapter_version": "1.0",
-            "seq": seq
-        })
-    };
-    let mut started = common("scan_started", 1);
-    started["root"] = json!(root);
-    started["project_code_executed"] = json!(false);
-    started["safe_mode"] = json!(true);
-    store.ingest_event(&started)?;
+            "event": "scan_started",
+            "root": root,
+            "project_code_executed": false,
+            "safe_mode": true
+        }),
+        json!({
+            "event": "profile_declared",
+            "profile": {
+                "id": "fixture:safe",
+                "language": "fixture",
+                "features": [],
+                "environment": {"API_TOKEN": "RAW_PROFILE_SECRET"},
+                "properties": {"private": "RAW_PROFILE_PROPERTY_SECRET"}
+            }
+        }),
+    ];
+    events.extend(body);
+    events.push(json!({
+        "event": "profile_completed",
+        "profile_id": "fixture:safe",
+        "coverage": coverage
+    }));
+    events.push(json!({"event": "scan_completed", "coverage": coverage}));
+    for (seq, mut event) in (1_u64..).zip(events) {
+        event["protocol_version"] = json!("1.0");
+        event["scan_id"] = json!(scan_id);
+        event["adapter"] = json!("issue-305-fixture");
+        event["adapter_version"] = json!("1.0");
+        event["seq"] = json!(seq);
+        store.ingest_event(&event)?;
+    }
+    store.finish_scan(scan_id, "completed", None, true)?;
+    Ok(store
+        .current_snapshot_id()?
+        .expect("completed fixture snapshot is promoted"))
+}
 
-    let mut profile = common("profile_declared", 2);
-    profile["profile"] = json!({
-        "id": "fixture:safe",
-        "language": "fixture",
-        "features": [],
-        "environment": {"API_TOKEN": "RAW_PROFILE_SECRET"},
-        "properties": {"private": "RAW_PROFILE_PROPERTY_SECRET"}
-    });
-    store.ingest_event(&profile)?;
-
-    let nodes = if target {
-        vec![
-            ("file:a", "repo://src/a.rs", "a changed"),
-            ("file:b", "repo://src/b.rs", "b"),
-            ("file:c", "repo://src/c.rs", "c"),
-        ]
-    } else {
-        vec![
-            ("file:a", "repo://src/a.rs", "a"),
-            ("file:b", "repo://src/b.rs", "b"),
-        ]
-    };
-    let mut seq = 3_u64;
-    for (id, locator, display_name) in nodes {
-        let mut node = common("node_upsert", seq);
-        node["node"] = json!({
+fn node_event(id: &str, kind: &str, locator: &str, display_name: &str, properties: Value) -> Value {
+    json!({
+        "event": "node_upsert",
+        "node": {
             "id": id,
-            "kind": "file",
+            "kind": kind,
             "locator": locator,
             "display_name": display_name,
-            "properties": {
-                "private": "RAW_NODE_PROPERTY_SECRET",
-                "root": root
-            }
-        });
-        store.ingest_event(&node)?;
-        seq += 1;
-    }
-    for (id, source, destination) in if target {
-        vec![
-            ("edge:a-b", "file:a", "file:b"),
-            ("edge:b-c", "file:b", "file:c"),
-        ]
-    } else {
-        vec![("edge:a-b", "file:a", "file:b")]
-    } {
-        let mut edge = common("edge_upsert", seq);
-        edge["edge"] = json!({
+            "properties": properties
+        }
+    })
+}
+
+fn fixture_evidence(properties: Value) -> Value {
+    json!([{
+        "kind": "source",
+        "extractor": "fixture",
+        "extractor_version": "1.0",
+        "path": "src/a.rs",
+        "start_line": 1,
+        "start_column": 1,
+        "end_line": 1,
+        "end_column": 2,
+        "properties": properties
+    }])
+}
+
+fn edge_event(id: &str, source: &str, target: &str) -> Value {
+    json!({
+        "event": "edge_upsert",
+        "edge": {
             "id": id,
             "source": source,
-            "target": destination,
+            "target": target,
             "kind": "imports",
             "phase": "source",
             "environment": "host",
@@ -136,33 +147,84 @@ fn seed_snapshot(
             "precision": "exact",
             "condition": {"op": "all", "conditions": []},
             "generated": false,
-            "evidence": [{
-                "kind": "source",
-                "extractor": "fixture",
-                "extractor_version": "1.0",
-                "path": "src/a.rs",
-                "start_line": 1,
-                "start_column": 1,
-                "end_line": 1,
-                "end_column": 2,
-                "properties": {"private": "RAW_EVIDENCE_PROPERTY_SECRET"}
-            }]
-        });
-        store.ingest_event(&edge)?;
-        seq += 1;
-    }
-    let mut profile_completed = common("profile_completed", seq);
-    profile_completed["profile_id"] = json!("fixture:safe");
-    profile_completed["coverage"] = coverage.clone();
-    store.ingest_event(&profile_completed)?;
-    seq += 1;
-    let mut completed = common("scan_completed", seq);
-    completed["coverage"] = coverage;
-    store.ingest_event(&completed)?;
-    store.finish_scan(scan_id, "completed", None, true)?;
-    Ok(store
-        .current_snapshot_id()?
-        .expect("completed fixture snapshot is promoted"))
+            "evidence": fixture_evidence(json!({"private": "RAW_EVIDENCE_PROPERTY_SECRET"}))
+        }
+    })
+}
+
+fn seed_snapshot(
+    store: &mut Store,
+    root: &Path,
+    scan_id: &str,
+    revision: &str,
+    target: bool,
+) -> Result<String> {
+    let file = |id: &str, locator: &str, display_name: &str| {
+        let properties = json!({"private": "RAW_NODE_PROPERTY_SECRET", "root": root});
+        node_event(id, "file", locator, display_name, properties)
+    };
+    let body = if target {
+        vec![
+            file("file:a", "repo://src/a.rs", "a changed"),
+            file("file:b", "repo://src/b.rs", "b"),
+            file("file:c", "repo://src/c.rs", "c"),
+            edge_event("edge:a-b", "file:a", "file:b"),
+            edge_event("edge:b-c", "file:b", "file:c"),
+        ]
+    } else {
+        vec![
+            file("file:a", "repo://src/a.rs", "a"),
+            file("file:b", "repo://src/b.rs", "b"),
+            edge_event("edge:a-b", "file:a", "file:b"),
+        ]
+    };
+    ingest_scan(store, root, scan_id, revision, body)
+}
+
+/// `src/a.rs` names the package of `src/b.rs`, whose built file is missing.
+fn seed_unlocated_reference(store: &mut Store, root: &Path) -> Result<String> {
+    let mut edge = edge_event("edge:a-unknown", "file:a", "unknown:b");
+    edge["edge"]["site_id"] = json!("site:a-b");
+    edge["edge"]["resolution_status"] = json!("unresolved");
+    edge["edge"]["precision"] = json!("heuristic");
+    let body = vec![
+        node_event("file:a", "file", "repo://src/a.rs", "a", json!({})),
+        node_event(
+            "file:b",
+            "file",
+            "repo://src/b.rs",
+            "b",
+            json!({"package_id": "package:b"}),
+        ),
+        node_event(
+            "package:b",
+            "package_instance",
+            "package://b",
+            "b",
+            json!({}),
+        ),
+        node_event("unknown:b", "unknown_target", "unknown://b", "b", json!({})),
+        json!({
+            "event": "dependency_site",
+            "site": {
+                "id": "site:a-b",
+                "source": "file:a",
+                "kind": "import",
+                "specifier": "b",
+                "profile_id": "fixture:safe",
+                "resolution_status": "unresolved",
+                "precision": "heuristic",
+                "condition": {"op": "all", "conditions": []},
+                "target_ids": ["unknown:b"],
+                "reason": "package_export_target_not_found",
+                "evidence": fixture_evidence(json!({
+                    "unlocated_packages": [{"package_id": "package:b", "missing_paths": ["dist/b.js"]}]
+                }))
+            }
+        }),
+        edge,
+    ];
+    ingest_scan(store, root, "unlocated-scan", "revision-3", body)
 }
 
 fn fixture() -> Result<(tempfile::TempDir, std::path::PathBuf, String, String)> {
@@ -633,6 +695,49 @@ fn inline_exports_are_safe_deterministic_bounded_and_content_addressed() -> Resu
         overflow,
         Err(DepgraphServiceError::InlineExportTooLarge { maximum: 512 })
     ));
+    Ok(())
+}
+
+#[test]
+fn unevaluated_references_are_returned_only_on_request() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path().join("repository");
+    let store_path = temporary.path().join("cache/graph.db");
+    fs::create_dir_all(&root)?;
+    seed_unlocated_reference(&mut Store::open(&store_path)?, &root)?;
+    write_policy(&root, artifact_policy_config()?)?;
+    let service = service(&root, &store_path)?;
+    let evaluate = |request| service.policy_evaluate(&request, &CancellationToken::new());
+
+    let request = PolicyEvaluateRequest::new(SnapshotLocator::Current, SnapshotLocator::Current);
+    let omitted = evaluate(request.clone())?.result;
+    let included = evaluate(request.with_unevaluated_references())?.result;
+    assert!(omitted.unevaluated_references.is_empty());
+    assert_eq!(
+        included
+            .unevaluated_references
+            .iter()
+            .map(|reference| (reference.rule_id.as_str(), reference.site_id.as_str()))
+            .collect::<Vec<_>>(),
+        [("artifact-rule-a", "site:a-b")]
+    );
+    assert_eq!(omitted.result_id, included.result_id);
+    assert_eq!(omitted.violations, included.violations);
+    assert_eq!(omitted.summary, included.summary);
+
+    // A list that does not fit gives way instead of failing the evaluation.
+    let request = PolicyEvaluateRequest::new(SnapshotLocator::Current, SnapshotLocator::Current);
+    let maximum =
+        serde_json::to_vec(&service.policy_evaluate(&request, &CancellationToken::new())?)?.len()
+            + 100;
+    let tight = service_with_output_limit(&root, &store_path, maximum)?
+        .policy_evaluate(
+            &request.with_unevaluated_references(),
+            &CancellationToken::new(),
+        )?
+        .result;
+    assert!(tight.unevaluated_references.is_empty());
+    assert!(tight.unevaluated_references_incomplete);
     Ok(())
 }
 

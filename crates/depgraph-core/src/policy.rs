@@ -1333,6 +1333,72 @@ impl PolicyViolation {
     }
 }
 
+/// Large repositories can have one entry per workspace import before a build.
+/// The list is cut there, so that it stays far below the output limits.
+pub const MAX_UNEVALUATED_POLICY_REFERENCES: usize = 1_000;
+
+/// A reference that names a workspace package without an edge to any file of
+/// it, for a boundary rule whose target selects files of that package. The rule
+/// may be incomplete for this reference. It is not a violation: it never
+/// changes the summary, the exit code, or a gate.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyUnevaluatedReference {
+    pub rule_id: String,
+    pub site_id: String,
+    pub severity: PolicySeverity,
+    pub source: PolicyEntity,
+    pub specifier: String,
+    pub reason: String,
+    pub target_package: PolicyEntity,
+    /// Repository-relative paths that were looked for and are not among the
+    /// scanned files, for example unbuilt or ignored output.
+    pub missing_paths: Vec<String>,
+    pub profile_id: String,
+    pub evidence: Vec<PolicyEvidenceSpan>,
+}
+
+pub(crate) fn unevaluated_reference_order_key<'a>(
+    rule_id: &'a str,
+    source_locator: &'a str,
+    site_id: &'a str,
+    target_package_id: &'a str,
+) -> impl Ord + 'a {
+    (rule_id, source_locator, site_id, target_package_id)
+}
+
+impl PolicyUnevaluatedReference {
+    fn order_key(&self) -> impl Ord + '_ {
+        unevaluated_reference_order_key(
+            &self.rule_id,
+            &self.source.locator,
+            &self.site_id,
+            &self.target_package.id,
+        )
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        validate_contract_id("unevaluated policy reference rule", &self.rule_id)?;
+        validate_bounded_text("unevaluated policy reference site ID", &self.site_id, 1024)?;
+        validate_entity("unevaluated policy reference source", &self.source)?;
+        validate_entity(
+            "unevaluated policy reference target package",
+            &self.target_package,
+        )?;
+        validate_bounded_text(
+            "unevaluated policy reference profile ID",
+            &self.profile_id,
+            1024,
+        )?;
+        if self.evidence.is_empty() {
+            bail!("unevaluated policy reference evidence must not be empty");
+        }
+        self.evidence
+            .iter()
+            .try_for_each(PolicyEvidenceSpan::validate)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyResultSummary {
@@ -1359,6 +1425,15 @@ pub struct PolicyResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_changes: Vec<PublicApiChange>,
     pub violations: Vec<PolicyViolation>,
+    /// References for which a boundary rule may be incomplete, in canonical
+    /// order. Absent from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unevaluated_references: Vec<PolicyUnevaluatedReference>,
+    /// The list lacks entries: there are more than
+    /// [`MAX_UNEVALUATED_POLICY_REFERENCES`], finding them took too much work,
+    /// or a name cannot be reported. Absent from JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unevaluated_references_incomplete: bool,
     pub summary: PolicyResultSummary,
     pub exit_code: u8,
 }
@@ -1438,6 +1513,8 @@ impl PolicyResult {
             snapshot_id: snapshot_id.into(),
             api_changes,
             violations,
+            unevaluated_references: Vec::new(),
+            unevaluated_references_incomplete: false,
             summary,
             exit_code,
         }
@@ -1512,6 +1589,20 @@ impl PolicyResult {
             .any(|violation| !ids.insert(violation.id.as_str()))
         {
             bail!("policy result contains duplicate violation IDs");
+        }
+        for reference in &self.unevaluated_references {
+            reference.validate()?;
+        }
+        if !self
+            .unevaluated_references
+            .is_sorted_by(|left, right| left.order_key() < right.order_key())
+        {
+            bail!("policy result unevaluated references are not unique and in canonical order");
+        }
+        if self.unevaluated_references.len() > MAX_UNEVALUATED_POLICY_REFERENCES {
+            bail!(
+                "policy result has more than {MAX_UNEVALUATED_POLICY_REFERENCES} unevaluated references"
+            );
         }
         let expected_summary = summarize_violations(&self.violations);
         if self.summary != expected_summary {

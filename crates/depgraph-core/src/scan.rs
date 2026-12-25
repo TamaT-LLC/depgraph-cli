@@ -44,7 +44,9 @@ use crate::{
         HEALTH_ANALYZER_VERSION, HEALTH_FINDING_CONTRACT_VERSION, health_policy_config_digest,
     },
     policy::PolicyResult,
-    policy_engine::{evaluate_policy_cancellable, is_policy_evaluation_cancelled},
+    policy_engine::{
+        PolicyEvaluationPlan, evaluate_policy_cancellable, is_policy_evaluation_cancelled,
+    },
     profile_selection::{
         DefaultProfileSelectionPlan, ProfileSelectionMode, validate_profile_selection_plan,
     },
@@ -2391,7 +2393,7 @@ fn complete_scan_with_mode(
         match evaluate_policy_cancellable(
             snapshot_id,
             &snapshot,
-            &config.policy,
+            PolicyEvaluationPlan::with_unevaluated_references(&config.policy),
             MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
             || cancellation.is_cancelled(),
         ) {

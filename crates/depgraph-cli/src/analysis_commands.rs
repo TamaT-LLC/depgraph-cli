@@ -1,4 +1,5 @@
 use crate::cli_args::{InitArgs, ProfileCommands, ResolveArgs, ScanArgs};
+use crate::health_commands::print_unevaluated_references;
 use crate::service::{
     canonical_directory, normalize_cli_repository_file, project_exec_service,
     repository_write_service, snapshot_read_service, store_path, store_write_service,
@@ -178,6 +179,10 @@ async fn run_scan(args: ScanArgs, store: Option<PathBuf>) -> Result<u8> {
                     violation.target.locator
                 );
             }
+            print_unevaluated_references(
+                &policy.unevaluated_references,
+                policy.unevaluated_references_incomplete,
+            );
         }
         for event in &outcome.cache_events {
             println!(
