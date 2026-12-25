@@ -2255,9 +2255,9 @@ test("references to a workspace package without a located file name the package 
       "packages/ranged/menu/nested/index.js",
       "packages/ranged/dist/menu.js",
     )],
-    // The paths of one site stay far below the limit of an event line.
+    // The paths of one site are cut at 16 KiB, far below the limit of an event line.
     "@demo/lib/many": [{
-      ...target("@demo/lib", ...longOutputs.slice(0, 104).map((output) => `packages/lib/dist/${output}`)),
+      ...target("@demo/lib", ...longOutputs.slice(0, 26).map((output) => `packages/lib/dist/${output}`)),
       missing_paths_incomplete: true,
     }],
     "#lib": [lib],

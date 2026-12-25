@@ -2417,7 +2417,7 @@ export class ModuleResolver {
       .find((item) => isWithinRoot(this.#root, item) && this.#fileSet.has(item));
     if (direct !== undefined) return [direct];
     if (MODULE_FILE_EXTENSIONS.has(path.extname(absolute).toLowerCase())) return [];
-    for (const entry of this.#directoryEntries(absolute)) {
+    for (const entry of this.#directoryPackageEntries.get(absolute) ?? []) {
       const resolved = this.#resolveFileBase(
         entry,
         nextSeen,
@@ -2544,18 +2544,18 @@ export class ModuleResolver {
     return [...unlocatedPackages, ...located.map((record) => ({ package: record, missingPaths: [] }))];
   }
 
-  /** The base and what the directory manifests below it name, as `#resolveFileBase` follows them. */
+  /** The base and, transitively, what the manifests of directories name, as `#resolveFileBase` follows them. */
   #lookupBases(base: string): string[] {
     const bases = new Set([base]);
     // The loop also visits the entries that it adds.
     for (const current of bases) {
-      for (const entry of this.#directoryEntries(current)) bases.add(entry);
+      for (const entry of this.#directoryManifestTargets(current)) bases.add(entry);
     }
     return [...bases];
   }
 
-  /** What the manifest of a directory names. A base with a module suffix is never read as one. */
-  #directoryEntries(base: string): readonly string[] {
+  /** The files that the manifest of a directory names. A base with a module suffix is never looked up as a directory. */
+  #directoryManifestTargets(base: string): readonly string[] {
     if (MODULE_FILE_EXTENSIONS.has(path.extname(base).toLowerCase())) return [];
     return this.#directoryPackageEntries.get(base) ?? [];
   }

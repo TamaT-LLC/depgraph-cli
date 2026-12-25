@@ -31,9 +31,11 @@ use crate::policy::{
 /// Site evidence property written by `withUnlocatedPackages` in the Web worker.
 const UNLOCATED_PACKAGES_PROPERTY: &str = "unlocated_packages";
 
-/// Text that the entries may copy from the snapshot. Many rules can select one
-/// reference, and each entry repeats its paths.
-const MAX_UNEVALUATED_REFERENCE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Text that the entries may copy from the snapshot in total: many rules can
+/// select one reference, and each entry repeats its paths. This leaves most of
+/// `DEFAULT_SERVICE_MAX_OUTPUT_BYTES` to the violations and the JSON around the
+/// text, because `policy` drops the whole list when its output is too large.
+pub(super) const MAX_UNEVALUATED_REFERENCE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct UnlocatedPackage {
@@ -49,7 +51,9 @@ struct UnlocatedReference<'a> {
     source: &'a NodeRecord,
     evidence: &'a EvidenceRecord,
     packages: Vec<(&'a NodeRecord, Vec<String>)>,
-    missing_paths_incomplete: bool,
+    /// The worker cut the paths or an edge was unusable, so a rule that selects
+    /// the source may lack an entry or a path.
+    incomplete: bool,
     /// Rule conditions can test the phase and environment, which only edges have.
     edges: Vec<AdmittedEdge<'a>>,
 }
@@ -68,7 +72,7 @@ impl<'a> UnlocatedReference<'a> {
             site,
             source: node(&site.source)?,
             evidence,
-            missing_paths_incomplete: packages
+            incomplete: packages
                 .iter()
                 .any(|package| package.missing_paths_incomplete),
             packages: packages
@@ -158,9 +162,9 @@ impl<'a> FileBoundaryRule<'a> {
 }
 
 /// Lists the references that leave a rule incomplete, in canonical order, and
-/// tells whether entries are lacking. The list is informational: it has a work
-/// budget of its own, and running out of it or finding data that cannot be
-/// reported leaves entries out instead of failing the evaluation.
+/// tells whether entries or paths may be lacking. The list is informational: it
+/// has a work budget of its own, and running out of it or finding data that
+/// cannot be reported leaves entries out instead of failing the evaluation.
 pub(super) fn list_unevaluated_references_bounded(
     snapshot: &GraphSnapshot,
     index: &SnapshotPolicyIndex<'_>,
@@ -186,15 +190,16 @@ pub(super) fn list_unevaluated_references_bounded(
     for rule in &rules {
         let checked =
             add_candidates_bounded(rule, &references, &mut candidates, &mut work, is_cancelled);
-        let exhausted = unless_exhausted(checked)?.is_none();
+        let checked = unless_exhausted(checked)?;
+        incomplete |= checked.unwrap_or(true);
         let full = candidates.len() > MAX_UNEVALUATED_POLICY_REFERENCES;
         if full {
             candidates
                 .select_nth_unstable_by(MAX_UNEVALUATED_POLICY_REFERENCES, compare_candidates);
             candidates.truncate(MAX_UNEVALUATED_POLICY_REFERENCES);
         }
-        if exhausted || full {
-            incomplete = true;
+        incomplete |= full;
+        if full || checked.is_none() {
             break;
         }
     }
@@ -232,7 +237,7 @@ fn compare_candidates(
 }
 
 /// Joins the evidence that names unlocated packages with its site and edges, and
-/// tells whether some of it was unusable or incomplete.
+/// tells whether some of it was unusable.
 fn unlocated_references_bounded<'a>(
     snapshot: &'a GraphSnapshot,
     index: &SnapshotPolicyIndex<'a>,
@@ -252,7 +257,6 @@ fn unlocated_references_bounded<'a>(
             continue;
         };
         if let Some(reference) = UnlocatedReference::new(site, evidence, property, index) {
-            incomplete |= reference.missing_paths_incomplete;
             positions.insert(site.id.as_str(), references.len());
             references.push(reference);
         } else {
@@ -272,16 +276,17 @@ fn unlocated_references_bounded<'a>(
                 Err(error) if is_policy_evaluation_cancelled(&error) || work.is_exhausted() => {
                     return Err(error);
                 }
-                Err(_) => incomplete = true,
+                Err(_) => references[position].incomplete = true,
             }
         }
     }
     Ok((references, incomplete))
 }
 
-/// Finds the references that leave a rule incomplete. The precision, resolution
-/// status, and evidence filters do not apply: they describe an edge to the
-/// missing file, which does not exist.
+/// Finds the references that leave a rule incomplete, and tells whether one that
+/// the rule may apply to is itself incomplete. The precision, resolution status,
+/// and evidence filters do not apply: they describe an edge to the missing file,
+/// which does not exist.
 fn add_candidates_bounded<'a>(
     FileBoundaryRule {
         rule,
@@ -292,7 +297,8 @@ fn add_candidates_bounded<'a>(
     candidates: &mut Vec<UnevaluatedCandidate<'a>>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut incomplete = false;
     let mut packages_with_target_files = BTreeSet::new();
     for node in target_nodes {
         work.step(is_cancelled)?;
@@ -310,6 +316,7 @@ fn add_candidates_bounded<'a>(
         {
             continue;
         }
+        incomplete |= reference.incomplete;
         let mut packages = Vec::new();
         for (package, missing_paths) in &reference.packages {
             if packages_with_target_files.contains(package.id.as_str())
@@ -337,7 +344,7 @@ fn add_candidates_bounded<'a>(
             }));
         }
     }
-    Ok(())
+    Ok(incomplete)
 }
 
 fn condition_matches_bounded(

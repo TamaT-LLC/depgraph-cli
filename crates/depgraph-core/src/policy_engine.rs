@@ -7571,6 +7571,7 @@ mod tests {
     use depgraph_store::{CoverageRecord, ProfileMatrixRecord, ScanRecord, SiteRecord};
     use serde_json::json;
 
+    use super::unevaluated::MAX_UNEVALUATED_REFERENCE_TEXT_BYTES;
     use super::*;
     use crate::policy::{
         MAX_UNEVALUATED_POLICY_REFERENCES, POLICY_SCHEMA_VERSION, PolicyFailOn,
@@ -8112,6 +8113,11 @@ mod tests {
             "missing_paths": [],
             "missing_paths_incomplete": true,
         });
+        // Cut paths matter only to a rule that selects the source.
+        let mut other_source = with_packages(json!([cut]));
+        for site in &mut other_source.sites {
+            site.source = "package:lib".to_owned();
+        }
         let mut oversized_condition = intact.clone();
         oversized_condition.edges[0].condition = json!({"op": "defined", "key": "k".repeat(200)});
         for (label, graph, listed, incomplete) in [
@@ -8122,6 +8128,7 @@ mod tests {
                 false,
             ),
             ("cut paths", with_packages(json!([cut])), 2, true),
+            ("cut paths of another source", other_source, 0, false),
             ("unknown package", with_packages(json!([unknown])), 1, true),
             (
                 "malformed property",
@@ -8143,15 +8150,16 @@ mod tests {
     }
 
     #[test]
-    fn many_rules_do_not_multiply_the_long_paths_of_one_reference() -> Result<()> {
-        const RULES: usize = 40;
+    fn the_reference_list_is_cut_when_its_text_exceeds_the_budget() -> Result<()> {
+        const PATH_BYTES: usize = 1024 * 1024;
+        const LISTED: usize = MAX_UNEVALUATED_REFERENCE_TEXT_BYTES / PATH_BYTES - 1;
         let mut graph = unlocated_package_fixture();
-        let path = format!("packages/lib/{}.js", "p".repeat(1024 * 1024));
+        let path = format!("packages/lib/{}.js", "p".repeat(PATH_BYTES));
         graph.evidence[1].properties["unlocated_packages"] =
             json!([{"package_id": "package:lib", "missing_paths": [path]}]);
         let mut config = unevaluated_reference_config();
         let rule = config.rules[0].clone();
-        config.rules = (0..RULES)
+        config.rules = (0..LISTED + 2)
             .map(|index| PolicyRule {
                 id: format!("rule-{index:02}"),
                 ..rule.clone()
@@ -8163,7 +8171,7 @@ mod tests {
             .iter()
             .map(|reference| reference.rule_id.as_str())
             .collect();
-        let expected: Vec<_> = config.rules[..15]
+        let expected: Vec<_> = config.rules[..LISTED]
             .iter()
             .map(|rule| rule.id.as_str())
             .collect();

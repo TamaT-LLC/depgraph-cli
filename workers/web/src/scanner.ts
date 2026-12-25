@@ -154,17 +154,11 @@ type UnlocatedPackageItem = {
   missing_paths_incomplete?: true;
 };
 
-/** Paths recorded for one site. Core rejects a scan with an event line above 1 MiB. */
-const MAX_MISSING_PATH_BYTES = 64 * 1024;
-
-function leadingPaths(paths: readonly string[], maximumBytes: number): string[] {
-  let bytes = 0;
-  const end = paths.findIndex((item) => {
-    bytes += Buffer.byteLength(item);
-    return bytes > maximumBytes;
-  });
-  return paths.slice(0, end < 0 ? paths.length : end);
-}
+/**
+ * Total for the paths of one site. Core rejects a scan with an event line above
+ * 1 MiB, and `depgraph unresolved` prints the evidence of a site as one item.
+ */
+const MAX_REPORTED_MISSING_PATHS_BYTES = 16 * 1024;
 
 class GraphBuilder {
   nodes = new Map<string, GraphNode>();
@@ -1280,9 +1274,13 @@ class GraphBuilder {
    */
   withUnlocatedPackages(evidence: Evidence, { unlocatedPackages }: Resolution): Evidence {
     if (unlocatedPackages === undefined) return evidence;
-    const maximumBytes = Math.floor(MAX_MISSING_PATH_BYTES / unlocatedPackages.length);
+    let remainingBytes = MAX_REPORTED_MISSING_PATHS_BYTES;
+    const isWithinLimit = (missingPath: string): boolean => {
+      remainingBytes -= Buffer.byteLength(missingPath);
+      return remainingBytes >= 0;
+    };
     const unlocated = unlocatedPackages.map((entry): UnlocatedPackageItem => {
-      const missingPaths = leadingPaths(entry.missingPaths, maximumBytes);
+      const missingPaths = entry.missingPaths.filter(isWithinLimit);
       return {
         package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
         missing_paths: missingPaths,

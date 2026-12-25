@@ -1334,7 +1334,7 @@ impl PolicyViolation {
 }
 
 /// Large repositories can have one entry per workspace import before a build.
-/// The list is cut there, so that it stays far below the output limits.
+/// The list is cut there. The size of its text has a limit of its own.
 pub const MAX_UNEVALUATED_POLICY_REFERENCES: usize = 1_000;
 
 /// A reference that names a workspace package without an edge to any file of
@@ -1352,7 +1352,9 @@ pub struct PolicyUnevaluatedReference {
     pub reason: String,
     pub target_package: PolicyEntity,
     /// Repository-relative paths that were looked for and are not among the
-    /// scanned files, for example unbuilt or ignored output.
+    /// scanned files, for example unbuilt or ignored output. Only the leading
+    /// ones when they are too long to record, which also sets
+    /// `unevaluated_references_incomplete`.
     pub missing_paths: Vec<String>,
     pub profile_id: String,
     pub evidence: Vec<PolicyEvidenceSpan>,
@@ -1429,7 +1431,7 @@ pub struct PolicyResult {
     /// order. Absent from JSON when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unevaluated_references: Vec<PolicyUnevaluatedReference>,
-    /// The list lacks entries: there are more than
+    /// The list may lack entries, or an entry may lack paths: there are more than
     /// [`MAX_UNEVALUATED_POLICY_REFERENCES`], finding them took too much work,
     /// a name cannot be reported, or the paths are too long to record or list
     /// in full. Absent from JSON when false.
