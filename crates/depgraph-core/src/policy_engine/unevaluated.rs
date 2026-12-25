@@ -28,8 +28,8 @@ use crate::policy::{
     PolicySelectorKind, PolicyUnevaluatedReference, unevaluated_reference_order_key,
 };
 
-/// Site evidence property written by `withUnlocatedPackages` in the Web worker.
-pub(super) const UNLOCATED_PACKAGES_PROPERTY: &str = "unlocated_packages";
+/// Site evidence property written by `withUnlocatedTargets` in the Web worker.
+pub(super) const UNLOCATED_TARGETS_PROPERTY: &str = "unlocated_targets";
 
 /// Total for the specifiers, reasons, locators, and paths of the entries: many
 /// rules can select one reference, and each entry repeats its paths. The entry
@@ -39,13 +39,18 @@ pub(super) const UNLOCATED_PACKAGES_PROPERTY: &str = "unlocated_packages";
 pub(super) const MAX_UNEVALUATED_REFERENCES_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Deserialize)]
+struct UnlocatedTargets<'a> {
+    #[serde(borrow)]
+    packages: Vec<UnlocatedPackage<'a>>,
+    /// The worker followed every branch of the search and left nothing out.
+    complete: bool,
+}
+
+#[derive(Deserialize)]
 struct UnlocatedPackage<'a> {
     package_id: &'a str,
     #[serde(borrow)]
     missing_paths: Vec<&'a str>,
-    /// The worker left out some paths.
-    #[serde(default)]
-    missing_paths_incomplete: bool,
 }
 
 struct UnlocatedReference<'a> {
@@ -53,9 +58,9 @@ struct UnlocatedReference<'a> {
     source: &'a NodeRecord,
     evidence: &'a EvidenceRecord,
     packages: Vec<(&'a NodeRecord, Vec<&'a str>)>,
-    /// The worker left out paths or an edge was unusable, so a rule that selects
-    /// the source may lack an entry or a path.
-    incomplete: bool,
+    /// Neither the worker nor the edges left anything out. Otherwise a rule that
+    /// selects the source may lack an entry or a path.
+    complete: bool,
     /// Rule conditions can test the phase and environment, which only edges have.
     edges: Vec<AdmittedEdge<'a>>,
 }
@@ -69,15 +74,14 @@ impl<'a> UnlocatedReference<'a> {
         index: &SnapshotPolicyIndex<'a>,
     ) -> Option<Self> {
         let node = |id: &str| index.nodes.get(id).copied();
-        let packages = Vec::<UnlocatedPackage<'a>>::deserialize(property).ok()?;
+        let targets = UnlocatedTargets::<'a>::deserialize(property).ok()?;
         Some(Self {
             site,
             source: node(&site.source)?,
             evidence,
-            incomplete: packages
-                .iter()
-                .any(|package| package.missing_paths_incomplete),
-            packages: packages
+            complete: targets.complete,
+            packages: targets
+                .packages
                 .into_iter()
                 .map(|package| Some((node(package.package_id)?, package.missing_paths)))
                 .collect::<Option<_>>()?,
@@ -262,7 +266,7 @@ fn unlocated_references_bounded<'a>(
         work.step(is_cancelled)?;
         let site_evidence = index.evidence_by_owner.get(&("site", site.id.as_str()));
         let Some((evidence, property)) = site_evidence.into_iter().flatten().find_map(|evidence| {
-            let property = evidence.properties.get(UNLOCATED_PACKAGES_PROPERTY)?;
+            let property = evidence.properties.get(UNLOCATED_TARGETS_PROPERTY)?;
             Some((*evidence, property))
         }) else {
             continue;
@@ -292,7 +296,7 @@ fn unlocated_references_bounded<'a>(
                 Err(error) if is_policy_evaluation_cancelled(&error) || work.is_exhausted() => {
                     return Err(error);
                 }
-                Err(_) => references[position].incomplete = true,
+                Err(_) => references[position].complete = false,
             }
         }
     }
@@ -319,13 +323,15 @@ fn add_candidates_bounded<'a>(
     let mut packages_with_target_files = BTreeSet::new();
     for node in target_nodes {
         work.step(is_cancelled)?;
-        let package_id = string_property(&node.properties, &["package_id"]);
-        let package = package_id.and_then(|id| index.nodes.get(id));
-        packages_with_target_files.extend(package_id);
-        packages_with_target_files.extend(package.and_then(|package| {
-            // Set by the Web worker for a nested manifest without a name.
-            string_property(&package.properties, &["enclosing_package_id"])
-        }));
+        if let Some(package_id) = string_property(&node.properties, &["package_id"])
+            && packages_with_target_files.insert(package_id)
+        {
+            // The Web worker names the package around a nested manifest without a name.
+            let package = index.nodes.get(package_id);
+            packages_with_target_files.extend(package.and_then(|package| {
+                string_property(&package.properties, &["enclosing_package_id"])
+            }));
+        }
     }
     let mut missing_paths_matcher = MissingPathMatcher {
         target: &rule.target,
@@ -339,7 +345,7 @@ fn add_candidates_bounded<'a>(
         {
             continue;
         }
-        incomplete |= reference.incomplete;
+        incomplete |= !reference.complete;
         let mut packages = Vec::new();
         for (package, missing_paths) in &reference.packages {
             if packages_with_target_files.contains(package.id.as_str())

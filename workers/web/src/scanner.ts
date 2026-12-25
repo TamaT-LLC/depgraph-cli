@@ -85,8 +85,8 @@ import {
 } from "./types";
 import {
   discoverWorkspace,
-  enclosingNamedPackage,
   owningPackage,
+  packageOfManifest,
   packageProperties,
   selectPackageInstallCandidates,
   type DependencySection,
@@ -147,15 +147,11 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
   return [...unique.entries()].sort(([leftKey], [rightKey]) => compareUtf8(leftKey, rightKey)).map(([, item]) => item);
 }
 
-/** An item of the site evidence property `unlocated_packages`, which core reads. */
-type UnlocatedPackageItem = {
-  package_id: string;
-  missing_paths: string[];
-  /**
-   * Some paths are left out: the search led to another package or to a `#`
-   * import that was not followed, or they exceed the total for the site.
-   */
-  missing_paths_incomplete?: true;
+/** The site evidence property `unlocated_targets`, which core reads. */
+type UnlocatedTargetsProperty = {
+  packages: Array<{ package_id: string; missing_paths: string[] }>;
+  /** Nothing is left out. */
+  complete: boolean;
 };
 
 /**
@@ -1196,7 +1192,7 @@ class GraphBuilder {
   }
 
   addPackageNode(record: PackageRecord): GraphNode {
-    const enclosing = enclosingNamedPackage(this.#workspace, record);
+    const enclosing = packageOfManifest(this.#workspace, record);
     return this.addNode({
       id: record.id,
       kind: "package_instance",
@@ -1281,24 +1277,20 @@ class GraphBuilder {
    * has no edge to a missing file. Core reports the architecture rules that it
    * could not evaluate for the reference.
    */
-  withUnlocatedPackages(evidence: Evidence, { unlocatedPackages }: Resolution): Evidence {
-    if (unlocatedPackages === undefined) return evidence;
+  withUnlocatedTargets(evidence: Evidence, { unlocated }: Resolution): Evidence {
+    if (unlocated === undefined) return evidence;
     let remainingBytes = MAX_RECORDED_MISSING_PATHS_BYTES;
     // The first path that does not fit ends the list for all packages.
     const fitsRemainingBytes = (missingPath: string): boolean => {
       remainingBytes -= Buffer.byteLength(missingPath);
       return remainingBytes >= 0;
     };
-    const unlocated = unlocatedPackages.map((entry): UnlocatedPackageItem => {
-      const missingPaths = entry.missingPaths.filter(fitsRemainingBytes);
-      const incomplete = entry.missingPathsIncomplete || missingPaths.length < entry.missingPaths.length;
-      return {
-        package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
-        missing_paths: missingPaths,
-        ...(incomplete ? { missing_paths_incomplete: true } : {}),
-      };
-    });
-    return { ...evidence, properties: { ...evidence.properties, unlocated_packages: unlocated } };
+    const packages = unlocated.packages.map((entry) => ({
+      package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
+      missing_paths: entry.missingPaths.filter(fitsRemainingBytes),
+    }));
+    const property: UnlocatedTargetsProperty = { packages, complete: unlocated.complete && remainingBytes >= 0 };
+    return { ...evidence, properties: { ...evidence.properties, unlocated_targets: property } };
   }
 
   dependency(
@@ -1335,7 +1327,7 @@ class GraphBuilder {
       condition,
       precision: resolution.precision,
       reason: resolution.reason,
-      evidence: [this.withUnlocatedPackages(raw.evidence, resolution)],
+      evidence: [this.withUnlocatedTargets(raw.evidence, resolution)],
     });
     for (const target of targets) {
       const edgeId = stableId("edge", {
@@ -2033,7 +2025,7 @@ function analysisUnitOwnedNodeIds(model: ScanModel, ownedPaths: ReadonlySet<stri
 
 function unlocatedPackageIds(evidence: readonly Evidence[]): string[] {
   return evidence
-    .flatMap((item) => (item.properties?.unlocated_packages ?? []) as UnlocatedPackageItem[])
+    .flatMap((item) => (item.properties?.unlocated_targets as UnlocatedTargetsProperty | undefined)?.packages ?? [])
     .map((item) => item.package_id);
 }
 

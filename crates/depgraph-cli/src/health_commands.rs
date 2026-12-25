@@ -237,12 +237,13 @@ pub(crate) fn print_unevaluated_references(
         let missing = if reference.missing_paths.is_empty() {
             String::new()
         } else {
-            let shown = reference.missing_paths.len().min(3);
-            let more = match reference.missing_paths.len() - shown {
-                0 => String::new(),
-                more => format!(" and {more} more"),
+            let (paths, more) = reference.leading_missing_paths();
+            let more = if more == 0 {
+                String::new()
+            } else {
+                format!(" and {more} more")
             };
-            format!("; missing {:?}{more}", &reference.missing_paths[..shown])
+            format!("; missing {paths:?}{more}")
         };
         let position = reference.evidence.first().map_or_else(String::new, |span| {
             format!(":{}:{}", span.start_line, span.start_column)

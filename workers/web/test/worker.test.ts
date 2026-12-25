@@ -2113,6 +2113,10 @@ test("references to a workspace package without a located file name the package 
           `#${side}${level}`,
           { first: level === 39 ? "@demo/lib" : `#a${level + 1}`, second: `#b${level + 1}`, default: null },
         ])).flat()),
+        // The search gives up before the end of this chain.
+        ...Object.fromEntries(Array.from({ length: 30 }, (_, level) => (
+          [`#c${level}`, level === 29 ? "@demo/lib" : `#c${level + 1}`]
+        ))),
         "#deep": {
           browser: "@demo/source",
           default: Array.from({ length: 100 }).reduce<unknown>((value) => ({ default: value }), "@demo/lib"),
@@ -2149,10 +2153,12 @@ test("references to a workspace package without a located file name the package 
       'import "#browser";',
       'import "#deep";',
       'import "#a0";',
+      'import "#c0";',
       'import "#a39";',
       'import "@demo/outside";',
       'import "@demo/unbuilt-outside";',
       'import "@demo/lib/nested";',
+      'import "@demo/lib/nested-source";',
       'import "@demo/root";',
       'import type { Typed } from "@demo/lib/typed";',
       'import "alias-only";',
@@ -2171,9 +2177,11 @@ test("references to a workspace package without a located file name the package 
         "./browser": { browser: "./dist/browser.js" },
         "./typed": ["./dist/typed.d.ts", "./src/typed.ts"],
         "./nested": "./nested/dist/index.js",
+        "./nested-source": { browser: "./nested/src/index.ts", default: "./dist/server.js" },
         "./many": longOutputs.map((output) => `./dist/${output}`),
       },
     }),
+    "packages/lib/nested/src/index.ts": "export const value = 1;\n",
     "packages/lib/nested/package.json": JSON.stringify({ name: "@demo/nested", version: "1.0.0" }),
     "packages/lib/src/index.ts": "export const value = 1;\n",
     "packages/lib/src/typed.ts": "export type Typed = number;\n",
@@ -2226,7 +2234,12 @@ test("references to a workspace package without a located file name the package 
     missing_paths: missingPaths.flatMap(lookedFor).sort(),
   });
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
-  const expected: Record<string, unknown> = {
+  const byId = (...packages: Array<ReturnType<typeof target>>) => (
+    packages.sort((left, right) => left.package_id < right.package_id ? -1 : 1)
+  );
+  // Each of these searches meets a limit, or a `#` target that it does not follow.
+  const incompleteSearches = new Set(["@demo/lib/many", "#a0", "#a39", "#c0", "#deep"]);
+  const expected: Record<string, unknown[] | undefined> = {
     "@demo/lib": [lib],
     "@demo/lib/conditional": [target("@demo/lib", "packages/lib/dist/browser.js", "packages/lib/dist/server.js")],
     // Node takes the first runtime entry even when its file is absent;
@@ -2277,29 +2290,28 @@ test("references to a workspace package without a located file name the package 
       "packages/ranged/dist/menu.js",
     )],
     // The paths of one site are cut at 16 KiB, far below the limit of an event line.
-    "@demo/lib/many": [{
-      ...target("@demo/lib", ...longOutputs.slice(0, 26).map((output) => `packages/lib/dist/${output}`)),
-      missing_paths_incomplete: true,
-    }],
+    "@demo/lib/many": [target("@demo/lib", ...longOutputs.slice(0, 26).map((output) => `packages/lib/dist/${output}`))],
     "#lib": [lib],
     // One missing condition drops the edge to the located package as well.
-    "#partial": [target("@demo/source"), lib].sort((left, right) => left.package_id < right.package_id ? -1 : 1),
+    "#partial": byId(target("@demo/source"), lib),
     "#own": [target("app", "packages/app/dist/own.js")],
     "#fallback": [target("app", "packages/app/dist/own.js")],
     // The server environment has no target, which drops the browser one.
     "#browser": [target("@demo/source")],
     // The search of the server conditions stops at its depth limit.
     "#deep": [target("@demo/source")],
-    "#a0": [{ ...target("app"), missing_paths_incomplete: true }],
-    "#a39": [{ ...target("app"), missing_paths_incomplete: true }, lib].sort((left, right) => left.package_id < right.package_id ? -1 : 1),
-    // The missing file would belong to the nested package, which a rule can select instead.
-    "@demo/lib/nested": [{ ...target("@demo/lib", "packages/lib/nested/dist/index.js"), missing_paths_incomplete: true }],
+    "#a0": [],
+    "#c0": [],
+    "#a39": [lib],
+    // Several packages are listed in the order of their IDs.
+    "@demo/lib/nested": byId(target("@demo/lib"), target("@demo/nested", "packages/lib/nested/dist/index.js")),
+    "@demo/lib/nested-source": byId(target("@demo/lib", "packages/lib/dist/server.js"), target("@demo/nested")),
     // A main entry outside its package gets no edge, built or not.
-    "@demo/outside": [{ ...target("@demo/outside"), missing_paths_incomplete: true }],
-    "@demo/unbuilt-outside": [{
-      ...target("@demo/unbuilt-outside", "packages/unbuilt-outside/index.*", "packages/unbuilt-outside/index/index.*"),
-      missing_paths_incomplete: true,
-    }],
+    "@demo/outside": byId(target("@demo/outside"), target("root")),
+    "@demo/unbuilt-outside": byId(
+      target("@demo/unbuilt-outside", "packages/unbuilt-outside/index.*", "packages/unbuilt-outside/index/index.*"),
+      target("root", "output/gone.js"),
+    ),
     "@demo/root": [target("@demo/root", "packages/root/index.*", "packages/root/index/index.*")],
     "./missing": undefined,
     published: undefined,
@@ -2309,7 +2321,12 @@ test("references to a workspace package without a located file name the package 
     .map((event) => event.site);
   assert.deepEqual(sites.map((site) => site.specifier).sort(), Object.keys(expected).sort());
   for (const site of sites) {
-    assert.deepEqual(site.evidence[0].properties?.unlocated_packages, expected[site.specifier], site.specifier);
+    const packages = expected[site.specifier];
+    assert.deepEqual(
+      site.evidence[0].properties?.unlocated_targets,
+      packages && { packages, complete: !incompleteSearches.has(site.specifier) },
+      site.specifier,
+    );
   }
   assert.equal(sites.find((site) => site.specifier === "@demo/ranged")?.resolution_status, "candidates");
   // A manifest without a name describes a directory of the package around it.

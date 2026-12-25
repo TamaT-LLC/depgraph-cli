@@ -1352,10 +1352,8 @@ pub struct PolicyUnevaluatedReference {
     pub reason: String,
     pub target_package: PolicyEntity,
     /// Repository-relative paths that were looked for and are not among the
-    /// scanned files, for example unbuilt or ignored output. Paths of another
-    /// package or behind a `#` import that was not followed, and those beyond a
-    /// total length, are left out, which also sets
-    /// `unevaluated_references_incomplete`.
+    /// scanned files, for example unbuilt or ignored output. When the worker
+    /// could not establish them all, `unevaluated_references_incomplete` is true.
     pub missing_paths: Vec<String>,
     pub profile_id: String,
     pub evidence: Vec<PolicyEvidenceSpan>,
@@ -1371,6 +1369,16 @@ pub(crate) fn unevaluated_reference_order_key<'a>(
 }
 
 impl PolicyUnevaluatedReference {
+    /// The first paths and how many more there are, for output that people read.
+    #[must_use]
+    pub fn leading_missing_paths(&self) -> (&[String], usize) {
+        let shown = self.missing_paths.len().min(3);
+        (
+            &self.missing_paths[..shown],
+            self.missing_paths.len() - shown,
+        )
+    }
+
     fn order_key(&self) -> impl Ord + '_ {
         unevaluated_reference_order_key(
             &self.rule_id,
@@ -1434,8 +1442,8 @@ pub struct PolicyResult {
     pub unevaluated_references: Vec<PolicyUnevaluatedReference>,
     /// The list may lack entries, or an entry may lack paths: there are more than
     /// [`MAX_UNEVALUATED_POLICY_REFERENCES`], finding them took too much work,
-    /// a name cannot be reported, the worker left out paths of a reference, or
-    /// the text of the entries is too long. Absent from JSON when false.
+    /// a name cannot be reported, the worker could not follow a reference to
+    /// its end, or the text of the entries is too long. Absent from JSON when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unevaluated_references_incomplete: bool,
     pub summary: PolicyResultSummary,

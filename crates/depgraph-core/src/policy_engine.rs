@@ -26,7 +26,7 @@ use crate::{
 mod unevaluated;
 
 use unevaluated::{
-    FileBoundaryRule, UNLOCATED_PACKAGES_PROPERTY, list_unevaluated_references_bounded,
+    FileBoundaryRule, UNLOCATED_TARGETS_PROPERTY, list_unevaluated_references_bounded,
 };
 
 /// What an evaluation computes. A configuration alone asks for violations only.
@@ -888,29 +888,7 @@ fn validate_snapshot_values_bounded(
     }
     for evidence in &snapshot.evidence {
         work.step(is_cancelled)?;
-        let Some(unlocated_packages) = evidence.properties.get(UNLOCATED_PACKAGES_PROPERTY) else {
-            validate_json_value_bounded_with_buf(
-                &evidence.properties,
-                description,
-                MAX_SNAPSHOT_JSON_DEPTH,
-                &mut pending,
-                work,
-                is_cancelled,
-            )?;
-            continue;
-        };
-        // Only the list of unevaluated references reads this property, so its
-        // size must not use up the budget of the rules.
-        validate_json_value_bounded_with_buf(
-            unlocated_packages,
-            description,
-            MAX_SNAPSHOT_JSON_DEPTH,
-            &mut pending,
-            &mut PolicyEvaluationWork::new(usize::MAX),
-            is_cancelled,
-        )?;
-        let properties = evidence.properties.as_object().into_iter().flatten();
-        for (_, value) in properties.filter(|(key, _)| *key != UNLOCATED_PACKAGES_PROPERTY) {
+        let mut validate = |value, work: &mut PolicyEvaluationWork| {
             validate_json_value_bounded_with_buf(
                 value,
                 description,
@@ -918,7 +896,21 @@ fn validate_snapshot_values_bounded(
                 &mut pending,
                 work,
                 is_cancelled,
-            )?;
+            )
+        };
+        let Some(unlocated_targets) = evidence.properties.get(UNLOCATED_TARGETS_PROPERTY) else {
+            validate(&evidence.properties, work)?;
+            continue;
+        };
+        // Only the list of unevaluated references reads this property, so its
+        // size must not use up the budget of the rules.
+        validate(
+            unlocated_targets,
+            &mut PolicyEvaluationWork::new(usize::MAX),
+        )?;
+        let properties = evidence.properties.as_object().into_iter().flatten();
+        for (_, value) in properties.filter(|(key, _)| *key != UNLOCATED_TARGETS_PROPERTY) {
+            validate(value, work)?;
         }
     }
     for diagnostic in &snapshot.diagnostics {
@@ -7811,10 +7803,13 @@ mod tests {
         graph.evidence.push(EvidenceRecord {
             owner_type: "site".to_owned(),
             properties: json!({
-                "unlocated_packages": [{
-                    "package_id": "package:lib",
-                    "missing_paths": ["packages/lib/dist/index.js"],
-                }],
+                "unlocated_targets": {
+                    "packages": [{
+                        "package_id": "package:lib",
+                        "missing_paths": ["packages/lib/dist/index.js"],
+                    }],
+                    "complete": true,
+                },
             }),
             ..evidence("site:a-imports-lib", 0)
         });
@@ -8112,7 +8107,7 @@ mod tests {
 
     #[test]
     fn deeply_nested_evidence_is_rejected_under_every_key() -> Result<()> {
-        for key in ["unlocated_packages", "other"] {
+        for key in [UNLOCATED_TARGETS_PROPERTY, "other"] {
             let mut graph = unlocated_package_fixture();
             graph.evidence[1].properties = json!({
                 key: (0..=MAX_SNAPSHOT_JSON_DEPTH).fold(json!(0), |value, _| json!([value])),
@@ -8172,20 +8167,22 @@ mod tests {
             owner_id: "site:intact".to_owned(),
             ..intact.evidence[1].clone()
         });
-        let with_packages = |packages: Value| {
+        let with_targets = |packages: Value, complete: bool| {
             let mut graph = intact.clone();
-            graph.evidence[1].properties["unlocated_packages"] = packages;
+            graph.evidence[1].properties["unlocated_targets"] =
+                json!({"packages": packages, "complete": complete});
             graph
         };
         let package = json!({"package_id": "package:lib", "missing_paths": []});
         let unknown = json!({"package_id": "package:gone", "missing_paths": []});
-        let cut = json!({
-            "package_id": "package:lib",
-            "missing_paths": [],
-            "missing_paths_incomplete": true,
-        });
-        // Cut paths matter only to a rule that selects the source.
-        let mut other_source = with_packages(json!([cut]));
+        let mut without_claim = with_targets(json!([package]), true);
+        let targets = &mut without_claim.evidence[1].properties["unlocated_targets"];
+        targets
+            .as_object_mut()
+            .context("an object")?
+            .remove("complete");
+        // An incomplete search matters only to a rule that selects the source.
+        let mut other_source = with_targets(json!([package]), false);
         for site in &mut other_source.sites {
             site.source = "package:lib".to_owned();
         }
@@ -8194,16 +8191,38 @@ mod tests {
         for (label, graph, listed, incomplete) in [
             (
                 "repeated package",
-                with_packages(json!([package, package])),
+                with_targets(json!([package, package]), true),
                 2,
                 false,
             ),
-            ("cut paths", with_packages(json!([cut])), 2, true),
-            ("cut paths of another source", other_source, 0, false),
-            ("unknown package", with_packages(json!([unknown])), 1, true),
+            (
+                "incomplete search",
+                with_targets(json!([package]), false),
+                2,
+                true,
+            ),
+            (
+                "incomplete search without a package",
+                with_targets(json!([]), false),
+                1,
+                true,
+            ),
+            (
+                "incomplete search of another source",
+                other_source,
+                0,
+                false,
+            ),
+            ("no claim of completeness", without_claim, 1, true),
+            (
+                "unknown package",
+                with_targets(json!([unknown]), true),
+                1,
+                true,
+            ),
             (
                 "malformed property",
-                with_packages(json!(["package:lib"])),
+                with_targets(json!(["package:lib"]), true),
                 1,
                 true,
             ),
@@ -8226,8 +8245,8 @@ mod tests {
         const LISTED: usize = MAX_UNEVALUATED_REFERENCES_TEXT_BYTES / PATH_BYTES - 1;
         let mut graph = unlocated_package_fixture();
         let path = format!("packages/lib/{}.js", "p".repeat(PATH_BYTES));
-        graph.evidence[1].properties["unlocated_packages"] =
-            json!([{"package_id": "package:lib", "missing_paths": [path]}]);
+        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
+            json!([path]);
         let mut config = unevaluated_reference_config();
         let rule = config.rules[0].clone();
         config.rules = (0..LISTED + 2)
@@ -8296,7 +8315,7 @@ mod tests {
                 .map(|_| work.used)
         };
         let mut many_paths = graph.clone();
-        many_paths.evidence[1].properties["unlocated_packages"][0]["missing_paths"] =
+        many_paths.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
             json!(vec!["packages/lib/dist/index.js"; 1_000]);
         assert_eq!(work_of_rules(&many_paths)?, work_of_rules(&graph)?);
 

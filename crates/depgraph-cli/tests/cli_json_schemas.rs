@@ -419,9 +419,10 @@ cat <<EVENTS
                     site["precision"] = json!("heuristic");
                     site["target_ids"] = json!(["unknown:lib"]);
                     site["reason"] = json!("package_export_target_not_found");
-                    site["evidence"][0]["properties"] = json!({"unlocated_packages":[{
-                        "package_id":"package:lib","missing_paths":["gen/lib.go"]
-                    }]});
+                    site["evidence"][0]["properties"] = json!({"unlocated_targets":{
+                        "packages":[{"package_id":"package:lib","missing_paths":["gen/lib.go"]}],
+                        "complete":true
+                    }});
                 }
                 "edge_upsert" => {
                     let edge = &mut event["edge"];

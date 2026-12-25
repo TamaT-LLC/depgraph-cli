@@ -592,9 +592,12 @@ test("a source batch keeps the package that only its site evidence names", async
   const site = model.sites.find((candidate) => candidate.specifier === "undeclared");
   const packageNode = model.nodes.find((node) => node.properties.locator === "npm:workspace:undeclared@1.0.0#packages/undeclared");
   assert.ok(packageNode);
-  assert.deepEqual(site?.evidence[0]?.properties?.unlocated_packages, [
-    { package_id: packageNode.id, missing_paths: ["d.ts", "js", "jsx", "ts", "tsx"].map((suffix) => `packages/undeclared/dist/index.${suffix}`) },
-  ]);
+  assert.deepEqual(site?.evidence[0]?.properties?.unlocated_targets, {
+    packages: [
+      { package_id: packageNode.id, missing_paths: ["d.ts", "js", "jsx", "ts", "tsx"].map((suffix) => `packages/undeclared/dist/index.${suffix}`) },
+    ],
+    complete: true,
+  });
 });
 
 test("unsupported README inventory remains a skipped file in both stages, not syntax failures", async (context) => {

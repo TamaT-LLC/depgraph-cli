@@ -1459,10 +1459,11 @@ export function owningPackage(workspace: Workspace, absoluteFile: string): Packa
 /**
  * The package that a manifest belongs to: itself, unless it has no name and only
  * describes a directory of the package around it, such as `{"type":"module"}`.
+ * An outermost manifest is a package even without a name.
  */
-export function enclosingNamedPackage(workspace: Workspace, record: PackageRecord): PackageRecord {
-  if (typeof record.manifest.name === "string") return record;
+export function packageOfManifest(workspace: Workspace, record: PackageRecord): PackageRecord {
+  if (stringValue(record.manifest.name, "") !== "") return record;
   const outer = owningPackage(workspace, path.dirname(record.absolutePath));
-  const isOutside = outer === record || !isWithinRoot(outer.absolutePath, record.absolutePath);
-  return isOutside ? record : enclosingNamedPackage(workspace, outer);
+  const isOutermost = outer === record || !isWithinRoot(outer.absolutePath, record.absolutePath);
+  return isOutermost ? record : packageOfManifest(workspace, outer);
 }

@@ -638,15 +638,28 @@ fn unevaluated_reference_table(report: &mut Report, references: &[PolicyUnevalua
     }
     report.table(
         "評価できなかった参照",
-        &["ルール", "依存元", "参照", "パッケージ", "理由"],
+        &[
+            "ルール",
+            "依存元",
+            "参照",
+            "パッケージ",
+            "理由",
+            "見つからなかったパス",
+        ],
     );
     for r in references {
+        let (paths, more) = r.leading_missing_paths();
+        let mut missing_paths = paths.join(", ");
+        if more > 0 {
+            missing_paths.push_str(&format!(" ほか {more} 件"));
+        }
         if !report.row(&[
             &r.rule_id,
             &r.source.locator,
             &r.specifier,
             &r.target_package.locator,
             &r.reason,
+            &missing_paths,
         ]) {
             return;
         }
@@ -950,7 +963,7 @@ mod tests {
                 specifier: format!("参照{ATTACK}"),
                 reason: "package_export_target_not_found".into(),
                 target_package: entity,
-                missing_paths: vec![],
+                missing_paths: (1..=5).map(|i| format!("dist/{i}{ATTACK}")).collect(),
                 profile_id: "p".into(),
                 evidence: vec![],
             }],
@@ -1031,6 +1044,7 @@ mod tests {
         assert!(policy.contains("載っていない参照やパスがあるかもしれません"));
         assert!(policy.contains("### 評価できなかった参照"));
         assert!(policy.contains(&Format::Markdown.escape("package_export_target_not_found")));
+        assert!(policy.contains("ほか 2 件"));
     }
 
     fn assert_truncated(md: &str) {
