@@ -546,6 +546,8 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const definition = definitions.get(definitionKey);
     const symbol = input.definitionNode(definitionKey);
     if (!definition || !symbol) return null;
+    // Another analysis unit owns the file, so neither its directives nor its coverage are known here.
+    if (!input.sourceFiles.has(definition.relativePath)) return null;
     const component = frameworkComponent(
       symbol,
       componentKind,

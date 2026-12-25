@@ -1079,8 +1079,7 @@ class GraphBuilder {
     return this.#fileNodesByPath.get(path.resolve(this.#workspace.root, relativePath)) ?? null;
   }
 
-  /** `contextPaths` are files that another analysis unit owns. The result of this unit leaves out their sites. */
-  mergeFrameworkSemanticGraph(delta: FrameworkSemanticDelta, contextPaths: ReadonlySet<string>): { nodes: number; sites: number; edges: number } {
+  mergeFrameworkSemanticGraph(delta: FrameworkSemanticDelta): { nodes: number; sites: number; edges: number } {
     const merged = mergeFrameworkSemanticDelta(
       this.nodes,
       this.sites,
@@ -1093,7 +1092,7 @@ class GraphBuilder {
       },
     );
     const nextFiles = new Map([...this.files].map(([relativePath, coverage]) => [relativePath, { ...coverage }]));
-    for (const site of delta.sites.filter((candidate) => !isSiteIn(candidate, contextPaths))) {
+    for (const site of delta.sites) {
       const relativePath = site.evidence[0]?.path;
       const coverage = relativePath ? nextFiles.get(relativePath) : undefined;
       if (!coverage) throw new Error(`framework semantic coverage missing for ${relativePath ?? "<missing>"}`);
@@ -2508,15 +2507,12 @@ function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: Ana
   }));
 }
 
-function isSiteIn(site: DependencySite, paths: ReadonlySet<string>): boolean {
-  const [primary] = site.evidence;
-  return primary !== undefined && paths.has(primary.path);
-}
-
 /** Exports that the framework calls, so no import in the project has to name them. */
 function routeExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
   const hasAstroEndpoint = entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint");
-  const nextExportNames = entries.filter((entry) => entry.framework === "next").flatMap(nextEntryExportNames);
+  const nextExportNames = entries
+    .filter((entry) => entry.framework === "next" && ["route", "api-route"].includes(entry.entryKind))
+    .flatMap(nextEntryExportNames);
   return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames])].map((name) => [name]);
 }
 
@@ -3537,8 +3533,6 @@ export async function scan(
 
   progress.start("framework_semantic", { frameworks: routeDiscovery.frameworks.length });
   const frameworkCounts = { nodes: 0, sites: 0, edges: 0 };
-  const ownedSourcePaths = new Set(analysisUnit?.source_paths);
-  const contextPaths = new Set(analysisUnit?.context_paths.filter((contextPath) => !ownedSourcePaths.has(contextPath)));
   const emittedFrameworks = new Set<string>();
   const frameworkIssues = new Map<string, Set<string>>();
   let frameworkAttempted = false;
@@ -3551,7 +3545,7 @@ export async function scan(
     framework: string,
     result: { delta: FrameworkSemanticDelta; diagnostics: Array<Omit<Diagnostic, "id">> },
   ): void => {
-    const counts = graph.mergeFrameworkSemanticGraph(result.delta, contextPaths);
+    const counts = graph.mergeFrameworkSemanticGraph(result.delta);
     frameworkCounts.nodes += counts.nodes;
     frameworkCounts.sites += counts.sites;
     frameworkCounts.edges += counts.edges;

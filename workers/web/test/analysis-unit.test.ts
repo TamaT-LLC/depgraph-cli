@@ -662,9 +662,18 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
     context_fingerprint: "d".repeat(64),
   }));
   const names = new Map(model.nodes.map((node) => [node.id, node.display_name]));
-  assert.deepEqual(model.diagnostics.filter((diagnostic) => diagnostic.code.startsWith("web.next_")), []);
+  // The directives of the other file are unknown here, so the batch reports that route as incomplete.
   assert.deepEqual(
-    model.edges.filter((edge) => edge.kind === "renders").map((edge) => `${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(),
-    ["next:pages:api-route:/api/own -> own", "next:pages:api-route:/api/shared -> shared"],
+    model.diagnostics.filter((diagnostic) => diagnostic.code.startsWith("web.next_")).map((diagnostic) => [diagnostic.code, diagnostic.path]),
+    [["web.next_component_export_unresolved", "pages/api/shared.ts"]],
+  );
+  assert.deepEqual(
+    model.edges.filter((edge) => edge.phase === "semantic" && ["renders", "route_entry"].includes(edge.kind))
+      .map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(),
+    [
+      "renders next:pages:api-route:/api/own -> own",
+      "route_entry own -> next:pages:api-route:/api/own",
+      "route_entry pages/api/shared.ts -> next:pages:api-route:/api/shared",
+    ],
   );
 });
