@@ -16,11 +16,19 @@ struct Paths {
     origin: String,
     patterns: BTreeMap<String, Vec<String>>,
     patterns_defined: bool,
+}
+
+/// A config with the parents its `extends` reaches.
+#[derive(Clone, Default)]
+struct ConfigChain {
+    /// Every file read, including the ones that could not be interpreted.
     sources: BTreeSet<String>,
+    /// `None` when a part of the chain could not be interpreted.
+    paths: Option<Paths>,
 }
 
 pub(super) struct WebInputs {
-    configs: BTreeMap<String, Paths>,
+    configs: BTreeMap<String, ConfigChain>,
     locked: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -36,8 +44,8 @@ impl WebInputs {
         let mut locked = BTreeMap::new();
         for path in files.keys() {
             let name = path.rsplit('/').next().unwrap_or(path);
-            if matches!(name, "tsconfig.json" | "jsconfig.json")
-                && let Some(config) = load_paths(
+            if matches!(name, "tsconfig.json" | "jsconfig.json") {
+                let chain = load_config_chain(
                     root,
                     path,
                     files,
@@ -45,9 +53,8 @@ impl WebInputs {
                     web,
                     &mut cache,
                     &mut BTreeSet::new(),
-                )?
-            {
-                configs.insert(path.clone(), config);
+                )?;
+                configs.insert(path.clone(), chain);
             }
             if name == "pnpm-lock.yaml" || name == "pnpm-lock.yml" {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
@@ -79,23 +86,46 @@ impl WebInputs {
         Ok(Self { configs, locked })
     }
 
-    fn config(&self, source: &str) -> Option<&Paths> {
+    /// The nearest config that encloses `source` and passes `accepts`.
+    fn nearest(
+        &self,
+        source: &str,
+        accepts: impl Fn(&ConfigChain) -> bool,
+    ) -> Option<&ConfigChain> {
         self.configs
             .iter()
-            .filter(|(path, _)| is_within(source, parent_directory(path)))
+            .filter(|(path, chain)| is_within(source, parent_directory(path)) && accepts(chain))
             .max_by_key(|(path, _)| {
                 (
                     parent_directory(path).len(),
                     path.ends_with("tsconfig.json"),
                 )
             })
-            .map(|(_, config)| config)
+            .map(|(_, chain)| chain)
     }
 
+    /// Path options come from the nearest config that could be interpreted.
+    fn paths(&self, source: &str) -> Option<&Paths> {
+        self.nearest(source, |chain| chain.paths.is_some())?
+            .paths
+            .as_ref()
+    }
+
+    /// Files of the nearest config, and of the one that `paths` falls back to.
     pub(super) fn config_sources(&self, source: &str) -> impl Iterator<Item = &String> {
-        self.config(source)
+        self.nearest(source, |_| true)
             .into_iter()
-            .flat_map(|config| &config.sources)
+            .chain(self.nearest(source, |chain| chain.paths.is_some()))
+            .flat_map(|chain| &chain.sources)
+    }
+
+    /// Files of the package's own configs. The worker reads these for every
+    /// package, also when a nested config is nearer to all of its sources.
+    pub(super) fn package_config_sources(&self, unit_root: &str) -> impl Iterator<Item = &String> {
+        ["tsconfig.json", "jsconfig.json"]
+            .into_iter()
+            .filter_map(move |name| self.configs.get(&join_relative(unit_root, name)?))
+            .flat_map(|chain| &chain.sources)
     }
 
     pub(super) fn external(&self, owner: &str, package: &str) -> bool {
@@ -118,7 +148,7 @@ impl WebInputs {
         files: &BTreeMap<String, FileKind>,
         units: &[AnalysisUnit],
     ) -> Option<(Option<String>, AnalysisDependencyResolution)> {
-        let config = self.config(source)?;
+        let config = self.paths(source)?;
         let mut matches = config
             .patterns
             .iter()
@@ -220,39 +250,43 @@ fn source_candidates(path: &str) -> Vec<String> {
     candidates
 }
 
-fn load_paths(
+fn load_config_chain(
     root: &Path,
     path: &str,
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],
     web: &WebResolutionContext<'_>,
-    cache: &mut BTreeMap<String, Option<Paths>>,
+    cache: &mut BTreeMap<String, ConfigChain>,
     visiting: &mut BTreeSet<String>,
-) -> Result<Option<Paths>> {
+) -> Result<ConfigChain> {
     if let Some(cached) = cache.get(path) {
         return Ok(cached.clone());
     }
     if visiting.len() >= 32 || !visiting.insert(path.to_owned()) {
-        return Ok(None);
+        return Ok(ConfigChain::default());
     }
-    let result = load_paths_inner(root, path, files, units, web, cache, visiting)?;
+    let chain = read_config_chain(root, path, files, units, web, cache, visiting)?;
     visiting.remove(path);
-    cache.insert(path.to_owned(), result.clone());
-    Ok(result)
+    cache.insert(path.to_owned(), chain.clone());
+    Ok(chain)
 }
 
-fn load_paths_inner(
+fn read_config_chain(
     root: &Path,
     path: &str,
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],
     web: &WebResolutionContext<'_>,
-    cache: &mut BTreeMap<String, Option<Paths>>,
+    cache: &mut BTreeMap<String, ConfigChain>,
     visiting: &mut BTreeSet<String>,
-) -> Result<Option<Paths>> {
+) -> Result<ConfigChain> {
+    let mut sources = BTreeSet::from([path.to_owned()]);
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
     let Some(value) = jsonc(&bytes) else {
-        return Ok(None);
+        return Ok(ConfigChain {
+            sources,
+            paths: None,
+        });
     };
     let directory = parent_directory(path);
     let mut config = Paths {
@@ -270,6 +304,8 @@ fn load_paths_inner(
                 .filter_map(Value::as_str)
                 .collect()
         });
+    // An unreadable parent does not end the walk: the worker reads every one.
+    let mut interpreted = true;
     for parent in parents {
         let candidate = if parent.starts_with('.') {
             join_relative(directory, parent)
@@ -293,24 +329,26 @@ fn load_paths_inner(
                     )
                 })
         };
-        let Some(candidate) = candidate else {
-            return Ok(None);
+        let parent_path = candidate.and_then(|candidate| {
+            [
+                candidate.clone(),
+                format!("{candidate}.json"),
+                format!("{candidate}/tsconfig.json"),
+            ]
+            .into_iter()
+            .find(|path| files.contains_key(path))
+        });
+        let Some(parent_path) = parent_path else {
+            interpreted = false;
+            continue;
         };
-        let Some(parent_path) = [
-            candidate.clone(),
-            format!("{candidate}.json"),
-            format!("{candidate}/tsconfig.json"),
-        ]
-        .into_iter()
-        .find(|path| files.contains_key(path)) else {
-            return Ok(None);
+        let parent_chain =
+            load_config_chain(root, &parent_path, files, units, web, cache, visiting)?;
+        sources.extend(parent_chain.sources);
+        let Some(parent_config) = parent_chain.paths else {
+            interpreted = false;
+            continue;
         };
-        let Some(parent_config) =
-            load_paths(root, &parent_path, files, units, web, cache, visiting)?
-        else {
-            return Ok(None);
-        };
-        config.sources.extend(parent_config.sources);
         if parent_config.base_url.is_some() {
             config.base_url = parent_config.base_url;
         }
@@ -320,12 +358,9 @@ fn load_paths_inner(
             config.origin = parent_config.origin;
         }
     }
-    config.sources.insert(path.to_owned());
     if let Some(base) = value["compilerOptions"]["baseUrl"].as_str() {
-        let Some(base) = join_relative(directory, base) else {
-            return Ok(None);
-        };
-        config.base_url = Some(base);
+        config.base_url = join_relative(directory, base);
+        interpreted &= config.base_url.is_some();
     }
     if let Some(patterns) = value["compilerOptions"]["paths"].as_object() {
         config.patterns_defined = true;
@@ -346,7 +381,10 @@ fn load_paths_inner(
             .collect();
         config.origin = directory.to_owned();
     }
-    Ok(Some(config))
+    Ok(ConfigChain {
+        sources,
+        paths: interpreted.then_some(config),
+    })
 }
 
 fn local_version(version: &str) -> bool {

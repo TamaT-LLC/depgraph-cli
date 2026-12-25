@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
@@ -15,7 +15,7 @@ import {
 } from "../src/imports";
 import { analyzeTypeScriptProject } from "../src/typescript-compiler";
 import { canonicalizeCondition, WEB_CONDITION } from "../src/types";
-import { discoverWorkspace } from "../src/workspace";
+import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
 
 function rawDependency(
   specifier: string,
@@ -2094,6 +2094,131 @@ snapshots:
     assert.equal(ambiguous.status, "candidates", label);
     assert.deepEqual(ambiguous.locators, everyInstance, label);
   }
+});
+
+/** Package targets of `name` from `app`, beside a sibling that locks another version. */
+async function pnpmAppSelection(context: TestContext, options: {
+  manifest: Record<string, unknown>;
+  app: string;
+  packages: string[];
+  overrides?: string;
+  name?: string;
+}): Promise<ReturnType<typeof selectPackageInstallCandidates>> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-specifier-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const sources: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", packageManager: "pnpm@10.33.0" }),
+    "pnpm-workspace.yaml": "packages:\n  - packages/*\n",
+    "packages/app/package.json": JSON.stringify({ name: "app", version: "1.0.0", ...options.manifest }),
+    "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+${options.overrides ?? ""}
+importers:
+
+  packages/app:
+${options.app}
+  packages/lib:
+    dependencies:
+      ms:
+        specifier: 2.0.0
+        version: 2.0.0
+
+packages:
+
+${options.packages.map((key) => `  ${key}:\n    resolution: {integrity: sha512-a}\n`).join("\n")}`,
+  };
+  for (const [relative, source] of Object.entries(sources)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+  const workspace = await discoverWorkspace(root, Object.keys(sources).map((file) => path.join(root, file)));
+  const app = workspace.packages.find((record) => record.name === "app")!;
+  return selectPackageInstallCandidates(workspace, app, options.name ?? "ms");
+}
+
+function pnpmLockedImport(section: string, name: string, specifier: string, version: string): string {
+  return `    ${section}:\n      ${name}:\n        specifier: ${specifier}\n        version: ${version}\n`;
+}
+
+test("pnpm importers settle specifiers that semver cannot read", async (context) => {
+  for (const [specifier, version] of [
+    ["catalog:", "2.1.3"],
+    ["catalog:legacy", "2.1.3"],
+    ["latest", "2.1.3"],
+    ["2.1.0 - 2.9.0", "2.1.3"],
+    ["work:^2.1.0", "work:2.1.3"],
+    ["^3.0.0-beta.1", "3.0.0-canary.1"],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      manifest: { dependencies: { ms: specifier } },
+      app: pnpmLockedImport("dependencies", "ms", `'${specifier}'`, version),
+      packages: ["ms@2.0.0", `ms@${version}`],
+    });
+    assert.deepEqual(selection, {
+      workspacePackages: [],
+      externalInstances: [{ version, locator: `pnpm:ms@${version}` }],
+      declaredLocal: false,
+      precision: "exact",
+      reason: "package_instance_from_lockfile_importer",
+    }, specifier);
+  }
+});
+
+test("pnpm importers follow an override of the declared range", async (context) => {
+  const manifest = { dependencies: { ms: "^2.1.0" } };
+  const app = pnpmLockedImport("dependencies", "ms", "2.0.0", "2.0.0");
+  const packages = ["ms@2.0.0", "ms@2.1.3"];
+  for (const selector of ["ms", "ms@^2", "'ms@<2.1.3'", "'ms@>=2'", "app>ms", "app@1>ms@^2", "'app>ms@>=2'", "ms@^2.1.0", "'ap*>ms'", "'m*'", "'*'"]) {
+    const selection = await pnpmAppSelection(context, { manifest, app, packages, overrides: `overrides:\n  ${selector}: 2.0.0\n` });
+    assert.deepEqual(selection, {
+      workspacePackages: [],
+      externalInstances: [{ version: "2.0.0", locator: "pnpm:ms@2.0.0" }],
+      declaredLocal: false,
+      precision: "exact",
+      reason: "package_instance_from_lockfile_override",
+    }, selector);
+  }
+  // Without an override that explains the difference, the lock is stale.
+  const unrelated = [
+    "debug: 2.0.0", "ms: 2.0.1", "ms>debug: 2.0.0", "debug>ms: 2.0.0", "app@2>ms: 2.0.0", "ms@^1: 2.0.0", "ms@latest: 2.0.0", "'ms@>2': 2.0.0", "ms:optional: 2.0.0", "'m*x': 2.0.0",
+  ];
+  for (const overrides of ["", ...unrelated.map((entry) => `overrides:\n  ${entry}\n`)]) {
+    const selection = await pnpmAppSelection(context, { manifest, app, packages, overrides });
+    assert.deepEqual(selection.externalInstances.map((instance) => instance.locator), ["pnpm:ms@2.1.3"], overrides);
+    assert.equal(selection.reason, null, overrides);
+  }
+});
+
+test("pnpm importers settle peers from the section that installs them", async (context) => {
+  const packages = ["ms@2.0.0", "ms@2.1.3", "ms@2.1.3(debug@4.0.0)"];
+  const peerOnly = await pnpmAppSelection(context, {
+    manifest: { peerDependencies: { ms: "^2.1.0" } },
+    app: pnpmLockedImport("dependencies", "ms", "^2.1.0", "2.1.3(debug@4.0.0)"),
+    packages,
+  });
+  assert.deepEqual(peerOnly.externalInstances.map((instance) => instance.locator), ["pnpm:ms@2.1.3(debug@4.0.0)"]);
+  const manifest = { peerDependencies: { ms: "^1.0.0 || ^2.0.0" }, devDependencies: { ms: "^2.1.0" } };
+  const installed = await pnpmAppSelection(context, {
+    manifest, packages, app: pnpmLockedImport("devDependencies", "ms", "^2.1.0", "2.1.3"),
+  });
+  assert.deepEqual(installed.externalInstances.map((instance) => instance.locator), ["pnpm:ms@2.1.3"]);
+  assert.equal(installed.precision, "exact");
+  // `autoInstallPeers: false` leaves a peer-only dependency out of the importer.
+  const absent = await pnpmAppSelection(context, {
+    manifest: { peerDependencies: { ms: "^2.0.0" } }, packages, app: pnpmLockedImport("dependencies", "debug", "^4.0.0", "4.0.0"),
+  });
+  assert.equal(absent.externalInstances.length, 3);
+  assert.equal(absent.precision, "overapprox");
+});
+
+test("pnpm importers reject a version that contradicts its specifier", async (context) => {
+  const selection = await pnpmAppSelection(context, {
+    manifest: { dependencies: { ms: "^2.1.0" } },
+    app: pnpmLockedImport("dependencies", "ms", "^2.1.0", "2.0.0"),
+    packages: ["ms@2.0.0", "ms@2.1.3"],
+  });
+  assert.deepEqual(selection.externalInstances.map((instance) => instance.locator), ["pnpm:ms@2.1.3"]);
+  assert.equal(selection.reason, null);
 });
 
 test("pnpm importers separate workspace owners and preserve export conditions", async (context) => {

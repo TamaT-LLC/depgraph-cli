@@ -306,86 +306,101 @@ pub(super) fn runtime_provided_module(specifier: &str) -> bool {
     specifier == "cloudflare:workers"
 }
 
+/// Builtins that Node resolves without the `node:` prefix, in Node 24 or 26.
+/// The Web worker keeps the same list in `UNPREFIXED_NODE_BUILTINS`.
+const UNPREFIXED_NODE_BUILTINS: [&str; 68] = [
+    "_http_agent",
+    "_http_client",
+    "_http_common",
+    "_http_incoming",
+    "_http_outgoing",
+    "_http_server",
+    "_stream_duplex",
+    "_stream_passthrough",
+    "_stream_readable",
+    "_stream_transform",
+    "_stream_wrap",
+    "_stream_writable",
+    "_tls_common",
+    "_tls_wrap",
+    "assert",
+    "assert/strict",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "dns/promises",
+    "domain",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "inspector/promises",
+    "module",
+    "net",
+    "os",
+    "path",
+    "path/posix",
+    "path/win32",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "readline/promises",
+    "repl",
+    "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "sys",
+    "timers",
+    "timers/promises",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "util/types",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
 pub(super) fn node_builtin(specifier: &str) -> bool {
-    // Node's prefixed-only modules are handled by the node: namespace. The
-    // unprefixed set is the shipped Node 24 baseline, not arbitrary subpaths.
-    specifier.starts_with("node:")
-        || matches!(
-            specifier,
-            "_http_agent"
-                | "_http_client"
-                | "_http_common"
-                | "_http_incoming"
-                | "_http_outgoing"
-                | "_http_server"
-                | "_stream_duplex"
-                | "_stream_passthrough"
-                | "_stream_readable"
-                | "_stream_transform"
-                | "_stream_wrap"
-                | "_stream_writable"
-                | "_tls_common"
-                | "_tls_wrap"
-                | "assert"
-                | "assert/strict"
-                | "async_hooks"
-                | "buffer"
-                | "child_process"
-                | "cluster"
-                | "console"
-                | "constants"
-                | "crypto"
-                | "dgram"
-                | "diagnostics_channel"
-                | "dns"
-                | "dns/promises"
-                | "domain"
-                | "events"
-                | "fs"
-                | "fs/promises"
-                | "http"
-                | "http2"
-                | "https"
-                | "inspector"
-                | "inspector/promises"
-                | "module"
-                | "net"
-                | "os"
-                | "path"
-                | "path/posix"
-                | "path/win32"
-                | "perf_hooks"
-                | "process"
-                | "punycode"
-                | "querystring"
-                | "readline"
-                | "readline/promises"
-                | "repl"
-                | "stream"
-                | "stream/consumers"
-                | "stream/promises"
-                | "stream/web"
-                | "string_decoder"
-                | "sys"
-                | "timers"
-                | "timers/promises"
-                | "tls"
-                | "trace_events"
-                | "tty"
-                | "url"
-                | "util"
-                | "util/types"
-                | "v8"
-                | "vm"
-                | "wasi"
-                | "worker_threads"
-                | "zlib"
-        )
+    // Prefixed-only modules are handled by the node: namespace.
+    specifier.starts_with("node:") || UNPREFIXED_NODE_BUILTINS.contains(&specifier)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unprefixed_node_builtins_match_the_web_worker() {
+        let worker = include_str!("../../../../workers/web/src/node-builtins.ts");
+        let (_, list) = worker
+            .split_once("const UNPREFIXED_NODE_BUILTINS = [")
+            .expect("worker list");
+        let (list, _) = list.split_once("] as const;").expect("end of worker list");
+        let worker_names: Vec<_> = list
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
+            .collect();
+        assert_eq!(worker_names, UNPREFIXED_NODE_BUILTINS);
+    }
 
     #[test]
     fn distinguishes_import_syntax_from_examples_and_method_names() -> Result<()> {

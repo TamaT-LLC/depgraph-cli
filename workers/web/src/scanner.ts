@@ -2,7 +2,7 @@ import { externalDeclarationRequests, loadExternalDeclarations } from "./externa
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
-import { hadUnexpectedFailure, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
+import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
   extractDependencies,
@@ -16,6 +16,7 @@ import {
   type TypeScriptSyntaxToken,
   type UnlocatedTargets,
 } from "./imports";
+import { nodeBuiltinCliFlag } from "./node-builtins";
 import { analysisContentHash } from "./source-fingerprint";
 import {
   sourceLineStarts,
@@ -130,6 +131,12 @@ function rawDependencyTargetKey(target: TypeScriptRawDependencyTarget): string {
     case "external": return `external:${target.locator}:${target.displayName}`;
     case "unknown": return "unknown";
   }
+}
+
+/** Records the Node.js CLI flag that the target needs, when it is a builtin behind one. */
+function withNodeCliFlag(evidence: Evidence, target: ResolvedTarget): Evidence {
+  const flag = target.kind === "external_package" ? nodeBuiltinCliFlag(target.locator) : null;
+  return flag === null ? evidence : { ...evidence, properties: { ...evidence.properties, node_cli_flag: flag } };
 }
 
 function appendTargetCondition(map: Map<string, Condition[]>, key: string, condition: Condition): void {
@@ -1307,8 +1314,9 @@ class GraphBuilder {
     const targets = resolution.targets.map((target, index) => ({
       node: this.targetNode(target),
       condition: resolution.targetConditions?.[index] ?? condition,
+      evidence: withNodeCliFlag(raw.evidence, target),
     }));
-    if (resolution.status === "unresolved") targets.push({ node: this.unknownNode(), condition });
+    if (resolution.status === "unresolved") targets.push({ node: this.unknownNode(), condition, evidence: raw.evidence });
     targets.sort((left, right) => compareById(left.node, right.node));
     const siteId = stableId("site", {
       repository: this.#workspace.repositoryIdentity,
@@ -1355,7 +1363,7 @@ class GraphBuilder {
         resolution_status: resolution.status,
         precision: resolution.precision,
         generated,
-        evidence: [raw.evidence],
+        evidence: [target.evidence],
       });
     }
   }
@@ -1820,7 +1828,7 @@ function metadataFiles(allFiles: string[], root: string): string[] {
       const name = path.basename(file);
       return name === "package.json"
         || /^(?:pnpm-workspace\.(?:yaml|yml)|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json|\.pnp\.cjs)$/u.test(name)
-        || /^(?:tsconfig|jsconfig)(?:\.[^.]+)*\.json$/u.test(name)
+        || isTypeScriptConfigPath(name)
         || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(name);
     })
     .map((file) => normalizeRelative(path.relative(root, file)))
@@ -2549,6 +2557,36 @@ function projectAnalysisUnitModel(
   };
 }
 
+/** Whether the package reads a lockfile or TypeScript config that could not be interpreted. */
+function hasUnresolvedMetadata(workspace: Workspace, resolver: ModuleResolver, record: PackageRecord): boolean {
+  return resolver.hasUnresolvedConfig(record)
+    || workspace.issues.some((issue) => path.posix.dirname(issue.path) === record.workspaceRoot);
+}
+
+/**
+ * Units share lockfiles and TypeScript configs. Only one unit owns the
+ * diagnostic for such a file, but no unit that reads it is complete. The first
+ * syntax batch, which owns the unit's metadata, reports that.
+ */
+function reflectUnresolvedMetadata(
+  model: ScanModel,
+  workspace: Workspace,
+  resolver: ModuleResolver,
+  request: AnalysisUnitRequest,
+): ScanModel {
+  if (request.stage !== "syntax" || request.chunk_index !== 0) return model;
+  const readers = workspace.packages.filter((record) => record.relativePath === request.unit_root);
+  if (!readers.some((record) => hasUnresolvedMetadata(workspace, resolver, record))) return model;
+  return {
+    ...model,
+    coverage: {
+      ...model.coverage,
+      completeness: model.coverage.completeness.filter((level) => level !== "syntax-complete"),
+      reasons: [...model.coverage.reasons, "project_metadata_unresolved"].sort(compareUtf8),
+    },
+  };
+}
+
 type LocalTypeScriptVersion = { package: PackageRecord; version: string; source: string };
 
 async function installedLocalTypeScriptVersion(
@@ -3267,7 +3305,7 @@ export async function scan(
       graph.fileNode(path.resolve(root, ...relative.split("/")));
     }
   }
-  for (const issue of resolver.issues) {
+  for (const issue of resolver.configIssues()) {
     recordSkippedInterpretation(graph, root, issue.path);
     graph.addDiagnostic({
       severity: "warning",
@@ -3900,7 +3938,7 @@ export async function scan(
   const projectedModel = analysisUnit === null
     ? model
     : {
-      ...projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks),
+      ...reflectUnresolvedMetadata(projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks), workspace, resolver, analysisUnit),
       ...(analysisUnit.witness_line_bytes === undefined
         ? {}
         : { readWitness: readWitnessProperties(workspace, analysisUnit) }),

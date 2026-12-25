@@ -278,6 +278,23 @@ const WEB_LOCKFILES: [&str; 6] = [
     "npm-shrinkwrap.json",
 ];
 
+/// Lockfiles and TypeScript configs that the Web worker interprets for every
+/// package below them. The worker accepts these names as metadata that a unit
+/// owns from outside its root.
+pub(crate) fn is_web_shared_metadata(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    WEB_LOCKFILES.contains(&name) || name == ".pnp.data.json" || is_typescript_config(path)
+}
+
+pub(crate) fn is_typescript_config(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    let mut parts = stem.split('.');
+    matches!(parts.next(), Some("tsconfig" | "jsconfig")) && parts.all(|part| !part.is_empty())
+}
+
 pub(crate) fn is_web_witnessed_lockfile(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     WEB_WITNESSED_LOCKFILES.contains(&name)
@@ -2640,6 +2657,17 @@ fn add_static_source_imports(
     let web_inputs = web_resolution::WebInputs::discover(root, files, units, context.web)?;
     let executable_index = ExecutableUnitIndex::new(units);
     let mut used_configs = BTreeMap::<String, BTreeSet<String>>::new();
+    for unit in units.iter() {
+        if unit.adapter == AnalysisAdapter::Web && unit.is_executable() {
+            used_configs.insert(
+                unit.id.clone(),
+                web_inputs
+                    .package_config_sources(&unit.unit_root)
+                    .cloned()
+                    .collect(),
+            );
+        }
+    }
     for (path, kind) in files {
         if !kind.is_source() {
             continue;
@@ -4134,7 +4162,7 @@ fn is_local_specifier(value: &str) -> bool {
         || value.as_bytes().get(1) == Some(&b':')
 }
 
-fn is_within(path: &str, root: &str) -> bool {
+pub(crate) fn is_within(path: &str, root: &str) -> bool {
     root == REPOSITORY_ROOT
         || path == root
         || path

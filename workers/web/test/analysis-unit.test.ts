@@ -71,17 +71,19 @@ function progressRecorder(): { reporter: ProgressReporter; events: Array<{ statu
   };
 }
 
-test("root workspace manifests stay bounded ancestors of nested analysis units", () => {
+test("metadata outside a nested analysis unit is limited to ancestor manifests and shared static metadata", () => {
   const request = {
     contract_version: "depgraph-analysis-unit-v2",
     unit_id: "web:nested", adapter: "web", unit_root: "apps/web",
     source_paths: ["apps/web/index.ts"], context_paths: ["apps/web/index.ts"],
-    auxiliary_paths: ["package.json", "pnpm-workspace.yaml"],
+    auxiliary_paths: [
+      "package.json", "packages/config/tsconfig.base.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.json",
+    ],
     stage: "syntax", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1,
     context_fingerprint: "a".repeat(64),
   };
   assert.deepEqual(parseAnalysisUnitRequest(request).auxiliary_paths, request.auxiliary_paths);
-  for (const auxiliary of ["apps/other/package.json", "tsconfig.json", "../package.json"]) {
+  for (const auxiliary of ["apps/other/package.json", "../package.json", "../tsconfig.json", "base.json", "next.config.mjs"]) {
     assert.throws(() => parseAnalysisUnitRequest({ ...request, auxiliary_paths: [auxiliary] }));
   }
   const limits = { witness_line_bytes: 1024, witness_stream_bytes: 4096 };
