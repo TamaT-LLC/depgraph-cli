@@ -2106,6 +2106,8 @@ test("references to a workspace package without a located file name the package 
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
         "#card": "./dist/card.json",
+        "#cycle": "#cycle-back",
+        "#cycle-back": "#cycle",
         "#published": "sealed/private",
         "#published-again": "#published",
         "#fallback": ["./dist/own.js", "./src/own.ts"],
@@ -2192,6 +2194,7 @@ test("references to a workspace package without a located file name the package 
       'import "alias-only";',
       'import "alias-published";',
       'import "sealed";',
+      'import "#cycle";',
       'import "alias-own";',
       'import "./missing";',
       'import "published";',
@@ -2367,6 +2370,7 @@ test("references to a workspace package without a located file name the package 
     // The search of the server conditions stops at its depth limit.
     "#deep": [],
     "#a0": [],
+    "#cycle": undefined,
     // Only a published package is involved.
     "#published": undefined,
     "#published-again": undefined,

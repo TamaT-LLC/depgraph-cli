@@ -1283,16 +1283,16 @@ class GraphBuilder {
   withUnlocatedTargets(evidence: Evidence, { unlocated }: Resolution): Evidence {
     if (unlocated === undefined || nothingUnlocated(unlocated)) return evidence;
     let remainingBytes = MAX_RECORDED_PATHS_BYTES;
-    // The first path that does not fit ends the list for all packages.
+    // The first path that does not fit ends the lists after it.
     const takeBytesOf = (recordedPath: string): boolean => {
       remainingBytes -= Buffer.byteLength(recordedPath);
       return remainingBytes >= 0;
     };
+    const files = unlocated.files.filter(takeBytesOf);
     const packages = unlocated.packages.map((entry) => ({
       package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
       missing_paths: entry.missingPaths.filter(takeBytesOf),
     }));
-    const files = unlocated.files.filter(takeBytesOf);
     const property: UnlocatedTargetsProperty = { packages, files, complete: unlocated.complete && remainingBytes >= 0 };
     return { ...evidence, properties: { ...evidence.properties, unlocated_targets: property } };
   }

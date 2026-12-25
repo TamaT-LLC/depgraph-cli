@@ -61,7 +61,7 @@ export interface UnlocatedPackage {
 
 /** Where a reference can lead in the workspace without getting an edge there. */
 export interface UnlocatedTargets {
-  /** The workspace packages that the reference or its import map names. */
+  /** The workspace packages that the reference or its import map names, or that a path alias leads into. */
   readonly packages: readonly UnlocatedPackage[];
   /** Repository-relative files that were found but get no edge, because another branch failed or they cannot be used. */
   readonly files: readonly string[];
@@ -97,6 +97,15 @@ interface FileLookup {
   files: string[];
   /** The files, or every path that was tried when there are none. */
   candidates: string[];
+}
+
+interface AliasLookup {
+  files: string[];
+  /**
+   * What the alias names without a file. Empty for the pattern `*`: it matches
+   * every import, so it does not say where one leads.
+   */
+  missedBases: string[];
 }
 
 interface AliasRule {
@@ -2472,7 +2481,7 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): FileLookup | null {
+  #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
     for (const rule of this.#aliasRules.get(owner.id) ?? []) {
       const star = rule.pattern.indexOf("*");
@@ -2505,12 +2514,9 @@ export class ModuleResolver {
       if (resolved.length === 0) continue;
       // `compilerOptions.paths` replacements are ordered fallbacks. Once a
       // replacement resolves, later entries are not alternative targets.
-      const files = [...new Set(resolved)].sort(compareUtf8);
-      return { files, candidates: files };
+      return { files: [...new Set(resolved)].sort(compareUtf8), missedBases: [] };
     }
-    // The pattern `*` matches every import, so it does not say where one leads.
-    const named = selected.rule.pattern === "*" ? [] : bases;
-    return { files: [], candidates: named.flatMap((base) => this.#lookupCandidates(base, !stripSpecifierSuffix)) };
+    return { files: [], missedBases: selected.rule.pattern === "*" ? [] : bases };
   }
 
   async #workspacePackageTargets(
@@ -2658,7 +2664,8 @@ export class ModuleResolver {
    * package of the importer is like a missing relative import, which names no
    * package.
    */
-  #unlocatedTargetsOfAlias(owner: PackageRecord, candidates: readonly string[]): UnlocatedTargets {
+  #unlocatedTargetsOfAlias(owner: PackageRecord, missedBases: readonly string[], typeOnly: boolean): UnlocatedTargets {
+    const candidates = missedBases.flatMap((base) => this.#lookupCandidates(base, typeOnly));
     const byPackage = Map.groupBy(candidates, (file) => owningPackage(this.#workspace, file));
     byPackage.delete(owner);
     return mergeUnlocatedTargets([...byPackage].map(([record, files]) => this.#unlocatedTargetsOfLookup(record, files, true)));
@@ -3237,7 +3244,14 @@ export class ModuleResolver {
     const normalizedLookupDirectory = normalizeRelative(path.relative(this.#root, path.resolve(bareLookupDirectory)));
     const cycleKey = `${owner.id}\0${specifier}\0${useTypesCondition ? "types" : "runtime"}\0${moduleKind}\0${normalizedLookupDirectory}`;
     if (depth > 24 || seen.has(cycleKey)) {
-      return { status: "unresolved", precision: "heuristic", targets: [], reason: "package_import_cycle_or_depth_limit" };
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: "package_import_cycle_or_depth_limit",
+        // A cycle leads nowhere that the search has not already been.
+        unlocated: seen.has(cycleKey) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+      };
     }
     const nextSeen = new Set(seen);
     nextSeen.add(cycleKey);
@@ -3283,8 +3297,8 @@ export class ModuleResolver {
     if (aliases?.files.length === 0) {
       const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
       if (isLocated(fallback)) return fallback;
-      const unlocated = mergeUnlocatedTargets([this.#unlocatedTargetsOfAlias(owner, aliases.candidates), fallback.unlocated ?? NO_UNLOCATED_TARGETS]);
-      return { ...fallback, unlocated };
+      const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
+      return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? NO_UNLOCATED_TARGETS]) };
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.

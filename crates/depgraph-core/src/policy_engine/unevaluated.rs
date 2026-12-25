@@ -4,7 +4,7 @@
 //! have no edge to a file of them: the file does not exist, for example before a
 //! build, or another condition of the same import failed. A boundary rule then
 //! reports nothing for the reference. The worker records the packages that the
-//! reference names, the paths that no file has, and the files that it found.
+//! reference leads to, the paths that no file has, and the files that it found.
 //! This module lists the reference for each rule that selects one of the paths or
 //! files, or another file of a package that a missing file could belong to.
 
@@ -326,9 +326,6 @@ pub(super) fn list_unevaluated_references_bounded(
     let Some(unlocated) = unless_exhausted(collected)? else {
         return Ok((Vec::new(), true));
     };
-    if unlocated.references.is_empty() {
-        return Ok((Vec::new(), false));
-    }
     // The canonical order starts with the rule, so once the list is full, no
     // later rule can add to it.
     rules.sort_unstable_by_key(|rule| &rule.rule.id);
@@ -456,12 +453,7 @@ fn unlocated_references_bounded<'a>(
             edges: Vec::new(),
         });
     }
-    let edges = if references.is_empty() {
-        &[]
-    } else {
-        snapshot.edges.as_slice()
-    };
-    for edge in edges {
+    for edge in &snapshot.edges {
         work.step(is_cancelled)?;
         let site_id = edge.site_id.as_deref();
         if let Some(&position) = site_id.and_then(|site_id| positions.get(site_id)) {
