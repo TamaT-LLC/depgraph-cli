@@ -2185,6 +2185,24 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
   }
 });
 
+test("pnpm importers settle the version in every install section", async (context) => {
+  for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
+    const selection = await pnpmAppSelection(context, {
+      manifest: { [section]: { ms: "^2.1.0" } },
+      app: pnpmLockedImport(section, "ms", "^2.1.0", "2.1.3"),
+      // The range alone allows both versions.
+      packages: ["ms@2.0.0", "ms@2.1.3", "ms@2.2.0"],
+    });
+    assert.deepEqual(selection, {
+      workspacePackages: [],
+      externalInstances: [{ version: "2.1.3", locator: "pnpm:ms@2.1.3" }],
+      declaredLocal: false,
+      precision: "exact",
+      reason: "package_instance_from_lockfile_importer",
+    }, section);
+  }
+});
+
 test("pnpm importers follow an override of the declared range", async (context) => {
   const manifest = { dependencies: { ms: "^2.1.0" } };
   const app = pnpmLockedImport("dependencies", "ms", "2.0.0", "2.0.0");
