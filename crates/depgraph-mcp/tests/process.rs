@@ -1665,6 +1665,71 @@ fn explicit_store_cli_reads_dedicated_store_from_another_cwd_but_mcp_stays_bound
         .code(2);
 }
 
+/// Windows の 8.3 短縮名と同じく、同じディレクトリを指す別表記でスキャンした
+/// Store を、正規化した root で起動した MCP が読めることを確かめる。
+#[test]
+fn mcp_matches_a_store_scanned_with_a_non_canonical_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir(&bravo).unwrap();
+    let mut notations = vec![
+        ("parent", temp.path().join("bravo/../alpha")),
+        ("separator", PathBuf::from(format!("{}/", alpha.display()))),
+    ];
+    #[cfg(unix)]
+    {
+        let link = temp.path().join("alpha-link");
+        std::os::unix::fs::symlink(&alpha, &link).unwrap();
+        notations.push(("symlink", link));
+    }
+    for (name, scanned) in notations {
+        let path = temp.path().join(format!("{name}.sqlite"));
+        let snapshot = seed_issue_302_store(&path, &scanned);
+        let context = call_issue_300_tool(
+            &alpha.canonicalize().unwrap(),
+            &path,
+            "get_context",
+            json!({}),
+        );
+        let content = &context["structuredContent"];
+        assert_eq!(content["result"]["snapshot"]["available"], true, "{name}");
+        assert_eq!(content["snapshot_id"], json!(snapshot), "{name}");
+
+        // 別表記を解決しても、別のディレクトリには一致しない。
+        let foreign = call_issue_300_tool(&bravo, &path, "get_context", json!({}));
+        let available = &foreign["structuredContent"]["result"]["snapshot"]["available"];
+        assert_eq!(available, false, "{name}");
+    }
+}
+
+/// スキャンした場所が後から別の root への symlink に替わっても、その root に
+/// 固定した MCP へ元の履歴を見せない。
+#[cfg(unix)]
+#[test]
+fn mcp_hides_history_whose_recorded_root_became_a_symlink_to_its_own_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let alpha = base.join("alpha");
+    let bravo = base.join("bravo");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir(&bravo).unwrap();
+    let path = base.join("shared.sqlite");
+    let snapshot = seed_issue_302_store(&path, &alpha);
+    let own = call_issue_300_tool(&alpha, &path, "get_context", json!({}));
+    assert_eq!(own["structuredContent"]["snapshot_id"], json!(snapshot));
+
+    fs::rename(&alpha, base.join("alpha-moved")).unwrap();
+    std::os::unix::fs::symlink(&bravo, &alpha).unwrap();
+    for root in [&bravo, &alpha] {
+        let context = call_issue_300_tool(root, &path, "get_context", json!({}));
+        let available = &context["structuredContent"]["result"]["snapshot"]["available"];
+        assert_eq!(available, false, "{context}");
+        assert!(!context.to_string().contains(&snapshot), "{context}");
+    }
+}
+
 #[test]
 fn shared_store_doctor_isolates_attempts_and_cache_events_before_limiting() {
     let temp = tempfile::tempdir().unwrap();
@@ -1782,42 +1847,45 @@ fn shared_store_direct_diff_and_policy_reject_foreign_endpoints() {
 async fn shared_store_build_rejects_foreign_current_before_execution() {
     use depgraph_core::service::ResolveBuildRequest;
     use depgraph_core::{CancellationToken, DepgraphService, DepgraphServiceError};
-    let temp = tempfile::tempdir().unwrap();
-    let alpha = temp.path().join("alpha");
-    let bravo = temp.path().join("bravo");
-    let path = temp.path().join("shared.sqlite");
-    fs::create_dir(&alpha).unwrap();
-    fs::create_dir_all(bravo.join("src")).unwrap();
-    fs::write(
-        bravo.join("Cargo.toml"),
-        "[package]\nname='bravo'\nversion='0.1.0'\nedition='2024'\n",
-    )
-    .unwrap();
-    fs::write(bravo.join("Cargo.lock"), "version = 4\n").unwrap();
-    fs::write(bravo.join("src/lib.rs"), "").unwrap();
-    seed_issue_303_store(&path, &bravo, &"a".repeat(40));
-    seed_issue_300_store(&path, &alpha);
-    let before = store_invariant(&path);
-    let service = DepgraphService::new(operation_service_config(
-        &bravo,
-        &path,
-        [
-            DepgraphCapability::Read,
-            DepgraphCapability::StoreWrite,
-            DepgraphCapability::ProjectExec,
-        ],
-    ));
-    let outcome = service
-        .resolve_build_cancellable(
-            &ResolveBuildRequest::new(true, false, None),
-            &CancellationToken::new(),
+    // 固定 root では、兄弟だけでなく親の current も build の基準にしない。
+    for (name, current) in [("sibling", "alpha"), ("ancestor", "repo")] {
+        let temp = tempfile::tempdir().unwrap();
+        let foreign = temp.path().join(current);
+        let bravo = temp.path().join("repo/apps/bravo");
+        let path = temp.path().join("shared.sqlite");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::create_dir_all(bravo.join("src")).unwrap();
+        fs::write(
+            bravo.join("Cargo.toml"),
+            "[package]\nname='bravo'\nversion='0.1.0'\nedition='2024'\n",
         )
-        .await;
-    assert!(
-        matches!(outcome, Err(DepgraphServiceError::NotFound)),
-        "{outcome:?}"
-    );
-    assert_eq!(before, store_invariant(&path));
+        .unwrap();
+        fs::write(bravo.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(bravo.join("src/lib.rs"), "").unwrap();
+        seed_issue_303_store(&path, &bravo, &"a".repeat(40));
+        seed_issue_300_store(&path, &foreign);
+        let before = store_invariant(&path);
+        let service = DepgraphService::new(operation_service_config(
+            &bravo,
+            &path,
+            [
+                DepgraphCapability::Read,
+                DepgraphCapability::StoreWrite,
+                DepgraphCapability::ProjectExec,
+            ],
+        ));
+        let outcome = service
+            .resolve_build_cancellable(
+                &ResolveBuildRequest::new(true, false, None),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(DepgraphServiceError::NotFound)),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(before, store_invariant(&path), "{name}");
+    }
 }
 
 #[test]
@@ -4069,7 +4137,7 @@ fn prepare_issue_301_repository(root: &Path, store_path: &Path) {
         daemon_status_path(store_path),
         serde_json::to_vec(&json!({
             "schema_version": "daemon-status-v1",
-            "root": root,
+            "root": root.canonicalize().unwrap(),
             "phase": "idle",
             "started_at": "2026-08-06T00:00:00Z",
             "stopped_at": null,

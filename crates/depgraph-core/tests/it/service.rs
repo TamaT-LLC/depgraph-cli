@@ -802,7 +802,7 @@ fn terminal_partial_attempts_are_explicitly_pinned_without_a_completed_snapshot(
     let metadata = request.partial_metadata().expect("partial metadata");
     assert_eq!(metadata.attempt_id(), "partial-attempt");
     assert_eq!(metadata.status(), "partial");
-    assert_eq!(metadata.root(), root.to_string_lossy());
+    assert_eq!(metadata.root(), root.canonicalize()?.to_string_lossy());
     assert_eq!(metadata.error(), Some("worker budget exhausted"));
     let coverage = metadata
         .analysis_coverage()
@@ -826,6 +826,118 @@ fn terminal_partial_attempts_are_explicitly_pinned_without_a_completed_snapshot(
         service.start_snapshot_request("attempt:missing"),
         Err(DepgraphServiceError::NotFound)
     ));
+    Ok(())
+}
+
+/// 旧 Store が記録しえた、`root` を指す OS の別表記。
+#[cfg(target_os = "macos")]
+fn legacy_root_notations(root: &Path) -> Result<Vec<String>> {
+    let canonical = root.canonicalize()?;
+    let legacy = Path::new("/").join(canonical.strip_prefix("/private")?);
+    Ok(vec![legacy.display().to_string()])
+}
+
+#[cfg(windows)]
+fn legacy_root_notations(root: &Path) -> Result<Vec<String>> {
+    use anyhow::Context as _;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let canonical = root.canonicalize()?;
+    let long = canonical
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let mut buffer = [0_u16; 1024];
+    // SAFETY: `long` is NUL-terminated and `buffer` is writable for the passed
+    // number of UTF-16 units.
+    let length = unsafe { GetShortPathNameW(long.as_ptr(), buffer.as_mut_ptr(), 1024) };
+    let length = usize::try_from(length)?;
+    assert!(length < buffer.len(), "{length}");
+    let canonical = canonical.to_str().context("UTF-8")?;
+    // 短縮名を扱わないボリュームでは、呼び出しの失敗か元のパスが返る。
+    let short = match length {
+        0 => canonical.to_owned(),
+        length => String::from_utf16(&buffer[..length])?,
+    };
+    Ok(windows_root_notations(canonical, &short))
+}
+
+/// Windows の正規 root と OS が返した短縮名から、記録されうる表記を重複なく作る。
+fn windows_root_notations(canonical: &str, short: &str) -> Vec<String> {
+    let (long_parent, long_name) = canonical.rsplit_once('\\').expect("parent");
+    let (short_parent, short_name) = short.rsplit_once('\\').expect("parent");
+    let mut notations = BTreeSet::new();
+    for parent in [long_parent, short_parent] {
+        for name in [long_name, short_name] {
+            let root = format!(r"{parent}\{name}");
+            let plain = match root.strip_prefix(r"\\?\UNC\") {
+                Some(share) => format!(r"\\{share}"),
+                None => root.trim_start_matches(r"\\?\").to_owned(),
+            };
+            notations.extend([root, plain]);
+        }
+    }
+    notations.into_iter().collect()
+}
+
+#[test]
+fn windows_root_notations_add_mixed_forms_only_for_real_short_names() {
+    let canonical = r"\\?\C:\Users\runneradmin\legacy repository";
+    let plain = r"C:\Users\runneradmin\legacy repository";
+    // 8.3 短縮名を作らないボリュームでは、verbatim prefix の有無だけが残る。
+    assert_eq!(
+        windows_root_notations(canonical, canonical),
+        [plain, canonical]
+    );
+    let parent_only = windows_root_notations(canonical, r"\\?\C:\Users\RUNNER~1\legacy repository");
+    assert_eq!(parent_only.len(), 4, "{parent_only:?}");
+    let every_part = windows_root_notations(canonical, r"\\?\C:\Users\RUNNER~1\LEGACY~1");
+    assert_eq!(every_part.len(), 8, "{every_part:?}");
+    for expected in [
+        plain,
+        r"C:\Users\RUNNER~1\legacy repository",
+        r"C:\Users\runneradmin\LEGACY~1",
+        r"\\?\C:\Users\RUNNER~1\LEGACY~1",
+    ] {
+        assert!(every_part.iter().any(|root| root == expected), "{expected}");
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn legacy_root_notations_stay_readable_from_their_own_root_only() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path().join("legacy repository");
+    let foreign = temporary.path().join("legacy repository two");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(&foreign)?;
+    let notations = legacy_root_notations(&root)?;
+    assert!(!notations.is_empty());
+    for (index, recorded) in notations.iter().enumerate() {
+        let store_path = temporary.path().join(format!("legacy-{index}.db"));
+        let mut writer = Store::open(&store_path)?;
+        writer.start_scan("legacy", &root, false)?;
+        // いまの Store は正規の表記で記録するため、旧表記は直接書き込む。
+        let updated = rusqlite::Connection::open(&store_path)?
+            .execute("UPDATE scans SET root=?1 WHERE id='legacy'", [recorded])?;
+        assert_eq!(updated, 1);
+        writer.finish_scan("legacy", "failed", None, false)?;
+        drop(writer);
+
+        let request =
+            read_only_service(&root, &store_path)?.start_snapshot_request("attempt:legacy")?;
+        let metadata = request.partial_metadata().expect("attempt metadata");
+        assert_eq!(metadata.root(), recorded);
+        assert!(
+            matches!(
+                read_only_service(&foreign, &store_path)?.start_snapshot_request("attempt:legacy"),
+                Err(DepgraphServiceError::NotFound)
+            ),
+            "{recorded}"
+        );
+    }
     Ok(())
 }
 
@@ -1133,7 +1245,7 @@ fn lifecycle_daemon_status_reads_only_the_bounded_status_file() -> Result<()> {
         .join("never-opened.sqlite.daemon-status.json");
     let status = json!({
         "schema_version": "daemon-status-v1",
-        "root": root,
+        "root": root.canonicalize()?,
         "phase": "idle",
         "started_at": "2026-08-06T00:00:00Z",
         "stopped_at": null,

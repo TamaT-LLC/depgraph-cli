@@ -1234,6 +1234,8 @@ fn prepare_read_fixture(root: &Path, store_path: &Path) -> Result<Store> {
         "import { target } from './target.js';\nexport const source = target;\n",
     )?;
     fs::write(root.join("src/target.ts"), "export const target = 1;\n")?;
+    // 通常の scan と同じく、正規化した root を記録する。
+    let root = &root.canonicalize()?;
 
     let mut store = Store::open(store_path)?;
     let scan_id = "mcp-package-smoke-read-fixture";

@@ -1055,7 +1055,7 @@ mod tests {
         store.start_scan("diagnostic-root", root.path(), false)?;
         let (selected, selected_source) = default_doctor_diagnostic_root(&store)?;
         assert_eq!(selected_source, "latest-attempt");
-        assert_eq!(selected, root.path());
+        assert_eq!(selected, root.path().canonicalize()?);
         Ok(())
     }
 

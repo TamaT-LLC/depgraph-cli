@@ -28,7 +28,7 @@ use crate::{
     BuildGraphDelta, COMPLETED_SNAPSHOT_SEAL_VERSION, CompletedSnapshotRecord, CoverageRecord,
     DiagnosticRecord, EdgeRecord, EvidenceRecord, FileCoverageRecord, GraphSnapshot,
     LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION, LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2, NodeRecord,
-    ProfileMatrixRecord, ProfileRecord, ScanRecord, SiteRecord, Store,
+    ProfileMatrixRecord, ProfileRecord, ScanRecord, SiteRecord,
     build::union_coverage,
     incremental, load_adapter_logs, load_diagnostics, load_edges, load_evidence,
     load_file_coverage, load_nodes, load_profiles, load_sites, merge_build_delta,
@@ -40,6 +40,7 @@ use crate::{
         load_staging_coverage, visit_adapter_logs, visit_edges, visit_evidence,
         visit_file_coverage, visit_nodes, visit_sites,
     },
+    root_notation::RootNotations,
     runtime, table_exists, table_has_column,
 };
 
@@ -2550,13 +2551,18 @@ fn preserve_displaced_current(connection: &Connection, previous: &str, next: &st
         return Ok(());
     }
     // 旧 Store の別表記から正規の表記に変わっただけなら、退避する相手はいない。
-    let new_roots = Store::repository_roots(Path::new(&new_root))?;
-    let same_repository = new_roots.contains(&old_root);
+    let new_notations = RootNotations::of(Path::new(&new_root))?;
+    let same_repository = new_notations.matches(&old_root);
     if has_displaced {
+        let mut retired = connection
+            .prepare("SELECT root FROM displaced_repository_currents")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        retired.retain(|root| *root == old_root || new_notations.matches(root));
         connection.execute(
             "DELETE FROM displaced_repository_currents
-              WHERE root=?1 OR root IN (SELECT value FROM json_each(?2))",
-            params![old_root, serde_json::to_string(&new_roots)?],
+              WHERE root IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(&retired)?],
         )?;
     }
     if same_repository {
