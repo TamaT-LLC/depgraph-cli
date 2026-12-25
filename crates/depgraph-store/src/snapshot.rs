@@ -12,7 +12,10 @@
 //! sibling modules (`runtime`, `cache`, `incremental`, `schema`) call across
 //! the module boundary are `pub(crate)`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::stable_id_from_value;
@@ -25,7 +28,7 @@ use crate::{
     BuildGraphDelta, COMPLETED_SNAPSHOT_SEAL_VERSION, CompletedSnapshotRecord, CoverageRecord,
     DiagnosticRecord, EdgeRecord, EvidenceRecord, FileCoverageRecord, GraphSnapshot,
     LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION, LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2, NodeRecord,
-    ProfileMatrixRecord, ProfileRecord, ScanRecord, SiteRecord,
+    ProfileMatrixRecord, ProfileRecord, ScanRecord, SiteRecord, Store,
     build::union_coverage,
     incremental, load_adapter_logs, load_diagnostics, load_edges, load_evidence,
     load_file_coverage, load_nodes, load_profiles, load_sites, merge_build_delta,
@@ -2518,16 +2521,17 @@ pub(crate) fn promote_completed_snapshot(connection: &Connection, snapshot_id: &
 
 // 親はグラフの作成元であり、昇格履歴ではない。別の root に切り替わる
 // ときだけ、それまでの current と成功した試行を同じトランザクションで退避する。
-// 同一 root のキャッシュヒットでは、古い ID に戻っても他の root は変わらない。
+// 昇格した root の退避行は、root が変わらない昇格でも別表記も含めて消し、
+// 古い current を GC の保護対象に残さない。
 fn preserve_displaced_current(connection: &Connection, previous: &str, next: &str) -> Result<()> {
-    let displaced = connection
+    let promotion = connection
         .query_row(
             "SELECT old.root, new.root, COALESCE(success.id, old.id)
            FROM completed_snapshots a JOIN scans old ON old.id=a.scan_id
            JOIN completed_snapshots b ON b.id=?2 JOIN scans new ON new.id=b.scan_id
            LEFT JOIN current_successful p ON p.singleton=1
            LEFT JOIN scans success ON success.id=p.scan_id AND success.root=old.root
-          WHERE a.id=?1 AND old.root<>new.root",
+          WHERE a.id=?1",
             params![previous, next],
             |row| {
                 Ok((
@@ -2538,9 +2542,26 @@ fn preserve_displaced_current(connection: &Connection, previous: &str, next: &st
             },
         )
         .optional()?;
-    let Some((old_root, new_root, scan_id)) = displaced else {
+    let Some((old_root, new_root, scan_id)) = promotion else {
         return Ok(());
     };
+    let has_displaced = table_exists(connection, "displaced_repository_currents")?;
+    if old_root == new_root && !has_displaced {
+        return Ok(());
+    }
+    // 旧 Store の別表記から正規の表記に変わっただけなら、退避する相手はいない。
+    let new_roots = Store::repository_roots(Path::new(&new_root))?;
+    let same_repository = new_roots.contains(&old_root);
+    if has_displaced {
+        connection.execute(
+            "DELETE FROM displaced_repository_currents
+              WHERE root=?1 OR root IN (SELECT value FROM json_each(?2))",
+            params![old_root, serde_json::to_string(&new_roots)?],
+        )?;
+    }
+    if same_repository {
+        return Ok(());
+    }
     // 専用 Store と既存の読み取り専用 Store にはこの補助表を要求しない。
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS displaced_repository_currents (
@@ -2549,13 +2570,10 @@ fn preserve_displaced_current(connection: &Connection, previous: &str, next: &st
             scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE
          );",
     )?;
+    // 更新ではなく挿入し直し、rowid を退避した順に保つ。
     connection.execute(
-        "DELETE FROM displaced_repository_currents WHERE root=?1",
-        [new_root],
-    )?;
-    connection.execute(
-        "INSERT INTO displaced_repository_currents(root, snapshot_id, scan_id) VALUES (?1, ?2, ?3)
-         ON CONFLICT(root) DO UPDATE SET snapshot_id=excluded.snapshot_id, scan_id=excluded.scan_id",
+        "INSERT INTO displaced_repository_currents(root, snapshot_id, scan_id)
+         VALUES (?1, ?2, ?3)",
         params![old_root, previous, scan_id],
     )?;
     Ok(())
