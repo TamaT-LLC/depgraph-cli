@@ -561,40 +561,29 @@ fn cloudflare_workers_falls_back_to_the_runtime_only_when_an_alias_names_no_file
 #[test]
 fn aliases_come_from_the_referenced_project_that_contains_the_source() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let write_all = |files: &[(&str, &str)]| {
-        files
-            .iter()
-            .try_for_each(|(path, content)| write(temp.path(), path, content))
-    };
-    write_all(&[
-        (
-            "package.json",
-            r#"{"name":"workspace","workspaces":["apps/*","packages/*"]}"#,
-        ),
-        ("apps/web/package.json", r#"{"name":"web"}"#),
-        ("packages/one/package.json", r#"{"name":"one"}"#),
-        ("packages/one/value.ts", "export const value = 1;"),
-        ("packages/two/package.json", r#"{"name":"two"}"#),
-        ("packages/two/value.ts", "export const value = 2;"),
-        (
-            "apps/web/tsconfig.json",
-            r#"{"files":[],"references":[{"path":"./configs/app.json"},{"path":"./tests"},{"path":"./missing.json"}]}"#,
-        ),
-        (
-            "apps/web/configs/app.json",
-            r#"{"extends":"./shared.json","include":["../src"]}"#,
-        ),
-        (
-            "apps/web/configs/shared.json",
-            r#"{"compilerOptions":{"paths":{"@/*":["../../../packages/one/*"]}}}"#,
-        ),
-        (
-            "apps/web/tests/tsconfig.json",
-            r#"{"compilerOptions":{"paths":{"@/*":["../../../packages/two/*"]}},"include":["../src/both.ts"]}"#,
-        ),
-        ("apps/web/src/main.ts", "import { value } from '@/value';"),
-        ("apps/web/other.ts", ""),
-    ])?;
+    write_web_workspace(
+        temp.path(),
+        &[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./configs/app.json"},{"path":"./tests"},{"path":"./missing.json"}]}"#,
+            ),
+            (
+                "apps/web/configs/app.json",
+                r#"{"extends":"./shared.json","include":["../src"]}"#,
+            ),
+            (
+                "apps/web/configs/shared.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../../packages/one/*"]}}}"#,
+            ),
+            (
+                "apps/web/tests/tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../../packages/two/*"]}},"include":["../src/both.ts"]}"#,
+            ),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+            ("apps/web/other.ts", ""),
+        ],
+    )?;
     let target_of = |plan: &AnalysisPlan, path: &str| {
         let references = &executable(plan, "apps/web").dependency_references;
         let reference = references
@@ -619,10 +608,13 @@ fn aliases_come_from_the_referenced_project_that_contains_the_source() -> Result
     }
 
     // The projects disagree about this file, and none contains the other one.
-    write_all(&[
-        ("apps/web/src/both.ts", "import { value } from '@/value';"),
-        ("apps/web/other.ts", "import { value } from '@/value';"),
-    ])?;
+    write_web_workspace(
+        temp.path(),
+        &[
+            ("apps/web/src/both.ts", "import { value } from '@/value';"),
+            ("apps/web/other.ts", "import { value } from '@/value';"),
+        ],
+    )?;
     let ambiguous = plan(temp.path())?;
     for path in ["apps/web/src/both.ts", "apps/web/other.ts"] {
         assert_eq!(
@@ -636,8 +628,7 @@ fn aliases_come_from_the_referenced_project_that_contains_the_source() -> Result
 
 /// A workspace whose `apps/web` holds the given files, and where `@/value`
 /// can name a file of `packages/one` or `packages/two`.
-fn plan_with_web_configs(files: &[(&str, &str)]) -> Result<AnalysisPlan> {
-    let temp = tempfile::tempdir()?;
+fn write_web_workspace(root: &Path, files: &[(&str, &str)]) -> Result<()> {
     for (path, content) in [
         (
             "package.json",
@@ -652,8 +643,14 @@ fn plan_with_web_configs(files: &[(&str, &str)]) -> Result<AnalysisPlan> {
     .iter()
     .chain(files)
     {
-        write(temp.path(), path, content)?;
+        write(root, path, content)?;
     }
+    Ok(())
+}
+
+fn plan_with_web_configs(files: &[(&str, &str)]) -> Result<AnalysisPlan> {
+    let temp = tempfile::tempdir()?;
+    write_web_workspace(temp.path(), files)?;
     plan(temp.path())
 }
 
@@ -743,42 +740,20 @@ fn a_project_without_the_alias_uses_the_package_name() -> Result<()> {
 #[test]
 fn a_symlinked_config_is_skipped_when_another_names_it() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let aliases = |package: &str| {
-        format!(
-            r#""include":["src"],"compilerOptions":{{"paths":{{"@/*":["../../packages/{package}/*"]}}}}"#
-        )
-    };
-    for (path, content) in [
-        (
-            "package.json",
-            r#"{"name":"workspace","workspaces":["apps/*","packages/*"]}"#.to_owned(),
-        ),
-        ("apps/web/package.json", r#"{"name":"web"}"#.to_owned()),
-        (
-            "apps/web/src/main.ts",
-            "import { value } from '@/value';".to_owned(),
-        ),
-        (
-            "apps/web/tsconfig.json",
-            format!(
-                r#"{{"extends":"./tsconfig.base.json","references":[{{"path":"./tsconfig.app.json"}}],{}}}"#,
-                aliases("one")
+    write_web_workspace(
+        temp.path(),
+        &[
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+            (
+                "apps/web/tsconfig.json",
+                r#"{"extends":"./tsconfig.base.json","references":[{"path":"./tsconfig.app.json"}],"include":["src"],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
             ),
-        ),
-        ("shared/app.json", format!("{{{}}}", aliases("two"))),
-        ("packages/one/package.json", r#"{"name":"one"}"#.to_owned()),
-        (
-            "packages/one/value.ts",
-            "export const value = 1;".to_owned(),
-        ),
-        ("packages/two/package.json", r#"{"name":"two"}"#.to_owned()),
-        (
-            "packages/two/value.ts",
-            "export const value = 2;".to_owned(),
-        ),
-    ] {
-        write(temp.path(), path, &content)?;
-    }
+            (
+                "shared/app.json",
+                r#"{"include":["src"],"compilerOptions":{"paths":{"@/*":["../../packages/two/*"]}}}"#,
+            ),
+        ],
+    )?;
     for name in ["tsconfig.app.json", "tsconfig.base.json"] {
         std::os::unix::fs::symlink(
             "../../shared/app.json",

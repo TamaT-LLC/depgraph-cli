@@ -9,6 +9,7 @@ import { sourceSpan } from "./source-positions";
 import { projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
+  aggregateConditions,
   canonicalizeCondition,
   compareUtf8,
   WEB_CONDITION,
@@ -3338,9 +3339,7 @@ export class ModuleResolver {
       nestedResolutions.push(nested);
       if (nested.targets.length === 0) nestedFailed = true;
       let compatibleTargets = 0;
-      for (let index = 0; index < nested.targets.length; index += 1) {
-        const target = nested.targets[index]!;
-        const nestedCondition = nested.targetConditions?.[index] ?? nested.condition ?? WEB_CONDITION;
+      for (const { target, condition: nestedCondition } of conditionedTargetsOf(nested)) {
         const condition = combineConditions(declarationCondition, nestedCondition);
         if (!conditionIsSatisfiable(condition)) continue;
         compatibleTargets += 1;
@@ -3502,7 +3501,7 @@ export class ModuleResolver {
       return builtinResolution(specifier);
     }
     if (aliases !== null) {
-      if (!isOverriddenInPart(aliases)) return resolutionOfAlias(aliases);
+      if (aliases.coversEveryProject) return resolutionOfAlias(aliases);
       const { resolution, isLocated } = await resolveWithoutAliases();
       const partial = withOrdinaryTargets(aliases, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier)));
       // As above, for the projects whose alias finds no file.
@@ -3648,11 +3647,6 @@ function resolutionOfAlias({ files, uncertainty }: ProjectAliasLookup): Resoluti
   };
 }
 
-/** Whether the alias finds a file in some of the projects only. */
-function isOverriddenInPart({ files, coversEveryProject }: ProjectAliasLookup): boolean {
-  return files.length > 0 && !coversEveryProject;
-}
-
 /** The outcome of an import where no path alias applies. */
 interface OrdinaryResolution {
   resolution: Resolution;
@@ -3685,13 +3679,13 @@ function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolut
   const byTarget = Map.groupBy([ofAlias, resolution].flatMap(conditionedTargetsOf), ({ target }) => resolvedTargetKey(target));
   if (byTarget.size === 1 && isExactInEveryProject(aliases, resolution)) return resolution;
   const entries = [...byTarget].sort(([left], [right]) => compareUtf8(left, right)).map(([, group]) => group);
-  const targetConditions = entries.map((group) => canonicalizeCondition({ op: "any", conditions: group.map(({ condition }) => condition) }));
+  const targetConditions = entries.map((group) => aggregateConditions(group.map(({ condition }) => condition)));
   return {
     ...ofAlias,
     targets: entries.map(([entry]) => entry!.target),
     mayHaveOtherTargets: entries.length === 1 || [ofAlias, resolution].some((outcome) => outcome.mayHaveOtherTargets),
     targetConditions,
-    condition: canonicalizeCondition({ op: "any", conditions: targetConditions }),
+    condition: aggregateConditions(targetConditions),
   };
 }
 

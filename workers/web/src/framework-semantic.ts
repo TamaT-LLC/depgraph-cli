@@ -1,4 +1,4 @@
-import { canonicalJson, stableId } from "./ids";
+import { canonicalJson, compareById, stableId } from "./ids";
 import { appendGroupedItem, mergeConsistentRecord, objectValue, stringValue } from "./semantic-validation-utils";
 import {
   canonicalizeCondition,
@@ -396,7 +396,7 @@ export function frameworkSemanticResult(
   diagnostics: readonly FrameworkDiagnostic[],
 ): { delta: FrameworkSemanticDelta; diagnostics: FrameworkDiagnostic[] } {
   const sorted = <Item extends { id: string }>(items: ReadonlyMap<string, Item>): Item[] => (
-    [...items.values()].sort((left, right) => compareUtf8(left.id, right.id))
+    [...items.values()].sort(compareById)
   );
   const orderOf = ({ path, code, message }: FrameworkDiagnostic): string => `${path ?? ""}\0${code}\0${message}`;
   return {
