@@ -165,6 +165,7 @@ depgraph scan . --json | jq '.policy.unevaluated_references // []'
 
 - 対象は、`target` が `file` の `layer_boundary` と `forbidden_dependency` です。`deny` から展開したルールも含みます。
 - `target` が、参照先のパッケージにあるファイル、`missing_paths` のパス、見つかっても辺を作れなかったファイルのどれかを選ぶルールだけを出力します。
+  `missing_paths` のパスが別のパッケージの中にあるときは、そのパッケージのファイルを選ぶルールも出力します。
   ほかのパッケージだけを禁止するルールには出しません。
   参照元と同じパッケージを指す `#` import でも、パッケージのファイルを選ぶルールをすべて出力します。
 - `source`、`profiles`、`condition` は通常の辺と同じように適用します。

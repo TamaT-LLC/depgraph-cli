@@ -1273,9 +1273,11 @@ class GraphBuilder {
   }
 
   /**
-   * Names the packages in the evidence and adds their nodes to the graph, which
-   * has no edge to a missing file. Core reports the architecture rules that it
-   * could not evaluate for the reference.
+   * Records in the evidence where the reference leads without an edge: the
+   * packages, whose nodes this adds to the graph, the paths that no file has,
+   * and the files that were found, whose packages core finds. Core then reports
+   * the architecture rules that it could not evaluate for the reference. Paths
+   * beyond the limit are left out, and `complete` is then false.
    */
   withUnlocatedTargets(evidence: Evidence, { unlocated }: Resolution): Evidence {
     if (unlocated === undefined || leadsNowhere(unlocated)) return evidence;

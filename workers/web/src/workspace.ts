@@ -192,6 +192,11 @@ function semverSatisfiesAlternative(version: Semver, range: string): boolean | n
   return null;
 }
 
+/** The path in a `file:`, `link:`, or `portal:` dependency, which needs no package name. */
+export function declaredLocalPath(declared: string): string | undefined {
+  return declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
+}
+
 function explicitLocalPackages(
   owner: PackageRecord,
   declared: string,
@@ -199,7 +204,7 @@ function explicitLocalPackages(
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
   if (declared.startsWith("workspace:")) return namedLocal;
-  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
+  const reference = declaredLocalPath(declared);
   if (reference === undefined) return null;
   let decoded = reference;
   try {
@@ -1362,7 +1367,8 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
 }
 
 /**
- * Nothing can import a package whose manifest has no name. The manifest may only
+ * No import can name a package whose manifest has no name, unless a dependency
+ * declares its path under another name. The manifest may only
  * configure a directory of the package around it, as `{"type":"module"}` does,
  * so core counts its files for both.
  */

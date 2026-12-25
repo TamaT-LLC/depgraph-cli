@@ -8154,6 +8154,29 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_path_in_another_package_is_checked_with_its_owner() -> Result<()> {
+        let mut graph = unlocated_package_fixture();
+        let mut other = package_node(
+            "package:other",
+            "npm:workspace:@demo/other@1.0.0#packages/other",
+        );
+        other.properties["workspace_path"] = json!("packages/other");
+        graph.nodes.push(other);
+        let config = config(rule_targeting(selector("packages/other/src/**")));
+        let result = evaluate_policy("snapshot", &graph, &config)?;
+        assert!(result.unevaluated_references.is_empty());
+
+        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
+            json!(["packages/other/dist/index.js"]);
+        let result = evaluate_policy("snapshot", &graph, &config)?;
+        assert_eq!(result.unevaluated_references.len(), 1);
+        let reference = &result.unevaluated_references[0];
+        assert_eq!(reference.target_package.id, "package:lib");
+        assert_eq!(reference.missing_paths, ["packages/other/dist/index.js"]);
+        Ok(())
+    }
+
+    #[test]
     fn a_file_found_for_a_failed_branch_is_checked_with_its_owner() -> Result<()> {
         let mut graph = unlocated_package_fixture();
         let mut other = package_node(

@@ -2101,7 +2101,7 @@ test("references to a workspace package without a located file name the package 
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", linked: "link:../linked" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
@@ -2151,6 +2151,7 @@ test("references to a workspace package without a located file name the package 
       'import type { OwnCard } from "#card";',
       'import type { Theme } from "@demo/legacy/theme";',
       'import "config";',
+      'import "linked";',
       'import "@demo/undeclared";',
       'import "@demo/ranged/button";',
       'import "@demo/ranged/dist/worker.js?worker";',
@@ -2222,6 +2223,7 @@ test("references to a workspace package without a located file name the package 
     "packages/outside/package.json": JSON.stringify({ name: "@demo/outside", version: "1.0.0", main: "../../output/built.js" }),
     "packages/unbuilt-outside/package.json": JSON.stringify({ name: "@demo/unbuilt-outside", version: "1.0.0", main: "../../output/gone.js" }),
     "output/built.js": "export const value = 1;\n",
+    "packages/linked/package.json": JSON.stringify({ main: "./dist/index.js" }),
     "packages/root/package.json": JSON.stringify({ name: "@demo/root", version: "1.0.0", main: "." }),
     "packages/source/package.json": JSON.stringify({ name: "@demo/source", version: "1.0.0", exports: "./index.ts" }),
     "packages/source/index.ts": "export const value = 1;\n",
@@ -2249,9 +2251,6 @@ test("references to a workspace package without a located file name the package 
     missing_paths: missingPaths.flatMap(lookedFor).sort(),
   });
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
-  const byId = (...packages: Array<ReturnType<typeof target>>) => (
-    packages.sort((left, right) => left.package_id < right.package_id ? -1 : 1)
-  );
   // Each of these searches meets a limit, a `#` target that it does not follow,
   // or a path alias without a file.
   const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "#a0", "#a39", "#c0", "#deep"]);
@@ -2299,12 +2298,14 @@ test("references to a workspace package without a located file name the package 
     "@demo/legacy/component": [target("@demo/legacy")],
     "@demo/legacy/unbuilt-component": [target("@demo/legacy", "packages/legacy/dist/Card.astro")],
     "@demo/legacy/theme": [target("@demo/legacy", "packages/legacy/src/theme.css.js", "packages/legacy/src/theme.css/index.js")],
-    // A manifest without a name matches by its directory, but nothing imports it.
+    // A manifest without a name matches by its directory name, which no import
+    // means. A dependency that declares the path does select it.
     config: undefined,
+    linked: [target("linked", "packages/linked/dist/index.js", "packages/linked/index.*", "packages/linked/index/index.*")],
     "#card": [target("app", "packages/app/dist/card.json")],
     "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
-    // A path alias without a file falls back to the package of the same name.
     "alias-only": undefined,
+    // A path alias without a file falls back to the package of the same name.
     "@demo/undeclared": [target("@demo/undeclared", "packages/undeclared/dist/index.js")],
     // A nested manifest names the file of a directory import.
     "@demo/ranged/button": [target(
@@ -2338,7 +2339,6 @@ test("references to a workspace package without a located file name the package 
     "#published-again": undefined,
     "#c0": [],
     "#a39": [lib],
-    // Several packages are listed in the order of their IDs.
     "@demo/lib/nested": [target("@demo/lib", "packages/lib/nested/dist/index.js")],
     "@demo/lib/nested-source": [target("@demo/lib", "packages/lib/dist/server.js")],
     // A main entry outside its package gets no edge, built or not.
@@ -2369,7 +2369,7 @@ test("references to a workspace package without a located file name the package 
   assert.equal(statusOf("@demo/ranged"), "candidates");
   assert.equal(statusOf("#published-again"), "unresolved");
   const unnamed = events.flatMap(({ node }) => node?.properties?.unnamed_manifest === true ? [node.properties.workspace_path] : []);
-  assert.deepEqual(unnamed.sort(), ["packages/app/config", "packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
+  assert.deepEqual(unnamed.sort(), ["packages/app/config", "packages/linked", "packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
 });
 
 test("external package exports reject private and missing subpaths", async (context) => {

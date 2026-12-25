@@ -1341,9 +1341,10 @@ pub const MAX_UNEVALUATED_POLICY_REFERENCES: usize = 1_000;
 /// it, for a boundary rule that may be incomplete for this reference. The
 /// package is the one that the reference names, or the owner of a file that was
 /// found but gets no edge. The target of the rule selects a file of the package,
-/// such a found file, or one of the `missing_paths`, which can lie outside the
-/// package. It is not a violation: it never changes the
-/// summary, the exit code, or a gate.
+/// such a found file, one of the `missing_paths`, which can lie outside the
+/// package, or a file of the package that one of them lies in.
+///
+/// It is not a violation: it never changes the summary, the exit code, or a gate.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyUnevaluatedReference {

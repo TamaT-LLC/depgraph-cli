@@ -19,6 +19,7 @@ import {
 } from "./types";
 import {
   selectPackageInstallCandidates,
+  declaredLocalPath,
   hasPackageName,
   owningPackage,
   type LockInstance,
@@ -1968,15 +1969,15 @@ async function probePackageAtNodeModules(
 }
 
 function memoizeTarget<T>(
-  targetCache: Map<string, Promise<T>>,
+  targetCache: Map<string, T>,
   target: string,
-  compute: () => Promise<T>,
-): Promise<T> {
+  compute: () => T,
+): T {
   const existing = targetCache.get(target);
   if (existing !== undefined) return existing;
-  const pending = compute();
-  targetCache.set(target, pending);
-  return pending;
+  const computed = compute();
+  targetCache.set(target, computed);
+  return computed;
 }
 
 function missingExternalTargetReason(exportsDefined: boolean): string {
@@ -2519,11 +2520,9 @@ export class ModuleResolver {
   }> {
     const subpath = subpathOf(specifier, record.name);
     const lookups = new Map<string, PackageFileLookup>();
-    const findFiles = (target: string): string[] => {
-      const lookup = lookups.get(target) ?? this.#packageFiles(record, target, typeOnly);
-      lookups.set(target, lookup);
-      return lookup.files;
-    };
+    const findFiles = (target: string): string[] => (
+      memoizeTarget(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
+    );
     const selection = await packageEntrySelection(
       record.manifest,
       subpath,
@@ -2626,6 +2625,7 @@ export class ModuleResolver {
     workspaceMatches: PackageRecord[],
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    matchedByPath = false,
   ): Promise<Resolution> {
     const resolved = await Promise.all(workspaceMatches.map((record) => (
       this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind)
@@ -2633,8 +2633,9 @@ export class ModuleResolver {
     const targets = resolved.flatMap((entry) => entry.targets);
     const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => {
       const record = workspaceMatches[index]!;
-      // A package without a name matches by its directory, which no specifier means.
-      if (entry.targets.length > 0 || !hasPackageName(record)) return [];
+      // A package without a name otherwise matches by its directory name, which no specifier means.
+      const importable = matchedByPath || hasPackageName(record);
+      if (entry.targets.length > 0 || !importable) return [];
       return [this.#unlocatedTargetsIn(record, entry.candidates, entry.searchComplete)];
     }));
     if (targets.length === 0) {
@@ -3259,8 +3260,8 @@ export class ModuleResolver {
       || "package_target_not_found"
     );
     // The paths of an alias without a file are not recorded.
-    const afterAlias = ({ unlocated }: Resolution): Pick<Resolution, "unlocated"> => (
-      aliasMissed && unlocated !== undefined ? { unlocated: { ...unlocated, complete: false } } : {}
+    const afterAlias = (unlocated: UnlocatedTargets): UnlocatedTargets => (
+      aliasMissed ? { ...unlocated, complete: false } : unlocated
     );
     if (specifier.startsWith("#")) {
       return await this.#resolvePackageImport(
@@ -3278,14 +3279,15 @@ export class ModuleResolver {
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
       const self = await this.#resolveWorkspacePackages(specifier, [owner], useTypesCondition, moduleKind);
-      return self.targets.length > 0 ? self : { ...self, ...afterAlias(self), reason: unresolvedReason(self.reason) };
+      return self.targets.length > 0 ? self : { ...self, unlocated: afterAlias(self.unlocated ?? UNKNOWN_TARGETS), reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
+    const declared = owner.dependencies.get(packageName)?.range ?? null;
     const selection = selectPackageInstallCandidates(
       this.#workspace,
       owner,
       packageName,
-      owner.dependencies.get(packageName)?.range ?? null,
+      declared,
       owner.name === packageName
         ? new Set((scopedPackages === undefined
           ? this.#workspace.packageByName.get(packageName) ?? []
@@ -3297,7 +3299,13 @@ export class ModuleResolver {
     }
     const resolutions: Resolution[] = [];
     if (selection.workspacePackages.length > 0) {
-      resolutions.push(await this.#resolveWorkspacePackages(specifier, selection.workspacePackages, useTypesCondition, moduleKind));
+      resolutions.push(await this.#resolveWorkspacePackages(
+        specifier,
+        selection.workspacePackages,
+        useTypesCondition,
+        moduleKind,
+        declaredLocalPath(declared ?? "") !== undefined,
+      ));
     }
     if (selection.externalInstances.length > 0) {
       resolutions.push(await this.#resolveExternalPackage(
@@ -3314,10 +3322,9 @@ export class ModuleResolver {
       const resolution = resolutions[0]!;
       if (resolution.targets.length === 0) {
         return {
-          // A published package that cannot be resolved leads nowhere in the workspace.
-          unlocated: NO_UNLOCATED_TARGETS,
           ...resolution,
-          ...afterAlias(resolution),
+          // A published package that cannot be resolved leads nowhere in the workspace.
+          unlocated: resolution.unlocated === undefined ? NO_UNLOCATED_TARGETS : afterAlias(resolution.unlocated),
           reason: unresolvedReason(resolution.reason, selection.reason),
         };
       }
@@ -3340,7 +3347,7 @@ export class ModuleResolver {
 
     const targets = resolutions.flatMap((resolution) => resolution.targets);
     const unlocated = mergeUnlocatedTargets(resolutions.flatMap((resolution) => (
-      afterAlias(resolution).unlocated ?? resolution.unlocated ?? []
+      resolution.unlocated === undefined ? [] : [afterAlias(resolution.unlocated)]
     )));
     const reasons = [...new Set([
       selection.reason,

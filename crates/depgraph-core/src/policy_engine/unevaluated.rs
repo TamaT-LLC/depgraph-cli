@@ -100,6 +100,12 @@ impl<'a> WorkspaceLayout<'a> {
         None
     }
 
+    /// The packages that a file belongs to once one of the paths exists.
+    fn owners_of(&self, paths: &[&str]) -> BTreeSet<&'a str> {
+        let owners = paths.iter().filter_map(|path| self.owner_of(path));
+        owners.map(|owner| owner.id.as_str()).collect()
+    }
+
     /// Like the Web worker, gives a file outside every package to the first one.
     fn owner_of(&self, path: &str) -> Option<&'a NodeRecord> {
         let first = || self.packages.values().next().copied();
@@ -121,6 +127,8 @@ impl<'a> WorkspaceLayout<'a> {
 struct ReachedPackage<'a> {
     node: &'a NodeRecord,
     missing_paths: Vec<&'a str>,
+    /// IDs. The manifest of `node` can name a path in another package.
+    owners_of_missing_paths: BTreeSet<&'a str>,
     files_without_edge: Vec<&'a str>,
 }
 
@@ -153,6 +161,7 @@ impl<'a> UnlocatedReference<'a> {
             .map(|package| {
                 Some(ReachedPackage {
                     node: node(package.package_id)?,
+                    owners_of_missing_paths: layout.owners_of(&package.missing_paths),
                     missing_paths: package.missing_paths,
                     files_without_edge: Vec::new(),
                 })
@@ -168,6 +177,7 @@ impl<'a> UnlocatedReference<'a> {
                 None => packages.push(ReachedPackage {
                     node: owner,
                     missing_paths: Vec::new(),
+                    owners_of_missing_paths: BTreeSet::new(),
                     files_without_edge: vec![path],
                 }),
             }
@@ -207,6 +217,7 @@ impl UnevaluatedCandidate<'_> {
             evidence,
             ..
         } = self.reference;
+        let missing_paths = self.package.missing_paths.iter();
         Ok(PolicyUnevaluatedReference {
             rule_id: self.rule.id.clone(),
             site_id: site.id.clone(),
@@ -215,7 +226,7 @@ impl UnevaluatedCandidate<'_> {
             specifier: site.specifier.clone().unwrap_or_default(),
             reason: site.reason.clone().unwrap_or_default(),
             target_package: policy_entity(self.package.node, PolicySelectorKind::Package),
-            missing_paths: owned_paths(&self.package.missing_paths),
+            missing_paths: missing_paths.map(|&path| path.to_owned()).collect(),
             profile_id: site.profile_id.clone(),
             evidence: vec![policy_evidence_span(evidence, evidence_kind(evidence)?)?],
         })
@@ -322,10 +333,6 @@ pub(super) fn list_unevaluated_references_bounded(
         unevaluated.push(reference);
     }
     Ok((unevaluated, incomplete))
-}
-
-fn owned_paths(paths: &[&str]) -> Vec<String> {
-    paths.iter().map(|&path| path.to_owned()).collect()
 }
 
 fn text_bytes(reference: &PolicyUnevaluatedReference) -> usize {
@@ -457,6 +464,7 @@ fn add_candidates_bounded<'a>(
         let mut packages = Vec::new();
         for package in &reference.packages {
             if packages_with_target_files.contains(package.node.id.as_str())
+                || !packages_with_target_files.is_disjoint(&package.owners_of_missing_paths)
                 || path_matcher.matches_any_bounded(&package.missing_paths, work, is_cancelled)?
                 || path_matcher.matches_any_bounded(
                     &package.files_without_edge,
