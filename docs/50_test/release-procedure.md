@@ -30,8 +30,8 @@ workflow、Cargoのmanifestとlockfile、toolchain、xtask、scriptsなどの共
 4. `N`には先頭ゼロのない正整数を使う。
 5. PRのCIをgreenにし、Greptileの未解決指摘をゼロにしてから`main`へマージする。
 
-バージョン更新時は、`xtask/src/main.rs`の`TARGET_NATIVE_SMOKE_EXPECTATIONS`も4 targetのnative package検証結果から更新する。
-queryとprofileのdigestには製品・adapterのバージョンとnative targetが含まれる。
+製品のバージョンか、Rustの意味解析の基準の版を更新したときは、`xtask/src/main.rs`の`TARGET_NATIVE_SMOKE_EXPECTATIONS`も4 targetのnative package検証結果から更新する。
+queryとprofileのdigestには製品・adapterのバージョンとnative targetが、profileの出力にはRustの基準の版も含まれる。
 意味的な検証とcheckout間の決定性検証を通過した実測値だけを採用し、出典のrun・job・source SHAを記録する。
 全targetの更新後に`TARGET_NATIVE_SMOKE_EXPECTATION_VERSION`を更新する。通常のmetadata検証はこのversionと製品versionの不一致を拒否する。
 固定値の収集で失敗したrunは公開承認の証跡に流用せず、更新後のexact sourceでFull CIを再実行する。
