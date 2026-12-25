@@ -70,8 +70,8 @@ use depgraph_operation::{
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, Service, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CancelTaskParams, ClientRequest, CreateTaskResult,
-        DetailedTask, ErrorCode, GetTaskParams, GetTaskResult, Implementation,
+        CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, ClientRequest,
+        CreateTaskResult, DetailedTask, ErrorCode, GetTaskParams, GetTaskResult, Implementation,
         InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
         ProtocolVersion, ServerCapabilities, ServerInfo, Task, TaskPayload, TaskStatus, Tool,
         ToolsCapability, UpdateTaskParams,
@@ -1523,7 +1523,11 @@ impl ServerHandler for DepgraphMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(self.tools.to_vec())))
+        // MCP 2026-07-28 requires both cache hints on this result; earlier
+        // revisions ignore them. A zero TTL makes no freshness promise.
+        std::future::ready(Ok(ListToolsResult::with_all_items(self.tools.to_vec())
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private)))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

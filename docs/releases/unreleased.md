@@ -2,6 +2,11 @@
 
 v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) に収録しています。
 
+## 公式 SDK を使う MCP クライアントで全ツールを読めるようにする
+
+- `depgraph-mcp` のすべてのツールの `outputSchema` は、ルートに `type: "object"` を持ちます。MCP 2025-06-18 と 2025-11-25 ではこれが必須で、公式の TypeScript SDK で検査するクライアントは、`tools/list` の全体を拒否していました。成功もエラーも object なので、受け入れる値は変わりません。
+- MCP 2026-07-28 の `tools/list` が必須とする `ttlMs` と `cacheScope` を、`0` と `private` で返します。
+
 ## CLI で影響範囲とスキャン対象を絞り込む
 
 - `impact`、`deleted-impact`、`affected-tests` は、`--paths-from` でパス一覧を読み、`--edge-kind` と `--exclude-edge-kind` でたどる辺を選べます。`deleted-impact` は削除前の依存元を、`affected-tests` は影響を受けるテストと実行方法の候補を表示します。

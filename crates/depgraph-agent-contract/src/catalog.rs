@@ -239,7 +239,7 @@ impl ToolCatalog {
                     name: spec.name,
                     description: spec.description,
                     input_schema: standardized(input_schema(spec)),
-                    output_schema: standardized(output_schema(spec)),
+                    output_schema: standardized(with_object_root(output_schema(spec))),
                     cli_actions: spec.cli_actions,
                     required_capabilities: spec.required_capabilities,
                     authorization: spec.authorization,
@@ -1099,6 +1099,15 @@ fn add_error_output_branch(schema: &mut Value) {
             .expect("multi-shape operation output uses oneOf")
             .push(error_reference);
     }
+}
+
+/// MCP revisions before 2026-07-28 require `type: "object"` at the root of an
+/// `outputSchema`, and strict clients reject the whole `tools/list` result when
+/// one tool lacks it. Every output branch is an object, so stating the type
+/// beside the union does not change what the schema accepts.
+fn with_object_root(mut schema: Map<String, Value>) -> Map<String, Value> {
+    schema.insert("type".to_owned(), json!("object"));
+    schema
 }
 
 fn exact_success_output_schema<T: JsonSchema>(tool_name: &str) -> Map<String, Value> {
