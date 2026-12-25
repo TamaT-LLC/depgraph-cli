@@ -12,7 +12,10 @@
 //! sibling modules (`runtime`, `cache`, `incremental`, `schema`) call across
 //! the module boundary are `pub(crate)`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::stable_id_from_value;
@@ -2547,26 +2550,13 @@ fn preserve_displaced_current(connection: &Connection, previous: &str, next: &st
         return Ok(());
     }
     // 旧 Store の別表記から正規の表記に変わっただけなら、退避する相手はいない。
-    // 別表記をまとめて外すのは、正規の表記に昇格したときだけにする。
-    let new_canonical =
-        crate::canonical_recorded_root(&new_root).filter(|root| root.to_str() == Some(&new_root));
-    let names_new_root = |recorded: &str| {
-        recorded == new_root
-            || new_canonical
-                .as_deref()
-                .is_some_and(|root| Store::matches_recorded_root(root, recorded))
-    };
-    let same_repository = names_new_root(&old_root);
+    let new_roots = Store::repository_roots(Path::new(&new_root))?;
+    let same_repository = new_roots.contains(&old_root);
     if has_displaced {
-        let mut retired = connection
-            .prepare("SELECT root FROM displaced_repository_currents")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        retired.retain(|root| *root == old_root || names_new_root(root));
         connection.execute(
             "DELETE FROM displaced_repository_currents
-              WHERE root IN (SELECT value FROM json_each(?1))",
-            [serde_json::to_string(&retired)?],
+              WHERE root=?1 OR root IN (SELECT value FROM json_each(?2))",
+            params![old_root, serde_json::to_string(&new_roots)?],
         )?;
     }
     if same_repository {

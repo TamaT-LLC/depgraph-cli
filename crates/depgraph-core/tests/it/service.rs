@@ -802,7 +802,7 @@ fn terminal_partial_attempts_are_explicitly_pinned_without_a_completed_snapshot(
     let metadata = request.partial_metadata().expect("partial metadata");
     assert_eq!(metadata.attempt_id(), "partial-attempt");
     assert_eq!(metadata.status(), "partial");
-    assert_eq!(metadata.root(), root.to_string_lossy());
+    assert_eq!(metadata.root(), root.canonicalize()?.to_string_lossy());
     assert_eq!(metadata.error(), Some("worker budget exhausted"));
     let coverage = metadata
         .analysis_coverage()
@@ -1133,7 +1133,7 @@ fn lifecycle_daemon_status_reads_only_the_bounded_status_file() -> Result<()> {
         .join("never-opened.sqlite.daemon-status.json");
     let status = json!({
         "schema_version": "daemon-status-v1",
-        "root": root,
+        "root": root.canonicalize()?,
         "phase": "idle",
         "started_at": "2026-08-06T00:00:00Z",
         "stopped_at": null,

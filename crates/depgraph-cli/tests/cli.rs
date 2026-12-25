@@ -4459,7 +4459,7 @@ fn daemon_status_reads_only_the_status_file_and_projects_safe_json() {
     let status_path = cache.path().join("missing.db.daemon-status.json");
     let original = serde_json::to_vec(&json!({
         "schema_version": "daemon-status-v1",
-        "root": root.path(),
+        "root": root.path().canonicalize().unwrap(),
         "phase": "idle",
         "started_at": "2026-08-06T00:00:00Z",
         "stopped_at": null,

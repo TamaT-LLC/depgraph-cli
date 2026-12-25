@@ -236,6 +236,7 @@ pub(crate) fn project_exec_service(root: &Path, store_path: &Path) -> Result<Dep
         DepgraphCapability::StoreWrite,
         DepgraphCapability::ProjectExec,
     ])?;
-    let config = service_config(root, store_path, capabilities)?;
+    // `resolve --build` は、スキャン済みモノレポの配下のパッケージも対象にできる。
+    let config = service_config(root, store_path, capabilities)?.with_enclosing_build_base();
     Ok(DepgraphService::new(config))
 }

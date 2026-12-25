@@ -224,14 +224,16 @@ impl DepgraphService {
             .map_err(DepgraphServiceError::store_operation)
     }
 
-    /// build の対象は、基準のスキャンの root と同じか、その配下にあればよい。
-    /// モノレポの root をスキャンした Store で、各パッケージを build できる。
+    /// 呼び出し元が許可していれば、build の対象は基準のスキャンの root の配下で
+    /// もよい。モノレポの root をスキャンした Store で、各パッケージを build できる。
+    /// それ以外は、サービスの root に固定する。
     pub(crate) fn bind_build_base(
         &self,
         store: &mut depgraph_store::Store,
         base_scan_id: Option<&str>,
     ) -> DepgraphServiceResult<()> {
-        if let Some(scan_id) = base_scan_id
+        if self.config().enclosing_build_base()
+            && let Some(scan_id) = base_scan_id
             && self.config().repository_root_seal().matches_live_root()
             && store
                 .try_restrict_to_enclosing_scan_root(scan_id, self.config().canonical_root())

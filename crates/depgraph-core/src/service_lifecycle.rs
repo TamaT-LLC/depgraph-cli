@@ -465,7 +465,9 @@ impl DepgraphService {
         if !depgraph_store::Store::matches_recorded_root(
             self.config().canonical_root(),
             &status.root,
-        ) {
+        )
+        .map_err(DepgraphServiceError::store_operation)?
+        {
             return Err(DepgraphServiceError::NotFound);
         }
         check_cancellation(cancellation)?;
