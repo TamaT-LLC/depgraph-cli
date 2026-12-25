@@ -23,6 +23,11 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `declare module` などで型宣言を与えても、`.d.ts` への実装辺は作りません。
 - `cloudflare:worker` や `workerd:workers` など、完全一致しない specifier は従来どおり `unknown` のままです。
 
+## 複数文書の `pnpm-lock.yaml` でアプリの依存だけを読む
+
+- pnpm 12 などが `pnpm-lock.yaml` の先頭に置く、pnpm 本体と config dependency 用の YAML 文書を、Web の解析計画とワーカーがアプリの依存から除くようにしました（#706）。先頭の `---` と次の `---` の間にあり、importer にアプリの依存がない文書が対象です。これまでは、この文書があるとアプリ側の importer が示す解決先を使えず、同じ依存が複数の peer 候補に広がっていました。
+- 同じ文書でキーが重複する lockfile と、アプリ用の文書が複数ある lockfile では、これまでどおり候補を 1 つに絞りません。
+
 ## 解析単位ごとの診断
 
 - `depgraph scan --json` は `analysis.units[].diagnosis` に、未知の依存数（論理単位ごとに、最後の段階の最初の chunk に 1 回だけ数えます）、ワーカーが報告した未解決サイト数、外部宣言不足数、モジュール宣言不足の TypeScript 診断数、TypeScript 診断数、不完全理由、チェックポイントの扱い（`reused-partial`、`not-stored:<理由>` など）、各分類 3 件までの specifier と参照元の例を出します。ワーカーの出力が `scan_completed` まで届かなかった単位には、ワーカーの集計を出しません。

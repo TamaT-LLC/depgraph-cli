@@ -1968,6 +1968,134 @@ snapshots:
   assert.equal((await resolve()).status, "candidates");
 });
 
+test("a leading pnpm environment document does not change which application instances are selected", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-env-document-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const manifest = JSON.stringify({ name: "env-document-fixture", version: "1.0.0", packageManager: "pnpm@12.29.0", dependencies: { lib: "^1.0.0" } });
+  const application = (selected: string) => `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      lib:
+        specifier: ^1.0.0
+        version: ${selected}
+
+packages:
+
+  lib@1.0.0:
+    peerDependencies: {peer: "*"}
+
+snapshots:
+
+  lib@1.0.0(peer@1.0.0):
+    dependencies: {peer: 1.0.0}
+
+  lib@1.0.0(peer@2.0.0):
+    dependencies: {peer: 2.0.0}
+`;
+  // The layout pnpm 12.29.0 writes, with a package manager dependency that
+  // has the same name as an application dependency.
+  const environment = `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      lib:
+        specifier: 1.0.0
+        version: 1.0.0
+      tool:
+        specifier: 3.0.0
+        version: 3.0.0
+
+packages:
+
+  lib@1.0.0:
+    resolution: {integrity: sha512-env}
+
+  tool@3.0.0:
+    resolution: {integrity: sha512-env}
+
+snapshots:
+
+  lib@1.0.0: {}
+
+  tool@3.0.0: {}
+`;
+  const lockPath = path.join(root, "pnpm-lock.yaml");
+  const source = path.join(root, "index.ts");
+  const files = [path.join(root, "package.json"), lockPath, source];
+  await writeFile(files[0]!, manifest);
+  await writeFile(source, "import { value } from 'lib';");
+  const select = async (lock: string) => {
+    await writeFile(lockPath, lock);
+    const workspace = await discoverWorkspace(root, files);
+    const resolver = await ModuleResolver.create(workspace, files);
+    const result = await resolver.resolve(rawDependency("lib", { useTypesCondition: true }), source, workspace.packages[0]!);
+    return {
+      status: result.status,
+      locators: result.targets.map((target) => target.kind === "external_package" ? target.locator : null),
+      reason: result.reason,
+      instances: [...workspace.lockInstances].map(([name, instances]) => [name, instances.map(({ locator }) => locator)]),
+      issues: workspace.issues,
+    };
+  };
+
+  const peer1 = application("1.0.0(peer@1.0.0)");
+  const peer2 = application("1.0.0(peer@2.0.0)");
+  const beforeApplication = `---\n${environment}\n---\n`;
+  const single = await select(peer1);
+  assert.deepEqual(single.locators, ["pnpm:lib@1.0.0(peer@1.0.0)"]);
+  assert.match(single.reason ?? "", /package_instance_from_lockfile_importer/u);
+  for (const [label, lock] of [
+    ["LF", `${beforeApplication}${peer1}`],
+    ["byte order mark", `\uFEFF${beforeApplication}${peer1}`],
+    ["CRLF", `${beforeApplication}${peer1}`.replaceAll("\n", "\r\n")],
+    ["another environment section", `---\n${environment.replace("configDependencies: {}", "futureDependencies: {}")}\n---\n${peer1}`],
+    ["annotated markers", `# generated\n--- # environment\n${environment}--- # application\n${peer1}`],
+    ["application document only", `---\n${peer1}`],
+    ["quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies":')}`],
+  ]) assert.deepEqual(await select(lock!), single, label);
+
+  // A reformatted application document keeps its locked instances.
+  const reformatted = await select(`---\n${peer1.replace("    dependencies:", "      dependencies:")}`);
+  assert.deepEqual(reformatted.instances, single.instances);
+
+  const other = await select(`${beforeApplication}${peer2}`);
+  assert.deepEqual(other.locators, ["pnpm:lib@1.0.0(peer@2.0.0)"]);
+
+  // An environment document alone locks nothing for the application.
+  // pnpm ends that document with a marker even when nothing follows.
+  for (const lock of [beforeApplication, `---\n${environment}`]) {
+    const environmentOnly = await select(lock);
+    assert.deepEqual(environmentOnly.instances, []);
+    assert.deepEqual(environmentOnly.issues, []);
+    assert.deepEqual(environmentOnly.locators, ["pnpm:lib@^1.0.0"]);
+  }
+
+  // The environment document does not vouch for a damaged application document.
+  const damaged = await select(`${beforeApplication}packages: {}\n`);
+  assert.deepEqual(damaged.issues.map(({ code }) => code), ["web.lockfile_invalid"]);
+
+  // Duplicate keys inside one document, and more than one application
+  // document, leave the selection open instead of picking the first or last.
+  const everyInstance = ["pnpm:lib@1.0.0", "pnpm:lib@1.0.0(peer@1.0.0)", "pnpm:lib@1.0.0(peer@2.0.0)"];
+  const duplicated = application("1.0.0(peer@1.0.0)\n        version: 1.0.0(peer@2.0.0)");
+  for (const [label, lock] of [
+    ["duplicate version", `${beforeApplication}${duplicated}`],
+    ["two application documents", `---\n${peer1}\n---\n${peer2}`],
+    ["two application documents after the environment", `${beforeApplication}${peer1}\n---\n${peer2}`],
+    ["trailing environment document", `${peer1}\n---\n${environment}`],
+  ]) {
+    const ambiguous = await select(lock!);
+    assert.equal(ambiguous.status, "candidates", label);
+    assert.deepEqual(ambiguous.locators, everyInstance, label);
+  }
+});
+
 test("pnpm importers separate workspace owners and preserve export conditions", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-owners-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
