@@ -39,6 +39,14 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - pnpm 12 などが `pnpm-lock.yaml` の先頭に置く、pnpm 本体と config dependency 用の YAML 文書を、Web の解析計画とワーカーがアプリの依存から除くようにしました（#706）。先頭の `---` と次の `---` の間にあり、importer にアプリの依存がない文書が対象です。これまでは、この文書があるとアプリ側の importer が示す解決先を使えず、同じ依存が複数の peer 候補に広がっていました。
 - 同じ文書でキーが重複する lockfile と、アプリ用の文書が複数ある lockfile では、これまでどおり候補を 1 つに絞りません。
 
+## pnpm の lockfile が記録したバージョンに、より多くの import を結び付ける
+
+- 依存の宣言を、`pnpm-lock.yaml` の importer が記録したバージョン 1 つに `exact` で結び付ける条件を広げました。次の場合にも結び付けます。import も同じバージョンだけを指し、パッケージがインストール済みなら `exact` になります。
+  - manifest の範囲が `catalog:` や dist-tag など、semver として読めない場合
+  - `peerDependencies` と `devDependencies` など、複数の欄に同じ依存があり、pnpm が弱いほうの欄に記録した場合
+  - `overrides` で範囲を置き換えた場合。理由は `package_instance_from_lockfile_override` です。`name:group` の形のキーと、宣言した範囲と重なるか読み取れない範囲付きのキー（`catalog:` の依存に当たる `name@^2` など）は対象外です
+- importer の `specifier` が manifest と違い、そのパッケージのその依存に当たる `overrides` もないときは、lockfile が古いとみなして、これまでどおり候補から選びます。
+
 ## 解析単位ごとの診断
 
 - `depgraph scan --json` は `analysis.units[].diagnosis` に、未知の依存数（論理単位ごとに、最後の段階の最初の chunk に 1 回だけ数えます）、ワーカーが報告した未解決サイト数、外部宣言不足数、モジュール宣言不足の TypeScript 診断数、TypeScript 診断数、不完全理由、チェックポイントの扱い（`reused-partial`、`not-stored:<理由>` など）、各分類 3 件までの specifier と参照元の例を出します。ワーカーの出力が `scan_completed` まで届かなかった単位には、ワーカーの集計を出しません。

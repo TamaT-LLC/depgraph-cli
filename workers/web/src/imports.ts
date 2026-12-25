@@ -18,6 +18,7 @@ import {
   type ResolutionStatus,
 } from "./types";
 import {
+  LOCKFILE_IMPORTER_REASONS,
   selectPackageInstallCandidates,
   declaredLocalPath,
   hasPackageName,
@@ -3415,7 +3416,7 @@ export class ModuleResolver {
         ...resolution,
         unlocated,
         precision,
-        reason: selection.reason === "package_instance_from_lockfile_importer"
+        reason: LOCKFILE_IMPORTER_REASONS.has(selection.reason)
           ? [selection.reason, resolution.reason].filter(Boolean).join(",")
           : resolution.reason ?? (inspectedExternalExact ? null : selection.reason),
       };
