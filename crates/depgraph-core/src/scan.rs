@@ -663,7 +663,8 @@ async fn prepare_scan_with_cache_mode_and_cancellation(
             options.apply(effective.to_mut())
         })
         .unwrap_or(Ok(()))?;
-    let filter = InventoryFilter::new(&effective)?;
+    let mut filter = InventoryFilter::new(&effective)?;
+    filter.store_path = store.database_path();
     let mut outcome = SCAN_FILTER
         .scope(
             filter,
@@ -5211,6 +5212,146 @@ mod tests {
         assert!(!serde_json::to_string(&cached.nodes)?.contains("Hidden"));
         assert!(!serde_json::to_string(&cached.nodes)?.contains("hide.txt"));
         assert!(serde_json::to_string(&cached.nodes)?.contains("keep.txt"));
+        Ok(())
+    }
+
+    async fn check_go_embed_cache(
+        directive: &str,
+        ignored: &str,
+        generated: &str,
+        exclude: &[&str],
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        let generated_path = root.join(generated);
+        let data = generated_path.parent().context("data directory")?;
+        std::fs::create_dir_all(data)?;
+        let git = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .output()?;
+        assert_eq!(git.status.code(), Some(0), "{git:?}");
+        std::fs::write(root.join(".gitignore"), ignored)?;
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.test/embedded\n\ngo 1.26.1\n",
+        )?;
+        std::fs::write(
+            root.join("main.go"),
+            format!(
+                "package app\nimport \"embed\"\n//go:embed {directive}\nvar Data embed.FS\nfunc Run() {{}}\n"
+            ),
+        )?;
+        std::fs::write(data.join("keep.txt"), "kept")?;
+        std::fs::write(data.join("hide.txt"), "hidden")?;
+        let mut config = Config::default();
+        config.scan.exclude = exclude.iter().map(|&path| path.to_owned()).collect();
+        assert!(
+            !build_repository_file_inventory(&root)?
+                .paths
+                .iter()
+                .any(|path| path == generated)
+        );
+        if !checkpoint_worker_available(AdapterKind::Go)? {
+            return Ok(());
+        }
+        let mut store = Store::open(temp.path().join("graph.sqlite"))?;
+        let mut previous =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_go_checkpoints(&previous.1, "stored-complete");
+        for content in [Some("one"), Some("changed"), None] {
+            match content {
+                Some(content) => std::fs::write(&generated_path, content)?,
+                None => std::fs::remove_file(&generated_path)?,
+            }
+            let cached =
+                checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+            let (fresh, _) =
+                checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Disabled).await?;
+            assert_same_graph(&cached.0, &fresh);
+            assert_ne!(cached.0.nodes, previous.0.nodes, "{content:?}");
+            let locators = serde_json::to_string(&fresh.nodes)?;
+            assert_eq!(locators.contains(generated), content.is_some());
+            assert!(locators.contains("keep.txt"));
+            assert_eq!(locators.contains("hide.txt"), exclude.is_empty());
+            previous = cached;
+        }
+        // 入力が変わらなければ再利用し、除外したデータの変更では作り直さない。
+        if !exclude.is_empty() {
+            std::fs::write(data.join("hide.txt"), "hidden and edited")?;
+        }
+        let (_, warm) = checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_go_checkpoints(&warm, "reused-complete");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn go_checkpoint_follows_ignored_embed_data() -> Result<()> {
+        check_go_embed_cache(
+            "data/*.txt",
+            "data/generated.txt\n",
+            "data/generated.txt",
+            &[],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn go_checkpoint_follows_ignored_embed_data_with_exclusions() -> Result<()> {
+        check_go_embed_cache(
+            "data/*.txt",
+            "data/generated.txt\ndata/hide.txt\n",
+            "data/generated.txt",
+            &["data/hide.txt"],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn go_checkpoint_follows_embed_data_in_generated_directories() -> Result<()> {
+        check_go_embed_cache(
+            "all:target",
+            "target/\n",
+            "target/nested/.generated.txt",
+            &["target/nested/hide.txt"],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn go_checkpoint_never_reuses_embedded_store_state() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(root.join("data"))?;
+        std::fs::write(root.join(".gitignore"), "data/\n")?;
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.test/embedded\n\ngo 1.26.1\n",
+        )?;
+        std::fs::write(
+            root.join("main.go"),
+            "package app\nimport \"embed\"\n//go:embed data/*.json\nvar Data embed.FS\n",
+        )?;
+        let status = root.join("data/graph.sqlite.daemon-status.json");
+        std::fs::write(&status, "{}")?;
+        assert_eq!(
+            build_repository_file_inventory(&root)?.paths,
+            [".gitignore", "go.mod", "main.go"]
+        );
+        if !checkpoint_worker_available(AdapterKind::Go)? {
+            return Ok(());
+        }
+        let mut store = Store::open(root.join("data/graph.sqlite"))?;
+        let config = Config::default();
+        let (before, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        std::fs::write(&status, r#"{"state":"changed"}"#)?;
+        let (cached, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let (fresh, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Disabled).await?;
+        assert_ne!(before.nodes, fresh.nodes);
+        assert_same_graph(&cached, &fresh);
         Ok(())
     }
 
