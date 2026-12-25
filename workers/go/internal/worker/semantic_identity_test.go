@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
-	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -62,34 +61,40 @@ func TestCanonicalJSONResortsCustomMarshalJSONObjects(t *testing.T) {
 }
 
 // referenceStableID hashes the encoding/json form that published IDs use.
-// Until Go 1.26 that encoder wrote an invalid UTF-8 byte as the escape
-// `\ufffd`; Go 1.27 writes the replacement rune itself. IDs keep the escape, so
-// the reference marks each invalid byte before encoding and restores it after.
 func referenceStableID(kind, workspace string, parts ...string) string {
-	const invalidByte = "\ufdd0"
-	mark := func(value string) string {
-		var marked strings.Builder
-		for index := 0; index < len(value); {
-			r, size := utf8.DecodeRuneInString(value[index:])
-			if r == utf8.RuneError && size == 1 {
-				marked.WriteString(invalidByte)
-			} else {
-				marked.WriteString(value[index : index+size])
-			}
-			index += size
+	partsJSON := "null"
+	if parts != nil {
+		encoded := make([]string, len(parts))
+		for index, part := range parts {
+			encoded[index] = referenceStringJSON(part)
 		}
-		return marked.String()
+		partsJSON = "[" + strings.Join(encoded, ",") + "]"
 	}
-	markedParts := slices.Clone(parts)
-	for index, part := range markedParts {
-		markedParts[index] = mark(part)
-	}
-	b, err := json.Marshal(map[string]any{"kind": mark(kind), "parts": markedParts, "workspace": mark(workspace)})
-	if err != nil {
-		panic(err)
-	}
-	sum := sha256.Sum256(bytes.ReplaceAll(b, []byte(invalidByte), []byte(`\ufffd`)))
+	sum := sha256.Sum256([]byte(`{"kind":` + referenceStringJSON(kind) + `,"parts":` + partsJSON + `,"workspace":` + referenceStringJSON(workspace) + `}`))
 	return kind + ":sha256:" + hex.EncodeToString(sum[:])
+}
+
+// referenceStringJSON encodes a string as encoding/json did until Go 1.26,
+// which wrote an invalid UTF-8 byte as the escape `\ufffd`. Go 1.27 writes the
+// replacement rune itself, so only the valid runes go through that encoder.
+func referenceStringJSON(value string) string {
+	var encoded strings.Builder
+	encoded.WriteByte('"')
+	for index := 0; index < len(value); {
+		r, size := utf8.DecodeRuneInString(value[index:])
+		if r == utf8.RuneError && size == 1 {
+			encoded.WriteString(`\ufffd`)
+		} else {
+			quoted, err := json.Marshal(value[index : index+size])
+			if err != nil {
+				panic(err)
+			}
+			encoded.Write(quoted[1 : len(quoted)-1])
+		}
+		index += size
+	}
+	encoded.WriteByte('"')
+	return encoded.String()
 }
 
 func referenceConditionMarshalJSON(c Condition) ([]byte, error) {
@@ -286,6 +291,7 @@ func TestStructuralJSONEqualityMatchesMarshal(t *testing.T) {
 
 func FuzzCanonicalJSONByteEquivalence(f *testing.F) {
 	f.Add("path/a.go", "key<&>", "val\u2028\x00\xff", 42)
+	f.Add("node", "ws", "\ufdd0\ufffd", 0)
 	f.Fuzz(func(t *testing.T, s1, s2, s3 string, n int) {
 		cond := Condition{
 			Op: "all",

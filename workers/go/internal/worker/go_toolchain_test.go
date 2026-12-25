@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewerGoCommandDiagnosticComparesLanguageVersions(t *testing.T) {
@@ -85,6 +86,24 @@ func TestScanReportsANewerGoCommandOnlyForAnIncompleteLoad(t *testing.T) {
 				t.Fatalf("got %d newer-toolchain diagnostics, want %d: %+v", reported, test.want, result.Diagnostics)
 			}
 		})
+	}
+}
+
+func TestGoCommandVersionDoesNotWaitForAChildHoldingTheOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Go command wrapper is a shell script")
+	}
+	binary := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binary, "go"), []byte("#!/bin/sh\n/bin/sleep 20 &\necho go9.99.0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binary)
+	started := time.Now()
+	if got := goCommandVersion(t.TempDir()); got != "" {
+		t.Errorf("goCommandVersion = %q, want no version from output that never closed", got)
+	}
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Errorf("goCommandVersion returned after %s", elapsed)
 	}
 }
 

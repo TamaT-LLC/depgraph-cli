@@ -14,7 +14,11 @@ import (
 // CI and release workflows, and the core doctor name the same release.
 const verifiedGoVersion = "1.27.5"
 
-const goCommandVersionTimeout = 5 * time.Second
+const (
+	goCommandVersionTimeout = 5 * time.Second
+	// A wrapper around the Go command can leave a child holding the output open.
+	goCommandOutputWait = time.Second
+)
 
 // goCommandVersion returns the release of the Go command on PATH, such as
 // "go1.27.5", or "" when the command cannot be run in the constrained
@@ -34,6 +38,7 @@ func goCommandVersion(root string) string {
 	command := exec.CommandContext(ctx, "go", "env", "GOVERSION")
 	command.Dir = environment.NeutralRoot
 	command.Env = append(environment.Values, "GOWORK=off")
+	command.WaitDelay = goCommandOutputWait
 	output, err := command.Output()
 	if err != nil {
 		return ""
