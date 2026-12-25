@@ -2241,7 +2241,7 @@ test("references to a workspace package without a located file name the package 
     // Another package of the workspace depends on a published `transitive`.
     "packages/sibling/package.json": JSON.stringify({ name: "sibling", dependencies: { transitive: "^1.0.0" } }),
     "packages/linked/package.json": JSON.stringify({ scripts: { build: "tsc" }, main: "./dist/index.js" }),
-    "packages/dotted.root/package.json": JSON.stringify({ name: "@demo/dotted.root", version: "1.0.0", main: "." }),
+    "packages/dotted.root/package.json": JSON.stringify({ name: "@demo/dotted.root", version: "1.0.0", main: ".", types: "../../output/root.d.ts" }),
     "packages/source/package.json": JSON.stringify({ name: "@demo/source", version: "1.0.0", exports: "./index.ts" }),
     "packages/source/index.ts": "export const value = 1;\n",
   };
@@ -2383,7 +2383,7 @@ test("references to a workspace package without a located file name the package 
       "packages/unbuilt-outside/index/index.*",
     )],
     // The entry `.` names the directory of the package, not the files beside it.
-    "@demo/dotted.root": [target("@demo/dotted.root", "packages/dotted.root/index.*", "packages/dotted.root/index/index.*")],
+    "@demo/dotted.root": [target("@demo/dotted.root", "output/root.d.ts", "packages/dotted.root/index.*", "packages/dotted.root/index/index.*")],
     "./missing": undefined,
     published: undefined,
   };

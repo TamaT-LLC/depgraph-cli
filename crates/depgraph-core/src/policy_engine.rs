@@ -8145,9 +8145,14 @@ mod tests {
     #[test]
     fn the_owner_of_a_path_follows_from_the_package_directories() -> Result<()> {
         let mut graph = unlocated_package_fixture();
-        for (name, directory) in [("root", "."), ("nested", "packages/lib/nested")] {
+        // A replayed batch can keep the node that `nested` had under an older name.
+        for (id, name, directory) in [
+            ("root", "root", "."),
+            ("nested", "nested", "packages/lib/nested"),
+            ("zz-older", "older", "packages/lib/nested"),
+        ] {
             let package = workspace_package_node(
-                &format!("package:{name}"),
+                &format!("package:{id}"),
                 &format!("npm:workspace:{name}@1.0.0#{directory}"),
                 directory,
             );

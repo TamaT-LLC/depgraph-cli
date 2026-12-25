@@ -22,6 +22,7 @@ import {
   declaredLocalPath,
   hasPackageName,
   owningPackage,
+  packageAt,
   type LockInstance,
   type PackageRecord,
   type PackageInstallSelection,
@@ -84,7 +85,8 @@ export interface Resolution {
   targetConditions?: Condition[];
   /**
    * Also present when other candidates of the same reference were found. Without
-   * it, a `#` import that drops the resolution counts its search as incomplete.
+   * it, a `#` import that drops a resolution without targets counts its search as
+   * incomplete.
    * Nothing is recorded for the reference itself: relative and computed
    * references do not name a package.
    */
@@ -2086,7 +2088,6 @@ export class ModuleResolver {
   readonly #nodeModulesPackageProbe = new Map<string, Promise<{ lexicalBoundary: boolean; record: ExternalPackageManifest | null }>>();
   readonly #confinedFileCache = new Map<string, Promise<string | null>>();
   readonly #parsedJsoncConfigs = new Map<string, Promise<Record<string, unknown> | null>>();
-  readonly #packageByPath: ReadonlyMap<string, PackageRecord>;
   readonly #resolveCache = new Map<string, Promise<Resolution>>();
   readonly #declarationIssues = new Map<string, ResolverIssue>();
   readonly #directoryPackageEntries = new Map<string, string[]>();
@@ -2096,7 +2097,6 @@ export class ModuleResolver {
     this.#root = workspace.root;
     this.#workspace = workspace;
     this.#fileSet = new Set(allFiles.map((file) => path.resolve(file)));
-    this.#packageByPath = new Map(workspace.packages.map((record) => [record.relativePath, record]));
     this.#sourceOwnerIds = new Set(allFiles
       .filter((file) => WEB_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase()))
       .map((file) => owningPackage(workspace, path.resolve(file)).id));
@@ -2582,8 +2582,9 @@ export class ModuleResolver {
    * does; a path can lead out of the repository or to an archive.
    */
   #declaresRepositoryPackage(owner: PackageRecord, declared: string): boolean {
+    if (declared.startsWith("workspace:")) return true;
     const target = declaredLocalPath(owner, declared);
-    return target === undefined || (isWithinRoot(this.#root, target) && !/\.(?:tgz|tar|tar\.gz)$/iu.test(target));
+    return target !== undefined && (isWithinRoot(this.#root, target) && !/\.(?:tgz|tar|tar\.gz)$/iu.test(target));
   }
 
   /** Where the targets of a resolution lead when all of them are dropped. */
@@ -2609,9 +2610,12 @@ export class ModuleResolver {
     return this.#directoryPackageEntries.get(base) ?? [];
   }
 
-  /** A type-only lookup skips a target that TypeScript cannot load, such as .astro or .css. */
-  #lookupCandidates(base: string, typeOnly: boolean): string[] {
+  /** The paths that a lookup tries for one base. */
+  #candidatesAt(base: string, record: PackageRecord, typeOnly: boolean): string[] {
     const candidates = fileBaseCandidates(base, true, !typeOnly, typeOnly);
+    // An entry that names the directory of the package does not mean the files beside it.
+    if (base === record.absolutePath) return candidates.filter((file) => file !== base && isWithinRoot(base, file));
+    // A type-only lookup skips a target that TypeScript cannot load, such as .astro or .css.
     return typeOnly && path.extname(base) !== "" ? [base, ...candidates] : candidates;
   }
 
@@ -2619,9 +2623,7 @@ export class ModuleResolver {
     const base = path.resolve(record.absolutePath, target);
     const files = this.#resolveFileBase(base, new Set(), 0, !typeOnly, typeOnly);
     if (files.length > 0) return { files, candidates: files };
-    const candidates = this.#lookupBases(base).flatMap((item) => this.#lookupCandidates(item, typeOnly));
-    // An entry that names the directory of the package does not mean the files beside it.
-    return { files, candidates: base === record.absolutePath ? candidates.filter((file) => file !== base && isWithinRoot(base, file)) : candidates };
+    return { files, candidates: this.#lookupBases(base).flatMap((item) => this.#candidatesAt(item, record, typeOnly)) };
   }
 
   /** Where a reference leads when its lookups in the package get no edge. */
@@ -3257,7 +3259,7 @@ export class ModuleResolver {
     // TypeScript falls back to ordinary resolution when a pattern finds no file.
     if (aliases !== null && aliases.length === 0) {
       const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
-      return afterMissedAlias(fallback, [owner, this.#packageByPath.get(owner.workspaceRoot)]);
+      return afterMissedAlias(fallback, [owner, packageAt(this.#workspace, path.resolve(this.#root, owner.workspaceRoot))]);
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
@@ -3317,7 +3319,7 @@ export class ModuleResolver {
         precision: "heuristic",
         targets: [],
         reason: unresolvedReason(selection.reason),
-        unlocated: declared !== null && this.#declaresRepositoryPackage(owner, declared) ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
+        unlocated: this.#declaresRepositoryPackage(owner, declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
       };
     }
     const resolutions: Resolution[] = [];

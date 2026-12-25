@@ -1475,6 +1475,11 @@ function packageLookupFor(packages: readonly PackageRecord[]): PackageLookup {
   return lookup;
 }
 
+/** The package whose manifest is in the directory. */
+export function packageAt(workspace: Workspace, directory: string): PackageRecord | undefined {
+  return packageLookupFor(workspace.packages).byPath.get(directory);
+}
+
 export function owningPackage(workspace: Workspace, absoluteFile: string): PackageRecord {
   if (workspace.packages.length <= 1) return workspace.packages[0]!;
   const lookup = packageLookupFor(workspace.packages);
