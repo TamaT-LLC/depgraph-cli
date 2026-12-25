@@ -411,7 +411,7 @@ function syntaxExportDefinitionKeys(
         const exported = unwrapExpression(statement.expression);
         if (isIdentifier(exported)) {
           const exportedName = exported.text;
-          for (const definition of localDefinitions.filter((definition) => definition.displayName === exportedName)) {
+          for (const definition of localDefinitions.filter((definition) => definition.displayName === exportedName && definition.owner.kind === "file")) {
             keys.add(definition.key);
           }
         } else {
@@ -447,8 +447,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const definitions = new Map(input.definitions.definitions.map((definition) => [definition.key, definition]));
   const definitionsByPath = new Map<string, TypeScriptRawDefinitionDelta["definitions"]>();
   for (const definition of input.definitions.definitions) {
-    // A module exports only what it declares itself, not class members or local functions.
-    if (definition.graphKind !== "symbol" || definition.owner.kind !== "file") continue;
+    if (definition.graphKind !== "symbol") continue;
     const local = definitionsByPath.get(definition.relativePath) ?? [];
     local.push(definition);
     definitionsByPath.set(definition.relativePath, local);
@@ -546,8 +545,6 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const definition = definitions.get(definitionKey);
     const symbol = input.definitionNode(definitionKey);
     if (!definition || !symbol) return null;
-    // Another analysis unit owns the file, so neither its directives nor its coverage are known here.
-    if (!input.sourceFiles.has(definition.relativePath)) return null;
     const component = frameworkComponent(
       symbol,
       componentKind,
@@ -560,6 +557,12 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     return added;
   };
 
+  /** Another analysis unit can own the file of a definition. Its directives and coverage are not known here. */
+  const isDefinedInUnit = (key: string): boolean => {
+    const definition = definitions.get(key);
+    return definition !== undefined && input.sourceFiles.has(definition.relativePath);
+  };
+
   const contexts: RouteContext[] = [];
   for (const entry of input.entries.filter((candidate) => candidate.framework === "next")) {
     const owner = input.owner(entry);
@@ -570,7 +573,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const components: GraphNode[] = [];
     for (const exportName of nextEntryExportNames(entry)) {
       const keys = exportedDefinitionKeys(entry.relativeFile, exportName);
-      for (const key of keys) {
+      for (const key of keys.filter(isDefinedInUnit)) {
         const component = componentFor(key, componentEntryKind(entry, kind, exportName), kind);
         if (component) {
           components.push(component);
