@@ -346,11 +346,31 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             combined.replace("configDependencies", "futureDependencies"),
             [Unknown, External],
         ),
+        // A package manager dependency can have the name of an application section.
+        (
+            combined.replacen("      tool:", "      dependencies:", 1),
+            [Unknown, External],
+        ),
         (ENVIRONMENT.to_owned(), [Unknown, Unknown]),
         // A leading application document is kept, also in front of another one.
         (APPLICATION.to_owned(), [Unknown, External]),
         (
             APPLICATION.replace("dependencies:", "\"dependencies\":"),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                "  .:\n    dependencies:\n      direct:\n        specifier: 1.0.0\n        version: 1.0.0\n",
+                "  .: {dependencies: {direct: {specifier: 1.0.0, version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        // The first importer has no dependencies, and the second one is indented further.
+        (
+            APPLICATION.replace(
+                "  .:\n    dependencies:",
+                "  .: {}\n  packages/a:\n      dependencies:",
+            ),
             [Unknown, External],
         ),
         (format!("{APPLICATION}{ENVIRONMENT}"), [External, External]),

@@ -428,23 +428,41 @@ fn is_yaml_document_start(line: &str) -> bool {
 }
 
 /// A lockfile document whose importers declare no application dependencies.
+/// Only the keys directly below an importer are sections: a package can have the
+/// name of one. An importer with an inline value can hold any section.
 fn is_pnpm_environment_document(lines: &[&str]) -> bool {
-    let Some(importers) = lines
-        .iter()
-        .position(|line| line.trim_end() == "importers:")
-    else {
-        return false;
-    };
-    !lines[importers + 1..]
-        .iter()
-        .take_while(|line| line.is_empty() || line.starts_with([' ', '\t', '#']))
-        .filter_map(|line| yaml_key(line.trim_start()))
-        .any(|section| {
-            matches!(
-                section,
-                "dependencies" | "devDependencies" | "optionalDependencies"
-            )
+    let importer_lines = pnpm_importer_lines(lines);
+    let indent_of = |line: &str| line.len() - line.trim_start().len();
+    let importer_indent = importer_lines.first().map_or(0, |line| indent_of(line));
+    let mut section_indent = None;
+    !importer_lines.is_empty()
+        && importer_lines.iter().all(|line| {
+            let indent = indent_of(line);
+            if indent <= importer_indent {
+                section_indent = None;
+                let line = line.trim_end();
+                return line.ends_with(':') || line.ends_with(": {}");
+            }
+            indent != *section_indent.get_or_insert(indent)
+                || !matches!(
+                    yaml_key(line.trim_start()),
+                    Some("dependencies" | "devDependencies" | "optionalDependencies")
+                )
         })
+}
+
+/// The lines below `importers:`, without blank lines and comments.
+fn pnpm_importer_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let importers = lines
+        .iter()
+        .position(|line| line.trim_end() == "importers:");
+    let below = importers.map_or(&[][..], |importers| &lines[importers + 1..]);
+    below
+        .iter()
+        .copied()
+        .take_while(|line| line.is_empty() || line.starts_with([' ', '\t', '#']))
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect()
 }
 
 fn pnpm_packages(text: &str) -> BTreeSet<String> {

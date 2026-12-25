@@ -2055,6 +2055,10 @@ snapshots:
     ["byte order mark", `\uFEFF${beforeApplication}${peer1}`],
     ["CRLF", `${beforeApplication}${peer1}`.replaceAll("\n", "\r\n")],
     ["another environment section", `---\n${environment.replace("configDependencies: {}", "futureDependencies: {}")}\n---\n${peer1}`],
+    // A config dependency can have the name of an application section.
+    ["dependency named like a section", `---\n${environment.replace("configDependencies: {}", "configDependencies:\n      dependencies:\n        specifier: 1.0.0\n        version: 1.0.0")}\n---\n${peer1}`],
+    ["importer without dependencies", `${beforeApplication}${peer1.replace("  .:\n", "  packages/empty: {}\n\n  .:\n")}`],
+    ["application importer without dependencies", `---\n${peer1.replace("  .:\n", "  packages/empty: {}\n\n  .:\n")}`],
     ["annotated markers", `# generated\n--- # environment\n${environment}--- # application\n${peer1}`],
     ["application document only", `---\n${peer1}`],
     ["quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies":')}`],
@@ -2063,6 +2067,10 @@ snapshots:
   // A reformatted application document keeps its locked instances.
   const reformatted = await select(`---\n${peer1.replace("    dependencies:", "      dependencies:")}`);
   assert.deepEqual(reformatted.instances, single.instances);
+
+  const inlineImporter = "  .: {dependencies: {lib: {specifier: ^1.0.0, version: 1.0.0(peer@1.0.0)}}}\n";
+  const inline = await select(`---\n${peer1.replace(/ {2}\.:\n(?: {4,}.*\n)+/u, inlineImporter)}`);
+  assert.deepEqual(inline.instances, single.instances);
 
   const other = await select(`${beforeApplication}${peer2}`);
   assert.deepEqual(other.locators, ["pnpm:lib@1.0.0(peer@2.0.0)"]);

@@ -1123,14 +1123,34 @@ function isYamlDocumentStart(line: string): boolean {
   return /^---(?:\s|$)/u.test(line);
 }
 
-/** A lockfile document whose importers declare no application dependencies. */
-function isPnpmEnvironmentDocument(lines: readonly string[]): boolean {
+/** The lines below `importers:`, without blank lines and comments. */
+function pnpmImporterLines(lines: readonly string[]): readonly string[] {
   const importers = lines.findIndex((line) => /^importers:\s*$/u.test(line));
-  if (importers < 0) return false;
+  if (importers < 0) return [];
   const next = lines.findIndex((line, index) => index > importers && /^[^\s#]/u.test(line));
-  return !lines
-    .slice(importers, next < 0 ? undefined : next)
-    .some((line) => /^\s+(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:/u.test(line));
+  return lines.slice(importers + 1, next < 0 ? undefined : next).filter((line) => !pnpmIgnorableLine(line));
+}
+
+/**
+ * A lockfile document whose importers declare no application dependencies.
+ * Only the keys directly below an importer are sections: a package can have the
+ * name of one. An importer with an inline value can hold any section.
+ */
+function isPnpmEnvironmentDocument(lines: readonly string[]): boolean {
+  const importerLines = pnpmImporterLines(lines);
+  const indentOf = (line: string) => line.search(/\S/u);
+  const importerIndent = indentOf(importerLines[0] ?? "");
+  let sectionIndent: number | undefined;
+  return importerLines.length > 0 && importerLines.every((line) => {
+    const indent = indentOf(line);
+    if (indent <= importerIndent) {
+      sectionIndent = undefined;
+      return /:(?:\s+\{\})?\s*$/u.test(line);
+    }
+    sectionIndent ??= indent;
+    return indent !== sectionIndent
+      || !/^\s+(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:/u.test(line);
+  });
 }
 
 /** Where the document that a leading `---` opens ends, or 0 without that marker. */
