@@ -8207,6 +8207,8 @@ mod tests {
             json!(["packages/other/src/index.ts"]);
         for (target, listed) in [
             ("packages/other/**", vec!["package:other"]),
+            // The file is known, so another file of its package does not count.
+            ("packages/other/internal/**", vec![]),
             ("packages/**", vec!["package:lib", "package:other"]),
             ("src/data/**", vec![]),
         ] {
@@ -8388,11 +8390,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_long_or_costly_reference_list_is_cut_without_failing_the_rules() -> Result<()> {
-        let config = unevaluated_reference_config();
-        let mut graph = unlocated_package_fixture();
-        for index in 0..MAX_UNEVALUATED_POLICY_REFERENCES {
+    fn add_copies_of_the_reference(graph: &mut GraphSnapshot, count: usize) {
+        for index in 0..count {
             let name = format!("copy-{index:04}");
             let site_id = format!("site:{name}");
             graph.sites.push(SiteRecord {
@@ -8409,6 +8408,47 @@ mod tests {
                 ..graph.evidence[1].clone()
             });
         }
+    }
+
+    #[test]
+    fn a_rule_checks_the_paths_of_equal_references_once() -> Result<()> {
+        const REFERENCES: usize = 200;
+        const PATHS: usize = 200;
+        const RULES: usize = 50;
+        let mut graph = unlocated_package_fixture();
+        let paths: Vec<_> = (0..PATHS)
+            .map(|index| format!("packages/lib/dist/{index}.js"))
+            .collect();
+        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
+            json!(paths);
+        add_copies_of_the_reference(&mut graph, REFERENCES);
+        let rule = rule_targeting(selector("packages/none/**"));
+        let config = PolicyConfig {
+            rules: (0..RULES)
+                .map(|index| PolicyRule {
+                    id: format!("rule-{index:02}"),
+                    ..rule.clone()
+                })
+                .collect(),
+            ..config(rule)
+        };
+        let result = evaluate_policy_cancellable(
+            "snapshot",
+            &graph,
+            PolicyEvaluationPlan::with_unevaluated_references(&config),
+            REFERENCES * PATHS * RULES / 2,
+            || false,
+        )?;
+        assert!(result.unevaluated_references.is_empty());
+        assert!(!result.unevaluated_references_incomplete);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_or_costly_reference_list_is_cut_without_failing_the_rules() -> Result<()> {
+        let config = unevaluated_reference_config();
+        let mut graph = unlocated_package_fixture();
+        add_copies_of_the_reference(&mut graph, MAX_UNEVALUATED_POLICY_REFERENCES);
         let mut bounded = evaluate_policy_diff("from", &graph, "to", &graph, &config)?;
         assert_eq!(
             bounded.unevaluated_references.len(),

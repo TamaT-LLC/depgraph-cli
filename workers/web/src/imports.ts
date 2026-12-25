@@ -19,7 +19,7 @@ import {
 } from "./types";
 import {
   selectPackageInstallCandidates,
-  declaredLocalPath,
+  UNKNOWN_PACKAGE_VERSION,
   hasPackageName,
   owningPackage,
   type LockInstance,
@@ -1063,7 +1063,8 @@ function packageNameOf(specifier: string): string {
   return specifier.split("/")[0] ?? specifier;
 }
 
-function subpathOf(specifier: string, packageName: string): string {
+function subpathOf(specifier: string): string {
+  const packageName = packageNameOf(specifier);
   return specifier === packageName ? "." : `.${specifier.slice(packageName.length)}`;
 }
 
@@ -2518,8 +2519,7 @@ export class ModuleResolver {
     candidates: readonly string[];
     searchComplete: boolean;
   }> {
-    // A dependency that declares a path can name the package differently.
-    const subpath = subpathOf(specifier, packageNameOf(specifier));
+    const subpath = subpathOf(specifier);
     const lookups = new Map<string, PackageFileLookup>();
     const findFiles = (target: string): string[] => (
       memoizeTarget(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
@@ -2840,7 +2840,7 @@ export class ModuleResolver {
   }
 
   async #sharedDeclarationEntry(specifier: string, record: ExternalPackageManifest): Promise<string | null> {
-    const subpath = subpathOf(specifier, packageNameOf(specifier));
+    const subpath = subpathOf(specifier);
     const imported = await this.#externalPackageFiles(record, subpath, true, "import");
     const required = await this.#externalPackageFiles(record, subpath, true, "require");
     if (!singlePackageFileSelection(imported) || !singlePackageFileSelection(required)) return null;
@@ -2938,7 +2938,7 @@ export class ModuleResolver {
       return { status: "unresolved", precision: "heuristic", targets: [], reason: "external_package_lookup_outside_repository" };
     }
     const installed = await this.#loadExternalPackages(packageName, lookup);
-    const subpath = subpathOf(specifier, packageName);
+    const subpath = subpathOf(specifier);
     const scoped = this.#workspace.scopes.find((scope) => scope.root === owner.workspaceRoot);
     const candidateInstances = selectedInstances
       ?? (scoped === undefined
@@ -2961,8 +2961,8 @@ export class ModuleResolver {
           : entry.record.version !== null
             ? [{ version: entry.record.version, locator: `${owner.manager}:${packageName}@${entry.record.version}` }]
             : [{
-              version: owner.dependencies.get(packageName)?.range ?? "unknown",
-              locator: `${owner.manager}:${packageName}@${owner.dependencies.get(packageName)?.range ?? "unknown"}`,
+              version: owner.dependencies.get(packageName)?.range ?? UNKNOWN_PACKAGE_VERSION,
+              locator: `${owner.manager}:${packageName}@${owner.dependencies.get(packageName)?.range ?? UNKNOWN_PACKAGE_VERSION}`,
             }];
         for (const instance of instances) {
           byLocator.set(instance.locator, {
@@ -3015,7 +3015,7 @@ export class ModuleResolver {
       };
     }
 
-    const declared = owner.dependencies.get(packageName)?.range ?? "unknown";
+    const declared = owner.dependencies.get(packageName)?.range ?? UNKNOWN_PACKAGE_VERSION;
     const locked = candidateInstances;
     const instances = locked.length > 0
       ? locked
@@ -3293,7 +3293,14 @@ export class ModuleResolver {
         : new Set(),
     );
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {
-      return { status: "unresolved", precision: "heuristic", targets: [], reason: unresolvedReason(selection.reason) };
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: unresolvedReason(selection.reason),
+        // `workspace:` always means a package of the workspace, here an unknown one.
+        unlocated: declared?.startsWith("workspace:") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
+      };
     }
     const resolutions: Resolution[] = [];
     if (selection.workspacePackages.length > 0) {
@@ -3302,7 +3309,7 @@ export class ModuleResolver {
         selection.workspacePackages,
         useTypesCondition,
         moduleKind,
-        declaredLocalPath(declared ?? "") !== undefined,
+        selection.matchedByPath,
       ));
     }
     if (selection.externalInstances.length > 0) {
@@ -3379,7 +3386,7 @@ export class ModuleResolver {
  * lockfile, or installation knows.
  */
 function afterMissedAlias(fallback: Resolution): Resolution {
-  const found = fallback.targets.some((target) => target.kind !== "external_package" || target.version !== "unknown");
+  const found = fallback.targets.some((target) => target.kind !== "external_package" || target.version !== UNKNOWN_PACKAGE_VERSION);
   return found ? fallback : { ...fallback, unlocated: { ...(fallback.unlocated ?? NO_UNLOCATED_TARGETS), complete: false } };
 }
 

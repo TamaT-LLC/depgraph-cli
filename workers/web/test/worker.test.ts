@@ -2101,7 +2101,7 @@ test("references to a workspace package without a located file name the package 
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
@@ -2153,6 +2153,7 @@ test("references to a workspace package without a located file name the package 
       'import "config";',
       'import "linked";',
       'import "renamed/browser";',
+      'import "aliased";',
       'import "@demo/undeclared";',
       'import "@demo/ranged/button";',
       'import "@demo/ranged/dist/worker.js?worker";',
@@ -2255,8 +2256,8 @@ test("references to a workspace package without a located file name the package 
   });
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
   // Each of these searches meets a limit, a `#` target that it does not follow,
-  // or a path alias without a file.
-  const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "alias-only", "sealed/hidden", "#a0", "#a39", "#c0", "#deep"]);
+  // a path alias without a file, or an alias of a workspace package.
+  const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "alias-only", "aliased", "sealed/hidden", "#a0", "#a39", "#c0", "#deep"]);
   // One missing condition drops the edge to the file of another one as well.
   const filesWithoutEdge: Record<string, string[]> = {
     "#partial": ["packages/source/index.ts"],
@@ -2307,6 +2308,8 @@ test("references to a workspace package without a located file name the package 
     linked: [target("linked", "packages/linked/dist/index.js", "packages/linked/index.*", "packages/linked/index/index.*")],
     // The dependency has another name than the package at its path.
     "renamed/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
+    // The worker does not look up the package behind an alias.
+    aliased: [],
     "#card": [target("app", "packages/app/dist/card.json")],
     "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
     // A path alias without a file falls back to the package of the same name.

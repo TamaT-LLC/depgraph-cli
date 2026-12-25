@@ -164,14 +164,14 @@ depgraph scan . --json | jq '.policy.unevaluated_references // []'
 | `profile_id` | 参照を見つけたプロファイル |
 
 - 対象は、`target` が `file` の `layer_boundary` と `forbidden_dependency` です。`deny` から展開したルールも含みます。
-- `target` が、参照先のパッケージにあるファイル、`missing_paths` のパス、見つかっても辺を作れなかったファイルのどれかを選ぶルールだけを出力します。
+- `target` が、ファイルの見つからないパッケージにあるファイル、`missing_paths` のパス、見つかっても辺を作れなかったファイルのどれかを選ぶルールだけを出力します。
   `missing_paths` のパスが別のパッケージの中にあるときは、そのパッケージのファイルを選ぶルールも出力します。
   ほかのパッケージだけを禁止するルールには出しません。
   参照元と同じパッケージを指す `#` import でも、パッケージのファイルを選ぶルールをすべて出力します。
 - `source`、`profiles`、`condition` は通常の辺と同じように適用します。
   `precisions`、`resolution_statuses`、`evidence` は、ファイルが見つかったときの辺の条件なので適用しません。
   `suppressions` も適用しません。
-  `condition` は未解決の辺で評価するので、`precision`、`resolution_status`、`exports` の条件名を調べるルールには出ないことがあります。
+  `condition` は未解決の辺で評価するので、`precision`、`resolution_status`、`exports` の条件名を調べるルールや、`phase` を `semantic` に限るルールには出ないことがあります。
 - 1 つの参照は、ルールとパッケージの組ごとに 1 件です。構文解析で見つけた参照を数え、同じ行の意味解析の辺は数えません。
 - 違反ではないため、`summary`、`exit_code`、`--fail-on`、スキャンの昇格は変わりません。1 件もなければ項目を省きます。
 - 一覧はルール ID、参照元の順に先頭の 1,000 件までです。次のときは `unevaluated_references_incomplete` に `true` を出力します。違反の評価には影響しません。
@@ -179,7 +179,7 @@ depgraph scan . --json | jq '.policy.unevaluated_references // []'
   - 一覧の計算量が上限に達した。このときは、先頭から順にそろっているとは限りません。
   - 参照元のパスかパッケージの名前に制御文字があるなど、出力できない参照がある。
   - ルールの `source` と `profiles` に合う参照のうち、参照先を最後まで調べきれなかったものがある。その参照が一覧になくても `true` になります。
-    探したパスが合計 16 KiB を超える場合、公開先の条件が多すぎる場合、`#` import の条件の先に別の `#` import や所有者の分からないパッケージがある場合、`compilerOptions.paths` の参照先がなく、代わりになるパッケージも見つからない場合などです。
+    探したパスが合計 16 KiB を超える場合、公開先の条件が多すぎる場合、`#` import の条件の先に別の `#` import や所有者の分からないパッケージがある場合、`compilerOptions.paths` の参照先がなく、代わりになるパッケージも見つからない場合、`workspace:` の依存に別名を付けた場合などです。
   - 一覧に載せるパスなどの文字列が合計 4 MiB を超えた。このときは、超える手前までを出力します。
   - `policy` の出力がサイズの上限を超える。このときは一覧を空にします。
 - バージョン範囲での依存のように、公開パッケージも候補に残る参照は、workspace パッケージ側のファイルがないことだけを示します。

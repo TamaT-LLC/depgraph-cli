@@ -155,7 +155,7 @@ type UnlocatedTargetsProperty = {
   complete: boolean;
 };
 
-function leadsNowhere({ packages, files, complete }: UnlocatedTargets): boolean {
+function nothingUnlocated({ packages, files, complete }: UnlocatedTargets): boolean {
   return complete && packages.length + files.length === 0;
 }
 
@@ -1280,7 +1280,7 @@ class GraphBuilder {
    * beyond the limit are left out, and `complete` is then false.
    */
   withUnlocatedTargets(evidence: Evidence, { unlocated }: Resolution): Evidence {
-    if (unlocated === undefined || leadsNowhere(unlocated)) return evidence;
+    if (unlocated === undefined || nothingUnlocated(unlocated)) return evidence;
     let remainingBytes = MAX_RECORDED_PATHS_BYTES;
     // The first path that does not fit ends the list for all packages.
     const takeBytesOf = (recordedPath: string): boolean => {

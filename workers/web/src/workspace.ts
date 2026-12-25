@@ -74,9 +74,14 @@ export interface Workspace {
   ignoredManifestPaths: string[];
 }
 
+/** The version of a package that no manifest or lockfile declares. */
+export const UNKNOWN_PACKAGE_VERSION = "unknown";
+
 export interface PackageInstallSelection {
   workspacePackages: PackageRecord[];
   externalInstances: readonly LockInstance[];
+  /** The dependency declares the path of the package, whose own name can differ or be absent. */
+  matchedByPath: boolean;
   precision: "exact" | "overapprox" | "heuristic";
   reason: string | null;
 }
@@ -192,11 +197,6 @@ function semverSatisfiesAlternative(version: Semver, range: string): boolean | n
   return null;
 }
 
-/** The path in a `file:`, `link:`, or `portal:` dependency, which needs no package name. */
-export function declaredLocalPath(declared: string): string | undefined {
-  return declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
-}
-
 function explicitLocalPackages(
   owner: PackageRecord,
   declared: string,
@@ -204,7 +204,7 @@ function explicitLocalPackages(
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
   if (declared.startsWith("workspace:")) return namedLocal;
-  const reference = declaredLocalPath(declared);
+  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
   if (reference === undefined) return null;
   let decoded = reference;
   try {
@@ -232,6 +232,7 @@ export function selectPackageInstallCandidates(
       return {
         workspacePackages: explicit,
         externalInstances: [],
+        matchedByPath: !declared.startsWith("workspace:"),
         precision: explicit.length === 1 ? "exact" : explicit.length > 1 ? "overapprox" : "heuristic",
         reason: explicit.length === 1 ? null : explicit.length > 1 ? "multiple_explicit_workspace_package_instances" : "explicit_local_package_target_not_found",
       };
@@ -249,7 +250,7 @@ export function selectPackageInstallCandidates(
   const correlated = correlatedImporterInstances(locked, name, declared, lockedImport);
   if (correlated.length === 1) {
     return {
-      workspacePackages: [], externalInstances: correlated, precision: "exact",
+      workspacePackages: [], externalInstances: correlated, matchedByPath: false, precision: "exact",
       reason: "package_instance_from_lockfile_importer",
     };
   }
@@ -262,8 +263,8 @@ export function selectPackageInstallCandidates(
   const externalInstances = lockedMatches.length > 0
     ? lockedMatches
     : [{
-      version: declared ?? "unknown",
-      locator: `${owner.manager}:${name}@${declared ?? "unknown"}`,
+      version: declared ?? UNKNOWN_PACKAGE_VERSION,
+      locator: `${owner.manager}:${name}@${declared ?? UNKNOWN_PACKAGE_VERSION}`,
     }];
   const candidateCount = localMatches.length + externalInstances.length;
   const mixed = localMatches.length > 0 && externalInstances.length > 0;
@@ -274,6 +275,7 @@ export function selectPackageInstallCandidates(
   return {
     workspacePackages: localMatches,
     externalInstances,
+    matchedByPath: false,
     precision: candidateCount > 1 ? "overapprox" : uncertain || lockedMatches.length === 0 ? "heuristic" : "exact",
     reason: mixed
       ? "workspace_and_external_package_candidates"
