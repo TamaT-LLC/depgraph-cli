@@ -2107,6 +2107,7 @@ test("references to a workspace package without a located file name the package 
         "#own": "./dist/own.js",
         "#card": "./dist/card.json",
         "#published": "sealed/private",
+        "#published-again": "#published",
         "#fallback": ["./dist/own.js", "./src/own.ts"],
         "#partial": { browser: "@demo/source", default: "@demo/lib" },
         "#browser": { browser: "@demo/source" },
@@ -2160,6 +2161,7 @@ test("references to a workspace package without a located file name the package 
       'import "#deep";',
       'import "#a0";',
       'import "#published";',
+      'import "#published-again";',
       'import "#c0";',
       'import "#a39";',
       'import "@demo/outside";',
@@ -2237,9 +2239,9 @@ test("references to a workspace package without a located file name the package 
     const suffixes = file.endsWith(".js") ? scriptSuffixes : file.endsWith(".*") ? [...scriptSuffixes, "json", "astro"] : [];
     return suffixes.length === 0 ? [file] : suffixes.map((suffix) => file.replace(/(js|\*)$/u, suffix));
   };
-  const target = (name: string, ...paths: string[]) => ({
+  const target = (name: string, ...missingPaths: string[]) => ({
     package_id: packageNode(name).id,
-    paths: paths.flatMap(lookedFor).sort(),
+    missing_paths: missingPaths.flatMap(lookedFor).sort(),
   });
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
   const byId = (...packages: Array<ReturnType<typeof target>>) => (
@@ -2248,9 +2250,15 @@ test("references to a workspace package without a located file name the package 
   // Each of these searches meets a limit, or a `#` target that it does not follow.
   const incompleteSearches = new Set(["@demo/lib/many", "#a0", "#a39", "#c0", "#deep"]);
   // One missing condition drops the edge to the file of another one as well.
-  const filesOfFailedImports: Record<string, string[]> = Object.fromEntries(
-    ["#partial", "#browser", "#deep"].map((specifier) => [specifier, ["packages/source/index.ts"]]),
-  );
+  const filesWithoutEdge: Record<string, string[]> = {
+    "#partial": ["packages/source/index.ts"],
+    "#browser": ["packages/source/index.ts"],
+    "#deep": ["packages/source/index.ts"],
+    "@demo/lib/mixed": ["packages/lib/src/index.ts"],
+    "@demo/lib/nested-source": ["packages/lib/nested/src/index.ts"],
+    "@demo/legacy/component": ["packages/legacy/src/Card.astro"],
+    "@demo/outside": ["output/built.js"],
+  };
   const expected: Record<string, unknown[] | undefined> = {
     "@demo/lib": [lib],
     "@demo/lib/conditional": [target("@demo/lib", "packages/lib/dist/browser.js", "packages/lib/dist/server.js")],
@@ -2261,7 +2269,7 @@ test("references to a workspace package without a located file name the package 
     "@demo/lib/source": undefined,
     "@demo/lib/private": [target("@demo/lib")],
     // Both conditions lose their edge when the target of one is missing.
-    "@demo/lib/mixed": [target("@demo/lib", "packages/lib/dist/server.js", "packages/lib/src/index.ts")],
+    "@demo/lib/mixed": [target("@demo/lib", "packages/lib/dist/server.js")],
     "@demo/lib/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
     // The range could also select a published package, which stays a candidate.
     "@demo/ranged": [target("@demo/ranged", "packages/ranged/dist/index.js", "packages/ranged/index.*", "packages/ranged/index/index.*")],
@@ -2281,7 +2289,7 @@ test("references to a workspace package without a located file name the package 
       "packages/legacy/dist/lib.css/index.*",
     )],
     // The file exists, but a type-only import cannot load it.
-    "@demo/legacy/component": [target("@demo/legacy", "packages/legacy/src/Card.astro")],
+    "@demo/legacy/component": [target("@demo/legacy")],
     "@demo/legacy/unbuilt-component": [target("@demo/legacy", "packages/legacy/dist/Card.astro")],
     "#card": [target("app", "packages/app/dist/card.json")],
     "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
@@ -2317,13 +2325,14 @@ test("references to a workspace package without a located file name the package 
     "#a0": [],
     // Only a published package is involved.
     "#published": undefined,
+    "#published-again": undefined,
     "#c0": [],
     "#a39": [lib],
     // Several packages are listed in the order of their IDs.
     "@demo/lib/nested": [target("@demo/lib", "packages/lib/nested/dist/index.js")],
-    "@demo/lib/nested-source": [target("@demo/lib", "packages/lib/dist/server.js", "packages/lib/nested/src/index.ts")],
+    "@demo/lib/nested-source": [target("@demo/lib", "packages/lib/dist/server.js")],
     // A main entry outside its package gets no edge, built or not.
-    "@demo/outside": [{ ...target("@demo/outside"), paths: ["output/built.js"] }],
+    "@demo/outside": [target("@demo/outside")],
     "@demo/unbuilt-outside": [target(
       "@demo/unbuilt-outside",
       "output/gone.js",
@@ -2342,13 +2351,13 @@ test("references to a workspace package without a located file name the package 
     const packages = expected[site.specifier];
     assert.deepEqual(
       site.evidence[0].properties?.unlocated_targets,
-      packages && { packages, files: filesOfFailedImports[site.specifier] ?? [], complete: !incompleteSearches.has(site.specifier) },
+      packages && { packages, files: filesWithoutEdge[site.specifier] ?? [], complete: !incompleteSearches.has(site.specifier) },
       site.specifier,
     );
   }
   const statusOf = (specifier: string) => sites.find((site) => site.specifier === specifier)?.resolution_status;
   assert.equal(statusOf("@demo/ranged"), "candidates");
-  assert.equal(statusOf("#published"), "unresolved");
+  assert.equal(statusOf("#published-again"), "unresolved");
   const unnamed = events.flatMap(({ node }) => node?.properties?.unnamed_manifest === true ? [node.properties.workspace_path] : []);
   assert.deepEqual(unnamed.sort(), ["packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
 });

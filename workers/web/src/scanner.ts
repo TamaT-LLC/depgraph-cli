@@ -8,13 +8,13 @@ import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
-  NO_UNLOCATED_TARGETS,
   scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
   type ResolvedTarget,
   type TypeScriptPathRequest,
   type TypeScriptSyntaxToken,
+  type UnlocatedTargets,
 } from "./imports";
 import { analysisContentHash } from "./source-fingerprint";
 import {
@@ -149,11 +149,15 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
 
 /** The site evidence property `unlocated_targets`, which core reads. */
 type UnlocatedTargetsProperty = {
-  packages: Array<{ package_id: string; paths: string[] }>;
+  packages: Array<{ package_id: string; missing_paths: string[] }>;
   files: string[];
   /** Nothing is left out. */
   complete: boolean;
 };
+
+function leadsNowhere({ packages, files, complete }: UnlocatedTargets): boolean {
+  return complete && packages.length + files.length === 0;
+}
 
 /**
  * Total for the paths of one site. Core rejects a scan with an event line above
@@ -1274,7 +1278,7 @@ class GraphBuilder {
    * could not evaluate for the reference.
    */
   withUnlocatedTargets(evidence: Evidence, { unlocated }: Resolution): Evidence {
-    if (unlocated === undefined || unlocated === NO_UNLOCATED_TARGETS) return evidence;
+    if (unlocated === undefined || leadsNowhere(unlocated)) return evidence;
     let remainingBytes = MAX_RECORDED_PATHS_BYTES;
     // The first path that does not fit ends the list for all packages.
     const takeBytesOf = (recordedPath: string): boolean => {
@@ -1283,7 +1287,7 @@ class GraphBuilder {
     };
     const packages = unlocated.packages.map((entry) => ({
       package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
-      paths: entry.paths.filter(takeBytesOf),
+      missing_paths: entry.missingPaths.filter(takeBytesOf),
     }));
     const files = unlocated.files.filter(takeBytesOf);
     const property: UnlocatedTargetsProperty = { packages, files, complete: unlocated.complete && remainingBytes >= 0 };

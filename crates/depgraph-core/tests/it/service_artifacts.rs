@@ -219,7 +219,7 @@ fn seed_unlocated_reference(store: &mut Store, root: &Path) -> Result<String> {
                 "reason": "package_export_target_not_found",
                 "evidence": fixture_evidence(json!({
                     "unlocated_targets": {
-                        "packages": [{"package_id": "package:b", "paths": ["dist/b.js"]}],
+                        "packages": [{"package_id": "package:b", "missing_paths": ["dist/b.js"]}],
                         "files": [],
                         "complete": true
                     }

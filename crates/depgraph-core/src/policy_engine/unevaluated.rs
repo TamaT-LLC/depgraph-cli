@@ -8,7 +8,6 @@
 //! selects files of one of them.
 
 use std::{
-    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
 };
@@ -47,8 +46,7 @@ pub(super) const MAX_UNEVALUATED_REFERENCES_TEXT_BYTES: usize = 4 * 1024 * 1024;
 struct UnlocatedTargets<'a> {
     #[serde(borrow)]
     packages: Vec<UnlocatedPackage<'a>>,
-    /// Found for a branch of a failed `#` import. The worker leaves the owner to
-    /// core.
+    /// Found, but without an edge. The worker leaves the owner to core.
     #[serde(borrow)]
     files: Vec<&'a str>,
     /// The worker followed every branch of the search and left nothing out.
@@ -58,9 +56,8 @@ struct UnlocatedTargets<'a> {
 #[derive(Deserialize)]
 struct UnlocatedPackage<'a> {
     package_id: &'a str,
-    /// Tried by the lookup, or found without an edge.
     #[serde(borrow)]
-    paths: Vec<&'a str>,
+    missing_paths: Vec<&'a str>,
 }
 
 /// Which package owns a path, by the directories of the current snapshot. The
@@ -68,7 +65,6 @@ struct UnlocatedPackage<'a> {
 /// the ID of a package that has a new version since.
 struct WorkspaceLayout<'a> {
     packages: BTreeMap<&'a str, &'a NodeRecord>,
-    files: HashMap<&'a str, &'a NodeRecord>,
 }
 
 impl<'a> WorkspaceLayout<'a> {
@@ -77,23 +73,18 @@ impl<'a> WorkspaceLayout<'a> {
         work: &mut PolicyEvaluationWork,
         is_cancelled: &mut impl FnMut() -> bool,
     ) -> Result<Self> {
-        let mut property_of_nodes = |kind: &str, property: &str| {
-            let nodes = index.nodes_by_kind.get(kind).into_iter().flatten().copied();
-            let mut values = Vec::new();
-            for node in nodes {
-                work.step(is_cancelled)?;
-                values.extend(
-                    string_property(&node.properties, &[property]).map(|value| (value, node)),
-                );
-            }
-            Ok::<_, anyhow::Error>(values)
-        };
-        Ok(Self {
-            packages: property_of_nodes("package_instance", "workspace_path")?
-                .into_iter()
-                .collect(),
-            files: property_of_nodes("file", "path")?.into_iter().collect(),
-        })
+        let mut packages = BTreeMap::new();
+        for &node in index
+            .nodes_by_kind
+            .get("package_instance")
+            .into_iter()
+            .flatten()
+        {
+            work.step(is_cancelled)?;
+            let path = string_property(&node.properties, &["workspace_path"]);
+            packages.extend(path.map(|path| (path, node)));
+        }
+        Ok(Self { packages })
     }
 
     /// The package of the nearest directory above a file or a package directory.
@@ -125,12 +116,19 @@ impl<'a> WorkspaceLayout<'a> {
     }
 }
 
+/// A package that a reference leads to.
+struct LedToPackage<'a> {
+    node: &'a NodeRecord,
+    missing_paths: Vec<&'a str>,
+    files: Vec<&'a str>,
+}
+
 struct UnlocatedReference<'a> {
     site: &'a SiteRecord,
     source: &'a NodeRecord,
     evidence: &'a EvidenceRecord,
-    packages: Vec<(&'a NodeRecord, Vec<&'a str>)>,
-    /// Files whose owners are still to be added to the packages.
+    packages: Vec<LedToPackage<'a>>,
+    /// Files that are still to be added to the packages that own them.
     files: Vec<&'a str>,
     /// Neither the worker nor the edges left anything out. Otherwise a rule that
     /// selects the source may lack an entry or a path.
@@ -158,7 +156,13 @@ impl<'a> UnlocatedReference<'a> {
             packages: targets
                 .packages
                 .into_iter()
-                .map(|package| Some((node(package.package_id)?, package.paths)))
+                .map(|package| {
+                    Some(LedToPackage {
+                        node: node(package.package_id)?,
+                        missing_paths: package.missing_paths,
+                        files: Vec::new(),
+                    })
+                })
                 .collect::<Option<_>>()?,
             edges: Vec::new(),
         })
@@ -171,9 +175,13 @@ impl<'a> UnlocatedReference<'a> {
                 continue;
             };
             let mut packages = self.packages.iter_mut();
-            match packages.find(|(package, _)| package.id == owner.id) {
-                Some((_, paths)) => paths.push(path),
-                None => self.packages.push((owner, vec![path])),
+            match packages.find(|package| package.node.id == owner.id) {
+                Some(package) => package.files.push(path),
+                None => self.packages.push(LedToPackage {
+                    node: owner,
+                    missing_paths: Vec::new(),
+                    files: vec![path],
+                }),
             }
         }
     }
@@ -183,8 +191,7 @@ impl<'a> UnlocatedReference<'a> {
 struct UnevaluatedCandidate<'a> {
     rule: &'a PolicyRule,
     reference: &'a UnlocatedReference<'a>,
-    package: &'a NodeRecord,
-    paths: &'a [&'a str],
+    package: &'a LedToPackage<'a>,
 }
 
 impl UnevaluatedCandidate<'_> {
@@ -193,39 +200,11 @@ impl UnevaluatedCandidate<'_> {
             &self.rule.id,
             &self.reference.source.locator,
             &self.reference.site.id,
-            &self.package.id,
+            &self.package.node.id,
         )
     }
 
-    /// The paths that no scanned file has.
-    fn missing_paths(&self, layout: &WorkspaceLayout<'_>) -> Vec<String> {
-        let missing = self
-            .paths
-            .iter()
-            .filter(|path| !layout.files.contains_key(**path));
-        missing.map(|path| (*path).to_owned()).collect()
-    }
-
-    fn text_bytes(&self) -> usize {
-        let UnlocatedReference {
-            site,
-            source,
-            evidence,
-            ..
-        } = self.reference;
-        let texts = [&site.specifier, &site.reason].into_iter().flatten();
-        texts
-            .chain([&source.locator, &self.package.locator, &evidence.path])
-            .map(String::as_str)
-            .chain(self.paths.iter().copied())
-            .map(str::len)
-            .sum()
-    }
-
-    fn to_unevaluated_reference(
-        &self,
-        layout: &WorkspaceLayout<'_>,
-    ) -> Result<PolicyUnevaluatedReference> {
+    fn to_unevaluated_reference(&self) -> Result<PolicyUnevaluatedReference> {
         let UnlocatedReference {
             site,
             source,
@@ -239,8 +218,8 @@ impl UnevaluatedCandidate<'_> {
             source: policy_entity(source, self.rule.source.kind),
             specifier: site.specifier.clone().unwrap_or_default(),
             reason: site.reason.clone().unwrap_or_default(),
-            target_package: policy_entity(self.package, PolicySelectorKind::Package),
-            missing_paths: self.missing_paths(layout),
+            target_package: policy_entity(self.package.node, PolicySelectorKind::Package),
+            missing_paths: owned_paths(&self.package.missing_paths),
             profile_id: site.profile_id.clone(),
             evidence: vec![policy_evidence_span(evidence, evidence_kind(evidence)?)?],
         })
@@ -333,18 +312,43 @@ pub(super) fn list_unevaluated_references_bounded(
     let mut unevaluated = Vec::with_capacity(candidates.len());
     let mut remaining_bytes = MAX_UNEVALUATED_REFERENCES_TEXT_BYTES;
     for candidate in &candidates {
-        let Some(remaining) = remaining_bytes.checked_sub(candidate.text_bytes()) else {
+        let reference = candidate.to_unevaluated_reference();
+        let reference = reference.and_then(|reference| {
+            reference.validate()?;
+            Ok(reference)
+        });
+        let Ok(reference) = reference else {
+            incomplete = true;
+            continue;
+        };
+        let Some(remaining) = remaining_bytes.checked_sub(text_bytes(&reference)) else {
             incomplete = true;
             break;
         };
         remaining_bytes = remaining;
-        let reference = candidate.to_unevaluated_reference(&layout);
-        match reference.and_then(|reference| reference.validate().map(|()| reference)) {
-            Ok(reference) => unevaluated.push(reference),
-            Err(_) => incomplete = true,
-        }
+        unevaluated.push(reference);
     }
     Ok((unevaluated, incomplete))
+}
+
+fn owned_paths(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|&path| path.to_owned()).collect()
+}
+
+fn text_bytes(reference: &PolicyUnevaluatedReference) -> usize {
+    let texts = [
+        &reference.specifier,
+        &reference.reason,
+        &reference.source.locator,
+        &reference.target_package.locator,
+    ];
+    let evidence_paths = reference.evidence.iter().map(|span| &span.path);
+    texts
+        .into_iter()
+        .chain(&reference.missing_paths)
+        .chain(evidence_paths)
+        .map(String::len)
+        .sum()
 }
 
 fn unless_exhausted<T>(result: Result<T>) -> Result<Option<T>> {
@@ -385,7 +389,7 @@ fn unlocated_references_bounded<'a>(
             let packages = reference.packages.iter();
             work.steps(
                 packages
-                    .map(|(_, paths)| 1 + paths.len())
+                    .map(|package| 1 + package.missing_paths.len())
                     .sum::<usize>()
                     .saturating_add(reference.files.len()),
                 is_cancelled,
@@ -461,27 +465,23 @@ fn add_candidates_bounded<'a>(
         }
         incomplete |= !reference.complete;
         let mut packages = Vec::new();
-        for (package, paths) in &reference.packages {
-            if packages_with_target_files.contains(package.id.as_str())
-                || path_matcher.matches_any_bounded(paths, work, is_cancelled)?
+        for package in &reference.packages {
+            if packages_with_target_files.contains(package.node.id.as_str())
+                || path_matcher.matches_any_bounded(&package.missing_paths, work, is_cancelled)?
+                || path_matcher.matches_any_bounded(&package.files, work, is_cancelled)?
             {
-                packages.push((package, paths));
+                packages.push(package);
             }
         }
         // The condition is the most expensive check, so it comes last.
         if !packages.is_empty()
             && condition_matches_bounded(rule, &reference.edges, work, is_cancelled)?
         {
-            candidates.extend(
-                packages
-                    .into_iter()
-                    .map(|(package, paths)| UnevaluatedCandidate {
-                        rule,
-                        reference,
-                        package,
-                        paths,
-                    }),
-            );
+            candidates.extend(packages.into_iter().map(|package| UnevaluatedCandidate {
+                rule,
+                reference,
+                package,
+            }));
         }
     }
     Ok(incomplete)
@@ -504,8 +504,8 @@ fn condition_matches_bounded(
     Ok(false)
 }
 
-/// A rule can select a path that has no node in the graph, such as unbuilt
-/// output. Many references lead to the same path, so each is matched once.
+/// A rule can select a path that has no node in the graph: unbuilt output, or a
+/// file that nothing has an edge to. Many references lead to the same path, so each is matched once.
 struct PathMatcher<'a> {
     target: &'a PolicySelector,
     layout: &'a WorkspaceLayout<'a>,
@@ -524,10 +524,7 @@ impl<'a> PathMatcher<'a> {
             let matches = match self.matches.get(path) {
                 Some(&matches) => matches,
                 None => {
-                    let file = match self.layout.files.get(path) {
-                        Some(file) => Cow::Borrowed(*file),
-                        None => Cow::Owned(missing_file(path, self.layout.owner_of(path))),
-                    };
+                    let file = file_at(path, self.layout.owner_of(path));
                     let matches =
                         selector_matches_node_bounded(&file, self.target, work, is_cancelled)?;
                     self.matches.insert(path, matches);
@@ -542,7 +539,7 @@ impl<'a> PathMatcher<'a> {
     }
 }
 
-fn missing_file(path: &str, owner: Option<&NodeRecord>) -> NodeRecord {
+fn file_at(path: &str, owner: Option<&NodeRecord>) -> NodeRecord {
     NodeRecord {
         id: String::new(),
         kind: "file".to_owned(),
