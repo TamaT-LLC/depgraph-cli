@@ -1,5 +1,5 @@
 "use server";
 
-export default function handler(): Response {
+export default function ping(): Response {
   return new Response("pong");
 }

@@ -4411,8 +4411,8 @@ fn verify_packaged_web_import_type_call_graph(executable: &Path, store: &Path) -
         .context("packaged Next.js graph omitted the client component")?;
     let lazy_component = framework_component("LazyPanel")
         .context("packaged Next.js graph omitted the dynamic component")?;
-    let get_component =
-        framework_component("GET").context("packaged Next.js graph omitted the route handler")?;
+    let ping_handler =
+        framework_component("ping").context("packaged Next.js graph omitted the API handler")?;
     let product_route_id = product_route["id"]
         .as_str()
         .context("packaged Next.js product route omitted its ID")?
@@ -4429,9 +4429,9 @@ fn verify_packaged_web_import_type_call_graph(executable: &Path, store: &Path) -
         .as_str()
         .context("packaged Next.js dynamic component omitted its ID")?
         .to_owned();
-    let get_component_id = get_component["id"]
+    let ping_handler_id = ping_handler["id"]
         .as_str()
-        .context("packaged Next.js route handler omitted its ID")?
+        .context("packaged Next.js API handler omitted its ID")?
         .to_owned();
     let framework_edge = |kind: &str, source: &str, target: &str| {
         framework_edges.iter().copied().find(|edge| {
@@ -4446,9 +4446,8 @@ fn verify_packaged_web_import_type_call_graph(executable: &Path, store: &Path) -
         &client_component_id,
     )
     .context("packaged Next.js graph omitted its directive-backed client boundary")?;
-    let server_boundary =
-        framework_edge("server_boundary", &get_component_id, &get_component_id)
-            .context("packaged Next.js graph omitted its directive-backed server boundary")?;
+    let server_boundary = framework_edge("server_boundary", &ping_handler_id, &ping_handler_id)
+        .context("packaged Next.js graph omitted its directive-backed server boundary")?;
     let dynamic_render = framework_edge("renders", &product_component_id, &lazy_component_id)
         .context("packaged Next.js graph omitted its literal next/dynamic dependency")?;
     let dynamic_occurrence = |edge: &Value| {

@@ -439,7 +439,7 @@ test("worker emits deterministic protocol graph without executing project code",
   const productComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "Product");
   const clientComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "ClientPanel");
   const lazyComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "LazyPanel");
-  const pingHandler = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "handler");
+  const pingHandler = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "ping");
   const sharedHandlerRoute = frameworkNodes.find((node) => (
     node.kind === "route"
     && node.properties.canonical_identity?.route_pattern === "/shop/api/shared"
