@@ -2105,7 +2105,7 @@ test("references to a workspace package without a located file name the package 
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.tgz", neighbor: "link:../../../neighbor", unnamed: "workspace:../unnamed" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", "@types/scope__typed": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.tgz", neighbor: "link:../../../neighbor", unnamed: "workspace:../unnamed" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
@@ -2131,7 +2131,7 @@ test("references to a workspace package without a located file name the package 
       },
     }),
     "packages/app/tsconfig.json": JSON.stringify({
-      compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"], "alias-published": ["./gone.ts"], transitive: ["./gone.ts"], "sealed/hidden": ["./gone.ts"] } },
+      compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"], "alias-published": ["./gone.ts"], "@scope/typed": ["./gone.ts"], transitive: ["./gone.ts"], "sealed/hidden": ["./gone.ts"] } },
     }),
     "packages/app/node_modules/sealed/package.json": JSON.stringify({ name: "sealed", version: "1.0.0", exports: { ".": "./index.js" } }),
     "packages/app/node_modules/sealed/index.js": "export {};\n",
@@ -2187,6 +2187,7 @@ test("references to a workspace package without a located file name the package 
       'import type { Typed } from "@demo/lib/typed";',
       'import "alias-only";',
       'import "alias-published";',
+      'import type { Typed } from "@scope/typed";',
       'import "sealed/hidden";',
       'import "./missing";',
       'import "published";',
@@ -2336,6 +2337,7 @@ test("references to a workspace package without a located file name the package 
     // Nothing is known of a package that only the alias names.
     "alias-only": [],
     "alias-published": undefined,
+    "@scope/typed": undefined,
     "sealed/hidden": [],
     "@demo/undeclared": [target("@demo/undeclared", "packages/undeclared/dist/index.js")],
     // A nested manifest names the file of a directory import.

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edge_kind_selection::EdgeKindFilter;
+use crate::policy_engine::UNLOCATED_TARGETS_PROPERTY;
 use crate::service::{
     DepgraphServiceError, DepgraphServiceResult, RepositoryPathError, RepositoryRelativePath,
 };
@@ -1789,6 +1790,16 @@ fn representative_cycle_dense(
     None
 }
 
+/// A copy without the paths that only the policy evaluation reads. Up to 16 KiB
+/// of them would make one item larger than a small page.
+pub(crate) fn unresolved_evidence(record: &EvidenceRecord) -> EvidenceRecord {
+    let mut record = record.clone();
+    if let Some(properties) = record.properties.as_object_mut() {
+        properties.remove(UNLOCATED_TARGETS_PROPERTY);
+    }
+    record
+}
+
 pub fn unresolved(snapshot: &GraphSnapshot) -> Vec<UnresolvedResult> {
     let unresolved_sites: Vec<&SiteRecord> = snapshot
         .sites
@@ -1831,7 +1842,7 @@ pub fn unresolved(snapshot: &GraphSnapshot) -> Vec<UnresolvedResult> {
                 site: site.clone(),
                 evidence: evidence
                     .get(site.id.as_str())
-                    .map(|records| records.iter().map(|record| (*record).clone()).collect())
+                    .map(|records| records.iter().copied().map(unresolved_evidence).collect())
                     .unwrap_or_default(),
                 phases: phases
                     .get(site.id.as_str())

@@ -161,7 +161,7 @@ function nothingUnlocated({ packages, files, complete }: UnlocatedTargets): bool
 
 /**
  * Total for the paths of one site. Core rejects a scan with an event line above
- * 1 MiB, and `depgraph unresolved` prints the evidence of a site as one item.
+ * 1 MiB.
  */
 const MAX_RECORDED_PATHS_BYTES = 16 * 1024;
 

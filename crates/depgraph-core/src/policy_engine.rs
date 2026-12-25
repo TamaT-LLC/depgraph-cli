@@ -25,9 +25,8 @@ use crate::{
 
 mod unevaluated;
 
-use unevaluated::{
-    FileBoundaryRule, UNLOCATED_TARGETS_PROPERTY, list_unevaluated_references_bounded,
-};
+pub(crate) use unevaluated::UNLOCATED_TARGETS_PROPERTY;
+use unevaluated::{FileBoundaryRule, list_unevaluated_references_bounded};
 
 /// What an evaluation computes. A configuration alone asks for violations only.
 #[derive(Clone, Copy)]

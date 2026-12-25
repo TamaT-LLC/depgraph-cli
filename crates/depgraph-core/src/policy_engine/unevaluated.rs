@@ -31,7 +31,7 @@ use crate::policy::{
 };
 
 /// Site evidence property written by `withUnlocatedTargets` in the Web worker.
-pub(super) const UNLOCATED_TARGETS_PROPERTY: &str = "unlocated_targets";
+pub(crate) const UNLOCATED_TARGETS_PROPERTY: &str = "unlocated_targets";
 
 /// Package node property written by `packageProperties` in the Web worker for a
 /// manifest that only configures a directory of the package around it.

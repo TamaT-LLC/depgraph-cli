@@ -3400,13 +3400,16 @@ export class ModuleResolver {
 /**
  * The missing file of a path alias is not recorded. It matters when the fallback
  * finds nothing either: no target, or only a package that is not installed and
- * that neither the owner nor the root of its workspace depends on. The lockfile
+ * that neither the owner nor the root of its workspace depends on, not even for
+ * its types. The lockfile
  * and other manifests can hold an unrelated package of the same name.
  */
 function afterMissedAlias(fallback: Resolution, dependents: ReadonlyArray<PackageRecord | undefined>): Resolution {
+  const isDeclared = (name: string): boolean => dependents.some((record) => (
+    record?.dependencies.has(name) || record?.dependencies.has(declarationTypesSpecifier(name) ?? name)
+  ));
   const found = fallback.targets.some((target) => (
-    target.kind !== "external_package" || fallback.precision === "exact"
-      || dependents.some((record) => record?.dependencies.has(target.name))
+    target.kind !== "external_package" || fallback.precision === "exact" || isDeclared(target.name)
   ));
   return found ? fallback : { ...fallback, unlocated: { ...(fallback.unlocated ?? NO_UNLOCATED_TARGETS), complete: false } };
 }
