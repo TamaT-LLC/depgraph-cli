@@ -68,6 +68,10 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `extends` に `@tsconfig/node24/tsconfig.json` や `astro/tsconfigs/strict` などのパッケージを指定した設定も、安全のため読み込まないので、この診断の対象です。
 - `next.config.*` と `astro.config.*` にリテラルでない値がある場合も、`web.static_config_unresolved` と `web.executable_config_not_executed` を出します。この 2 種類のファイルは構文解析の対象にもなるため、設定ファイル自身の import が依存グラフに加わります。
 
+## 名前の多い import を取りこぼさない
+
+- 名前をいくつ並べた `import { … } from` と `export { … } from` でも、ファイル間の辺を出します（#745）。これまでは `import` や `export` から 128 トークン以内に `from` がないと、63 個ほどの名前で辺が消え、診断も出ませんでした。
+
 ## Deno の設定ファイルを特別扱いしない
 
 - depgraph は Deno に対応しません。`deno.json` と `deno.jsonc` を `package.json` や `tsconfig.json` と同じプロジェクトの設定ファイルとみなす扱いをやめました。

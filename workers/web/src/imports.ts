@@ -1,7 +1,7 @@
 import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
-import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, LanguageVariant, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
@@ -656,6 +656,71 @@ function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null
   return closeParen !== null && tokens[closeParen + 1]?.kind === SyntaxKind.OpenBraceToken;
 }
 
+const MODULE_CLAUSE_PUNCTUATION: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.OpenBraceToken,
+  SyntaxKind.CloseBraceToken,
+  SyntaxKind.CommaToken,
+  SyntaxKind.AsteriskToken,
+]);
+/** What follows a listed name, as `import` in `{ default as import }`. */
+const AFTER_LISTED_NAME: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.AsKeyword,
+  SyntaxKind.CommaToken,
+  SyntaxKind.CloseBraceToken,
+]);
+
+/** Whether the token is an `import` or `export` that starts a declaration, not a name listed in braces. */
+function startsDeclaration(token: Token, next: Token, insideBraces: boolean): boolean {
+  if (token.kind !== SyntaxKind.ImportKeyword && token.kind !== SyntaxKind.ExportKeyword) return false;
+  return !insideBraces || !AFTER_LISTED_NAME.has(next.kind);
+}
+
+/** Braces can hold anything, so that a malformed list still leads to its module. */
+function belongsToModuleClause({ kind }: Token, insideBraces: boolean): boolean {
+  if (insideBraces) return kind !== SyntaxKind.SemicolonToken;
+  return tokenIsIdentifierOrKeyword(kind)
+    || kind === SyntaxKind.StringLiteral
+    || MODULE_CLAUSE_PUNCTUATION.has(kind);
+}
+
+function endsModuleClause(token: Token, next: Token, insideBraces: boolean): boolean {
+  if (token.kind === SyntaxKind.FromKeyword && isStringToken(next)) return true;
+  return startsDeclaration(token, next, insideBraces) || !belongsToModuleClause(token, insideBraces);
+}
+
+function isInsideBracesAfter({ kind }: Token, insideBraces: boolean): boolean {
+  return kind === SyntaxKind.OpenBraceToken || (insideBraces && kind !== SyntaxKind.CloseBraceToken);
+}
+
+/**
+ * The index of the token that ends the clause of the `import` or `export` at
+ * `declarationIndex`: the `from` before a module specifier, or a token that no
+ * clause contains. The clause has no size limit. Every `import` or `export`
+ * before the returned index is a name listed in braces.
+ */
+function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): number {
+  let insideBraces = false;
+  let index = declarationIndex + 1;
+  // Both `from` and a listed name need a token after them.
+  while (index + 1 < tokens.length && !endsModuleClause(tokens[index]!, tokens[index + 1]!, insideBraces)) {
+    insideBraces = isInsideBracesAfter(tokens[index]!, insideBraces);
+    index += 1;
+  }
+  return index;
+}
+
+/** The index of the `from` before the module specifier of the declaration, or -1. */
+function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
+  return tokens[clauseEnd]?.kind === SyntaxKind.FromKeyword ? clauseEnd : -1;
+}
+
+/** The index of `require` in `import name = require("module")`, or -1. */
+function importEqualsRequireIndex(tokens: readonly Token[], clauseEnd: number): number {
+  const [equals, callee, open] = tokens.slice(clauseEnd, clauseEnd + 3);
+  if (equals?.kind !== SyntaxKind.EqualsToken) return -1;
+  return callee?.value === "require" && open?.kind === SyntaxKind.OpenParenToken ? clauseEnd + 1 : -1;
+}
+
 function namedBindingsAreEntirelyTypeOnly(tokens: readonly Token[], declarationIndex: number, fromIndex: number): boolean {
   const open = declarationIndex + 1;
   if (tokens[open]?.kind !== SyntaxKind.OpenBraceToken) return false;
@@ -856,8 +921,11 @@ export function extractDependencies(
       ...(prepared.precisionHint ? { precisionHint: prepared.precisionHint } : {}),
     });
   }
+  let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
+    // Searching from a listed name would read the rest of its clause again.
+    const isListedName = index < clauseEnd;
     if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
       // `import.meta` is a meta-property, not a declaration or dynamic import.
       // Do not let a later `from`-shaped token in the same statement turn it
@@ -898,24 +966,16 @@ export function extractDependencies(
       if (close !== null) index = close;
       continue;
     }
-    if (token.kind === SyntaxKind.ImportKeyword) {
+    if (token.kind === SyntaxKind.ImportKeyword && !isListedName) {
       const first = tokens[index + 1];
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
       if (parserRange >= 0) matchedTypeOnlyRanges.add(parserRange);
       const sideEffect = isStringToken(first);
       let literalIndex = sideEffect ? index + 1 : -1;
-      let requireIndex = -1;
-      let fromIndex = -1;
-      for (let cursor = index + 1; cursor < Math.min(tokens.length, index + 128); cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.SemicolonToken || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))) break;
-        if (candidate.value === "require" && tokens[cursor + 1]?.kind === SyntaxKind.OpenParenToken) requireIndex = cursor;
-        if (candidate.kind === SyntaxKind.FromKeyword && isStringToken(tokens[cursor + 1])) {
-          fromIndex = cursor;
-          literalIndex = cursor + 1;
-          break;
-        }
-      }
+      clauseEnd = sideEffect ? index : moduleClauseEnd(tokens, index);
+      const fromIndex = moduleFromIndex(tokens, clauseEnd);
+      if (fromIndex >= 0) literalIndex = fromIndex + 1;
+      const requireIndex = importEqualsRequireIndex(tokens, clauseEnd);
       const typeOnly = first?.kind === SyntaxKind.TypeKeyword
         || parserRange >= 0
         || (fromIndex >= 0 && namedBindingsAreEntirelyTypeOnly(tokens, index, fromIndex));
@@ -928,20 +988,12 @@ export function extractDependencies(
       }
       continue;
     }
-    if (token.kind === SyntaxKind.ExportKeyword) {
+    if (token.kind === SyntaxKind.ExportKeyword && !isListedName) {
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
       if (parserRange >= 0) matchedTypeOnlyRanges.add(parserRange);
-      let literalIndex = -1;
-      let fromIndex = -1;
-      for (let cursor = index + 1; cursor < Math.min(tokens.length, index + 128); cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.SemicolonToken || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))) break;
-        if (candidate.kind === SyntaxKind.FromKeyword && isStringToken(tokens[cursor + 1])) {
-          fromIndex = cursor;
-          literalIndex = cursor + 1;
-          break;
-        }
-      }
+      clauseEnd = moduleClauseEnd(tokens, index);
+      const fromIndex = moduleFromIndex(tokens, clauseEnd);
+      const literalIndex = fromIndex >= 0 ? fromIndex + 1 : -1;
       const typeOnly = tokens[index + 1]?.kind === SyntaxKind.TypeKeyword
         || parserRange >= 0
         || (fromIndex >= 0 && namedBindingsAreEntirelyTypeOnly(tokens, index, fromIndex));
