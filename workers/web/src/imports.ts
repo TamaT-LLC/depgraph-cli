@@ -2518,7 +2518,8 @@ export class ModuleResolver {
     candidates: readonly string[];
     searchComplete: boolean;
   }> {
-    const subpath = subpathOf(specifier, record.name);
+    // A dependency that declares a path can name the package differently.
+    const subpath = subpathOf(specifier, packageNameOf(specifier));
     const lookups = new Map<string, PackageFileLookup>();
     const findFiles = (target: string): string[] => (
       memoizeTarget(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
@@ -2571,7 +2572,7 @@ export class ModuleResolver {
   }
 
   /** Where the targets of a resolution lead when all of them are dropped. */
-  #unlocatedTargetsOf({ targets, unlocated }: Resolution): UnlocatedTargets[] {
+  #unlocatedTargetsOfDropped({ targets, unlocated }: Resolution): UnlocatedTargets[] {
     if (targets.length === 0) return [unlocated ?? UNKNOWN_TARGETS];
     const packages = targets.flatMap((target) => target.kind === "workspace_package" ? [{ package: target.package, missingPaths: [] }] : []);
     const files = targets.flatMap((target) => target.kind === "file" ? [repositoryPath(this.#root, target.absolutePath)] : []);
@@ -2608,7 +2609,7 @@ export class ModuleResolver {
   }
 
   /** Where a reference leads when its lookups in the package get no edge. */
-  #unlocatedTargetsIn(record: PackageRecord, candidates: readonly string[], complete: boolean): UnlocatedTargets {
+  #unlocatedTargetsOfLookup(record: PackageRecord, candidates: readonly string[], complete: boolean): UnlocatedTargets {
     // No rule selects a file outside the repository.
     const inRepository = candidates.filter((file) => isWithinRoot(this.#root, file));
     const missing = inRepository.filter((file) => !this.#fileSet.has(file));
@@ -2636,7 +2637,7 @@ export class ModuleResolver {
       // A package without a name otherwise matches by its directory name, which no specifier means.
       const importable = matchedByPath || hasPackageName(record);
       if (entry.targets.length > 0 || !importable) return [];
-      return [this.#unlocatedTargetsIn(record, entry.candidates, entry.searchComplete)];
+      return [this.#unlocatedTargetsOfLookup(record, entry.candidates, entry.searchComplete)];
     }));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
@@ -3059,7 +3060,7 @@ export class ModuleResolver {
           precision: "heuristic",
           targets: [],
           reason: "package_import_target_not_found",
-          unlocated: this.#unlocatedTargetsIn(owner, candidates, true),
+          unlocated: this.#unlocatedTargetsOfLookup(owner, candidates, true),
         }
         : {
           status: "resolved",
@@ -3137,8 +3138,8 @@ export class ModuleResolver {
           nestedFailed && entries.length > 0 ? "package_import_target_partially_unavailable" : null,
         ),
         unlocated: mergeUnlocatedTargets([
-          { ...NO_UNLOCATED_TARGETS, complete: selection.searchComplete && !skipsImport && !aliasMissed },
-          ...tried.flatMap((resolution) => this.#unlocatedTargetsOf(resolution)),
+          { ...NO_UNLOCATED_TARGETS, complete: selection.searchComplete && !skipsImport },
+          ...tried.flatMap((resolution) => this.#unlocatedTargetsOfDropped(resolution)),
         ]),
       };
     }
@@ -3181,7 +3182,7 @@ export class ModuleResolver {
     owner: PackageRecord,
     seen: ReadonlySet<string>,
     depth: number,
-    skipAliases: boolean,
+    aliasMissed: boolean,
     bareLookupDirectory: string,
   ): Promise<Resolution> {
     if (!dependency.literal) {
@@ -3234,17 +3235,18 @@ export class ModuleResolver {
       }
       return builtinResolution(specifier.startsWith("node:") ? specifier : `node:${specifier}`);
     }
-    const aliases = skipAliases ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
-    const aliasMissed = aliases !== null && aliases.length === 0;
+    const aliases = aliasMissed ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
+    // TypeScript falls back to ordinary resolution when a pattern finds no file.
+    if (aliases !== null && aliases.length === 0) {
+      return afterMissedAlias(await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory));
+    }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
-    // A pattern that finds no file falls back to the runtime, as TypeScript
-    // falls back to ordinary resolution.
-    if (isRuntimeProvidedModule(specifier) && (aliases === null || aliasMissed
+    if (isRuntimeProvidedModule(specifier) && (aliases === null
       || (!useTypesCondition && aliases.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
       return builtinResolution(specifier);
     }
-    if (aliases !== null && aliases.length > 0) {
+    if (aliases !== null) {
       return {
         status: "resolved",
         precision: "exact",
@@ -3258,10 +3260,6 @@ export class ModuleResolver {
         ...reasons,
       ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
       || "package_target_not_found"
-    );
-    // The paths of an alias without a file are not recorded.
-    const afterAlias = (unlocated: UnlocatedTargets): UnlocatedTargets => (
-      aliasMissed ? { ...unlocated, complete: false } : unlocated
     );
     if (specifier.startsWith("#")) {
       return await this.#resolvePackageImport(
@@ -3279,7 +3277,7 @@ export class ModuleResolver {
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
       const self = await this.#resolveWorkspacePackages(specifier, [owner], useTypesCondition, moduleKind);
-      return self.targets.length > 0 ? self : { ...self, unlocated: afterAlias(self.unlocated ?? UNKNOWN_TARGETS), reason: unresolvedReason(self.reason) };
+      return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
     const declared = owner.dependencies.get(packageName)?.range ?? null;
@@ -3322,9 +3320,9 @@ export class ModuleResolver {
       const resolution = resolutions[0]!;
       if (resolution.targets.length === 0) {
         return {
-          ...resolution,
           // A published package that cannot be resolved leads nowhere in the workspace.
-          unlocated: resolution.unlocated === undefined ? NO_UNLOCATED_TARGETS : afterAlias(resolution.unlocated),
+          unlocated: NO_UNLOCATED_TARGETS,
+          ...resolution,
           reason: unresolvedReason(resolution.reason, selection.reason),
         };
       }
@@ -3346,9 +3344,7 @@ export class ModuleResolver {
     }
 
     const targets = resolutions.flatMap((resolution) => resolution.targets);
-    const unlocated = mergeUnlocatedTargets(resolutions.flatMap((resolution) => (
-      resolution.unlocated === undefined ? [] : [afterAlias(resolution.unlocated)]
-    )));
+    const unlocated = mergeUnlocatedTargets(resolutions.flatMap((resolution) => resolution.unlocated ?? []));
     const reasons = [...new Set([
       selection.reason,
       ...resolutions.map((resolution) => resolution.reason),
@@ -3375,6 +3371,16 @@ export class ModuleResolver {
       ...(conditions.length > 0 ? { condition: canonicalizeCondition({ op: "any", conditions }) } : {}),
     };
   }
+}
+
+/**
+ * The missing file of a path alias is not recorded. It matters only when the
+ * fallback finds nothing either: no target, or a package that no manifest,
+ * lockfile, or installation knows.
+ */
+function afterMissedAlias(fallback: Resolution): Resolution {
+  const found = fallback.targets.some((target) => target.kind !== "external_package" || target.version !== "unknown");
+  return found ? fallback : { ...fallback, unlocated: { ...(fallback.unlocated ?? NO_UNLOCATED_TARGETS), complete: false } };
 }
 
 /** One entry per package, in a canonical order. */

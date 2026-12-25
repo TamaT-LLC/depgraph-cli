@@ -100,10 +100,11 @@ impl<'a> WorkspaceLayout<'a> {
         None
     }
 
-    /// The packages that a file belongs to once one of the paths exists.
+    /// IDs of the packages that a file at one of the paths counts for.
     fn owners_of(&self, paths: &[&str]) -> BTreeSet<&'a str> {
         let owners = paths.iter().filter_map(|path| self.owner_of(path));
-        owners.map(|owner| owner.id.as_str()).collect()
+        let packages = owners.flat_map(|owner| self.packages_of_files_in(owner));
+        packages.map(|package| package.id.as_str()).collect()
     }
 
     /// Like the Web worker, gives a file outside every package to the first one.

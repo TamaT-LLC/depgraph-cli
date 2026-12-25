@@ -7793,6 +7793,12 @@ mod tests {
         }
     }
 
+    fn workspace_package_node(id: &str, locator: &str, directory: &str) -> NodeRecord {
+        let mut package = package_node(id, locator);
+        package.properties["workspace_path"] = json!(directory);
+        package
+    }
+
     /// `src/ui/a.ts` names the workspace package `lib`, whose declared output
     /// was never built.
     fn unlocated_package_fixture() -> GraphSnapshot {
@@ -7814,11 +7820,14 @@ mod tests {
             }),
             ..evidence("site:a-imports-lib", 0)
         });
-        let mut package = NodeRecord {
+        let package = NodeRecord {
             locator: "package://npm:workspace:@demo/lib@1.0.0#packages/lib".to_owned(),
-            ..package_node("package:lib", "npm:workspace:@demo/lib@1.0.0#packages/lib")
+            ..workspace_package_node(
+                "package:lib",
+                "npm:workspace:@demo/lib@1.0.0#packages/lib",
+                "packages/lib",
+            )
         };
-        package.properties["workspace_path"] = json!("packages/lib");
         graph.nodes.push(package);
         for (id, path, package) in [
             ("lib", "packages/lib/src/index.ts", "lib"),
@@ -8091,15 +8100,14 @@ mod tests {
         let file = graph.nodes.iter_mut().find(|node| node.id == "lib");
         file.context("the fixture has a source file")?.properties["package_id"] =
             json!("package:lib-src");
-        let mut nested = package_node(
+        let mut nested = workspace_package_node(
             "package:lib-src",
             "npm:workspace:src@0.0.0#packages/lib/src",
+            "packages/lib/src",
         );
-        nested.properties["workspace_path"] = json!("packages/lib/src");
         nested.properties["unnamed_manifest"] = json!(true);
         graph.nodes.push(nested);
-        let mut rule = rule(PolicyRuleKind::LayerBoundary);
-        rule.target = selector("packages/lib/src/**");
+        let rule = rule_targeting(selector("packages/lib/src/**"));
         let result = evaluate_policy("snapshot", &graph, &config(rule))?;
         assert_eq!(result.unevaluated_references.len(), 1);
         assert_eq!(
@@ -8113,11 +8121,11 @@ mod tests {
     fn the_owner_of_a_path_follows_from_the_package_directories() -> Result<()> {
         let mut graph = unlocated_package_fixture();
         for (name, directory) in [("root", "."), ("nested", "packages/lib/nested")] {
-            let mut package = package_node(
+            let package = workspace_package_node(
                 &format!("package:{name}"),
                 &format!("npm:workspace:{name}@1.0.0#{directory}"),
+                directory,
             );
-            package.properties["workspace_path"] = json!(directory);
             graph.nodes.push(package);
         }
         graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
@@ -8137,8 +8145,7 @@ mod tests {
             ("packages/lib/nested/dist/**", "nested", "root"),
         ] {
             for (package, listed) in [(owner, 1), (other, 0)] {
-                let mut rule = rule(PolicyRuleKind::LayerBoundary);
-                rule.target = scoped(path, package);
+                let rule = rule_targeting(scoped(path, package));
                 let result = evaluate_policy("snapshot", &graph, &config(rule))?;
                 let references = result.unevaluated_references;
                 assert_eq!(references.len(), listed, "{path} {package}");
@@ -8156,34 +8163,45 @@ mod tests {
     #[test]
     fn a_missing_path_in_another_package_is_checked_with_its_owner() -> Result<()> {
         let mut graph = unlocated_package_fixture();
-        let mut other = package_node(
+        let other = workspace_package_node(
             "package:other",
             "npm:workspace:@demo/other@1.0.0#packages/other",
+            "packages/other",
         );
-        other.properties["workspace_path"] = json!("packages/other");
-        graph.nodes.push(other);
+        let mut unnamed = workspace_package_node(
+            "package:other-esm",
+            "npm:workspace:esm@0.0.0#packages/other/esm",
+            "packages/other/esm",
+        );
+        unnamed.properties["unnamed_manifest"] = json!(true);
+        graph.nodes.extend([other, unnamed]);
         let config = config(rule_targeting(selector("packages/other/src/**")));
         let result = evaluate_policy("snapshot", &graph, &config)?;
         assert!(result.unevaluated_references.is_empty());
 
-        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
-            json!(["packages/other/dist/index.js"]);
-        let result = evaluate_policy("snapshot", &graph, &config)?;
-        assert_eq!(result.unevaluated_references.len(), 1);
-        let reference = &result.unevaluated_references[0];
-        assert_eq!(reference.target_package.id, "package:lib");
-        assert_eq!(reference.missing_paths, ["packages/other/dist/index.js"]);
+        for path in [
+            "packages/other/dist/index.js",
+            "packages/other/esm/index.js",
+        ] {
+            graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
+                json!([path]);
+            let result = evaluate_policy("snapshot", &graph, &config)?;
+            assert_eq!(result.unevaluated_references.len(), 1, "{path}");
+            let reference = &result.unevaluated_references[0];
+            assert_eq!(reference.target_package.id, "package:lib");
+            assert_eq!(reference.missing_paths, [path]);
+        }
         Ok(())
     }
 
     #[test]
     fn a_file_found_for_a_failed_branch_is_checked_with_its_owner() -> Result<()> {
         let mut graph = unlocated_package_fixture();
-        let mut other = package_node(
+        let other = workspace_package_node(
             "package:other",
             "npm:workspace:@demo/other@1.0.0#packages/other",
+            "packages/other",
         );
-        other.properties["workspace_path"] = json!("packages/other");
         graph.nodes.push(other);
         graph.evidence[1].properties["unlocated_targets"]["files"] =
             json!(["packages/other/src/index.ts"]);
@@ -8192,8 +8210,7 @@ mod tests {
             ("packages/**", vec!["package:lib", "package:other"]),
             ("src/data/**", vec![]),
         ] {
-            let mut rule = rule(PolicyRuleKind::LayerBoundary);
-            rule.target = selector(target);
+            let rule = rule_targeting(selector(target));
             let result = evaluate_policy("snapshot", &graph, &config(rule))?;
             let packages = result.unevaluated_references.iter();
             let packages: Vec<_> = packages

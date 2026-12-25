@@ -2101,7 +2101,7 @@ test("references to a workspace package without a located file name the package 
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", linked: "link:../linked" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
@@ -2127,7 +2127,7 @@ test("references to a workspace package without a located file name the package 
       },
     }),
     "packages/app/tsconfig.json": JSON.stringify({
-      compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"] } },
+      compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"], "alias-published": ["./gone.ts"], "sealed/hidden": ["./gone.ts"] } },
     }),
     "packages/app/node_modules/sealed/package.json": JSON.stringify({ name: "sealed", version: "1.0.0", exports: { ".": "./index.js" } }),
     "packages/app/node_modules/sealed/index.js": "export {};\n",
@@ -2152,6 +2152,7 @@ test("references to a workspace package without a located file name the package 
       'import type { Theme } from "@demo/legacy/theme";',
       'import "config";',
       'import "linked";',
+      'import "renamed/browser";',
       'import "@demo/undeclared";',
       'import "@demo/ranged/button";',
       'import "@demo/ranged/dist/worker.js?worker";',
@@ -2175,6 +2176,8 @@ test("references to a workspace package without a located file name the package 
       'import "@demo/root";',
       'import type { Typed } from "@demo/lib/typed";',
       'import "alias-only";',
+      'import "alias-published";',
+      'import "sealed/hidden";',
       'import "./missing";',
       'import "published";',
     ].join("\n"),
@@ -2253,7 +2256,7 @@ test("references to a workspace package without a located file name the package 
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
   // Each of these searches meets a limit, a `#` target that it does not follow,
   // or a path alias without a file.
-  const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "#a0", "#a39", "#c0", "#deep"]);
+  const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "alias-only", "sealed/hidden", "#a0", "#a39", "#c0", "#deep"]);
   // One missing condition drops the edge to the file of another one as well.
   const filesWithoutEdge: Record<string, string[]> = {
     "#partial": ["packages/source/index.ts"],
@@ -2302,10 +2305,15 @@ test("references to a workspace package without a located file name the package 
     // means. A dependency that declares the path does select it.
     config: undefined,
     linked: [target("linked", "packages/linked/dist/index.js", "packages/linked/index.*", "packages/linked/index/index.*")],
+    // The dependency has another name than the package at its path.
+    "renamed/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
     "#card": [target("app", "packages/app/dist/card.json")],
     "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
-    "alias-only": undefined,
     // A path alias without a file falls back to the package of the same name.
+    // Nothing is known of a package that only the alias names.
+    "alias-only": [],
+    "alias-published": undefined,
+    "sealed/hidden": [],
     "@demo/undeclared": [target("@demo/undeclared", "packages/undeclared/dist/index.js")],
     // A nested manifest names the file of a directory import.
     "@demo/ranged/button": [target(

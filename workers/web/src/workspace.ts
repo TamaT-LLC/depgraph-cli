@@ -1367,10 +1367,9 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
 }
 
 /**
- * No import can name a package whose manifest has no name, unless a dependency
- * declares its path under another name. The manifest may only
- * configure a directory of the package around it, as `{"type":"module"}` does,
- * so core counts its files for both.
+ * Without a name in the manifest, the name of the record is that of the
+ * directory, which no import means. Only a dependency that declares the path
+ * can select the package.
  */
 export function hasPackageName({ manifest }: PackageRecord): boolean {
   return stringValue(manifest.name, "") !== "";
@@ -1385,6 +1384,8 @@ export function packageProperties(record: PackageRecord, manager: string): Recor
     manifest_path: record.manifestPath,
     locator: record.locator,
     workspace: true,
+    // Such a manifest may only configure a directory of the package around it, as
+    // `{"type":"module"}` does, so core counts its files for both.
     ...(hasPackageName(record) ? {} : { unnamed_manifest: true }),
   };
 }
