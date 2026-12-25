@@ -296,6 +296,11 @@ fn astro_text_that_only_looks_like_an_import_is_not_an_unknown_dependency() -> R
     write(temp.path(), "package.json", r#"{"name":"site"}"#)?;
     write(
         temp.path(),
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"*":["./types/*"]}}}"#,
+    )?;
+    write(
+        temp.path(),
         "src/pages/index.astro",
         "<p>Don't load it with import('your-library')</p>\n\
          <script src=\"analytics.js\" defer></script>\n\

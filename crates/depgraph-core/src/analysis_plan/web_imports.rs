@@ -32,8 +32,8 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
 
 /// Collects what the template of an Astro file may load. An apostrophe in the
 /// markup looks like the start of a string and hides code from [`extract`], so
-/// scripts and `import()` calls are read on their own. Prose and scripts that
-/// Astro does not process can match too.
+/// scripts, `import()` and `require()` calls are read on their own. Prose and
+/// scripts that Astro does not process can match too.
 pub(super) fn extract_astro_template(text: &str) -> Result<Vec<String>> {
     let mut imports = Vec::new();
     for script in text.split("<script").skip(1) {
@@ -45,7 +45,9 @@ pub(super) fn extract_astro_template(text: &str) -> Result<Vec<String>> {
         }
     }
     imports.extend(
-        text.match_indices("import")
+        ["import", "require"]
+            .into_iter()
+            .flat_map(|keyword| text.match_indices(keyword))
             .filter_map(|(at, keyword)| skip_trivia(&text[at + keyword.len()..]).strip_prefix('('))
             .filter_map(|argument| leading_quoted_value(skip_trivia(argument)))
             .map(str::to_owned),
@@ -525,6 +527,7 @@ mod tests {
 <script-list src="./element.ts"></script-list>
 {(await import("./expression")).value}
 {import ("./spaced")}
+{require("./required.cjs").label}
 {import(/* import later */ "./important")}
 <script>
   import { track } from "./track";
@@ -539,6 +542,7 @@ mod tests {
                 "./expression",
                 "./hoisted.ts",
                 "./important",
+                "./required.cjs",
                 "./single.ts",
                 "./spaced",
                 "./template.ts",
