@@ -1,10 +1,10 @@
 import path from "node:path";
-import { builtinModules, isBuiltin } from "node:module";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
+import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -1853,12 +1853,6 @@ function typeScriptPathPatternsOverlap(left: string, right: string): boolean {
     && (leftSuffix.endsWith(rightSuffix) || rightSuffix.endsWith(leftSuffix));
 }
 
-const NODE_BUILTIN_SPECIFIERS = [...new Set(builtinModules.flatMap((specifier) => (
-  specifier.startsWith("node:")
-    ? [specifier, specifier.slice("node:".length)]
-    : [specifier, `node:${specifier}`]
-)))];
-
 function typeScriptPathPatternCanMatchNodeBuiltin(pattern: string): boolean {
   return typeScriptPathPatternsOverlap(pattern, "node:*")
     || NODE_BUILTIN_SPECIFIERS.some((specifier) => typeScriptPathPatternMatches(pattern, specifier));
@@ -1920,7 +1914,7 @@ interface PackageFileTargets {
 }
 
 function isDeclarationPackageSpecifier(specifier: string): boolean {
-  return /^(?:@[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)?[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9_.-]+)*$/u.test(specifier) && !isBuiltin(specifier);
+  return /^(?:@[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)?[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9_.-]+)*$/u.test(specifier) && nodeBuiltinLocator(specifier) === null;
 }
 
 function singlePackageFileSelection(selection: PackageFileTargets): boolean {
@@ -2279,7 +2273,7 @@ export class ModuleResolver {
           || request.specifier.startsWith(".")
           || request.specifier.startsWith("/")
           || request.specifier.startsWith("node:")
-          || isBuiltin(request.specifier)
+          || nodeBuiltinLocator(request.specifier) !== null
           || !this.#fileSet.has(sourceFile)
           || !isWithinRoot(this.#root, sourceFile)
         ) continue;
@@ -3312,17 +3306,16 @@ export class ModuleResolver {
         reason: null,
       };
     }
-    if (specifier.startsWith("node:") || isBuiltin(specifier)) {
-      if (!isBuiltin(specifier)) {
-        return {
-          status: "unresolved",
-          precision: "heuristic",
-          targets: [],
-          reason: "unknown_node_builtin",
-          unlocated: NO_UNLOCATED_TARGETS,
-        };
-      }
-      return builtinResolution(specifier.startsWith("node:") ? specifier : `node:${specifier}`);
+    const builtin = nodeBuiltinLocator(specifier);
+    if (builtin !== null) return builtinResolution(builtin);
+    if (specifier.startsWith("node:")) {
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: "unknown_node_builtin",
+        unlocated: NO_UNLOCATED_TARGETS,
+      };
     }
     const aliases = aliasMissed ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
     // TypeScript falls back to ordinary resolution when a pattern finds no file.

@@ -16,6 +16,7 @@ import {
   type TypeScriptSyntaxToken,
   type UnlocatedTargets,
 } from "./imports";
+import { nodeBuiltinCliFlag } from "./node-builtins";
 import { analysisContentHash } from "./source-fingerprint";
 import {
   sourceLineStarts,
@@ -130,6 +131,12 @@ function rawDependencyTargetKey(target: TypeScriptRawDependencyTarget): string {
     case "external": return `external:${target.locator}:${target.displayName}`;
     case "unknown": return "unknown";
   }
+}
+
+/** Records the Node.js CLI flag that the target needs, when it is a builtin behind one. */
+function withNodeCliFlag(evidence: Evidence, target: ResolvedTarget): Evidence {
+  const flag = target.kind === "external_package" ? nodeBuiltinCliFlag(target.locator) : null;
+  return flag === null ? evidence : { ...evidence, properties: { ...evidence.properties, node_cli_flag: flag } };
 }
 
 function appendTargetCondition(map: Map<string, Condition[]>, key: string, condition: Condition): void {
@@ -1307,8 +1314,9 @@ class GraphBuilder {
     const targets = resolution.targets.map((target, index) => ({
       node: this.targetNode(target),
       condition: resolution.targetConditions?.[index] ?? condition,
+      evidence: withNodeCliFlag(raw.evidence, target),
     }));
-    if (resolution.status === "unresolved") targets.push({ node: this.unknownNode(), condition });
+    if (resolution.status === "unresolved") targets.push({ node: this.unknownNode(), condition, evidence: raw.evidence });
     targets.sort((left, right) => compareById(left.node, right.node));
     const siteId = stableId("site", {
       repository: this.#workspace.repositoryIdentity,
@@ -1355,7 +1363,7 @@ class GraphBuilder {
         resolution_status: resolution.status,
         precision: resolution.precision,
         generated,
-        evidence: [raw.evidence],
+        evidence: [target.evidence],
       });
     }
   }
