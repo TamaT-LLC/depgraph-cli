@@ -1,4 +1,3 @@
-import { isBuiltin } from "node:module";
 import {
   ModifierFlags,
   SignatureKind,
@@ -43,6 +42,7 @@ import type {
   TypeScriptSemanticSource,
 } from "./typescript-semantic";
 import { isRuntimeProvidedModule, scanTypeScriptSyntaxTokens } from "./imports";
+import { nodeBuiltinLocator } from "./node-builtins";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
 import {
   isTypeUseTargetKind,
@@ -1007,9 +1007,8 @@ function canonicalExternalLocator(locator: string): boolean {
 function externalTarget(specifier: string, symbolName?: string): TypeScriptRawDependencyTarget {
   const identity = specifier.startsWith("typescript:stdlib:")
     ? specifier
-    : isBuiltin(specifier)
-      ? specifier.startsWith("node:") ? specifier : `node:${specifier}`
-      : isRuntimeProvidedModule(specifier) ? specifier : `npm:${packageName(specifier)}`;
+    : nodeBuiltinLocator(specifier)
+      ?? (isRuntimeProvidedModule(specifier) ? specifier : `npm:${packageName(specifier)}`);
   return {
     kind: "external",
     locator: identity,

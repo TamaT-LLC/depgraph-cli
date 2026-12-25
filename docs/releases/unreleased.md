@@ -28,6 +28,12 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - 宣言と違う版で解析した結果には `semantic-complete` を付けません。理由に `rust-toolchain-differs-from-baseline` を、診断に `RUST_TOOLCHAIN_BEST_EFFORT` を記録します。1.93.1 より後に加わった言語機能や標準ライブラリの API は、未解決になることがあります。
 - リポジトリが宣言した Rust は起動もダウンロードもしません。`nightly-fork` のような独自のツールチェーンの名前と、読み取れない宣言では、これまでどおり構文解析だけを行います。
 
+## Node.js の組み込みモジュールを、実行中の Node.js の版によらず判定する
+
+- これまでは、ワーカーを動かしている Node.js の一覧で組み込みモジュールを判定していたため、同じリポジトリでも Node.js 24 と 26 で結果が変わりました。今後は、24 と 26 の組み込みモジュールを合わせた固定の一覧で判定します。
+- `node:ffi`、`node:quic`、`node:dtls`、`node:vfs`、`node:bench`、`node:stream/iter`、`node:zlib/iter` などを `external` として解決します。Node.js 26 が起動時のフラグなしでは読み込めないものは、ソースの import を表す辺（`phase` が `source`）の根拠の `node_cli_flag` に `--experimental-vfs` などを記録します。
+- `ffi`、`quic`、`vfs` など、`node:` を付けない名前は npm のパッケージとして扱います。一覧にない `node:*` は、これまでどおり未解決です。
+
 ## `cloudflare:workers` をランタイム提供の外部依存として扱う
 
 - Web の解析計画とワーカーは、specifier が `cloudflare:workers` と完全に一致する通常の import と type-only import を、ランタイムが提供する外部依存 `package://cloudflare:workers` として解決します。辺は `resolution_status: external`、`precision: exact` で、根拠位置を保持します。
