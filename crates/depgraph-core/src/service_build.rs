@@ -156,7 +156,11 @@ impl DepgraphService {
 
         resolve_build_inner(self, request, cancellation)
             .await
-            .map_err(DepgraphServiceError::project_execution)
+            .map_err(|error| {
+                error
+                    .downcast::<DepgraphServiceError>()
+                    .unwrap_or_else(DepgraphServiceError::project_execution)
+            })
     }
 }
 
@@ -180,7 +184,19 @@ async fn resolve_build_inner(
         create_build_execution_request(root)?
     };
     let mut store = Store::open(store_path)?;
+    // build の昇格先は Store 全体の current。参照時と違い、他の root
+    // が current の間は古い親に戻って build を重ねることも許可しない。
     let base_scan_id = store.latest_successful_id()?;
+    let current = store.current_snapshot_id()?;
+    service.bind_snapshot_root(&mut store)?;
+    if let Some(id) = &base_scan_id
+        && store.scan(id)?.is_none()
+    {
+        return Err(DepgraphServiceError::NotFound.into());
+    }
+    if current != store.current_snapshot_id()? {
+        return Err(DepgraphServiceError::NotFound.into());
+    }
     let mut cache_input = None;
     let mut cache_key = None;
     let mut compiler_cache_input = None;

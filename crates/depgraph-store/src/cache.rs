@@ -137,6 +137,7 @@ pub struct CacheEntryCounts {
 
 #[derive(Debug, Clone)]
 pub struct ValidatedScanCacheHit {
+    target_scan_id: String,
     snapshot_id: String,
     data_version: i64,
     total_changes: u64,
@@ -1042,6 +1043,7 @@ impl Store {
             seal_verified = false;
         }
         Ok(Some(ValidatedScanCacheHit {
+            target_scan_id: scan_id.to_owned(),
             snapshot_id: semantic_entry.snapshot_id,
             data_version,
             total_changes,
@@ -1051,9 +1053,8 @@ impl Store {
         }))
     }
 
-    /// Publishes a cache hit by adding a source alias to the already validated,
-    /// immutable completed snapshot. No repository-complete graph rows are
-    /// cloned into the new scan attempt.
+    /// 同じ root では検証済みのスナップショットに別名を追加する。
+    /// 別 root のヒットではグラフだけを再利用し、所有者と履歴は分離する。
     pub fn promote_validated_scan_cache_hit(
         &mut self,
         scan_id: &str,
@@ -1070,6 +1071,9 @@ impl Store {
         hit: &ValidatedScanCacheHit,
         validate_before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        if hit.target_scan_id != scan_id {
+            bail!("cache hit was validated for a different scan");
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1109,40 +1113,79 @@ impl Store {
         if mutation_count != 0 || populated_tables != 0 {
             bail!("cache target scan changed before promotion");
         }
-        let source_project_code_executed: bool = tx.query_row(
-            "SELECT project_code_executed FROM scans WHERE id=?1",
-            [&source.scan_id],
-            |row| row.get(0),
+        let (executed, same_root, parent, revision): (bool, bool, Option<String>, Option<String>) = tx.query_row(
+            "SELECT s.project_code_executed, s.root=t.root, t.parent_snapshot_id, t.source_revision
+               FROM scans s JOIN scans t ON t.id=?2 WHERE s.id=?1",
+            params![source.scan_id, scan_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         )?;
-        if source_project_code_executed {
+        if executed {
             bail!("a scan that executed project code cannot be promoted in safe mode");
+        }
+        if !same_root {
+            if !seal_still_verified && completed_snapshot_seal_table_exists(&tx)? {
+                verify_completed_snapshot_seal(&tx, &hit.snapshot_id)?;
+            }
+            Self::clone_scan_rows(&tx, source, scan_id)?;
         }
         let completed_at = now();
         let updated_scan = tx.execute(
-            "UPDATE scans
-                SET status='completed', completed_at=?2,
-                    project_code_executed=?3
+            "UPDATE scans SET status='completed', completed_at=?2, project_code_executed=0
               WHERE id=?1",
-            params![scan_id, completed_at, source_project_code_executed],
+            params![scan_id, completed_at],
         )?;
-        let inserted_source = tx.execute(
-            "INSERT INTO snapshot_sources(
-                source_kind, source_attempt_id, snapshot_id, promoted_at
-             ) VALUES ('scan', ?1, ?2, ?3)",
-            params![scan_id, hit.snapshot_id, completed_at],
-        )?;
-        let upserted_current = tx.execute(
+        let promoted_id = if same_root {
+            let inserted_source = tx.execute(
+                "INSERT INTO snapshot_sources(
+                    source_kind, source_attempt_id, snapshot_id, promoted_at
+                 ) VALUES ('scan', ?1, ?2, ?3)",
+                params![scan_id, hit.snapshot_id, completed_at],
+            )?;
+            let expected_writes = (updated_scan + inserted_source) as u64;
+            if changes_at_tx_start.checked_add(expected_writes) != Some(tx.total_changes()) {
+                seal_still_verified = false;
+            }
+            promote_completed_snapshot_with_seal_state(&tx, &hit.snapshot_id, seal_still_verified)?;
+            hit.snapshot_id.clone()
+        } else {
+            // 別 root から取り込む完全なグラフには、その時点での Store
+            // 全体の親を付けない。同じ内容の再ヒットで同じ ID を解決し、
+            // 昇格の競合判定にだけスキャン開始時のポインタを使う。
+            let id = create_completed_snapshot(
+                &tx,
+                SnapshotSource {
+                    source_kind: "scan",
+                    source_attempt_id: scan_id,
+                    scan_id,
+                    build_attempt_id: None,
+                    runtime_import_id: None,
+                    runtime_session_ids: &[],
+                    parent_snapshot_id: None,
+                    source_revision: revision.as_deref(),
+                    created_at: &completed_at,
+                },
+            )?;
+            if !super::snapshot::promote_completed_snapshot_if_current_parent(
+                &tx,
+                &id,
+                parent.as_deref(),
+                false,
+            )? {
+                bail!("current snapshot changed before cross-repository cache promotion");
+            }
+            id
+        };
+        let before_success = tx.total_changes();
+        tx.execute(
             "INSERT INTO current_successful(singleton, scan_id) VALUES (1, ?1)
              ON CONFLICT(singleton) DO UPDATE SET scan_id=excluded.scan_id",
             [scan_id],
         )?;
-        // Verify no trigger fired additional writes during the three metadata
-        // statements before skipping redundant storage-seal re-hashing.
-        let expected_writes = (updated_scan + inserted_source + upserted_current) as u64;
-        if changes_at_tx_start.checked_add(expected_writes) != Some(tx.total_changes()) {
-            seal_still_verified = false;
+        if before_success.checked_add(1) != Some(tx.total_changes())
+            && completed_snapshot_seal_table_exists(&tx)?
+        {
+            verify_completed_snapshot_seal(&tx, &promoted_id)?;
         }
-        promote_completed_snapshot_with_seal_state(&tx, &hit.snapshot_id, seal_still_verified)?;
         validate_before_commit().context("cache hit pre-commit validation failed")?;
         tx.commit()?;
         Ok(())
@@ -1214,26 +1257,35 @@ impl Store {
         target_scan_id: &str,
     ) -> Result<()> {
         self.validate_snapshot_for_layer(CacheLayer::Semantic, snapshot_id)?;
-        let mut source = self
+        let source = self
             .completed_snapshot(snapshot_id)?
             .context("validated cache snapshot disappeared")?;
+        let tx = self.connection.transaction()?;
+        Self::clone_scan_rows(&tx, source, target_scan_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn clone_scan_rows(
+        tx: &rusqlite::Transaction<'_>,
+        mut source: super::CompletedSnapshotRecord,
+        target_scan_id: &str,
+    ) -> Result<()> {
         let mut overlay_scan_ids = Vec::new();
-        while scan_is_semantic_noop_overlay(&self.connection, &source.scan_id)? {
+        while scan_is_semantic_noop_overlay(tx, &source.scan_id)? {
             overlay_scan_ids.push(source.scan_id.clone());
             let parent_snapshot_id = source
                 .parent_snapshot_id
                 .as_deref()
                 .context("semantic no-op cache snapshot has no parent")?;
-            source = self
-                .completed_snapshot(parent_snapshot_id)?
+            source = super::load_completed_snapshot_record(tx, parent_snapshot_id)?
                 .context("semantic no-op cache parent disappeared")?;
             if source.source_kind != "scan" {
                 bail!("semantic cache overlay parent is not a completed scan snapshot");
             }
         }
         let source_scan_id = source.scan_id;
-        let tx = self.connection.transaction()?;
-        ensure_scan_staging(&tx, target_scan_id)?;
+        ensure_scan_staging(tx, target_scan_id)?;
         let source_status: String = tx.query_row(
             "SELECT status FROM scans WHERE id=?1",
             [&source_scan_id],
@@ -1309,7 +1361,8 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated)
-             SELECT ?1, adapter, stderr, truncated FROM adapter_logs WHERE scan_id=?2",
+             SELECT ?1, adapter, stderr, truncated FROM adapter_logs WHERE scan_id=?2
+                   AND (SELECT root FROM scans WHERE id=?1)=(SELECT root FROM scans WHERE id=?2)",
             params![target_scan_id, source_scan_id],
         )?;
         for overlay_scan_id in overlay_scan_ids.iter().rev() {
@@ -1330,6 +1383,7 @@ impl Store {
                 "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated)
                  SELECT ?1, adapter, stderr, truncated
                    FROM adapter_logs WHERE scan_id=?2
+                   AND (SELECT root FROM scans WHERE id=?1)=(SELECT root FROM scans WHERE id=?2)
                  ON CONFLICT(scan_id, adapter) DO UPDATE SET
                     stderr=excluded.stderr,
                     truncated=excluded.truncated",
@@ -1343,7 +1397,6 @@ impl Store {
               WHERE id=?1",
             params![target_scan_id, source_scan_id],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -2207,6 +2260,46 @@ mod tests {
                 && event.outcome == "hit"
                 && event.reason == "validated"
         }));
+    }
+
+    #[test]
+    fn cross_root_cache_hit_is_atomic_and_does_not_copy_private_logs() -> Result<()> {
+        let alpha = tempfile::tempdir()?;
+        let bravo = tempfile::tempdir()?;
+        let mut store = Store::open_in_memory()?;
+        let a = complete_fixture_scan(&mut store, "source", alpha.path());
+        let (syntax, semantic) = scan_cache_keys();
+        store.store_snapshot_cache(&syntax, &a, Some("source"), None)?;
+        store.store_snapshot_cache(&semantic, &a, Some("source"), None)?;
+        store.start_scan("target", bravo.path(), false)?;
+        let hit = store
+            .lookup_scan_cache(&syntax, &semantic, "target")?
+            .context("cache hit")?;
+        let error = store
+            .promote_validated_scan_cache_hit_with_precommit("target", &hit, || {
+                bail!("filesystem proof changed")
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("pre-commit validation failed"),
+            "{error:#}"
+        );
+        assert_eq!(store.current_snapshot_id()?.as_ref(), Some(&a));
+        assert_eq!(store.snapshot_id_for_source("scan", "target")?, None);
+        assert_eq!(store.latest_successful_id()?.as_deref(), Some("source"));
+        assert_eq!(store.scan("target")?.context("target")?.status, "staging");
+        store.promote_validated_scan_cache_hit("target", &hit)?;
+        let b = store.current_snapshot_id()?.context("bravo current")?;
+        assert_ne!(a, b);
+        assert!(store.verify_snapshot_integrity(&b)?.valid);
+        let source = store.load_snapshot("source")?;
+        let target = store.load_snapshot("target")?;
+        assert_eq!(source.nodes.len(), 2);
+        assert_eq!(source.nodes, target.nodes);
+        assert_eq!(source.edges, target.edges);
+        assert_eq!(source.adapter_logs.len(), 1);
+        assert!(target.adapter_logs.is_empty());
+        Ok(())
     }
 
     #[test]

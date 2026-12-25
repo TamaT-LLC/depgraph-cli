@@ -289,6 +289,15 @@ fn seed_protected_snapshots(
     keep_recent_anonymous: usize,
     include_runtime_sessions: bool,
 ) -> Result<()> {
+    if table_exists(connection, "displaced_repository_currents")? {
+        connection.execute_batch(
+            "INSERT OR IGNORE INTO temp._gc_protected_snapshots(id)
+             SELECT snapshot_id FROM displaced_repository_currents;
+             INSERT OR IGNORE INTO temp._gc_protected_snapshots(id)
+             SELECT ss.snapshot_id FROM displaced_repository_currents d
+             JOIN snapshot_sources ss ON ss.source_kind='scan' AND ss.source_attempt_id=d.scan_id;",
+        )?;
+    }
     connection.execute_batch(
         "INSERT OR IGNORE INTO temp._gc_protected_snapshots(id)
          SELECT snapshot_id FROM current_completed_snapshot WHERE singleton=1;

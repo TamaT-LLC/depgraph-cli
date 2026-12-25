@@ -1749,6 +1749,47 @@ fn completed_snapshot_identity_with_parent_policy(
     source_revision: Option<&str>,
     allow_pruned_unlayered_parent: bool,
 ) -> Result<(String, Vec<String>)> {
+    let (id, profiles) = graph_snapshot_identity(
+        connection,
+        scan_id,
+        build_attempt_id,
+        runtime_session_ids,
+        parent_snapshot_id,
+        source_revision,
+        allow_pruned_unlayered_parent,
+    )?;
+    // 通常の ID はチェックアウト先に依存しない。親・revision・グラフが
+    // すべて同じでも、他の root の名前や作成試行を共有してはならない。
+    let root: String =
+        connection.query_row("SELECT root FROM scans WHERE id=?1", [scan_id], |row| {
+            row.get(0)
+        })?;
+    let mut digest = Sha256::new();
+    digest.update(b"depgraph-shared-snapshot-v1\0");
+    digest.update(id.as_bytes());
+    digest.update(root.as_bytes());
+    let scoped_id = format!("snapshot:sha256:{:x}", digest.finalize());
+    // 元の ID が GC された後も、保存済みの派生 ID は同じ方法で検証する。
+    let scoped: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM completed_snapshots c JOIN scans s ON s.id=c.scan_id
+                        WHERE c.id=?1 AND s.root<>?2)
+             OR EXISTS(SELECT 1 FROM completed_snapshots c JOIN scans s ON s.id=c.scan_id
+                        WHERE c.id=?3 AND s.root=?2)",
+        params![id, root, scoped_id],
+        |row| row.get(0),
+    )?;
+    Ok((if scoped { scoped_id } else { id }, profiles))
+}
+
+fn graph_snapshot_identity(
+    connection: &Connection,
+    scan_id: &str,
+    build_attempt_id: Option<&str>,
+    runtime_session_ids: &[String],
+    parent_snapshot_id: Option<&str>,
+    source_revision: Option<&str>,
+    allow_pruned_unlayered_parent: bool,
+) -> Result<(String, Vec<String>)> {
     if build_attempt_id.is_none()
         && runtime_session_ids.is_empty()
         && incremental::scan_is_semantic_noop_overlay(connection, scan_id)?
@@ -2413,6 +2454,15 @@ fn create_completed_snapshot_inner(
     )?;
     let stored = load_completed_snapshot_record(connection, &snapshot_id)?
         .context("completed snapshot insert was not visible")?;
+    if stored.scan_id != source.scan_id
+        && !connection.query_row(
+            "SELECT a.root=b.root FROM scans a JOIN scans b ON b.id=?2 WHERE a.id=?1",
+            params![stored.scan_id, source.scan_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        bail!("completed snapshot belongs to another repository");
+    }
     if stored.parent_snapshot_id.as_deref() != source.parent_snapshot_id
         || stored.source_revision.as_deref() != source.source_revision
         || stored.profile_ids != profile_ids
@@ -2466,6 +2516,51 @@ pub(crate) fn promote_completed_snapshot(connection: &Connection, snapshot_id: &
     promote_completed_snapshot_with_seal_state(connection, snapshot_id, false)
 }
 
+// 親はグラフの作成元であり、昇格履歴ではない。別の root に切り替わる
+// ときだけ、それまでの current と成功した試行を同じトランザクションで退避する。
+// 同一 root のキャッシュヒットでは、古い ID に戻っても他の root は変わらない。
+fn preserve_displaced_current(connection: &Connection, previous: &str, next: &str) -> Result<()> {
+    let displaced = connection
+        .query_row(
+            "SELECT old.root, new.root, COALESCE(success.id, old.id)
+           FROM completed_snapshots a JOIN scans old ON old.id=a.scan_id
+           JOIN completed_snapshots b ON b.id=?2 JOIN scans new ON new.id=b.scan_id
+           LEFT JOIN current_successful p ON p.singleton=1
+           LEFT JOIN scans success ON success.id=p.scan_id AND success.root=old.root
+          WHERE a.id=?1 AND old.root<>new.root",
+            params![previous, next],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((old_root, new_root, scan_id)) = displaced else {
+        return Ok(());
+    };
+    // 専用 Store と既存の読み取り専用 Store にはこの補助表を要求しない。
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS displaced_repository_currents (
+            root TEXT PRIMARY KEY NOT NULL,
+            snapshot_id TEXT NOT NULL REFERENCES completed_snapshots(id) ON DELETE CASCADE,
+            scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE
+         );",
+    )?;
+    connection.execute(
+        "DELETE FROM displaced_repository_currents WHERE root=?1",
+        [new_root],
+    )?;
+    connection.execute(
+        "INSERT INTO displaced_repository_currents(root, snapshot_id, scan_id) VALUES (?1, ?2, ?3)
+         ON CONFLICT(root) DO UPDATE SET snapshot_id=excluded.snapshot_id, scan_id=excluded.scan_id",
+        params![old_root, previous, scan_id],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn promote_completed_snapshot_with_seal_state(
     connection: &Connection,
     snapshot_id: &str,
@@ -2485,6 +2580,16 @@ pub(crate) fn promote_completed_snapshot_with_seal_state(
     if !seal_already_verified && completed_snapshot_seal_table_exists(connection)? {
         verify_completed_snapshot_seal(connection, snapshot_id)?;
     }
+    let previous: Option<String> = connection
+        .query_row(
+            "SELECT snapshot_id FROM current_completed_snapshot WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(previous) = previous {
+        preserve_displaced_current(connection, &previous, snapshot_id)?;
+    }
     connection.execute(
         "INSERT INTO current_completed_snapshot(singleton, snapshot_id) VALUES (1, ?1)
          ON CONFLICT(singleton) DO UPDATE SET snapshot_id=excluded.snapshot_id",
@@ -2493,7 +2598,7 @@ pub(crate) fn promote_completed_snapshot_with_seal_state(
     Ok(())
 }
 
-fn promote_completed_snapshot_if_current_parent(
+pub(super) fn promote_completed_snapshot_if_current_parent(
     connection: &Connection,
     snapshot_id: &str,
     expected_parent_snapshot_id: Option<&str>,
@@ -2526,6 +2631,11 @@ fn promote_completed_snapshot_if_current_parent(
             [snapshot_id],
         )?
     };
+    if updated == 1
+        && let Some(previous) = expected_parent_snapshot_id
+    {
+        preserve_displaced_current(connection, previous, snapshot_id)?;
+    }
     Ok(updated == 1)
 }
 

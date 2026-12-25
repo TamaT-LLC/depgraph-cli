@@ -695,7 +695,12 @@ impl GraphImpactArguments {
             (Some(selector), None, None, since) => {
                 // file: は入力だけに許可し、応答の AgentLocator は緩めない。
                 let valid = match selector.strip_prefix("file:") {
-                    Some(path) => RepositoryRelativePath::parse(path).is_ok(),
+                    Some(path) => {
+                        RepositoryRelativePath::parse(path).is_ok()
+                            || path.strip_prefix("sha256:").is_some_and(|digest| {
+                                depgraph_agent_contract::Sha256Digest::parse(digest).is_ok()
+                            })
+                    }
                     None => AgentLocator::parse(&selector).is_ok(),
                 };
                 if !valid {
@@ -1992,13 +1997,25 @@ where
     T: for<'de> Deserialize<'de>,
 {
     let value = serde_json::Value::Object(arguments);
-    T::deserialize(&value).map_err(|error| {
+    let decoded = T::deserialize(&value).map_err(|error| {
         let serde_json::Value::Object(arguments) = &value else {
             unreachable!("tool arguments are a JSON object");
         };
         let (argument, reason) = classify_argument_error::<T>(arguments, &error.to_string());
         invalid_argument(argument.as_deref(), reason)
-    })
+    })?;
+    // v1 の省略可能な引数に null は含まれない。未知のキーを応答に
+    // 含めないよう、deny_unknown_fields の検査後に引数名を使う。
+    if let Some((name, _)) = value
+        .as_object()
+        .and_then(|args| args.iter().find(|(_, v)| v.is_null()))
+    {
+        return Err(invalid_argument(
+            Some(name),
+            AgentArgumentReason::InvalidValue,
+        ));
+    }
+    Ok(decoded)
 }
 
 /// Names the argument a typed decode rejected without echoing caller text.
@@ -4399,6 +4416,14 @@ fn execute_catalog_read_tool(
                 arguments.repository_id.as_ref(),
                 repository_id,
             )?;
+            // 安定 ID は監査処理で直接ロードされるので、先に所属を検証し、
+            // 対象外なら他のセレクターと同じ NOT_FOUND を返す。
+            if let Some(base) = &arguments.base_snapshot
+                && let locator @ SnapshotLocator::StableId(_) =
+                    parse_snapshot_argument(base, "base_snapshot")?
+            {
+                service.resolve_snapshot_id_cancellable(&locator, cancellation)?;
+            }
             let request = HealthAuditRequest::try_new(arguments.changed, arguments.base_snapshot)?;
             let locator = parse_snapshot_argument(
                 arguments.snapshot.as_deref().unwrap_or("current"),
@@ -5182,6 +5207,28 @@ mod tests {
     use depgraph_operation::OperationJournal;
     use depgraph_store::Store;
     use serde_json::json;
+
+    #[test]
+    fn impact_paths_and_file_selectors_enforce_component_utf8_bytes() {
+        for (component, valid) in [
+            ("あ".repeat(85), true),
+            ("あ".repeat(86), false),
+            (format!("{}a", "あ".repeat(85)), false),
+        ] {
+            for path in [component.clone(), format!("src/{component}/lib.rs")] {
+                for input in [
+                    json!({"paths": [&path]}),
+                    json!({"selector": format!("file:{path}")}),
+                ] {
+                    let target = decode_arguments::<GraphImpactArguments>(
+                        input.as_object().unwrap().clone(),
+                    )
+                    .and_then(GraphImpactArguments::into_target);
+                    assert_eq!(target.is_ok(), valid, "{input}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn issue_543_hotspot_cursor_input_keeps_legacy_keys_without_result_filter() {

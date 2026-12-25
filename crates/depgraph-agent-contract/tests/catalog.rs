@@ -1531,6 +1531,59 @@ fn find_property<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
 }
 
 #[test]
+fn impact_path_schemas_declare_the_component_byte_limit() {
+    let catalog = ToolCatalog::for_capabilities(&DepgraphCapabilitySet::read_only()).unwrap();
+    let input = catalog.tool("graph_impact_get").unwrap().input_schema();
+    let properties = &input["properties"];
+    let path = &properties["paths"]["items"]["allOf"][0];
+    let file = &properties["selector"]["oneOf"][1]["allOf"][0];
+    for schema in [path, file] {
+        assert_eq!(schema["x-depgraph-maxComponentUtf8Bytes"], 255);
+        assert_eq!(schema["x-depgraph-maxUtf8Bytes"], 4096);
+    }
+}
+
+#[test]
+fn impact_file_selectors_reject_invalid_path_components_like_paths() {
+    let catalog = ToolCatalog::for_capabilities(&DepgraphCapabilitySet::read_only()).unwrap();
+    let input = Value::Object(
+        catalog
+            .tool("graph_impact_get")
+            .unwrap()
+            .input_schema()
+            .clone(),
+    );
+    let validator = jsonschema::draft202012::new(&input).unwrap();
+    for path in [
+        "nested/nul.txt",
+        "CoN",
+        "aux .txt",
+        "dir/LPT².rs/a",
+        "src/clock$/a",
+        "bad./a",
+        "src/a ",
+        "./lib",
+        "src//a",
+        "x:stream",
+        "src/../a",
+        &"a".repeat(256),
+        &format!("src/{}", "a".repeat(256)),
+        &format!("{}b", "a/".repeat(256)),
+    ] {
+        assert!(
+            !validator.is_valid(&json!({"selector": format!("file:{path}")})),
+            "{path}"
+        );
+        assert!(!validator.is_valid(&json!({"paths":[path]})), "{path}");
+    }
+    assert!(validator.is_valid(&json!({"selector": format!("file:src/{}", "a".repeat(255))})));
+    let path = format!("src/{}", "あ".repeat(85));
+    assert!(validator.is_valid(&json!({"paths": [path]})));
+    assert!(validator.is_valid(&json!({"selector": format!("file:{path}")})));
+    assert!(validator.is_valid(&json!({"selector":"file:src/nulled.rs"})));
+}
+
+#[test]
 fn impact_schema_requires_exactly_one_target_and_keeps_changed_since_selector_only() {
     let catalog = ToolCatalog::for_capabilities(&DepgraphCapabilitySet::read_only()).unwrap();
     let input = Value::Object(
@@ -1547,6 +1600,7 @@ fn impact_schema_requires_exactly_one_target_and_keeps_changed_since_selector_on
         json!({"selector":"id:node:src"}),
         json!({"selector":"id:node:src","snapshot":fixed}),
         json!({"selector":"file:src/lib.rs","changed_since":"HEAD"}),
+        json!({"selector":format!("file:sha256:{}", "a".repeat(64))}),
         json!({"changed_ref":"origin/main","edge_kinds":["imports"]}),
         json!({"changed_ref":"HEAD","snapshot":"current"}),
         json!({"changed_ref":"HEAD","snapshot":"CuRrEnT"}),
@@ -1575,6 +1629,10 @@ fn impact_schema_requires_exactly_one_target_and_keeps_changed_since_selector_on
         json!({"changed_ref":null}),
         json!({"selector":"file:../secret"}),
         json!({"selector":"file:///secret"}),
+        json!({"selector":"file:sha256:../secret"}),
+        json!({"selector":"file:sha256:abc"}),
+        json!({"selector":"file:src/\u{0085}a.rs"}),
+        json!({"changed_ref":"HEAD","limit":null}),
         json!({"selector":"id:node:src","paths":null}),
         json!({"changed_ref":"HEAD","edge_kinds":["imports","imports"]}),
         json!({"changed_ref":"HEAD","exclude_edge_kinds":["bad kind"]}),

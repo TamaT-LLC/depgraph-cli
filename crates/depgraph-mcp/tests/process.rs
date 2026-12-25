@@ -1409,6 +1409,579 @@ fn daemon_status_path(store: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+fn shared_cli(root: &Path, store: &Path, args: &[&str]) -> Value {
+    let output = AssertCommand::cargo_bin("depgraph")
+        .unwrap()
+        .current_dir(root)
+        .arg("--store")
+        .arg(store)
+        .args(args)
+        .assert()
+        .code(0);
+    serde_json::from_slice(&output.get_output().stdout).unwrap()
+}
+
+fn shared_scan(root: &Path, path: &Path, content: &str, hit: bool) -> (String, String) {
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("README.md"), content).unwrap();
+    let result = shared_cli(root, path, &["scan", ".", "--json"]);
+    let scan = result["scan_id"].as_str().unwrap();
+    let events = result["cache_events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .any(|e| e["layer"] == "semantic" && e["outcome"] == "hit"),
+        hit,
+        "{events:?}"
+    );
+    let db = Store::open_read_only(path).unwrap();
+    let id = db
+        .snapshot_id_for_source("scan", scan)
+        .unwrap()
+        .expect("完了スキャン");
+    assert_eq!(
+        db.current_snapshot_id().unwrap().as_deref(),
+        Some(id.as_str())
+    );
+    (scan.to_owned(), id)
+}
+
+fn check_shared_current(root: &Path, path: &Path, expected: &str) {
+    let mut reader = Store::open_read_only(path).unwrap();
+    reader
+        .restrict_snapshot_reads_to_root(&root.canonicalize().unwrap())
+        .unwrap();
+    assert_eq!(
+        reader.current_snapshot_id().unwrap().as_deref(),
+        Some(expected)
+    );
+    let current = shared_cli(root, path, &["snapshot", "show", "current", "--json"]);
+    assert_eq!(current["data"]["id"], expected);
+    let context = call_issue_300_tool(root, path, "get_context", json!({}));
+    assert_eq!(context["structuredContent"]["snapshot_id"], expected);
+}
+
+#[test]
+fn shared_cache_rewind_preserves_the_other_roots_current() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("shared.sqlite");
+    let a = temp.path().join("alpha");
+    let b = temp.path().join("bravo");
+    let (_, a1) = shared_scan(&a, &path, "a1", false);
+    let (_, b1) = shared_scan(&b, &path, "b1", false);
+    let (alias, hit) = shared_scan(&a, &path, "a1", true);
+    assert_eq!(hit, a1);
+    check_shared_current(&a, &path, &a1);
+    check_shared_current(&b, &path, &b1);
+    let doctor = call_issue_300_tool(&a, &path, "doctor_get", json!({}));
+    assert_eq!(
+        doctor["structuredContent"]["result"]["latest_successful_scan_id"],
+        alias
+    );
+}
+
+#[test]
+fn shared_cache_rewind_keeps_latest_other_root_even_after_pruning() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("shared.sqlite");
+    let a = temp.path().join("alpha");
+    let b = temp.path().join("bravo");
+    let (_, a1) = shared_scan(&a, &path, "a1", false);
+    let (_, b1) = shared_scan(&b, &path, "b1", false);
+    let (_, a2) = shared_scan(&a, &path, "a2", false);
+    let (_, b2) = shared_scan(&b, &path, "b2", false);
+    assert_ne!(a1, a2);
+    assert_ne!(b1, b2);
+    assert_eq!(shared_scan(&a, &path, "a1", true).1, a1);
+    check_shared_current(&a, &path, &a1);
+    check_shared_current(&b, &path, &b2);
+    Store::open(&path)
+        .unwrap()
+        .prune_anonymous_snapshots(depgraph_store::SnapshotRetentionOptions {
+            keep_recent_anonymous: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    check_shared_current(&a, &path, &a1);
+    check_shared_current(&b, &path, &b2);
+}
+
+#[test]
+fn shared_cache_identical_checkouts_own_their_snapshots_and_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("shared.sqlite");
+    let a = temp.path().join("alpha");
+    let b = temp.path().join("bravo");
+    let (scan_a, a1) = shared_scan(&a, &path, "same", false);
+    let mut db = Store::open(&path).unwrap();
+    db.create_snapshot_name("only-alpha", &a1).unwrap();
+    db.record_cache_event(
+        Some(&scan_a),
+        None,
+        depgraph_store::CacheLayer::Syntax,
+        Some("alpha-private"),
+        "miss",
+        "absent",
+    )
+    .unwrap();
+    drop(db);
+    let (scan_b, b1) = shared_scan(&b, &path, "same", true);
+    assert_ne!(a1, b1);
+    Store::open(&path)
+        .unwrap()
+        .create_snapshot_name("only-bravo", &b1)
+        .unwrap();
+    for (root, own, other, scan, other_scan, name) in [
+        (&a, &a1, &b1, &scan_a, &scan_b, "only-alpha"),
+        (&b, &b1, &a1, &scan_b, &scan_a, "only-bravo"),
+    ] {
+        check_shared_current(root, &path, own);
+        let names = shared_cli(root, &path, &["snapshot", "list", "--json"]);
+        assert_eq!(names["data"].as_array().unwrap().len(), 1);
+        assert_eq!(names["data"][0]["name"], name);
+        let mut mcp = InteractiveMcp::start(root, &path);
+        initialize_interactive_mcp(&mut mcp, 1);
+        let page = interactive_tool_call(&mut mcp, 2, "snapshot_list", json!({}));
+        assert_eq!(page["structuredContent"]["result"]["total_items"], 1);
+        assert_eq!(
+            page["structuredContent"]["result"]["items"][0]["name"],
+            name
+        );
+        let foreign = interactive_tool_call(&mut mcp, 3, "snapshot_get", json!({"snapshot":other}));
+        assert_eq!(foreign["structuredContent"]["error"]["code"], "NOT_FOUND");
+        let doctor = interactive_tool_call(&mut mcp, 4, "doctor_get", json!({"details":true}));
+        let report = &doctor["structuredContent"]["result"];
+        assert_eq!(report["latest_attempt"]["scan_id"], *scan);
+        assert_eq!(report["latest_successful_scan_id"], *scan);
+        assert!(!report.to_string().contains(other_scan));
+        assert!(!report.to_string().contains(other));
+        assert_eq!(report.to_string().contains("alpha-private"), root == &a);
+        mcp.finish();
+    }
+    assert_eq!(shared_scan(&b, &path, "same", true).1, b1);
+    let (alias_a, again_a) = shared_scan(&a, &path, "same", true);
+    let (_, again_b) = shared_scan(&b, &path, "same", true);
+    assert_eq!(again_a, a1);
+    assert_eq!(again_b, b1);
+    check_shared_current(&a, &path, &a1);
+    check_shared_current(&b, &path, &b1);
+    let doctor = call_issue_300_tool(&a, &path, "doctor_get", json!({}));
+    assert_eq!(
+        doctor["structuredContent"]["result"]["latest_successful_scan_id"],
+        alias_a
+    );
+}
+
+#[test]
+fn explicit_store_cli_reads_dedicated_store_from_another_cwd_but_mcp_stays_bound() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    let path = temp.path().join("dedicated.sqlite");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir(&bravo).unwrap();
+    let snapshot = seed_issue_302_store(&path, &alpha);
+    let output = AssertCommand::cargo_bin("depgraph")
+        .unwrap()
+        .current_dir(&bravo)
+        .arg("--store")
+        .arg(&path)
+        .args(["deps", "id:node:a", "--all", "--json"])
+        .assert()
+        .code(0);
+    let document: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(document["data"]["root"]["id"], "node:a");
+    let mut mcp = InteractiveMcp::start(&bravo, &path);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let context = interactive_tool_call(&mut mcp, 2, "get_context", json!({}));
+    assert_eq!(
+        context["structuredContent"]["result"]["snapshot"]["available"],
+        false
+    );
+    let foreign = interactive_tool_call(&mut mcp, 3, "snapshot_get", json!({"snapshot":snapshot}));
+    assert_eq!(foreign["structuredContent"]["error"]["code"], "NOT_FOUND");
+    let nodes = interactive_tool_call(
+        &mut mcp,
+        4,
+        "graph_dependencies_list",
+        json!({"selector":"id:node:a"}),
+    );
+    assert_eq!(nodes["structuredContent"]["error"]["code"], "NOT_FOUND");
+    let doctor = interactive_tool_call(&mut mcp, 5, "doctor_get", json!({}));
+    assert_eq!(doctor["isError"], false, "{doctor}");
+    let report = &doctor["structuredContent"]["result"];
+    assert!(report.get("latest_attempt").is_none());
+    assert!(report.get("latest_successful_scan_id").is_none());
+    mcp.finish();
+
+    // 2 つ目の root が現れたら、同じ --store でも cwd の所属のみを使う。
+    seed_issue_300_store(&path, &bravo);
+    let cli = |cwd: &Path| {
+        let mut command = AssertCommand::cargo_bin("depgraph").unwrap();
+        command
+            .current_dir(cwd)
+            .arg(format!("--store={}", path.display()));
+        command
+    };
+    let scoped = cli(&alpha)
+        .args(["deps", "id:node:a", "--all", "--json"])
+        .assert()
+        .code(0);
+    let document: Value = serde_json::from_slice(&scoped.get_output().stdout).unwrap();
+    assert_eq!(document["data"]["root"]["id"], "node:a");
+    cli(&alpha)
+        .args(["--scan-id", "issue-300", "deps", "id:node:alpha", "--json"])
+        .assert()
+        .code(2);
+    cli(temp.path())
+        .args(["deps", "id:node:alpha", "--json"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn shared_store_doctor_isolates_attempts_and_cache_events_before_limiting() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    let path = temp.path().join("shared.sqlite");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir(&bravo).unwrap();
+    seed_issue_303_store(&path, &bravo, &"a".repeat(40));
+    let foreign = seed_issue_300_store(&path, &alpha);
+    let store = Store::open(&path).unwrap();
+    store
+        .record_cache_event(
+            Some("issue-303"),
+            None,
+            depgraph_store::CacheLayer::Syntax,
+            Some("bravo-key"),
+            "miss",
+            "absent",
+        )
+        .unwrap();
+    for _ in 0..21 {
+        store
+            .record_cache_event(
+                Some("issue-300"),
+                None,
+                depgraph_store::CacheLayer::Syntax,
+                Some("alpha-key"),
+                "miss",
+                "absent",
+            )
+            .unwrap();
+    }
+    drop(store);
+    Connection::open(&path).unwrap().execute(
+        "INSERT INTO syntax_cache(key, contract_version, dimensions_json, snapshot_id, payload_digest, created_at, last_used_at)
+         VALUES('alpha-key', 1, '{}', ?1, 'digest', '2026-01-01', '2026-01-01')",
+        [&foreign],
+    ).unwrap();
+    let mut mcp = InteractiveMcp::start(&bravo, &path);
+    initialize_interactive_mcp(&mut mcp, 1);
+    for (id, details) in [(2, false), (3, true)] {
+        let response =
+            interactive_tool_call(&mut mcp, id, "doctor_get", json!({"details":details}));
+        assert_eq!(response["isError"], false, "{response}");
+        let report = &response["structuredContent"]["result"];
+        assert_eq!(report["latest_attempt"]["scan_id"], "issue-303");
+        assert_eq!(report["latest_successful_scan_id"], "issue-303");
+        assert_eq!(report["cache_entries"]["syntax"], 0);
+        assert_eq!(report["recent_cache_events"].as_array().unwrap().len(), 1);
+        assert_eq!(report["recent_cache_events"][0]["cache_key"], "bravo-key");
+        assert!(!response.to_string().contains("alpha-key"));
+        assert!(!response.to_string().contains("issue-300"));
+    }
+    mcp.finish();
+}
+
+#[test]
+fn shared_store_daemon_status_rejects_a_different_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    let path = temp.path().join("shared.sqlite");
+    prepare_issue_301_repository(&alpha, &path);
+    fs::create_dir(&bravo).unwrap();
+    let response = call_issue_300_tool(&bravo, &path, "daemon_get", json!({}));
+    assert_eq!(
+        response["structuredContent"]["error"]["code"], "NOT_FOUND",
+        "{response}"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn shared_store_direct_diff_and_policy_reject_foreign_endpoints() {
+    use depgraph_core::service::{PolicyEvaluateRequest, SnapshotDiffRequest, SnapshotLocator};
+    use depgraph_core::{CancellationToken, DepgraphService, DepgraphServiceError};
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    let path = temp.path().join("shared.sqlite");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir(&bravo).unwrap();
+    let local = seed_issue_303_store(&path, &bravo, &"a".repeat(40));
+    let foreign = seed_issue_300_store(&path, &alpha);
+    let service = DepgraphService::new(operation_service_config(
+        &bravo,
+        &path,
+        [DepgraphCapability::Read],
+    ));
+    let token = CancellationToken::new();
+    let diff = |from, to| {
+        service.snapshot_diff(
+            &SnapshotDiffRequest::new(from, to, Default::default()),
+            &token,
+        )
+    };
+    let current = SnapshotLocator::Current;
+    assert!(matches!(
+        diff(SnapshotLocator::StableId(foreign), current.clone()),
+        Err(DepgraphServiceError::NotFound)
+    ));
+    let policy =
+        PolicyEvaluateRequest::new(current.clone(), SnapshotLocator::Name("alpha".to_owned()));
+    assert!(matches!(
+        service.policy_evaluate(&policy, &token),
+        Err(DepgraphServiceError::NotFound)
+    ));
+    let result = diff(current, SnapshotLocator::Name("issue-303".to_owned())).unwrap();
+    assert_eq!(result.from_snapshot_id, local);
+    assert_eq!(result.to_snapshot_id, local);
+}
+
+#[tokio::test]
+async fn shared_store_build_rejects_foreign_current_before_execution() {
+    use depgraph_core::service::ResolveBuildRequest;
+    use depgraph_core::{CancellationToken, DepgraphService, DepgraphServiceError};
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    let path = temp.path().join("shared.sqlite");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir_all(bravo.join("src")).unwrap();
+    fs::write(
+        bravo.join("Cargo.toml"),
+        "[package]\nname='bravo'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(bravo.join("Cargo.lock"), "version = 4\n").unwrap();
+    fs::write(bravo.join("src/lib.rs"), "").unwrap();
+    seed_issue_303_store(&path, &bravo, &"a".repeat(40));
+    seed_issue_300_store(&path, &alpha);
+    let before = store_invariant(&path);
+    let service = DepgraphService::new(operation_service_config(
+        &bravo,
+        &path,
+        [
+            DepgraphCapability::Read,
+            DepgraphCapability::StoreWrite,
+            DepgraphCapability::ProjectExec,
+        ],
+    ));
+    let outcome = service
+        .resolve_build_cancellable(
+            &ResolveBuildRequest::new(true, false, None),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(outcome, Err(DepgraphServiceError::NotFound)),
+        "{outcome:?}"
+    );
+    assert_eq!(before, store_invariant(&path));
+}
+
+#[test]
+fn shared_store_scopes_snapshot_and_node_reads_to_the_bound_root() {
+    use depgraph_core::service::{NodeMatchMode, SnapshotNameCreateRequest};
+    use depgraph_core::{CancellationToken, DepgraphService, DepgraphServiceError};
+
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    let store = temp.path().join("shared.sqlite");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir(&bravo).unwrap();
+    let local = seed_issue_303_store(&store, &bravo, &"a".repeat(40));
+    let foreign = seed_issue_300_store(&store, &alpha);
+    let mut db = Store::open(&store).unwrap();
+    db.start_scan("alpha-failed", &alpha, false).unwrap();
+    db.finish_scan("alpha-failed", "failed", None, false)
+        .unwrap();
+    drop(db);
+    let service = |root: &Path| {
+        DepgraphService::new(operation_service_config(
+            root,
+            &store,
+            [DepgraphCapability::Read, DepgraphCapability::StoreWrite],
+        ))
+    };
+    let token = CancellationToken::new();
+    let pinned = service(&alpha).start_snapshot_request("current").unwrap();
+    assert_eq!(pinned.snapshot_id().as_str(), foreign);
+    let bound = service(&bravo);
+    assert!(matches!(
+        bound.start_snapshot_request_for_scan("issue-300", &token),
+        Err(DepgraphServiceError::NotFound)
+    ));
+    for locator in [&foreign[..], "alpha", "attempt:alpha-failed"] {
+        assert!(matches!(
+            bound.start_snapshot_request(locator),
+            Err(DepgraphServiceError::NotFound)
+        ));
+    }
+    assert!(matches!(
+        bound.get_node(pinned.snapshot_id(), "node:alpha", &token),
+        Err(DepgraphServiceError::NotFound)
+    ));
+    assert!(matches!(
+        bound.find_nodes_page(
+            pinned.snapshot_id(),
+            "alpha",
+            NodeMatchMode::Contains,
+            &[],
+            0,
+            1,
+            &token
+        ),
+        Err(DepgraphServiceError::NotFound)
+    ));
+    assert!(matches!(
+        bound.snapshot_name_create(
+            &SnapshotNameCreateRequest::for_scan("foreign-alias", "issue-300"),
+            &token
+        ),
+        Err(DepgraphServiceError::NotFound)
+    ));
+    assert_eq!(
+        bound
+            .start_snapshot_request_for_scan("issue-303", &token)
+            .unwrap()
+            .snapshot_id()
+            .as_str(),
+        local
+    );
+    let mut request = bound.start_snapshot_request("current").unwrap();
+    let db = request.store();
+    assert!(db.load_snapshot("issue-300").is_err());
+    assert!(db.load_completed_snapshot(&foreign).is_err());
+    assert!(
+        db.find_completed_snapshot_node(&foreign, "node:alpha", || false)
+            .is_err()
+    );
+    let names = bound.list_completed_snapshots().unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].snapshot().id(), local);
+}
+
+#[test]
+fn shared_store_mcp_filters_before_paging_and_never_relabels_foreign_nodes() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha");
+    let bravo = temp.path().join("bravo");
+    let store = temp.path().join("shared.sqlite");
+    fs::create_dir(&alpha).unwrap();
+    let head = prepare_issue_303_repository(&bravo);
+    let local = seed_issue_303_store(&store, &bravo, &head);
+    let foreign = seed_issue_300_store(&store, &alpha);
+    let mut mcp = InteractiveMcp::start_with_capabilities(&bravo, &store, &["store-write"]);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let mut id = 1;
+    let mut call = |tool, args| {
+        id += 1;
+        interactive_tool_call(&mut mcp, id, tool, args)["structuredContent"].clone()
+    };
+    let context = call("get_context", json!({}));
+    assert_eq!(context["repository_id"], "bravo");
+    assert_eq!(context["snapshot_id"], local);
+    let page = call("snapshot_list", json!({"limit":1}));
+    assert_eq!(page["result"]["total_items"], 1);
+    assert_eq!(page["result"]["items"][0]["name"], "issue-303");
+    let nodes = call(
+        "agent_nodes_list",
+        json!({"query":"alpha","match_mode":"contains"}),
+    );
+    assert_eq!(nodes["result"]["total_items"], 0);
+    for (tool, args) in [
+        ("snapshot_get", json!({"snapshot":"alpha"})),
+        ("snapshot_get", json!({"snapshot":foreign})),
+        ("snapshot_diff_get", json!({"from":foreign,"to":"current"})),
+        ("policy_evaluate", json!({"from":"current","to":"alpha"})),
+        (
+            "health_audit_get",
+            json!({"changed":"HEAD","base_snapshot":foreign}),
+        ),
+        (
+            "agent_node_get",
+            json!({"snapshot":foreign,"node_id":"node:alpha"}),
+        ),
+        (
+            "snapshot_name_create",
+            json!({"snapshot":foreign,"name":"wrong"}),
+        ),
+        (
+            "snapshot_name_create",
+            json!({"snapshot":foreign,"name":"alpha"}),
+        ),
+    ] {
+        let failure = call(tool, args);
+        assert_eq!(failure["error"]["code"], "NOT_FOUND", "{failure}");
+    }
+    let created = call("snapshot_name_create", json!({"name":"local"}));
+    assert_eq!(created["snapshot_id"], local);
+    mcp.finish();
+    let other = temp.path().join("other/bravo");
+    fs::create_dir_all(&other).unwrap();
+    let empty = call_issue_300_tool(&other, &store, "get_context", json!({}));
+    assert_eq!(
+        empty["structuredContent"]["result"]["snapshot"],
+        json!({"available":false})
+    );
+}
+
+#[test]
+fn snapshot_name_overflow_is_repeatable_and_keeps_snapshot_readable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository");
+    let store = temp.path().join("store.sqlite");
+    fs::create_dir(&root).unwrap();
+    let snapshot = seed_issue_300_store(&store, &root);
+    Connection::open(&store)
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 1021)
+         INSERT INTO snapshot_names SELECT 'name-' || i, ?1, '2026-01-01T00:00:00Z' FROM ids",
+            [&snapshot],
+        )
+        .unwrap();
+    let mut mcp = InteractiveMcp::start_with_capabilities(&root, &store, &["store-write"]);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let create = "snapshot_name_create";
+    let last = interactive_tool_call(&mut mcp, 2, create, json!({"name":"last"}));
+    assert_eq!(last["isError"], false);
+    for id in [3, 4] {
+        let failed = interactive_tool_call(&mut mcp, id, create, json!({"name":"overflow"}));
+        let db = Store::open_read_only(&store).unwrap();
+        assert_eq!(db.snapshot_id_for_name("overflow").unwrap(), None);
+        assert_eq!(
+            failed["structuredContent"]["error"]["code"],
+            "RESOURCE_EXHAUSTED"
+        );
+    }
+    let read = interactive_tool_call(&mut mcp, 5, "snapshot_get", json!({"snapshot":"last"}));
+    assert_eq!(
+        read["structuredContent"]["result"]["names"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1024
+    );
+    mcp.finish();
+}
+
 #[test]
 fn get_context_succeeds_when_the_store_has_no_completed_snapshot() {
     let temporary = tempfile::tempdir().unwrap();
@@ -3746,7 +4319,7 @@ fn cursor_paging_traverses_more_than_one_thousand_filtered_nodes_and_snapshot_na
     let mut node_ids = Vec::new();
     let mut cursor = None;
     loop {
-        let response = mcp.request(json!({
+        let mut request = json!({
             "jsonrpc": "2.0",
             "id": request_id,
             "method": "tools/call",
@@ -3758,11 +4331,14 @@ fn cursor_paging_traverses_more_than_one_thousand_filtered_nodes_and_snapshot_na
                     "query": "bulk",
                     "match_mode": "contains",
                     "kinds": ["module"],
-                    "cursor": cursor,
                     "limit": 1000
                 }
             }
-        }));
+        });
+        if let Some(cursor) = cursor.take() {
+            request["params"]["arguments"]["cursor"] = cursor;
+        }
+        let response = mcp.request(request);
         let result = &response["result"];
         assert_eq!(result["isError"], false, "{result}");
         let page = &result["structuredContent"]["result"];
@@ -3789,7 +4365,7 @@ fn cursor_paging_traverses_more_than_one_thousand_filtered_nodes_and_snapshot_na
     let mut cursor = None;
     for _ in 0..64 {
         request_id += 1;
-        let response = mcp.request(json!({
+        let mut request = json!({
             "jsonrpc": "2.0",
             "id": request_id,
             "method": "tools/call",
@@ -3798,11 +4374,14 @@ fn cursor_paging_traverses_more_than_one_thousand_filtered_nodes_and_snapshot_na
                 "arguments": {
                     "contract_version": "depgraph-mcp-tools-v1",
                     "repository_id": "repository",
-                    "cursor": cursor,
                     "limit": 1000
                 }
             }
-        }));
+        });
+        if let Some(cursor) = cursor.take() {
+            request["params"]["arguments"]["cursor"] = cursor;
+        }
+        let response = mcp.request(request);
         let result = &response["result"];
         assert_eq!(result["isError"], false, "{result}");
         let page = &result["structuredContent"]["result"];
@@ -4087,7 +4666,7 @@ fn issue_300_handler_maps_oversized_utf8_query_to_a_typed_error() {
 /// Seeds nodes shaped like the real Rust, Web and TypeScript workers emit them
 /// (`file:` locators, `unknown://` locators, multi-line display names), which
 /// the `repo://` fixtures above never exercised (#563).
-fn seed_issue_563_store(path: &Path, root: &Path) {
+fn seed_issue_563_store(path: &Path, root: &Path, file_id: &str) {
     let mut store = Store::open(path).unwrap();
     store
         .start_scan_with_revision("issue-563", root, false, Some("revision-563"))
@@ -4133,7 +4712,7 @@ fn seed_issue_563_store(path: &Path, root: &Path) {
     store.ingest_event(&profile).unwrap();
     for (seq, node) in [
         json!({
-            "id": "file:sha256:0001",
+            "id": file_id,
             "kind": "file",
             "locator": "file:crates/depgraph-core/src/policy.rs",
             "display_name": "crates/depgraph-core/src/policy.rs",
@@ -4179,7 +4758,7 @@ fn issue_563_nodes_list_projects_worker_locators_instead_of_failing_integrity() 
     let root = temporary.path().join("repository");
     let store_path = temporary.path().join("store.sqlite");
     fs::create_dir(&root).unwrap();
-    seed_issue_563_store(&store_path, &root);
+    seed_issue_563_store(&store_path, &root, "file:sha256:0001");
 
     for (match_mode, query, kinds, expected) in [
         (
@@ -12499,6 +13078,113 @@ fn issue_623_rollup_symbols_adds_symbol_rollup_to_every_detail() {
 }
 
 #[test]
+fn explicit_null_is_not_an_omitted_tool_argument() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository");
+    let store = temp.path().join("store.sqlite");
+    fs::create_dir(&root).unwrap();
+    seed_issue_300_store(&store, &root);
+    let mut mcp = InteractiveMcp::start(&root, &store);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let mut id = 1;
+    for field in [
+        "depth",
+        "max_edges",
+        "max_nodes",
+        "cursor",
+        "limit",
+        "repository_id",
+    ] {
+        id += 1;
+        let args = json!({"paths":["src/alpha.rs"], (field):null});
+        let response = interactive_tool_call(&mut mcp, id, "graph_impact_get", args);
+        let error = &response["structuredContent"]["error"];
+        assert_eq!(error["code"], "INVALID_ARGUMENT", "{field}: {response}");
+        assert_eq!(error["details"]["argument"], field);
+    }
+    let response = interactive_tool_call(&mut mcp, id + 1, "snapshot_list", json!({"cursor":null}));
+    assert_eq!(
+        response["structuredContent"]["error"]["code"],
+        "INVALID_ARGUMENT"
+    );
+    mcp.finish();
+}
+
+#[test]
+fn impact_real_file_id_matches_explicit_id_without_relaxing_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository");
+    let store = temp.path().join("store.sqlite");
+    fs::create_dir(&root).unwrap();
+    let file_id = format!("file:sha256:{}", "a".repeat(64));
+    seed_issue_563_store(&store, &root, &file_id);
+    let mut mcp = InteractiveMcp::start(&root, &store);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let tool = "graph_impact_get";
+    let explicit = interactive_tool_call(
+        &mut mcp,
+        2,
+        tool,
+        json!({"selector":format!("id:{file_id}")}),
+    );
+    assert_eq!(
+        explicit["structuredContent"]["result"]["root"]["id"],
+        file_id
+    );
+    let direct = interactive_tool_call(&mut mcp, 3, tool, json!({"selector":file_id}));
+    assert_eq!(
+        direct["structuredContent"]["result"],
+        explicit["structuredContent"]["result"]
+    );
+    mcp.finish();
+}
+
+#[test]
+fn impact_git_cursor_binds_the_changed_set_even_when_counts_match() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository");
+    let store = temp.path().join("store.sqlite");
+    let head = prepare_issue_303_repository(&root);
+    seed_issue_303_store(&store, &root, &head);
+    fs::write(root.join("src/dependent-a.rs"), "// dirty\n").unwrap();
+    fs::write(root.join("unmapped.rs"), "// new\n").unwrap();
+    let mut mcp = InteractiveMcp::start(&root, &store);
+    initialize_interactive_mcp(&mut mcp, 1);
+    let tool = "graph_impact_get";
+    let first = interactive_tool_call(&mut mcp, 2, tool, json!({"changed_ref":"HEAD","limit":1}));
+    let result = &first["structuredContent"]["result"];
+    assert_eq!(result["changed_paths"], 2);
+    assert_eq!(result["mapped_nodes"], 1);
+    assert_eq!(result["unmapped_count"], 1);
+    let cursor = result["impacts"]["next_cursor"]
+        .as_str()
+        .expect("2 件目のカーソル");
+    let next = json!({"changed_ref":"HEAD","cursor":cursor});
+    let second = interactive_tool_call(&mut mcp, 3, tool, next.clone());
+    let page = &second["structuredContent"]["result"];
+    assert_eq!(
+        page["impacts"]["items"][0]["node"]["id"],
+        "node:dependent-b"
+    );
+    for key in ["changed_paths", "mapped_nodes", "unmapped_count"] {
+        assert_eq!(page[key], result[key]);
+    }
+    fs::rename(root.join("unmapped.rs"), root.join("other.rs")).unwrap();
+    let stale = interactive_tool_call(&mut mcp, 4, tool, next.clone());
+    assert_eq!(
+        stale["structuredContent"]["error"]["code"],
+        "CURSOR_MISMATCH"
+    );
+    fs::write(root.join("third.rs"), "// new\n").unwrap();
+    let changed = interactive_tool_call(&mut mcp, 5, tool, next);
+    assert_eq!(
+        changed["structuredContent"]["error"]["code"],
+        "CURSOR_MISMATCH"
+    );
+    mcp.finish();
+}
+
+#[test]
 fn impact_changed_set_matches_paths_and_reports_head_freshness() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("repository");
@@ -12721,6 +13407,9 @@ fn impact_paths_without_git_bind_cursors_and_reject_invalid_arguments() {
         json!({"paths":[path],"exclude_edge_kinds":["bad kind"]}),
         json!({"paths":[path],"edge_kinds":null}),
         json!({"paths":[path],"selector":null}),
+        json!({"selector":"file:nested/nul.txt"}),
+        json!({"selector":"file:sha256:abc"}),
+        json!({"selector":"file:sha256:../secret"}),
         json!({"selector":"file:../secret"}),
         json!({"selector":"file:///secret"}),
         json!({"paths":[path],"unexpected":true}),
