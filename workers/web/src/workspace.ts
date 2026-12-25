@@ -335,15 +335,27 @@ function fullVersion(spelled: string): string {
   return `${spelled}.0.0`.split(".").slice(0, 3).join(".");
 }
 
+/** Spells out a partial `^2` or `~2.1`, which `semverSatisfies` does not read. */
+function expandPartialCaretsAndTildes(range: string): string {
+  return range.replace(/([~^])\s*v?(\d+(?:\.\d+)?)(?![\d.])/gu, (_, operator: string, version: string) => (
+    operator === "^" && /^(?:[1-9]\d*\.\d+|0\.[1-9]\d*)$/u.test(version) ? `^${version}.0` : version
+  ));
+}
+
+/** Whether a range has a partial `>2` or `<=2`, which semver widens to the whole of `2`. */
+function hasPartialBound(range: string): boolean {
+  return /(?:>(?!=)|<=)\s*v?\d+(?:\.\d+)?(?![\d.])/u.test(range);
+}
+
 /**
  * Whether the ranges are the same text, or a version spelled in one of them
- * satisfies both. `false` can also mean unproven: `^2` is read as `^2.0.0`,
- * which never accepts more, and a partial `>2` or `<=2` is not read at all.
+ * satisfies both. `false` can also mean unproven: a partial `>2` or `<=2` is
+ * not read at all.
  */
 function rangesShareVersion(left: string, right: string): boolean {
   if (left === right) return true;
-  if (/(?:>(?!=)|<=)\s*v?\d+(?:\.\d+)?(?![\d.])/u.test(`${left} ${right}`)) return false;
-  const ranges = [left, right].map((range) => range.replace(/(?<=[~^])\d+(?:\.\d+)?(?![\d.])/gu, fullVersion));
+  if (hasPartialBound(left) || hasPartialBound(right)) return false;
+  const ranges = [left, right].map(expandPartialCaretsAndTildes);
   return [...ranges.join(" ").matchAll(/\d+(?:\.\d+){0,2}/gu)]
     .some(([spelled]) => ranges.every((range) => semverSatisfies(fullVersion(spelled), range) === true));
 }
@@ -354,9 +366,12 @@ function wildcardMatches(pattern: string, name: string): boolean {
   return name.length >= pattern.length - 1 && name.startsWith(pattern.slice(0, star)) && name.endsWith(pattern.slice(star + 1));
 }
 
+function rangeAccepts(range: string | null, version: string): boolean {
+  return range === null || (!hasPartialBound(range) && semverSatisfies(version, range) === true);
+}
+
 function overrideParentIsOwner({ parent }: PnpmOverride, owner: PackageRecord): boolean {
-  if (parent === null) return true;
-  return wildcardMatches(parent.name, owner.name) && (parent.range === null || semverSatisfies(owner.version, parent.range) === true);
+  return parent === null || (wildcardMatches(parent.name, owner.name) && rangeAccepts(parent.range, owner.version));
 }
 
 function overrideReplaces(override: PnpmOverride, { owner, name, installRange }: InstallRequest): boolean {
@@ -389,7 +404,7 @@ function importerSelection(
   if (imported === undefined) return null;
   const reason = importerSelectionReason(imported.specifier, request, overrides);
   const externalInstances = locked.filter((instance) => (
-    instance.locator === `pnpm:${request.name}@${imported.version}` && semverSatisfies(instance.version, imported.specifier) !== false
+    instance.locator === `pnpm:${request.name}@${imported.version}` && semverSatisfies(instance.version, expandPartialCaretsAndTildes(imported.specifier)) !== false
   ));
   if (reason === null || externalInstances.length !== 1) return null;
   return { workspacePackages: [], externalInstances, declaredLocal: false, precision: "exact", reason };
@@ -1001,10 +1016,18 @@ function parsePnpmLineEntry(line: string, ancestry: string[], keyStack: string[]
   return buildPnpmLineEntry(depth, key, match[3], ancestry, keyStack);
 }
 
+interface PnpmLockedImport extends Partial<PnpmImporterResolution> {
+  readonly section: string;
+}
+
+const PNPM_INSTALL_SECTIONS: ReadonlySet<string> = new Set(["dependencies", "devDependencies", "optionalDependencies"]);
+const PNPM_IMPORT_FIELDS: ReadonlySet<string> = new Set(["specifier", "version"]);
+
 interface PnpmImporterState {
   blocks: Set<string>;
   seenKeys: Set<string>;
-  imports: Map<string, Partial<Record<"specifier" | "version", string | null>>>;
+  /** `null` marks a name that several sections of one importer lock. */
+  imports: Map<string, PnpmLockedImport | null>;
   overrides: Map<string, PnpmOverride[]>;
 }
 
@@ -1012,8 +1035,22 @@ function parseOptionalPnpmPattern(rawValue: string | undefined): string | null {
   return rawValue === undefined ? null : parsePnpmPattern(rawValue);
 }
 
-function isPnpmImporterField(field: string | undefined): field is "specifier" | "version" {
-  return field === "specifier" || field === "version";
+function isPnpmImporterField(ancestry: readonly string[]): boolean {
+  const [block, , section, , field] = ancestry;
+  return ancestry.length === 5
+    && block === "importers"
+    && PNPM_INSTALL_SECTIONS.has(section!)
+    && PNPM_IMPORT_FIELDS.has(field!);
+}
+
+/** The entry with one more field, or `null` once two sections hold the name. */
+function withPnpmImportField(
+  locked: PnpmLockedImport | null | undefined,
+  section: string,
+  field: Partial<PnpmImporterResolution>,
+): PnpmLockedImport | null {
+  if (locked === undefined) return { section, ...field };
+  return locked?.section === section ? { ...locked, ...field } : null;
 }
 
 function recordPnpmImporterField(
@@ -1021,12 +1058,13 @@ function recordPnpmImporterField(
   rawValue: string | undefined,
   state: PnpmImporterState,
 ): void {
-  const [block, importer, , name, field] = ancestry;
-  if (ancestry.length !== 5 || block !== "importers" || !isPnpmImporterField(field)) return;
+  const [, importer, section, name, field] = ancestry;
+  if (!isPnpmImporterField(ancestry)) return;
   // pnpm locks a name once per importer, in the section it installs from. That
   // section can differ from the manifest's strongest one (`peerDependencies`).
   const key = pnpmImporterKey(importer!, name!);
-  state.imports.set(key, { ...state.imports.get(key), [field]: parseOptionalPnpmPattern(rawValue) });
+  const value = parseOptionalPnpmPattern(rawValue) ?? undefined;
+  state.imports.set(key, withPnpmImportField(state.imports.get(key), section!, { [field!]: value }));
 }
 
 /** Reads `name` or `name@range`. Another form, such as `name:group`, stays whole and names no package. */
@@ -1100,10 +1138,17 @@ function createPnpmImporterState(): PnpmImporterState {
   };
 }
 
+function isCompletePnpmImport(locked: PnpmLockedImport): locked is PnpmLockedImport & PnpmImporterResolution {
+  const { specifier, version } = locked;
+  return specifier !== undefined && version !== undefined;
+}
+
 function buildPnpmImporterResolutions(state: PnpmImporterState): ReadonlyMap<string, PnpmImporterResolution> {
   const result = new Map<string, PnpmImporterResolution>();
-  for (const [key, { specifier, version }] of state.imports) {
-    if (typeof specifier === "string" && typeof version === "string") result.set(key, { specifier, version });
+  for (const [key, locked] of state.imports) {
+    if (locked !== null && isCompletePnpmImport(locked)) {
+      result.set(key, { specifier: locked.specifier, version: locked.version });
+    }
   }
   return result;
 }
