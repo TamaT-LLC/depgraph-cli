@@ -1121,6 +1121,8 @@ test("only a specifier that can name an npm package, or that the repository list
     ["tsconfig.json", JSON.stringify({ compilerOptions: { paths: { "#/*": ["./src/*"], "~/*": ["./src/*"] } } })],
     ["node_modules/~installed/package.json", JSON.stringify({ name: "~installed", version: "1.0.0", main: "index.js" })],
     ["node_modules/~installed/index.js", "export {};\n"],
+    ["node_modules/unversioned/package.json", JSON.stringify({ name: "unversioned", main: "index.js" })],
+    ["node_modules/unversioned/index.js", "export {};\n"],
     ["src/main.ts", "export {};\n"],
   ]);
   for (const [relative, content] of contents) {
@@ -1142,11 +1144,16 @@ test("only a specifier that can name an npm package, or that the repository list
   for (const specifier of ["not-declared", "@scope/not-declared", "JSONStream", "virtual:generated", "not-declared?raw", "@scope/not-declared#hash"]) {
     assert.deepEqual(await resolved(specifier), ["external", "package_not_declared_or_locked,external_package_files_unavailable"], specifier);
   }
+  // What `node_modules` has is not reported as missing from the manifests, also without a version or a file.
+  assert.deepEqual(await resolved("unversioned"), ["external", "external_package_version_unproven"]);
+  assert.doesNotMatch((await resolved("unversioned/missing"))[1] ?? "", /package_not_declared_or_locked/u);
   // A bundler query or a fragment does not change which package is meant.
   for (const suffix of ["", "?raw", "#fragment"]) {
     assert.deepEqual(await resolved(`~declared${suffix}`), ["external", "external_package_files_unavailable"], suffix);
     assert.deepEqual(await resolved(`~locked${suffix}`), ["external", "external_package_files_unavailable"], suffix);
     assert.deepEqual(await resolved(`~installed${suffix}`), ["external", "package_exports_conditions=main"], suffix);
+    // TypeScript keeps the suffix, but the package stays the target.
+    assert.equal((await resolver.resolve(rawDependency(`~installed${suffix}`, { useTypesCondition: true }), path.join(root, "src", "main.ts"), workspace.packages[0]!)).status, "external", suffix);
   }
 });
 

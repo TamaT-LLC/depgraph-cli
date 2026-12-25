@@ -1474,7 +1474,7 @@ export function buildTypeScriptDependencyValidationSources(
 }
 
 /** A call through a binding leads to an external package only if the import of the binding does. */
-function withoutInvalidPackages(
+function withoutCallsToInvalidPackages(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
@@ -1482,6 +1482,7 @@ function withoutInvalidPackages(
   const reasons = new Map(sites
     .filter(({ reason }) => reason?.split(",").includes(INVALID_PACKAGE_NAME_REASON))
     .map((site) => [keyOf(site.evidence.relativePath, site.moduleSpecifier), site.reason]));
+  if (reasons.size === 0) return [...calls];
   return calls.map((call) => {
     const reason = reasons.get(keyOf(call.evidence.relativePath, call.moduleSpecifier));
     if (reason === undefined || call.status !== "external") return call;
@@ -1774,7 +1775,7 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined, calls: withoutInvalidPackages(delta.calls, refined) };
+  const result = { ...delta, sites: refined, calls: withoutCallsToInvalidPackages(delta.calls, refined) };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,

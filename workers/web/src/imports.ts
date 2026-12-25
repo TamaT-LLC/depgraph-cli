@@ -3405,6 +3405,8 @@ export class ModuleResolver {
     const packageName = packageNameOf(specifier);
     // As for relative specifiers, TypeScript looks for a file whose name has the query.
     const packageSpecifier = useTypesCondition ? specifier : withoutQuery(specifier);
+    // An external package is the target itself, whatever a loader reads from its root.
+    const externalSpecifier = withoutQuery(specifier) === packageName ? packageName : packageSpecifier;
     const selfReferenceEnabled = owner.name === packageName
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
@@ -3424,13 +3426,12 @@ export class ModuleResolver {
           : scopedPackages.get(packageName) ?? []).map((record) => record.id))
         : new Set(),
     );
-    const isUnlisted = selection.reason === UNLISTED_PACKAGE_REASON;
-    if (
-      isUnlisted
-      && !canNamePackage(packageName)
-      && !hasScheme(specifier)
-      && !await this.#isInstalled(owner, specifier, bareLookupDirectory)
-    ) {
+    const isInstalledOnly = selection.reason === UNLISTED_PACKAGE_REASON
+      && await this.#isInstalled(owner, specifier, bareLookupDirectory);
+    // An installation shows that the package exists, although nothing lists it.
+    const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
+    const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
+    if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
       return {
         status: "unresolved",
         precision: "heuristic",
@@ -3445,7 +3446,7 @@ export class ModuleResolver {
         status: "unresolved",
         precision: "heuristic",
         targets: [],
-        reason: unresolvedReason(selection.reason),
+        reason: unresolvedReason(selectionReason),
         unlocated: this.#declaresRepositoryPackage(owner, declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
       };
     }
@@ -3461,7 +3462,7 @@ export class ModuleResolver {
     }
     if (selection.externalInstances.length > 0) {
       resolutions.push(await this.#resolveExternalPackage(
-        packageSpecifier,
+        externalSpecifier,
         packageName,
         owner,
         bareLookupDirectory,
@@ -3478,7 +3479,7 @@ export class ModuleResolver {
         return {
           ...resolution,
           unlocated,
-          reason: unresolvedReason(resolution.reason, selection.reason),
+          reason: unresolvedReason(resolution.reason, selectionReason),
         };
       }
       const inspectedExternalExact = selection.workspacePackages.length === 0
@@ -3493,15 +3494,15 @@ export class ModuleResolver {
         ...resolution,
         unlocated,
         precision,
-        reason: LOCKFILE_IMPORTER_REASONS.has(selection.reason) || (isUnlisted && !inspectedExternalExact)
-          ? [selection.reason, resolution.reason].filter(Boolean).join(",")
-          : resolution.reason ?? (inspectedExternalExact ? null : selection.reason),
+        reason: LOCKFILE_IMPORTER_REASONS.has(selectionReason) || (isUnlisted && !inspectedExternalExact)
+          ? [selectionReason, resolution.reason].filter(Boolean).join(",")
+          : resolution.reason ?? (inspectedExternalExact ? null : selectionReason),
       };
     }
 
     const targets = resolutions.flatMap((resolution) => resolution.targets);
     const reasons = [...new Set([
-      selection.reason,
+      selectionReason,
       ...resolutions.map((resolution) => resolution.reason),
     ].filter((reason): reason is string => reason !== null))].sort(compareUtf8);
     if (targets.length === 0) {
