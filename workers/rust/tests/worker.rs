@@ -3217,6 +3217,88 @@ fn release_gate_environment_requires_the_exact_verified_value() {
 }
 
 #[test]
+fn hir_analyzes_a_repository_that_declares_another_rust_release_without_claiming_completeness() {
+    let temp = tempfile::tempdir().unwrap();
+    let sysroot = temp.path().join("rust-sysroot");
+    write_attested_sysroot(&sysroot, |crate_name| format!("pub struct {crate_name};\n"));
+    let root = temp.path().join("declared-toolchain");
+    write_minimal_crate(
+        &root,
+        "declared-toolchain",
+        "fn callee() {}\npub fn caller() { callee(); }\n",
+    );
+
+    // The first case shows whether this host has the verified toolchain.
+    for (channel, semantic_complete) in [
+        ("1.93.1", true),
+        ("stable", false),
+        ("1.93", false),
+        ("1.94.0", false),
+        ("1.101.0", false),
+        ("nightly-2026-12-01", false),
+    ] {
+        // Rustup reads the same TOML from either file name.
+        fs::write(
+            root.join("rust-toolchain"),
+            format!("[toolchain]\nchannel = \"{channel}\"\n"),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_depgraph-rust-worker"))
+            .arg("--root")
+            .arg(&root)
+            .arg("--scan-id")
+            .arg("declared-toolchain")
+            .env_remove("DEPGRAPH_PROFILE_CONFIG")
+            .env("DEPGRAPH_RUST_RELEASE_GATE", "release-gate-verified")
+            .env("DEPGRAPH_RUST_SYSROOT_ROOT", &sysroot)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{channel}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let validated = validate_safe_semantic_ndjson(Cursor::new(output.stdout))
+            .unwrap_or_else(|error| panic!("{channel} stream must validate: {error}"));
+        let profile = validated.profiles.values().next().unwrap();
+        if channel == "1.93.1" && profile.properties["rust_hir_toolchain_status"] != "compatible" {
+            // Hosts without the verified toolchain never reach the HIR backend.
+            return;
+        }
+        assert_eq!(
+            validated
+                .edges
+                .values()
+                .filter(|edge| edge.kind == "calls")
+                .count(),
+            1,
+            "{channel}"
+        );
+        let coverage = validated
+            .events
+            .iter()
+            .find_map(|event| match event {
+                ProtocolEvent::ProfileCompleted(completed) => Some(&completed.coverage),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            coverage
+                .completeness
+                .contains(&CompletenessLevel::SemanticComplete),
+            semantic_complete,
+            "{channel}"
+        );
+        let expected_reasons: &[&str] = if semantic_complete {
+            &[]
+        } else {
+            &["rust-toolchain-differs-from-baseline"]
+        };
+        assert_eq!(coverage.reasons, expected_reasons, "{channel}");
+    }
+}
+
+#[test]
 fn semantic_complete_profile_keeps_syntax_sites_of_hir_refined_imports() {
     // A crate whose only `use` stays inside the crate reaches semantic-complete
     // with an attested sysroot. The syntax graph still holds the file-level

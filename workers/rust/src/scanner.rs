@@ -425,7 +425,7 @@ fn scan_with_shared_site_evidence(
     let toolchain_probe = probe_rust_toolchain(&root);
     let declared_toolchain = declared_rust_toolchain(&root);
     let hir_toolchain_status = match &declared_toolchain {
-        RustToolchainDeclaration::Valid { channel, .. } if channel != RUST_TOOLCHAIN_BASELINE => {
+        RustToolchainDeclaration::Valid { channel, .. } if !is_rust_release_channel(channel) => {
             ToolchainProbeStatus::Unsupported
         }
         RustToolchainDeclaration::Invalid { .. } => ToolchainProbeStatus::Unsupported,
@@ -499,11 +499,19 @@ fn scan_with_shared_site_evidence(
 
     match &declared_toolchain {
         RustToolchainDeclaration::Valid { path, channel } if channel != RUST_TOOLCHAIN_BASELINE => {
+            let consequence = if hir_toolchain_status == ToolchainProbeStatus::Compatible {
+                state
+                    .reasons
+                    .insert("rust-toolchain-differs-from-baseline".into());
+                "HIR, when it runs, uses the baseline, so language and standard-library differences are not reflected and the result is not semantic-complete"
+            } else {
+                "static analysis continues on a best-effort basis"
+            };
             state.add_diagnostic(
                 DiagnosticSeverity::Info,
                 "RUST_TOOLCHAIN_BEST_EFFORT",
                 &format!(
-                    "repository declares Rust {channel} rather than the verified {RUST_TOOLCHAIN_BASELINE} baseline; static analysis continues on a best-effort basis"
+                    "repository declares Rust {channel} rather than the verified {RUST_TOOLCHAIN_BASELINE} baseline; {consequence}"
                 ),
                 Some(path),
                 None,
@@ -4660,6 +4668,7 @@ fn supported_rust_edition(edition: &str) -> bool {
 
 fn rust_semantic_complete_eligible(profile: &Profile, coverage: &Coverage) -> bool {
     coverage.files_skipped == 0
+        && coverage.reasons.is_empty()
         && coverage.unsupported_syntax == 0
         && coverage.candidates == 0
         && coverage.external == 0
@@ -5562,8 +5571,8 @@ impl RustToolchainDeclaration {
 
     fn rejection_reason(&self) -> Option<String> {
         match self {
-            Self::Valid { channel, .. } if channel != RUST_TOOLCHAIN_BASELINE => Some(format!(
-                "repository toolchain declaration {channel} does not exactly match {RUST_TOOLCHAIN_BASELINE}"
+            Self::Valid { channel, .. } if !is_rust_release_channel(channel) => Some(format!(
+                "repository toolchain declaration {channel} does not name a Rust release channel"
             )),
             Self::Invalid { reason, .. } => Some(format!(
                 "repository toolchain declaration is invalid: {reason}"
@@ -5581,10 +5590,9 @@ fn rust_hir_toolchain_remediation(
         return None;
     }
     Some(match declaration {
-        RustToolchainDeclaration::Valid { channel, .. } if channel != RUST_TOOLCHAIN_BASELINE => {
-            format!(
-                "pin the repository to Rust {RUST_TOOLCHAIN_BASELINE} only if source compatibility is verified; otherwise keep the explicit syntax fallback"
-            )
+        RustToolchainDeclaration::Valid { channel, .. } if !is_rust_release_channel(channel) => {
+            "declare a Rust release channel only if source compatibility is verified; otherwise keep the explicit syntax fallback"
+                .to_owned()
         }
         RustToolchainDeclaration::Invalid { .. } => {
             "repair the confined rust-toolchain declaration before enabling HIR".to_owned()
@@ -5595,8 +5603,52 @@ fn rust_hir_toolchain_remediation(
     })
 }
 
+/// Whether Rustup reads `channel` in a toolchain file as a Rust release:
+/// `stable`, `beta`, `nightly` or a version, then an optional date. Any other
+/// name, such as `nightly-fork`, is a custom toolchain, whose language and
+/// standard library are unknown. Rustup rejects a host in a toolchain file.
+fn is_rust_release_channel(channel: &str) -> bool {
+    let mut parts = channel.split('-').peekable();
+    let release = parts.next().unwrap_or_default();
+    if !matches!(release, "stable" | "beta" | "nightly") {
+        if !is_rust_version(release) {
+            return false;
+        }
+        parts.next_if(|part| is_beta_tag(part));
+    }
+    match parts.collect::<Vec<_>>().as_slice() {
+        [] => true,
+        [year, month, day] => {
+            has_digits(year, 4..=4) && has_digits(month, 2..=2) && has_digits(day, 2..=2)
+        }
+        _ => false,
+    }
+}
+
+fn is_rust_version(release: &str) -> bool {
+    match release.split('.').collect::<Vec<_>>().as_slice() {
+        [major, minor] => has_digits(major, 1..=1) && has_digits(minor, 1..=3),
+        [major, minor, patch] => {
+            has_digits(major, 1..=1) && has_digits(minor, 1..=3) && has_digits(patch, 1..=2)
+        }
+        _ => false,
+    }
+}
+
+fn is_beta_tag(tag: &str) -> bool {
+    match tag.split_once('.') {
+        None => tag == "beta",
+        Some((name, number)) => name == "beta" && has_digits(number, 1..=2),
+    }
+}
+
+fn has_digits(text: &str, count: std::ops::RangeInclusive<usize>) -> bool {
+    count.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
-    for name in ["rust-toolchain.toml", "rust-toolchain"] {
+    // Rustup prefers the name without an extension when both exist.
+    for name in ["rust-toolchain", "rust-toolchain.toml"] {
         let candidate = root.join(name);
         match fs::symlink_metadata(&candidate) {
             Ok(_) => {}
@@ -5632,7 +5684,8 @@ fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
                 };
             }
         };
-        let declared = if name.ends_with(".toml") {
+        // Rustup also reads TOML from `rust-toolchain`, unless it is one line.
+        let declared = if name.ends_with(".toml") || source.lines().count() > 1 {
             let parsed = match toml::from_str::<toml::Value>(&source) {
                 Ok(parsed) => parsed,
                 Err(_) => {
@@ -5857,7 +5910,7 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("rust-toolchain.toml"),
-            "[toolchain]\nchannel='1.80.0'\n",
+            "[toolchain]\nchannel='vendor-fork'\n",
         )
         .unwrap();
         fs::write(root.join("src/lib.rs"), source).unwrap();
@@ -7030,11 +7083,11 @@ pub fn consume(_: Local) {}
     fn syntax_only_mode_records_memory_budget_even_when_the_toolchain_gate_stops_hir() {
         let temp = tempfile::tempdir().unwrap();
         write_complete_semantic_fixture(temp.path());
-        // A declared channel other than the baseline makes the toolchain gate
-        // fail regardless of the host toolchain.
+        // A custom toolchain makes the toolchain gate fail regardless of the
+        // host toolchain.
         fs::write(
             temp.path().join("rust-toolchain.toml"),
-            "[toolchain]\nchannel='1.80.0'\n",
+            "[toolchain]\nchannel='vendor-fork'\n",
         )
         .unwrap();
 
@@ -7072,7 +7125,9 @@ pub fn consume(_: Local) {}
         assert!(
             properties["rust_hir_toolchain_remediation"]
                 .as_str()
-                .is_some_and(|remediation| remediation.starts_with("pin the repository to Rust"))
+                .is_some_and(
+                    |remediation| remediation.starts_with("declare a Rust release channel")
+                )
         );
     }
 
@@ -7455,9 +7510,11 @@ pub fn consume(_: Local) {}
             result.profile.properties["project_toolchain_executed"],
             false
         );
-        assert_eq!(
-            result.profile.properties["rust_hir_toolchain_status"],
-            "unsupported"
+        assert!(
+            result
+                .coverage
+                .reasons
+                .contains(&"rust-toolchain-differs-from-baseline".to_owned())
         );
         assert_eq!(
             result.profile.properties["rust_toolchain_declaration_status"],
@@ -7467,6 +7524,70 @@ pub fn consume(_: Local) {}
             result.profile.properties["rust_toolchain_probe_status"],
             result.profile.properties["rust_toolchain_observed"]["status"]
         );
+    }
+
+    #[test]
+    fn custom_declared_toolchain_keeps_hir_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        write_complete_semantic_fixture(temp.path());
+        fs::write(temp.path().join("rust-toolchain"), "vendor-fork\n").unwrap();
+
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            result.profile.properties["rust_hir_toolchain_status"],
+            "unsupported"
+        );
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "RUST_HIR_TOOLCHAIN_UNSUPPORTED")
+            .expect("custom toolchain diagnostic");
+        assert!(
+            diagnostic
+                .message
+                .contains("vendor-fork does not name a Rust release channel"),
+            "{}",
+            diagnostic.message
+        );
+    }
+
+    #[test]
+    fn rust_release_channels_are_told_apart_from_other_names() {
+        for channel in [
+            "stable",
+            "beta",
+            "nightly",
+            "nightly-2026-12-01",
+            "1.93",
+            "1.101.0",
+            "1.101.0-beta",
+            "1.101.0-beta.2",
+            "1.93.1-2026-01-22",
+        ] {
+            assert!(is_rust_release_channel(channel), "{channel}");
+        }
+        for channel in [
+            "",
+            "vendor-fork",
+            "nightly-local",
+            "stable-fork",
+            "stable2",
+            "1",
+            "1.",
+            "1.x",
+            "1.2.3.4",
+            "12.1",
+            "1.1000.0",
+            "1.2.345",
+            "1.80-patched",
+            "1.93.1-mycorp",
+            "1.93.1-beta.x",
+            "1.93.1-beta.123",
+            "nightly-2026-12",
+            "1.93.1-x86_64-unknown-linux-gnu",
+        ] {
+            assert!(!is_rust_release_channel(channel), "{channel}");
+        }
     }
 
     #[test]

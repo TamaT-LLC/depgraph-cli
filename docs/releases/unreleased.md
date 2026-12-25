@@ -22,6 +22,12 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `link:`、`file:`、`portal:` の依存名がパッケージの `name` と違うとき、`renamed/browser` のようなサブパスの公開先を正しく調べます。
 - 対象、CI での使い方、含まれない出力は [Architecture policy contract](../reference/architecture-policy.md) に記載します。
 
+## 別の Rust を宣言したリポジトリでも意味解析を行う
+
+- これまで Rust の意味解析は、`rust-toolchain.toml` の `channel` が文字列として `1.93.1` と一致しないと動かず、`stable`、`1.93`、`1.94.0` などを宣言したリポジトリは構文解析だけになっていました。今後は、検証済みの 1.93.1 がインストール済みなら、それを使って import、型、呼び出しの依存関係を出します。
+- 宣言と違う版で解析した結果には `semantic-complete` を付けません。理由に `rust-toolchain-differs-from-baseline` を、診断に `RUST_TOOLCHAIN_BEST_EFFORT` を記録します。1.93.1 より後に加わった言語機能や標準ライブラリの API は、未解決になることがあります。
+- リポジトリが宣言した Rust は起動もダウンロードもしません。`nightly-fork` のような独自のツールチェーンの名前と、読み取れない宣言では、これまでどおり構文解析だけを行います。
+
 ## `cloudflare:workers` をランタイム提供の外部依存として扱う
 
 - Web の解析計画とワーカーは、specifier が `cloudflare:workers` と完全に一致する通常の import と type-only import を、ランタイムが提供する外部依存 `package://cloudflare:workers` として解決します。辺は `resolution_status: external`、`precision: exact` で、根拠位置を保持します。
