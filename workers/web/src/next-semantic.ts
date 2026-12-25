@@ -1,8 +1,8 @@
 import { sourceSpan } from "./source-positions";
+import { transparentCallExpression } from "./typescript-dependency-contract";
 import {
   SyntaxKind,
   isArrowFunction,
-  isAsExpression,
   isBlock,
   isCallExpression,
   isExpressionStatement,
@@ -17,11 +17,9 @@ import {
   isParenthesizedExpression,
   isPropertyAccessExpression,
   isReturnStatement,
-  isSatisfiesExpression,
   isStringLiteral,
   isVariableStatement,
   type CallExpression,
-  type Expression,
   type JsxTagNameExpression,
   type Node,
   type SourceFile,
@@ -385,13 +383,6 @@ function directDynamicImport(loader: Node): CallExpression | null {
   return isCallExpression(body) && body.expression.kind === SyntaxKind.ImportKeyword ? body : null;
 }
 
-/** The exported expression without parentheses, `as` and `satisfies`. */
-function unwrapExpression(expression: Expression): Expression {
-  return isParenthesizedExpression(expression) || isAsExpression(expression) || isSatisfiesExpression(expression)
-    ? unwrapExpression(expression.expression)
-    : expression;
-}
-
 function syntaxExportDefinitionKeys(
   exportName: string,
   sourceFile: SourceFile | undefined,
@@ -408,7 +399,7 @@ function syntaxExportDefinitionKeys(
           if (definition.startOffset >= start && definition.endOffset <= end) keys.add(definition.key);
         }
       } else if (isExportAssignment(statement) && !statement.isExportEquals) {
-        const exported = unwrapExpression(statement.expression);
+        const exported = transparentCallExpression(statement.expression);
         if (isIdentifier(exported)) {
           const exportedName = exported.text;
           for (const definition of localDefinitions.filter((definition) => definition.displayName === exportedName && definition.owner.kind === "file")) {
