@@ -4011,6 +4011,8 @@ test("Next loads a wrapped _app, and root files only from the directory that hol
     "package.json": JSON.stringify({ name: "next-root-files", dependencies: { next: "16.5.3" } }),
     "proxy.js": "export function proxy() {}\n",
     "instrumentation-client.js": "export {};\n",
+    "mdx-components.jsx": "export function useMDXComponents() { return {}; }\n",
+    "src/mdx-components.tsx": "export function useMDXComponents() { return {}; }\n",
     "src/instrumentation.js": "export function register() {}\n",
     "src/pages/_app.jsx": "const wrap = (value) => value;\nfunction MyApp() { return null; }\nexport default wrap(MyApp);\n",
     "src/pages/about.jsx": component("About"),
@@ -4022,6 +4024,7 @@ test("Next loads a wrapped _app, and root files only from the directory that hol
     "loads next:pages:_app:/_next/special/_app -> src/pages/_app.jsx",
     "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.js",
     "loads next:root:instrumentation:/_next/special/instrumentation -> src/instrumentation.js",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> src/mdx-components.tsx",
     "parent_route next:pages:page:/about -> next:pages:_app:/_next/special/_app",
   ]);
   // Wrapping the App is common, so it must not mark the whole profile as incomplete.

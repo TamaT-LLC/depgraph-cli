@@ -525,13 +525,17 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
   if (!hasDependency(record, ["next"]) && !packageRootFiles.some((file) => /^next\.config\./u.test(path.basename(file)))) return [];
   const entries: RouteEntry[] = [];
   const routerParent = nextRouterParent(record, fileIndex);
-  for (const directory of [record.absolutePath, path.join(record.absolutePath, "src")]) {
+  const modulesInSource = new Set<string>();
+  for (const directory of [path.join(record.absolutePath, "src"), record.absolutePath]) {
     const canHoldRootFiles = routerParent === undefined || routerParent === directory;
     for (const file of fileIndex.byDir.get(directory) ?? []) {
       const filename = path.basename(file);
-      const convention = nextRootSpecialModule(filename)
-        ?? (canHoldRootFiles ? nextRootSpecialFile(filename, config.nextPageExtensions) : null);
-      if (convention !== null) entries.push(nextSpecialFileEntry(file, root, convention));
+      const module = nextRootSpecialModule(filename);
+      const convention = module ?? (canHoldRootFiles ? nextRootSpecialFile(filename, config.nextPageExtensions) : null);
+      // Next resolves these modules from `src` first and loads only one of them.
+      if (convention === null || (directory === record.absolutePath && modulesInSource.has(convention))) continue;
+      if (module !== null) modulesInSource.add(module);
+      entries.push(nextSpecialFileEntry(file, root, convention));
     }
   }
   for (const routerRoot of [path.join(record.absolutePath, "app"), path.join(record.absolutePath, "src", "app")]) {
