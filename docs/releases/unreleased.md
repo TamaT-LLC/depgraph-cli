@@ -68,6 +68,11 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `extends` に `@tsconfig/node24/tsconfig.json` や `astro/tsconfigs/strict` などのパッケージを指定した設定も、安全のため読み込まないので、この診断の対象です。
 - `next.config.*` と `astro.config.*` にリテラルでない値がある場合も、`web.static_config_unresolved` と `web.executable_config_not_executed` を出します。この 2 種類のファイルは構文解析の対象にもなるため、設定ファイル自身の import が依存グラフに加わります。
 
+## Deno の設定ファイルを特別扱いしない
+
+- depgraph は Deno に対応しません。`deno.json` と `deno.jsonc` を `package.json` や `tsconfig.json` と同じプロジェクトの設定ファイルとみなす扱いをやめました。
+- これらをソースから import するように変えたとき、`audit` が `public-api-change` を報告しなくなります。`scan` と `health` の結果は変わりません。
+
 ## チェックポイントの再利用
 
 - Web の意味解析が不完全でも、不完全理由が入力だけで決まるもの（型宣言不足などによる TypeScript 診断、未解決サイト、定義グラフの不完全）に限り、部分結果を診断と不完全フラグごとチェックポイントに保存して再利用します。失敗（`web.file_read_failed` など）、上限、予算、タイムアウト、切り詰め、読み取り不能に当たった結果は保存しません。存在しないこと以外のファイルシステムのエラー（シンボリックリンクのループ、I/O エラー、読み取り中に変わった型宣言など）に当たった意味解析の結果も保存しません。再利用した結果は `semantic-complete` に数えず、`--strict` の終了コードも `--no-cache` と同じです。

@@ -142,8 +142,6 @@ fn is_project_metadata_path(path: &str) -> bool {
             | "yarn.lock"
             | "bun.lock"
             | "bun.lockb"
-            | "deno.json"
-            | "deno.jsonc"
             | "jsconfig.json"
             | "tsconfig.json"
     ) || file_name.starts_with("tsconfig.") && file_name.ends_with(".json")
@@ -318,6 +316,14 @@ mod tests {
             assert_eq!(
                 classify_surface(&metadata).role,
                 SurfaceRole::EntryPoint,
+                "{path}"
+            );
+        }
+        for path in ["deno.json", "configs/deno.jsonc"] {
+            let unsupported = node("file", "data", json!({"path": path}));
+            assert_eq!(
+                classify_surface(&unsupported).role,
+                SurfaceRole::Internal,
                 "{path}"
             );
         }

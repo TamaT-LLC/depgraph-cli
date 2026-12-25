@@ -153,6 +153,9 @@ repository, or run project code. Privileged profiles, manual configuration with
 | TanStack Router | file route, code route, virtual route, generated route tree, loader, `beforeLoad`, lazy route, context, route mask |
 | TanStack Start | server function, RPC relation, server route, middleware chain |
 
+Deno is not supported. The contents of `deno.json` and `deno.lock` are not used
+in the analysis.
+
 depgraph does not guess. When a dependency cannot be pinned to one target, it is
 reported as a candidate set or as unresolved, with the reason. See
 [how dependency sites are classified](docs/guide/usage.en.md#how-dependency-sites-are-classified).
