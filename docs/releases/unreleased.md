@@ -46,7 +46,8 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `pages/_app`、`pages/_document`、`pages/_error`、`mdx-components` をルートのグラフに加えました。Pages Router の各ページは `parent_route` で `_app` に、`_app` は `_document` につながります。`_app` が描画する共通の部品を変えたとき、その影響を受けるページをたどれます。
 - `/_next/special/` で始まる、URL を持たないルートから `/` への `parent_route` の辺を出さなくなりました。
 - Next.js のルートの既定エクスポートがクラスのとき、メソッドではなくクラスをコンポーネントとして結びます。
-- `app/` の下にある `proxy` と `instrumentation` をルートに数えなくなりました。Next.js はこの 2 つを、プロジェクトのルートか `src/` の直下からしか読み込みません。`instrumentation-client` と `mdx-components` は、`pageExtensions` の設定によらず見つけます。
+- `app/` の下にある `proxy` と `instrumentation` をルートに数えなくなりました。Next.js はこの 2 つを、プロジェクトのルートか `src/` の直下からしか読み込みません。`instrumentation-client` と `mdx-components` は、`pageExtensions` の設定によらず見つけます。`instrumentation-client` のルートの環境は `browser` です。
+- `app` や `pages` という名前のディレクトリに Next.js のプロジェクトがあるときも、ルートグループと並列ルートを正しく区別し、Pages Router のページを App Router に数えません。
 
 ## 複数文書の `pnpm-lock.yaml` でアプリの依存だけを読む
 

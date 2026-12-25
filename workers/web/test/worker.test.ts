@@ -3972,6 +3972,37 @@ test("Next files below pages keep the Pages Router when their path contains an a
   ]);
 });
 
+test("Next route groups and special files follow the router directory, not the names around it", async (context) => {
+  const root = await writeRepository("depgraph-next-router-directory-", {
+    "apps/app/package.json": JSON.stringify({ name: "site", dependencies: { next: "16.5.3" } }),
+    "apps/app/instrumentation-client.js": "export function onRouterTransitionStart() {}\n",
+    "apps/app/src/app/(shop)/layout.jsx": component("Shop"),
+    "apps/app/src/app/(shop)/cart/page.jsx": component("Cart"),
+    "apps/app/src/app/(blog)/layout.jsx": component("Blog"),
+    "apps/app/src/app/(blog)/news/page.jsx": component("News"),
+    "apps/app/src/pages/_app/index.jsx": component("App"),
+    "apps/app/src/pages/_document.jsx": component("Doc"),
+    "apps/app/src/pages/about.jsx": component("About"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-router-directory", root);
+  const routes = new Map(events.filter((event) => event.node?.kind === "route").map((event) => [event.node.id, event.node]));
+  const parentFiles = events
+    .filter((event) => event.edge?.kind === "parent_route" && event.edge.phase === "semantic")
+    .map(({ edge }) => [edge.source, edge.target].map((id) => routes.get(id)?.properties.source_path.replace("apps/app/src/", "")).join(" -> "))
+    .sort();
+  assert.deepEqual(parentFiles, [
+    "app/(blog)/news/page.jsx -> app/(blog)/layout.jsx",
+    "app/(shop)/cart/page.jsx -> app/(shop)/layout.jsx",
+    "pages/_app/index.jsx -> pages/_document.jsx",
+    "pages/about.jsx -> pages/_app/index.jsx",
+  ]);
+  // Next loads this file in the browser only.
+  const clientLoads = events.filter((event) => event.edge?.kind === "loads" && routes.get(event.edge.source)?.properties.source_path.endsWith("instrumentation-client.js"));
+  assert.deepEqual(clientLoads.map(({ edge }) => [edge.environment, routes.get(edge.source)?.properties.environment]), [["browser", "browser"]]);
+});
+
 test("Next pages use _document as the parent when there is no _app", async (context) => {
   const root = await writeRepository("depgraph-next-document-only-", {
     "package.json": JSON.stringify({ name: "next-document", dependencies: { next: "16.5.3" } }),
