@@ -778,7 +778,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const routeContextByPath = new Map(contexts.map((context) => [context.entry.relativeFile, context]));
   const componentForImportedDefinition = (key: string, sourceKind: RouteContext["routerKind"]): GraphNode | null => {
     const definition = definitions.get(key);
-    if (!definition) return null;
+    if (!definition || !isDefinedInUnit(key)) return null;
     const routeContext = routeContextByPath.get(definition.relativePath);
     const entryKind = routeContext
       ? componentEntryKind(routeContext.entry, routeContext.routerKind)

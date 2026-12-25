@@ -649,7 +649,9 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
     "pages/api/own.ts": "export default function own() {}\n",
     "pages/api/shared.ts": 'export { default } from "../../server/shared";\n',
     "app/api/mixed/route.ts": 'export { GET } from "../../../server/shared";\nexport function POST() {}\n',
+    "pages/api/mail.tsx": 'import Welcome from "../../server/welcome";\nexport default function mail() { return <Welcome />; }\n',
     "server/shared.ts": "export default function shared() {}\nexport function GET() {}\n",
+    "server/welcome.tsx": "export default function Welcome() { return null; }\n",
   };
   for (const [relative, content] of Object.entries(contents)) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
@@ -657,8 +659,8 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
   }
   const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
     contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-api-batch", adapter: "web",
-    unit_root: ".", source_paths: ["app/api/mixed/route.ts", "pages/api/own.ts", "pages/api/shared.ts"],
-    context_paths: ["app/api/mixed/route.ts", "pages/api/own.ts", "pages/api/shared.ts", "server/shared.ts"], auxiliary_paths: ["package.json"],
+    unit_root: ".", source_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts"],
+    context_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "server/shared.ts", "server/welcome.tsx"], auxiliary_paths: ["package.json"],
     stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
     context_fingerprint: "d".repeat(64),
   }));
@@ -669,15 +671,19 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
     [
       ["web.next_component_export_unresolved", "app/api/mixed/route.ts"],
       ["web.next_component_export_unresolved", "pages/api/shared.ts"],
+      ["web.next_component_import_unresolved", "pages/api/mail.tsx"],
     ],
   );
   assert.deepEqual(
     model.edges.filter((edge) => edge.phase === "semantic" && ["renders", "route_entry"].includes(edge.kind))
       .map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(),
     [
+      "renders mail -> Unresolved web dependency",
       "renders next:app:route:/api/mixed -> POST",
+      "renders next:pages:api-route:/api/mail -> mail",
       "renders next:pages:api-route:/api/own -> own",
       "route_entry POST -> next:app:route:/api/mixed",
+      "route_entry mail -> next:pages:api-route:/api/mail",
       "route_entry own -> next:pages:api-route:/api/own",
       "route_entry pages/api/shared.ts -> next:pages:api-route:/api/shared",
     ],

@@ -3573,6 +3573,21 @@ test("Next Pages Router API routes resolve their default export handler", async 
   assert.deepEqual(methodRenders.map((edge) => names.get(edge.target)).sort(), ["GET", "handle"]);
 });
 
+test("Next resolves a renamed default export of a page without an API route in the project", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-renamed-page-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, "pages"));
+  await writeFile(path.join(root, "package.json"), JSON.stringify({ name: "next-renamed-page", dependencies: { next: "16.5.3" } }));
+  await writeFile(path.join(root, "pages/index.jsx"), "function Home() { return null; }\nexport { Home as default };\n");
+
+  const { events } = await run("next-renamed-page", root);
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  assert.deepEqual(
+    events.filter((event) => event.edge?.kind === "renders").map((event) => names.get(event.edge.target)),
+    ["Home"],
+  );
+});
+
 test("Astro Markdown and MDX routes report unsupported dependency inventory without parsing their bodies", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-astro-markdown-"));
   context.after(async () => rm(root, { recursive: true, force: true }));

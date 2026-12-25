@@ -2511,7 +2511,7 @@ function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: Ana
 function routeExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
   const hasAstroEndpoint = entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint");
   const nextExportNames = entries
-    .filter((entry) => entry.framework === "next" && ["route", "api-route"].includes(entry.entryKind))
+    .filter((entry) => entry.framework === "next")
     .flatMap(nextEntryExportNames);
   return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames])].map((name) => [name]);
 }
