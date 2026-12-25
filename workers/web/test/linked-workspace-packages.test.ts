@@ -17,6 +17,9 @@ interface WorkspaceFixture {
   root?: Manifest;
 }
 
+/** The manifest of `@fx/app` when neither a test nor a lockfile says otherwise. */
+const APP: Manifest = { dependencies: { "@fx/lib": "^1.0.0" } };
+
 const LINKED = {
   workspacePackages: ["packages/lib"],
   externalInstances: [],
@@ -30,7 +33,7 @@ async function discoverFixture(context: TestContext, { lock, app, lib, root: roo
   context.after(async () => rm(root, { recursive: true, force: true }));
   const contents = new Map([
     ["package.json", JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"], ...rootManifest })],
-    ["packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "1.0.0", ...(app ?? { dependencies: { "@fx/lib": "^1.0.0" } }) })],
+    ["packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "1.0.0", ...(app ?? APP) })],
     ["packages/lib/package.json", JSON.stringify({ name: "@fx/lib", version: "1.0.0", ...lib })],
     ...(lock === undefined ? [] : [lock]),
   ]);
@@ -53,7 +56,8 @@ async function selectLib(context: TestContext, fixture: WorkspaceFixture) {
   };
 }
 
-function npmLock(installs: Manifest, rest: Manifest = {}): readonly [string, string] {
+/** `app` is the manifest that `@fx/app` had when the lockfile was written. */
+function npmLock(installs: Manifest, rest: Manifest = {}, app = APP): readonly [string, string] {
   return ["package-lock.json", JSON.stringify({
     name: "root",
     lockfileVersion: 3,
@@ -61,7 +65,7 @@ function npmLock(installs: Manifest, rest: Manifest = {}): readonly [string, str
       "": { name: "root", workspaces: ["packages/*"] },
       "node_modules/@fx/app": { resolved: "packages/app", link: true },
       "node_modules/@fx/lib": { resolved: "packages/lib", link: true },
-      "packages/app": { name: "@fx/app", version: "1.0.0", dependencies: { "@fx/lib": "^1.0.0" } },
+      "packages/app": { name: "@fx/app", version: "1.0.0", ...app },
       "packages/lib": { name: "@fx/lib", version: "1.0.0" },
       ...installs,
     },
@@ -69,12 +73,12 @@ function npmLock(installs: Manifest, rest: Manifest = {}): readonly [string, str
   })];
 }
 
-function bunLock(entries: string): readonly [string, string] {
+function bunLock(entries: string, app = APP): readonly [string, string] {
   return ["bun.lock", `{
   "lockfileVersion": 1,
   "workspaces": {
     "": { "name": "root", },
-    "packages/app": { "name": "@fx/app", "version": "1.0.0", "dependencies": { "@fx/lib": "^1.0.0", }, },
+    "packages/app": ${JSON.stringify({ name: "@fx/app", version: "1.0.0", ...app })},
     "packages/lib": { "name": "@fx/lib", "version": "1.0.0", },
   },
   "packages": {
@@ -124,9 +128,10 @@ test("a lockfile that links a range to a workspace package leaves one exact targ
 });
 
 test("a link settles a workspace version that semver cannot compare", async (context) => {
-  const fixture = { app: { dependencies: { "@fx/lib": "^1.0.0-beta.1" } }, lib: { version: "1.0.0-beta.2" } };
-  assert.deepEqual(await selectLib(context, { ...fixture, lock: npmLock({}) }), LINKED);
-  assert.deepEqual(await selectLib(context, { ...fixture, lock: bunLock("") }), LINKED);
+  const app = { dependencies: { "@fx/lib": "^1.0.0-beta.1" } };
+  const fixture = { app, lib: { version: "1.0.0-beta.2" } };
+  assert.deepEqual(await selectLib(context, { ...fixture, lock: npmLock({}, {}, app) }), LINKED);
+  assert.deepEqual(await selectLib(context, { ...fixture, lock: bunLock("", app) }), LINKED);
 });
 
 test("an external install for another package does not blur the link", async (context) => {
@@ -153,20 +158,25 @@ test("a nearer external install, or a range the link does not cover, keeps both 
 });
 
 test("a nearer alias of another package hides the link", async (context) => {
+  const app = { dependencies: { "@fx/lib": "npm:@other/lib@^1.0.0" } };
   const locks = [
-    npmLock({ "packages/app/node_modules/@fx/lib": { name: "@other/lib", version: "1.2.0" } }),
-    bunLock('    "@fx/app/@fx/lib": ["@other/lib@1.2.0", "", {}, "sha512-fixture"],\n'),
+    npmLock({ "packages/app/node_modules/@fx/lib": { name: "@other/lib", version: "1.2.0" } }, {}, app),
+    bunLock('    "@fx/app/@fx/lib": ["@other/lib@1.2.0", "", {}, "sha512-fixture"],\n', app),
   ];
   for (const lock of locks) {
-    const selection = await selectLib(context, { lock, app: { dependencies: { "@fx/lib": "npm:@other/lib@^1.0.0" } } });
+    const selection = await selectLib(context, { lock, app });
     assert.equal(selection.externalInstances.length, 1, lock[1]);
     assert.notEqual(selection.precision, "exact", lock[1]);
   }
 });
 
-test("a link left from an earlier declaration does not stand for another source", async (context) => {
+test("a link from before a change of the declaration does not stand for the new one", async (context) => {
+  const ranges = [
+    "npm:@other/lib@^1.0.0", "github:other/lib", "https://example.test/lib.tgz", "latest",
+    ">= 2.0.0", "2.0.0 - 3.0.0", ">1", "^2", "~2.1", "npm:^2.0.0",
+  ];
   for (const lock of [npmLock({}), bunLock("")]) {
-    for (const range of ["npm:@other/lib@^1.0.0", "npm:other@^1.0.0", "github:other/lib", "gist:11081aaa281", "https://example.test/lib.tgz"]) {
+    for (const range of ranges) {
       for (const app of [
         { dependencies: { "@fx/lib": range } },
         // npm installs the development range, not the peer range.
@@ -177,6 +187,16 @@ test("a link left from an earlier declaration does not stand for another source"
         assert.notEqual(selection.precision, "exact", `${JSON.stringify(app)}\n${lock[1]}`);
       }
     }
+  }
+});
+
+test("a link settles any range that the lockfile was written for", async (context) => {
+  for (const app of [
+    { dependencies: { "@fx/lib": "latest" } },
+    { dependencies: { "@fx/lib": ">= 1.0.0" } },
+    { devDependencies: { "@fx/lib": "^1" }, peerDependencies: { "@fx/lib": "*" } },
+  ]) {
+    for (const lock of [npmLock({}, {}, app), bunLock("", app)]) assert.deepEqual(await selectLib(context, { lock, app }), LINKED, lock[1]);
   }
 });
 
@@ -213,14 +233,14 @@ test("a stale link does not select a package that the declared range rejects", a
   }
 });
 
-test("a stale link does not select a package that a partial range rejects", async (context) => {
-  for (const lock of [npmLock({}), bunLock("")]) {
-    for (const range of ["^2", "~2.1"]) {
-      const selection = await selectLib(context, { lock, app: { dependencies: { "@fx/lib": range } } });
+test("a link does not select a package whose version changed after the lockfile was written", async (context) => {
+  for (const range of ["^1.0.0", "^1"]) {
+    const app = { dependencies: { "@fx/lib": range } };
+    for (const lock of [npmLock({}, {}, app), bunLock("", app)]) {
+      const selection = await selectLib(context, { lock, app, lib: { version: "2.0.0" } });
       assert.equal(selection.externalInstances.length, 1, `${range}\n${lock[1]}`);
       assert.notEqual(selection.precision, "exact", `${range}\n${lock[1]}`);
     }
-    assert.deepEqual(await selectLib(context, { lock, app: { dependencies: { "@fx/lib": "^1" } } }), LINKED, lock[1]);
   }
 });
 

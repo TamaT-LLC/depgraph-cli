@@ -7,12 +7,12 @@ import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
-  parseStaticJsonc,
   scanTypeScriptFileOnce,
   scanTypeScriptSyntaxTokens,
   scanTypeScriptSyntaxTokensWithTrivia,
   type RawDependency,
 } from "../src/imports";
+import { parseStaticJsonc } from "../src/static-jsonc";
 import { analyzeTypeScriptProject } from "../src/typescript-compiler";
 import { canonicalizeCondition, WEB_CONDITION } from "../src/types";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
