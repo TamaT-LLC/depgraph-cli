@@ -693,13 +693,16 @@ function leavesModuleClause(tokens: readonly Token[], index: number, insideBrace
   return AFTER_MODULE_CLAUSE.has(kind) || opensBody(tokens, index);
 }
 
+/** `export default from`x`` is a tagged template, so only a quoted string names a module. */
+function isModuleFrom(tokens: readonly Token[], index: number): boolean {
+  return tokens[index]?.kind === SyntaxKind.FromKeyword && tokens[index + 1]?.kind === SyntaxKind.StringLiteral;
+}
+
 /** The token at the index must have one after it. */
 function endsModuleClause(tokens: readonly Token[], index: number, insideBraces: boolean): boolean {
   const token = tokens[index]!;
   const next = tokens[index + 1]!;
-  // `export default from`x`` is a tagged template, so only a quoted string counts.
-  if (token.kind === SyntaxKind.FromKeyword && next.kind === SyntaxKind.StringLiteral) return true;
-  return startsDeclaration(token, next, insideBraces) || leavesModuleClause(tokens, index, insideBraces);
+  return isModuleFrom(tokens, index) || startsDeclaration(token, next, insideBraces) || leavesModuleClause(tokens, index, insideBraces);
 }
 
 function isInsideBracesAfter({ kind }: Token, insideBraces: boolean): boolean {
@@ -724,14 +727,16 @@ function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): nu
 
 /** The index of the `from` before the module specifier of the declaration, or -1. */
 function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
-  // A `from` ends a clause only before a string, or as the last token.
-  return tokens[clauseEnd]?.kind === SyntaxKind.FromKeyword && clauseEnd + 1 < tokens.length ? clauseEnd : -1;
+  return isModuleFrom(tokens, clauseEnd) ? clauseEnd : -1;
 }
 
 /** Whether the `export` at the index needs a module: `export *`, or a list of names with `from` after it. */
 function exportsFromModule(tokens: readonly Token[], declarationIndex: number, clauseEnd: number): boolean {
-  const clause = tokens.slice(declarationIndex + 1, clauseEnd + 1);
-  const exported = clause.slice(Math.max(0, clause.findIndex(({ kind }) => kind !== SyntaxKind.TypeKeyword)));
+  const isTypeOnly = tokens[declarationIndex + 1]?.kind === SyntaxKind.TypeKeyword;
+  return listsNamesOrAll(tokens.slice(declarationIndex + (isTypeOnly ? 2 : 1), clauseEnd + 1));
+}
+
+function listsNamesOrAll(exported: readonly Token[]): boolean {
   return exported[0]?.kind === SyntaxKind.AsteriskToken || listsNamesFrom(exported);
 }
 
