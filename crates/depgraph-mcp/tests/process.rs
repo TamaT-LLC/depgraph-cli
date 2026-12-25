@@ -4988,6 +4988,72 @@ fn initializes_modern_2026_07_28() {
     initializes("2026-07-28");
 }
 
+/// Strict clients validate the whole `tools/list` result, so one nonconforming
+/// tool hides every tool. The schema below holds the parts of `ListToolsResult`
+/// and `Tool` that the published schema of each revision requires.
+#[test]
+fn issue_834_tools_list_matches_the_negotiated_mcp_revision() {
+    let object_rooted_schema = json!({
+        "type": "object",
+        "properties": {
+            "type": {"const": "object"},
+            "properties": {"type": "object", "additionalProperties": {"type": "object"}},
+            "required": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["type"]
+    });
+    let tools = json!({
+        "type": "array",
+        "minItems": EXPECTED_READ_ONLY_TOOLS.len(),
+        "maxItems": EXPECTED_READ_ONLY_TOOLS.len(),
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "inputSchema": object_rooted_schema,
+                "outputSchema": object_rooted_schema
+            },
+            "required": ["name", "inputSchema", "outputSchema"]
+        }
+    });
+    let legacy_result = json!({
+        "type": "object",
+        "properties": {"tools": tools},
+        "required": ["tools"]
+    });
+    let modern_result = json!({
+        "type": "object",
+        "properties": {
+            "tools": tools,
+            "resultType": {"const": "complete"},
+            "ttlMs": {"const": 0},
+            "cacheScope": {"const": "private"}
+        },
+        "required": ["tools", "resultType", "ttlMs", "cacheScope"]
+    });
+
+    for (protocol, result_schema) in [
+        ("2025-06-18", &legacy_result),
+        ("2025-11-25", &legacy_result),
+        ("2026-07-28", &modern_result),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut mcp = InteractiveMcp::start(root.path(), &root.path().join("store.sqlite"));
+        let initialized = initialize_tasks_mcp(&mut mcp, 1, protocol, false);
+        assert_eq!(initialized["result"]["protocolVersion"], protocol);
+        let response = mcp.request(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}
+        }));
+        let errors = jsonschema::draft202012::new(result_schema)
+            .unwrap()
+            .iter_errors(&response["result"])
+            .map(|error| format!("{}: {error}", error.instance_path()))
+            .collect::<Vec<_>>();
+        assert!(errors.is_empty(), "{protocol}: {errors:#?}");
+        mcp.finish();
+    }
+}
+
 #[test]
 fn issue_311_tasks_negotiation_preserves_modern_and_legacy_baselines() {
     let root = tempfile::tempdir().unwrap();

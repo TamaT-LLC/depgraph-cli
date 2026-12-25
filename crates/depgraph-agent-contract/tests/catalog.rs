@@ -14,11 +14,7 @@ use depgraph_core::{
 use serde_json::{Value, json};
 
 fn success_output_schema(output: &serde_json::Map<String, Value>) -> &Value {
-    let branches = output
-        .get("oneOf")
-        .or_else(|| output.get("anyOf"))
-        .and_then(Value::as_array)
-        .expect("output schema has success/error branches");
+    let branches = union_branches(output).expect("output schema has success/error branches");
     let reference = branches[0]["$ref"]
         .as_str()
         .expect("first output branch is the success reference");
@@ -949,11 +945,15 @@ fn catalog_schemas_compile_are_closed_and_are_deterministic() {
             ("input", tool.input_schema()),
             ("output", tool.output_schema()),
         ] {
-            let schema = Value::Object(schema.clone());
+            let mut schema = Value::Object(schema.clone());
             jsonschema::options()
                 .with_draft(jsonschema::Draft::Draft202012)
                 .build(&schema)
                 .unwrap_or_else(|error| panic!("{} {kind} schema failed: {error}", tool.name()));
+            // The output root is a union, which its branches close.
+            if kind == "output" {
+                schema.as_object_mut().unwrap().remove("type");
+            }
             assert_closed_object_nodes(&schema, tool.name(), kind);
         }
     }
@@ -1303,6 +1303,46 @@ fn assert_closed_object_nodes(value: &Value, tool: &str, kind: &str) {
             }
         }
         _ => {}
+    }
+}
+
+#[test]
+fn issue_834_every_tool_schema_declares_an_object_root() {
+    let catalog = ToolCatalog::for_capabilities(&full_capabilities()).unwrap();
+    assert_eq!(catalog.tools().len(), EXPECTED_TOOL_NAMES.len());
+    for tool in catalog.tools() {
+        assert_eq!(tool.input_schema()["type"], "object", "{}", tool.name());
+        let output = tool.output_schema();
+        assert_eq!(output["type"], "object", "{}", tool.name());
+        // The root type may not narrow the union: every branch is an object.
+        for branch in union_branches(output).expect("output schema is a union") {
+            assert_only_objects(branch, &output["$defs"], tool.name());
+        }
+    }
+}
+
+fn union_branches(schema: &serde_json::Map<String, Value>) -> Option<&Vec<Value>> {
+    schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)
+}
+
+fn assert_only_objects(schema: &Value, definitions: &Value, tool: &str) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        let definition = reference
+            .strip_prefix("#/$defs/")
+            .expect("reference resolves in root definitions");
+        return assert_only_objects(&definitions[definition], definitions, tool);
+    }
+    let object = schema.as_object().expect("schema branch is an object");
+    let Some(branches) = union_branches(object) else {
+        assert_eq!(schema["type"], "object", "{tool} accepts a non-object");
+        return;
+    };
+    assert!(!branches.is_empty(), "{tool} has an empty union");
+    for branch in branches {
+        assert_only_objects(branch, definitions, tool);
     }
 }
 
