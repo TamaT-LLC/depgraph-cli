@@ -4356,6 +4356,11 @@ fn write_files(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
+fn node_locator<'a>(result: &'a depgraph_rust_worker::ScanResult, id: &str) -> &'a str {
+    let node = result.nodes.iter().find(|node| node.id == id);
+    node.expect("node").locator.as_str()
+}
+
 /// Every out-of-line `mod` declaration as `file: specifier -> targets`.
 fn module_declarations(result: &depgraph_rust_worker::ScanResult) -> Vec<String> {
     let mut declarations: Vec<_> = result
@@ -4366,10 +4371,7 @@ fn module_declarations(result: &depgraph_rust_worker::ScanResult) -> Vec<String>
             let mut targets: Vec<_> = site
                 .target_ids
                 .iter()
-                .map(|id| {
-                    let node = result.nodes.iter().find(|node| node.id == *id);
-                    node.expect("target node").locator.as_str()
-                })
+                .map(|id| node_locator(result, id))
                 .collect();
             targets.sort_unstable();
             format!(
@@ -4548,11 +4550,7 @@ fn issue_794_paths_through_a_raw_module_name_reach_its_file() {
             })
             .unwrap_or_else(|| panic!("missing source import {specifier}"));
         assert_eq!(site.resolution_status, ResolutionStatus::Resolved);
-        let node = result
-            .nodes
-            .iter()
-            .find(|node| node.id == site.target_ids[0]);
-        node.expect("target node").locator.as_str()
+        node_locator(&result, &site.target_ids[0])
     };
     assert_eq!(imported_file("crate::r#type::Foo"), "file:src/type.rs");
     assert_eq!(

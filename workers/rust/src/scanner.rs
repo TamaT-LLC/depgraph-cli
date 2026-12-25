@@ -161,8 +161,8 @@ struct ModuleFileCandidate {
 /// An out-of-line `mod` declaration that names an inventoried file.
 struct ModuleFileEdge {
     file: ModuleFileCandidate,
-    inline_ancestors: Vec<String>,
-    name: String,
+    /// Path of the declared module within the declaring file's module.
+    module_path: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -349,11 +349,10 @@ struct State {
     syntax_site_edges: BTreeMap<String, BTreeSet<String>>,
     syntax_type_nodes: BTreeMap<SyntaxTypeKey, Vec<SyntaxTypeCandidate>>,
     rust_prelude_policies: BTreeMap<usize, RustPreludePolicy>,
-    source_module_contexts: BTreeMap<(usize, String), BTreeSet<ModuleContext>>,
-    /// How each module of `source_module_contexts` loads its file. One file can
-    /// be both a crate root and the `x.rs` of a `mod x;`.
-    child_module_directories:
-        BTreeMap<(usize, String), BTreeSet<(ModuleContext, ChildModuleDirectory)>>,
+    /// The modules that each file is, and how each of them loads the file. One
+    /// file can be both a crate root and the `x.rs` of a `mod x;`.
+    source_module_contexts:
+        BTreeMap<(usize, String), BTreeMap<ModuleContext, BTreeSet<ChildModuleDirectory>>>,
     dependency_resolutions: BTreeMap<(usize, String), TargetResolution>,
     semantic_type_use_occurrences: BTreeSet<TypeUseOccurrenceKey>,
     semantic_call_occurrences: BTreeSet<CallOccurrenceKey>,
@@ -873,7 +872,6 @@ impl State {
             syntax_type_nodes: BTreeMap::new(),
             rust_prelude_policies: BTreeMap::new(),
             source_module_contexts: BTreeMap::new(),
-            child_module_directories: BTreeMap::new(),
             dependency_resolutions: BTreeMap::new(),
             semantic_type_use_occurrences: BTreeSet::new(),
             semantic_call_occurrences: BTreeSet::new(),
@@ -2261,13 +2259,11 @@ impl State {
         child_directory: ChildModuleDirectory,
     ) -> bool {
         self.source_module_contexts
-            .entry(file.clone())
-            .or_default()
-            .insert(context.clone());
-        self.child_module_directories
             .entry(file)
             .or_default()
-            .insert((context, child_directory))
+            .entry(context)
+            .or_default()
+            .insert(child_directory)
     }
 
     fn propagate_module_contexts(&mut self, sources: &[SourceUnit]) {
@@ -2280,14 +2276,16 @@ impl State {
         let mut outgoing_cache: HashMap<(usize, ChildModuleDirectory), Vec<ModuleFileEdge>> =
             HashMap::new();
         let mut worklist = VecDeque::new();
-        for ((package_index, rel_path), modules) in &self.child_module_directories {
-            for (context, child_directory) in modules {
-                worklist.push_back((
-                    (*package_index, rel_path.clone()),
-                    context.clone(),
-                    *child_directory,
-                    vec![rel_path.clone()],
-                ));
+        for ((package_index, rel_path), contexts) in &self.source_module_contexts {
+            for (context, child_directories) in contexts {
+                for child_directory in child_directories {
+                    worklist.push_back((
+                        (*package_index, rel_path.clone()),
+                        context.clone(),
+                        *child_directory,
+                        vec![rel_path.clone()],
+                    ));
+                }
             }
         }
         while let Some(((package_index, rel_path), context, child_directory, ancestry)) =
@@ -2323,11 +2321,9 @@ impl State {
                             path_override.as_deref(),
                         ) {
                             if self.file_nodes.contains_key(&file.rel_path) {
-                                edges.push(ModuleFileEdge {
-                                    file,
-                                    inline_ancestors: inline_ancestors.clone(),
-                                    name: name.clone(),
-                                });
+                                let mut module_path = inline_ancestors.clone();
+                                module_path.push(name.clone());
+                                edges.push(ModuleFileEdge { file, module_path });
                             }
                         }
                     }
@@ -2339,8 +2335,7 @@ impl State {
                     continue;
                 }
                 let mut path = context.path.clone();
-                path.extend(edge.inline_ancestors.iter().cloned());
-                path.push(edge.name.clone());
+                path.extend(edge.module_path.iter().cloned());
                 let child = ModuleContext {
                     scope: context.scope.clone(),
                     path,
@@ -2371,7 +2366,7 @@ impl State {
             let Some(file_node) = self.file_nodes.get(rel_path) else {
                 continue;
             };
-            for context in contexts {
+            for context in contexts.keys() {
                 self.module_body_files
                     .entry(ModuleKey {
                         package_index: *package_index,
@@ -2412,7 +2407,7 @@ impl State {
                     .get(&(package_index, source.rel_path.clone()))
                     .cloned()
                     .unwrap_or_default();
-                for context in contexts {
+                for context in contexts.into_keys() {
                     let mut module_path = context.path.clone();
                     module_path.extend(inline_ancestors.iter().cloned());
                     module_path.push(name.clone());
@@ -2560,7 +2555,7 @@ impl State {
                     }
                     _ => continue,
                 };
-                for context in contexts {
+                for context in contexts.keys() {
                     let mut path = context.path.clone();
                     path.extend(inline_ancestors.iter().cloned());
                     let bindings = self
@@ -2835,7 +2830,7 @@ impl State {
                 else {
                     continue;
                 };
-                for context in &contexts {
+                for context in contexts.keys() {
                     let mut type_path = context.path.clone();
                     type_path.extend(inline_ancestors.iter().cloned());
                     type_path.push(name.clone());
@@ -3616,7 +3611,7 @@ impl State {
             return Ok(None);
         };
         let mut targets = BTreeMap::<String, GraphNode>::new();
-        for context in &contexts {
+        for context in contexts.keys() {
             let mut type_path;
             let mut cursor;
             match first {
@@ -3763,7 +3758,7 @@ impl State {
             // is not a module at all.
             let explicit_root = matches!(first, "crate" | "self" | "super");
             let own_file = self.file_nodes.get(path).cloned();
-            for context in contexts {
+            for context in contexts.into_keys() {
                 let mut module_path;
                 let mut cursor;
                 match first {
@@ -3908,12 +3903,13 @@ impl State {
         let directories: BTreeSet<_> = source
             .package_index
             .and_then(|package_index| {
-                self.child_module_directories
+                self.source_module_contexts
                     .get(&(package_index, source.rel_path.clone()))
             })
             .into_iter()
+            .flat_map(BTreeMap::values)
             .flatten()
-            .map(|(_, child_directory)| *child_directory)
+            .copied()
             .collect();
         if directories.is_empty() {
             BTreeSet::from([child_directory_from_file_name(&source.rel_path)])
@@ -5162,9 +5158,9 @@ fn child_directory_from_file_name(source_rel_path: &str) -> ChildModuleDirectory
 
 /// The files that rustc would read for an out-of-line `mod` declaration.
 ///
-/// The directory named after a file applies to its plain `mod x;` and to
-/// everything inside its inline modules, but not to a `#[path]` directly in the
-/// file, which is relative to the directory of the file.
+/// A `#[path]` directly in a file, on a declaration or on an inline module, is
+/// relative to the directory of the file even when the file has a directory
+/// named after it.
 fn module_file_candidates(
     source_rel_path: &str,
     child_directory: ChildModuleDirectory,
@@ -5175,18 +5171,14 @@ fn module_file_candidates(
 ) -> Vec<ModuleFileCandidate> {
     let source_path = Path::new(source_rel_path);
     let mut directory = source_path.parent().unwrap_or(Path::new("")).to_path_buf();
-    let mut directory_of_file = match child_directory {
-        ChildModuleDirectory::Beside => None,
-        ChildModuleDirectory::NamedAfterFile => source_path.file_stem(),
-    };
+    let outermost_path = inline_ancestor_paths
+        .first()
+        .map_or(path_override, Option::as_deref);
+    if child_directory == ChildModuleDirectory::NamedAfterFile && outermost_path.is_none() {
+        directory.extend(source_path.file_stem());
+    }
     for (ancestor, ancestor_path) in inline_ancestors.iter().zip(inline_ancestor_paths) {
-        let directory_of_file = directory_of_file.take();
-        if let Some(ancestor_path) = ancestor_path {
-            directory.push(ancestor_path);
-        } else {
-            directory.extend(directory_of_file);
-            directory.push(ancestor);
-        }
+        directory.push(ancestor_path.as_deref().unwrap_or(ancestor));
     }
     let candidate = |path: PathBuf, child_directory| ModuleFileCandidate {
         rel_path: slash_path(&normalize_path(&path)),
@@ -5198,7 +5190,6 @@ fn module_file_candidates(
             ChildModuleDirectory::Beside,
         )];
     }
-    directory.extend(directory_of_file);
     vec![
         candidate(
             directory.join(format!("{name}.rs")),
