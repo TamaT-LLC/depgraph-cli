@@ -1359,8 +1359,20 @@ pub fn project_changed_set_impact_cancellable(
     let items =
         crate::AgentChangedSetImpact::project_all(impact, &mut || cancellation.is_cancelled())
             .map_err(impact_projection_error)?;
+    // Git の未対応ファイルが同数の別ファイルに替わると、集計値も
+    // 公開される項目も一致する。変更の列を順に読み、カーソルに結び付ける。
+    let mut scope = pagination.clone();
+    let mut digest = Sha256::new();
+    digest.update(scope.binding_digest.as_bytes());
+    for change in &impact.changed_set.changes {
+        if cancellation.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        serde_json::to_writer(&mut digest, change).map_err(|_| internal_error(false))?;
+    }
+    scope.binding_digest = hex::encode(digest.finalize());
     WrappedPageRequest {
-        pagination,
+        pagination: &scope,
         request,
         cancellation,
     }

@@ -34,6 +34,7 @@ pub use changed_set::{AgentChangedSetImpact, AgentChangedSetImpactResponse, Agen
 pub const MAX_AGENT_EVIDENCE_ITEMS: usize = depgraph_core::service::MAX_GRAPH_EVIDENCE_ITEMS;
 pub const MAX_AGENT_TARGET_ITEMS: usize = 256;
 pub const MAX_AGENT_SNAPSHOT_METADATA_ITEMS: usize = 1_024;
+const _: () = assert!(MAX_AGENT_SNAPSHOT_METADATA_ITEMS == depgraph_store::MAX_SNAPSHOT_NAMES);
 pub const MAX_AGENT_PATH_STEPS: usize = depgraph_core::service::MAX_DEPENDENCY_PATH_STEPS;
 pub const MAX_AGENT_CYCLE_NODES: usize = depgraph_core::service::MAX_CYCLE_NODE_IDS;
 pub const MAX_AGENT_CORRELATION_REASONS: usize =

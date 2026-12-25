@@ -1057,15 +1057,18 @@ impl DepgraphService {
         }
         let mut store = Store::open(self.config().store_path())
             .map_err(|source| DepgraphServiceError::MutatingStoreUnavailable { source })?;
-        if store
+        // 名前の一意性は Store 全体に及ぶが、競合を返すのは
+        // 指定されたスナップショットの所属を確認した後にする。
+        let name_taken = store
             .snapshot_id_for_name(request.name())
             .map_err(DepgraphServiceError::store_operation)?
-            .is_some()
-        {
-            return Err(DepgraphServiceError::Conflict);
-        }
+            .is_some();
+        self.bind_selected_store(&mut store)?;
         let snapshot_id = resolve_completed_snapshot(&store, request.selector())?
             .ok_or(DepgraphServiceError::NotFound)?;
+        if name_taken {
+            return Err(DepgraphServiceError::Conflict);
+        }
         let details = store
             .completed_snapshot_details(&snapshot_id)
             .map_err(DepgraphServiceError::store_operation)?;
@@ -1077,7 +1080,13 @@ impl DepgraphService {
         }
         let named = store
             .create_snapshot_name(request.name(), &snapshot_id)
-            .map_err(DepgraphServiceError::store_operation)?;
+            .map_err(|error| {
+                if error.is::<depgraph_store::SnapshotNameLimitExceeded>() {
+                    DepgraphServiceError::ResourceExhausted
+                } else {
+                    DepgraphServiceError::store_operation(error)
+                }
+            })?;
         let details = store
             .completed_snapshot_details(&snapshot_id)
             .map_err(DepgraphServiceError::store_operation)?;

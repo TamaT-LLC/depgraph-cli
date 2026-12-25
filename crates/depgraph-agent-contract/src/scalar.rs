@@ -218,31 +218,40 @@ string_newtype!(
     RepositoryRelativePath,
     ContractValueError::RepositoryRelativePath,
     valid_repository_relative_path,
+    repository_path_schema(false)
+);
+
+// file: はセレクター全体の上限に接頭辞を含め、制御文字も禁止する。
+// 成分数、末尾の空白・ドット、デバイス名の規則は paths と共有する。
+pub(crate) fn repository_path_schema(file_selector: bool) -> Schema {
+    let (prefix, invalid) = if file_selector {
+        ("file:", r"/\\:\u0000-\u001F\u007F-\u009F")
+    } else {
+        ("", r"/\\:\u0000")
+    };
+    let start = format!("(?:^{prefix}|/)");
+    let device = concat!(
+        r"(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|",
+        r"[Nn][Uu][Ll]|[Cc][Ll][Oo][Cc][Kk]\$|[Cc][Oo][Nn][Ii][Nn]\$|",
+        r"[Cc][Oo][Nn][Oo][Uu][Tt]\$|[Cc][Oo][Mm](?:[1-9]|[¹²³])|",
+        r"[Ll][Pp][Tt](?:[1-9]|[¹²³])) *(?:\.[^/]*)?(?:/|$)"
+    );
     json_schema!({
         "allOf": [
             {
                 "type": "string",
-                "minLength": 1,
+                "minLength": prefix.len()+1,
                 "maxLength": MAX_REPOSITORY_PATH_BYTES,
-                "pattern": r"^[^/\\:\u0000]+(?:/[^/\\:\u0000]+){0,255}$"
+                "x-depgraph-maxUtf8Bytes": MAX_REPOSITORY_PATH_BYTES,
+                "pattern": format!(r"^{prefix}[^{invalid}]+(?:/[^{invalid}]+){{0,255}}$")
             },
-            { "not": { "pattern": r"(?:^|/)[^/\\:\u0000]{256}" } },
-            { "not": { "pattern": r"(?:^|/)\.{1,2}(?:/|$)" } },
-            { "not": { "pattern": r"(?:^|/)[^/]*[. ](?:/|$)" } },
-            { "not": { "pattern": r"^[A-Za-z]:" } },
-            {
-                "not": {
-                    "pattern": concat!(
-                        r"(?:^|/)(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|",
-                        r"[Nn][Uu][Ll]|[Cc][Ll][Oo][Cc][Kk]\$|[Cc][Oo][Nn][Ii][Nn]\$|",
-                        r"[Cc][Oo][Nn][Oo][Uu][Tt]\$|[Cc][Oo][Mm](?:[1-9]|[¹²³])|",
-                        r"[Ll][Pp][Tt](?:[1-9]|[¹²³]))(?:\.[^/]*)?(?:/|$)"
-                    )
-                }
-            }
+            { "not": { "pattern": format!(r"{start}[^/\\:\u0000]{{256}}") } },
+            { "not": { "pattern": format!(r"{start}\.{{1,2}}(?:/|$)") } },
+            { "not": { "pattern": format!(r"{start}[^/]*[. ](?:/|$)") } },
+            { "not": { "pattern": format!("{start}{device}") } }
         ]
     })
-);
+}
 
 string_newtype!(
     AgentId,

@@ -96,6 +96,12 @@ use snapshot::{
 };
 
 pub const STORE_SCHEMA_VERSION: i64 = 20;
+pub const MAX_SNAPSHOT_NAMES: usize = 1_024;
+
+#[derive(Debug, thiserror::Error)]
+#[error("snapshot name limit exceeded")]
+pub struct SnapshotNameLimitExceeded;
+
 const LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION: i64 = 1;
 const LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2: i64 = 2;
 const COMPLETED_SNAPSHOT_SEAL_VERSION: i64 = 3;
@@ -399,6 +405,7 @@ struct CachedProspectiveIdentity {
 
 pub struct Store {
     connection: Connection,
+    snapshot_roots_json: Option<String>,
     prospective_identity_cache: RefCell<Option<CachedProspectiveIdentity>>,
 }
 
@@ -413,6 +420,7 @@ impl Store {
             .with_context(|| format!("failed to open SQLite store {}", path.as_ref().display()))?;
         let mut store = Self {
             connection,
+            snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
         };
         store.migrate()?;
@@ -449,6 +457,7 @@ impl Store {
         configure_read_only_connection(&connection)?;
         let store = Self {
             connection,
+            snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
         };
         let current = store.schema_version()?;
@@ -465,6 +474,7 @@ impl Store {
         let connection = Connection::open_in_memory()?;
         let mut store = Self {
             connection,
+            snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
         };
         store.migrate()?;
@@ -579,7 +589,214 @@ impl Store {
             .context("failed to read schema version")
     }
 
+    /// リクエスト専用の接続で、スナップショットの検索先を固定する。
+    pub fn restrict_snapshot_reads_to_root(&mut self, canonical_root: &Path) -> Result<()> {
+        if !canonical_root.is_absolute() || self.snapshot_roots_json.is_some() {
+            bail!("invalid snapshot root binding");
+        }
+        self.snapshot_roots_json = Some(serde_json::to_string(&Self::repository_roots(
+            canonical_root,
+        )?)?);
+        Ok(())
+    }
+
+    /// 明示的に選択された専用 Store の履歴を、移動済みの root でも読める
+    /// ようにする。失敗・進行中のスキャンも含め、2 種類以上なら適用しない。
+    pub fn try_restrict_to_sole_scan_root(&mut self) -> Result<bool> {
+        if self.snapshot_roots_json.is_some() {
+            bail!("snapshot root already bound");
+        }
+        let mut query = self
+            .connection
+            .prepare("SELECT DISTINCT root FROM scans LIMIT 2")?;
+        let roots = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if roots.len() != 1 {
+            return Ok(false);
+        }
+        // DB の文字列をパスとして開かず、以降の SQL の照合値としてだけ使う。
+        // 別の接続が新しい root を追加しても、取得対象は増えない。
+        self.snapshot_roots_json = Some(serde_json::to_string(&roots)?);
+        Ok(true)
+    }
+
+    /// doctor 専用の読み取り接続で、件数や直近イベントの抽出より前に
+    /// キャッシュの対象を絞る。一時ビューは接続を閉じると破棄される。
+    pub fn restrict_doctor_cache_reads(&mut self) -> Result<()> {
+        let roots = self
+            .snapshot_roots_json
+            .as_ref()
+            .context("missing doctor root")?;
+        if !self.connection.is_readonly(rusqlite::MAIN_DB)? {
+            bail!("doctor cache views require a read-only store");
+        }
+        let tx = self.connection.transaction()?;
+        tx.execute(
+            "CREATE TEMP TABLE doctor_roots AS SELECT value AS root FROM json_each(?1)",
+            [roots],
+        )?;
+        tx.execute_batch(
+            "CREATE TEMP VIEW doctor_scans AS
+                SELECT id FROM main.scans WHERE root IN (SELECT root FROM temp.doctor_roots);
+             CREATE TEMP VIEW doctor_snapshots AS
+                SELECT id FROM main.completed_snapshots WHERE scan_id IN (SELECT id FROM temp.doctor_scans);
+             CREATE TEMP VIEW cache_events AS
+                SELECT e.* FROM main.cache_events e
+                LEFT JOIN main.build_attempts b ON b.id=e.build_attempt_id
+                WHERE COALESCE(e.scan_id, b.base_scan_id) IN (SELECT id FROM temp.doctor_scans);
+             CREATE TEMP VIEW compiler_precise_cache AS
+                SELECT * FROM main.compiler_precise_cache
+                WHERE source_snapshot_id IN (SELECT id FROM temp.doctor_snapshots)
+                  AND base_snapshot_id IN (SELECT id FROM temp.doctor_snapshots);",
+        )?;
+        for table in [
+            "syntax_cache",
+            "semantic_cache",
+            "build_cache",
+            "impact_query_cache",
+        ] {
+            tx.execute_batch(&format!(
+                "CREATE TEMP VIEW {table} AS SELECT * FROM main.{table}
+                  WHERE snapshot_id IN (SELECT id FROM temp.doctor_snapshots);"
+            ))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Store と daemon の記録で同じ root の表記だけを受け入れる。
+    pub fn matches_recorded_root(canonical_root: &Path, recorded: &str) -> Result<bool> {
+        Ok(Self::repository_roots(canonical_root)?
+            .iter()
+            .any(|root| root == recorded))
+    }
+
+    fn repository_roots(canonical_root: &Path) -> Result<Vec<String>> {
+        let root = canonical_root
+            .to_str()
+            .context("repository root is not UTF-8")?;
+        // 旧 Store には OS の別表記で保存された root もある。DB 上の
+        // 任意のパスは開かず、設定から導けて実体が一致する表記だけを許す。
+        let mut roots = vec![root.to_owned()];
+        let alias = if cfg!(target_os = "macos") {
+            root.strip_prefix("/private/")
+                .map(|rest| format!("/{rest}"))
+        } else if cfg!(windows) {
+            root.strip_prefix(r"\\?\UNC\")
+                .map(|rest| format!(r"\\{rest}"))
+                .or_else(|| root.strip_prefix(r"\\?\").map(str::to_owned))
+        } else {
+            None
+        };
+        if let Some(alias) = alias
+            && Path::new(&alias)
+                .canonicalize()
+                .is_ok_and(|path| path == canonical_root)
+        {
+            roots.push(alias);
+        }
+        Ok(roots)
+    }
+
+    /// 差分の適用は Store 全体の current を基準にする。他のリポジトリ
+    /// に切り替わっていたら、過去の親を再利用せず全体解析に戻す。
+    pub fn current_incremental_base_for_root(&self, root: &Path) -> Result<Option<String>> {
+        let roots = serde_json::to_string(&Self::repository_roots(&root.canonicalize()?)?)?;
+        let selected = self
+            .connection
+            .query_row(
+                "SELECT c.id FROM current_completed_snapshot p
+                  JOIN completed_snapshots c ON c.id=p.snapshot_id
+                  JOIN scans s ON s.id=c.scan_id
+                  WHERE p.singleton=1 AND s.root IN (SELECT value FROM json_each(?1))",
+                [roots],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to resolve repository incremental base")?;
+        self.scoped_snapshot_id(selected)
+    }
+
+    fn scan_in_scope(&self, scan_id: &str) -> Result<bool> {
+        let Some(roots) = &self.snapshot_roots_json else {
+            return Ok(true);
+        };
+        // 移行前の Store には最新の scan メタデータ列が存在しない。
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scans WHERE id=?1 AND root IN (SELECT value FROM json_each(?2)))",
+            params![scan_id, roots],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn snapshot_in_scope(&self, snapshot_id: &str) -> Result<bool> {
+        let Some(root) = &self.snapshot_roots_json else {
+            return Ok(true);
+        };
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM completed_snapshots c JOIN scans s ON s.id=c.scan_id
+                            WHERE c.id=?1 AND s.root IN (SELECT value FROM json_each(?2)))",
+            params![snapshot_id, root],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn require_snapshot_in_scope(&self, snapshot_id: &str) -> Result<()> {
+        if !self.snapshot_in_scope(snapshot_id)? {
+            bail!("completed snapshot was not found");
+        }
+        Ok(())
+    }
+
+    fn scoped_snapshot_id(&self, id: Option<String>) -> Result<Option<String>> {
+        if let Some(id) = &id
+            && !self.snapshot_in_scope(id)?
+        {
+            return Ok(None);
+        }
+        Ok(id)
+    }
+
+    fn repository_current(&self, roots: &str) -> Result<Option<(String, String)>> {
+        // 切替と並行しても current と退避先を同じ SQLite 読み取り時点で見る。
+        // 旧 Store では、各試行が開始時に観測した current が scans に残る。
+        // キャッシュで古いグラフに戻った場合も、完了グラフの親とは独立している。
+        let displaced = if table_exists(&self.connection, "displaced_repository_currents")? {
+            "UNION ALL SELECT c.id, a.id FROM displaced_repository_currents d
+               JOIN completed_snapshots c ON c.id=d.snapshot_id
+               JOIN scans owner ON owner.id=c.scan_id AND owner.root=d.root
+               JOIN scans a ON a.id=d.scan_id AND a.root=d.root
+              WHERE d.root IN (SELECT value FROM json_each(?1))"
+        } else {
+            ""
+        };
+        self.connection.query_row(
+            &format!(
+                "SELECT c.id, COALESCE(success.id, owner.id)
+                   FROM current_completed_snapshot p JOIN completed_snapshots c ON c.id=p.snapshot_id
+                   JOIN scans owner ON owner.id=c.scan_id
+                   LEFT JOIN current_successful a ON a.singleton=1
+                   LEFT JOIN scans success ON success.id=a.scan_id AND success.root=owner.root
+                  WHERE p.singleton=1 AND owner.root IN (SELECT value FROM json_each(?1))
+                 {displaced}
+                 UNION ALL SELECT * FROM (
+                     SELECT c.id, c.scan_id FROM scans observed
+                       JOIN completed_snapshots c ON c.id=observed.parent_snapshot_id
+                       JOIN scans owner ON owner.id=c.scan_id
+                      WHERE owner.root IN (SELECT value FROM json_each(?1))
+                      ORDER BY observed.rowid DESC LIMIT 1
+                 ) LIMIT 1"
+            ),
+            [roots],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().context("failed to resolve repository current snapshot")
+    }
+
     pub fn current_snapshot_id(&self) -> Result<Option<String>> {
+        if let Some(roots) = &self.snapshot_roots_json {
+            return Ok(self.repository_current(roots)?.map(|(id, _)| id));
+        }
         self.connection
             .query_row(
                 "SELECT snapshot_id FROM current_completed_snapshot WHERE singleton=1",
@@ -598,7 +815,11 @@ impl Store {
         if !matches!(source_kind, "scan" | "build" | "runtime") {
             bail!("invalid snapshot source kind {source_kind}");
         }
-        self.connection
+        if source_kind == "scan" && !self.scan_in_scope(source_attempt_id)? {
+            return Ok(None);
+        }
+        let selected = self
+            .connection
             .query_row(
                 "SELECT snapshot_id FROM snapshot_sources
                   WHERE source_kind=?1 AND source_attempt_id=?2",
@@ -606,10 +827,14 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .context("failed to resolve completed snapshot source")
+            .context("failed to resolve completed snapshot source")?;
+        self.scoped_snapshot_id(selected)
     }
 
     pub fn snapshot_id_for_scan_selection(&self, scan_id: &str) -> Result<Option<String>> {
+        if !self.scan_in_scope(scan_id)? {
+            return Ok(None);
+        }
         let completed = self
             .connection
             .query_row(
@@ -622,13 +847,21 @@ impl Store {
             .optional()
             .context("failed to resolve completed snapshot for scan")?;
         if completed.is_some() {
-            return Ok(completed);
+            return self.scoped_snapshot_id(completed);
         }
         self.snapshot_id_for_source("scan", scan_id)
     }
 
     pub fn completed_snapshot(&self, snapshot_id: &str) -> Result<Option<CompletedSnapshotRecord>> {
-        load_completed_snapshot_record(&self.connection, snapshot_id)
+        if !self.snapshot_in_scope(snapshot_id)? {
+            return Ok(None);
+        }
+        let mut snapshot = load_completed_snapshot_record(&self.connection, snapshot_id)?;
+        if let Some(record) = &mut snapshot {
+            record.parent_snapshot_id =
+                self.scoped_snapshot_id(record.parent_snapshot_id.take())?;
+        }
+        Ok(snapshot)
     }
 
     pub fn first_completed_snapshot_id_for_source_revision(
@@ -637,11 +870,11 @@ impl Store {
     ) -> Result<Option<String>> {
         self.connection
             .query_row(
-                "SELECT id FROM completed_snapshots
-                  WHERE source_revision=?1 AND status='completed'
-                  ORDER BY id ASC
+                "SELECT c.id FROM completed_snapshots c JOIN scans s ON s.id=c.scan_id
+                  WHERE c.source_revision=?1 AND c.status='completed' AND (?2 IS NULL OR s.root IN (SELECT value FROM json_each(?2)))
+                  ORDER BY c.id ASC
                   LIMIT 1",
-                [source_revision],
+                params![source_revision, self.snapshot_roots_json],
                 |row| row.get(0),
             )
             .optional()
@@ -668,7 +901,18 @@ impl Store {
             );
         }
         let named_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let tx = self.connection.transaction()?;
+        // 件数確認から挿入まで別の接続による書き込みを許さない。
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count: usize = tx.query_row(
+            "SELECT COUNT(*) FROM snapshot_names WHERE snapshot_id=?1",
+            [snapshot_id],
+            |row| row.get(0),
+        )?;
+        if count >= MAX_SNAPSHOT_NAMES {
+            return Err(SnapshotNameLimitExceeded.into());
+        }
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO snapshot_names(name, snapshot_id, named_at)
              VALUES (?1, ?2, ?3)",
@@ -694,14 +938,23 @@ impl Store {
         })
     }
 
+    const SNAPSHOT_NAMES_SCOPE: &str = "FROM snapshot_names n
+        JOIN completed_snapshots c ON c.id=n.snapshot_id
+        JOIN scans s ON s.id=c.scan_id WHERE ?1 IS NULL OR s.root IN (SELECT value FROM json_each(?1))";
+
     pub fn snapshot_names(&self) -> Result<Vec<SnapshotNameRecord>> {
-        let mut statement = self.connection.prepare(
-            "SELECT name, snapshot_id, named_at
-               FROM snapshot_names
-              ORDER BY name COLLATE BINARY, snapshot_id",
-        )?;
+        self.snapshot_names_window(0, -1)
+    }
+
+    fn snapshot_names_window(&self, offset: i64, limit: i64) -> Result<Vec<SnapshotNameRecord>> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT n.name, n.snapshot_id, n.named_at {}
+              ORDER BY n.name COLLATE BINARY, n.snapshot_id COLLATE BINARY
+              LIMIT ?2 OFFSET ?3",
+            Self::SNAPSHOT_NAMES_SCOPE,
+        ))?;
         statement
-            .query_map([], |row| {
+            .query_map(params![self.snapshot_roots_json, limit, offset], |row| {
                 Ok(SnapshotNameRecord {
                     name: row.get(0)?,
                     snapshot_id: row.get(1)?,
@@ -727,27 +980,12 @@ impl Store {
         let offset = i64::try_from(offset).context("snapshot name page offset is too large")?;
         let limit = i64::try_from(limit).context("snapshot name page limit is too large")?;
         self.interruptible_read(cancelled, |store| {
-            let total_items =
-                store
-                    .connection
-                    .query_row("SELECT COUNT(*) FROM snapshot_names", [], |row| {
-                        row.get::<_, u64>(0)
-                    })?;
-            let mut statement = store.connection.prepare(
-                "SELECT name, snapshot_id, named_at
-                   FROM snapshot_names
-                  ORDER BY name COLLATE BINARY, snapshot_id COLLATE BINARY
-                  LIMIT ?1 OFFSET ?2",
+            let total_items = store.connection.query_row(
+                &format!("SELECT COUNT(*) {}", Self::SNAPSHOT_NAMES_SCOPE),
+                [&store.snapshot_roots_json],
+                |row| row.get(0),
             )?;
-            let items = statement
-                .query_map(params![limit, offset], |row| {
-                    Ok(SnapshotNameRecord {
-                        name: row.get(0)?,
-                        snapshot_id: row.get(1)?,
-                        named_at: row.get(2)?,
-                    })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let items = store.snapshot_names_window(offset, limit)?;
             Ok(StorePage { items, total_items })
         })
     }
@@ -773,6 +1011,7 @@ impl Store {
         let limit = i64::try_from(limit).context("node page limit is too large")?;
         let kinds_owned = kinds.to_vec();
         self.interruptible_read(cancelled, |store| {
+            store.require_snapshot_in_scope(snapshot_id)?;
             verify_completed_snapshot_seal(&store.connection, snapshot_id)?;
             match classify_completed_snapshot_layers(&store.connection, snapshot_id)? {
                 CompletedSnapshotLayerShape::NotFound => {
@@ -828,6 +1067,7 @@ impl Store {
         C: FnMut() -> bool + Send + 'static,
     {
         self.interruptible_read(cancelled, |store| {
+            store.require_snapshot_in_scope(snapshot_id)?;
             verify_completed_snapshot_seal(&store.connection, snapshot_id)?;
             if let Some(kept) = read_cache::peek_completed_snapshot(&store.connection, snapshot_id)
             {
@@ -906,14 +1146,16 @@ impl Store {
     }
 
     pub fn snapshot_id_for_name(&self, name: &str) -> Result<Option<String>> {
-        self.connection
+        let selected = self
+            .connection
             .query_row(
                 "SELECT snapshot_id FROM snapshot_names WHERE name=?1 COLLATE NOCASE",
                 [name],
                 |row| row.get(0),
             )
             .optional()
-            .context("failed to resolve completed snapshot name")
+            .context("failed to resolve completed snapshot name")?;
+        self.scoped_snapshot_id(selected)
     }
 
     pub fn resolve_completed_snapshot_selector(&self, selector: &str) -> Result<String> {
@@ -947,10 +1189,10 @@ impl Store {
         &self,
         snapshot_id: &str,
     ) -> Result<CompletedSnapshotDetails> {
-        verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
         let snapshot = self
             .completed_snapshot(snapshot_id)?
             .with_context(|| format!("completed snapshot {snapshot_id} was not found"))?;
+        verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
         let mut names = {
             let mut statement = self.connection.prepare(
                 "SELECT name FROM snapshot_names
@@ -991,6 +1233,7 @@ impl Store {
     }
 
     pub fn verify_snapshot_integrity(&self, snapshot_id: &str) -> Result<SnapshotIntegrityRecord> {
+        self.require_snapshot_in_scope(snapshot_id)?;
         verify_snapshot_integrity_on(&self.connection, snapshot_id)
     }
 
@@ -2322,8 +2565,9 @@ impl Store {
     pub fn latest_attempt_id(&self) -> Result<Option<String>> {
         self.connection
             .query_row(
-                "SELECT id FROM scans ORDER BY started_at DESC, rowid DESC LIMIT 1",
-                [],
+                "SELECT id FROM scans WHERE ?1 IS NULL OR root IN (SELECT value FROM json_each(?1))
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                [&self.snapshot_roots_json],
                 |row| row.get(0),
             )
             .optional()
@@ -2331,6 +2575,9 @@ impl Store {
     }
 
     pub fn latest_successful_id(&self) -> Result<Option<String>> {
+        if let Some(roots) = &self.snapshot_roots_json {
+            return Ok(self.repository_current(roots)?.map(|(_, scan)| scan));
+        }
         self.connection
             .query_row(
                 "SELECT scan_id FROM current_successful WHERE singleton = 1",
@@ -2348,8 +2595,8 @@ impl Store {
                         project_code_executed, error, parent_snapshot_id, source_revision,
                         health_policy_config_digest, health_analyzer_version,
                         health_finding_contract_version
-                 FROM scans WHERE id = ?1",
-                [scan_id],
+                 FROM scans WHERE id = ?1 AND (?2 IS NULL OR root IN (SELECT value FROM json_each(?2)))",
+                params![scan_id, self.snapshot_roots_json],
                 |row| {
                     Ok(ScanRecord {
                         id: row.get(0)?,
@@ -2377,6 +2624,9 @@ impl Store {
     /// This path deliberately never reads diagnostic `raw_json`, evidence,
     /// graph edges, or adapter stderr payloads.
     pub fn scan_attempt_summary(&self, scan_id: &str) -> Result<ScanAttemptSummaryRecord> {
+        if !self.scan_in_scope(scan_id)? {
+            bail!("scan was not found");
+        }
         load_scan_attempt_summary(&self.connection, scan_id)
     }
 
@@ -2384,9 +2634,8 @@ impl Store {
         if self.completed_snapshot(scan_id)?.is_some() {
             return self.load_completed_snapshot(scan_id);
         }
-        if self
-            .scan(scan_id)?
-            .is_some_and(|scan| scan.status == "completed")
+        let scan = self.scan(scan_id)?.context("scan was not found")?;
+        if scan.status == "completed"
             && let Some(snapshot_id) = self.snapshot_id_for_scan_selection(scan_id)?
         {
             return self.load_completed_snapshot(&snapshot_id);
@@ -2500,6 +2749,7 @@ impl Store {
     /// reconstructed snapshot is reused by later read-only handles on the same
     /// store until any of the store files change (Issue #599).
     pub fn load_completed_snapshot_shared(&self, snapshot_id: &str) -> Result<Arc<GraphSnapshot>> {
+        self.require_snapshot_in_scope(snapshot_id)?;
         read_cache::load_completed_snapshot_with(&self.connection, snapshot_id, || {
             load_completed_snapshot_from_connection(&self.connection, snapshot_id)
         })
@@ -2513,6 +2763,7 @@ impl Store {
     /// Layered snapshots retain the full reconstruction path so build/runtime
     /// overlays and semantic no-op inheritance preserve their exact semantics.
     pub fn load_completed_topology(&self, snapshot_id: &str) -> Result<GraphTopology> {
+        self.require_snapshot_in_scope(snapshot_id)?;
         let record = load_completed_snapshot_record(&self.connection, snapshot_id)?
             .with_context(|| format!("completed snapshot {snapshot_id} was not found"))?;
         let semantic_noop = record.build_attempt_id.is_none()
@@ -2538,6 +2789,7 @@ impl Store {
         &self,
         snapshot_id: &str,
     ) -> Result<Vec<ProfileRecord>> {
+        self.require_snapshot_in_scope(snapshot_id)?;
         load_completed_snapshot_profiles_from_connection(&self.connection, snapshot_id)
     }
 
@@ -2552,6 +2804,9 @@ impl Store {
         scan_id: &str,
         profile_id: &str,
     ) -> Result<Option<Value>> {
+        if !self.scan_in_scope(scan_id)? {
+            return Ok(None);
+        }
         let raw = self
             .connection
             .query_row(
@@ -2566,6 +2821,9 @@ impl Store {
 
     /// Load a single staging node for a strict canonical membership join.
     pub fn load_scan_node_payload(&self, scan_id: &str, node_id: &str) -> Result<Option<Value>> {
+        if !self.scan_in_scope(scan_id)? {
+            return Ok(None);
+        }
         let raw = self
             .connection
             .query_row(
@@ -6289,6 +6547,168 @@ mod tests {
         store
             .find_completed_snapshot_node(&snapshot_id, &node_id, || false)
             .expect_err("single-node projection must reject non-node snapshot tampering");
+        Ok(())
+    }
+
+    #[test]
+    fn different_roots_with_identical_graph_revision_and_parent_are_not_aliases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("shared.sqlite");
+        let mut db = Store::open(&path)?;
+        for id in ["alpha", "bravo"] {
+            let root = temp.path().join(id);
+            std::fs::create_dir(&root)?;
+            db.start_scan_with_revision(id, &root, false, Some("same"))?;
+            for event in empty_scan_events(id) {
+                db.ingest_event(&event)?;
+            }
+        }
+        db.finish_scan("alpha", "completed", None, true)?;
+        let expected = db.prospective_scan_snapshot_id("bravo")?;
+        db.finish_scan("bravo", "completed", None, true)?;
+        let alpha = db
+            .snapshot_id_for_source("scan", "alpha")?
+            .context("alpha")?;
+        let bravo = db
+            .snapshot_id_for_source("scan", "bravo")?
+            .context("bravo")?;
+        assert_eq!(expected, bravo);
+        assert_ne!(alpha, bravo);
+        assert_eq!(db.current_snapshot_id()?, Some(alpha.clone()));
+        let mut reader = Store::open_read_only(&path)?;
+        reader.restrict_snapshot_reads_to_root(&temp.path().join("bravo").canonicalize()?)?;
+        assert_eq!(
+            reader.current_snapshot_id()?,
+            None,
+            "親が古い完了スキャンは昇格しない"
+        );
+        assert_eq!(
+            reader.snapshot_id_for_scan_selection("bravo")?,
+            Some(bravo.clone())
+        );
+        assert!(reader.completed_snapshot(&alpha)?.is_none());
+        assert!(reader.verify_snapshot_integrity(&bravo)?.valid);
+        db.create_snapshot_name("bravo", &bravo)?;
+        db.start_scan("later", &temp.path().join("alpha"), false)?;
+        for event in empty_scan_events("later") {
+            db.ingest_event(&event)?;
+        }
+        db.finish_scan("later", "completed", None, true)?;
+        db.prune_anonymous_snapshots(SnapshotRetentionOptions {
+            keep_recent_anonymous: 0,
+            ..Default::default()
+        })?;
+        assert!(db.completed_snapshot(&alpha)?.is_none());
+        assert!(reader.verify_snapshot_integrity(&bravo)?.valid);
+        assert_eq!(reader.current_snapshot_id()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_current_follows_promoted_history_and_hides_foreign_parents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("store.sqlite");
+        let alpha = temp.path().join("alpha");
+        let bravo = temp.path().join("bravo");
+        std::fs::create_dir(&alpha)?;
+        std::fs::create_dir(&bravo)?;
+        let mut writer = Store::open(&path)?;
+        for (id, root, promote) in [
+            ("first", &alpha, true),
+            ("second", &bravo, true),
+            ("unpromoted", &alpha, false),
+        ] {
+            writer.start_scan_with_revision(id, root, false, Some(id))?;
+            for event in empty_scan_events(id) {
+                writer.ingest_event(&event)?;
+            }
+            writer.finish_scan(id, "completed", None, promote)?;
+            let snapshot_id = writer
+                .snapshot_id_for_scan_selection(id)?
+                .context("完了したスキャン")?;
+            writer.create_snapshot_name(id, &snapshot_id)?;
+        }
+        let first = writer
+            .snapshot_id_for_name("first")?
+            .context("alpha のスナップショット")?;
+        let second = writer
+            .snapshot_id_for_name("second")?
+            .context("bravo のスナップショット")?;
+        assert_eq!(
+            writer.current_snapshot_id()?.as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(
+            writer
+                .completed_snapshot_details(&second)?
+                .snapshot
+                .parent_snapshot_id,
+            Some(first.clone())
+        );
+
+        let mut reader = Store::open_read_only(&path)?;
+        reader.restrict_snapshot_reads_to_root(&alpha.canonicalize()?)?;
+        assert_eq!(reader.current_snapshot_id()?, Some(first.clone()));
+        assert_eq!(reader.latest_successful_id()?.as_deref(), Some("first"));
+        assert_eq!(reader.latest_attempt_id()?.as_deref(), Some("unpromoted"));
+        assert_eq!(
+            reader.first_completed_snapshot_id_for_source_revision("second")?,
+            None
+        );
+        let page = reader.snapshot_names_page(1, 1, || false)?;
+        assert_eq!(page.total_items, 2);
+        assert_eq!(page.items[0].name, "unpromoted");
+        writer
+            .connection
+            .execute_batch("DROP TABLE displaced_repository_currents")?;
+        assert_eq!(reader.current_snapshot_id()?, Some(first));
+        assert_eq!(reader.latest_successful_id()?.as_deref(), Some("first"));
+
+        let mut reader = Store::open_read_only(&path)?;
+        reader.restrict_snapshot_reads_to_root(&bravo.canonicalize()?)?;
+        assert_eq!(
+            reader
+                .completed_snapshot(&second)?
+                .context("bravo")?
+                .parent_snapshot_id,
+            None
+        );
+        assert_eq!(
+            reader.current_incremental_base_for_root(&bravo)?,
+            Some(second.clone())
+        );
+        assert_eq!(
+            reader
+                .completed_snapshot_details(&second)?
+                .snapshot
+                .parent_snapshot_id,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_name_limit_rolls_back_overflow_and_preserves_reads() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        ingest_protocol_fixture(
+            &mut store,
+            include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson"),
+        )?;
+        let snapshot = store.current_snapshot_id()?.context("current snapshot")?;
+        store.connection.execute(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 1023)
+             INSERT INTO snapshot_names SELECT 'name-' || i, ?1, '2026-01-01T00:00:00Z' FROM ids",
+            [&snapshot],
+        )?;
+        store.create_snapshot_name("last", &snapshot)?;
+        store
+            .create_snapshot_name("overflow", &snapshot)
+            .expect_err("上限超過");
+        assert_eq!(store.snapshot_id_for_name("overflow")?, None);
+        assert_eq!(
+            store.completed_snapshot_details(&snapshot)?.names.len(),
+            1024
+        );
         Ok(())
     }
 

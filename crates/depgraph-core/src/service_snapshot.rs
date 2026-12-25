@@ -195,6 +195,109 @@ impl SnapshotReadRequest {
 }
 
 impl DepgraphService {
+    // CLI の照会は cwd を仮の root としてサービスを作る。明示された
+    // --store がこの接続先と一致する場合だけ専用 Store の読み取りを許す。
+    // argv[0] は使わず、別ホスト、明示 root、別の接続先は常に除外する。
+    fn is_explicit_cli_store(&self) -> bool {
+        use std::{env, path::PathBuf};
+        let config = self.config();
+        if !env::current_exe().is_ok_and(|exe| exe.file_stem() == Some("depgraph".as_ref()))
+            || !env::current_dir()
+                .and_then(|cwd| cwd.canonicalize())
+                .is_ok_and(|cwd| cwd == config.canonical_root())
+        {
+            return false;
+        }
+        let mut args = env::args_os().skip(1);
+        let mut explicit = None;
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                break;
+            }
+            if arg == "--root" || arg.as_encoded_bytes().starts_with(b"--root=") {
+                return false;
+            }
+            if arg == "--store" {
+                explicit = args.next().map(PathBuf::from);
+            } else if let Some(path) = arg.to_str().and_then(|s| s.strip_prefix("--store=")) {
+                explicit = Some(PathBuf::from(path));
+            }
+        }
+        explicit
+            .and_then(|path| path.canonicalize().ok())
+            .as_deref()
+            == Some(config.store_path())
+    }
+
+    pub(crate) fn bind_selected_store(
+        &self,
+        store: &mut depgraph_store::Store,
+    ) -> DepgraphServiceResult<()> {
+        if self.is_explicit_cli_store()
+            && self.config().repository_root_seal().matches_live_root()
+            && store
+                .try_restrict_to_sole_scan_root()
+                .map_err(DepgraphServiceError::store_operation)?
+        {
+            return Ok(());
+        }
+        self.bind_snapshot_root(store)
+    }
+
+    pub(crate) fn bind_snapshot_root(
+        &self,
+        store: &mut depgraph_store::Store,
+    ) -> DepgraphServiceResult<()> {
+        if !self.config().repository_root_seal().matches_live_root() {
+            return Err(DepgraphServiceError::NotFound);
+        }
+        store
+            .restrict_snapshot_reads_to_root(self.config().canonical_root())
+            .map_err(DepgraphServiceError::store_operation)
+    }
+
+    pub(crate) fn open_snapshot_store(
+        &self,
+        migration_compatible: bool,
+    ) -> DepgraphServiceResult<RequestReadStore> {
+        let mut read_store = if migration_compatible {
+            self.read_store_factory().open_for_migration()?
+        } else {
+            self.read_store_factory().open()?
+        };
+        if migration_compatible
+            || self
+                .config()
+                .capabilities()
+                .contains(crate::DepgraphCapability::StoreWrite)
+        {
+            self.bind_snapshot_root(read_store.store())?;
+        } else {
+            self.bind_selected_store(read_store.store())?;
+        }
+        Ok(read_store)
+    }
+
+    // ResolvedSnapshotId は別のサービスから渡されることもある。
+    pub(crate) fn open_resolved_snapshot_store(
+        &self,
+        id: &ResolvedSnapshotId,
+    ) -> DepgraphServiceResult<RequestReadStore> {
+        let mut reader = self.open_snapshot_store(false)?;
+        let store = reader.store();
+        let exists = match id.attempt_id() {
+            Some(attempt) => store.scan(attempt).map(|scan| scan.is_some()),
+            None => store
+                .completed_snapshot(id.as_str())
+                .map(|snapshot| snapshot.is_some()),
+        }
+        .map_err(DepgraphServiceError::store_operation)?;
+        if !exists {
+            return Err(DepgraphServiceError::NotFound);
+        }
+        Ok(reader)
+    }
+
     pub fn start_snapshot_request(
         &self,
         locator: impl AsRef<str>,
@@ -247,11 +350,7 @@ impl DepgraphService {
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let mut read_store = if migration_compatible {
-            self.read_store_factory().open_for_migration()?
-        } else {
-            self.read_store_factory().open()?
-        };
+        let mut read_store = self.open_snapshot_store(migration_compatible)?;
         let cancellation_check = cancellation.clone();
         let resolved = read_store.store().interruptible_read(
             move || cancellation_check.is_cancelled(),
@@ -312,11 +411,7 @@ impl DepgraphService {
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let mut read_store = if migration_compatible {
-            self.read_store_factory().open_for_migration()?
-        } else {
-            self.read_store_factory().open()?
-        };
+        let mut read_store = self.open_snapshot_store(migration_compatible)?;
 
         if let SnapshotLocator::Attempt(attempt_id) = locator {
             // Partial attempts require the v19 ledger metadata.  The

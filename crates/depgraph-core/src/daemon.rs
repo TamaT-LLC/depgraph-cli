@@ -267,6 +267,14 @@ impl EventCoalescer {
         }
     }
 
+    fn requeue(&mut self, mut earlier: Vec<IncrementalFileChange>) {
+        // 中断した変更を後から届いたイベントより先に戻す。逆順だと
+        // 削除後の再作成が「新規作成後の削除」として相殺される。
+        self.revision = self.revision.wrapping_add(earlier.len() as u64);
+        earlier.append(&mut self.operations);
+        self.operations = earlier;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.operations.is_empty() && self.tracked_renames.is_empty()
     }
@@ -849,7 +857,7 @@ impl DaemonScanRunner for RepositoryScanRunner {
                 });
             }
             let mut store = open_store(&store_path)?;
-            let base_snapshot_id = store.current_snapshot_id()?;
+            let base_snapshot_id = store.current_incremental_base_for_root(&root)?;
             let base_uses_analysis_units = base_snapshot_id
                 .as_deref()
                 .map(|id| store.completed_snapshot_uses_analysis_units(id))
@@ -1220,7 +1228,7 @@ impl DaemonScanRunner for RepositoryScanRunner {
             )
             .await?;
             let completed_snapshot_id = if outcome.status == "completed" {
-                store.current_snapshot_id()?
+                store.snapshot_id_for_source("scan", &outcome.scan_id)?
             } else {
                 None
             };
@@ -1404,7 +1412,7 @@ fn daemon_outcome_from_scan(
     invalidation_error: Option<String>,
 ) -> Result<DaemonScanOutcome> {
     let completed_snapshot_id = if outcome.status == "completed" {
-        store.current_snapshot_id()?
+        store.snapshot_id_for_source("scan", &outcome.scan_id)?
     } else {
         None
     };
@@ -1769,6 +1777,7 @@ async fn run_daemon_loop(
         {
             let changes = coalescer.drain();
             deadline = None;
+            status.pending_change_count = 0;
             if !changes.is_empty() {
                 active = Some(spawn_attempt(runner.clone(), changes, stopping));
                 status.phase = if stopping {
@@ -1776,12 +1785,15 @@ async fn run_daemon_loop(
                 } else {
                     DaemonPhase::Scanning
                 };
-                status.pending_change_count = 0;
                 status.active_attempt_id = active
                     .as_ref()
                     .map(|active| active.request.attempt_id.clone());
                 publish_status(&status_sender, &status);
                 continue;
+            }
+            if !stopping {
+                status.phase = DaemonPhase::Idle;
+                publish_status(&status_sender, &status);
             }
         }
         // Known limitation: `try_next()` drains only events already delivered to
@@ -1901,7 +1913,7 @@ async fn run_daemon_loop(
                 if disposition == AttemptDisposition::Completed {
                     consecutive_failures = 0;
                 } else if !shutdown_flush || disposition == AttemptDisposition::Cancelled {
-                    coalescer.extend(retry_changes);
+                    coalescer.requeue(retry_changes);
                     if !stopping {
                         let retry_at = if disposition == AttemptDisposition::Cancelled {
                             Instant::now() + debounce
@@ -2612,6 +2624,75 @@ mod tests {
         Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(path)
     }
 
+    fn synthetic_remove_event(path: PathBuf) -> Event {
+        Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(path)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recreate_during_delete_retries_as_modification() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("recreated.rs");
+        let runner = Arc::new(CancellingRunner {
+            started: Arc::new(AtomicBool::new(false)),
+            cleaned_up: Arc::new(AtomicBool::new(false)),
+            attempts: AtomicUsize::new(0),
+        });
+        let (handle, events) = start_daemon_with_synthetic_watcher(
+            root.path().to_path_buf(),
+            DaemonConfig {
+                debounce_milliseconds: 10,
+                ignored_paths: vec![],
+            },
+            None,
+            InterruptedAttemptRecovery::default(),
+            runner.clone(),
+        )?;
+        let mut status = handle.subscribe();
+        events.send(Ok(synthetic_remove_event(path.clone())))?;
+        wait_for_status(&mut status, |s| s.phase == DaemonPhase::Scanning).await?;
+        events.send(Ok(synthetic_create_event(path)))?;
+        let idle = wait_for_status(&mut status, |s| s.phase == DaemonPhase::Idle).await?;
+        assert_eq!(
+            idle.last_cancelled_attempt.context("削除の中断")?.changes,
+            [IncrementalFileChange::deleted("recreated.rs")]
+        );
+        assert_eq!(
+            idle.last_completed_attempt.context("再作成の解析")?.changes,
+            [IncrementalFileChange::modified("recreated.rs")]
+        );
+        assert_eq!(runner.attempts.load(Ordering::Acquire), 2);
+        assert_eq!(idle.pending_change_count, 0);
+        handle.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_debounced_batch_returns_to_idle_without_scanning() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("temporary.rs");
+        let runner = Arc::new(RecordingRunner::default());
+        let (handle, events) = start_daemon_with_synthetic_watcher(
+            root.path().to_path_buf(),
+            DaemonConfig {
+                debounce_milliseconds: 10,
+                ignored_paths: vec![],
+            },
+            None,
+            InterruptedAttemptRecovery::default(),
+            runner.clone(),
+        )?;
+        let mut status = handle.subscribe();
+        events.send(Ok(synthetic_create_event(path.clone())))?;
+        events.send(Ok(synthetic_remove_event(path)))?;
+        wait_for_status(&mut status, |s| s.pending_change_count == 2).await?;
+        let idle = wait_for_status(&mut status, |s| s.phase == DaemonPhase::Idle).await?;
+        assert_eq!(idle.pending_change_count, 0);
+        assert!(idle.active_attempt_id.is_none());
+        assert!(runner.requests.lock().unwrap().is_empty());
+        handle.stop().await?;
+        Ok(())
+    }
+
     fn parse_watch_test_timeout(raw: Option<&str>) -> Duration {
         let default_secs = if cfg!(target_os = "macos") { 120 } else { 10 };
         match raw.map(str::trim).filter(|value| !value.is_empty()) {
@@ -2892,6 +2973,36 @@ mod tests {
             outcome.incremental_trace.context("delta not used")?.mode,
             "semantic_noop"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_store_never_applies_another_roots_incremental_base() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let alpha = temp.path().join("alpha");
+        let bravo = temp.path().join("bravo");
+        std::fs::create_dir(&alpha)?;
+        std::fs::create_dir(&bravo)?;
+        let store_path = temp.path().join("graph.db");
+        seed_incremental_store(&alpha, &store_path)?;
+        let worker = Arc::new(SuccessfulIncrementalWorker::default());
+        let runner = RepositoryScanRunner::new(bravo, store_path.clone(), Config::default(), false)
+            .with_incremental_worker(worker.clone());
+        let outcome = runner
+            .run(
+                DaemonScanRequest {
+                    attempt_id: "bravo-change".to_owned(),
+                    changes: vec![IncrementalFileChange::modified("src/index.ts")],
+                    started_at: timestamp(),
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(outcome.base_snapshot_id.is_none());
+        assert!(worker.requests.lock().unwrap().is_empty());
+        let id = outcome.completed_snapshot_id.context("bravo の全体解析")?;
+        let graph = open_store(&store_path)?.load_completed_snapshot(&id)?;
+        assert!(graph.nodes.iter().all(|node| node.id != OTHER_NODE_ID));
         Ok(())
     }
 

@@ -1292,13 +1292,10 @@ fn field_schema(tool_name: &str, field: &str) -> Value {
         "selector" if tool_name == "graph_impact_get" => json!({
             "oneOf": [
                 node_selector_schema(),
-                {
-                    "type":"string", "maxLength": 4096,
-                    "pattern": r"^file:[^/\\:\u0000-\u001F\u007F]+(?:/[^/\\:\u0000-\u001F\u007F]+)*$",
-                    "not": {"pattern": r"(?:^file:|/)\.{1,2}(?:/|$)"},
-                    "description": "file:src/lib.rs のようなリポジトリ相対パスでファイルを完全一致で選びます。"
-                }
-            ]
+                crate::scalar::repository_path_schema(true),
+                {"type":"string", "pattern": "^file:sha256:[0-9a-f]{64}$"}
+            ],
+            "description": "file:src/lib.rs のようなリポジトリ相対パスか、file:sha256: に続く小文字の16進数64桁のファイル ID で完全一致を指定できます。"
         }),
         "selector" => node_selector_schema(),
         "from" | "to" if matches!(tool_name, "snapshot_diff_get" | "policy_evaluate") => {
