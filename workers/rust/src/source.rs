@@ -3,6 +3,7 @@ use proc_macro2::Span;
 use serde_json::{Number, Value};
 use syn::{
     Attribute, Expr, ExprLit, ItemExternCrate, ItemMod, ItemUse, Lit, Macro, Meta, Token, UseTree,
+    ext::IdentExt,
     parse::Parser,
     punctuated::Punctuated,
     spanned::Spanned,
@@ -1325,6 +1326,8 @@ impl<'ast> Visit<'ast> for Collector {
 
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
         self.record_item_definition(&node.ident, &node.vis);
+        // `mod r#type;` declares the module `type` and reads `type.rs`.
+        let name = node.ident.unraw().to_string();
         let condition = self.condition(&node.attrs);
         let inline = node.content.is_some();
         let direct_path = path_override(&node.attrs);
@@ -1336,7 +1339,7 @@ impl<'ast> Visit<'ast> for Collector {
                 .collect();
             for (predicate, path_override) in conditional_paths {
                 self.occurrences.push(Occurrence::Module {
-                    name: node.ident.to_string(),
+                    name: name.clone(),
                     inline,
                     inline_ancestors: self.inline_modules.clone(),
                     inline_ancestor_paths: self.inline_module_paths.clone(),
@@ -1349,7 +1352,7 @@ impl<'ast> Visit<'ast> for Collector {
                 });
             }
             self.occurrences.push(Occurrence::Module {
-                name: node.ident.to_string(),
+                name: name.clone(),
                 inline,
                 inline_ancestors: self.inline_modules.clone(),
                 inline_ancestor_paths: self.inline_module_paths.clone(),
@@ -1369,7 +1372,7 @@ impl<'ast> Visit<'ast> for Collector {
             });
         } else {
             self.occurrences.push(Occurrence::Module {
-                name: node.ident.to_string(),
+                name: name.clone(),
                 inline,
                 inline_ancestors: self.inline_modules.clone(),
                 inline_ancestor_paths: self.inline_module_paths.clone(),
@@ -1379,7 +1382,7 @@ impl<'ast> Visit<'ast> for Collector {
             });
         }
         if let Some((_, items)) = &node.content {
-            self.inline_modules.push(node.ident.to_string());
+            self.inline_modules.push(name);
             self.inline_module_paths.push(path_override(&node.attrs));
             self.inherited_conditions.push(condition);
             for item in items {

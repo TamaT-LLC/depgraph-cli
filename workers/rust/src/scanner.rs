@@ -1705,27 +1705,19 @@ impl State {
                 })
                 .with_context(|| format!("map semantic crate {} to Cargo package", krate.key))?;
             let scope = format!("{}:{}", krate.target_kind, krate.target_name);
-            // rust-analyzer names a module without the `r#` of its declaration.
-            let mut nodes_by_path: BTreeMap<Vec<String>, BTreeSet<&String>> = BTreeMap::new();
+            let mut module_nodes = BTreeMap::new();
+            let mut ambiguous_module_paths = BTreeSet::new();
             for (key, node_ids) in &self.module_nodes {
                 if key.package_index != package_index || key.scope != scope {
                     continue;
                 }
-                let path = key
-                    .path
-                    .iter()
-                    .map(|segment| without_raw_prefix(segment).to_owned())
-                    .collect();
-                nodes_by_path.entry(path).or_default().extend(node_ids);
-            }
-            let mut module_nodes = BTreeMap::new();
-            let mut ambiguous_module_paths = BTreeSet::new();
-            for (path, node_ids) in nodes_by_path {
                 if node_ids.len() == 1 {
-                    module_nodes
-                        .insert(path, (*node_ids.first().expect("one module node")).clone());
+                    module_nodes.insert(
+                        key.path.clone(),
+                        node_ids.iter().next().expect("one module node").clone(),
+                    );
                 } else if !node_ids.is_empty() {
-                    ambiguous_module_paths.insert(path);
+                    ambiguous_module_paths.insert(key.path.clone());
                 }
             }
             if !module_nodes.contains_key(&Vec::new())
@@ -5158,11 +5150,6 @@ fn target_scope(target: &crate::manifest::Target) -> String {
     format!("{}:{}", target.kind, target.name)
 }
 
-/// `mod r#type;` declares the module `type` and reads `type.rs`.
-fn without_raw_prefix(module_name: &str) -> &str {
-    module_name.strip_prefix("r#").unwrap_or(module_name)
-}
-
 fn child_directory_from_file_name(source_rel_path: &str) -> ChildModuleDirectory {
     match Path::new(source_rel_path)
         .file_name()
@@ -5198,7 +5185,7 @@ fn module_file_candidates(
             directory.push(ancestor_path);
         } else {
             directory.extend(directory_of_file);
-            directory.push(without_raw_prefix(ancestor));
+            directory.push(ancestor);
         }
     }
     let candidate = |path: PathBuf, child_directory| ModuleFileCandidate {
@@ -5212,7 +5199,6 @@ fn module_file_candidates(
         )];
     }
     directory.extend(directory_of_file);
-    let name = without_raw_prefix(name);
     vec![
         candidate(
             directory.join(format!("{name}.rs")),

@@ -4453,9 +4453,9 @@ pub fn calls() { r#type::t(); plat::inner::i(); inl::p::p(); inline_dir::m::m();
             "src/app.rs: deep -> file:src/deep/mod.rs",
             "src/app.rs: m -> file:src/moved/m.rs",
             "src/app.rs: p.rs -> file:src/inl/p.rs",
+            "src/app.rs: plain -> file:src/inl/plain.rs",
             "src/app.rs: plat/unix.rs -> file:src/plat/unix.rs",
-            "src/app.rs: r#plain -> file:src/inl/plain.rs",
-            "src/app.rs: r#type -> file:src/type.rs",
+            "src/app.rs: type -> file:src/type.rs",
             "src/bin/tool.rs: helper -> file:src/bin/helper/mod.rs",
             "src/deep/lib.rs: leaf -> file:src/deep/lib/leaf.rs",
             "src/deep/mod.rs: lib -> file:src/deep/lib.rs",
@@ -4514,4 +4514,49 @@ fn issue_794_a_file_used_as_root_and_module_keeps_both_candidates() {
         .find(|site| site.kind == "module_declaration" && site.specifier == "part")
         .expect("shared declaration");
     assert_eq!(shared.resolution_status, ResolutionStatus::Candidates);
+}
+
+#[test]
+fn issue_794_paths_through_a_raw_module_name_reach_its_file() {
+    let temp = tempfile::tempdir().unwrap();
+    write_files(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod r#type;\npub mod r#match { pub mod arm; }\npub mod user;\n",
+            ),
+            ("src/type.rs", "pub struct Foo;\n"),
+            ("src/match/arm.rs", "pub struct Arm;\n"),
+            (
+                "src/user.rs",
+                "use crate::r#type::Foo;\nuse crate::r#match::arm::Arm;\npub fn f(_: Foo, _: Arm) {}\n",
+            ),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    let imported_file = |specifier: &str| {
+        let site = result
+            .sites
+            .iter()
+            .find(|site| {
+                site.specifier == specifier && site.evidence[0].kind == EvidenceKind::Source
+            })
+            .unwrap_or_else(|| panic!("missing source import {specifier}"));
+        assert_eq!(site.resolution_status, ResolutionStatus::Resolved);
+        let node = result
+            .nodes
+            .iter()
+            .find(|node| node.id == site.target_ids[0]);
+        node.expect("target node").locator.as_str()
+    };
+    assert_eq!(imported_file("crate::r#type::Foo"), "file:src/type.rs");
+    assert_eq!(
+        imported_file("crate::r#match::arm::Arm"),
+        "file:src/match/arm.rs"
+    );
 }
