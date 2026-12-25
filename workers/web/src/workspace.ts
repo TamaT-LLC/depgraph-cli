@@ -152,7 +152,7 @@ function dependenciesOf(manifest: Record<string, unknown>): PackageRecord["depen
   // npm treats optionalDependencies as overriding the same dependency entry.
   for (const section of ["devDependencies", "peerDependencies", "dependencies", "optionalDependencies"] as const) {
     const values = manifest[section];
-    if (values === null || typeof values !== "object" || Array.isArray(values)) continue;
+    if (!isJsonObject(values)) continue;
     for (const [name, range] of Object.entries(values)) {
       if (typeof range === "string") {
         dependencies.set(name, { range, section, installRange: installRangeOf(range, section, dependencies.get(name)), isPeerOnly: section === "peerDependencies" && !dependencies.has(name) });
@@ -519,8 +519,8 @@ async function loadManifest(root: string, file: string): Promise<{ manifest: Rec
   }
   try {
     const parsed: unknown = JSON.parse(source.replace(/^\uFEFF/u, ""));
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("root value is not an object");
-    return { manifest: parsed as Record<string, unknown>, source };
+    if (!isJsonObject(parsed)) throw new Error("root value is not an object");
+    return { manifest: parsed, source };
   } catch {
     return {
       manifest: null,
@@ -900,7 +900,7 @@ async function repositoryIdentity(
       const source = await readUtf8(root, file);
       try {
         const value: unknown = source === null ? null : JSON.parse(source.replace(/^\uFEFF/u, ""));
-        if (value !== null && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+        if (isJsonObject(value)) parsed = value;
       } catch {
         // The normal workspace loader records the malformed manifest. Its
         // relative path remains sufficient for the identity fallback.
@@ -1000,11 +1000,17 @@ function lockedImporters(manifests: readonly (readonly [string, unknown])[]): Lo
   )));
 }
 
-function installRangesOf(importers: LockedImporters, name: string): Record<string, string> {
-  return Object.fromEntries([...importers].flatMap(([directory, { dependencies }]) => {
-    const dependency = dependencies.get(name);
-    return dependency === undefined ? [] : [[directory, dependency.installRange]];
-  }));
+/** The range that each importer, by its directory, records for each package. */
+function installRangesByName(importers: LockedImporters): Map<string, Record<string, string>> {
+  const byName = new Map<string, Record<string, string>>();
+  for (const [directory, { dependencies }] of importers) {
+    for (const [name, { installRange }] of dependencies) {
+      const ranges = byName.get(name) ?? {};
+      ranges[directory] = installRange;
+      byName.set(name, ranges);
+    }
+  }
+  return byName;
 }
 
 function lockedVersions(importers: LockedImporters, installs: readonly NamedInstall[]): Record<string, string> {
@@ -1018,9 +1024,10 @@ function lockedVersions(importers: LockedImporters, installs: readonly NamedInst
 function linkedPackagesOf(installs: readonly NamedInstall[], importers: LockedImporters = new Map()): LinkedPackages {
   const linked = [...Map.groupBy(installs, ({ name }) => name)]
     .filter(([, group]) => group.some(({ workspacePath }) => workspacePath !== null));
+  const installRanges = installRangesByName(importers);
   return new Map(linked.map(([name, group]) => [name, {
     installs: Object.fromEntries(group.map(({ key, workspacePath }) => [key, workspacePath])),
-    installRanges: installRangesOf(importers, name),
+    installRanges: installRanges.get(name) ?? {},
     versions: lockedVersions(importers, group),
   }]));
 }
@@ -1453,7 +1460,7 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
     let value: Record<string, unknown> | null = null;
     try {
       const parsed: unknown = JSON.parse(source.replace(/^\uFEFF/u, ""));
-      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) value = parsed as Record<string, unknown>;
+      if (isJsonObject(parsed)) value = parsed;
     } catch {
       // Reported below using the same stable diagnostic for all JSON locks.
     }
