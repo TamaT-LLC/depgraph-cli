@@ -2711,24 +2711,22 @@ fn add_static_source_imports(
             .into_iter()
             .map(|specifier| (specifier, false));
         for (specifier, is_certain) in certain.chain(possible) {
-            let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
+            let is_web_package =
+                adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']);
+            let alias = is_web_package
                 .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
                 .flatten();
-            let same_name_units = (adapter == AnalysisAdapter::Web
-                && !specifier.starts_with(['.', '/']))
-            .then(|| {
-                let scope = context
-                    .web
-                    .scopes
-                    .get(&owner_id)
-                    .unwrap_or(&owner.unit_root);
-                let package = web_import_package_name(&specifier).to_owned();
-                context.web.name_index.get(&(scope.clone(), package))
-            })
-            .flatten();
-            let is_local_name = same_name_units.is_some()
-                || specifier.starts_with("/src/")
-                || specifier.starts_with('#');
+            let same_name_units = is_web_package
+                .then(|| {
+                    let scope = context
+                        .web
+                        .scopes
+                        .get(&owner_id)
+                        .unwrap_or(&owner.unit_root);
+                    let package = web_import_package_name(&specifier).to_owned();
+                    context.web.name_index.get(&(scope.clone(), package))
+                })
+                .flatten();
             let project_root_owner = (adapter == AnalysisAdapter::Web)
                 .then(|| project_root_import_owner(path, &specifier, files, units))
                 .flatten();
@@ -2741,7 +2739,7 @@ fn add_static_source_imports(
                     || web_imports::runtime_provided_module(&specifier))
             {
                 (None, AnalysisDependencyResolution::External)
-            } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {
+            } else if is_web_package {
                 let package = web_import_package_name(&specifier);
                 match same_name_units.map(Vec::as_slice) {
                     Some([id]) => (Some(id.clone()), AnalysisDependencyResolution::Resolved),
@@ -2790,6 +2788,9 @@ fn add_static_source_imports(
                     &go_resolution,
                 )
             };
+            let is_local_name = same_name_units.is_some()
+                || specifier.starts_with("/src/")
+                || specifier.starts_with('#');
             // Text that only looks like an import must not count as an unknown
             // dependency. It counts when the repository has something of that name.
             if !is_certain && resolution != AnalysisDependencyResolution::Resolved && !is_local_name
