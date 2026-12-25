@@ -19,6 +19,7 @@ import {
 } from "./types";
 import {
   selectPackageInstallCandidates,
+  hasPackageName,
   owningPackage,
   type LockInstance,
   type PackageRecord,
@@ -2594,10 +2595,10 @@ export class ModuleResolver {
     return this.#directoryPackageEntries.get(base) ?? [];
   }
 
-  /** A type-only lookup has no candidate for a target that TypeScript cannot load, such as .astro. */
+  /** A type-only lookup skips a target that TypeScript cannot load, such as .astro or .css. */
   #lookupCandidates(base: string, typeOnly: boolean): string[] {
     const candidates = fileBaseCandidates(base, true, !typeOnly, typeOnly);
-    return candidates.length > 0 ? candidates : [base];
+    return typeOnly && path.extname(base) !== "" ? [base, ...candidates] : candidates;
   }
 
   #packageFiles(record: PackageRecord, target: string, typeOnly: boolean): PackageFileLookup {
@@ -2630,9 +2631,12 @@ export class ModuleResolver {
       this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind)
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
-    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => (
-      entry.targets.length > 0 ? [] : [this.#unlocatedTargetsIn(workspaceMatches[index]!, entry.candidates, entry.searchComplete)]
-    )));
+    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => {
+      const record = workspaceMatches[index]!;
+      // A package without a name matches by its directory, which no specifier means.
+      if (entry.targets.length > 0 || !hasPackageName(record)) return [];
+      return [this.#unlocatedTargetsIn(record, entry.candidates, entry.searchComplete)];
+    }));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
       return {
@@ -3132,7 +3136,7 @@ export class ModuleResolver {
           nestedFailed && entries.length > 0 ? "package_import_target_partially_unavailable" : null,
         ),
         unlocated: mergeUnlocatedTargets([
-          { ...NO_UNLOCATED_TARGETS, complete: selection.searchComplete && !skipsImport },
+          { ...NO_UNLOCATED_TARGETS, complete: selection.searchComplete && !skipsImport && !aliasMissed },
           ...tried.flatMap((resolution) => this.#unlocatedTargetsOf(resolution)),
         ]),
       };
@@ -3254,6 +3258,10 @@ export class ModuleResolver {
       ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
       || "package_target_not_found"
     );
+    // The paths of an alias without a file are not recorded.
+    const afterAlias = ({ unlocated }: Resolution): Pick<Resolution, "unlocated"> => (
+      aliasMissed && unlocated !== undefined ? { unlocated: { ...unlocated, complete: false } } : {}
+    );
     if (specifier.startsWith("#")) {
       return await this.#resolvePackageImport(
         dependency,
@@ -3270,7 +3278,7 @@ export class ModuleResolver {
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
       const self = await this.#resolveWorkspacePackages(specifier, [owner], useTypesCondition, moduleKind);
-      return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
+      return self.targets.length > 0 ? self : { ...self, ...afterAlias(self), reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
     const selection = selectPackageInstallCandidates(
@@ -3309,6 +3317,7 @@ export class ModuleResolver {
           // A published package that cannot be resolved leads nowhere in the workspace.
           unlocated: NO_UNLOCATED_TARGETS,
           ...resolution,
+          ...afterAlias(resolution),
           reason: unresolvedReason(resolution.reason, selection.reason),
         };
       }
@@ -3330,7 +3339,9 @@ export class ModuleResolver {
     }
 
     const targets = resolutions.flatMap((resolution) => resolution.targets);
-    const unlocated = mergeUnlocatedTargets(resolutions.flatMap((resolution) => resolution.unlocated ?? []));
+    const unlocated = mergeUnlocatedTargets(resolutions.flatMap((resolution) => (
+      afterAlias(resolution).unlocated ?? resolution.unlocated ?? []
+    )));
     const reasons = [...new Set([
       selection.reason,
       ...resolutions.map((resolution) => resolution.reason),

@@ -3,9 +3,10 @@
 //! A worker can know which workspace packages a reference leads to and still
 //! have no edge to a file of them: the file does not exist, for example before a
 //! build, or another condition of the same import failed. A boundary rule then
-//! reports nothing for the reference. The worker names the packages in the
-//! evidence of the site, and this module lists the reference for each rule that
-//! selects files of one of them.
+//! reports nothing for the reference. The worker records the packages that the
+//! reference names, the paths that no file has, and the files that it found.
+//! This module adds the owners of those files and lists the reference for each
+//! rule that selects a file of one of the packages or one of the paths.
 
 use std::{
     cmp::Ordering,
@@ -117,19 +118,17 @@ impl<'a> WorkspaceLayout<'a> {
 }
 
 /// A package that a reference leads to.
-struct LedToPackage<'a> {
+struct ReachedPackage<'a> {
     node: &'a NodeRecord,
     missing_paths: Vec<&'a str>,
-    files: Vec<&'a str>,
+    files_without_edge: Vec<&'a str>,
 }
 
 struct UnlocatedReference<'a> {
     site: &'a SiteRecord,
     source: &'a NodeRecord,
     evidence: &'a EvidenceRecord,
-    packages: Vec<LedToPackage<'a>>,
-    /// Files that are still to be added to the packages that own them.
-    files: Vec<&'a str>,
+    packages: Vec<ReachedPackage<'a>>,
     /// Neither the worker nor the edges left anything out. Otherwise a rule that
     /// selects the source may lack an entry or a path.
     complete: bool,
@@ -144,46 +143,43 @@ impl<'a> UnlocatedReference<'a> {
         evidence: &'a EvidenceRecord,
         property: &'a Value,
         index: &SnapshotPolicyIndex<'a>,
+        layout: &WorkspaceLayout<'a>,
     ) -> Option<Self> {
         let node = |id: &str| index.nodes.get(id).copied();
         let targets = UnlocatedTargets::<'a>::deserialize(property).ok()?;
+        let mut packages = targets
+            .packages
+            .into_iter()
+            .map(|package| {
+                Some(ReachedPackage {
+                    node: node(package.package_id)?,
+                    missing_paths: package.missing_paths,
+                    files_without_edge: Vec::new(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        for path in targets.files {
+            let owner = layout.owner_of(path)?;
+            match packages
+                .iter_mut()
+                .find(|package| package.node.id == owner.id)
+            {
+                Some(package) => package.files_without_edge.push(path),
+                None => packages.push(ReachedPackage {
+                    node: owner,
+                    missing_paths: Vec::new(),
+                    files_without_edge: vec![path],
+                }),
+            }
+        }
         Some(Self {
             site,
             source: node(&site.source)?,
             evidence,
-            files: targets.files,
+            packages,
             complete: targets.complete,
-            packages: targets
-                .packages
-                .into_iter()
-                .map(|package| {
-                    Some(LedToPackage {
-                        node: node(package.package_id)?,
-                        missing_paths: package.missing_paths,
-                        files: Vec::new(),
-                    })
-                })
-                .collect::<Option<_>>()?,
             edges: Vec::new(),
         })
-    }
-
-    fn add_owners_of_files(&mut self, layout: &WorkspaceLayout<'a>) {
-        for path in std::mem::take(&mut self.files) {
-            let Some(owner) = layout.owner_of(path) else {
-                self.complete = false;
-                continue;
-            };
-            let mut packages = self.packages.iter_mut();
-            match packages.find(|package| package.node.id == owner.id) {
-                Some(package) => package.files.push(path),
-                None => self.packages.push(LedToPackage {
-                    node: owner,
-                    missing_paths: Vec::new(),
-                    files: vec![path],
-                }),
-            }
-        }
     }
 }
 
@@ -191,7 +187,7 @@ impl<'a> UnlocatedReference<'a> {
 struct UnevaluatedCandidate<'a> {
     rule: &'a PolicyRule,
     reference: &'a UnlocatedReference<'a>,
-    package: &'a LedToPackage<'a>,
+    package: &'a ReachedPackage<'a>,
 }
 
 impl UnevaluatedCandidate<'_> {
@@ -268,19 +264,16 @@ pub(super) fn list_unevaluated_references_bounded(
         return Ok((Vec::new(), false));
     }
     let mut work = PolicyEvaluationWork::new(maximum_work);
-    let collected = unlocated_references_bounded(snapshot, index, &mut work, is_cancelled);
-    let Some((mut references, mut incomplete)) = unless_exhausted(collected)? else {
-        return Ok((Vec::new(), true));
-    };
-    if references.is_empty() {
-        return Ok((Vec::new(), incomplete));
-    }
     let layout = WorkspaceLayout::new_bounded(index, &mut work, is_cancelled);
     let Some(layout) = unless_exhausted(layout)? else {
         return Ok((Vec::new(), true));
     };
-    for reference in &mut references {
-        reference.add_owners_of_files(&layout);
+    let collected = unlocated_references_bounded(snapshot, index, &layout, &mut work, is_cancelled);
+    let Some((references, mut incomplete)) = unless_exhausted(collected)? else {
+        return Ok((Vec::new(), true));
+    };
+    if references.is_empty() {
+        return Ok((Vec::new(), incomplete));
     }
     // The canonical order starts with the rule, so once the list is full, no
     // later rule can add to it.
@@ -365,11 +358,12 @@ fn compare_candidates(
     left.order_key().cmp(&right.order_key())
 }
 
-/// Joins the evidence that names unlocated packages with its site and edges, and
-/// tells whether some of it was unusable. An unusable edge marks its reference.
+/// Joins the unlocated targets in the evidence with their site and edges, and
+/// tells whether some of them were unusable. An unusable edge marks its reference.
 fn unlocated_references_bounded<'a>(
     snapshot: &'a GraphSnapshot,
     index: &SnapshotPolicyIndex<'a>,
+    layout: &WorkspaceLayout<'a>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<(Vec<UnlocatedReference<'a>>, bool)> {
@@ -385,15 +379,11 @@ fn unlocated_references_bounded<'a>(
         }) else {
             continue;
         };
-        if let Some(reference) = UnlocatedReference::new(site, evidence, property, index) {
+        if let Some(reference) = UnlocatedReference::new(site, evidence, property, index, layout) {
             let packages = reference.packages.iter();
-            work.steps(
-                packages
-                    .map(|package| 1 + package.missing_paths.len())
-                    .sum::<usize>()
-                    .saturating_add(reference.files.len()),
-                is_cancelled,
-            )?;
+            let paths = packages
+                .map(|package| 1 + package.missing_paths.len() + package.files_without_edge.len());
+            work.steps(paths.sum(), is_cancelled)?;
             positions.insert(site.id.as_str(), references.len());
             references.push(reference);
         } else {
@@ -468,7 +458,11 @@ fn add_candidates_bounded<'a>(
         for package in &reference.packages {
             if packages_with_target_files.contains(package.node.id.as_str())
                 || path_matcher.matches_any_bounded(&package.missing_paths, work, is_cancelled)?
-                || path_matcher.matches_any_bounded(&package.files, work, is_cancelled)?
+                || path_matcher.matches_any_bounded(
+                    &package.files_without_edge,
+                    work,
+                    is_cancelled,
+                )?
             {
                 packages.push(package);
             }

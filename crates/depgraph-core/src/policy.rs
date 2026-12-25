@@ -1337,10 +1337,12 @@ impl PolicyViolation {
 /// The list is cut there. The size of its text has a limit of its own.
 pub const MAX_UNEVALUATED_POLICY_REFERENCES: usize = 1_000;
 
-/// A reference that leads to a workspace package, the one it names or the owner
-/// of a file that was looked for, without an edge to any file of it, for a
-/// boundary rule whose target selects files of that package. The rule may be
-/// incomplete for this reference. It is not a violation: it never changes the
+/// A reference that leads to a workspace package without an edge to any file of
+/// it, for a boundary rule that may be incomplete for this reference. The
+/// package is the one that the reference names, or the owner of a file that was
+/// found but gets no edge. The target of the rule selects a file of the package,
+/// such a found file, or one of the `missing_paths`, which can lie outside the
+/// package. It is not a violation: it never changes the
 /// summary, the exit code, or a gate.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
