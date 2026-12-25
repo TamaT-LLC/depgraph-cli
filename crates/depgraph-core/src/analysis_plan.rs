@@ -2789,6 +2789,7 @@ fn add_static_source_imports(
                 )
             };
             let is_local_name = same_name_units.is_some()
+                || (is_web_package && web_inputs.may_be_alias(path, &specifier))
                 || specifier.starts_with("/src/")
                 || specifier.starts_with('#');
             // Text that only looks like an import must not count as an unknown
@@ -3005,7 +3006,9 @@ fn quoted_value(value: &str) -> Option<String> {
 }
 
 /// The unit of the file that a path from the project root, such as `/src/a.ts`,
-/// names. The project root is the closest directory above the source that has it.
+/// names. The worker looks in the package of the source, then in the repository
+/// root. A manifest that only configures a directory is not that package, so the
+/// packages around it count too.
 fn project_root_import_owner(
     source_path: &str,
     specifier: &str,
@@ -3016,6 +3019,7 @@ fn project_root_import_owner(
     source_path
         .rmatch_indices('/')
         .map(|(slash, _)| &source_path[..slash])
+        .filter(|directory| files.contains_key(&format!("{directory}/package.json")))
         .chain([REPOSITORY_ROOT])
         .filter_map(|directory| join_relative(directory, relative))
         .find_map(|candidate| web_resolution::source_owner(&candidate, files, units))

@@ -141,6 +141,26 @@ impl WebInputs {
             .is_some_and(|(_, packages)| packages.contains(package) || packages.contains(&types))
     }
 
+    /// Whether a path alias may name `specifier`. The bare `*` matches every
+    /// name, so it says nothing about this one. A config that could not be
+    /// interpreted may define any alias.
+    pub(super) fn may_be_alias(&self, source: &str, specifier: &str) -> bool {
+        let Some(chain) = self.nearest(source, |_| true) else {
+            return false;
+        };
+        chain.paths.as_ref().is_none_or(|config| {
+            config.patterns.keys().any(|pattern| {
+                pattern == specifier
+                    || pattern.split_once('*').is_some_and(|(prefix, suffix)| {
+                        pattern != "*"
+                            && specifier
+                                .strip_prefix(prefix)
+                                .is_some_and(|rest| rest.ends_with(suffix))
+                    })
+            })
+        })
+    }
+
     pub(super) fn resolve_alias(
         &self,
         source: &str,

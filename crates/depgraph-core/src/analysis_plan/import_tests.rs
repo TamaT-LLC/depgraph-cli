@@ -291,6 +291,61 @@ fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() ->
 }
 
 #[test]
+fn astro_scripts_keep_aliases_that_the_plan_cannot_follow() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(temp.path(), "package.json", r#"{"name":"site"}"#)?;
+    write(
+        temp.path(),
+        "src/pages/index.astro",
+        "<p>Don't</p>\n<script src=\"@ui/client.ts\"></script>\n",
+    )?;
+    for (config, is_kept) in [
+        (r#"{"extends":"astro/tsconfigs/strict"}"#, true),
+        (
+            r#"{"compilerOptions":{"paths":{"@ui/*":["./ui/*"]}}}"#,
+            true,
+        ),
+        (
+            r#"{"compilerOptions":{"paths":{"@app/*":["./app/*"]}}}"#,
+            false,
+        ),
+    ] {
+        write(temp.path(), "tsconfig.json", config)?;
+        let plan = plan(temp.path())?;
+        assert_eq!(
+            executable(&plan, ".").unknown_dependencies,
+            is_kept,
+            "{config}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn project_root_paths_ignore_directories_that_are_not_a_package() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"workspace","workspaces":["apps/*"]}"#,
+    )?;
+    write(temp.path(), "apps/site/package.json", r#"{"name":"site"}"#)?;
+    write(
+        temp.path(),
+        "apps/site/src/pages/index.astro",
+        "<script>import \"/shared/setup\";</script>\n",
+    )?;
+    write(temp.path(), "apps/site/src/shared/setup.ts", "export {};\n")?;
+    write(temp.path(), "shared/setup.ts", "export {};\n")?;
+    let plan = plan(temp.path())?;
+    let root = executable(&plan, ".").id.clone();
+    let setup = references(executable(&plan, "apps/site"), "/shared/setup");
+    assert_eq!(setup.len(), 1);
+    assert_eq!(setup[0].target_unit_id.as_ref(), Some(&root));
+    Ok(())
+}
+
+#[test]
 fn astro_text_that_only_looks_like_an_import_is_not_an_unknown_dependency() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(temp.path(), "package.json", r#"{"name":"site"}"#)?;
