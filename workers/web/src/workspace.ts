@@ -989,6 +989,46 @@ function parsePnpmImporterResolutionsFromLines(lines: readonly string[]): Readon
   return buildPnpmImporterResolutions(state);
 }
 
+function isYamlDocumentStart(line: string): boolean {
+  return /^---(?:\s|$)/u.test(line);
+}
+
+/** A lockfile document whose importers declare no application dependencies. */
+function isPnpmEnvironmentDocument(lines: readonly string[]): boolean {
+  const importers = lines.findIndex((line) => /^importers:\s*$/u.test(line));
+  if (importers < 0) return false;
+  const next = lines.findIndex((line, index) => index > importers && /^[^\s#]/u.test(line));
+  return !lines
+    .slice(importers, next < 0 ? undefined : next)
+    .some((line) => /^\s+(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:/u.test(line));
+}
+
+/** Where the document that a leading `---` opens ends, or 0 without that marker. */
+function leadingDocumentEnd(lines: readonly string[]): number {
+  const start = lines.findIndex((line) => !pnpmIgnorableLine(line));
+  if (!isYamlDocumentStart(lines[start] ?? "")) return 0;
+  const next = lines.findIndex((line, index) => index > start && isYamlDocumentStart(line));
+  return next < 0 ? lines.length : next;
+}
+
+/**
+ * The lines that lock the application. pnpm puts an environment document,
+ * which locks pnpm itself and its config dependencies, between a leading
+ * `---` and the next one. A leading document that locks an application stays,
+ * so that keys repeated across documents remain ambiguous.
+ * `pnpm_application_lines` in depgraph-core applies the same rule.
+ */
+function pnpmApplicationLines(lines: readonly string[]): readonly string[] {
+  const end = leadingDocumentEnd(lines);
+  return isPnpmEnvironmentDocument(lines.slice(0, end)) ? lines.slice(end) : lines;
+}
+
+/** pnpm writes an environment document alone until the application has a lock. */
+function pnpmLockIsRecognized(sourceLines: readonly string[], applicationLines: readonly string[]): boolean {
+  const hasApplication = applicationLines.some((line) => !pnpmIgnorableLine(line) && !isYamlDocumentStart(line));
+  return (hasApplication ? applicationLines : sourceLines).some((line) => /^lockfileVersion\s*:/u.test(line));
+}
+
 async function loadLockInstances(root: string, manager: string, lockfile: string | null): Promise<LockLoadResult> {
   const result = new Map<string, LockInstance[]>();
   if (lockfile === null) return { instances: result, invalidReason: null };
@@ -1018,10 +1058,11 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
   if (source === null) return { instances: result, invalidReason: "lockfile could not be read within the repository boundary" };
   if (lockfile.endsWith(".lockb")) return { instances: result, invalidReason: null };
   let structurallyRecognized = source.trim() === "";
-  let pnpmLines: string[] | null = null;
+  let pnpmLines: readonly string[] = [];
   if (manager === "pnpm") {
-    structurallyRecognized ||= /^lockfileVersion\s*:/mu.test(source);
-    pnpmLines = source.split(/\r?\n/u);
+    const sourceLines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+    pnpmLines = pnpmApplicationLines(sourceLines);
+    structurallyRecognized ||= pnpmLockIsRecognized(sourceLines, pnpmLines);
     for (const line of pnpmLines) {
       if (!/^\s{2,}\S/u.test(line) || !/:\s*$/u.test(line)) continue;
       const nativeLocator = unquoteLockScalar(line.trim().slice(0, -1)).replace(/^\//u, "");
@@ -1073,7 +1114,7 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
   sortAllLockInstances(result);
   return {
     instances: result,
-    ...(manager === "pnpm" ? { importerResolutions: parsePnpmImporterResolutionsFromLines(pnpmLines ?? []) } : {}),
+    ...(manager === "pnpm" ? { importerResolutions: parsePnpmImporterResolutionsFromLines(pnpmLines) } : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
   };
 }

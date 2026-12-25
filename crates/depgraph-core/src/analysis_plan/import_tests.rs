@@ -314,6 +314,60 @@ fn cyclic_configs_and_local_lock_entries_do_not_certify_external_imports() -> Re
 }
 
 #[test]
+fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
+    use AnalysisDependencyResolution::{External, Unknown};
+
+    const ENVIRONMENT: &str = concat!(
+        "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n",
+        "    packageManagerDependencies:\n      tool:\n        specifier: 1.0.0\n",
+        "        version: 1.0.0\n\npackages:\n\n  tool@1.0.0:\n    resolution: {integrity: env}\n\n",
+        "snapshots:\n\n  tool@1.0.0: {}\n\n",
+    );
+    const APPLICATION: &str = concat!(
+        "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n",
+        "      direct:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n",
+        "  direct@1.0.0:\n    resolution: {integrity: app}\n\n",
+        "  transitive@1.0.0:\n    resolution: {integrity: app}\n",
+    );
+    let temp = tempfile::tempdir()?;
+    write(temp.path(), "package.json", r#"{"name":"app"}"#)?;
+    write(
+        temp.path(),
+        "main.ts",
+        "import tool from 'tool';\nimport transitive from 'transitive';",
+    )?;
+    let combined = format!("{ENVIRONMENT}{APPLICATION}");
+    for (lockfile, expected) in [
+        // Only the application's own document locks its imports.
+        (combined.clone(), [Unknown, External]),
+        (combined.replace('\n', "\r\n"), [Unknown, External]),
+        (format!("\u{feff}{combined}"), [Unknown, External]),
+        (
+            combined.replace("configDependencies", "futureDependencies"),
+            [Unknown, External],
+        ),
+        (ENVIRONMENT.to_owned(), [Unknown, Unknown]),
+        // A leading application document is kept, also in front of another one.
+        (APPLICATION.to_owned(), [Unknown, External]),
+        (
+            APPLICATION.replace("dependencies:", "\"dependencies\":"),
+            [Unknown, External],
+        ),
+        (format!("{APPLICATION}{ENVIRONMENT}"), [External, External]),
+    ] {
+        write(temp.path(), "pnpm-lock.yaml", &lockfile)?;
+        let plan = plan(temp.path())?;
+        let resolutions = ["tool", "transitive"].map(|specifier| {
+            let references = references(executable(&plan, "."), specifier);
+            assert_eq!(references.len(), 1, "{specifier}: {references:?}");
+            references[0].resolution
+        });
+        assert_eq!(resolutions, expected, "{lockfile}");
+    }
+    Ok(())
+}
+
+#[test]
 fn cloudflare_workers_runtime_module_is_external_only_for_the_exact_specifier() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(

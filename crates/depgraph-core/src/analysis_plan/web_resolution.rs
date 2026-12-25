@@ -355,10 +355,64 @@ fn local_version(version: &str) -> bool {
         .any(|prefix| version.starts_with(prefix))
 }
 
+/// The lines that lock the application. pnpm puts an environment document,
+/// which locks pnpm itself and its config dependencies, between a leading
+/// `---` and the next one. A leading document that locks an application stays.
+/// `pnpmApplicationLines` in the Web worker applies the same rule.
+fn pnpm_application_lines(text: &str) -> Vec<&str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines().collect::<Vec<_>>();
+    let end = leading_document_end(&lines);
+    if is_pnpm_environment_document(&lines[..end]) {
+        lines.split_off(end)
+    } else {
+        lines
+    }
+}
+
+/// Where the document that a leading `---` opens ends, or 0 without that marker.
+fn leading_document_end(lines: &[&str]) -> usize {
+    let first = lines.iter().position(|line| {
+        let line = line.trim_start();
+        !line.is_empty() && !line.starts_with('#')
+    });
+    let Some(start) = first.filter(|&start| is_yaml_document_start(lines[start])) else {
+        return 0;
+    };
+    (start + 1..lines.len())
+        .find(|&index| is_yaml_document_start(lines[index]))
+        .unwrap_or(lines.len())
+}
+
+fn is_yaml_document_start(line: &str) -> bool {
+    line.strip_prefix("---")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// A lockfile document whose importers declare no application dependencies.
+fn is_pnpm_environment_document(lines: &[&str]) -> bool {
+    let Some(importers) = lines
+        .iter()
+        .position(|line| line.trim_end() == "importers:")
+    else {
+        return false;
+    };
+    !lines[importers + 1..]
+        .iter()
+        .take_while(|line| line.is_empty() || line.starts_with([' ', '\t', '#']))
+        .filter_map(|line| yaml_key(line.trim_start()))
+        .any(|section| {
+            matches!(
+                section,
+                "dependencies" | "devDependencies" | "optionalDependencies"
+            )
+        })
+}
+
 fn pnpm_packages(text: &str) -> BTreeSet<String> {
     let mut in_packages = false;
     let mut packages = BTreeSet::new();
-    for line in text.lines() {
+    for line in pnpm_application_lines(text) {
         if !line.starts_with(' ') && !line.trim().is_empty() && !line.starts_with('#') {
             in_packages = line.trim() == "packages:" || line.trim() == "snapshots:";
             continue;
