@@ -27,7 +27,7 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
     let mut imports = Vec::new();
     code_tokens(text, &mut 0, false, 0, &mut tokens, &mut imports)?;
     collect(&tokens, false, &mut imports);
-    normalized(imports)
+    sorted_within_limit(imports)
 }
 
 /// Collects what an Astro file can load. An apostrophe in the markup looks like
@@ -36,7 +36,8 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
 pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
     let mut imports = extract(text)?;
     for script in text.split("<script").skip(1) {
-        // Astro bundles a script only when `src` is its first and only attribute.
+        // Astro bundles a script only when `src` is its only attribute. Here `src`
+        // only has to come first, so attributes after it can add a dependency.
         imports.extend(
             leading_src_value(script)
                 .filter(|source| is_bundled_script_source(source))
@@ -49,16 +50,31 @@ pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
         }
     }
     imports.extend(
-        text.split("import(")
+        text.split("import")
             .skip(1)
-            .filter_map(leading_quoted_value)
+            .filter_map(|rest| skip_trivia(rest).strip_prefix('('))
+            .filter_map(|argument| leading_quoted_value(skip_trivia(argument)))
             .map(str::to_owned),
     );
-    normalized(imports)
+    sorted_within_limit(imports)
+}
+
+/// Skips white space and comments.
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let after_comment = if let Some(comment) = text.strip_prefix("/*") {
+            comment.split_once("*/")
+        } else if let Some(comment) = text.strip_prefix("//") {
+            comment.split_once('\n')
+        } else {
+            return text;
+        };
+        text = after_comment.map_or("", |(_, rest)| rest);
+    }
 }
 
 fn leading_quoted_value(text: &str) -> Option<&str> {
-    let text = text.trim_start();
     let quote = text
         .chars()
         .next()
@@ -86,7 +102,7 @@ fn is_bundled_script_source(source: &str) -> bool {
     !source.is_empty() && !source.starts_with(['/', '{']) && !source.contains("://")
 }
 
-fn normalized(mut imports: Vec<String>) -> Result<Vec<String>> {
+fn sorted_within_limit(mut imports: Vec<String>) -> Result<Vec<String>> {
     imports.sort();
     imports.dedup();
     if imports.len() > super::MAX_IMPORTS_PER_FILE {
@@ -541,6 +557,8 @@ import Card from "../Card.astro";
     fn finds_astro_imports_after_markup_that_looks_like_an_open_string() -> Result<()> {
         let text = r#"<p>Don't panic</p>
 {(await import("./expression")).value}
+{import ("./spaced")}
+{import(/* @vite-ignore */ "./commented")}
 <script>
   import { track } from "./track";
   import './effect';
@@ -548,7 +566,13 @@ import Card from "../Card.astro";
 "#;
         assert_eq!(
             extract_astro(text)?,
-            ["./effect", "./expression", "./track"]
+            [
+                "./commented",
+                "./effect",
+                "./expression",
+                "./spaced",
+                "./track"
+            ]
         );
         Ok(())
     }

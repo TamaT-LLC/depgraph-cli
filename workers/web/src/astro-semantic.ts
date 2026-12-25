@@ -16,6 +16,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import {
+  ASTRO_COMPILER_VERSION,
   parseAstroCached,
   scanTypeScriptSyntaxTokens,
   type RawDependency,
@@ -46,7 +47,6 @@ import {
 import type { PackageRecord } from "./workspace";
 
 const ASTRO_EXTRACTOR = "astro-static-adapter";
-const ASTRO_COMPILER_VERSION = "4.0.0";
 export const ASTRO_HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ALL"] as const;
 const ASTRO_COMPONENT_EXTENSIONS = new Set([".astro", ".md", ".mdx", ".html"]);
 const ASTRO_SCRIPT_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);

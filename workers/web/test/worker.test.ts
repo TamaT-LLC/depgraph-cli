@@ -3984,7 +3984,10 @@ test("Astro processed scripts and template expressions reach the files they load
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-astro-scripts-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const files: Record<string, string> = {
-    "package.json": JSON.stringify({ name: "site", private: true, workspaces: ["packages/*"], dependencies: { astro: "7.5.3", "@site/env": "workspace:*", "@site/server-only": "workspace:*" } }),
+    "package.json": JSON.stringify({ name: "site", private: true, workspaces: ["packages/*"], dependencies: { astro: "7.5.3", "@site/env": "workspace:*", "@site/server-only": "workspace:*", "@site/browser-only": "workspace:*" }, imports: { "#client": { browser: "./src/scripts/client.ts" } } }),
+    "src/scripts/client.ts": "export {};\n",
+    "packages/browser-only/package.json": JSON.stringify({ name: "@site/browser-only", version: "1.0.0", exports: { ".": { browser: "./index.js" } } }),
+    "packages/browser-only/index.js": "export {};\n",
     "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }),
     "packages/env/package.json": JSON.stringify({ name: "@site/env", version: "1.0.0", exports: { ".": { browser: "./browser.js", node: "./server.js" } } }),
     "packages/server-only/package.json": JSON.stringify({ name: "@site/server-only", version: "1.0.0", exports: { ".": { browser: null, node: "./index.js" } } }),
@@ -4011,7 +4014,9 @@ test("Astro processed scripts and template expressions reach the files they load
       '  import { track } from "../scripts/track";',
       '  import { env } from "@site/env";',
       '  import "@site/server-only";',
+      '  import "@site/browser-only";',
       '  import "@site/duplicate";',
+      '  import "#client";',
       "  track(env);",
       "</script>",
       '<script is:inline>import "../scripts/inline";</script>',
@@ -4034,14 +4039,16 @@ test("Astro processed scripts and template expressions reach the files they load
     "lazy_imports src/pages/index.astro -> src/scripts/lazy.ts",
     "side_effect_imports src/components/Card.astro -> src/scripts/alias.ts",
     "side_effect_imports src/components/Card.astro -> src/scripts/card.ts",
+    "side_effect_imports src/pages/index.astro -> packages/browser-only/index.js",
     "side_effect_imports src/pages/index.astro -> packages/duplicate-a/browser.js",
+    "side_effect_imports src/pages/index.astro -> src/scripts/client.ts",
   ]);
   const edgesTo = (target: string) => sourceEdges.filter(({ edge }) => paths.get(edge.target) === target).map(({ edge }) => edge);
   assert.deepEqual(edgesTo("src/scripts/lazy.ts").map((edge) => edge.environment), ["server"]);
   // Two packages have this name, and leaving out the server files does not tell which one is meant.
   assert.deepEqual(edgesTo("packages/duplicate-a/browser.js").map((edge) => edge.resolution_status), ["candidates"]);
-  const browserOnly = sourceEdges.filter(({ edge }) => /(?:track|card|alias|env\/browser)\.[jt]s$/u.test(paths.get(edge.target)));
-  assert.equal(browserOnly.length, 4);
+  const browserOnly = sourceEdges.filter(({ edge }) => /(?:track|card|alias|client|env\/browser|browser-only\/index)\.[jt]s$/u.test(paths.get(edge.target)));
+  assert.equal(browserOnly.length, 6);
   for (const { edge, label } of browserOnly) {
     assert.equal(edge.environment, "browser", label);
     assert.equal(edge.resolution_status, "resolved", label);
@@ -4051,8 +4058,7 @@ test("Astro processed scripts and template expressions reach the files they load
     )), label);
   }
   const serverOnly = events.filter((event) => event.site?.kind === "side_effect_import" && event.site.specifier === "@site/server-only").map((event) => event.site);
-  assert.deepEqual(serverOnly.map((site) => [site.resolution_status, site.reason]), [["unresolved", "package_export_target_partially_unavailable"]]);
-  assert.deepEqual(serverOnly[0].evidence[0].properties.unlocated_targets.files, ["packages/server-only/index.js"]);
+  assert.deepEqual(serverOnly.map((site) => [site.resolution_status, site.reason]), [["unresolved", "package_subpath_blocked"]]);
   assert.deepEqual(
     events.filter((event) => event.diagnostic?.severity === "warning").map((event) => event.diagnostic.code)
       // This one depends on the Node.js that runs the test.

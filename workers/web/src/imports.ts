@@ -32,6 +32,9 @@ import {
   type Workspace,
 } from "./workspace";
 
+/** Version of the installed `@astrojs/compiler`, recorded in evidence. */
+export const ASTRO_COMPILER_VERSION = "4.0.0";
+
 export interface RawDependency {
   kind: string;
   edgeKind: "imports" | "reexports" | "lazy_imports" | "side_effect_imports" | "depends_on";
@@ -81,8 +84,6 @@ const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: f
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
 export interface Resolution {
-  /** Whether several packages matched, so the environment alone cannot decide the target. */
-  packageIsAmbiguous?: boolean;
   status: ResolutionStatus;
   precision: Precision;
   targets: ResolvedTarget[];
@@ -220,14 +221,14 @@ function prepareSource(absoluteFile: string, source: string): PreparedSource {
     if (errors.length > 0) throw new Error(errors.map((diagnostic) => diagnostic.text).join("; "));
     const frontmatter = parsed.ast.children.find((node) => node.type === "frontmatter");
     if (!frontmatter || frontmatter.type !== "frontmatter") {
-      return { input: source.replace(/[^\r\n]/gu, " "), extractor: "astro-compiler-frontmatter", extractorVersion: "4.0.0" };
+      return { input: source.replace(/[^\r\n]/gu, " "), extractor: "astro-compiler-frontmatter", extractorVersion: ASTRO_COMPILER_VERSION };
     }
     const start = source.indexOf(frontmatter.value, frontmatter.position?.start.offset ?? 0);
     if (start < 0) throw new Error("compiler frontmatter span could not be mapped to source text");
     return {
       input: maskOutside(source, start, start + frontmatter.value.length),
       extractor: "astro-compiler-frontmatter",
-      extractorVersion: "4.0.0",
+      extractorVersion: ASTRO_COMPILER_VERSION,
     };
   } catch (error) {
     return {
@@ -823,8 +824,8 @@ interface ExtractedDependencies {
   parseErrors: Array<{ message: string; evidence: Evidence }>;
 }
 
-const ASTRO_SCRIPT_EXTRACTOR = { extractor: "astro-compiler-script", extractor_version: "4.0.0" } as const;
-const ASTRO_EXPRESSION_EXTRACTOR = { extractor: "astro-compiler-expression", extractor_version: "4.0.0" } as const;
+const ASTRO_SCRIPT_EXTRACTOR = { extractor: "astro-compiler-script", extractor_version: ASTRO_COMPILER_VERSION } as const;
+const ASTRO_EXPRESSION_EXTRACTOR = { extractor: "astro-compiler-expression", extractor_version: ASTRO_COMPILER_VERSION } as const;
 
 /** Limits a dependency to the environment that runs it, unless the profile leaves that one out. */
 function runsOnlyIn(environment: "browser" | "server"): Pick<RawDependency, "environment"> {
@@ -887,11 +888,7 @@ export function extractDependencies(
   source: string,
   parserTypeOnlyRanges: readonly TypeOnlyDependencyRange[] = [],
   preScannedTokens?: readonly TypeScriptSyntaxToken[],
-): {
-  dependencies: RawDependency[];
-  parseErrors: Array<{ message: string; evidence: Evidence }>;
-  fallbackReason?: string;
-} {
+): ExtractedDependencies & { fallbackReason?: string } {
   const prepared = prepareSource(absoluteFile, source);
   const input = prepared.input;
   const extension = path.extname(absoluteFile).toLowerCase();
@@ -1724,10 +1721,11 @@ async function searchPackageTargets(
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[] = WEB_ENVIRONMENTS,
 ): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "searchComplete" | "reason">> {
   const profiles = typeOnly
     ? [{ environment: "neutral", guards: [] as Condition[] }]
-    : WEB_ENVIRONMENTS.map((environment) => ({
+    : environments.map((environment) => ({
       environment,
       guards: [{ op: "eq", key: "environment", value: environment } as Condition],
     }));
@@ -1762,6 +1760,7 @@ async function packageEntrySelection(
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[] = WEB_ENVIRONMENTS,
 ): Promise<PackageEntrySelection> {
   const exportsDefined = packageExportsAreEnabled(manifest, typeOnly);
   if (exportsDefined) {
@@ -1770,7 +1769,7 @@ async function packageEntrySelection(
     if (entry.invalid === true) {
       return { targets: [], searchComplete: true, exportsDefined: true, matched: true, reason: "package_exports_configuration_invalid" };
     }
-    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, probe);
+    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, probe, environments);
     return { ...search, exportsDefined: true, matched: true };
   }
 
@@ -1808,6 +1807,7 @@ async function packageImportSelection(
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[] = WEB_ENVIRONMENTS,
 ): Promise<PackageEntrySelection> {
   if (specifier === "#") {
     return { targets: [], searchComplete: true, exportsDefined: false, matched: false, reason: "package_import_specifier_invalid" };
@@ -1823,7 +1823,7 @@ async function packageImportSelection(
   if (entry.invalid === true) {
     return { targets: [], searchComplete: true, exportsDefined: false, matched: true, reason: "package_import_specifier_invalid" };
   }
-  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, probe);
+  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, probe, environments);
   return { ...search, exportsDefined: false, matched: true };
 }
 
@@ -2142,6 +2142,10 @@ function finalizeExternalPackageTargets(
   };
 }
 
+function environmentsOf({ environment }: RawDependency): readonly string[] {
+  return environment === undefined ? WEB_ENVIRONMENTS : [environment];
+}
+
 function buildResolveCacheKey(
   dependency: RawDependency,
   sourceDir: string,
@@ -2149,49 +2153,29 @@ function buildResolveCacheKey(
 ): string {
   const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
   const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
-  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}`;
+  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${environmentsOf(dependency).join(",")}\0${sourceDir}`;
 }
 
-function conditionInEnvironment(condition: Condition | undefined, environment: string): Condition {
-  return canonicalizeCondition({
-    op: "all",
-    conditions: [
-      { op: "eq", key: "mode", value: "production" },
-      { op: "eq", key: "environment", value: environment },
-      ...(condition === undefined || condition === WEB_CONDITION ? [] : [condition]),
-    ],
-  });
-}
-
-/** Whether nothing but the environment was left to choose between the targets. */
-function dependsOnlyOnEnvironment({ precision, packageIsAmbiguous, targets }: Resolution): boolean {
-  return precision === "overapprox" && packageIsAmbiguous !== true && targets.length > 1;
-}
-
-function isDecidedByEnvironment(resolution: Resolution, reachable: readonly ResolvedTarget[]): boolean {
-  return dependsOnlyOnEnvironment(resolution) && reachable.length === 1 && reachable[0]?.kind === "file";
-}
-
-function targetConditionsOf({ targets, targetConditions, condition = WEB_CONDITION }: Resolution): readonly Condition[] {
+function targetConditionsOf(
+  { targets, targetConditions, condition = WEB_CONDITION }: Pick<Resolution, "targets" | "targetConditions" | "condition">,
+): Condition[] {
   return targetConditions ?? targets.map(() => condition);
 }
 
-/** Drops the targets that a module loaded in this environment cannot reach. */
-function restrictToEnvironment(resolution: Resolution, environment: string): Resolution {
-  const condition = conditionInEnvironment(resolution.condition, environment);
-  const conditions = targetConditionsOf(resolution);
-  const reachable = resolution.targets
-    .map((target, index) => ({ target, condition: conditionInEnvironment(conditions[index], environment) }))
-    .filter((entry) => conditionIsSatisfiable(entry.condition));
-  // A package without a target for one of the environments is already unresolved.
-  if (reachable.length === 0) return { ...resolution, condition };
-  const targets = reachable.map((entry) => entry.target);
+function conditionInEnvironment(condition: Condition, environment: string): Condition {
+  return combineConditions(
+    { op: "eq", key: "mode", value: "production" },
+    { op: "eq", key: "environment", value: environment },
+    condition === WEB_CONDITION ? undefined : condition,
+  );
+}
+
+/** Records that only this environment loads the targets. */
+function limitToEnvironment(resolution: Resolution, environment: string): Resolution {
   return {
     ...resolution,
-    ...(isDecidedByEnvironment(resolution, targets) ? { status: "resolved", precision: "exact" } as const : {}),
-    condition,
-    targets,
-    targetConditions: reachable.map((entry) => entry.condition),
+    condition: conditionInEnvironment(resolution.condition ?? WEB_CONDITION, environment),
+    targetConditions: targetConditionsOf(resolution).map((condition) => conditionInEnvironment(condition, environment)),
   };
 }
 
@@ -2655,6 +2639,7 @@ export class ModuleResolver {
     record: PackageRecord,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
   ): Promise<{
     targets: ResolvedTarget[];
     condition?: Condition;
@@ -2675,6 +2660,7 @@ export class ModuleResolver {
       typeOnly,
       moduleKind,
       (target) => findFiles(target).length > 0,
+      environments,
     );
     // A dropped target gets no edge; this only adds what is known about it.
     for (const target of selection.droppedTargets ?? []) findFiles(target.value);
@@ -2815,10 +2801,11 @@ export class ModuleResolver {
     workspaceMatches: PackageRecord[],
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
     declaredLocal = false,
   ): Promise<Resolution> {
     const resolved = await Promise.all(workspaceMatches.map((record) => (
-      this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind)
+      this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind, environments)
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
     const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => {
@@ -2838,7 +2825,7 @@ export class ModuleResolver {
         unlocated,
       };
     }
-    const targetConditions = resolved.flatMap((entry) => entry.targetConditions ?? entry.targets.map(() => entry.condition ?? WEB_CONDITION));
+    const targetConditions = resolved.flatMap(targetConditionsOf);
     const conditions = resolved.map((entry) => entry.condition).filter((condition): condition is Condition => condition !== undefined);
     const conditionNames = [...new Set(resolved.flatMap((entry) => entry.conditionNames))].sort(compareUtf8);
     const targetReasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
@@ -2847,7 +2834,6 @@ export class ModuleResolver {
       precision: targetReasons.length > 0 ? "heuristic" : targets.length === 1 && workspaceMatches.length === 1 ? "exact" : "overapprox",
       targets,
       targetConditions,
-      packageIsAmbiguous: workspaceMatches.length > 1,
       reason: targetReasons.length > 0
         ? targetReasons.join(",")
         : conditionNames.length > 0
@@ -2950,11 +2936,12 @@ export class ModuleResolver {
     subpath: string,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[] = WEB_ENVIRONMENTS,
   ): Promise<PackageFileTargets> {
-    const cacheKey = `${record.root}\0${subpath}\0${typeOnly ? "1" : "0"}\0${moduleKind}`;
+    const cacheKey = `${record.root}\0${subpath}\0${typeOnly ? "1" : "0"}\0${moduleKind}\0${environments.join(",")}`;
     let cached = this.#externalPackageFilesCache.get(cacheKey);
     if (cached === undefined) {
-      cached = this.#computeExternalPackageFiles(record, subpath, typeOnly, moduleKind);
+      cached = this.#computeExternalPackageFiles(record, subpath, typeOnly, moduleKind, environments);
       this.#externalPackageFilesCache.set(cacheKey, cached);
     }
     return cached;
@@ -2965,6 +2952,7 @@ export class ModuleResolver {
     subpath: string,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
   ): Promise<PackageFileTargets> {
     const targetCache = new Map<string, Promise<string | null>>();
     const resolveTarget = async (
@@ -3011,6 +2999,7 @@ export class ModuleResolver {
       typeOnly,
       moduleKind,
       async (target) => await resolveRootTarget(target) !== null,
+      environments,
     );
     return resolveSelectedExternalTargets(selection, resolveRootTarget);
   }
@@ -3122,6 +3111,7 @@ export class ModuleResolver {
     selectedInstances: readonly LockInstance[] | null = null,
     typeOnly = false,
     moduleKind: ModuleResolutionKind = "import",
+    environments: readonly string[] = WEB_ENVIRONMENTS,
   ): Promise<Resolution> {
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     if (lookup === null) {
@@ -3137,7 +3127,7 @@ export class ModuleResolver {
     if (installed.length > 0) {
       const inspected = await Promise.all(installed.map(async (record) => ({
         record,
-        files: await this.#externalPackageFiles(record, subpath, typeOnly, moduleKind),
+        files: await this.#externalPackageFiles(record, subpath, typeOnly, moduleKind, environments),
       })));
       const relevant = inspected;
       const valid = relevant.filter((entry) => entry.files.files.length > 0);
@@ -3280,6 +3270,7 @@ export class ModuleResolver {
       effectiveTypes,
       moduleKind,
       probe,
+      environmentsOf(dependency),
     );
     const byTarget = new Map<string, { target: ResolvedTarget; conditions: Condition[]; precision: Precision }>();
     const nestedResolutions: Resolution[] = [];
@@ -3345,7 +3336,6 @@ export class ModuleResolver {
       status: entries.length === 1 && entries[0]!.target.kind === "external_package" ? "external"
         : entries.length === 1 ? "resolved" : "candidates",
       precision: hasHeuristic ? "heuristic" : entries.length === 1 ? entries[0]!.precision : "overapprox",
-      packageIsAmbiguous: nestedResolutions.some((resolution) => resolution.packageIsAmbiguous),
       targets: entries.map((entry) => entry.target),
       targetConditions,
       condition,
@@ -3355,11 +3345,11 @@ export class ModuleResolver {
   }
 
   async resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
-    const resolution = await this.#resolveInAnyEnvironment(dependency, sourceFile, owner);
-    return dependency.environment === undefined ? resolution : restrictToEnvironment(resolution, dependency.environment);
+    const resolution = await this.#resolveCached(dependency, sourceFile, owner);
+    return dependency.environment === undefined ? resolution : limitToEnvironment(resolution, dependency.environment);
   }
 
-  #resolveInAnyEnvironment(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+  #resolveCached(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     if (!dependency.literal) {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
@@ -3483,7 +3473,7 @@ export class ModuleResolver {
     const selfReferenceEnabled = owner.name === packageName
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
-      const self = await this.#resolveWorkspacePackages(specifier, [owner], useTypesCondition, moduleKind);
+      const self = await this.#resolveWorkspacePackages(specifier, [owner], useTypesCondition, moduleKind, environmentsOf(dependency));
       return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
@@ -3515,6 +3505,7 @@ export class ModuleResolver {
         selection.workspacePackages,
         useTypesCondition,
         moduleKind,
+        environmentsOf(dependency),
         selection.declaredLocal,
       ));
     }
@@ -3527,6 +3518,7 @@ export class ModuleResolver {
         selection.externalInstances,
         useTypesCondition,
         moduleKind,
+        environmentsOf(dependency),
       ));
     }
     // A published package leads nowhere in the workspace.
@@ -3566,9 +3558,7 @@ export class ModuleResolver {
     if (targets.length === 0) {
       return { status: "unresolved", precision: "heuristic", targets: [], reason: unresolvedReason(...reasons), unlocated };
     }
-    const targetConditions = resolutions.flatMap((resolution) => (
-      resolution.targetConditions ?? resolution.targets.map(() => resolution.condition ?? WEB_CONDITION)
-    ));
+    const targetConditions = resolutions.flatMap(targetConditionsOf);
     const conditions = resolutions
       .filter((resolution) => resolution.targets.length > 0)
       .map((resolution) => resolution.condition ?? canonicalizeCondition({
@@ -3578,7 +3568,6 @@ export class ModuleResolver {
     return {
       status: "candidates",
       precision: "overapprox",
-      packageIsAmbiguous: true,
       targets,
       targetConditions,
       reason: reasons.join(",") || "workspace_and_external_package_candidates",

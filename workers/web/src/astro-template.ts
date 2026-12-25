@@ -21,8 +21,8 @@ export interface AstroTemplateSources {
 
 interface VisitContext {
   inExpression: boolean;
-  /** The compiler leaves a script here as it is. */
-  leavesScripts: boolean;
+  /** Whether the compiler outputs a script here without processing it. */
+  isBelowUnprocessedElement: boolean;
 }
 
 interface Collector extends AstroTemplateSources {
@@ -30,8 +30,8 @@ interface Collector extends AstroTemplateSources {
   sourceOffset(byteOffset: number): number;
 }
 
-/** The compiler leaves scripts below these elements as they are, unless an expression is in between. */
-const SCRIPT_LEAVING_ELEMENTS: ReadonlySet<string> = new Set(["svg", "noscript", "template"]);
+/** The compiler does not process scripts below these elements, unless an expression is in between. */
+const UNPROCESSED_SCRIPT_ANCESTORS: ReadonlySet<string> = new Set(["svg", "noscript", "template"]);
 /** Astro bundles neither remote scripts nor files that it serves from `public/`. */
 const UNBUNDLED_SCRIPT_SOURCE = /^(?:\/|https?:|data:|$)/iu;
 const MODULE_LOAD_KEYWORD = /\b(?:import|require)\b/u;
@@ -100,10 +100,10 @@ function addScript(collector: Collector, script: ElementNode): void {
 }
 
 function childContext(node: AstroNode, context: VisitContext): VisitContext {
-  if (node.type === "expression") return { inExpression: true, leavesScripts: false };
+  if (node.type === "expression") return { inExpression: true, isBelowUnprocessedElement: false };
   return {
     inExpression: false,
-    leavesScripts: context.leavesScripts || (node.type === "element" && SCRIPT_LEAVING_ELEMENTS.has(node.name)),
+    isBelowUnprocessedElement: context.isBelowUnprocessedElement || (node.type === "element" && UNPROCESSED_SCRIPT_ANCESTORS.has(node.name)),
   };
 }
 
@@ -121,7 +121,7 @@ function visit(collector: Collector, node: AstroNode, context: VisitContext): vo
   if (!isScript(node)) {
     const forChildren = childContext(node, context);
     childrenOf(node).forEach((child) => { visit(collector, child, forChildren); });
-  } else if (!context.leavesScripts) {
+  } else if (!context.isBelowUnprocessedElement) {
     addScript(collector, node);
   }
 }
@@ -129,6 +129,6 @@ function visit(collector: Collector, node: AstroNode, context: VisitContext): vo
 /** Finds the code outside the frontmatter that can load modules, in the order of the template. */
 export function collectAstroTemplateSources(root: RootNode, source: string): AstroTemplateSources {
   const collector: Collector = { code: [], scriptSources: [], source, sourceOffset: createByteOffsetReader(source) };
-  visit(collector, root, { inExpression: false, leavesScripts: false });
+  visit(collector, root, { inExpression: false, isBelowUnprocessedElement: false });
   return { code: collector.code, scriptSources: collector.scriptSources };
 }
