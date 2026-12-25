@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -20,11 +21,13 @@ const maxRepositoryInventoryFiles = 1_000_000
 type repositoryInventoryDocument struct {
 	ContractVersion string   `json:"contract_version"`
 	Paths           []string `json:"paths"`
+	ExcludedPaths   []string `json:"excluded_paths,omitempty"`
 }
 
 type repositoryInventory struct {
-	paths   []string
-	pathSet map[string]struct{}
+	paths         []string
+	pathSet       map[string]struct{}
+	excludedPaths []string
 }
 
 func (i *repositoryInventory) contains(relative string) bool {
@@ -37,6 +40,14 @@ func (i *repositoryInventory) contains(relative string) bool {
 	}
 	idx := sort.SearchStrings(i.paths, relative)
 	return idx < len(i.paths) && i.paths[idx] == relative
+}
+
+func (i *repositoryInventory) excluded(relative string) bool {
+	if i == nil {
+		return false
+	}
+	idx := sort.SearchStrings(i.excludedPaths, relative)
+	return idx < len(i.excludedPaths) && i.excludedPaths[idx] == relative
 }
 
 type repositoryFileEntry struct {
@@ -69,28 +80,116 @@ func readRepositoryInventory(file string) (*repositoryInventory, error) {
 	if document.ContractVersion != repositoryInventoryContractVersion {
 		return nil, fmt.Errorf("repository inventory contract version is unsupported")
 	}
-	if len(document.Paths) > maxRepositoryInventoryFiles {
+	if len(document.Paths)+len(document.ExcludedPaths) > maxRepositoryInventoryFiles {
 		return nil, fmt.Errorf("repository inventory exceeds its closed file-count limit")
 	}
 	seen := make(map[string]struct{}, len(document.Paths))
-	for _, relative := range document.Paths {
-		if !fs.ValidPath(relative) || relative == "." || path.Clean(relative) != relative ||
-			strings.Contains(relative, "\\") || strings.IndexFunc(relative, unicode.IsControl) >= 0 {
-			return nil, fmt.Errorf("repository inventory contains a non-canonical path")
+	// go:embed は生成ディレクトリも参照できるため、明示除外にはその配下も含まれる。
+	// Rust の一覧が走査しないバージョン管理の内部状態は、どちらの一覧にも含めない。
+	for index, paths := range [][]string{document.Paths, document.ExcludedPaths} {
+		skipped := shouldSkipInventoryDirectory
+		if index == 1 {
+			skipped = isVersionControlDirectory
 		}
-		for _, component := range strings.Split(relative, "/") {
-			if shouldSkipInventoryDirectory(component) {
-				return nil, fmt.Errorf("repository inventory contains a generated directory")
+		for _, relative := range paths {
+			if !fs.ValidPath(relative) || !filepath.IsLocal(relative) || relative == "." || path.Clean(relative) != relative ||
+				strings.Contains(relative, "\\") || strings.IndexFunc(relative, unicode.IsControl) >= 0 {
+				return nil, fmt.Errorf("repository inventory contains a non-canonical path")
+			}
+			for _, component := range strings.Split(relative, "/") {
+				if skipped(component) {
+					return nil, fmt.Errorf("repository inventory contains a generated directory")
+				}
+			}
+			if _, duplicate := seen[relative]; duplicate {
+				return nil, fmt.Errorf("repository inventory contains a duplicate path")
+			}
+			seen[relative] = struct{}{}
+		}
+	}
+	for _, relative := range document.ExcludedPaths {
+		delete(seen, relative)
+	}
+	sort.Strings(document.Paths)
+	sort.Strings(document.ExcludedPaths)
+	return &repositoryInventory{paths: document.Paths, pathSet: seen, excludedPaths: document.ExcludedPaths}, nil
+}
+
+// isVersionControlDirectory は Rust の GENERATED_DIRECTORIES に合わせる。Rust の一覧は
+// .bzr を走査するため、ここでは拒否しない。埋め込みでは isVersionControlName が拒否する。
+func isVersionControlDirectory(name string) bool {
+	switch name {
+	case ".git", ".hg", ".svn":
+		return true
+	default:
+		return false
+	}
+}
+
+// 大文字と小文字を区別しないファイルシステムでは .GIT も同じ場所を指す。
+func isVersionControlName(name string) bool {
+	for _, known := range []string{".bzr", ".git", ".hg", ".svn"} {
+		if strings.EqualFold(name, known) {
+			return true
+		}
+	}
+	return false
+}
+
+// embedTargetAllowed は、リンクを解決した先がルートの内側にあり、バージョン管理の
+// 内部状態ではないことを確かめる。
+func embedTargetAllowed(root, candidate string) bool {
+	evaluated, err := filepath.EvalSymlinks(candidate)
+	if err != nil || !isWithinRoot(root, evaluated) {
+		return false
+	}
+	return !slices.ContainsFunc(strings.Split(relativePath(root, evaluated), "/"), isVersionControlName)
+}
+
+// expandEmbedPattern は成分ごとに展開し、ディレクトリの名前を調べる前に境界を確かめる。
+// dir に含まれる glob の記号は展開しない。
+func expandEmbedPattern(root, dir, pattern string) ([]string, error) {
+	if _, err := path.Match(pattern, ""); err != nil {
+		return nil, err
+	}
+	matches := []string{dir}
+	if pattern == "." {
+		return matches, nil
+	}
+	for _, part := range strings.Split(pattern, "/") {
+		var next []string
+		for _, base := range matches {
+			if !embedTargetAllowed(root, base) {
+				continue
+			}
+			names := []string{part}
+			if strings.ContainsAny(part, "*?[") {
+				names = nil
+				// 開けないディレクトリは一致なしとして扱う。
+				entries, _ := os.ReadDir(base)
+				for _, entry := range entries {
+					matched, err := path.Match(part, entry.Name())
+					if err != nil {
+						return nil, err
+					}
+					if matched {
+						names = append(names, entry.Name())
+					}
+				}
+			}
+			for _, name := range names {
+				candidate := filepath.Join(base, name)
+				if isVersionControlName(name) {
+					continue
+				}
+				if _, err := os.Lstat(candidate); err == nil {
+					next = append(next, candidate)
+				}
 			}
 		}
-		if _, duplicate := seen[relative]; duplicate {
-			return nil, fmt.Errorf("repository inventory contains a duplicate path")
-		}
-		seen[relative] = struct{}{}
+		matches = next
 	}
-	paths := append([]string(nil), document.Paths...)
-	sort.Strings(paths)
-	return &repositoryInventory{paths: paths, pathSet: seen}, nil
+	return matches, nil
 }
 
 func shouldSkipInventoryDirectory(name string) bool {

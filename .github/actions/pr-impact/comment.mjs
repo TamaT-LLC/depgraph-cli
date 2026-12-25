@@ -3,7 +3,7 @@
 // comment that merely quotes the marker is never overwritten.
 
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isEntryPoint } from "./entrypoint.mjs";
 
 import { COMMENT_MARKER } from "./render.mjs";
 
@@ -116,7 +116,7 @@ async function main() {
   console.log(`depgraph pr-impact: ${result.action} comment ${result.id}`);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (isEntryPoint(import.meta.url)) {
   main().catch((error) => {
     console.error(`depgraph pr-impact comment: ${error.message}`);
     process.exit(1);

@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/build/constraint"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"io/fs"
 	"os"
@@ -561,13 +562,10 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 		if analysisUnit != nil && analysisUnit.Stage != AnalysisUnitStageSyntax && progress != nil {
 			progress("go_typed_load", "progress", 0)
 		}
-		switch {
-		case options.loaderMode == goLoaderModePackage:
-			goPackages = loadGoPackagesInventoryPackageScope(absRoot, modules, options.loaderTargets, options.bodyPaths, goPackagesWork, configuredTags, options.buildCacheDir, progress)
-		case analysisUnit != nil && analysisUnit.Stage != AnalysisUnitStageSyntax:
-			goPackages = loadGoPackagesInventoryForModulesProgress(absRoot, loadModules, modules, goPackagesWork, configuredTags, progress)
-		default:
-			goPackages = loadGoPackagesInventoryForModules(absRoot, loadModules, modules, goPackagesWork, configuredTags)
+		if options.loaderMode == goLoaderModePackage {
+			goPackages = loadGoPackagesInventoryPackageScopeWith(absRoot, modules, options.loaderTargets, options.bodyPaths, goPackagesWork, configuredTags, options.buildCacheDir, inventory, progress)
+		} else {
+			goPackages = loadGoPackagesInventoryForModules(absRoot, loadModules, modules, goPackagesWork, configuredTags, inventory, progress)
 		}
 		if analysisUnit != nil && analysisUnit.Stage != AnalysisUnitStageSyntax && progress != nil {
 			progress("go_typed_load", "completed", goPackages.PackageCount)
@@ -2452,19 +2450,50 @@ var (
 	goGenerateDirectiveBytes = []byte("//go:generate")
 )
 
+type goEmbedDirective struct {
+	text string
+	line int
+}
+
+// goEmbedDirectives は行頭の //go:embed コメントだけを返す。文字列とブロックコメントの
+// 中は指示ではない。構文エラーのあるファイルでも読めるよう、構文木ではなく字句を使う。
+func goEmbedDirectives(source []byte) []goEmbedDirective {
+	files := token.NewFileSet()
+	file := files.AddFile("", files.Base(), len(source))
+	var tokens scanner.Scanner
+	tokens.Init(file, source, nil, scanner.ScanComments)
+	var directives []goEmbedDirective
+	for {
+		position, kind, text := tokens.Scan()
+		if kind == token.EOF {
+			return directives
+		}
+		if kind != token.COMMENT || !strings.HasPrefix(text, "//go:embed") {
+			continue
+		}
+		if rest := strings.TrimPrefix(text, "//go:embed"); rest != "" && !strings.ContainsRune(" \t\r", rune(rest[0])) {
+			continue
+		}
+		offset := file.Offset(position)
+		start := bytes.LastIndexByte(source[:offset], '\n') + 1
+		if len(bytes.Trim(source[start:offset], " \t\r")) != 0 {
+			continue
+		}
+		directives = append(directives, goEmbedDirective{
+			text: strings.TrimSpace(text),
+			line: files.PositionFor(position, false).Line,
+		})
+	}
+}
+
 func (s *scannerState) extractEmbedDirectives(source *sourceFile) {
 	if !bytes.Contains(source.Source, goEmbedDirectiveBytes) {
 		return
 	}
-	lines := bytes.Split(source.Source, []byte("\n"))
-	for index, lineBytes := range lines {
-		line := strings.TrimSpace(string(lineBytes))
-		if !strings.HasPrefix(line, "//go:embed") {
-			continue
-		}
+	for _, directive := range goEmbedDirectives(source.Source) {
+		line, lineNo := directive.text, directive.line
 		args := strings.TrimSpace(strings.TrimPrefix(line, "//go:embed"))
 		patterns, err := splitDirectiveArguments(args)
-		lineNo := index + 1
 		evidence := sourceEvidence(source.RelPath, lineNo, 1, lineNo, len(line)+1, line)
 		if err != nil || len(patterns) == 0 {
 			reason := "go:embed directive has no valid patterns"
@@ -2529,14 +2558,13 @@ func (s *scannerState) resolveEmbedPattern(source *sourceFile, pattern string) (
 	if !isWithinRoot(s.root, absPattern) {
 		return nil, "go:embed pattern escapes the scan root"
 	}
-	matches, err := filepath.Glob(absPattern)
+	matches, err := expandEmbedPattern(s.root, source.Dir, filepath.ToSlash(clean))
 	if err != nil {
 		return nil, "invalid go:embed pattern " + strconv.Quote(original)
 	}
 	resultSet := map[string]bool{}
 	for _, match := range matches {
-		evaluated, evalErr := filepath.EvalSymlinks(match)
-		if evalErr != nil || !isWithinRoot(s.root, evaluated) {
+		if !embedTargetAllowed(s.root, match) {
 			continue
 		}
 		info, err := os.Lstat(match)
@@ -2551,6 +2579,12 @@ func (s *scannerState) resolveEmbedPattern(source *sourceFile, pattern string) (
 				if walkErr != nil {
 					return nil
 				}
+				if path != match && isVersionControlName(entry.Name()) {
+					if entry.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
 				if path != match && entry.IsDir() && !includeHidden && (strings.HasPrefix(entry.Name(), ".") || strings.HasPrefix(entry.Name(), "_")) {
 					return filepath.SkipDir
 				}
@@ -2560,8 +2594,7 @@ func (s *scannerState) resolveEmbedPattern(source *sourceFile, pattern string) (
 				if !includeHidden && (strings.HasPrefix(entry.Name(), ".") || strings.HasPrefix(entry.Name(), "_")) {
 					return nil
 				}
-				evaluatedPath, evalErr := filepath.EvalSymlinks(path)
-				if evalErr == nil && isWithinRoot(s.root, evaluatedPath) {
+				if embedTargetAllowed(s.root, path) {
 					resultSet[path] = true
 				}
 				return nil
@@ -2575,7 +2608,9 @@ func (s *scannerState) resolveEmbedPattern(source *sourceFile, pattern string) (
 	}
 	results := make([]string, 0, len(resultSet))
 	for match := range resultSet {
-		results = append(results, match)
+		if !s.inventory.excluded(relativePath(s.root, match)) {
+			results = append(results, match)
+		}
 	}
 	sort.Strings(results)
 	if len(results) == 0 {

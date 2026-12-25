@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -113,23 +114,15 @@ func loadGoPackagesInventory(root string, modules []Module, work WorkFile, tags 
 	return loadGoPackagesInventoryWith(root, modules, work, tags, packages.Load, goPackagesLoadTimeout)
 }
 
-func loadGoPackagesInventoryForModules(root string, modules, inventoryModules []Module, work WorkFile, tags []string) goPackagesInventory {
-	return loadGoPackagesInventoryWithModules(root, modules, inventoryModules, work, tags, packages.Load, goPackagesLoadTimeout)
-}
-
-func loadGoPackagesInventoryForModulesProgress(root string, modules, inventoryModules []Module, work WorkFile, tags []string, progress AnalysisProgressFunc) goPackagesInventory {
-	return loadGoPackagesInventoryWithModulesProgress(root, modules, inventoryModules, work, tags, packages.Load, goPackagesLoadTimeout, progress)
+func loadGoPackagesInventoryForModules(root string, modules, inventoryModules []Module, work WorkFile, tags []string, files *repositoryInventory, progress AnalysisProgressFunc) goPackagesInventory {
+	return loadGoPackagesInventoryWithModulesProgress(root, modules, inventoryModules, work, tags, packages.Load, goPackagesLoadTimeout, files, progress)
 }
 
 func loadGoPackagesInventoryWith(root string, modules []Module, work WorkFile, tags []string, loader goPackagesLoadFunc, timeout time.Duration) (inventory goPackagesInventory) {
-	return loadGoPackagesInventoryWithModules(root, modules, modules, work, tags, loader, timeout)
+	return loadGoPackagesInventoryWithModulesProgress(root, modules, modules, work, tags, loader, timeout, nil, nil)
 }
 
-func loadGoPackagesInventoryWithModules(root string, modules, inventoryModules []Module, work WorkFile, tags []string, loader goPackagesLoadFunc, timeout time.Duration) (inventory goPackagesInventory) {
-	return loadGoPackagesInventoryWithModulesProgress(root, modules, inventoryModules, work, tags, loader, timeout, nil)
-}
-
-func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryModules []Module, work WorkFile, tags []string, loader goPackagesLoadFunc, timeout time.Duration, progress AnalysisProgressFunc) (inventory goPackagesInventory) {
+func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryModules []Module, work WorkFile, tags []string, loader goPackagesLoadFunc, timeout time.Duration, files *repositoryInventory, progress AnalysisProgressFunc) (inventory goPackagesInventory) {
 	inventory = goPackagesInventory{Status: "fallback", Fallback: true}
 	dependencySnapshot := newGoDependencySnapshotBuilder(root, inventoryModules, work)
 	defer func() {
@@ -214,6 +207,11 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 		if reason := moduleSourceConfinementIssue(module, knownModuleDirs); reason != "" {
 			modulePreflights[moduleDir] = goModulePreflight{Code: "go_packages_source_confinement", Reason: reason}
 		}
+	}
+	loader, err = files.bindGoOverlay(root, commandEnvironment.NeutralRoot, loader)
+	if err != nil {
+		inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_environment", "warning", err.Error()))
+		return inventory
 	}
 	propagateUnsafeLocalReplacementsWithTargets(root, inventoryModules, modulePreflights, localReplacementTargets)
 	if !workSafe && sourceWorkPath != "" {
@@ -629,6 +627,27 @@ func collectGoTypedPackageCached(root string, module Module, pkg *packages.Packa
 		Types:             pkg.Types,
 		TypesInfo:         pkg.TypesInfo,
 		TypesSizes:        pkg.TypesSizes,
+	}, nil
+}
+
+// .gitignore された生成コードもコンパイルに必要になる。go list の -overlay で
+// 明示的な除外だけを削除し、ソースと go:embed のデータに同じ条件を適用する。
+func (i *repositoryInventory) bindGoOverlay(root, neutralRoot string, loader goPackagesLoadFunc) (goPackagesLoadFunc, error) {
+	if i == nil || len(i.excludedPaths) == 0 {
+		return loader, nil
+	}
+	replace := make(map[string]string, len(i.excludedPaths))
+	for _, relative := range i.excludedPaths {
+		replace[filepath.Join(root, filepath.FromSlash(relative))] = ""
+	}
+	path := filepath.Join(neutralRoot, "source-overlay.json")
+	data, err := json.Marshal(struct{ Replace map[string]string }{replace})
+	if err != nil || os.WriteFile(path, data, 0o600) != nil {
+		return nil, errors.New("go/packages was not invoked because the repository inventory overlay could not be written")
+	}
+	return func(config *packages.Config, patterns ...string) ([]*packages.Package, error) {
+		config.BuildFlags = append(config.BuildFlags, "-overlay="+path)
+		return loader(config, patterns...)
 	}, nil
 }
 

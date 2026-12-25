@@ -5595,6 +5595,7 @@ fn glob_matches(pattern: &str, value: &str) -> bool {
             visit(pattern, value, next_pattern, vi, memo)
                 || (double
                     && pattern.get(next_pattern) == Some(&'/')
+                    && (vi == 0 || value[vi - 1] == '/')
                     && visit(pattern, value, next_pattern + 1, vi, memo))
                 || (vi < value.len()
                     && (double || value[vi] != '/')
@@ -5732,13 +5733,14 @@ fn glob_nfa_bounded<T: Copy + Eq>(
         (&mut heap_curr[..], &mut heap_next[..])
     };
 
-    let apply_epsilon = |state: &mut [bool]| {
+    let apply_epsilon = |state: &mut [bool], component_start: bool| {
         for pi in 0..m {
             if state[pi] && pattern[pi] == star {
                 let double = pi + 1 < m && pattern[pi + 1] == star;
                 let next_pattern = pi + usize::from(double) + 1;
                 state[next_pattern] = true;
-                if double && next_pattern < m && pattern[next_pattern] == slash {
+                // **/ は空のディレクトリ列にも一致するが、名前の途中では / を省略できない。
+                if component_start && double && next_pattern < m && pattern[next_pattern] == slash {
                     state[next_pattern + 1] = true;
                 }
             }
@@ -5746,7 +5748,7 @@ fn glob_nfa_bounded<T: Copy + Eq>(
     };
 
     curr[0] = true;
-    apply_epsilon(curr);
+    apply_epsilon(curr, true);
 
     let per_char_work = m.div_ceil(64).max(1);
     for &ch in value {
@@ -5771,7 +5773,7 @@ fn glob_nfa_bounded<T: Copy + Eq>(
         if !any {
             return Ok(false);
         }
-        apply_epsilon(next);
+        apply_epsilon(next, ch == slash);
         curr.copy_from_slice(next);
     }
 
@@ -10417,6 +10419,31 @@ mod tests {
         assert!(!glob_matches("src/*/index.ts", "src/ui/deep/index.ts"));
         assert!(glob_matches("src/*/index.ts", "src/ui/index.ts"));
         assert!(condition_values_equal(&json!(1), &json!(1.0)));
+    }
+
+    #[test]
+    fn globstar_directory_requires_a_component_boundary() -> Result<()> {
+        let cases = [
+            ("**/lib.ts", "lib.ts", true),
+            ("**/lib.ts", "src/lib.ts", true),
+            ("**/lib.ts", "a/b/lib.ts", true),
+            ("**/lib.ts", "src/notlib.ts", false),
+            ("**/lib.ts", "notlib.ts", false),
+            ("**/lib.ts", "src/lib.ts.bak", false),
+            ("src/**/lib.ts", "src/notlib.ts", false),
+            ("**/**/本.ts", "src/見本.ts", false),
+            ("**/**/本.ts", "src/本.ts", true),
+        ];
+        let mut work = PolicyEvaluationWork::new(10_000);
+        for (pattern, path, expected) in cases {
+            let bounded = glob_matches_bounded(pattern, path, &mut work, &mut || false)?;
+            assert_eq!(
+                (bounded, glob_matches(pattern, path)),
+                (expected, expected),
+                "{pattern} {path}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

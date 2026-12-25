@@ -663,7 +663,7 @@ impl DepgraphService {
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let mut read_store = self.read_store_factory().open()?;
+        let mut read_store = self.open_snapshot_store(false)?;
         let cancellation_check = cancellation.clone();
         let current = read_store.store().interruptible_read(
             move || cancellation_check.is_cancelled(),
@@ -746,7 +746,7 @@ impl DepgraphService {
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let mut read_store = self.read_store_factory().open()?;
+        let mut read_store = self.open_resolved_snapshot_store(snapshot_id)?;
         if snapshot_id.is_attempt() {
             let cancellation_check = cancellation.clone();
             let snapshot = read_store.store().interruptible_read(
@@ -842,7 +842,7 @@ impl DepgraphService {
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let mut read_store = self.read_store_factory().open()?;
+        let mut read_store = self.open_resolved_snapshot_store(snapshot_id)?;
         let cancellation_check = cancellation.clone();
         let node = if snapshot_id.is_attempt() {
             read_store.store().interruptible_read(
@@ -888,7 +888,7 @@ impl DepgraphService {
     }
 
     pub fn list_completed_snapshots(&self) -> DepgraphServiceResult<Vec<NamedCompletedSnapshot>> {
-        let mut read_store = self.read_store_factory().open()?;
+        let mut read_store = self.open_snapshot_store(false)?;
         let names = read_store
             .store()
             .snapshot_names()
@@ -927,7 +927,7 @@ impl DepgraphService {
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let mut read_store = self.read_store_factory().open()?;
+        let mut read_store = self.open_snapshot_store(false)?;
         let cancellation_check = cancellation.clone();
         let names = read_store
             .store()
@@ -1094,7 +1094,7 @@ impl DepgraphService {
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let mut read_store = self.read_store_factory().open()?;
+        let mut read_store = self.open_resolved_snapshot_store(snapshot_id)?;
         let cancellation_check = cancellation.clone();
         let snapshot = read_store.store().interruptible_read(
             move || cancellation_check.is_cancelled(),

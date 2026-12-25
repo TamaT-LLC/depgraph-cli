@@ -459,8 +459,17 @@ impl DepgraphService {
         let mut file =
             open_daemon_status_file_with_platform_gap(self, &path, cancellation, cfg!(windows))?;
         let bytes = read_bounded(&mut file, self.config().limits().max_output_bytes())?;
-        let status =
+        let status: DaemonStatus =
             serde_json::from_slice(&bytes).map_err(|_| DepgraphServiceError::InvalidInput)?;
+        self.validate_daemon_root()?;
+        if !depgraph_store::Store::matches_recorded_root(
+            self.config().canonical_root(),
+            &status.root,
+        )
+        .map_err(DepgraphServiceError::store_operation)?
+        {
+            return Err(DepgraphServiceError::NotFound);
+        }
         check_cancellation(cancellation)?;
         Ok(status)
     }
@@ -732,6 +741,15 @@ impl DepgraphService {
         let response = std::thread::scope(|scope| {
             let worker = scope.spawn(|| -> DepgraphServiceResult<DoctorResponse> {
                 let mut read_store = self.read_store_factory().open()?;
+                if request.use_service_root {
+                    self.bind_snapshot_root(read_store.store())?;
+                } else {
+                    self.bind_selected_store(read_store.store())?;
+                }
+                read_store
+                    .store()
+                    .restrict_doctor_cache_reads()
+                    .map_err(DepgraphServiceError::store_operation)?;
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

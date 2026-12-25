@@ -81,7 +81,7 @@ outputs:
     description: Exit code of `depgraph scan`.
     value: ${{ steps.scan.outputs.exit-code }}
   impacted-count:
-    description: Number of distinct impacted graph nodes.
+    description: Number of distinct impacted graph nodes. Empty when the graph could not be queried.
     value: ${{ steps.collect.outputs.impacted-count }}
 
 runs:
@@ -184,6 +184,7 @@ runs:
         DEPGRAPH_STORE: ${{ steps.paths.outputs.store }}
         REPORT_PATH: ${{ steps.paths.outputs.report-path }}
         SCAN_OUTPUT_PATH: ${{ steps.paths.outputs.scan-path }}
+        SCAN_STDERR_PATH: ${{ steps.paths.outputs.scan-stderr-path }}
         SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit-code }}
         BASE_REF: ${{ inputs.base-ref }}
         PROFILES: ${{ inputs.profiles }}

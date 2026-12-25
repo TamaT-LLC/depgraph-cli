@@ -26,6 +26,12 @@ PYTHONDONTWRITEBYTECODE=1 python3 -IB workers/python/depgraph_python_worker.py \
 
 スキャンが終了コード 0 でも、一部の解析を省略した場合があります。末尾の `scan_completed.coverage` で `files_skipped`、`unresolved`、`reasons` を確認してください。リンクの拒否など、ファイルとして受け入れる前の除外は `diagnostic` に記録します。
 
+## `file` ノードの `content_hash`
+
+`file` ノードの `content_hash` は、ファイルの生のバイト列から計算した `sha256:<小文字の16進数64桁>` です。Go、Rust、Web のワーカーと同じ形式で、`depgraph deleted-impact` は Python ファイルの移動と削除をこの値で見分けます。
+
+構文エラーや UTF-8 でないファイルにも付きます。サイズの上限を超えて読み切れなかったファイル（`file_limit`、`byte_limit`）には付きません。ノードの ID には含まれないため、内容を編集しても ID は変わりません。
+
 ## 検証
 
 ```sh

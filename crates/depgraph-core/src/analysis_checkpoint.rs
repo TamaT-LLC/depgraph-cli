@@ -344,6 +344,16 @@ impl UnitCheckpointStore {
         Ok(Some(RawCheckpointEvents::Values(checkpoint.events)))
     }
 
+    /// 検証で一致しなかった読み出し元を破棄する。並行する整理で既に消えた場合も成功。
+    pub(crate) fn invalidate(&self, key: &UnitCheckpointKey) -> Result<()> {
+        let path = self.directory.join(format!("{}.json", key.digest()?));
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("failed to invalidate a stale analysis checkpoint"),
+        }
+    }
+
     /// Stage a supervisor-validated stream directly from compact [`WorkerEvents`]
     /// without materializing `Vec<Value>` or double-serializing for `payload_digest`.
     pub(crate) fn stage_encoded(

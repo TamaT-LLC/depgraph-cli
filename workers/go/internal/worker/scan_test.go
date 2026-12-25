@@ -218,6 +218,118 @@ func TestScanWorkspaceFixture(t *testing.T) {
 	}
 }
 
+func TestInventoryRejectsUnsafeOrOverlappingExclusions(t *testing.T) {
+	for _, excluded := range []string{"../escape.go", "/absolute.go", "app/file.go", "app/.git/config", ".hg/store", "app/.svn/entries"} {
+		t.Run(excluded, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "inventory.json")
+			data, err := json.Marshal(repositoryInventoryDocument{
+				ContractVersion: repositoryInventoryContractVersion,
+				Paths:           []string{"app/file.go"},
+				ExcludedPaths:   []string{excluded},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, file, string(data))
+			if _, err := readRepositoryInventory(file); err == nil {
+				t.Fatalf("invalid excluded path accepted: %q", excluded)
+			}
+		})
+	}
+}
+
+// Rust の一覧は .bzr を走査するため、除外に一致したファイルが届く。受理しても
+// go:embed からは参照できない。
+func TestInventoryAcceptsExcludedBazaarFiles(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport \"embed\"\n//go:embed data/*.txt\nvar Data embed.FS\n")
+	writeTestFile(t, filepath.Join(root, "metadata.go"), "package app\n//go:embed .bzr/format\nvar Format string\n")
+	writeTestFile(t, filepath.Join(root, "data", "keep.txt"), "keep")
+	for _, name := range []string{".bzr/README", ".bzr/format", "app/.bzr/README"} {
+		writeTestFile(t, filepath.Join(root, filepath.FromSlash(name)), "metadata")
+	}
+	file := filepath.Join(t.TempDir(), "inventory.json")
+	writeTestFile(t, file, `{"contract_version":"depgraph-repository-file-inventory-v1","paths":[".bzr/format","data/keep.txt","go.mod","main.go","metadata.go"],"excluded_paths":[".bzr/README","app/.bzr/README"]}`)
+	inventory, err := readRepositoryInventory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".bzr/README", "app/.bzr/README"} {
+		if !inventory.excluded(name) || inventory.contains(name) {
+			t.Fatalf("exclusion was not applied: %q", name)
+		}
+	}
+	result, err := scan(root, inventory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSiteStatus(t, result.Sites, "embed", "data/*.txt", "resolved")
+	assertSiteStatus(t, result.Sites, "embed", ".bzr/format", "unresolved")
+}
+
+func TestInventoryWithoutExplicitExcludesLoadsGeneratedGoSources(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/generated\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, ".gitignore"), "*.pb.go\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nfunc Run() { Generated() }\n")
+	writeTestFile(t, filepath.Join(root, "api.pb.go"), "package app\nfunc Generated() {}\n")
+	result, err := scan(root, &repositoryInventory{paths: []string{"go.mod", "main.go"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	properties := result.Profile.Properties
+	if properties["go_packages_status"] != "loaded" || properties["go_packages_typed_files"] != "2" {
+		t.Fatalf("generated code missing from typed load: %+v diagnostics=%+v", properties, result.Diagnostics)
+	}
+}
+
+func TestExplicitExcludesPreserveGeneratedGoSources(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "app", "main.go"), "package app\nimport _ \"embed\"\n//go:embed data/*.txt\nvar data string\nfunc Kept() { Generated() }\n")
+	writeTestFile(t, filepath.Join(root, "app", "api.pb.go"), "package app\nfunc Generated() {}\n")
+	writeTestFile(t, filepath.Join(root, "app", "hide.go"), "package app\nfunc Hidden() {}\nfunc Generated() {}\n")
+	writeTestFile(t, filepath.Join(root, "app", "data", "keep.txt"), "keep")
+	writeTestFile(t, filepath.Join(root, "app", "data", "hide.txt"), "hidden")
+	paths := []string{"app/main.go"}
+	file := filepath.Join(t.TempDir(), "inventory.json")
+	writeTestFile(t, file, `{"contract_version":"depgraph-repository-file-inventory-v1","paths":["app/main.go","app/data/keep.txt","go.mod"],"excluded_paths":["app/hide.go","app/data/hide.txt"]}`)
+	inventory, err := readRepositoryInventory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := AnalysisUnitRequest{
+		ContractVersion: AnalysisUnitContractVersion, UnitID: "analysis-unit:visible",
+		Adapter: AdapterName, UnitRoot: ".", SourcePaths: paths, ContextPaths: paths,
+		Stage: AnalysisUnitStageTyped, ChunkID: "chunk-visible", ChunkCount: 1,
+		ContextFingerprint: "context-sha256:visible",
+		Split:              splitTestPackageBinding("package", "whole", paths, []string{"app"}, nil),
+	}
+	for _, mode := range []string{"module", "package"} {
+		t.Run(mode, func(t *testing.T) {
+			var unit *AnalysisUnitRequest
+			var options scanOptions
+			if mode == "package" {
+				unit = &request
+				options = request.scanOptions("")
+			}
+			result, err := scanWithOptions(root, inventory, unit, nil, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			properties := result.Profile.Properties
+			if properties["go_packages_status"] != "loaded" || properties["go_packages_active_files"] != "2" || properties["go_packages_typed_files"] != "2" || properties["go_packages_embed_files"] != "1" {
+				t.Fatalf("unexpected Go loader inputs: %+v diagnostics=%+v", properties, result.Diagnostics)
+			}
+			data, err := json.Marshal(result)
+			if err != nil || bytes.Contains(data, []byte("Hidden")) || bytes.Contains(data, []byte("hide.go")) || bytes.Contains(data, []byte("hide.txt")) {
+				t.Fatalf("excluded source entered the graph: %v %s", err, data)
+			}
+		})
+	}
+}
+
 func TestScanWithInventoryExcludesIgnoredNestedWorkspace(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, ".branches", "feature"), 0o755); err != nil {
@@ -955,6 +1067,142 @@ func TestScanDoesNotTraverseGoWorkPathOutsideRoot(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("missing path confinement diagnostic")
+	}
+}
+
+func TestEmbedCannotReintroduceExcludedGoSources(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport _ \"embed\"\n//go:embed data/*.go\nvar data string\n")
+	writeTestFile(t, filepath.Join(root, "data", "hide.go"), "package data\nfunc Hidden() {}\n")
+	result, err := scan(root, &repositoryInventory{paths: []string{"main.go"}, excludedPaths: []string{"data/hide.go"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSiteStatus(t, result.Sites, "embed", "data/*.go", "unresolved")
+}
+
+func TestExplicitExcludesReachEmbedDataInGeneratedDirectories(t *testing.T) {
+	// ルートのパスに glob の記号があっても、展開するのは指示のパターンだけにする。
+	root := filepath.Join(t.TempDir(), "repo[1]")
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport \"embed\"\n//go:embed target/*.txt\nvar Data embed.FS\n")
+	writeTestFile(t, filepath.Join(root, "target", "keep.txt"), "keep")
+	writeTestFile(t, filepath.Join(root, "target", "hide.txt"), "hidden")
+	file := filepath.Join(t.TempDir(), "inventory.json")
+	writeTestFile(t, file, `{"contract_version":"depgraph-repository-file-inventory-v1","paths":["go.mod","main.go"],"excluded_paths":["target/hide.txt"]}`)
+	inventory, err := readRepositoryInventory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := scan(root, inventory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSiteStatus(t, result.Sites, "embed", "target/*.txt", "resolved")
+	properties := result.Profile.Properties
+	if properties["go_packages_status"] != "loaded" || properties["go_packages_embed_files"] != "1" {
+		t.Fatalf("unexpected Go loader inputs: %+v diagnostics=%+v", properties, result.Diagnostics)
+	}
+	data, err := json.Marshal(result)
+	if err != nil || !bytes.Contains(data, []byte("target/keep.txt")) || bytes.Contains(data, []byte("hide.txt")) {
+		t.Fatalf("excluded embed data entered the graph: %v %s", err, data)
+	}
+}
+
+func TestEmbedSkipsVersionControlDirectories(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport \"embed\"\n//go:embed all:data\n//go:embed * .git/config\nvar Data embed.FS\n")
+	writeTestFile(t, filepath.Join(root, ".git", "config"), "root metadata")
+	writeTestFile(t, filepath.Join(root, "data", ".keep"), "keep")
+	writeTestFile(t, filepath.Join(root, "data", "nested", ".git", "config"), "nested metadata")
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSiteStatus(t, result.Sites, "embed", "all:data", "resolved")
+	assertSiteStatus(t, result.Sites, "embed", ".git/config", "unresolved")
+	assertSiteStatus(t, result.Sites, "embed", "*", "candidates")
+	for _, node := range result.Nodes {
+		if strings.Contains(node.Locator, ".git/") {
+			t.Fatalf("embed exposed version control data: %+v", node)
+		}
+	}
+}
+
+// Rust の go_embed.rs と同じ表。キャッシュキーとグラフの対象を一致させる。
+func TestEmbedDirectiveTokensMatchCacheKeyRules(t *testing.T) {
+	for source, expected := range map[string]int{
+		"//go:embed a":                                     1,
+		"\t//go:embed a\r\n":                               1,
+		"x := `\n//go:embed no\n`\n//go:embed a":           1,
+		"/*\n//go:embed no\n*/\n//go:embed a":              1,
+		"x := \"`\"\n//go:embed a\ny := \"`\"":             1,
+		"x := \"\\\"/*\"\n//go:embed a":                    1,
+		"x := '`'\n//go:embed a":                           1,
+		"x := '\\''; y := '\\\\'; z := '\"'\n//go:embed a": 1,
+		"// `\n//go:embed a":                               1,
+		"// /*\n//go:embed a":                              1,
+		"x := \"open\n//go:embed a":                        1,
+		"x := `open\n//go:embed no":                        0,
+		"/* open\n//go:embed no":                           0,
+		"x := 1 //go:embed no":                             0,
+		"/*\n*/ //go:embed no":                             0,
+		"`\n` //go:embed no":                               0,
+		"//go:embedded no":                                 0,
+		"//go:embed":                                       1,
+	} {
+		if directives := goEmbedDirectives([]byte(source)); len(directives) != expected {
+			t.Errorf("%q: got %+v, want %d directives", source, directives, expected)
+		}
+	}
+}
+
+func TestEmbedSymlinkCannotReachVersionControl(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport \"embed\"\n//go:embed metadata/config metadata/* nested/*.txt real/*.txt .GIT/config\nvar Data embed.FS\n")
+	writeTestFile(t, filepath.Join(root, ".git", "config"), "root metadata")
+	writeTestFile(t, filepath.Join(root, ".git", "info", "secret.txt"), "root metadata")
+	writeTestFile(t, filepath.Join(root, "assets", "keep.txt"), "keep")
+	for link, target := range map[string]string{"metadata": ".git", "nested": filepath.Join(".git", "info"), "real": "assets"} {
+		if err := os.Symlink(filepath.Join(root, target), filepath.Join(root, link)); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+	}
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pattern := range []string{"metadata/config", "metadata/*", "nested/*.txt", ".GIT/config"} {
+		assertSiteStatus(t, result.Sites, "embed", pattern, "unresolved")
+	}
+	// ルート内の通常のディレクトリへのリンクは、これまでどおり展開する。
+	assertSiteStatus(t, result.Sites, "embed", "real/*.txt", "resolved")
+}
+
+func TestEmbedDirectivesFollowGoTokens(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport _ \"embed\"\nvar text = `\n//go:embed raw.txt\n`\n/*\n//go:embed block.txt\n*/\nvar quote = '\"' //go:embed trailing.txt\n//go:embedded other.txt\n//line renamed.go:100\n\t//go:embed real.txt\nvar data string\n")
+	for _, name := range []string{"raw.txt", "block.txt", "trailing.txt", "other.txt", "real.txt"} {
+		writeTestFile(t, filepath.Join(root, name), name)
+	}
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var embeds []Site
+	for _, site := range result.Sites {
+		if site.Kind == "embed" {
+			embeds = append(embeds, site)
+		}
+	}
+	if len(embeds) != 1 || embeds[0].Specifier != "real.txt" || embeds[0].ResolutionStatus != "resolved" {
+		t.Fatalf("unexpected embed sites: %+v", embeds)
+	}
+	if len(embeds[0].Evidence) == 0 || embeds[0].Evidence[0].StartLine != 12 {
+		t.Fatalf("embed evidence does not use the physical line: %+v", embeds[0].Evidence)
 	}
 }
 

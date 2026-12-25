@@ -1004,7 +1004,12 @@ impl DepgraphService {
         std::sync::Arc<GraphSnapshot>,
     )> {
         check_cancelled(cancellation)?;
-        let mut read_store = self.read_store_factory().open()?;
+        if matches!(from, SnapshotLocator::Attempt(_)) || matches!(to, SnapshotLocator::Attempt(_))
+        {
+            return Err(DepgraphServiceError::InvalidInput);
+        }
+        // 両端を同じ root、同じ読み取りトランザクションで解決する。
+        let mut read_store = self.open_snapshot_store(false)?;
         let from = from.clone();
         let to = to.clone();
         let cancellation_check = cancellation.clone();

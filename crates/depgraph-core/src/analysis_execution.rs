@@ -587,6 +587,12 @@ where
         .await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    // 並列テストのプロセス環境を変更せず、実スキャンで検証経路を通す。
+    pub(crate) static TEST_VERIFY_CHECKPOINTS: bool;
+}
+
 /// Same as [`execute_analysis_units`], with typed reference fingerprints from
 /// units that completed in an earlier executor of this scan (re-split
 /// replacements that no longer include those typed work items).
@@ -603,6 +609,11 @@ where
     V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool,
 {
     let clock = MonotonicAnalysisClock;
+    let verify_checkpoints = std::env::var("DEPGRAPH_VERIFY_CHECKPOINTS").as_deref() == Ok("1");
+    #[cfg(test)]
+    let verify_checkpoints = TEST_VERIFY_CHECKPOINTS
+        .try_with(|&v| v)
+        .unwrap_or(verify_checkpoints);
     execute_analysis_units_with_clock(
         store,
         context,
@@ -610,9 +621,18 @@ where
         &clock,
         consume,
         validate_inputs,
-        retained_typed,
+        ExecutionOptions {
+            retained_typed,
+            verify_checkpoints,
+        },
     )
     .await
+}
+
+#[derive(Default)]
+struct ExecutionOptions<'a> {
+    retained_typed: &'a [TypedReferenceFingerprint],
+    verify_checkpoints: bool,
 }
 
 async fn execute_analysis_units_with_clock<F, V>(
@@ -622,7 +642,7 @@ async fn execute_analysis_units_with_clock<F, V>(
     clock: &dyn AnalysisClock,
     mut consume: F,
     validate_inputs: V,
-    retained_typed: &[TypedReferenceFingerprint],
+    options: ExecutionOptions<'_>,
 ) -> Result<AnalysisExecutionProgress>
 where
     F: FnMut(&mut Store, &str, WorkerOutput) -> Result<bool>,
@@ -702,7 +722,8 @@ where
         stop_reason: None,
     };
     publish_progress(&progress);
-    let mut inventory_bytes: Option<Arc<Vec<u8>>> = None;
+    let mut shared_inventory: Option<Arc<Vec<u8>>> = None;
+    let mut go_inventory: Option<Arc<Vec<u8>>> = None;
     let mut pending = work.into_iter().enumerate().collect::<VecDeque<_>>();
     let mut running = JoinSet::new();
     let mut running_units = BTreeMap::new();
@@ -714,8 +735,7 @@ where
     let mut key_records = BTreeMap::<usize, UnitKeyRecord>::new();
     // With DEPGRAPH_VERIFY_CHECKPOINTS=1 a checkpoint hit still runs: the
     // fresh output is used and compared with the replayed one.
-    let verify_checkpoints = std::env::var("DEPGRAPH_VERIFY_CHECKPOINTS").as_deref() == Ok("1");
-    let mut replayed_digests = BTreeMap::<usize, Option<String>>::new();
+    let mut replayed_digests = BTreeMap::new();
     loop {
         while let Some((unit_id, output, reused, staged)) = ready.remove(&next_ingest) {
             read_witness.record_answers(next_ingest, reused, &output);
@@ -820,7 +840,7 @@ where
                 &mut item,
                 &reference_bindings,
                 &progress,
-                retained_typed,
+                options.retained_typed,
             );
             if let (Some(checkpoints), Some(key)) = (&checkpoints, &item.checkpoint_key)
                 && !answers_lockfile_queries
@@ -844,9 +864,10 @@ where
                         .then_some((output, reusability, diagnosis))
                 });
                 if let Some((output, ..)) = &cached
-                    && verify_checkpoints
+                    && options.verify_checkpoints
                 {
-                    replayed_digests.insert(index, verification_digest(&output.events));
+                    replayed_digests
+                        .insert(index, (key.clone(), verification_digest(&output.events)));
                 } else if let Some((output, reusability, mut diagnosis)) = cached {
                     diagnosis.checkpoint = checkpoint_disposition(true, &reusability);
                     progress.units[index].diagnosis = Some(diagnosis);
@@ -862,13 +883,21 @@ where
             started.insert(index, clock.now());
             publish_unit_progress(&progress, index);
             tracing::info!(unit_id = item.unit_id, "analysis unit started");
-            let inventory_bytes = match inventory_bytes.as_ref() {
+            let (inventory, go_excludes) =
+                if item.spec.adapter == AdapterKind::Go && !config.scan.exclude.is_empty() {
+                    (&mut go_inventory, config.scan.exclude.as_slice())
+                } else {
+                    (&mut shared_inventory, &[][..])
+                };
+            let inventory_bytes = match inventory.as_ref() {
                 Some(bytes) => Arc::clone(bytes),
                 None => {
-                    let bytes = Arc::new(
-                        crate::repository_inventory::serialize_repository_inventory(root)?,
-                    );
-                    inventory_bytes = Some(Arc::clone(&bytes));
+                    let bytes =
+                        Arc::new(crate::repository_inventory::serialize_repository_inventory(
+                            root,
+                            go_excludes,
+                        )?);
+                    *inventory = Some(Arc::clone(&bytes));
                     bytes
                 }
             };
@@ -1047,7 +1076,9 @@ where
             Err(disposition) => (None, disposition),
         };
         diagnosis.checkpoint = disposition;
-        if let Some(replayed) = replayed_digests.remove(&index) {
+        if let (Some(checkpoints), Some((replayed_key, replayed))) =
+            (&checkpoints, replayed_digests.remove(&index))
+        {
             let equal = output.error.is_none()
                 && replayed.is_some()
                 && verification_digest(&output.events) == replayed;
@@ -1056,6 +1087,9 @@ where
                     unit_id = item.unit_id,
                     "checkpoint differs from a fresh run"
                 );
+                // 再実行が不完全な場合や Web の読み取り内容で保存先が変わる場合、
+                // 通常の commit では古い結果を置換できない。新結果の公開は Store 受理後に限る。
+                checkpoints.invalidate(&replayed_key)?;
             }
             diagnosis.checkpoint = if equal {
                 "verified-equal"
@@ -1760,7 +1794,7 @@ for (const event of [
             &clock,
             |_, _, output| Ok(output.error.is_none()),
             |_, _| true,
-            &[],
+            ExecutionOptions::default(),
         )
         .await?;
 
@@ -1800,7 +1834,7 @@ for (const event of [
             &explicit_clock,
             |_, _, output| Ok(output.error.is_none()),
             |_, _| true,
-            &[],
+            ExecutionOptions::default(),
         )
         .await?;
         assert!(explicit_clock.elapsed() > LEGACY_AGGREGATE_DEADLINE);
@@ -1982,12 +2016,7 @@ for (const event of [
         Ok(())
     }
 
-    #[tokio::test]
-    async fn typed_results_are_durable_before_ssa_and_survive_failed_semantics() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path().join("project");
-        std::fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+    fn typed_fixture(temp: &tempfile::TempDir) -> Result<impl Fn(&str) -> AnalysisWorkItem> {
         let worker = temp.path().join("worker.mjs");
         let typed_saved = temp.path().join("typed-saved");
         let retry = temp.path().join("retry");
@@ -2005,7 +2034,7 @@ if (request.stage === 'semantic') {
 }
 const common = { protocol_version:'1.0',scan_id:arg('--scan-id'),adapter:'go',adapter_version:'0.1.0' };
 const coverage = { profiles:1,files_discovered:0,files_analyzed:0,files_skipped:0,dependency_sites:0,resolved:0,candidates:0,external:0,unresolved:0,unsupported_syntax:0,project_code_executed:false,completeness:['syntax-complete'],reasons:[] };
-const properties = { analysis_unit_contract:request.contract_version,analysis_unit_id:request.unit_id,analysis_unit_root:request.unit_root,analysis_stage:request.stage,analysis_chunk_id:request.chunk_id,analysis_chunk_index:'0',analysis_chunk_count:'1',analysis_context_fingerprint:'context',go_typed_stage_complete:request.stage === 'typed' ? 'true' : 'false' };
+const properties = { analysis_unit_contract:request.contract_version,analysis_unit_id:request.unit_id,analysis_unit_root:request.unit_root,analysis_stage:request.stage,analysis_chunk_id:request.chunk_id,analysis_chunk_index:'0',analysis_chunk_count:'1',analysis_context_fingerprint:'context',go_typed_stage_complete:request.stage === 'typed' && !fs.existsSync(INCOMPLETE) ? 'true' : 'false' };
 const profile = { id:'go:'+request.stage,language:'go',features:[],environment:{},properties };
 const events = [
  {event:'scan_started',seq:1,root:arg('--root'),project_code_executed:false,safe_mode:true},
@@ -2016,6 +2045,10 @@ const events = [
 for (const event of events) console.log(JSON.stringify({...common,...event}));
 "#;
         let script = script
+            .replace(
+                "INCOMPLETE",
+                &serde_json::to_string(&temp.path().join("incomplete"))?,
+            )
             .replace("EXECUTIONS", &serde_json::to_string(&executions)?)
             .replace("TYPED_SAVED", &serde_json::to_string(&typed_saved)?)
             .replace("RETRY", &serde_json::to_string(&retry)?);
@@ -2031,18 +2064,101 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
             release_attested: false,
             attested_rust_sysroot: None,
         };
-        let work = || {
-            ["syntax", "typed", "semantic"].into_iter().map(|stage| {
+        Ok(move |stage: &str| {
             let id = format!("unit:{stage}");
             AnalysisWorkItem {
                 read_witness: None,
                 key_parts: BTreeMap::new(),
                 unit_id: id.clone(),
-                request: Some(json!({"contract_version":"depgraph-analysis-unit-v2","unit_id":"unit","unit_root":".","stage":stage,"source_paths":[],"context_paths":[],"auxiliary_paths":[],"chunk_id":stage,"chunk_index":0,"chunk_count":1,"context_fingerprint":"context"})),
+                request: Some(json!({
+                    "contract_version":"depgraph-analysis-unit-v2","unit_id":"unit","unit_root":".",
+                    "stage":stage,"source_paths":[],"context_paths":[],"auxiliary_paths":[],
+                    "chunk_id":stage,"chunk_index":0,"chunk_count":1,"context_fingerprint":"context"
+                })),
                 spec: spec.clone(),
-                checkpoint_key: Some(UnitCheckpointKey { unit_id:id,input_digest:"input".into(),execution_digest:"worker".into(),root_digest:"root".into(),reference_digest:None,lockfile_digest:None,declaration_digest:None }),
+                checkpoint_key: Some(UnitCheckpointKey {
+                    unit_id: id,
+                    input_digest: "input".into(),
+                    execution_digest: "worker".into(),
+                    root_digest: "root".into(),
+                    reference_digest: None,
+                    lockfile_digest: None,
+                    declaration_digest: None,
+                }),
             }
-        }).collect()
+        })
+    }
+
+    #[tokio::test]
+    async fn verified_difference_invalidates_a_no_longer_complete_typed_result() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let work = typed_fixture(&temp)?;
+        let mut store = Store::open(temp.path().join("store.sqlite"))?;
+        let mut observed = Vec::new();
+        for (verify_checkpoints, expected) in [
+            (false, "stored-complete"),
+            (true, "verified-differs"),
+            (false, "not-stored:stage-incomplete"),
+        ] {
+            if verify_checkpoints {
+                std::fs::write(temp.path().join("incomplete"), "1")?;
+            }
+            let progress = execute_analysis_units_with_clock(
+                &mut store,
+                &AnalysisExecutionContext {
+                    root: &root,
+                    scan_id: "verify-typed",
+                    config: &Config::default(),
+                    cache_mode: ScanCacheMode::Enabled,
+                    cancellation: &CancellationToken::new(),
+                    tool_fingerprints: &ToolFingerprintMemo::default(),
+                },
+                vec![work("typed")],
+                &MonotonicAnalysisClock,
+                |_, _, output| {
+                    let profile = output
+                        .events
+                        .named("profile_declared")
+                        .next()
+                        .context("profile")?;
+                    observed
+                        .push(profile["profile"]["properties"]["go_typed_stage_complete"].clone());
+                    Ok(output.error.is_none())
+                },
+                |_, _| true,
+                ExecutionOptions {
+                    verify_checkpoints,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let unit = &progress.units[0];
+            assert_eq!(unit.status, "completed");
+            assert_eq!(unit.diagnosis.as_ref().unwrap().checkpoint, expected);
+            assert!(!unit.reused);
+        }
+        assert_eq!(observed, ["true", "false", "false"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn typed_results_are_durable_before_ssa_and_survive_failed_semantics() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let typed_saved = temp.path().join("typed-saved");
+        let retry = temp.path().join("retry");
+        let executions = temp.path().join("executions");
+        let item = typed_fixture(&temp)?;
+        let work = || {
+            ["syntax", "typed", "semantic"]
+                .into_iter()
+                .map(&item)
+                .collect()
         };
         let consume = |_: &mut Store, id: &str, output: WorkerOutput| {
             if id == "unit:typed" && output.error.is_none() {

@@ -5,8 +5,9 @@ use depgraph_store::NodeRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CancellationToken, ChangedSetImpactResult, DeletedImpactResult, DepgraphServiceError,
-    DepgraphServiceResult, GraphSnapshot, ImpactResult, RepositoryRelativePath, query::PathStep,
+    CancellationToken, ChangedNodeMapping, ChangedSetImpactResult, DeletedImpactResult,
+    DepgraphServiceError, DepgraphServiceResult, GraphSnapshot, ImpactResult,
+    RepositoryRelativePath, deleted_impact::deleted_path, query::PathStep,
     service_graph::check_impact_cancellation,
 };
 
@@ -137,6 +138,11 @@ pub fn test_match_reason(
     } else if ["target_kind", "variant"]
         .iter()
         .any(|key| matches!(property(node, key), Some("test" | "xtest")))
+        || (property(node, "language") == Some("go")
+            && matches!(
+                property(node, "variant"),
+                Some("internal_test" | "external_test")
+            ))
     {
         Some(TestMatchReason::TestTarget)
     } else if path.is_some_and(test_path) {
@@ -307,6 +313,31 @@ fn collect_candidates<'a>(
     Ok(candidates)
 }
 
+// Git の差分は基準→HEAD と HEAD→作業ツリーの二段階。後者で削除された
+// 追加先や、逆に作業ツリーに復活したパスも最終状態に合わせる。
+fn removed_test_paths<'a>(
+    mappings: &'a [ChangedNodeMapping],
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<BTreeSet<&'a str>> {
+    let mut removed = BTreeSet::new();
+    for worktree in [false, true] {
+        let mut present = BTreeSet::new();
+        for mapping in mappings {
+            check_impact_cancellation(cancellation)?;
+            let change = &mapping.change;
+            if change.sources.iter().any(|source| source == "worktree") != worktree {
+                continue;
+            }
+            removed.extend(deleted_path(change));
+            if !matches!(change.status.as_str(), "D" | "deleted") {
+                present.extend(change.new_path.as_deref());
+            }
+        }
+        removed.retain(|path| !present.contains(path));
+    }
+    Ok(removed)
+}
+
 /// 同じノードへの複数経路は最短を残し、到達元はすべて保持する。
 pub fn select_affected_tests(
     snapshot: &GraphSnapshot,
@@ -320,18 +351,35 @@ pub fn select_affected_tests(
         TestImpact::ChangedSet(result) => (result.complete, result.mappings.as_slice()),
         TestImpact::Deleted(_) => (true, &[][..]),
     };
-    let mut test_sources = BTreeSet::new();
-    for edge in &snapshot.edges {
-        check_impact_cancellation(cancellation)?;
-        if edge.environment == "test" && candidates.contains_key(edge.source.as_str()) {
-            test_sources.insert(edge.source.as_str());
-        }
-    }
+    let removed = removed_test_paths(mappings, cancellation)?;
+    let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
     for node in &snapshot.nodes {
         check_impact_cancellation(cancellation)?;
         if matches!(node.kind.as_str(), "package" | "package_instance") {
             packages.insert(node.id.as_str(), node);
+        }
+        if !removed.is_empty()
+            && node.kind == "file"
+            && let Some(path) = path_of(node)
+            && path.ends_with("_test.go")
+        {
+            go_test_files.insert(node.id.as_str(), !removed.contains(path));
+        }
+    }
+    let mut test_sources = BTreeSet::new();
+    let mut go_unit_has_tests = BTreeMap::new();
+    for edge in &snapshot.edges {
+        check_impact_cancellation(cancellation)?;
+        if edge.environment == "test" && candidates.contains_key(edge.source.as_str()) {
+            test_sources.insert(edge.source.as_str());
+        }
+        // Go のテスト用 build_unit は自身にパスを持たず、通常のソースも含む。
+        // 収録済みのテストがすべて消えた場合だけ、この単位の実行候補を外す。
+        if edge.kind == "contains"
+            && let Some(&present) = go_test_files.get(edge.target.as_str())
+        {
+            *go_unit_has_tests.entry(edge.source.as_str()).or_default() |= present;
         }
     }
     let mut tests = BTreeMap::new();
@@ -344,6 +392,11 @@ pub fn select_affected_tests(
             continue;
         };
         let path = path_of(node).filter(|p| RepositoryRelativePath::parse(p).is_ok());
+        if path.is_some_and(|path| removed.contains(path))
+            || (node.kind == "build_unit" && go_unit_has_tests.get(id) == Some(&false))
+        {
+            continue;
+        }
         let package = property(node, "package_id").and_then(|id| packages.get(id));
         let package_name = property(node, "package_name")
             .or_else(|| property(node, "package"))
@@ -385,6 +438,7 @@ pub fn select_affected_tests(
             continue;
         };
         if matches!(mapping.change.status.as_str(), "deleted" | "D")
+            || removed.contains(path)
             || files.contains(path)
             || !test_path(path)
             || RepositoryRelativePath::parse(path).is_err()
@@ -466,6 +520,107 @@ mod tests {
         assert!(!matches("contests/api.rs"));
         assert!(!matches("test_helpers.rs"));
         assert!(!matches("my.test.dir/production.ts"));
+    }
+
+    #[test]
+    fn go_test_variants_reached_through_production_files_select_the_package() -> anyhow::Result<()>
+    {
+        let _guard = lock_impact_counters();
+        let mut graph = fixture();
+        graph.nodes.clear();
+        graph.edges.clear();
+        graph.nodes.push(node("lib", "file", Some("pkg/lib.go")));
+        for variant in ["normal", "internal_test", "external_test"] {
+            graph.nodes.push(NodeRecord {
+                properties: json!({"language":"go","package_path":"example.org/pkg","variant":variant}),
+                ..node(variant, "build_unit", None)
+            });
+            let mut contains = edge(variant, variant, "lib", "go");
+            contains.kind = "contains".into();
+            graph.edges.push(contains);
+        }
+        let result = impact(
+            &graph,
+            "file:pkg/lib.go",
+            None,
+            ImpactFilters::new(None, vec![], vec![], 10, 10)?,
+        )?;
+        assert_eq!(
+            result
+                .impacts
+                .iter()
+                .filter(|item| item.node.kind == "build_unit")
+                .count(),
+            3
+        );
+        let selection = select_affected_tests(
+            &graph,
+            TestImpact::Selector(&result),
+            &CancellationToken::new(),
+        )?;
+        assert_eq!(
+            selection
+                .tests
+                .iter()
+                .map(|test| (test.node_id.as_str(), test.match_reason))
+                .collect::<Vec<_>>(),
+            [
+                ("external_test", TestMatchReason::TestTarget),
+                ("internal_test", TestMatchReason::TestTarget)
+            ]
+        );
+        assert_eq!(
+            selection.run_hints,
+            [TestRunHint::Go {
+                package_path: "example.org/pkg".into()
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn go_unit_is_removed_only_when_its_last_test_is_gone() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = fixture();
+        graph.nodes = vec![NodeRecord {
+            properties: json!({"language":"go","variant":"internal_test","package_path":"example.org/pkg"}),
+            ..node("unit", "build_unit", None)
+        }];
+        graph.edges.clear();
+        for path in ["a_test.go", "b_test.go"] {
+            graph.nodes.push(NodeRecord {
+                properties: json!({"language":"go","path":path,"test":true}),
+                ..node(path, "file", None)
+            });
+            let mut contains = edge(path, "unit", path, "go");
+            contains.kind = "contains".into();
+            graph.edges.push(contains);
+        }
+        let select = |paths: &[&str]| -> anyhow::Result<_> {
+            let mut changes = crate::impact::paths_changed_set(paths, || false)?;
+            for change in &mut changes.changes {
+                change.status = "deleted".into();
+                change.old_path = change.new_path.take();
+            }
+            let result = crate::impact::impact_changed_set(
+                &graph,
+                &changes,
+                ImpactFilters::new(None, vec![], vec![], 10, 10)?,
+            )?;
+            Ok(select_affected_tests(
+                &graph,
+                TestImpact::ChangedSet(&result),
+                &CancellationToken::new(),
+            )?)
+        };
+        let one = select(&["a_test.go"])?;
+        assert_eq!(one.tests.len(), 1);
+        assert_eq!(one.tests[0].node_id, "unit");
+        let none = select(&["a_test.go", "b_test.go"])?;
+        assert!(none.tests.is_empty());
+        assert!(none.file_paths.is_empty());
+        assert!(none.run_hints.is_empty());
+        Ok(())
     }
 
     #[test]

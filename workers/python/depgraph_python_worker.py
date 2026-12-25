@@ -42,6 +42,11 @@ PROFILE = {"language": "python", "properties": {"module_resolution": "static-saf
 PROFILE_ID = stable_id("profile", PROFILE)
 
 
+def content_hash(raw):
+    # 他のワーカーと同じく、復号や改行の正規化をする前のバイト列から計算する。
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
 def span(node):
     # AST の列は UTF-8 バイト数。終端は範囲に含めない。
     return dict(start_line=node.lineno, start_column=node.col_offset + 1,
@@ -327,9 +332,10 @@ class Graph:
             source = path.name.endswith(SOURCE)
             test = source and ("tests" in path.parts[:-1] or path.stem.startswith("test_")
                                or path.stem.endswith("_test"))
+            digest = files[path][2]
             key = self.stream.node("file", f"file://{path}", str(path), path=str(path),
                                    package_id=owner, package_locator=f"package://python/{directory}",
-                                   test=test)
+                                   test=test, **({"content_hash": digest} if digest else {}))
             self.files[path] = key
             self.stream.relation(owner, key, "contains", path, file_span(""))
             if source:
@@ -421,7 +427,7 @@ def scan(stream, files):
     graph = Graph(stream)
     manifests = {}
     errors = {}
-    for path, (text, error) in sorted(files.items()):
+    for path, (text, error, _) in sorted(files.items()):
         if error:
             errors[path] = error
         elif not path.name.endswith(SOURCE):
@@ -442,7 +448,7 @@ def scan(stream, files):
         graph.index(files, manifests)
     # 参照元が初期化ファイルより先に並んでも、採用済みの属性だけで解決する。
     sources = {}
-    for path, (text, _) in sorted(files.items()):
+    for path, (text, _, _) in sorted(files.items()):
         if path in errors or path in manifests:
             continue
         tree = parse_source(text)
@@ -455,7 +461,7 @@ def scan(stream, files):
             errors[path] = "fact_limit"
         else:
             sources[path] = facts
-    for path, (text, _) in sorted(files.items()):
+    for path, (text, _, _) in sorted(files.items()):
         before = stream.counts["dependency_sites"]
         error = errors.get(path)
         if path in manifests:
@@ -530,17 +536,19 @@ def inventory(stream, root_fd, tree=None):
             if info.st_mode & type_mask != regular:
                 raise OSError
             if info.st_size > MAX_FILE:
-                return "", "file_limit"
+                return "", "file_limit", None
             if info.st_size > bytes_left:
-                return "", "byte_limit"
+                return "", "byte_limit", None
             raw = f.read(min(MAX_FILE, bytes_left) + 1)
         if len(raw) > min(MAX_FILE, bytes_left):
-            return "", "file_limit"
+            return "", "file_limit", None
         bytes_left -= len(raw)
+        digest = content_hash(raw)
         try:
-            return raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n"), None
+            text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            return text, None, digest
         except UnicodeDecodeError:
-            return "", "invalid_utf8"
+            return "", "invalid_utf8", digest
 
     def walk(fd, directory, branch):
         nonlocal entries_left
