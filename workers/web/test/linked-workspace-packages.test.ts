@@ -166,12 +166,25 @@ test("a nearer alias of another package hides the link", async (context) => {
 
 test("a link left from an earlier declaration does not stand for another source", async (context) => {
   for (const lock of [npmLock({}), bunLock("")]) {
-    for (const range of ["npm:@other/lib@^1.0.0", "npm:other@^1.0.0", "github:other/lib", "https://example.test/lib.tgz"]) {
-      const selection = await selectLib(context, { lock, app: { dependencies: { "@fx/lib": range } } });
-      assert.equal(selection.externalInstances.length, 1, `${range}\n${lock[1]}`);
-      assert.notEqual(selection.precision, "exact", `${range}\n${lock[1]}`);
+    for (const range of ["npm:@other/lib@^1.0.0", "npm:other@^1.0.0", "github:other/lib", "gist:11081aaa281", "https://example.test/lib.tgz"]) {
+      for (const app of [
+        { dependencies: { "@fx/lib": range } },
+        // npm installs the development range, not the peer range.
+        { peerDependencies: { "@fx/lib": "^1.0.0" }, devDependencies: { "@fx/lib": range } },
+      ]) {
+        const selection = await selectLib(context, { lock, app });
+        assert.equal(selection.externalInstances.length, 1, `${JSON.stringify(app)}\n${lock[1]}`);
+        assert.notEqual(selection.precision, "exact", `${JSON.stringify(app)}\n${lock[1]}`);
+      }
     }
   }
+});
+
+test("a Yarn range that another package declares does not settle a peer", async (context) => {
+  const selection = await selectLib(context, { lock: yarnLock(YARN_RANGES), app: { peerDependencies: { "@fx/lib": "^1.0.0" } } });
+  assert.deepEqual(selection.workspacePackages, ["packages/lib"]);
+  assert.equal(selection.externalInstances.length, 1);
+  assert.equal(selection.reason, "workspace_and_external_package_candidates");
 });
 
 test("Yarn resolutions of the package keep both candidates", async (context) => {
@@ -197,6 +210,17 @@ test("a stale link does not select a package that the declared range rejects", a
     const selection = await selectLib(context, { lock, app: { dependencies: { "@fx/lib": "^2.0.0" } } });
     assert.deepEqual(selection.workspacePackages, [], lock[1]);
     assert.equal(selection.externalInstances.length, 1, lock[1]);
+  }
+});
+
+test("a stale link does not select a package that a partial range rejects", async (context) => {
+  for (const lock of [npmLock({}), bunLock("")]) {
+    for (const range of ["^2", "~2.1"]) {
+      const selection = await selectLib(context, { lock, app: { dependencies: { "@fx/lib": range } } });
+      assert.equal(selection.externalInstances.length, 1, `${range}\n${lock[1]}`);
+      assert.notEqual(selection.precision, "exact", `${range}\n${lock[1]}`);
+    }
+    assert.deepEqual(await selectLib(context, { lock, app: { dependencies: { "@fx/lib": "^1" } } }), LINKED, lock[1]);
   }
 });
 
