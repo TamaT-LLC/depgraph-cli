@@ -368,20 +368,13 @@ function claimRoutes(entries: readonly RouteEntry[], ownerOf: (entry: RouteEntry
 
 type RawDefinition = TypeScriptRawDefinitionDelta["definitions"][number];
 
-function isClassDefinition(definition: RawDefinition | undefined): boolean {
-  return definition?.graphKind === "type" && definition.semanticKind === "class";
+function isClassDefinition(definition: RawDefinition): boolean {
+  return definition.graphKind === "type" && definition.semanticKind === "class";
 }
 
-/** Leaves out class members and classes local to a function, which no module can export. */
-function exportableDefinitions(definitions: ReadonlyMap<string, RawDefinition>): RawDefinition[] {
-  const ownerOf = ({ owner }: RawDefinition): RawDefinition | undefined => (
-    owner.kind === "definition" ? definitions.get(owner.key) : undefined
-  );
-  return [...definitions.values()].filter((definition) => (
-    definition.graphKind === "symbol"
-      ? !isClassDefinition(ownerOf(definition))
-      : isClassDefinition(definition) && definition.owner.kind === "file"
-  ));
+/** A module exports only what it declares itself, not class members or what a function declares. */
+function isExportableDefinition(definition: RawDefinition): boolean {
+  return definition.owner.kind === "file" && (definition.graphKind === "symbol" || isClassDefinition(definition));
 }
 
 function exportProofKey(relativePath: string, exportPath: readonly string[]): string {
@@ -470,7 +463,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const edges = new Map<string, GraphEdge>();
   const diagnostics: Array<Omit<Diagnostic, "id">> = [];
   const definitions = new Map(input.definitions.definitions.map((definition) => [definition.key, definition]));
-  const exportable = exportableDefinitions(definitions);
+  const exportable = input.definitions.definitions.filter(isExportableDefinition);
   const exportableKeys = new Set(exportable.map((definition) => definition.key));
   const definitionsByPath = new Map<string, RawDefinition[]>();
   for (const definition of exportable) {

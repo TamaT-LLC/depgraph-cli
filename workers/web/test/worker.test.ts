@@ -4015,9 +4015,9 @@ test("Next resolves a class component to the class instead of its methods", asyn
   const root = await writeRepository("depgraph-next-class-component-", {
     "package.json": JSON.stringify({ name: "next-class", dependencies: { next: "16.5.3", react: "19.3.1" } }),
     "components/shell.jsx": "export default function Shell() { return null; }\n",
-    "pages/local.jsx": "export default function Local() { class NotFound extends Error { describe() {} } return new NotFound() && null; }\n",
+    "pages/local.jsx": "export default function Local() { class NotFound extends Error { describe() {} } function helper() {} const onClick = () => {}; return new NotFound() && null; }\n",
     "pages/_document.jsx": 'import Document from "next/document";\nexport default class MyDocument extends Document { static async getInitialProps() { return {}; } render() { return null; } }\n',
-    "pages/_app.jsx": 'import { Component } from "react";\nimport Shell from "../components/shell";\nclass MyApp extends Component { componentDidMount() {} render() { return <Shell />; } }\nexport default MyApp;\n',
+    "pages/_app.jsx": 'import { Component } from "react";\nimport Shell from "../components/shell";\nclass MyApp extends Component { componentDidMount() {} render() { const renderShell = () => <Shell />; return renderShell(); } }\nexport default MyApp;\n',
   });
   context.after(async () => rm(root, { recursive: true, force: true }));
 
