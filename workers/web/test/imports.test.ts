@@ -1157,6 +1157,25 @@ test("only a specifier that can name an npm package, or that the repository list
   }
 });
 
+test("an asset behind a path alias has the same outcome as one behind a relative path", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-alias-asset-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "tsconfig.json", "src/logo.svg", "src/main.ts"].map((relative) => path.join(root, relative));
+  await mkdir(path.join(root, "src"));
+  await writeFile(files[0]!, JSON.stringify({ name: "assets" }));
+  await writeFile(files[1]!, JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }));
+  await writeFile(files[2]!, "<svg/>");
+  await writeFile(files[3]!, "export {};\n");
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  for (const specifier of ["@/logo.svg", "./logo.svg"]) {
+    const outcomes = await Promise.all([false, true].map((useTypesCondition) => (
+      resolver.resolve(rawDependency(specifier, { useTypesCondition }), files[3]!, workspace.packages[0]!)
+    )));
+    assert.deepEqual(outcomes.map(({ status, reason }) => [status, reason]), [["resolved", null], ["unresolved", "asset_type_declaration_unavailable"]], specifier);
+  }
+});
+
 test("a workspace directory whose name cannot be published gets no published candidate", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-unpublishable-name-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
@@ -1173,8 +1192,9 @@ test("a workspace directory whose name cannot be published gets no published can
   }
   const workspace = await discoverWorkspace(root, files);
   const resolver = await ModuleResolver.create(workspace, files);
-  const { targets } = await resolver.resolve(rawDependency("_components"), files[3]!, workspace.packages.find(({ name }) => name === "root")!);
+  const { status, precision, reason, targets } = await resolver.resolve(rawDependency("_components"), files[3]!, workspace.packages.find(({ name }) => name === "root")!);
   assert.deepEqual(targets.map((target) => target.kind === "file" ? target.absolutePath : target.kind), [files[2]]);
+  assert.deepEqual([status, precision, reason], ["resolved", "heuristic", "package_declaration_not_found"]);
 });
 
 test("a query on a package subpath leads to the file only outside TypeScript", async (context) => {

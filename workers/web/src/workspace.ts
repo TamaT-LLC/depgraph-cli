@@ -64,9 +64,6 @@ export const LOCKFILE_IMPORTER_REASONS: ReadonlySet<string | null> = new Set([
   "package_instance_from_lockfile_override",
 ]);
 
-/** The version of an external package that is only assumed from its name, because nothing declares or locks it. */
-export const UNKNOWN_VERSION = "unknown";
-
 /** The importer does not declare the package, the lockfile does not list it, and no workspace package has its name. */
 export const UNLISTED_PACKAGE_REASON = "package_not_declared_or_locked";
 
@@ -258,6 +255,17 @@ function explicitLocalPackages(
   return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
 }
 
+/**
+ * Whether a package on npm can have the name, including old names with
+ * capitals. `@/x`, `~/x` and `$lib/x` have the shape of a path alias. A few old
+ * packages break the rule, so what a manifest, a lockfile or an installation
+ * shows wins.
+ */
+export function canNamePackage(name: string): boolean {
+  return name !== "node_modules"
+    && /^(?:@[A-Za-z0-9._-]+\/(?!\.)[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)$/u.test(name);
+}
+
 export function selectPackageInstallCandidates(
   workspace: Workspace,
   owner: PackageRecord,
@@ -298,12 +306,13 @@ export function selectPackageInstallCandidates(
   const lockedMatches = declared === null
     ? locked
     : locked.filter((instance) => semverSatisfies(instance.version, declared) !== false);
-  const externalInstances = lockedMatches.length > 0
-    ? lockedMatches
-    : [{
-      version: declared ?? UNKNOWN_VERSION,
-      locator: `${owner.manager}:${name}@${declared ?? UNKNOWN_VERSION}`,
-    }];
+  // Beside a workspace package, a name that npm rejects names no published one.
+  const isWorkspaceOnly = declared === null && localMatches.length > 0 && !canNamePackage(name);
+  const assumed = isWorkspaceOnly ? [] : [{
+    version: declared ?? "unknown",
+    locator: `${owner.manager}:${name}@${declared ?? "unknown"}`,
+  }];
+  const externalInstances = lockedMatches.length > 0 ? lockedMatches : assumed;
   const candidateCount = localMatches.length + externalInstances.length;
   const mixed = localMatches.length > 0 && externalInstances.length > 0;
   const uncertain = declared === null || (declared !== null && [
@@ -319,7 +328,7 @@ export function selectPackageInstallCandidates(
       ? "workspace_and_external_package_candidates"
       : localMatches.length > 1 ? "multiple_workspace_package_instances"
       : externalInstances.length > 1 ? "multiple_locked_package_instances"
-      : declared === null ? lockedMatches.length === 0 ? UNLISTED_PACKAGE_REASON : "package_declaration_not_found"
+      : declared === null ? externalInstances.length > 0 && lockedMatches.length === 0 ? UNLISTED_PACKAGE_REASON : "package_declaration_not_found"
       : lockedMatches.length === 0 && externalInstances.length > 0 ? "version_from_manifest_range"
       : uncertain && localMatches.length > 0 ? "workspace_package_resolution_not_proven"
       : candidateCount === 0 ? "package_target_not_found"

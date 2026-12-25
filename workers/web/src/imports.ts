@@ -19,8 +19,8 @@ import {
 } from "./types";
 import {
   LOCKFILE_IMPORTER_REASONS,
-  UNKNOWN_VERSION,
   UNLISTED_PACKAGE_REASON,
+  canNamePackage,
   selectPackageInstallCandidates,
   declaredLocalPath,
   hasPackageName,
@@ -77,6 +77,8 @@ export interface UnlocatedTargets {
 }
 
 const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: false };
+/** TypeScript does not load an image or a style sheet, although the file is there. */
+const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
 export interface Resolution {
@@ -1084,17 +1086,6 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
 
 /** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
 export const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
-
-/**
- * Whether a package on npm can have the name, including old names with
- * capitals. `@/x`, `~/x` and `$lib/x` have the shape of a path alias. A few old
- * packages break the rule, so what a manifest, a lockfile or an installation
- * shows wins.
- */
-function canNamePackage(name: string): boolean {
-  return name !== "node_modules"
-    && /^(?:@[A-Za-z0-9._-]+\/(?!\.)[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)$/u.test(name);
-}
 
 /** Every distinct reason, with one for a path alias that leads to no file. */
 function unresolvedReasons(missedAlias: AliasLookup | null, reasons: ReadonlyArray<string | null | undefined>): string {
@@ -2129,11 +2120,6 @@ function buildResolveCacheKey(
   const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
   const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
   return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}`;
-}
-
-/** The published packages beside a workspace package, without one that is only assumed from the name. */
-function withoutAssumed({ workspacePackages, externalInstances }: PackageInstallSelection): LockInstance[] {
-  return externalInstances.filter(({ version }) => workspacePackages.length === 0 || version !== UNKNOWN_VERSION);
 }
 
 export class ModuleResolver {
@@ -3349,7 +3335,7 @@ export class ModuleResolver {
         useTypesCondition,
       );
       if (files.length === 0 && this.#isInventoryAsset(base)) {
-        return { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
+        return UNTYPED_ASSET;
       }
       if (files.length === 0) return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
       return {
@@ -3377,6 +3363,7 @@ export class ModuleResolver {
       const isLocated = leadsToFileOrBuiltin(fallback)
         || (fallback.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
       if (isLocated) return fallback;
+      if (aliases.missedBases.some((base) => this.#isInventoryAsset(base))) return UNTYPED_ASSET;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]) };
     }
@@ -3432,14 +3419,12 @@ export class ModuleResolver {
           : scopedPackages.get(packageName) ?? []).map((record) => record.id))
         : new Set(),
     );
-    const isImpossibleName = !canNamePackage(packageName) && !hasScheme(specifier);
-    const externalInstances = isImpossibleName ? withoutAssumed(selection) : selection.externalInstances;
     const isInstalledOnly = selection.reason === UNLISTED_PACKAGE_REASON
       && await this.#isInstalled(owner, specifier, bareLookupDirectory);
     // An installation shows that the package exists, although nothing lists it.
     const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
     const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
-    if (isUnlisted && isImpossibleName) {
+    if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
       return {
         status: "unresolved",
         precision: "heuristic",
@@ -3468,13 +3453,13 @@ export class ModuleResolver {
         selection.declaredLocal,
       ));
     }
-    if (externalInstances.length > 0) {
+    if (selection.externalInstances.length > 0) {
       resolutions.push(await this.#resolveExternalPackage(
         externalSpecifier,
         packageName,
         owner,
         bareLookupDirectory,
-        externalInstances,
+        selection.externalInstances,
         useTypesCondition,
         moduleKind,
       ));
