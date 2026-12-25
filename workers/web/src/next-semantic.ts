@@ -2,6 +2,7 @@ import { sourceSpan } from "./source-positions";
 import {
   SyntaxKind,
   isArrowFunction,
+  isAsExpression,
   isBlock,
   isCallExpression,
   isExpressionStatement,
@@ -16,9 +17,11 @@ import {
   isParenthesizedExpression,
   isPropertyAccessExpression,
   isReturnStatement,
+  isSatisfiesExpression,
   isStringLiteral,
   isVariableStatement,
   type CallExpression,
+  type Expression,
   type JsxTagNameExpression,
   type Node,
   type SourceFile,
@@ -30,6 +33,7 @@ import {
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
   frameworkNodeSpan,
+  hasModifier,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
@@ -373,9 +377,11 @@ function directDynamicImport(loader: Node): CallExpression | null {
   return isCallExpression(body) && body.expression.kind === SyntaxKind.ImportKeyword ? body : null;
 }
 
-function hasModifier(node: Node, kind: SyntaxKind): boolean {
-  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
-  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
+/** The exported expression without parentheses, `as` and `satisfies`. */
+function unwrapExpression(expression: Expression): Expression {
+  return isParenthesizedExpression(expression) || isAsExpression(expression) || isSatisfiesExpression(expression)
+    ? unwrapExpression(expression.expression)
+    : expression;
 }
 
 function syntaxExportDefinitionKeys(
@@ -394,8 +400,9 @@ function syntaxExportDefinitionKeys(
           if (definition.startOffset >= start && definition.endOffset <= end) keys.add(definition.key);
         }
       } else if (isExportAssignment(statement) && !statement.isExportEquals) {
-        if (isIdentifier(statement.expression)) {
-          const exportedName = statement.expression.text;
+        const exported = unwrapExpression(statement.expression);
+        if (isIdentifier(exported)) {
+          const exportedName = exported.text;
           for (const definition of localDefinitions.filter((definition) => definition.displayName === exportedName)) {
             keys.add(definition.key);
           }
@@ -416,6 +423,12 @@ function syntaxExportDefinitionKeys(
     }
   }
   return [...keys].sort(compareUtf8);
+}
+
+/** The component's span, unless the entry file re-exports it from another file. */
+function entryComponentSpan(component: GraphNode, entry: RouteEntry): Span {
+  const isDeclaredInEntry = component.properties.source_path === entry.relativeFile;
+  return (isDeclaredInEntry ? frameworkNodeSpan(component) : null) ?? defaultEntrySpan(entry);
 }
 
 export function collectNextSemanticDelta(input: NextSemanticInput): NextSemanticResult {
@@ -562,7 +575,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     if (!file) throw new Error(`Next semantic route has no inventory file ${entry.relativeFile}`);
     if (uniqueComponents.length === 1 || (exportsHttpMethods && uniqueComponents.length > 0)) {
       for (const component of uniqueComponents) {
-        const componentSpan = frameworkNodeSpan(component) ?? defaultEntrySpan(entry);
+        const componentSpan = entryComponentSpan(component, entry);
         const componentCondition = nextCondition(
           component.properties.environment as string,
           entryMetadata,

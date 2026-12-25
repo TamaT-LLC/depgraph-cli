@@ -75,7 +75,8 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 
 ## Next.js の `pages/api` のハンドラーを既定エクスポートで見つける
 
-- `pages/api` のルートは、既定エクスポートの関数をハンドラーとして結びます（#756）。これまでは App Router の `route.ts` と同じく `GET` や `POST` の名前を探していたため、既定エクスポートだけを書いたファイルには `web.next_component_export_unresolved` の診断が出て、そのファイルを `unused-file` に数えていました。HTTP メソッドの条件は付けません。`pages/api` で `GET` などの名前付きエクスポートだけを書いたファイルには、この診断が出ます。
+- `pages/api` のルートは、既定エクスポートの関数をハンドラーとして結びます（#756）。これまでは App Router の `route.ts` と同じく `GET` や `POST` の名前を探していたため、既定エクスポートだけを書いたファイルには `web.next_component_export_unresolved` の診断が出て、そのファイルを `unused-file` に数えていました。HTTP メソッドの条件は付けません。`pages/api` で `GET` などの名前付きエクスポートだけを書いたファイルと、名前のないアロー関数や `withAuth(handler)` のような呼び出しの結果を既定エクスポートにしたファイルには、この診断が出ます。
+- Next.js のルートの既定エクスポートは、`export { handler as default }` や `export default handler satisfies NextApiHandler` の形でも見つけます。ほかのファイルから再エクスポートしたものは、根拠の位置として再エクスポートしたファイルの先頭を示します。
 
 ## チェックポイントの再利用
 

@@ -1,3 +1,4 @@
+import type { Node, SyntaxKind } from "typescript/unstable/ast";
 import { canonicalJson, stableId } from "./ids";
 import { appendGroupedItem, mergeConsistentRecord, objectValue, stringValue } from "./semantic-validation-utils";
 import {
@@ -183,6 +184,11 @@ function isJsonObject(value: JsonValue | undefined): value is Record<string, Jso
 
 function isPositiveInteger(value: JsonValue | undefined): boolean {
   return Number.isSafeInteger(value) && Number(value) >= 1;
+}
+
+export function hasModifier(node: Node, kind: SyntaxKind): boolean {
+  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
+  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
 }
 
 export function frameworkNodeSpan(source: GraphNode): FrameworkSpan | null {

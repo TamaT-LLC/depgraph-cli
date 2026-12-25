@@ -3519,6 +3519,10 @@ test("Next Pages Router API routes resolve their default export handler", async 
     "package.json": JSON.stringify({ name: "next-api", dependencies: { next: "16.5.3" } }),
     "pages/api/hello.js": "export default function handler(req, res) { res.status(200).json({ ok: true }); }\n",
     "pages/api/named.js": "export function GET() {}\nexport default function named(req, res) { res.end(); }\n",
+    "pages/api/renamed.js": "function renamed(req, res) { res.end(); }\nexport { renamed as default };\n",
+    "pages/api/typed.ts": "function typed() {}\nexport default (typed as Function) satisfies Function;\n",
+    "pages/api/shared.js": "export { default } from \"../../server/shared\";\n",
+    "server/shared.js": "\n\n\nexport default function shared(req, res) { res.end(); }\n",
     "app/api/ok/route.js": "export async function GET() { return Response.json({ ok: true }); }\nexport default function ignored() {}\n",
   };
   for (const [file, source] of Object.entries(files)) {
@@ -3535,10 +3539,19 @@ test("Next Pages Router API routes resolve their default export handler", async 
     "renders next:app:route:/api/ok -> GET",
     "renders next:pages:api-route:/api/hello -> handler",
     "renders next:pages:api-route:/api/named -> named",
+    "renders next:pages:api-route:/api/renamed -> renamed",
+    "renders next:pages:api-route:/api/shared -> shared",
+    "renders next:pages:api-route:/api/typed -> typed",
     "route_entry GET -> next:app:route:/api/ok",
     "route_entry handler -> next:pages:api-route:/api/hello",
     "route_entry named -> next:pages:api-route:/api/named",
+    "route_entry renamed -> next:pages:api-route:/api/renamed",
+    "route_entry shared -> next:pages:api-route:/api/shared",
+    "route_entry typed -> next:pages:api-route:/api/typed",
   ]);
+  // The evidence of a re-exported handler stays inside the file that it names.
+  const reexported = edges.filter((edge) => edge.evidence[0].path === "pages/api/shared.js");
+  assert.deepEqual(reexported.map((edge) => edge.evidence[0].span?.start_line ?? edge.evidence[0].start_line), [1, 1]);
   assert.ok(!events.some((event) => event.diagnostic?.code === "web.next_component_export_unresolved"));
   // A Pages Router handler branches on the method at run time, so no edge claims one.
   const methodRenders = edges.filter((edge) => edge.kind === "renders" && JSON.stringify(edge.condition).includes('"next.method"'));
