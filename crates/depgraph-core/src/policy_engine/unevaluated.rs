@@ -31,10 +31,17 @@ use crate::policy::{
 /// Site evidence property written by `withUnlocatedPackages` in the Web worker.
 const UNLOCATED_PACKAGES_PROPERTY: &str = "unlocated_packages";
 
+/// Text that the entries may copy from the snapshot. Many rules can select one
+/// reference, and each entry repeats its paths.
+const MAX_UNEVALUATED_REFERENCE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Deserialize)]
 struct UnlocatedPackage {
     package_id: String,
     missing_paths: Vec<String>,
+    /// The worker recorded only the leading paths.
+    #[serde(default)]
+    missing_paths_incomplete: bool,
 }
 
 struct UnlocatedReference<'a> {
@@ -42,6 +49,7 @@ struct UnlocatedReference<'a> {
     source: &'a NodeRecord,
     evidence: &'a EvidenceRecord,
     packages: Vec<(&'a NodeRecord, Vec<String>)>,
+    missing_paths_incomplete: bool,
     /// Rule conditions can test the phase and environment, which only edges have.
     edges: Vec<AdmittedEdge<'a>>,
 }
@@ -60,6 +68,9 @@ impl<'a> UnlocatedReference<'a> {
             site,
             source: node(&site.source)?,
             evidence,
+            missing_paths_incomplete: packages
+                .iter()
+                .any(|package| package.missing_paths_incomplete),
             packages: packages
                 .into_iter()
                 .map(|package| Some((node(&package.package_id)?, package.missing_paths)))
@@ -85,6 +96,16 @@ impl UnevaluatedCandidate<'_> {
             &self.reference.site.id,
             &self.package.id,
         )
+    }
+
+    fn text_bytes(&self) -> usize {
+        let UnlocatedReference { site, source, .. } = self.reference;
+        let texts = [&site.specifier, &site.reason].into_iter().flatten();
+        texts
+            .chain([&source.locator, &self.package.locator])
+            .chain(self.missing_paths)
+            .map(String::len)
+            .sum()
     }
 
     fn to_unevaluated_reference(&self) -> Result<PolicyUnevaluatedReference> {
@@ -180,7 +201,13 @@ pub(super) fn list_unevaluated_references_bounded(
     candidates.sort_unstable_by(compare_candidates);
     candidates.dedup_by(|left, right| compare_candidates(left, right).is_eq());
     let mut unevaluated = Vec::with_capacity(candidates.len());
+    let mut remaining_bytes = MAX_UNEVALUATED_REFERENCE_TEXT_BYTES;
     for candidate in &candidates {
+        let Some(remaining) = remaining_bytes.checked_sub(candidate.text_bytes()) else {
+            incomplete = true;
+            break;
+        };
+        remaining_bytes = remaining;
         let reference = candidate.to_unevaluated_reference();
         match reference.and_then(|reference| reference.validate().map(|()| reference)) {
             Ok(reference) => unevaluated.push(reference),
@@ -205,7 +232,7 @@ fn compare_candidates(
 }
 
 /// Joins the evidence that names unlocated packages with its site and edges, and
-/// tells whether some of it was unusable.
+/// tells whether some of it was unusable or incomplete.
 fn unlocated_references_bounded<'a>(
     snapshot: &'a GraphSnapshot,
     index: &SnapshotPolicyIndex<'a>,
@@ -225,6 +252,7 @@ fn unlocated_references_bounded<'a>(
             continue;
         };
         if let Some(reference) = UnlocatedReference::new(site, evidence, property, index) {
+            incomplete |= reference.missing_paths_incomplete;
             positions.insert(site.id.as_str(), references.len());
             references.push(reference);
         } else {

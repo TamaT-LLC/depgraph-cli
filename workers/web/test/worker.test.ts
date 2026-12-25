@@ -2095,6 +2095,7 @@ test("TypeScript path mappings normalize Windows separators before repository co
 test("references to a workspace package without a located file name the package in their evidence", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-unlocated-package-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
+  const longOutputs = Array.from({ length: 450 }, (_, index) => `${"d".repeat(600)}${index + 100}.d.ts`);
   const sources: Record<string, string> = {
     "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
     "packages/app/package.json": JSON.stringify({
@@ -2134,6 +2135,8 @@ test("references to a workspace package without a located file name the package 
       'import "@demo/undeclared";',
       'import "@demo/ranged/button";',
       'import "@demo/ranged/dist/worker.js?worker";',
+      'import "@demo/ranged/menu";',
+      'import type { Many } from "@demo/lib/many";',
       'import "#lib";',
       'import "#own";',
       'import "#fallback";',
@@ -2157,12 +2160,16 @@ test("references to a workspace package without a located file name the package 
         "./mixed": { browser: "./src/index.ts", default: "./dist/server.js" },
         "./browser": { browser: "./dist/browser.js" },
         "./typed": ["./dist/typed.d.ts", "./src/typed.ts"],
+        "./many": longOutputs.map((output) => `./dist/${output}`),
       },
     }),
     "packages/lib/src/index.ts": "export const value = 1;\n",
     "packages/lib/src/typed.ts": "export type Typed = number;\n",
     "packages/ranged/package.json": JSON.stringify({ name: "@demo/ranged", version: "1.0.0", main: "dist/index.js" }),
     "packages/ranged/button/package.json": JSON.stringify({ main: "../dist/button.js" }),
+    // The manifests of two directories lead to the file and back.
+    "packages/ranged/menu/package.json": JSON.stringify({ main: "./nested" }),
+    "packages/ranged/menu/nested/package.json": JSON.stringify({ types: "..", main: "../../dist/menu.js" }),
     "packages/ranged/src/index.ts": "export const value = 1;\n",
     "packages/legacy/package.json": JSON.stringify({
       name: "@demo/legacy",
@@ -2240,6 +2247,19 @@ test("references to a workspace package without a located file name the package 
       "packages/ranged/button/index.js",
       "packages/ranged/dist/button.js",
     )],
+    "@demo/ranged/menu": [target(
+      "@demo/ranged",
+      "packages/ranged/menu.js",
+      "packages/ranged/menu/index.js",
+      "packages/ranged/menu/nested.js",
+      "packages/ranged/menu/nested/index.js",
+      "packages/ranged/dist/menu.js",
+    )],
+    // The paths of one site stay far below the limit of an event line.
+    "@demo/lib/many": [{
+      ...target("@demo/lib", ...longOutputs.slice(0, 104).map((output) => `packages/lib/dist/${output}`)),
+      missing_paths_incomplete: true,
+    }],
     "#lib": [lib],
     // One missing condition drops the edge to the located package as well.
     "#partial": [target("@demo/source"), lib].sort((left, right) => left.package_id < right.package_id ? -1 : 1),

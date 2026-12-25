@@ -147,7 +147,24 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
 }
 
 /** An item of the site evidence property `unlocated_packages`, which core reads. */
-type UnlocatedPackageItem = { package_id: string; missing_paths: string[] };
+type UnlocatedPackageItem = {
+  package_id: string;
+  missing_paths: string[];
+  /** Only the leading paths are recorded. */
+  missing_paths_incomplete?: true;
+};
+
+/** Paths recorded for one site. Core rejects a scan with an event line above 1 MiB. */
+const MAX_MISSING_PATH_BYTES = 64 * 1024;
+
+function leadingPaths(paths: readonly string[], maximumBytes: number): string[] {
+  let bytes = 0;
+  const end = paths.findIndex((item) => {
+    bytes += Buffer.byteLength(item);
+    return bytes > maximumBytes;
+  });
+  return paths.slice(0, end < 0 ? paths.length : end);
+}
 
 class GraphBuilder {
   nodes = new Map<string, GraphNode>();
@@ -1263,10 +1280,15 @@ class GraphBuilder {
    */
   withUnlocatedPackages(evidence: Evidence, { unlocatedPackages }: Resolution): Evidence {
     if (unlocatedPackages === undefined) return evidence;
-    const unlocated = unlocatedPackages.map((entry): UnlocatedPackageItem => ({
-      package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
-      missing_paths: [...entry.missingPaths],
-    }));
+    const maximumBytes = Math.floor(MAX_MISSING_PATH_BYTES / unlocatedPackages.length);
+    const unlocated = unlocatedPackages.map((entry): UnlocatedPackageItem => {
+      const missingPaths = leadingPaths(entry.missingPaths, maximumBytes);
+      return {
+        package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
+        missing_paths: missingPaths,
+        ...(missingPaths.length < entry.missingPaths.length ? { missing_paths_incomplete: true } : {}),
+      };
+    });
     return { ...evidence, properties: { ...evidence.properties, unlocated_packages: unlocated } };
   }
 

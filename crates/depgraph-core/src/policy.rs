@@ -1431,7 +1431,8 @@ pub struct PolicyResult {
     pub unevaluated_references: Vec<PolicyUnevaluatedReference>,
     /// The list lacks entries: there are more than
     /// [`MAX_UNEVALUATED_POLICY_REFERENCES`], finding them took too much work,
-    /// or a name cannot be reported. Absent from JSON when false.
+    /// a name cannot be reported, or the paths are too long to record or list
+    /// in full. Absent from JSON when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unevaluated_references_incomplete: bool,
     pub summary: PolicyResultSummary,

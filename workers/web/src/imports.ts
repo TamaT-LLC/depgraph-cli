@@ -2417,7 +2417,7 @@ export class ModuleResolver {
       .find((item) => isWithinRoot(this.#root, item) && this.#fileSet.has(item));
     if (direct !== undefined) return [direct];
     if (MODULE_FILE_EXTENSIONS.has(path.extname(absolute).toLowerCase())) return [];
-    for (const entry of this.#directoryPackageEntries.get(absolute) ?? []) {
+    for (const entry of this.#directoryEntries(absolute)) {
       const resolved = this.#resolveFileBase(
         entry,
         nextSeen,
@@ -2544,6 +2544,22 @@ export class ModuleResolver {
     return [...unlocatedPackages, ...located.map((record) => ({ package: record, missingPaths: [] }))];
   }
 
+  /** The base and what the directory manifests below it name, as `#resolveFileBase` follows them. */
+  #lookupBases(base: string): string[] {
+    const bases = new Set([base]);
+    // The loop also visits the entries that it adds.
+    for (const current of bases) {
+      for (const entry of this.#directoryEntries(current)) bases.add(entry);
+    }
+    return [...bases];
+  }
+
+  /** What the manifest of a directory names. A base with a module suffix is never read as one. */
+  #directoryEntries(base: string): readonly string[] {
+    if (MODULE_FILE_EXTENSIONS.has(path.extname(base).toLowerCase())) return [];
+    return this.#directoryPackageEntries.get(base) ?? [];
+  }
+
   #packageFiles(
     record: PackageRecord,
     target: string,
@@ -2552,10 +2568,9 @@ export class ModuleResolver {
     const files = this.#resolveFileBase(path.resolve(record.absolutePath, target), new Set(), 0, !typeOnly, typeOnly);
     if (files.length > 0) return { files, missingPaths: [] };
     const outputBase = path.resolve(record.absolutePath, typeOnly ? target : target.replace(/[?#].*$/u, ""));
-    const outputBases = [outputBase, ...this.#directoryPackageEntries.get(outputBase) ?? []];
     return {
       files,
-      missingPaths: outputBases
+      missingPaths: this.#lookupBases(outputBase)
         .flatMap((base) => outputPaths(base))
         // A type-only lookup skips some files that exist, such as .astro.
         .filter((output) => isWithinRoot(record.absolutePath, output) && !this.#fileSet.has(output))

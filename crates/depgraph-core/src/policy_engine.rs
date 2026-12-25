@@ -8107,31 +8107,69 @@ mod tests {
         };
         let package = json!({"package_id": "package:lib", "missing_paths": []});
         let unknown = json!({"package_id": "package:gone", "missing_paths": []});
+        let cut = json!({
+            "package_id": "package:lib",
+            "missing_paths": [],
+            "missing_paths_incomplete": true,
+        });
         let mut oversized_condition = intact.clone();
         oversized_condition.edges[0].condition = json!({"op": "defined", "key": "k".repeat(200)});
-        for (label, graph, listed) in [
+        for (label, graph, listed, incomplete) in [
             (
                 "repeated package",
                 with_packages(json!([package, package])),
                 2,
+                false,
             ),
-            ("unknown package", with_packages(json!([unknown])), 1),
+            ("cut paths", with_packages(json!([cut])), 2, true),
+            ("unknown package", with_packages(json!([unknown])), 1, true),
             (
                 "malformed property",
                 with_packages(json!(["package:lib"])),
                 1,
+                true,
             ),
-            ("oversized condition", oversized_condition, 1),
+            ("oversized condition", oversized_condition, 1, true),
         ] {
             let result = evaluate_policy("snapshot", &graph, &config)?;
             assert_eq!(result.unevaluated_references.len(), listed, "{label}");
             assert_eq!(
-                result.unevaluated_references_incomplete,
-                listed == 1,
+                result.unevaluated_references_incomplete, incomplete,
                 "{label}"
             );
             assert_eq!(result.exit_code, 0, "{label}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn many_rules_do_not_multiply_the_long_paths_of_one_reference() -> Result<()> {
+        const RULES: usize = 40;
+        let mut graph = unlocated_package_fixture();
+        let path = format!("packages/lib/{}.js", "p".repeat(1024 * 1024));
+        graph.evidence[1].properties["unlocated_packages"] =
+            json!([{"package_id": "package:lib", "missing_paths": [path]}]);
+        let mut config = unevaluated_reference_config();
+        let rule = config.rules[0].clone();
+        config.rules = (0..RULES)
+            .map(|index| PolicyRule {
+                id: format!("rule-{index:02}"),
+                ..rule.clone()
+            })
+            .collect();
+        let result = evaluate_policy("snapshot", &graph, &config)?;
+        let listed: Vec<_> = result
+            .unevaluated_references
+            .iter()
+            .map(|reference| reference.rule_id.as_str())
+            .collect();
+        let expected: Vec<_> = config.rules[..15]
+            .iter()
+            .map(|rule| rule.id.as_str())
+            .collect();
+        assert_eq!(listed, expected);
+        assert!(result.unevaluated_references_incomplete);
+        assert_eq!(result.exit_code, 0);
         Ok(())
     }
 
