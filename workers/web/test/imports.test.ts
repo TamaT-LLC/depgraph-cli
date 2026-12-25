@@ -1533,11 +1533,21 @@ test("a malformed module clause still leads to its module", () => {
     assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./module"], clause);
   }
   // Where the clause cannot go on, the file is not reported as fully analyzed.
-  for (const clause of ["import foo()", "import a = b", "import foo { a }"]) {
+  for (const clause of ["import foo()", "import a = b", "import foo { a }", "export * = a", "export type * ;"]) {
     const { dependencies, parseErrors } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
     assert.deepEqual(dependencies, [], clause);
     assert.match(parseErrors[0]?.message ?? "", /expected/u, clause);
   }
+});
+
+test("a template literal names no module", () => {
+  for (const clause of ["import foo", "import { a }", "export *", "export type * as a"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/template.ts", "template.ts", `${clause} from \`./module\`\n`);
+    assert.deepEqual(dependencies, [], clause);
+    assert.match(parseErrors[0]?.message ?? "", /module string literal expected/u, clause);
+  }
+  const tagged = extractDependencies("/repo/tagged.ts", "tagged.ts", "export default from`./module`\n");
+  assert.deepEqual([tagged.dependencies, tagged.parseErrors], [[], []]);
 });
 
 test("the body of an exported declaration is not a list of names", () => {

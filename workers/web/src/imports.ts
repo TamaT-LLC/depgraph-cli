@@ -693,9 +693,11 @@ function leavesModuleClause(tokens: readonly Token[], index: number, insideBrace
   return AFTER_MODULE_CLAUSE.has(kind) || opensBody(tokens, index);
 }
 
-/** `next` is the token after the one at the index. */
-function endsModuleClause(tokens: readonly Token[], index: number, next: Token, insideBraces: boolean): boolean {
+/** The token at the index must have one after it. */
+function endsModuleClause(tokens: readonly Token[], index: number, insideBraces: boolean): boolean {
   const token = tokens[index]!;
+  const next = tokens[index + 1]!;
+  // `export default from`x`` is a tagged template, so only a quoted string counts.
   if (token.kind === SyntaxKind.FromKeyword && next.kind === SyntaxKind.StringLiteral) return true;
   return startsDeclaration(token, next, insideBraces) || leavesModuleClause(tokens, index, insideBraces);
 }
@@ -713,8 +715,7 @@ function isInsideBracesAfter({ kind }: Token, insideBraces: boolean): boolean {
 function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): number {
   let insideBraces = false;
   let index = declarationIndex + 1;
-  // Both `from` and a listed name need a token after them.
-  while (index + 1 < tokens.length && !endsModuleClause(tokens, index, tokens[index + 1]!, insideBraces)) {
+  while (index + 1 < tokens.length && !endsModuleClause(tokens, index, insideBraces)) {
     insideBraces = isInsideBracesAfter(tokens[index]!, insideBraces);
     index += 1;
   }
@@ -725,6 +726,12 @@ function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): nu
 function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
   // A `from` ends a clause only before a string, or as the last token.
   return tokens[clauseEnd]?.kind === SyntaxKind.FromKeyword && clauseEnd + 1 < tokens.length ? clauseEnd : -1;
+}
+
+/** Whether the declaration at the index is an `export *`, which needs a module. */
+function exportsWholeModule(tokens: readonly Token[], declarationIndex: number): boolean {
+  const isTypeOnly = tokens[declarationIndex + 1]?.kind === SyntaxKind.TypeKeyword;
+  return tokens[declarationIndex + (isTypeOnly ? 2 : 1)]?.kind === SyntaxKind.AsteriskToken;
 }
 
 /** The index of `require` in `import name = require("module")`, or -1. */
@@ -821,10 +828,10 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   // The standalone TS 7 tokenizer intentionally does not expose parse
   // diagnostics. Validate the declaration forms that define dependency sites
   // so balanced-but-invalid input cannot be reported as syntax-complete.
-  const addIncompleteImport = (declarationIndex: number, clauseEnd: number): void => {
+  const addIncompleteClause = (declarationIndex: number, clauseEnd: number): void => {
     const from = tokens.slice(declarationIndex + 1, clauseEnd + 1).findIndex(({ kind }) => kind === SyntaxKind.FromKeyword);
     if (from < 0) {
-      add("FromKeyword expected in import declaration", tokens[clauseEnd] ?? tokens[declarationIndex]!);
+      add("FromKeyword expected in module declaration", tokens[clauseEnd] ?? tokens[declarationIndex]!);
       return;
     }
     const fromIndex = declarationIndex + 1 + from;
@@ -833,7 +840,11 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd) clauseEnd = moduleClauseEnd(tokens, index);
+    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd) {
+      clauseEnd = moduleClauseEnd(tokens, index);
+      // Every other form can also export something of the module itself.
+      if (exportsWholeModule(tokens, index) && moduleFromIndex(tokens, clauseEnd) < 0) addIncompleteClause(index, clauseEnd);
+    }
     if (token.kind === SyntaxKind.ImportKeyword && index >= clauseEnd) {
       const first = tokens[index + 1];
       if (
@@ -843,8 +854,8 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
         || first.kind === SyntaxKind.StringLiteral
         || first.kind === SyntaxKind.NoSubstitutionTemplateLiteral
       ) continue;
-      let cursor = index + (first.kind === SyntaxKind.TypeKeyword ? 2 : 1);
-      const binding = tokens[cursor];
+      const bindingIndex = index + (first.kind === SyntaxKind.TypeKeyword ? 2 : 1);
+      const binding = tokens[bindingIndex];
       if (binding === undefined) {
         add("import binding expected", token);
         continue;
@@ -852,12 +863,12 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
       // `import name = require("name")` is a complete import-equals form.
       if (
         binding.kind === SyntaxKind.Identifier
-        && tokens[cursor + 1]?.kind === SyntaxKind.EqualsToken
-        && (tokens[cursor + 2]?.kind === SyntaxKind.Identifier || tokens[cursor + 2]?.kind === SyntaxKind.RequireKeyword)
-        && tokens[cursor + 2]?.value === "require"
+        && tokens[bindingIndex + 1]?.kind === SyntaxKind.EqualsToken
+        && (tokens[bindingIndex + 2]?.kind === SyntaxKind.Identifier || tokens[bindingIndex + 2]?.kind === SyntaxKind.RequireKeyword)
+        && tokens[bindingIndex + 2]?.value === "require"
       ) continue;
       clauseEnd = moduleClauseEnd(tokens, index);
-      if (moduleFromIndex(tokens, clauseEnd) < 0) addIncompleteImport(index, clauseEnd);
+      if (moduleFromIndex(tokens, clauseEnd) < 0) addIncompleteClause(index, clauseEnd);
       continue;
     }
     if (token.kind === SyntaxKind.ConstKeyword || token.kind === SyntaxKind.LetKeyword || token.kind === SyntaxKind.VarKeyword) {
