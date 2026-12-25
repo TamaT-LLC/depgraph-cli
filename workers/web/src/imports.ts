@@ -1,7 +1,7 @@
 import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
-import { createScanner, LanguageVariant, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast";
+import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
@@ -656,11 +656,11 @@ function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null
   return closeParen !== null && tokens[closeParen + 1]?.kind === SyntaxKind.OpenBraceToken;
 }
 
-const MODULE_CLAUSE_PUNCTUATION: ReadonlySet<SyntaxKind> = new Set([
-  SyntaxKind.OpenBraceToken,
-  SyntaxKind.CloseBraceToken,
-  SyntaxKind.CommaToken,
-  SyntaxKind.AsteriskToken,
+/** What ends a clause that has no `from`, as in `export const x = 1` and `export function f(`. */
+const AFTER_MODULE_CLAUSE: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.SemicolonToken,
+  SyntaxKind.EqualsToken,
+  SyntaxKind.OpenParenToken,
 ]);
 /** What follows a listed name, as `import` in `{ default as import }`. */
 const AFTER_LISTED_NAME: ReadonlySet<SyntaxKind> = new Set([
@@ -675,17 +675,14 @@ function startsDeclaration(token: Token, next: Token, insideBraces: boolean): bo
   return !insideBraces || !AFTER_LISTED_NAME.has(next.kind);
 }
 
-/** Braces can hold anything, so that a malformed list still leads to its module. */
-function belongsToModuleClause({ kind }: Token, insideBraces: boolean): boolean {
-  if (insideBraces) return kind !== SyntaxKind.SemicolonToken;
-  return tokenIsIdentifierOrKeyword(kind)
-    || kind === SyntaxKind.StringLiteral
-    || MODULE_CLAUSE_PUNCTUATION.has(kind);
+/** Any other token stays in the clause, so that a malformed clause still leads to its module. */
+function leavesModuleClause({ kind }: Token, insideBraces: boolean): boolean {
+  return insideBraces ? kind === SyntaxKind.SemicolonToken : AFTER_MODULE_CLAUSE.has(kind);
 }
 
 function endsModuleClause(token: Token, next: Token, insideBraces: boolean): boolean {
   if (token.kind === SyntaxKind.FromKeyword && isStringToken(next)) return true;
-  return startsDeclaration(token, next, insideBraces) || !belongsToModuleClause(token, insideBraces);
+  return startsDeclaration(token, next, insideBraces) || leavesModuleClause(token, insideBraces);
 }
 
 function isInsideBracesAfter({ kind }: Token, insideBraces: boolean): boolean {
@@ -694,8 +691,8 @@ function isInsideBracesAfter({ kind }: Token, insideBraces: boolean): boolean {
 
 /**
  * The index of the token that ends the clause of the `import` or `export` at
- * `declarationIndex`: the `from` before a module specifier, or a token that no
- * clause contains. The clause has no size limit. Every `import` or `export`
+ * `declarationIndex`: the `from` before a module specifier, or a token that
+ * leaves the clause. The clause has no size limit. Every `import` or `export`
  * before the returned index is a name listed in braces.
  */
 function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): number {

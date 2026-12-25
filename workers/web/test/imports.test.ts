@@ -1525,6 +1525,14 @@ test("module clauses accept keywords and strings as names", () => {
   ]);
 });
 
+test("a malformed module clause still leads to its module", () => {
+  const clauses = ["import foo-bar", "import foo.bar", "import [a]", "import a: b", "export [a]", "import { a: b }"];
+  for (const clause of clauses) {
+    const { dependencies } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./module"], clause);
+  }
+});
+
 test("a module clause does not reach a later statement", () => {
   const source = [
     "import Alias = Outer.Inner",
