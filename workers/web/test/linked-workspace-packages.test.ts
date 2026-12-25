@@ -57,7 +57,7 @@ async function selectLib(context: TestContext, fixture: WorkspaceFixture) {
 }
 
 /** `app` is the manifest that `@fx/app` had when the lockfile was written. */
-function npmLock(installs: Manifest, rest: Manifest = {}, app = APP): readonly [string, string] {
+function npmLock(installs: Manifest, rest: Manifest = {}, app = APP, libVersion = "1.0.0"): readonly [string, string] {
   return ["package-lock.json", JSON.stringify({
     name: "root",
     lockfileVersion: 3,
@@ -66,20 +66,20 @@ function npmLock(installs: Manifest, rest: Manifest = {}, app = APP): readonly [
       "node_modules/@fx/app": { resolved: "packages/app", link: true },
       "node_modules/@fx/lib": { resolved: "packages/lib", link: true },
       "packages/app": { name: "@fx/app", version: "1.0.0", ...app },
-      "packages/lib": { name: "@fx/lib", version: "1.0.0" },
+      "packages/lib": { name: "@fx/lib", version: libVersion },
       ...installs,
     },
     ...rest,
   })];
 }
 
-function bunLock(entries: string, app = APP): readonly [string, string] {
+function bunLock(entries: string, app = APP, libVersion = "1.0.0"): readonly [string, string] {
   return ["bun.lock", `{
   "lockfileVersion": 1,
   "workspaces": {
     "": { "name": "root", },
     "packages/app": ${JSON.stringify({ name: "@fx/app", version: "1.0.0", ...app })},
-    "packages/lib": { "name": "@fx/lib", "version": "1.0.0", },
+    "packages/lib": { "name": "@fx/lib", "version": "${libVersion}", },
   },
   "packages": {
     "@fx/app": ["@fx/app@workspace:packages/app"],
@@ -130,8 +130,8 @@ test("a lockfile that links a range to a workspace package leaves one exact targ
 test("a link settles a workspace version that semver cannot compare", async (context) => {
   const app = { dependencies: { "@fx/lib": "^1.0.0-beta.1" } };
   const fixture = { app, lib: { version: "1.0.0-beta.2" } };
-  assert.deepEqual(await selectLib(context, { ...fixture, lock: npmLock({}, {}, app) }), LINKED);
-  assert.deepEqual(await selectLib(context, { ...fixture, lock: bunLock("", app) }), LINKED);
+  assert.deepEqual(await selectLib(context, { ...fixture, lock: npmLock({}, {}, app, "1.0.0-beta.2") }), LINKED);
+  assert.deepEqual(await selectLib(context, { ...fixture, lock: bunLock("", app, "1.0.0-beta.2") }), LINKED);
 });
 
 test("an external install for another package does not blur the link", async (context) => {
@@ -207,6 +207,28 @@ test("a Yarn range that another package declares does not settle a peer", async 
   assert.equal(selection.reason, "workspace_and_external_package_candidates");
 });
 
+test("Yarn installs the development range of a package that is also a peer", async (context) => {
+  const app = { peerDependencies: { "@fx/lib": "*" }, devDependencies: { "@fx/lib": "^1.0.0" } };
+  assert.deepEqual(await selectLib(context, { lock: yarnLock(YARN_RANGES), app }), LINKED);
+});
+
+test("a root override or a catalog can change what the lockfile was written for", async (context) => {
+  const catalog = { dependencies: { "@fx/lib": "catalog:" } };
+  const cases: WorkspaceFixture[] = [
+    { lock: npmLock({}), root: { overrides: { "@fx/lib": "1.5.0" } } },
+    { lock: npmLock({}), root: { overrides: { "@fx/app": { "@fx/lib@^1.0.0": "1.5.0" } } } },
+    { lock: bunLock(""), root: { overrides: { "@fx/lib": "1.5.0" } } },
+    { lock: bunLock(""), root: { resolutions: { "@fx/lib": "1.5.0" } } },
+    { lock: bunLock("", catalog), app: catalog, root: { catalog: { "@fx/lib": "^2.0.0" } } },
+  ];
+  for (const fixture of cases) {
+    const selection = await selectLib(context, fixture);
+    assert.equal(selection.externalInstances.length, 1, JSON.stringify(fixture));
+    assert.notEqual(selection.precision, "exact", JSON.stringify(fixture));
+  }
+  assert.deepEqual(await selectLib(context, { lock: npmLock({}), root: { overrides: { "@fx/library": "1.0.0" } } }), LINKED);
+});
+
 test("Yarn resolutions of the package keep both candidates", async (context) => {
   const lock = yarnLock(YARN_RANGES, YARN_EXTERNAL);
   for (const pattern of ["@fx/lib", "@fx/app/@fx/lib", "**/@fx/lib", "@fx/lib@npm:^1.0.0"]) {
@@ -234,10 +256,11 @@ test("a stale link does not select a package that the declared range rejects", a
 });
 
 test("a link does not select a package whose version changed after the lockfile was written", async (context) => {
-  for (const range of ["^1.0.0", "^1"]) {
+  // Semver cannot compare the last two with the range.
+  for (const [range, version] of [["^1.0.0", "2.0.0"], ["^1", "2.0.0"], ["^1.0.0", "2.0.0-beta.1"], ["1.0.0 - 1.9.0", "2.0.0"]] as const) {
     const app = { dependencies: { "@fx/lib": range } };
     for (const lock of [npmLock({}, {}, app), bunLock("", app)]) {
-      const selection = await selectLib(context, { lock, app, lib: { version: "2.0.0" } });
+      const selection = await selectLib(context, { lock, app, lib: { version } });
       assert.equal(selection.externalInstances.length, 1, `${range}\n${lock[1]}`);
       assert.notEqual(selection.precision, "exact", `${range}\n${lock[1]}`);
     }

@@ -47,6 +47,7 @@ test("static JSONC parsing preserves string content and rejects unterminated com
     parseStaticJsonc('\uFEFF{/* leading */"compilerOptions":{"paths":{"literal":[",}",],},},}'),
     { compilerOptions: { paths: { literal: [",}"] } } },
   );
+  assert.deepEqual(parseStaticJsonc('{"quote\\",]":"\\\\",}'), { 'quote",]': "\\" });
   assert.equal(parseStaticJsonc('{"compilerOptions": {}} /* unterminated'), null);
   assert.equal(parseStaticJsonc('["top-level arrays are not configs"]'), null);
 });

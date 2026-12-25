@@ -52,6 +52,20 @@ function parseJsonObject(source: string): Record<string, unknown> | null {
 /** Reads an object from JSON with comments and trailing commas, or `null` when the source is not one. */
 export function parseStaticJsonc(source: string): Record<string, unknown> | null {
   const input = source.replace(/^\uFEFF/u, "");
+  // Without comments, as in a lockfile, only the trailing commas are not JSON. This path is several times faster.
+  return parseJsonObject(withoutTrailingCommas(input)) ?? parseCommentedJsonc(input);
+}
+
+/** Follows the quotes one by one, because a pattern for a whole string overflows the stack on a very long one. */
+function withoutTrailingCommas(input: string): string {
+  let isInString = false;
+  return input.replace(/\\.|"|,(?=\s*[}\]])/gu, (match) => {
+    if (match === '"') isInString = !isInString;
+    return match === "," && !isInString ? "" : match;
+  });
+}
+
+function parseCommentedJsonc(input: string): Record<string, unknown> | null {
   const tokens = scanJsonc(input);
   if (tokens === null) return null;
   // TypeScript reads a config without any token as an empty object.

@@ -28,6 +28,8 @@ interface DeclaredDependency {
   section: DependencySection;
   /** The range the manager installs: a peer range only without any other declaration. */
   installRange: string;
+  /** Nothing but `peerDependencies` declares it, so the importer that provides it decides its version. */
+  isPeerOnly: boolean;
 }
 
 export interface WorkspaceScope {
@@ -51,6 +53,8 @@ interface LinkedPackage {
   readonly installs: LockedInstalls;
   /** The range that npm or Bun last installed for each importer, by its directory. Yarn has it in the install key. */
   readonly installRanges: Readonly<Record<string, string>>;
+  /** The version that npm or Bun recorded for each linked directory. Yarn records none. */
+  readonly versions: Readonly<Record<string, string>>;
 }
 
 /**
@@ -151,7 +155,7 @@ function dependenciesOf(manifest: Record<string, unknown>): PackageRecord["depen
     if (values === null || typeof values !== "object" || Array.isArray(values)) continue;
     for (const [name, range] of Object.entries(values)) {
       if (typeof range === "string") {
-        dependencies.set(name, { range, section, installRange: installRangeOf(range, section, dependencies.get(name)) });
+        dependencies.set(name, { range, section, installRange: installRangeOf(range, section, dependencies.get(name)), isPeerOnly: section === "peerDependencies" && !dependencies.has(name) });
       }
     }
   }
@@ -363,8 +367,7 @@ function npmInstallKeys(owner: PackageRecord, name: string): string[] {
 
 /** Yarn locks a range without a protocol as `npm:`. */
 function yarnInstallKeys({ owner, name, installRange }: InstallRequest): string[] {
-  // The importer that provides a peer decides its version.
-  if (owner.dependencies.get(name)?.section === "peerDependencies") return [];
+  if (owner.dependencies.get(name)?.isPeerOnly) return [];
   return [`${name}@npm:${installRange}`, `${name}@${installRange}`];
 }
 
@@ -378,6 +381,8 @@ function lockedInstallKeys(request: InstallRequest): string[] {
 
 /** Whether the manifest still declares what the lockfile was written for. */
 function isLockedRange({ installRanges }: LinkedPackage, { owner, installRange }: InstallRequest): boolean {
+  // The range is in the catalog, which can change without the declaration.
+  if (installRange.startsWith("catalog:")) return false;
   return owner.manager === "yarn" || installRanges[importerPath(owner)] === installRange;
 }
 
@@ -393,15 +398,19 @@ function linkedWorkspacePackage(
   request: InstallRequest,
   localMatches: readonly PackageRecord[],
 ): PackageRecord | undefined {
-  // The version may have changed after the lockfile was written.
-  const range = expandPartialCaretsAndTildes(request.installRange);
-  const installable = localMatches.filter((record) => semverSatisfies(record.version, range) !== false);
   // Every lookup binds the semantic checkpoint to a lockfile fact, so look only when the answer matters.
-  if (installable.length === 0) return undefined;
-  const workspacePath = lockedWorkspacePath(scope?.linkedPackages?.get(request.name), request);
+  const linked = localMatches.length === 0 ? undefined : scope?.linkedPackages?.get(request.name);
+  const workspacePath = lockedWorkspacePath(linked, request);
   if (workspacePath === null) return undefined;
   const relativePath = normalizeRelative(path.join(request.owner.workspaceRoot, workspacePath));
-  return installable.find((record) => record.relativePath === relativePath);
+  return localMatches.find((record) => (
+    record.relativePath === relativePath && stillSatisfies(record.version, request.installRange, linked?.versions[workspacePath])
+  ));
+}
+
+/** Whether a version that may have changed after the lockfile was written still fits the range. */
+function stillSatisfies(version: string, installRange: string, lockedVersion: string | undefined): boolean {
+  return semverSatisfies(version, expandPartialCaretsAndTildes(installRange)) ?? version === lockedVersion;
 }
 
 function pnpmImporterKey(importer: string, name: string): string {
@@ -956,12 +965,17 @@ function addLockInstance(result: Map<string, LockInstance[]>, name: string, vers
   if (!instances.some((instance) => instance.locator === locator)) instances.push({ version, locator });
 }
 
+/** The keys of an `overrides` object at any depth, as npm nests them. */
+function nestedKeys(value: unknown): string[] {
+  return objectEntries(value).flatMap(([key, nested]) => [key, ...nestedKeys(nested)]);
+}
+
 /**
- * Drops every package that Yarn `resolutions` mention. They can replace a range
- * for one importer only, and the lockfile does not say which.
+ * Drops every package that the root manifest overrides. That can replace a range
+ * for one importer only, and it may have changed after the lockfile was written.
  */
-function withoutYarnResolutions(packages: LinkedPackages, manifest: Record<string, unknown> | null): LinkedPackages {
-  const patterns = isJsonObject(manifest?.resolutions) ? Object.keys(manifest.resolutions).map((pattern) => `/${pattern}@`) : [];
+function withoutOverridden(packages: LinkedPackages = new Map(), manifest: Record<string, unknown> | null): LinkedPackages {
+  const patterns = [manifest?.resolutions, manifest?.overrides].flatMap(nestedKeys).map((pattern) => `/${pattern}@`);
   return new Map([...packages].filter(([name]) => !patterns.some((pattern) => pattern.includes(`/${name}@`))));
 }
 
@@ -971,19 +985,31 @@ interface NamedInstall {
   readonly workspacePath: string | null;
 }
 
-/** The dependencies that the lockfile records for each importer, by its directory. */
-type LockedImporters = ReadonlyMap<string, PackageRecord["dependencies"]>;
+/** What the lockfile records for each importer, by its directory. */
+type LockedImporters = ReadonlyMap<string, LockedImporter>;
+
+interface LockedImporter {
+  readonly dependencies: PackageRecord["dependencies"];
+  readonly version: unknown;
+}
 
 function lockedImporters(manifests: readonly (readonly [string, unknown])[]): LockedImporters {
   return new Map(manifests.flatMap(([directory, manifest]) => (
-    isJsonObject(manifest) ? [[normalizeRelative(directory), dependenciesOf(manifest)]] : []
+    isJsonObject(manifest) ? [[normalizeRelative(directory), { dependencies: dependenciesOf(manifest), version: manifest.version }]] : []
   )));
 }
 
 function installRangesOf(importers: LockedImporters, name: string): Record<string, string> {
-  return Object.fromEntries([...importers].flatMap(([directory, dependencies]) => {
+  return Object.fromEntries([...importers].flatMap(([directory, { dependencies }]) => {
     const dependency = dependencies.get(name);
     return dependency === undefined ? [] : [[directory, dependency.installRange]];
+  }));
+}
+
+function lockedVersions(importers: LockedImporters, installs: readonly NamedInstall[]): Record<string, string> {
+  return Object.fromEntries(installs.flatMap(({ workspacePath }) => {
+    const version = importers.get(workspacePath ?? "")?.version;
+    return typeof version === "string" ? [[workspacePath, version]] : [];
   }));
 }
 
@@ -994,6 +1020,7 @@ function linkedPackagesOf(installs: readonly NamedInstall[], importers: LockedIm
   return new Map(linked.map(([name, group]) => [name, {
     installs: Object.fromEntries(group.map(({ key, workspacePath }) => [key, workspacePath])),
     installRanges: installRangesOf(importers, name),
+    versions: lockedVersions(importers, group),
   }]));
 }
 
@@ -1031,9 +1058,8 @@ function bunInstallName(key: string): string {
   return key.match(/(?:@[^/]+\/)?[^/]+$/u)?.[0] ?? key;
 }
 
-/** Bun starts the entry of a workspace package with `name@workspace:directory`. */
-function bunWorkspacePath(entry: unknown): string | null {
-  const resolution = Array.isArray(entry) ? String(entry[0]) : "";
+/** The directory in `name@workspace:directory`, as Bun and Yarn write it. */
+function linkedDirectory(resolution: string): string | null {
   return resolution.match(/^(?:@[^/]+\/)?[^@/]+@workspace:(.+)$/u)?.[1] ?? null;
 }
 
@@ -1041,15 +1067,15 @@ function bunWorkspacePath(entry: unknown): string | null {
 function bunLinkedPackages(source: string): LinkedPackages {
   const lock = source.includes("@workspace:") ? parseStaticJsonc(source) : null;
   const installs = objectEntries(lock?.packages).map(([key, entry]) => (
-    { key, name: bunInstallName(key), workspacePath: bunWorkspacePath(entry) }
+    { key, name: bunInstallName(key), workspacePath: linkedDirectory(Array.isArray(entry) ? String(entry[0]) : "") }
   ));
   return linkedPackagesOf(installs, lockedImporters(objectEntries(lock?.workspaces)));
 }
 
 /** Yarn lists every range that it resolved to a workspace package in the header of one entry. */
 function yarnWorkspaceInstalls(descriptor: string, resolution: string): NamedInstall[] {
-  const workspacePath = resolution.match(/^(?:@[^/]+\/)?[^@/]+@workspace:(.+)$/u)?.[1];
-  if (workspacePath === undefined) return [];
+  const workspacePath = linkedDirectory(resolution);
+  if (workspacePath === null) return [];
   return unquoteLockScalar(descriptor).split(",").map((range) => range.trim())
     .map((key) => ({ name: key.slice(0, key.indexOf("@", 1)), key, workspacePath }));
 }
@@ -1415,11 +1441,6 @@ function pnpmLockIsRecognized(sourceLines: readonly string[], applicationLines: 
   return (hasApplication ? applicationLines : sourceLines).some((line) => /^lockfileVersion\s*:/u.test(line));
 }
 
-function linkedPackagesIn(lock: LockLoadResult, manager: string, manifest: Record<string, unknown> | null): LinkedPackages {
-  const packages = lock.linkedPackages ?? new Map<string, LinkedPackage>();
-  return manager === "yarn" ? withoutYarnResolutions(packages, manifest) : packages;
-}
-
 async function loadLockInstances(root: string, manager: string, lockfile: string | null): Promise<LockLoadResult> {
   const result = new Map<string, LockInstance[]>();
   if (lockfile === null) return { instances: result, invalidReason: null };
@@ -1658,7 +1679,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     lockInstances,
     importerResolutions: lockLoad.importerResolutions ?? new Map(),
     overrides: lockLoad.overrides ?? new Map(),
-    linkedPackages: linkedPackagesIn(lockLoad, manager, rootManifest),
+    linkedPackages: withoutOverridden(lockLoad.linkedPackages, rootManifest),
   };
   const scopes: WorkspaceScope[] = [];
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
@@ -1695,7 +1716,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       lockInstances: loaded.instances,
       importerResolutions: loaded.importerResolutions ?? new Map(),
       overrides: loaded.overrides ?? new Map(),
-      linkedPackages: linkedPackagesIn(loaded, detected.manager, scopeManifest),
+      linkedPackages: withoutOverridden(loaded.linkedPackages, scopeManifest),
     });
   }
   if (scopes.length === 0) scopes.push(rootScope);
