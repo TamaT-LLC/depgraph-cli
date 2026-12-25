@@ -29,6 +29,15 @@ use wait_timeout::ChildExt as _;
 
 const EOF_DEADLINE: Duration = Duration::from_secs(5);
 
+/// The `depgraph` CLI. `CARGO_BIN_EXE_*` covers only this package, so the path
+/// is derived from `depgraph-mcp`, which Cargo puts in the same directory.
+fn depgraph_command() -> AssertCommand {
+    AssertCommand::new(
+        Path::new(env!("CARGO_BIN_EXE_depgraph-mcp"))
+            .with_file_name(format!("depgraph{}", std::env::consts::EXE_SUFFIX)),
+    )
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct StoreInvariant {
     digest: String,
@@ -1388,7 +1397,7 @@ fn assert_tool_text_matches_structured(result: &Value) {
 }
 
 fn run_depgraph_cli_json(arguments: &[&std::ffi::OsStr]) -> Value {
-    let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+    let binary = depgraph_command();
     let output = Command::new(binary.get_program())
         .args(binary.get_args())
         .args(arguments)
@@ -1410,8 +1419,7 @@ fn daemon_status_path(store: &Path) -> PathBuf {
 }
 
 fn shared_cli(root: &Path, store: &Path, args: &[&str]) -> Value {
-    let output = AssertCommand::cargo_bin("depgraph")
-        .unwrap()
+    let output = depgraph_command()
         .current_dir(root)
         .arg("--store")
         .arg(store)
@@ -1600,8 +1608,7 @@ fn explicit_store_cli_reads_dedicated_store_from_another_cwd_but_mcp_stays_bound
     fs::create_dir(&alpha).unwrap();
     fs::create_dir(&bravo).unwrap();
     let snapshot = seed_issue_302_store(&path, &alpha);
-    let output = AssertCommand::cargo_bin("depgraph")
-        .unwrap()
+    let output = depgraph_command()
         .current_dir(&bravo)
         .arg("--store")
         .arg(&path)
@@ -1636,7 +1643,7 @@ fn explicit_store_cli_reads_dedicated_store_from_another_cwd_but_mcp_stays_bound
     // 2 つ目の root が現れたら、同じ --store でも cwd の所属のみを使う。
     seed_issue_300_store(&path, &bravo);
     let cli = |cwd: &Path| {
-        let mut command = AssertCommand::cargo_bin("depgraph").unwrap();
+        let mut command = depgraph_command();
         command
             .current_dir(cwd)
             .arg(format!("--store={}", path.display()));
@@ -2865,7 +2872,7 @@ fn issue_302_cli_and_mcp_share_dependency_and_path_semantics() {
     seed_issue_302_store(&store_path, &root);
 
     let cli = |arguments: &[&str]| {
-        let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+        let binary = depgraph_command();
         let output = Command::new(binary.get_program())
             .args(binary.get_args())
             .current_dir(&root)
@@ -3042,7 +3049,7 @@ fn issue_303_cli_mcp_parity_schemas_redaction_and_fail_closed_contracts() {
     let before = store_invariant(&store_path);
 
     let cli = |arguments: &[&str]| {
-        let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+        let binary = depgraph_command();
         let output = Command::new(binary.get_program())
             .args(binary.get_args())
             .current_dir(&root)
@@ -3475,7 +3482,7 @@ RETURN source.id, target.id LIMIT 10"#;
     mcp.finish();
 
     let cli = |arguments: &[&str]| {
-        let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+        let binary = depgraph_command();
         let output = Command::new(binary.get_program())
             .args(binary.get_args())
             .current_dir(&root)
@@ -3586,7 +3593,7 @@ fn issue_305_diff_policy_and_inline_export_have_cli_mcp_parity_and_shared_schema
     mcp.finish();
 
     let cli = |arguments: &[&str]| {
-        let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+        let binary = depgraph_command();
         let output = Command::new(binary.get_program())
             .args(binary.get_args())
             .current_dir(&root)
@@ -6739,7 +6746,7 @@ fn issue_315_real_stdio_daemon_start_replay_reconnect_and_stop_are_closed() {
             if !self.armed {
                 return;
             }
-            let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+            let binary = depgraph_command();
             let mut child = Command::new(binary.get_program())
                 .args(binary.get_args())
                 .args([
@@ -8658,7 +8665,7 @@ fn issue_423_health_tools_are_read_only_redacted_and_match_cli_parity() {
     let source_before = source_tree_digest(&root);
 
     let cli = |arguments: &[&str]| {
-        let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+        let binary = depgraph_command();
         let output = Command::new(binary.get_program())
             .args(binary.get_args())
             .current_dir(&root)
@@ -9102,7 +9109,7 @@ fn issue_543_health_hotspots_result_filters_match_cli_and_bind_cursors() {
     seed_issue_543_hotspot_store(&store_path, &root, &revision);
 
     let cli = |arguments: &[&str]| {
-        let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+        let binary = depgraph_command();
         let output = Command::new(binary.get_program())
             .args(binary.get_args())
             .current_dir(&root)
@@ -9437,7 +9444,7 @@ fn issue_438_health_audit_mcp_missing_base_matches_cli_and_stays_deterministic()
     run(&["add", "."]);
     run(&["commit", "-m", "change after snapshot"]);
 
-    let cli_binary = AssertCommand::cargo_bin("depgraph").unwrap();
+    let cli_binary = depgraph_command();
     let cli_output = Command::new(cli_binary.get_program())
         .args(cli_binary.get_args())
         .current_dir(&root)
@@ -10406,7 +10413,7 @@ fn issue_541_dependency_lists_exclude_structural_edges_by_default_and_match_the_
     session.finish();
 
     let cli = |arguments: &[&str]| {
-        let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+        let binary = depgraph_command();
         Command::new(binary.get_program())
             .args(binary.get_args())
             .current_dir(&root)
@@ -12583,7 +12590,7 @@ fn issue_617_618_cli_and_mcp_list_unresolved_and_cycles_of_a_mid_sized_snapshot_
     let ring_edge_visits = shape.files;
 
     let cli = |arguments: &[&str]| {
-        let binary = AssertCommand::cargo_bin("depgraph").unwrap();
+        let binary = depgraph_command();
         Command::new(binary.get_program())
             .args(binary.get_args())
             .current_dir(&root)
@@ -13345,8 +13352,7 @@ fn impact_changed_set_matches_paths_and_reports_head_freshness() {
     assert_eq!(items[1]["node"]["id"], "node:dependent-b");
     assert_eq!(items[1]["changed_paths"], json!([path]));
     assert_eq!(items[1]["dependency_path"][0]["edge"]["kind"], "imports");
-    let cli = AssertCommand::cargo_bin("depgraph")
-        .unwrap()
+    let cli = depgraph_command()
         .current_dir(&root)
         .arg("--store")
         .arg(&store)

@@ -13,12 +13,12 @@ const RUSTC_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 if [ "${1-}" = "--version" ]; then
   printf '%s\n' \
-    'rustc 1.93.1 (01f6ddf75 2026-04-14)' \
+    'rustc 1.101.0 (4fe83d837 2026-12-22)' \
     'binary: rustc' \
-    'commit-hash: 01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf' \
-    'commit-date: 2026-04-14' \
+    'commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25' \
+    'commit-date: 2026-12-22' \
     'host: x86_64-unknown-linux-gnu' \
-    'release: 1.93.1' \
+    'release: 1.101.0' \
     'LLVM version: 22.1.0'
   exit 0
 fi
@@ -30,10 +30,10 @@ set -eu
 case "${1-}" in
   --version)
     printf '%s\n' \
-      'cargo 1.93.1 (083ac5135 2026-04-14)' \
-      'release: 1.93.1' \
-      'commit-hash: 083ac5135f967fd9dc906ab057a2315861c7a80d' \
-      'commit-date: 2026-04-14' \
+      'cargo 1.101.0 (6b5fa4792 2026-12-16)' \
+      'release: 1.101.0' \
+      'commit-hash: 6b5fa4792519f6f5da5af5cc67d7f00ae8170532' \
+      'commit-date: 2026-12-16' \
       'host: x86_64-unknown-linux-gnu'
     exit 0
     ;;
@@ -50,10 +50,10 @@ set -eu
 case "${1-}" in
   --version)
     printf '%s\n' \
-      'cargo 1.93.1 (083ac5135 2026-04-14)' \
-      'release: 1.93.1' \
-      'commit-hash: 083ac5135f967fd9dc906ab057a2315861c7a80d' \
-      'commit-date: 2026-04-14' \
+      'cargo 1.101.0 (6b5fa4792 2026-12-16)' \
+      'release: 1.101.0' \
+      'commit-hash: 6b5fa4792519f6f5da5af5cc67d7f00ae8170532' \
+      'commit-date: 2026-12-16' \
       'host: x86_64-unknown-linux-gnu'
     exit 0
     ;;

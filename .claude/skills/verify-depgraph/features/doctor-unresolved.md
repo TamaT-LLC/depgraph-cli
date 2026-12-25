@@ -28,5 +28,5 @@ Preconditions:
 ## Gotchas
 
 - `vdg doctor` (the helper) and `depgraph doctor` (the feature) are different things; the helper calls the feature as one of its checks.
-- `doctor --json` `toolchains` reports the ambient `rustc` (for example 1.97.x), not the pinned 1.93.1 that the Rust worker probes.
+- `doctor --json` `toolchains` reports the ambient `rustc` (for example 1.97.x), not the pinned 1.101.0 that the Rust worker probes.
 - The 2 unresolved sites come from the unloaded sysroot in dev builds; a release build with a verified sysroot would resolve them.

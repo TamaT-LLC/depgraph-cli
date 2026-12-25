@@ -5,7 +5,8 @@
 //! exposed to rust-analyzer is virtual. Cargo discovery, project configuration,
 //! build scripts, and procedural macro binaries remain outside this boundary.
 //! The only non-repository source is a separately attested bundled sysroot
-//! inventory supplied by core.
+//! inventory supplied by core or, without one, the lang item declarations
+//! compiled into this worker.
 
 use crate::{
     RUST_TOOLCHAIN_BASELINE,
@@ -17,9 +18,9 @@ use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, Symbol};
 use ra_ap_ide_db::{
     RootDatabase,
     base_db::{
-        Crate as BaseCrate, CrateDisplayName, CrateGraphBuilder, CrateName, CrateOrigin,
-        CrateWorkspaceData, DependencyBuilder, Env, FileId, FileSet, LangCrateOrigin, SourceRoot,
-        VfsPath,
+        Crate as BaseCrate, CrateBuilderId, CrateDisplayName, CrateGraphBuilder, CrateName,
+        CrateOrigin, CrateWorkspaceData, DependencyBuilder, Env, FileId, FileSet, LangCrateOrigin,
+        SourceRoot, TargetKind, VfsPath,
     },
     span::Edition,
 };
@@ -647,6 +648,7 @@ struct PendingCrate {
     package_index: usize,
     key: String,
     target: Target,
+    target_kind: TargetKind,
     root_file_id: FileId,
     root_file_raw: u32,
     edition: Edition,
@@ -741,10 +743,9 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         .enumerate()
         .filter(|(_, package)| {
             package.targets.iter().any(|target| target.proc_macro)
-                && !package
-                    .targets
-                    .iter()
-                    .any(|target| supported_target_kind(&target.kind) && !target.proc_macro)
+                && !package.targets.iter().any(|target| {
+                    supported_target_kind(&target.kind).is_some() && !target.proc_macro
+                })
         })
         .map(|(index, _)| index)
         .collect();
@@ -768,8 +769,8 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
     let vfs_started = Instant::now();
     let (
         file_set,
-        sysroot_file_set,
-        file_text,
+        mut library_file_set,
+        mut file_text,
         file_snapshots,
         files_by_path,
         sysroot_files_by_path,
@@ -818,7 +819,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 });
                 continue;
             }
-            if !supported_target_kind(&target.kind) {
+            let Some(target_kind) = supported_target_kind(&target.kind) else {
                 return Err(ProjectModelError::unsupported(
                     Some(&target.src_path),
                     format!(
@@ -826,7 +827,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                         target.kind
                     ),
                 ));
-            }
+            };
             if !target_selected_for_profile(package, target, profile) {
                 continue;
             }
@@ -876,6 +877,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 package_index,
                 key: key.clone(),
                 target: target.clone(),
+                target_kind,
                 root_file_id,
                 root_file_raw,
                 edition,
@@ -903,6 +905,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                     package_index,
                     key: format!("{key}#unit-test"),
                     target: target.clone(),
+                    target_kind,
                     root_file_id,
                     root_file_raw,
                     edition,
@@ -988,7 +991,9 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 Env::default(),
                 CrateOrigin::Lang(origin),
                 Vec::new(),
-                false,
+                TargetKind::Lib {
+                    is_proc_macro: false,
+                },
                 proc_macro_cwd.clone(),
                 workspace_data.clone(),
             );
@@ -1019,6 +1024,17 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 })?;
         }
     }
+    let desugar_items = if has_sysroot {
+        None
+    } else {
+        Some(add_desugar_items_crate(
+            &mut graph,
+            &mut library_file_set,
+            &mut file_text,
+            &proc_macro_cwd,
+            &workspace_data,
+        )?)
+    };
     let mut builder_ids = BTreeMap::new();
     for krate in &pending {
         let package = &packages[krate.package_index];
@@ -1035,7 +1051,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 name: Some(Symbol::intern(&package.name)),
             },
             Vec::new(),
-            false,
+            krate.target_kind,
             proc_macro_cwd.clone(),
             workspace_data.clone(),
         );
@@ -1176,6 +1192,14 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                     )
                 })?;
         }
+        if let Some(to) = desugar_items {
+            graph
+                .add_dep(
+                    from,
+                    DependencyBuilder::new(CrateName::normalize_dashes(DESUGAR_ITEMS_CRATE), to),
+                )
+                .expect("a crate without dependencies cannot close a cycle");
+        }
         for name in &krate.sysroot_dependencies {
             if let Some(to) = sysroot_builder_ids.get(name) {
                 graph
@@ -1265,7 +1289,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
     let mut change = ChangeWithProcMacros::default();
     change.set_roots(vec![
         SourceRoot::new_local(file_set),
-        SourceRoot::new_library(sysroot_file_set),
+        SourceRoot::new_library(library_file_set),
     ]);
     for (file_id, text) in file_text {
         change.change_file(file_id, Some(text));
@@ -1317,6 +1341,48 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         sysroot_crate_instances,
         performance,
     })
+}
+
+const DESUGAR_ITEMS_CRATE: &str = "depgraph-desugar-items";
+
+/// The pinned rust-analyzer drops `for`, `?`, and every range except `a..=b`,
+/// with the calls inside, when the crate graph lacks the lang items of `core`.
+/// This worker-owned crate declares those items for runs without an attested
+/// sysroot. No source names it, and the reported model leaves it out.
+fn add_desugar_items_crate(
+    graph: &mut CrateGraphBuilder,
+    file_set: &mut FileSet,
+    file_text: &mut Vec<(FileId, String)>,
+    proc_macro_cwd: &Arc<AbsPathBuf>,
+    workspace_data: &Arc<CrateWorkspaceData>,
+) -> std::result::Result<CrateBuilderId, ProjectModelError> {
+    let file_id = FileId::from_raw(u32::try_from(file_text.len()).map_err(|_| {
+        ProjectModelError::incomplete(None, "source inventory contains too many files")
+    })?);
+    file_set.insert(
+        file_id,
+        VfsPath::new_virtual_path("/desugar-items/lib.rs".into()),
+    );
+    file_text.push((file_id, include_str!("hir_desugar_items.rs").to_owned()));
+    Ok(graph.add_crate_root(
+        file_id,
+        Edition::Edition2024,
+        None,
+        None,
+        CfgOptions::default(),
+        None,
+        Env::default(),
+        CrateOrigin::Library {
+            repo: None,
+            name: Symbol::intern(DESUGAR_ITEMS_CRATE),
+        },
+        Vec::new(),
+        TargetKind::Lib {
+            is_proc_macro: false,
+        },
+        proc_macro_cwd.clone(),
+        workspace_data.clone(),
+    ))
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -1634,8 +1700,17 @@ fn sorted_dependencies(package: &Package) -> Vec<&Dependency> {
     dependencies
 }
 
-fn supported_target_kind(kind: &str) -> bool {
-    matches!(kind, "lib" | "bin" | "example" | "test" | "bench")
+fn supported_target_kind(kind: &str) -> Option<TargetKind> {
+    match kind {
+        "lib" => Some(TargetKind::Lib {
+            is_proc_macro: false,
+        }),
+        "bin" => Some(TargetKind::Bin),
+        "example" => Some(TargetKind::Example),
+        "test" => Some(TargetKind::Test),
+        "bench" => Some(TargetKind::Bench),
+        _ => None,
+    }
 }
 
 fn target_selected_for_profile(
@@ -2584,7 +2659,8 @@ mod tests {
         assert!(!marker.exists());
         assert_eq!(snapshot.target_triple, "x86_64-unknown-linux-gnu");
         assert_eq!(snapshot.crates.len(), 7);
-        assert_eq!(ra_ap_hir::Crate::all(model.database()).len(), 7);
+        // The worker-owned desugar items crate is the only one beside them.
+        assert_eq!(ra_ap_hir::Crate::all(model.database()).len(), 8);
         assert!(snapshot.files.iter().all(|file| file.path != "app/build.rs"
             && file.path != "app/src/macros.rs"
             && !file.path.starts_with("fake-sysroot/")));

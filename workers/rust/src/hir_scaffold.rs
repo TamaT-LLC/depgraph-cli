@@ -11,7 +11,7 @@ use ra_ap_ide_db::{
     RootDatabase,
     base_db::{
         CrateGraphBuilder, CrateOrigin, CrateWorkspaceData, Env, FileId, FileSet, SourceRoot,
-        VfsPath,
+        TargetKind, VfsPath,
     },
     span::Edition,
 };
@@ -65,7 +65,9 @@ pub fn smoke_inventory_source(source: &[u8], neutral_cwd: &Path) -> Result<HirSm
             name: None,
         },
         Vec::new(),
-        false,
+        TargetKind::Lib {
+            is_proc_macro: false,
+        },
         proc_macro_cwd.into(),
         CrateWorkspaceData {
             target: Err("inventory-only HIR smoke has no target layout".into()),

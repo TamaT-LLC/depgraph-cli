@@ -20,13 +20,19 @@ exclude = ["crates/depgraph-rustc-query"]
 version = "0.7.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/TamaT-LLC/depgraph-cli"
-rust-version = "1.93"
+# rust-analyzer needs 1.98. Keep this at or below 1.99, because the compiler pack
+# builds `depgraph-rustc-wrapper` with its own nightly 1.99.
+rust-version = "1.98"
+
+# `workspace-hack` only unifies features, so nothing imports it or its
+# dependencies, and Cargo would report them all as unused.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
 
 [workspace.metadata.depgraph.rust-analyzer]
-crate-version = "0.0.330"
-revision = "8954b66d43225e62c92e8bbcc8500191b5cceb1e"
-salsa-version = "0.26.1"
+crate-version = "0.0.373"
+revision = "93f48034d8e96a3428438ad77da548025550bf84"
+salsa-version = "0.28.7"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -45,14 +51,14 @@ petgraph = "0.8"
 predicates = "3.1"
 prost = "0.14"
 prost-types = "0.14"
-ra_ap_hir = "=0.0.330"
-ra_ap_ide_db = "=0.0.330"
-ra_ap_syntax = "=0.0.330"
-ra_ap_vfs = "=0.0.330"
+ra_ap_hir = "=0.0.373"
+ra_ap_ide_db = "=0.0.373"
+ra_ap_syntax = "=0.0.373"
+ra_ap_vfs = "=0.0.373"
 rusqlite = { version = "0.37", features = ["bundled", "chrono", "hooks", "limits"] }
-salsa = "=0.26.1"
-salsa-macro-rules = "=0.26.1"
-salsa-macros = "=0.26.1"
+salsa = "=0.28.7"
+salsa-macro-rules = "=0.28.7"
+salsa-macros = "=0.28.7"
 schemars = "=1.2.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }

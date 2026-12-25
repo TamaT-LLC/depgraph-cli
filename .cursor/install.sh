@@ -152,7 +152,7 @@ fi
 # Make the repo-pinned Rust the global default. rust-toolchain.toml already
 # overrides the channel inside the repo, but the supervised build feature stages
 # fixtures into temporary directories outside the repo, where only the rustup
-# default applies. CI sets `rustup default 1.93.1` for the same reason.
+# default applies. CI sets `rustup default 1.101.0` for the same reason.
 RUST_CHANNEL="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$REPO_ROOT/rust-toolchain.toml")"
 if [ -n "$RUST_CHANNEL" ] && command -v rustup >/dev/null 2>&1; then
   log "Setting Rust ${RUST_CHANNEL} as the rustup default"

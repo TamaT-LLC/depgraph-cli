@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 description = "Durable SQLite operation journal for depgraph Agent operations"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "depgraph-operation-runner"
 path = "src/bin/depgraph-operation-runner.rs"

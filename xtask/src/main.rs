@@ -237,9 +237,9 @@ const TARGET_NATIVE_SMOKE_EXPECTATIONS: &[TargetNativeSmokeExpectation] = &[
     },
 ];
 const SBOM_SCOPE: &str = "Scope: package-manager component boundary; system runtimes/toolchains and dependencies embedded inside upstream prebuilt packages are not recursively enumerated.";
-const RUST_ANALYZER_CRATE_VERSION: &str = "0.0.330";
-const RUST_ANALYZER_REVISION: &str = "8954b66d43225e62c92e8bbcc8500191b5cceb1e";
-const SALSA_VERSION: &str = "0.26.1";
+const RUST_ANALYZER_CRATE_VERSION: &str = "0.0.373";
+const RUST_ANALYZER_REVISION: &str = "93f48034d8e96a3428438ad77da548025550bf84";
+const SALSA_VERSION: &str = "0.28.7";
 const RUST_ANALYZER_DIRECT_DEPENDENCIES: &[&str] =
     &["ra_ap_hir", "ra_ap_ide_db", "ra_ap_syntax", "ra_ap_vfs"];
 const SALSA_DIRECT_DEPENDENCIES: &[&str] = &["salsa", "salsa-macro-rules", "salsa-macros"];
@@ -260,7 +260,7 @@ const RUST_SOURCE_COPYRIGHT_SHA256: &str =
 const RUST_SOURCE_LICENSE_MIT_SHA256: &str =
     "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1";
 const RUST_SYSROOT_COMPONENT_SHA256: &str =
-    "cc5465ef70b933d2a80c30472468abb9f8ab297fc767bd6433b2f6f554f4f0e7";
+    "b784c134147f148c68e582dbbca276b06abac01c8c507ec0392064222d6d6134";
 const RUNTIME_COLLECTOR_CONTRACT_VERSION: &str = depgraph_core::RUNTIME_COLLECTOR_CONTRACT_VERSION;
 const RUNTIME_COLLECTOR_ARTIFACT: &str = "depgraph-runtime-collector.mjs";
 const WEB_SEMANTIC_CAPABILITIES: &[&str] = &[
@@ -3883,7 +3883,7 @@ fn release_asset_set_sha256(assets: &[ReleaseAssetEvidence]) -> String {
         hasher.update(asset.bytes.to_string().as_bytes());
         hasher.update([0]);
         hasher.update(asset.sha256.as_bytes());
-        hasher.update([b'\n']);
+        hasher.update(b"\n");
     }
     hex::encode(hasher.finalize())
 }
@@ -8282,7 +8282,7 @@ jobs:
     #[test]
     fn rust_worker_handshake_captures_the_exact_backend_compatibility_unit() -> Result<()> {
         let parsed = parse_worker_handshake(
-            "depgraph-rust-worker 0.5.0 (protocol 1.0; rust-analyzer 0.0.330; rust-analyzer-revision 8954b66d43225e62c92e8bbcc8500191b5cceb1e; salsa 0.26.1)",
+            "depgraph-rust-worker 0.5.0 (protocol 1.0; rust-analyzer 0.0.373; rust-analyzer-revision 93f48034d8e96a3428438ad77da548025550bf84; salsa 0.28.7)",
         )
         .expect("valid Rust worker handshake");
         assert_eq!(parsed.name, "depgraph-rust-worker");
@@ -8291,19 +8291,19 @@ jobs:
         let backend = rust_backend_from_handshake(&parsed)?;
         verify_rust_backend(&backend)?;
         assert_eq!(backend.kind, "rust-analyzer-library");
-        assert_eq!(backend.version, "0.0.330");
-        assert_eq!(backend.revision, "8954b66d43225e62c92e8bbcc8500191b5cceb1e");
-        assert_eq!(backend.salsa_version, "0.26.1");
+        assert_eq!(backend.version, "0.0.373");
+        assert_eq!(backend.revision, "93f48034d8e96a3428438ad77da548025550bf84");
+        assert_eq!(backend.salsa_version, "0.28.7");
         Ok(())
     }
 
     #[test]
     fn rust_worker_handshake_rejects_missing_duplicate_or_unknown_backend_fields() {
         for handshake in [
-            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.330; salsa 0.26.1)",
-            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.330; rust-analyzer 0.0.330; rust-analyzer-revision rev; salsa 0.26.1)",
-            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.330; rust-analyzer-revision rev; salsa 0.26.1; sysroot system)",
-            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.330; salsa 0.26.1; rust-analyzer-revision rev)",
+            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.373; salsa 0.28.7)",
+            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.373; rust-analyzer 0.0.373; rust-analyzer-revision rev; salsa 0.28.7)",
+            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.373; rust-analyzer-revision rev; salsa 0.28.7; sysroot system)",
+            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.373; salsa 0.28.7; rust-analyzer-revision rev)",
         ] {
             let parsed = parse_worker_handshake(handshake);
             assert!(
@@ -8370,9 +8370,9 @@ jobs:
     fn rust_backend_manifest_rejects_unknown_compatibility_fields() {
         let result = serde_json::from_value::<WorkerBackend>(json!({
             "kind": "rust-analyzer-library",
-            "version": "0.0.330",
-            "revision": "8954b66d43225e62c92e8bbcc8500191b5cceb1e",
-            "salsa_version": "0.26.1",
+            "version": "0.0.373",
+            "revision": "93f48034d8e96a3428438ad77da548025550bf84",
+            "salsa_version": "0.28.7",
             "undeclared_backend_input": "system"
         }));
         assert!(result.is_err());
@@ -8381,31 +8381,31 @@ jobs:
     fn rust_analyzer_metadata() -> serde_json::Value {
         json!({
             "metadata": {"depgraph": {"rust-analyzer": {
-                "crate-version": "0.0.330",
-                "revision": "8954b66d43225e62c92e8bbcc8500191b5cceb1e",
-                "salsa-version": "0.26.1"
+                "crate-version": "0.0.373",
+                "revision": "93f48034d8e96a3428438ad77da548025550bf84",
+                "salsa-version": "0.28.7"
             }}},
             "packages": [
                 {
                     "name": "depgraph-rust-worker",
                     "source": null,
                     "dependencies": [
-                        {"name":"ra_ap_hir","req":"=0.0.330","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"ra_ap_ide_db","req":"=0.0.330","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"ra_ap_syntax","req":"=0.0.330","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"ra_ap_vfs","req":"=0.0.330","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"salsa","req":"=0.26.1","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"salsa-macro-rules","req":"=0.26.1","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"salsa-macros","req":"=0.26.1","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]}
+                        {"name":"ra_ap_hir","req":"=0.0.373","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"ra_ap_ide_db","req":"=0.0.373","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"ra_ap_syntax","req":"=0.0.373","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"ra_ap_vfs","req":"=0.0.373","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"salsa","req":"=0.28.7","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"salsa-macro-rules","req":"=0.28.7","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"salsa-macros","req":"=0.28.7","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]}
                     ]
                 },
-                {"name":"ra_ap_hir","version":"0.0.330","source":"registry+test"},
-                {"name":"ra_ap_ide_db","version":"0.0.330","source":"registry+test"},
-                {"name":"ra_ap_syntax","version":"0.0.330","source":"registry+test"},
-                {"name":"ra_ap_vfs","version":"0.0.330","source":"registry+test"},
-                {"name":"salsa","version":"0.26.1","source":"registry+test"},
-                {"name":"salsa-macro-rules","version":"0.26.1","source":"registry+test"},
-                {"name":"salsa-macros","version":"0.26.1","source":"registry+test"}
+                {"name":"ra_ap_hir","version":"0.0.373","source":"registry+test"},
+                {"name":"ra_ap_ide_db","version":"0.0.373","source":"registry+test"},
+                {"name":"ra_ap_syntax","version":"0.0.373","source":"registry+test"},
+                {"name":"ra_ap_vfs","version":"0.0.373","source":"registry+test"},
+                {"name":"salsa","version":"0.28.7","source":"registry+test"},
+                {"name":"salsa-macro-rules","version":"0.28.7","source":"registry+test"},
+                {"name":"salsa-macros","version":"0.28.7","source":"registry+test"}
             ]
         })
     }
@@ -8587,11 +8587,11 @@ jobs:
     #[test]
     fn rust_analyzer_dependency_gate_rejects_non_exact_direct_requirements() {
         let mut metadata = rust_analyzer_metadata();
-        metadata["packages"][0]["dependencies"][0]["req"] = json!("^0.0.330");
+        metadata["packages"][0]["dependencies"][0]["req"] = json!("^0.0.373");
         let error = verify_rust_analyzer_dependencies(&metadata)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("pinned to =0.0.330"), "{error}");
+        assert!(error.contains("pinned to =0.0.373"), "{error}");
     }
 
     #[test]
@@ -8602,7 +8602,7 @@ jobs:
             .unwrap()
             .push(json!({
                 "name": "ra_ap_base_db",
-                "req": "=0.0.330",
+                "req": "=0.0.373",
                 "kind": null,
                 "source": "registry+test",
                 "optional": false,
@@ -8622,7 +8622,7 @@ jobs:
         let error = verify_rust_analyzer_dependencies(&metadata)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("registry version 0.0.330"), "{error}");
+        assert!(error.contains("registry version 0.0.373"), "{error}");
     }
 
     #[test]
@@ -8640,7 +8640,7 @@ jobs:
         let mut metadata = rust_analyzer_metadata();
         metadata["packages"].as_array_mut().unwrap().push(json!({
             "name": "ra_ap_project_model",
-            "version": "0.0.330",
+            "version": "0.0.373",
             "source": "registry+test"
         }));
         let error = verify_rust_analyzer_dependencies(&metadata)

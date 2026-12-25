@@ -254,10 +254,10 @@ pub fn plan_repository_profiles(
             .contains(&ProfileLanguage::Rust)
             .then(|| ProfileToolchainGuidance {
                 language: ProfileLanguage::Rust,
-                required_baseline: "1.93.1".to_owned(),
+                required_baseline: "1.101.0".to_owned(),
                 selection: "installed-verified-baseline-or-host-default".to_owned(),
                 remediation:
-                    "rustup toolchain install 1.93.1 --profile minimal --component rust-src"
+                    "rustup toolchain install 1.101.0 --profile minimal --component rust-src"
                         .to_owned(),
             })
             .into_iter()
@@ -691,10 +691,10 @@ mod tests {
             preview.toolchain_guidance[0],
             ProfileToolchainGuidance {
                 language: ProfileLanguage::Rust,
-                required_baseline: "1.93.1".to_owned(),
+                required_baseline: "1.101.0".to_owned(),
                 selection: "installed-verified-baseline-or-host-default".to_owned(),
                 remediation:
-                    "rustup toolchain install 1.93.1 --profile minimal --component rust-src"
+                    "rustup toolchain install 1.101.0 --profile minimal --component rust-src"
                         .to_owned(),
             }
         );

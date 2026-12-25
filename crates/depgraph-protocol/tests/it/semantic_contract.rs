@@ -3434,7 +3434,7 @@ fn promote_rust_profile_to_semantic_complete(events: &mut [Value]) {
                     "rust_hir_sysroot_crate_count": 3,
                     "rust_hir_project_external_count": 0,
                     "rust_hir_sysroot_contract_version": "rust-src-data-tree-v1",
-                    "rust_hir_sysroot_component_version": "1.93.1+rustc.01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf",
+                    "rust_hir_sysroot_component_version": "1.101.0+rustc.4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
                     "rust_hir_sysroot_source_layout": "rustup-rust-src-library-v1",
                     "crate_graph_source": "confined-cargo-metadata",
                     "cargo_metadata_input": "confined-mirror",
@@ -3446,16 +3446,16 @@ fn promote_rust_profile_to_semantic_complete(events: &mut [Value]) {
                         "selection": "installed-verified-baseline",
                         "status": "compatible",
                         "rustc": {
-                            "command": "rustc 1.93.1",
-                            "release": "1.93.1",
-                            "commit_hash": "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf",
+                            "command": "rustc 1.101.0",
+                            "release": "1.101.0",
+                            "commit_hash": "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
                             "host": "test-host",
                             "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         },
                         "cargo": {
-                            "command": "cargo 1.93.1",
-                            "release": "1.93.1",
-                            "commit_hash": "083ac5135f967fd9dc906ab057a2315861c7a80d",
+                            "command": "cargo 1.101.0",
+                            "release": "1.101.0",
+                            "commit_hash": "6b5fa4792519f6f5da5af5cc67d7f00ae8170532",
                             "host": "test-host",
                             "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                         }

@@ -12,7 +12,7 @@ const MISSING_MANIFEST: &str = "packaged installation is missing release-manifes
 
 #[test]
 fn required_release_manifest_is_one_way_and_stops_worker_lookup() {
-    // The test executable lives in target/<profile>/deps, which has no release
+    // The test executable lives under target/<profile>, which has no release
     // manifest and is not a packaged bin/ + libexec/ layout.
     assert!(!release_manifest_required());
     let before = locate_worker(AdapterKind::Go)

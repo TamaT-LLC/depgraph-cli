@@ -459,30 +459,24 @@ impl ProtocolValidator {
         observe(&event);
         if self.retain_graph_events {
             match &event {
-                ProtocolEvent::NodeUpsert(upsert) => {
-                    if !self.nodes.contains_key(&upsert.node.id) {
-                        self.nodes
-                            .insert(upsert.node.id.clone(), upsert.node.clone());
-                    }
+                ProtocolEvent::NodeUpsert(upsert) if !self.nodes.contains_key(&upsert.node.id) => {
+                    self.nodes
+                        .insert(upsert.node.id.clone(), upsert.node.clone());
                 }
-                ProtocolEvent::EdgeUpsert(upsert) => {
-                    if !self.edges.contains_key(&upsert.edge.id) {
-                        self.edges
-                            .insert(upsert.edge.id.clone(), upsert.edge.clone());
-                    }
+                ProtocolEvent::EdgeUpsert(upsert) if !self.edges.contains_key(&upsert.edge.id) => {
+                    self.edges
+                        .insert(upsert.edge.id.clone(), upsert.edge.clone());
                 }
-                ProtocolEvent::DependencySite(site) => {
-                    if !self.sites.contains_key(&site.site.id) {
-                        self.sites.insert(site.site.id.clone(), site.site.clone());
-                    }
+                ProtocolEvent::DependencySite(site) if !self.sites.contains_key(&site.site.id) => {
+                    self.sites.insert(site.site.id.clone(), site.site.clone());
                 }
-                ProtocolEvent::Diagnostic(diagnostic) => {
-                    if !self.diagnostics.contains_key(&diagnostic.diagnostic.id) {
-                        self.diagnostics.insert(
-                            diagnostic.diagnostic.id.clone(),
-                            diagnostic.diagnostic.clone(),
-                        );
-                    }
+                ProtocolEvent::Diagnostic(diagnostic)
+                    if !self.diagnostics.contains_key(&diagnostic.diagnostic.id) =>
+                {
+                    self.diagnostics.insert(
+                        diagnostic.diagnostic.id.clone(),
+                        diagnostic.diagnostic.clone(),
+                    );
                 }
                 _ => {}
             }
@@ -4101,7 +4095,7 @@ fn validate_rust_semantic_completeness(
         ("rust_hir_sysroot_contract_version", "rust-src-data-tree-v1"),
         (
             "rust_hir_sysroot_component_version",
-            "1.93.1+rustc.01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf",
+            "1.101.0+rustc.4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
         ),
         (
             "rust_hir_sysroot_source_layout",
@@ -4218,7 +4212,7 @@ fn validate_verified_rust_toolchain_attestation(profile: &Profile) -> Result<(),
         let Some(identity) = attestation.get(tool).and_then(Value::as_object) else {
             return false;
         };
-        identity.get("release").and_then(Value::as_str) == Some("1.93.1")
+        identity.get("release").and_then(Value::as_str) == Some("1.101.0")
             && identity.get("commit_hash").and_then(Value::as_str) == Some(commit)
             && identity
                 .get("host")
@@ -4234,8 +4228,8 @@ fn validate_verified_rust_toolchain_attestation(profile: &Profile) -> Result<(),
                             .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 })
     };
-    if !identity_matches("rustc", "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf")
-        || !identity_matches("cargo", "083ac5135f967fd9dc906ab057a2315861c7a80d")
+    if !identity_matches("rustc", "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25")
+        || !identity_matches("cargo", "6b5fa4792519f6f5da5af5cc67d7f00ae8170532")
         || attestation["rustc"]["host"] != attestation["cargo"]["host"]
     {
         return invariant(format!(
@@ -4634,21 +4628,20 @@ fn validate_aggregate_profile_coverage(
         );
     }
 
-    for blocking_reason in ["rust-hir-backend-failure"] {
-        if profiles.values().any(|profile| {
-            profile
-                .reasons
-                .iter()
-                .any(|reason| reason == blocking_reason)
-        }) && !aggregate
+    let blocking_reason = "rust-hir-backend-failure";
+    if profiles.values().any(|profile| {
+        profile
             .reasons
             .iter()
             .any(|reason| reason == blocking_reason)
-        {
-            return invariant(format!(
-                "scan coverage omits blocking profile reason {blocking_reason}"
-            ));
-        }
+    }) && !aggregate
+        .reasons
+        .iter()
+        .any(|reason| reason == blocking_reason)
+    {
+        return invariant(format!(
+            "scan coverage omits blocking profile reason {blocking_reason}"
+        ));
     }
     Ok(())
 }

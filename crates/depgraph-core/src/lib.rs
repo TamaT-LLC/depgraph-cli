@@ -199,11 +199,11 @@ pub const FRAMEWORK_BUILD_GATE_CONTRACT_VERSION: &str =
     "dynamic-framework-evidence-release-gate-v1";
 pub const FRAMEWORK_BUILD_CONVERTER_ARTIFACT: &str = "libexec/depgraph-web-build-evidence.mjs";
 pub const RUST_SYSROOT_DATA_TREE_CONTRACT_VERSION: &str = "rust-src-data-tree-v1";
-pub const RUST_SYSROOT_TOOLCHAIN_VERSION: &str = "1.93.1";
-pub const RUST_SYSROOT_TOOLCHAIN_COMMIT: &str = "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf";
+pub const RUST_SYSROOT_TOOLCHAIN_VERSION: &str = "1.101.0";
+pub const RUST_SYSROOT_TOOLCHAIN_COMMIT: &str = "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25";
 pub const RUST_SYSROOT_COMPONENT_NAME: &str = "rust-stdlib-source";
 pub const RUST_SYSROOT_COMPONENT_VERSION: &str =
-    "1.93.1+rustc.01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf";
+    "1.101.0+rustc.4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25";
 pub const RUST_SYSROOT_COMPONENT_ROOT: &str = "libexec/rust-sysroot";
 pub const RUST_SYSROOT_SOURCE_LAYOUT: &str = "rustup-rust-src-library-v1";
 pub const RUST_SYSROOT_LICENSE_EXPRESSION: &str = "MIT OR Apache-2.0";

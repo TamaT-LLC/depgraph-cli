@@ -788,7 +788,7 @@ async fn doctor_summary_with_diagnostic_root(
 
 fn doctor_supported_baselines() -> BTreeMap<String, String> {
     BTreeMap::from([
-        ("rust".to_owned(), "1.93.1".to_owned()),
+        ("rust".to_owned(), "1.101.0".to_owned()),
         ("go".to_owned(), "1.27.5".to_owned()),
         ("node".to_owned(), "24.18.0".to_owned()),
         ("python3".to_owned(), "3.11".to_owned()),
@@ -865,11 +865,11 @@ fn doctor_toolchain_remediation(toolchains: &BTreeMap<String, String>) -> BTreeM
     let mut remediation = BTreeMap::new();
     if toolchains
         .get("rust")
-        .is_none_or(|version| !version.starts_with("rustc 1.93.1 "))
+        .is_none_or(|version| !version.starts_with("rustc 1.101.0 "))
     {
         remediation.insert(
             "rust".to_owned(),
-            "safe HIR automatically selects an already-installed verified Rust 1.93.1 pair; if it is unavailable, run `rustup toolchain install 1.93.1 --profile minimal --component rust-src`; depgraph never installs or switches toolchains automatically"
+            "safe HIR automatically selects an already-installed verified Rust 1.101.0 pair; if it is unavailable, run `rustup toolchain install 1.101.0 --profile minimal --component rust-src`; depgraph never installs or switches toolchains automatically"
                 .to_owned(),
         );
     }
@@ -915,13 +915,15 @@ mod tests {
         let rust = remediation.get("rust").expect("Rust remediation");
         assert!(rust.contains("automatically selects"));
         assert!(
-            rust.contains("rustup toolchain install 1.93.1 --profile minimal --component rust-src")
+            rust.contains(
+                "rustup toolchain install 1.101.0 --profile minimal --component rust-src"
+            )
         );
         assert!(rust.contains("never installs or switches"));
 
         let baseline = BTreeMap::from([(
             "rust".to_owned(),
-            "rustc 1.93.1 (01f6ddf75 2026-02-11)".to_owned(),
+            "rustc 1.101.0 (4fe83d837 2026-12-22)".to_owned(),
         )]);
         assert!(doctor_toolchain_remediation(&baseline).is_empty());
     }

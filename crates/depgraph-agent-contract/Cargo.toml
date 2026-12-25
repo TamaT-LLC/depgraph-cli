@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 description = "Closed, versioned Agent DTO contracts for depgraph MCP tools"
 
+[lints]
+workspace = true
+
 [dependencies]
 chacha20poly1305.workspace = true
 depgraph-core = { path = "../depgraph-core" }

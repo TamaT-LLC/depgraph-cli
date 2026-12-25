@@ -410,7 +410,7 @@ fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
 fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
 
-    // Rust 1.93 does not expose by-handle volume serial and file index
+    // Rust 1.101 does not expose by-handle volume serial and file index
     // accessors on stable. Replacement is already prevented by the
     // non-delete-shared root/parent handles and the non-write/delete-shared
     // final handle, so this baseline-stable metadata comparison corroborates
