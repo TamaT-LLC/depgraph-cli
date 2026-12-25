@@ -188,7 +188,7 @@ async fn resolve_build_inner(
     // が current の間は古い親に戻って build を重ねることも許可しない。
     let base_scan_id = store.latest_successful_id()?;
     let current = store.current_snapshot_id()?;
-    service.bind_snapshot_root(&mut store)?;
+    service.bind_build_base(&mut store, base_scan_id.as_deref())?;
     if let Some(id) = &base_scan_id
         && store.scan(id)?.is_none()
     {
