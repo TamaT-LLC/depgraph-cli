@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   aggregateReport,
@@ -543,6 +544,50 @@ test("strict の attempt で全件が未対応か照会エラーなら影響な�
     assert.equal(report.incomplete, true);
     assert.doesNotMatch(renderComment(report), /影響ルート 0 件|見つかりませんでした/);
   }
+});
+
+test("scan の状態によらず照会が全件エラーなら影響範囲を未判定にする", async () => {
+  const { runGit } = fakeGit("M\0src/a.ts\0M\0src/b.ts\0D\0gone.ts\0");
+  const failure = { exitCode: 3, stdout: "", stderr: "error: read-only store is unavailable\n" };
+  for (const scan of [
+    { scanExitCode: 0, status: "ok" },
+    { scanExitCode: 3, scanOutput: { scan_id: "s", status: "partial" }, status: "partial" },
+    { scanExitCode: 1, scanOutput: { scan_id: "s", status: "policy_failed" }, status: "policy_violation" },
+  ]) {
+    for (const impactMode of ["per-file", "changed-set"]) {
+      const { status, ...input } = scan;
+      const report = await collectReport({
+        ...collectFixture(), ...input, impactMode, runGit,
+        runDepgraph: async (args) => (args.includes("--help")
+          ? { exitCode: 0, stdout: "Usage: depgraph impact [OPTIONS] [SELECTOR]\n", stderr: "" }
+          : failure),
+      });
+      const label = `${status} ${impactMode}`;
+      assert.equal(report.scan.status, status, label);
+      assert.deepEqual(report.changed_files.map((file) => file.status), ["error", "error", "deleted"], label);
+      assert.equal(report.scan.impact_available, false, label);
+      assert.equal(report.incomplete, true, label);
+      const body = renderComment(report);
+      assert.match(body, /影響範囲は未判定/, label);
+      assert.doesNotMatch(body, /影響ルート 0 件|見つかりませんでした/, label);
+    }
+  }
+});
+
+test("正常な 0 件、未対応のみ、一部成功、削除のみは影響範囲を未判定にしない", () => {
+  const ok = { change: "M", path: "a.ts", result: okResult([]) };
+  const unmapped = { change: "M", path: "b.md", result: { status: "unmapped", exitCode: 0, message: "no node" } };
+  const error = { change: "M", path: "c.ts", result: { status: "error", exitCode: 3, message: "limit" } };
+  const deleted = { change: "D", path: "d.ts", result: { status: "deleted" } };
+  for (const [files, incomplete] of [[[ok], false], [[unmapped], false], [[ok, error], true], [[deleted], false], [[], false]]) {
+    const report = reportFixture({ files });
+    const label = files.map((file) => file.result.status).join("+");
+    assert.equal(report.scan.impact_available, undefined, label);
+    assert.equal(report.incomplete, incomplete, label);
+    assert.equal(report.totals.impacted, 0, label);
+  }
+  // 未対応のファイルは影響の有無を示さないため、残りがすべてエラーなら 0 件とは言えない。
+  assert.equal(reportFixture({ files: [unmapped, error] }).scan.impact_available, false);
 });
 
 test("attempt ID がなく変更ファイルもない場合でも未解析を表示する", async () => {
@@ -1411,6 +1456,40 @@ test("Action のパスにシンボリックリンクがあっても集計と描�
     assert.match(body, /scan interrupted/);
     assert.doesNotMatch(body, /影響ルート 0 件|見つかりませんでした/);
     assert.match(readFileSync(ACTION_YML, "utf8").split("id: collect")[1], /SCAN_STDERR_PATH: .*scan-stderr-path/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("collect は scan 成功後の照会失敗を空の impacted-count にし、正常な 0 件と区別する", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pr-impact outputs "));
+  try {
+    const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd });
+    git("init", "--quiet");
+    git("commit", "--no-gpg-sign", "--allow-empty", "-m", "base");
+    writeFileSync(join(cwd, "a.ts"), "export const a = 1;\n");
+    git("add", "a.ts");
+    git("commit", "--no-gpg-sign", "-m", "head");
+    const depgraph = join(cwd, "depgraph");
+    const envelope = JSON.stringify({
+      schema_version: "1.0", command: "impact", scan_id: "s",
+      data: { ...okResult([]).data, root: node("file-root", "file", "a.ts", { locator: "file://a.ts", properties: { path: "a.ts" } }) },
+    });
+    const run = (script) => {
+      writeFileSync(depgraph, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      const outputs = join(cwd, "outputs");
+      rmSync(outputs, { force: true });
+      execFileSync(process.execPath, [fileURLToPath(new URL("collect.mjs", ACTION_YML))], {
+        cwd,
+        env: {
+          PATH: process.env.PATH, DEPGRAPH_BIN: depgraph, DEPGRAPH_STORE: join(cwd, "store.db"), BASE_REF: "HEAD~1",
+          SCAN_EXIT_CODE: "0", IMPACT_MODE: "per-file", REPORT_PATH: join(cwd, "report.json"), GITHUB_OUTPUT: outputs,
+        },
+      });
+      return readOutputs(readFileSync(outputs, "utf8"));
+    };
+    assert.deepEqual(run("echo 'error: store is unavailable' >&2; exit 3"), { "impacted-count": "", "scan-status": "ok" });
+    assert.deepEqual(run(`cat <<'JSON'\n${envelope}\nJSON`), { "impacted-count": "0", "scan-status": "ok" });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

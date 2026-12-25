@@ -965,8 +965,9 @@ impl DepgraphService {
                 .map_err(DepgraphServiceError::store_operation)?
         {
             after = scan.source_revision;
-        } else if after.as_deref() == Some(before) {
-            // 過去の作業ツリーに現在の未コミット差分を適用しない。
+        }
+        if after.as_deref() == Some(before) {
+            // 未コミットの差分は照会時点の作業ツリーを表し、scan した内容とは限らない。
             return Ok(None);
         }
         check_impact_cancellation(cancellation)?;
@@ -3826,10 +3827,7 @@ mod impact_selection_store_tests {
         revision: &str,
         before: bool,
     ) -> anyhow::Result<()> {
-        store.start_scan_with_revision(id, root, false, Some(revision))?;
         let mut events = vec![
-            json!({"event":"scan_started","root":root,"project_code_executed":false,"safe_mode":true}),
-            json!({"event":"profile_declared","profile":{"id":"prod","language":"web","features":[],"environment":{},"properties":{}}}),
             json!({"event":"node_upsert","node":node("caller","file",Some("app.ts"))}),
             json!({"event":"node_upsert","node":node("suite","file",Some("app.test.ts"))}),
             json!({"event":"edge_upsert","edge":edge("test-app","suite","caller","prod")}),
@@ -3839,6 +3837,22 @@ mod impact_selection_store_tests {
             events
                 .push(json!({"event":"edge_upsert","edge":edge("app-old","caller","old","prod")}));
         }
+        seed_events(store, root, id, revision, events)
+    }
+
+    fn seed_events(
+        store: &mut Store,
+        root: &Path,
+        id: &str,
+        revision: &str,
+        graph: Vec<serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        store.start_scan_with_revision(id, root, false, Some(revision))?;
+        let mut events = vec![
+            json!({"event":"scan_started","root":root,"project_code_executed":false,"safe_mode":true}),
+            json!({"event":"profile_declared","profile":{"id":"prod","language":"web","features":[],"environment":{},"properties":{}}}),
+        ];
+        events.extend(graph);
         let coverage = CoverageRecord {
             profiles: 1,
             completeness: vec!["syntax-complete".into()],
@@ -3855,6 +3869,134 @@ mod impact_selection_store_tests {
             store.ingest_event(&event)?;
         }
         store.finish_scan(id, "completed", None, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn python_moves_use_scanned_content_instead_of_the_current_worktree() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let temp = tempfile::tempdir()?;
+        // Git 差分は scan の root が正規化済みの root と一致するときだけ使われる。
+        let root = temp.path().canonicalize()?.join("repo");
+        let path = temp.path().join("cache/store.db");
+        fs::create_dir(&root)?;
+        run_git(&root, &["init", "--quiet"]);
+        let source = "def run():\n    return 1\n";
+        fs::write(root.join("old.py"), source)?;
+        run_git(&root, &["add", "old.py"]);
+        let commit = [
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "--quiet",
+            "-m",
+            "fixture",
+        ];
+        run_git(&root, &commit);
+        let revision = run_git(&root, &["rev-parse", "HEAD"]);
+        let mut store = Store::open(&path)?;
+        let mut scan = |id: &str, revision: &str, file: &str, hash: Option<char>| {
+            let mut file_node = node(id, "file", Some(file));
+            file_node.properties["language"] = json!("python");
+            if let Some(hash) = hash {
+                file_node.properties["content_hash"] =
+                    json!(format!("sha256:{}", hash.to_string().repeat(64)));
+            }
+            let mut symbol = node(&format!("{id}-run"), "symbol", Some(file));
+            symbol.properties = json!({
+                "language":"python", "path":file, "symbol_kind":"function",
+                "start_line":1, "start_column":1, "end_line":2, "end_column":13,
+                "canonical_identity":{"resolver_identity":format!("{file}#run:0")}
+            });
+            seed_events(
+                &mut store,
+                &root,
+                id,
+                revision,
+                vec![
+                    json!({"event":"node_upsert","node":file_node}),
+                    json!({"event":"node_upsert","node":symbol}),
+                ],
+            )
+        };
+        let service = DepgraphService::new(DepgraphServiceConfig::new(
+            &root,
+            &path,
+            DepgraphCapabilitySet::read_only(),
+            DepgraphServiceLimits::default(),
+        )?);
+        let deleted = |base: &str, target: &str| -> anyhow::Result<Vec<String>> {
+            let token = CancellationToken::new();
+            let result = service.deleted_code_impact_between(
+                &mut service.start_snapshot_request_for_scan(base, &token)?,
+                &mut service.start_snapshot_request_for_scan(target, &token)?,
+                &ImpactFilters::new(None, vec![], vec![], 10, 10)?,
+                &token,
+            )?;
+            Ok(result.deleted_nodes.into_iter().map(|n| n.id).collect())
+        };
+        let is_exact_rename = || -> anyhow::Result<bool> {
+            let changes = crate::read_git_changed_set(&root, &revision)?;
+            Ok(changes.changes.iter().any(|change| {
+                change.status == "renamed"
+                    && change.similarity == Some(100)
+                    && change.new_path.as_deref() == Some("new.py")
+            }))
+        };
+        let edit_new = |contents: &str| -> anyhow::Result<()> {
+            fs::write(root.join("new.py"), contents)?;
+            run_git(&root, &["add", "--all"]);
+            Ok(())
+        };
+        let survived = Vec::<String>::new();
+        let removed = ["before", "before-run"];
+        let removed_legacy = ["legacy", "legacy-run"];
+        scan("before", &revision, "old.py", Some('a'))?;
+
+        // 宣言の名前と位置が同じでも、scan した本体が違えば旧ファイルは削除である。
+        fs::remove_file(root.join("old.py"))?;
+        edit_new(&source.replace("return 1", "return 2"))?;
+        scan("replaced", &revision, "new.py", Some('b'))?;
+        assert!(!is_exact_rename()?);
+        assert_eq!(deleted("before", "replaced")?, removed);
+        // scan 後に同じ内容へ編集しても、固定した比較先の判定は変わらない。
+        edit_new(source)?;
+        assert!(is_exact_rename()?);
+        assert_eq!(deleted("before", "replaced")?, removed);
+
+        // 同じ内容の移動は、scan 後に編集しても元へ戻しても残す。
+        scan("moved", &revision, "new.py", Some('a'))?;
+        assert_eq!(deleted("before", "moved")?, survived);
+        edit_new("VALUE = 'edited'\n")?;
+        assert!(!is_exact_rename()?);
+        assert_eq!(deleted("before", "moved")?, survived);
+        fs::remove_file(root.join("new.py"))?;
+        fs::write(root.join("old.py"), source)?;
+        run_git(&root, &["add", "--all"]);
+        assert!(!is_exact_rename()?);
+        assert_eq!(deleted("before", "moved")?, survived);
+
+        // ハッシュのない過去の scan では、未コミットの差分を根拠にしない。
+        run_git(&root, &["mv", "old.py", "new.py"]);
+        assert!(is_exact_rename()?);
+        scan("legacy", &revision, "old.py", None)?;
+        scan("legacy-moved", &revision, "new.py", None)?;
+        assert_eq!(deleted("legacy", "legacy-moved")?, removed_legacy);
+
+        // コミット間の R100 は、ハッシュのない scan を補う。
+        run_git(&root, &commit);
+        let moved = run_git(&root, &["rev-parse", "HEAD"]);
+        scan("legacy-committed", &moved, "new.py", None)?;
+        assert_eq!(deleted("legacy", "legacy-committed")?, survived);
+        edit_new("VALUE = 'edited'\n")?;
+        assert_eq!(deleted("legacy", "legacy-committed")?, survived);
+        // コミットは R100 でも、scan した内容が違えば移動とはみなさない。
+        scan("committed-then-edited", &moved, "new.py", Some('c'))?;
+        assert_eq!(deleted("before", "committed-then-edited")?, removed);
+        assert_eq!(deleted("legacy", "committed-then-edited")?, survived);
         Ok(())
     }
 

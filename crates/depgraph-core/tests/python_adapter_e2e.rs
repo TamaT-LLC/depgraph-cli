@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use anyhow::Result;
 use depgraph_core::{
@@ -13,6 +13,8 @@ use depgraph_core::{
     worker::{detect_adapters, repository::AdapterKind},
 };
 use depgraph_store::Store;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn service(root: &Path, db: &Path) -> Result<DepgraphService> {
     Ok(DepgraphService::new(DepgraphServiceConfig::new(
@@ -454,6 +456,127 @@ async fn failed_python_output_is_discarded_without_caching_the_degraded_graph() 
         store.latest_successful_id()?.as_ref(),
         Some(&outcome.scan_id)
     );
+    Ok(())
+}
+
+#[test]
+fn python_content_hashes_satisfy_the_protocol_schema_and_safe_validation() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    fs::write(root.join("app.py"), "import os\r\ndef run(): pass\r\n")?;
+    fs::write(root.join("broken.py"), "def bad(:\n")?;
+    fs::write(root.join("latin.py"), b"# \xe9\n")?;
+    fs::write(root.join("huge.py"), "#".repeat((1 << 20) + 1))?;
+    fs::write(root.join("requirements.txt"), "requests\n")?;
+    let worker = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../workers/python/depgraph_python_worker.py");
+    let output = Command::new("python3")
+        .args(["-I", "-B", "-S"])
+        .arg(worker)
+        .arg("--root")
+        .arg(root)
+        .args(["--scan-id", "schema"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+    let validated = depgraph_protocol::validate_safe_ndjson(output.stdout.as_slice())?;
+    let schema: Value = serde_json::from_str(depgraph_protocol::PROTOCOL_SCHEMA)?;
+    let validator = jsonschema::validator_for(&schema)?;
+    let mut hashes = BTreeMap::new();
+    let mut events = 0;
+    for line in output.stdout.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        events += 1;
+        let event: Value = serde_json::from_slice(line)?;
+        let errors = validator
+            .iter_errors(&event)
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>();
+        assert!(errors.is_empty(), "{event}: {errors:?}");
+        if event["node"]["kind"] == "file" {
+            let properties = &event["node"]["properties"];
+            hashes.insert(
+                properties["path"].as_str().expect("path").to_owned(),
+                properties.get("content_hash").cloned(),
+            );
+        }
+    }
+    assert_eq!(events, validated.events.len());
+    let mut expected = BTreeMap::from([("huge.py".to_owned(), None)]);
+    for name in ["app.py", "broken.py", "latin.py", "requirements.txt"] {
+        let digest = format!("sha256:{:x}", Sha256::digest(fs::read(root.join(name))?));
+        expected.insert(name.to_owned(), Some(Value::String(digest)));
+    }
+    assert_eq!(hashes, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_impact_compares_scanned_python_contents() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?.join("project");
+    fs::create_dir_all(root.join("pkg"))?;
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args(["-c", "user.name=Fixture"])
+            .args(["-c", "user.email=test@example.invalid"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "--quiet"]);
+    let source = "def run():\n    return 1\n";
+    fs::write(root.join("old.py"), source)?;
+    fs::write(root.join("pkg/__init__.py"), "")?;
+    git(&["add", "--all"]);
+    git(&["commit", "--no-gpg-sign", "--quiet", "-m", "base"]);
+    let service = service(&root, &temp.path().join("graph.sqlite"))?;
+    let deleted = |base: &str, target: &str| -> Result<Vec<String>> {
+        let token = CancellationToken::new();
+        let result = service.deleted_code_impact_between(
+            &mut service.start_snapshot_request_for_scan(base, &token)?,
+            &mut service.start_snapshot_request_for_scan(target, &token)?,
+            &ImpactFilters::new(None, vec![], vec![], 100, 100)?,
+            &token,
+        )?;
+        let mut names = result
+            .deleted_nodes
+            .into_iter()
+            .map(|node| node.display_name)
+            .collect::<Vec<_>>();
+        names.sort();
+        Ok(names)
+    };
+    let survived = Vec::<String>::new();
+    let base = cached_scan(&service, false).await?;
+
+    // 1. 旧ファイルを消し、本体だけ違う新ファイルを足す。
+    fs::remove_file(root.join("old.py"))?;
+    fs::write(root.join("new.py"), source.replace("return 1", "return 2"))?;
+    git(&["add", "--all"]);
+    let replaced = cached_scan(&service, false).await?;
+    assert_eq!(deleted(&base, &replaced)?, ["old.py", "run"]);
+    // 2. scan 後に旧ファイルと同じ内容へ編集する。
+    fs::write(root.join("new.py"), source)?;
+    git(&["add", "--all"]);
+    assert_eq!(deleted(&base, &replaced)?, ["old.py", "run"]);
+    // 3. 未コミットの同じ内容の移動。
+    let moved = cached_scan(&service, false).await?;
+    assert_eq!(deleted(&base, &moved)?, survived);
+    // 4. scan 後に移動を元へ戻す。
+    git(&["mv", "new.py", "old.py"]);
+    assert_eq!(deleted(&base, &moved)?, survived);
+
+    // パッケージをまたぐ移動も同じ規則で判定する。
+    git(&["mv", "old.py", "pkg/run.py"]);
+    let nested = cached_scan(&service, false).await?;
+    assert_eq!(deleted(&base, &nested)?, survived);
+    git(&["mv", "pkg/run.py", "old.py"]);
+    assert_eq!(deleted(&base, &nested)?, survived);
     Ok(())
 }
 

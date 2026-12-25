@@ -153,11 +153,14 @@ pub(crate) fn compare_snapshots(
     // 同じ locator を持つ未解決の依存先が複数あり得る。ID 一致を先に確定し、
     // 残りも比較先の各ノードを一度だけ使って照合する。
     if !removed.is_empty() && !added.is_empty() {
+        let mut keys = BTreeMap::new();
+        let target_functions = function_keys(target, &target_files, &mut keys, cancellation)?;
+        let base_functions = function_keys(base, &base_files, &mut keys, cancellation)?;
         let mut candidates = BTreeMap::<_, Vec<_>>::new();
         for node in &target.nodes {
             check_impact_cancellation(cancellation)?;
             if added.contains(node.id.as_str())
-                && let Some(key) = profile_independent_key(node, &target_files)
+                && let Some(key) = profile_independent_key(node, &target_files, &target_functions)
             {
                 candidates.entry(key).or_default().push(node.id.as_str());
             }
@@ -165,7 +168,7 @@ pub(crate) fn compare_snapshots(
         for node in &base.nodes {
             check_impact_cancellation(cancellation)?;
             if removed.contains(node.id.as_str())
-                && let Some(key) = profile_independent_key(node, &base_files)
+                && let Some(key) = profile_independent_key(node, &base_files, &base_functions)
                 && let Some(id) = candidates.get_mut(&key).and_then(Vec::pop)
             {
                 added.remove(id);
@@ -173,11 +176,18 @@ pub(crate) fn compare_snapshots(
             }
         }
     }
-    if missing_python_file
-        && !added.is_empty()
-        && let Some(changes) = git_changes()?
-    {
-        preserve_python_moves(base, target, &changes, &mut removed, &added, cancellation)?;
+    if !removed.is_empty() {
+        preserve_collapsed_environments(base, target, &mut removed, cancellation)?;
+    }
+    if missing_python_file && !added.is_empty() {
+        preserve_python_moves(
+            base,
+            target,
+            git_changes,
+            &mut removed,
+            &mut added,
+            cancellation,
+        )?;
     }
     if !removed.is_empty() && !added.is_empty() {
         let diff = diff_graph_snapshots(
@@ -211,12 +221,8 @@ enum ProfileIndependentKey<'a> {
     ExternalSystem(&'a str),
     Route(&'a str, Option<String>),
     UnknownTarget(&'a str),
-    FileCallback {
-        file: &'a RepositoryRelativePath,
-        language: &'a str,
-        package: Option<&'a str>,
-        span: [u64; 4],
-    },
+    Framework(&'a str, String),
+    Function(usize),
 }
 
 fn web_path(path: &str) -> Option<RepositoryRelativePath> {
@@ -251,7 +257,11 @@ fn web_file_path(node: &NodeRecord) -> Option<RepositoryRelativePath> {
 fn profile_independent_key<'a>(
     node: &'a NodeRecord,
     files: &'a BTreeMap<&str, RepositoryRelativePath>,
+    functions: &BTreeMap<&str, Option<usize>>,
 ) -> Option<ProfileIndependentKey<'a>> {
+    if let Some(&key) = functions.get(node.id.as_str()) {
+        return key.map(ProfileIndependentKey::Function);
+    }
     let locator = node.locator.as_str();
     match node.kind.as_str() {
         "file" => files
@@ -266,42 +276,14 @@ fn profile_independent_key<'a>(
         }
         "route" if locator.starts_with("route://") => {
             // 同じ URL の並列ルートやルートグループは区別する。
-            let identity = node.properties.get("canonical_identity").map(|identity| {
-                let mut identity = identity.clone();
-                if let Some(fields) = identity.as_object_mut() {
-                    fields.remove("environment");
-                }
-                depgraph_protocol::canonical_json(&identity)
-            });
+            let identity = node
+                .properties
+                .get("canonical_identity")
+                .map(environment_independent_identity);
             Some(ProfileIndependentKey::Route(locator, identity))
         }
-        "symbol" if node.properties["symbol_kind"] == "anonymous_function" => {
-            let identity = &node.properties["canonical_identity"];
-            let language = node.properties["language"].as_str()?;
-            if !matches!(language, "typescript" | "javascript")
-                || identity["identity_kind"] != "anonymous"
-            {
-                return None;
-            }
-            // generated_from はシンボルや型も指す。ファイル直下のものだけ、
-            // 親ファイルの正規化パスと宣言範囲を使って区別する。
-            let file = files.get(identity["generated_from"].as_str()?)?;
-            if &web_path(identity["relative_path"].as_str()?)? != file {
-                return None;
-            }
-            let span = &identity["span"];
-            Some(ProfileIndependentKey::FileCallback {
-                file,
-                language,
-                package: identity["package_locator"].as_str(),
-                span: [
-                    span["start_line"].as_u64()?,
-                    span["start_column"].as_u64()?,
-                    span["end_line"].as_u64()?,
-                    span["end_column"].as_u64()?,
-                ],
-            })
-        }
+        "component" | "server_function" | "middleware" => framework_identity(node)
+            .map(|identity| ProfileIndependentKey::Framework(node.kind.as_str(), identity)),
         // 初期化処理はファイルごとに一つで、ID に生成元のファイル ID を含む。
         // 通常の宣言は同じパス内でも削除されるため、この照合には含めない。
         "symbol"
@@ -314,6 +296,185 @@ fn profile_independent_key<'a>(
         }
         _ => None,
     }
+}
+
+fn environment_independent_identity(identity: &serde_json::Value) -> String {
+    let mut identity = identity.clone();
+    if let Some(fields) = identity.as_object_mut() {
+        fields.remove("environment");
+    }
+    depgraph_protocol::canonical_json(&identity)
+}
+
+// フレームワークの宣言は locator にも環境に依存する ID を含む。宣言の種類と
+// 名前解決の結果で識別する。ビルド観測のノードには canonical_identity がない。
+fn framework_identity(node: &NodeRecord) -> Option<String> {
+    if !matches!(
+        node.kind.as_str(),
+        "component" | "server_function" | "middleware"
+    ) {
+        return None;
+    }
+    let identity = &node.properties["canonical_identity"];
+    identity["framework"].as_str()?;
+    identity["resolver_identity"].as_str()?;
+    Some(environment_independent_identity(identity))
+}
+
+// 同じ宣言が browser と server の両方に現れ、比較先のプロファイルでは一つに
+// まとまることがある。比較先が扱わない環境の分は、宣言が残っていれば残す。
+fn preserve_collapsed_environments(
+    base: &GraphSnapshot,
+    target: &GraphSnapshot,
+    removed: &mut BTreeSet<&str>,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<()> {
+    let environments = target
+        .profiles
+        .iter()
+        .filter(|profile| profile.language == "web")
+        .filter_map(|profile| profile.environment["environments"].as_array())
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<BTreeSet<_>>();
+    if environments.is_empty() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    for node in &base.nodes {
+        check_impact_cancellation(cancellation)?;
+        if removed.contains(node.id.as_str())
+            && let Some(identity) = framework_identity(node)
+            && node.properties["canonical_identity"]["environment"]
+                .as_str()
+                .is_some_and(|environment| !environments.contains(environment))
+        {
+            missing.push((node, identity));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut remaining = BTreeSet::new();
+    for node in &target.nodes {
+        check_impact_cancellation(cancellation)?;
+        if let Some(identity) = framework_identity(node) {
+            remaining.insert((node.kind.as_str(), identity));
+        }
+    }
+    for (node, identity) in missing {
+        if remaining.contains(&(node.kind.as_str(), identity)) {
+            removed.remove(node.id.as_str());
+        }
+    }
+    Ok(())
+}
+
+// 無名関数とローカル関数の ID は、親の ID とソース上の範囲から決まる。
+struct WebFunction<'a> {
+    owner: &'a str,
+    in_file: bool,
+    path: RepositoryRelativePath,
+    language: &'a str,
+    package: Option<&'a str>,
+    kind: &'a str,
+    span: [u64; 4],
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FunctionKey<'a> {
+    /// 親の関数の番号。ファイル直下なら None。
+    owner: Option<usize>,
+    path: RepositoryRelativePath,
+    language: &'a str,
+    package: Option<&'a str>,
+    kind: &'a str,
+    span: [u64; 4],
+}
+
+fn web_function(node: &NodeRecord) -> Option<WebFunction<'_>> {
+    let identity = &node.properties["canonical_identity"];
+    // ローカル関数の親は必ずシンボルで、ファイルにはならない。
+    let (owner, in_file) = match identity["identity_kind"].as_str()? {
+        "anonymous" => ("generated_from", true),
+        "local" => ("enclosing_symbol", false),
+        _ => return None,
+    };
+    let language = node.properties["language"].as_str()?;
+    if node.kind != "symbol" || !matches!(language, "typescript" | "javascript") {
+        return None;
+    }
+    let span = &identity["span"];
+    Some(WebFunction {
+        owner: identity[owner].as_str()?,
+        in_file,
+        path: web_path(identity["relative_path"].as_str()?)?,
+        language,
+        package: identity["package_locator"].as_str(),
+        kind: node.properties["symbol_kind"].as_str()?,
+        span: [
+            span["start_line"].as_u64()?,
+            span["start_column"].as_u64()?,
+            span["end_line"].as_u64()?,
+            span["end_column"].as_u64()?,
+        ],
+    })
+}
+
+// 親をファイルまでたどり、両方のスナップショットで共通の番号を割り当てる。
+// 名前付きの宣言や型を親に持つ関数の ID は環境に依存しないため、番号を付けない。
+fn function_keys<'a>(
+    snapshot: &'a GraphSnapshot,
+    files: &BTreeMap<&str, RepositoryRelativePath>,
+    keys: &mut BTreeMap<FunctionKey<'a>, usize>,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<BTreeMap<&'a str, Option<usize>>> {
+    let mut functions = BTreeMap::new();
+    for node in &snapshot.nodes {
+        check_impact_cancellation(cancellation)?;
+        if let Some(function) = web_function(node) {
+            functions.insert(node.id.as_str(), function);
+        }
+    }
+    let mut resolved = BTreeMap::<&str, Option<usize>>::new();
+    for &start in functions.keys() {
+        let mut chain = Vec::new();
+        let mut id = start;
+        // 先に None を登録し、壊れたグラフで親が循環しても止まるようにする。
+        while !resolved.contains_key(id)
+            && let Some((&key, function)) = functions.get_key_value(id)
+        {
+            check_impact_cancellation(cancellation)?;
+            resolved.insert(key, None);
+            chain.push((key, function));
+            id = function.owner;
+        }
+        while let Some((id, function)) = chain.pop() {
+            let owner = if let Some(file) = files.get(function.owner) {
+                if !function.in_file || *file != function.path {
+                    continue;
+                }
+                None
+            } else if let Some(&Some(owner)) = resolved.get(function.owner) {
+                Some(owner)
+            } else {
+                continue;
+            };
+            let next = keys.len();
+            let key = *keys
+                .entry(FunctionKey {
+                    owner,
+                    path: function.path.clone(),
+                    language: function.language,
+                    package: function.package,
+                    kind: function.kind,
+                    span: function.span,
+                })
+                .or_insert(next);
+            resolved.insert(id, Some(key));
+        }
+    }
+    Ok(resolved)
 }
 
 // Python の名前付きシンボルは「パス#名前:同名宣言の連番」で識別される。
@@ -334,51 +495,106 @@ fn python_node_key(node: &NodeRecord) -> Option<(&str, &str, &str)> {
     }
 }
 
-// Python のファイルにハッシュがない場合も、比較元と比較先に対応する
-// Git 差分の R100 だけは移動の根拠にできる。
+// 片方のスナップショットにしかない Python ファイルを、scan した内容のハッシュと対応付ける。
+fn python_files<'a>(
+    snapshot: &'a GraphSnapshot,
+    changed: &BTreeSet<&str>,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<BTreeMap<&'a str, Option<&'a str>>> {
+    let mut files = BTreeMap::new();
+    for node in &snapshot.nodes {
+        check_impact_cancellation(cancellation)?;
+        if changed.contains(node.id.as_str())
+            && let Some((path, "file", _)) = python_node_key(node)
+        {
+            files.insert(path, node.properties["content_hash"].as_str());
+        }
+    }
+    Ok(files)
+}
+
+fn python_paths_by_hash<'a>(
+    files: &BTreeMap<&'a str, Option<&'a str>>,
+) -> BTreeMap<&'a str, Vec<&'a str>> {
+    let mut paths = BTreeMap::<_, Vec<_>>::new();
+    for (&path, hash) in files {
+        if let Some(hash) = hash {
+            paths.entry(*hash).or_default().push(path);
+        }
+    }
+    paths
+}
+
+// Python のパッケージはディレクトリ単位なので、パッケージの一致を求める Store の
+// リネーム判定とは別に、scan した内容のハッシュだけでファイルを対応付ける。
 fn preserve_python_moves(
     base: &GraphSnapshot,
     target: &GraphSnapshot,
-    changes: &GitChangedSet,
+    git_changes: impl FnOnce() -> DepgraphServiceResult<Option<GitChangedSet>>,
     removed: &mut BTreeSet<&str>,
-    added: &BTreeSet<&str>,
+    added: &mut BTreeSet<&str>,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<()> {
-    let source = if changes.merge_base == changes.head {
-        "worktree"
-    } else {
-        "committed"
-    };
+    let mut before = python_files(base, removed, cancellation)?;
+    let mut after = python_files(target, added, cancellation)?;
     let mut moves = BTreeMap::new();
-    for change in &changes.changes {
+    let destinations = python_paths_by_hash(&after);
+    for (hash, old) in python_paths_by_hash(&before) {
         check_impact_cancellation(cancellation)?;
-        if change.status == "renamed"
-            && change.similarity == Some(100)
-            && change.sources.iter().any(|s| s == source)
-            && let (Some(old), Some(new)) = (change.old_path.as_deref(), change.new_path.as_deref())
+        // 移動先が足りなければ実際の削除を含み、どのファイルかは内容から決められない。
+        if let Some(new) = destinations.get(hash)
+            && old.len() <= new.len()
         {
-            moves.insert(old, new);
+            for (old, &new) in old.into_iter().zip(new) {
+                before.remove(old);
+                after.remove(new);
+                moves.insert(old, new);
+            }
+        }
+    }
+    // ハッシュで決まらない分は、コミット間の R100 で補う。
+    if !before.is_empty()
+        && !after.is_empty()
+        && let Some(changes) = git_changes()?
+    {
+        for change in &changes.changes {
+            check_impact_cancellation(cancellation)?;
+            if change.status == "renamed"
+                && change.similarity == Some(100)
+                && change.sources.iter().any(|source| source == "committed")
+                && let (Some(old), Some(new)) =
+                    (change.old_path.as_deref(), change.new_path.as_deref())
+                && let (Some((&old, old_hash)), Some((&new, new_hash))) =
+                    (before.get_key_value(old), after.get_key_value(new))
+                // コミットした内容ではなく、未コミットの編集を scan した場合がある。
+                && (old_hash.is_none() || new_hash.is_none() || old_hash == new_hash)
+            {
+                before.remove(old);
+                after.remove(new);
+                moves.insert(old, new);
+            }
         }
     }
     if moves.is_empty() {
         return Ok(());
     }
-    let mut destinations = BTreeSet::new();
+    let mut destinations = BTreeMap::new();
     for node in &target.nodes {
         check_impact_cancellation(cancellation)?;
         if added.contains(node.id.as_str())
             && let Some(key) = python_node_key(node)
         {
-            destinations.insert(key);
+            destinations.insert(key, node.id.as_str());
         }
     }
     for node in &base.nodes {
         check_impact_cancellation(cancellation)?;
         if let Some((path, kind, identity)) = python_node_key(node)
             && let Some(&new) = moves.get(path)
-            && destinations.contains(&(new, "file", ""))
-            && destinations.contains(&(new, kind, identity))
+            && let Some(id) = destinations.remove(&(new, kind, identity))
         {
+            // 同じ移動先を、後段のリネーム判定で別の削除に対応付けない。
+            added.remove(id);
             removed.remove(node.id.as_str());
         }
     }
@@ -1102,6 +1318,371 @@ mod tests {
         )?;
         assert_eq!(result.deleted_nodes.len(), 1);
         assert_eq!(result.deleted_nodes[0].id, "anonymous-1-browser");
+        Ok(())
+    }
+
+    fn web_profile(environments: &[&str]) -> depgraph_store::ProfileRecord {
+        depgraph_store::ProfileRecord {
+            id: format!("web:{}", environments.join(",")),
+            language: "web".into(),
+            toolchain: None,
+            command: None,
+            target: None,
+            features: vec![],
+            environment: json!({"mode":"production", "environments":environments}),
+            source_revision: None,
+            properties: json!({}),
+            coverage: None,
+        }
+    }
+
+    fn framework_node(kind: &str, name: &str, environment: &str) -> NodeRecord {
+        let (framework, role) = match kind {
+            "component" => ("next", "next-page-component"),
+            "server_function" => ("tanstack-start", "tanstack-start-server-function"),
+            _ => ("tanstack-start", "tanstack-start-request-middleware"),
+        };
+        let id = format!("{name}-{environment}");
+        let resolver = format!("definition:[\"module\",\"src/app.tsx\",\"{name}\"]");
+        NodeRecord {
+            // Web ワーカーの locator は環境に依存する ID を含む。
+            locator: format!("{kind}://{framework}/npm%3Aworkspace%3Ademo/{id}"),
+            display_name: name.into(),
+            properties: json!({
+                "framework":framework, "environment":environment, "source_path":"src/app.tsx",
+                "canonical_identity":{
+                    "framework":framework, "package_locator":"npm:workspace:demo",
+                    format!("{kind}_kind"):role, "environment":environment,
+                    "resolver_identity":resolver
+                }
+            }),
+            ..node(&id, kind, None)
+        }
+    }
+
+    // describe のコールバック -> it のコールバック -> ローカル関数 -> 無名関数。
+    const NESTED_CALLABLES: [(&str, &str, &str, [u64; 4]); 6] = [
+        ("suite", "anonymous_function", "", [1, 19, 12, 2]),
+        ("first", "anonymous_function", "suite", [2, 15, 6, 4]),
+        ("second", "anonymous_function", "suite", [7, 16, 11, 4]),
+        ("helper", "local_function", "first", [3, 5, 5, 6]),
+        ("arrow", "local_function_variable", "second", [8, 11, 10, 6]),
+        ("inner", "anonymous_function", "helper", [4, 14, 4, 21]),
+    ];
+
+    fn nested_snapshot(environment: &str) -> GraphSnapshot {
+        let mut snapshot = graph();
+        snapshot.edges.clear();
+        snapshot.evidence.clear();
+        snapshot.profiles = vec![web_profile(&[environment])];
+        snapshot.nodes = [
+            ("component", "HomePage"),
+            ("component", "SettingsPage"),
+            ("server_function", "saveUser"),
+            ("server_function", "loadUser"),
+            ("middleware", "auth"),
+            ("middleware", "logging"),
+        ]
+        .map(|(kind, name)| framework_node(kind, name, environment))
+        .into();
+        // 子を親より先に置き、格納順に依存しないことも確かめる。
+        for (name, kind, owner, span) in NESTED_CALLABLES.into_iter().rev() {
+            let (identity_kind, origin) = if kind == "anonymous_function" {
+                ("anonymous", "generated_from")
+            } else {
+                ("local", "enclosing_symbol")
+            };
+            let owner = if owner.is_empty() { "file" } else { owner };
+            let span = json!({"start_line":span[0], "start_column":span[1],
+                "end_line":span[2], "end_column":span[3]});
+            snapshot.nodes.push(NodeRecord {
+                properties: json!({
+                    "language":"typescript", "symbol_kind":kind, "source_path":"main.test.ts",
+                    "source_span":span, "profile_id":environment,
+                    "canonical_identity":{
+                        "language":"typescript", "package_locator":"npm:workspace:demo",
+                        "identity_kind":identity_kind, "symbol_kind":kind,
+                        origin:format!("{owner}-{environment}"),
+                        "relative_path":"main.test.ts", "span":span
+                    }
+                }),
+                ..node(&format!("{name}-{environment}"), "symbol", None)
+            });
+        }
+        snapshot.nodes.push(NodeRecord {
+            locator: "file://main.test.ts".into(),
+            properties: json!({"language":"typescript","path":"main.test.ts"}),
+            ..node(&format!("file-{environment}"), "file", None)
+        });
+        snapshot
+    }
+
+    fn deleted_ids(base: &GraphSnapshot, target: &GraphSnapshot) -> anyhow::Result<Vec<String>> {
+        let result = deleted_code_impact_between(
+            base,
+            target,
+            &ImpactFilters::new(None, vec![], vec![], 2_000, 10)?,
+            &CancellationToken::new(),
+        )?;
+        Ok(result.deleted_nodes.into_iter().map(|n| n.id).collect())
+    }
+
+    #[test]
+    fn web_profile_switch_keeps_framework_nodes_and_nested_functions() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        for (from, to) in [("browser", "edge"), ("edge", "browser")] {
+            assert_eq!(
+                deleted_ids(&nested_snapshot(from), &nested_snapshot(to))?,
+                Vec::<String>::new(),
+                "{from} -> {to}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn web_profile_switch_reports_each_removed_framework_node_and_nested_function()
+    -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let base = nested_snapshot("browser");
+        for (removed, expected) in [
+            (&["HomePage"][..], &["HomePage"][..]),
+            (&["SettingsPage"], &["SettingsPage"]),
+            (&["saveUser"], &["saveUser"]),
+            (&["loadUser"], &["loadUser"]),
+            (&["auth"], &["auth"]),
+            (&["logging"], &["logging"]),
+            (&["inner"], &["inner"]),
+            (&["arrow"], &["arrow"]),
+            (&["helper", "inner"], &["helper", "inner"]),
+            (&["second", "arrow"], &["arrow", "second"]),
+            // 親を特定できない関数は、残っているとみなさない。
+            (&["first"], &["first", "helper", "inner"]),
+        ] {
+            let mut target = nested_snapshot("edge");
+            let before = target.nodes.len();
+            target
+                .nodes
+                .retain(|n| !removed.iter().any(|name| n.id == format!("{name}-edge")));
+            assert_eq!(target.nodes.len(), before - removed.len());
+            let expected: Vec<_> = expected.iter().map(|n| format!("{n}-browser")).collect();
+            assert_eq!(deleted_ids(&base, &target)?, expected, "{removed:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn web_profile_switch_distinguishes_nested_functions_by_owner_kind_and_span()
+    -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let base = nested_snapshot("browser");
+        for (field, value) in [
+            ("generated_from", json!("second-edge")),
+            ("generated_from", json!("file-edge")),
+            ("generated_from", json!("inner-edge")),
+            ("relative_path", json!("other.test.ts")),
+            ("package_locator", json!("npm:workspace:other")),
+            (
+                "span",
+                json!({"start_line":4,"start_column":14,"end_line":4,"end_column":22}),
+            ),
+        ] {
+            let mut target = nested_snapshot("edge");
+            let inner = target.nodes.iter_mut().find(|n| n.id == "inner-edge");
+            inner.unwrap().properties["canonical_identity"][field] = value.clone();
+            assert_eq!(
+                deleted_ids(&base, &target)?,
+                ["inner-browser"],
+                "{field}={value}"
+            );
+        }
+        for (field, value) in [
+            ("component_kind", "next-layout-component"),
+            (
+                "resolver_identity",
+                "definition:[\"module\",\"src/other.tsx\",\"HomePage\"]",
+            ),
+            ("package_locator", "npm:workspace:other"),
+        ] {
+            let mut target = nested_snapshot("edge");
+            let page = target.nodes.iter_mut().find(|n| n.id == "HomePage-edge");
+            page.unwrap().properties["canonical_identity"][field] = json!(value);
+            assert_eq!(
+                deleted_ids(&base, &target)?,
+                ["HomePage-browser"],
+                "{field}={value}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn web_profile_switch_resolves_deeply_nested_functions() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let deep = |environment: &str| {
+            let mut snapshot = nested_snapshot(environment);
+            let mut owner = format!("inner-{environment}");
+            for depth in 0..1_000 {
+                let mut child = snapshot
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == format!("inner-{environment}"))
+                    .expect("最も内側の関数")
+                    .clone();
+                child.id = format!("deep-{depth}-{environment}");
+                child.properties["canonical_identity"]["generated_from"] = json!(owner);
+                owner.clone_from(&child.id);
+                snapshot.nodes.push(child);
+            }
+            snapshot
+        };
+        let base = deep("browser");
+        let mut target = deep("edge");
+        assert_eq!(deleted_ids(&base, &target)?, Vec::<String>::new());
+        target.nodes.pop();
+        assert_eq!(deleted_ids(&base, &target)?, ["deep-999-browser"]);
+        Ok(())
+    }
+
+    #[test]
+    fn web_profile_switch_keeps_a_component_whose_environments_collapse() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        // Astro の client:* を付けたコンポーネントは server と browser の両方に現れる。
+        let snapshot = |available: &[&str], used: &[&str]| {
+            let mut snapshot = nested_snapshot("browser");
+            snapshot.profiles = vec![web_profile(available)];
+            snapshot.nodes = used
+                .iter()
+                .map(|environment| framework_node("component", "Counter", environment))
+                .collect();
+            snapshot
+        };
+        let both = ["browser", "server"];
+        let base = snapshot(&both, &both);
+        for (available, used) in [(["edge"], ["edge"]), (["server"], ["server"])] {
+            let target = snapshot(&available, &used);
+            assert_eq!(deleted_ids(&base, &target)?, Vec::<String>::new());
+            assert_eq!(deleted_ids(&target, &base)?, Vec::<String>::new());
+        }
+        assert_eq!(
+            deleted_ids(&base, &snapshot(&["edge"], &[]))?,
+            ["Counter-browser", "Counter-server"]
+        );
+        // 比較先のプロファイルにもある環境から消えた場合は、実際の削除として残す。
+        assert_eq!(
+            deleted_ids(&base, &snapshot(&both, &["server"]))?,
+            ["Counter-browser"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn python_moves_pair_files_by_scanned_content() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        // (パス, 所属パッケージ, ハッシュ, 宣言の有無)
+        type File<'a> = (&'a str, &'a str, Option<char>, bool);
+        let snapshot = |files: &[File]| {
+            let mut snapshot = graph();
+            snapshot.edges.clear();
+            snapshot.evidence.clear();
+            snapshot.nodes.clear();
+            for &(path, package, hash, declares) in files {
+                let mut file = node(path, "file", Some(path));
+                file.properties["language"] = json!("python");
+                file.properties["package_locator"] = json!(package);
+                if let Some(hash) = hash {
+                    file.properties["content_hash"] =
+                        json!(format!("sha256:{}", hash.to_string().repeat(64)));
+                }
+                snapshot.nodes.push(file);
+                if declares {
+                    snapshot.nodes.push(NodeRecord {
+                        display_name: "run".into(),
+                        properties: json!({
+                            "language":"python", "path":path, "symbol_kind":"function",
+                            "package_locator":package,
+                            "start_line":1, "start_column":1, "end_line":2, "end_column":13,
+                            "canonical_identity":{
+                                "identity_kind":"named", "language":"python",
+                                "package_locator":package, "symbol_kind":"function",
+                                "resolver_identity":format!("{path}#run:0")
+                            }
+                        }),
+                        ..node(&format!("{path}#run"), "symbol", None)
+                    });
+                }
+            }
+            snapshot
+        };
+        let check = |base: &[File], target: &[File], expected: &[&str]| -> anyhow::Result<()> {
+            let deleted = deleted_ids(&snapshot(base), &snapshot(target))?;
+            assert_eq!(deleted, expected, "{base:?} -> {target:?}");
+            Ok(())
+        };
+        let old = ("old.py", "root", Some('a'), true);
+        let gone = ["old.py", "old.py#run"];
+        check(&[old], &[("new.py", "root", Some('a'), true)], &[])?;
+        check(&[old], &[("new.py", "root", Some('b'), true)], &gone)?;
+        // パッケージをまたぐ移動も、内容が同じなら残す。
+        check(&[old], &[("pkg/new.py", "pkg", Some('a'), true)], &[])?;
+        // どちらかにハッシュがなければ、内容が同じとは言えない。
+        check(&[old], &[("new.py", "root", None, true)], &gone)?;
+        check(
+            &[("old.py", "root", None, true)],
+            &[("new.py", "root", Some('a'), true)],
+            &gone,
+        )?;
+        // 以前からある同じ内容のファイルは、移動先ではない。
+        let twin = ("twin.py", "root", Some('a'), true);
+        check(&[old, twin], &[twin], &gone)?;
+
+        // 空の __init__.py を持つディレクトリをまとめて移しても、全件残る。
+        let package = [
+            ("a/__init__.py", "a", Some('e'), false),
+            ("a/b/__init__.py", "a/b", Some('e'), false),
+        ];
+        let renamed = [
+            ("z/__init__.py", "z", Some('e'), false),
+            ("z/b/__init__.py", "z/b", Some('e'), false),
+        ];
+        check(&package, &renamed, &[])?;
+        // 移動先が足りなければ実際の削除を含むが、どれかは決められない。
+        check(
+            &package,
+            &renamed[..1],
+            &["a/__init__.py", "a/b/__init__.py"],
+        )?;
+
+        // コミット間の R100 で移動元が決まれば、もう一方だけを削除とする。
+        let (base, target) = (
+            snapshot(&[old, twin]),
+            snapshot(&[("new.py", "root", Some('a'), true)]),
+        );
+        for (source, expected) in [
+            ("committed", &["twin.py", "twin.py#run"][..]),
+            (
+                "worktree",
+                &["old.py", "old.py#run", "twin.py", "twin.py#run"],
+            ),
+        ] {
+            let mut changes = paths_changed_set(["new.py"], || false)?;
+            changes.changes = vec![GitChange {
+                status: "renamed".into(),
+                old_path: Some("old.py".into()),
+                new_path: Some("new.py".into()),
+                sources: vec![source.into()],
+                similarity: Some(100),
+            }];
+            let result = compare_snapshots(
+                &base,
+                &target,
+                &ImpactFilters::new(None, vec![], vec![], 10, 10)?,
+                &CancellationToken::new(),
+                || Ok(Some(changes)),
+            )?;
+            let deleted = result.deleted_nodes.iter().map(|n| n.id.as_str());
+            assert_eq!(deleted.collect::<Vec<_>>(), expected, "{source}");
+        }
         Ok(())
     }
 
