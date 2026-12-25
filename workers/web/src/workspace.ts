@@ -1131,26 +1131,32 @@ function pnpmImporterLines(lines: readonly string[]): readonly string[] {
   return lines.slice(importers + 1, next < 0 ? undefined : next).filter((line) => !pnpmIgnorableLine(line));
 }
 
-/**
- * A lockfile document whose importers declare no application dependencies.
- * Only the keys directly below an importer are sections: a package can have the
- * name of one. An importer with an inline value can hold any section.
- */
-function isPnpmEnvironmentDocument(lines: readonly string[]): boolean {
+function indentOf(line: string): number {
+  return line.search(/\S/u);
+}
+
+/** The lines of each importer: its own key, then everything below it. */
+function pnpmImporterBlocks(lines: readonly string[]): readonly (readonly string[])[] {
   const importerLines = pnpmImporterLines(lines);
-  const indentOf = (line: string) => line.search(/\S/u);
   const importerIndent = indentOf(importerLines[0] ?? "");
-  let sectionIndent: number | undefined;
-  return importerLines.length > 0 && importerLines.every((line) => {
-    const indent = indentOf(line);
-    if (indent <= importerIndent) {
-      sectionIndent = undefined;
-      return /:(?:\s+\{\})?\s*$/u.test(line);
-    }
-    sectionIndent ??= indent;
-    return indent !== sectionIndent
-      || !/^\s+(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:/u.test(line);
-  });
+  const starts = importerLines.flatMap((line, index) => indentOf(line) <= importerIndent ? [index] : []);
+  return starts.map((start, position) => importerLines.slice(start, starts[position + 1]));
+}
+
+/**
+ * Only the keys directly below an importer are sections: a package can have the
+ * name of one. An inline mapping that is not empty can hold any section.
+ */
+function hasNoApplicationSection([importer = "", ...below]: readonly string[]): boolean {
+  const sectionIndent = indentOf(below[0] ?? "");
+  return /^[^{]*:\s*(?:\{\})?\s*$/u.test(importer) && !below.some((line) => indentOf(line) === sectionIndent
+    && /^\s+(?:\{|(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:)/u.test(line));
+}
+
+/** A lockfile document whose importers declare no application dependencies. */
+function isPnpmEnvironmentDocument(lines: readonly string[]): boolean {
+  const importers = pnpmImporterBlocks(lines);
+  return importers.length > 0 && importers.every(hasNoApplicationSection);
 }
 
 /** Where the document that a leading `---` opens ends, or 0 without that marker. */

@@ -410,10 +410,7 @@ fn pnpm_application_lines(text: &str) -> Vec<&str> {
 
 /// Where the document that a leading `---` opens ends, or 0 without that marker.
 fn leading_document_end(lines: &[&str]) -> usize {
-    let first = lines.iter().position(|line| {
-        let line = line.trim_start();
-        !line.is_empty() && !line.starts_with('#')
-    });
+    let first = lines.iter().position(|line| !is_pnpm_ignorable_line(line));
     let Some(start) = first.filter(|&start| is_yaml_document_start(lines[start])) else {
         return 0;
     };
@@ -428,41 +425,58 @@ fn is_yaml_document_start(line: &str) -> bool {
 }
 
 /// A lockfile document whose importers declare no application dependencies.
-/// Only the keys directly below an importer are sections: a package can have the
-/// name of one. An importer with an inline value can hold any section.
 fn is_pnpm_environment_document(lines: &[&str]) -> bool {
     let importer_lines = pnpm_importer_lines(lines);
-    let indent_of = |line: &str| line.len() - line.trim_start().len();
-    let importer_indent = importer_lines.first().map_or(0, |line| indent_of(line));
-    let mut section_indent = None;
-    !importer_lines.is_empty()
-        && importer_lines.iter().all(|line| {
-            let indent = indent_of(line);
-            if indent <= importer_indent {
-                section_indent = None;
-                let line = line.trim_end();
-                return line.ends_with(':') || line.ends_with(": {}");
-            }
-            indent != *section_indent.get_or_insert(indent)
-                || !matches!(
-                    yaml_key(line.trim_start()),
-                    Some("dependencies" | "devDependencies" | "optionalDependencies")
-                )
+    let Some(importer_indent) = importer_lines.first().map(|line| indent_of(line)) else {
+        return false;
+    };
+    importer_lines
+        .chunk_by(|_, next| indent_of(next) > importer_indent)
+        .all(has_no_application_section)
+}
+
+/// Checks the lines of one importer: its own key, then everything below it.
+/// Only the keys directly below an importer are sections: a package can have the
+/// name of one. An inline mapping that is not empty can hold any section.
+fn has_no_application_section(importer: &[&str]) -> bool {
+    let [importer, below @ ..] = importer else {
+        return true;
+    };
+    let importer = importer.trim_end();
+    let key = importer.strip_suffix("{}").unwrap_or(importer).trim_end();
+    let section_indent = below.first().map(|line| indent_of(line));
+    key.ends_with(':')
+        && !key.contains('{')
+        && !below.iter().any(|line| {
+            let section = line.trim_start();
+            Some(indent_of(line)) == section_indent
+                && (section.starts_with('{')
+                    || matches!(
+                        yaml_key(section),
+                        Some("dependencies" | "devDependencies" | "optionalDependencies")
+                    ))
         })
 }
 
 /// The lines below `importers:`, without blank lines and comments.
 fn pnpm_importer_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    let importers = lines
-        .iter()
-        .position(|line| line.trim_end() == "importers:");
-    let below = importers.map_or(&[][..], |importers| &lines[importers + 1..]);
-    below
+    lines
         .iter()
         .copied()
+        .skip_while(|line| line.trim_end() != "importers:")
+        .skip(1)
         .take_while(|line| line.is_empty() || line.starts_with([' ', '\t', '#']))
-        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .filter(|line| !is_pnpm_ignorable_line(line))
         .collect()
+}
+
+fn is_pnpm_ignorable_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.is_empty() || line.starts_with('#')
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
 }
 
 fn pnpm_packages(text: &str) -> BTreeSet<String> {
