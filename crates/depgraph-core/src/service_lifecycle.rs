@@ -2016,7 +2016,6 @@ fn map_doctor_error(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Write as _;
 
     use super::*;
 

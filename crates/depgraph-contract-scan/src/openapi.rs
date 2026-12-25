@@ -738,12 +738,14 @@ fn contains_yaml_graph_syntax(line: &str) -> bool {
             '\\' if double => escaped = true,
             '\'' if !double => single = !single,
             '"' if !single => double = !double,
-            '&' | '*' | '!' if !single && !double => {
-                if previous.is_none_or(|value: char| {
-                    value.is_ascii_whitespace() || matches!(value, ':' | '[' | '{' | ',' | '-')
-                }) {
-                    return true;
-                }
+            '&' | '*' | '!'
+                if !single
+                    && !double
+                    && previous.is_none_or(|value: char| {
+                        value.is_ascii_whitespace() || matches!(value, ':' | '[' | '{' | ',' | '-')
+                    }) =>
+            {
+                return true;
             }
             _ => {}
         }

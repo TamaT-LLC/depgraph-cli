@@ -649,15 +649,13 @@ pub fn rank_normalize_basis_points(values: &[u64]) -> Vec<u32> {
             let rank = unique
                 .binary_search(value)
                 .unwrap_or_else(|index| index.saturating_sub(1));
-            if max_rank == 0 {
-                0
-            } else {
-                u32::try_from(
-                    rank.saturating_mul(usize::try_from(BASIS_POINTS_MAX).unwrap_or(0)) / max_rank,
-                )
-                .unwrap_or(BASIS_POINTS_MAX)
-                .min(BASIS_POINTS_MAX)
-            }
+            rank.saturating_mul(usize::try_from(BASIS_POINTS_MAX).unwrap_or(0))
+                .checked_div(max_rank)
+                .map_or(0, |points| {
+                    u32::try_from(points)
+                        .unwrap_or(BASIS_POINTS_MAX)
+                        .min(BASIS_POINTS_MAX)
+                })
         })
         .collect()
 }

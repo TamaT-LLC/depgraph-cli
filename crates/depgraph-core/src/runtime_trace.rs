@@ -1393,7 +1393,7 @@ fn validate_http_authority(authority: &str, field: &str) -> Result<()> {
     }
 
     let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
-        let close = ipv6.find(']').ok_or_else(&invalid)?;
+        let close = ipv6.find(']').ok_or_else(invalid)?;
         let (address, suffix) = ipv6.split_at(close);
         if address.is_empty() || address.contains('.') || address.parse::<Ipv6Addr>().is_err() {
             return Err(invalid());
@@ -1402,12 +1402,12 @@ fn validate_http_authority(authority: &str, field: &str) -> Result<()> {
         let port = if suffix.is_empty() {
             None
         } else {
-            Some(suffix.strip_prefix(':').ok_or_else(&invalid)?)
+            Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
         };
         (address, port)
     } else {
         let mut parts = authority.split(':');
-        let host = parts.next().ok_or_else(&invalid)?;
+        let host = parts.next().ok_or_else(invalid)?;
         let port = parts.next();
         if parts.next().is_some()
             || host.is_empty()

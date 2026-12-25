@@ -1850,21 +1850,20 @@ fn validate_delta_aggregate_profile_coverage(
             "delta scan coverage hides project code execution reported by a profile".into(),
         );
     }
-    for blocking_reason in ["rust-hir-backend-failure"] {
-        if profiles.values().any(|profile| {
-            profile
-                .reasons
-                .iter()
-                .any(|reason| reason == blocking_reason)
-        }) && !aggregate
+    let blocking_reason = "rust-hir-backend-failure";
+    if profiles.values().any(|profile| {
+        profile
             .reasons
             .iter()
             .any(|reason| reason == blocking_reason)
-        {
-            return invariant(format!(
-                "delta scan coverage omits blocking profile reason {blocking_reason}"
-            ));
-        }
+    }) && !aggregate
+        .reasons
+        .iter()
+        .any(|reason| reason == blocking_reason)
+    {
+        return invariant(format!(
+            "delta scan coverage omits blocking profile reason {blocking_reason}"
+        ));
     }
     Ok(())
 }

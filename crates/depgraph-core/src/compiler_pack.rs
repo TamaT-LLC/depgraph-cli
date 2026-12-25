@@ -1195,12 +1195,12 @@ fn closed_tree_digest(directories: &[String], files: &[CompilerPackFile]) -> Str
     let mut digest = Sha256::new();
     digest.update(b"depgraph-compiler-pack-tree-v1\0");
     for directory in directories {
-        digest.update([b'd']);
+        digest.update(b"d");
         digest.update((directory.len() as u64).to_be_bytes());
         digest.update(directory.as_bytes());
     }
     for file in files {
-        digest.update([b'f']);
+        digest.update(b"f");
         digest_file_record(&mut digest, file);
     }
     hex::encode(digest.finalize())
