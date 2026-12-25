@@ -13,6 +13,7 @@ import {
   compareUtf8,
   WEB_CONDITION,
   WEB_ENVIRONMENTS,
+  preferredWebEnvironment,
   type Condition,
   type Evidence,
   type Precision,
@@ -827,11 +828,6 @@ interface ExtractedDependencies {
 const ASTRO_SCRIPT_EXTRACTOR = { extractor: "astro-compiler-script", extractor_version: ASTRO_COMPILER_VERSION } as const;
 const ASTRO_EXPRESSION_EXTRACTOR = { extractor: "astro-compiler-expression", extractor_version: ASTRO_COMPILER_VERSION } as const;
 
-/** Limits a dependency to the environment that runs it, unless the profile leaves that one out. */
-function runsOnlyIn(environment: "browser" | "server"): Pick<RawDependency, "environment"> {
-  return WEB_ENVIRONMENTS.includes(environment) ? { environment } : {};
-}
-
 function scriptSourceDependency(source: string, relativePath: string, { specifier, start, end }: AstroScriptSource): RawDependency {
   const { extractor, extractor_version: extractorVersion } = ASTRO_SCRIPT_EXTRACTOR;
   return {
@@ -841,7 +837,7 @@ function scriptSourceDependency(source: string, relativePath: string, { specifie
     literal: true,
     typeOnly: false,
     evidence: span(source, start, end, relativePath, extractor, extractorVersion),
-    ...runsOnlyIn("browser"),
+    environment: "browser",
   };
 }
 
@@ -853,11 +849,11 @@ function templateCodeDependencies(source: string, relativePath: string, { kind, 
   const isScript = kind === "script";
   const extractor = isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR;
   // Astro evaluates the expressions while it renders the page on the server.
-  const environment = runsOnlyIn(isScript ? "browser" : "server");
+  const environment = isScript ? "browser" : "server";
   return {
     dependencies: dependencies.map((dependency) => ({
       ...dependency,
-      ...environment,
+      environment,
       evidence: { ...dependency.evidence, ...extractor },
     })),
     // Markup splits an expression into fragments with unbalanced delimiters, so
@@ -2170,8 +2166,12 @@ function conditionInEnvironment(condition: Condition, environment: string): Cond
   );
 }
 
-/** Records that only this environment loads the targets. */
-function limitToEnvironment(resolution: Resolution, environment: string): Resolution {
+/**
+ * Records that only this environment loads the targets. When the profile leaves
+ * it out, the edge takes the environment that the profile has.
+ */
+function limitToEnvironment(resolution: Resolution, codeEnvironment: string): Resolution {
+  const environment = preferredWebEnvironment(codeEnvironment);
   return {
     ...resolution,
     condition: conditionInEnvironment(resolution.condition ?? WEB_CONDITION, environment),

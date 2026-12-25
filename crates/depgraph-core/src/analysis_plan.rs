@@ -2726,8 +2726,10 @@ fn add_static_source_imports(
                 context.web.name_index.get(&(scope.clone(), package))
             })
             .flatten();
-            let is_local_name =
-                alias.is_some() || same_name_units.is_some() || specifier.starts_with("/src/");
+            let is_local_name = alias.is_some()
+                || same_name_units.is_some()
+                || specifier.starts_with("/src/")
+                || specifier.starts_with('#');
             let project_root_owner = (adapter == AnalysisAdapter::Web)
                 .then(|| project_root_import_owner(path, &specifier, files, units))
                 .flatten();

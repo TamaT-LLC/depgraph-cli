@@ -1361,7 +1361,7 @@ class GraphBuilder {
         kind: raw.edgeKind,
         site_id: siteId,
         phase: "source",
-        environment: raw.environment ?? defaultDependencyEnvironment(raw.edgeKind),
+        environment: raw.environment === undefined ? defaultDependencyEnvironment(raw.edgeKind) : preferredWebEnvironment(raw.environment),
         profile_id: PROFILE_ID,
         condition: target.condition,
         resolution_status: resolution.status,
