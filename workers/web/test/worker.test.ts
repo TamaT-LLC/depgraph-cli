@@ -1104,6 +1104,32 @@ test("Next JSX import correlation preserves CRLF offsets", async (context) => {
   assert.equal(rawSiteIdentity[3], pageSource.indexOf("SecondWidget"));
 });
 
+test("a Next render stays a candidate when only some projects have the alias of its import", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-next-projects-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const app = path.join(root, "app");
+  await mkdir(app);
+  const server = { include: ["app"], compilerOptions: { jsx: "preserve" } };
+  const contents = {
+    "package.json": { name: "next-projects", version: "1.0.0", type: "module", dependencies: { next: "16.2.10" } },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { ...server, compilerOptions: { ...server.compilerOptions, paths: { "@/*": ["./app/*"] } } },
+    "tsconfig.server.json": server,
+  };
+  await Promise.all([
+    ...Object.entries(contents).map(([name, content]) => writeFile(path.join(root, name), JSON.stringify(content))),
+    writeFile(path.join(app, "page.tsx"), 'import { Widget } from "@/Widget";\nimport { Known } from "./Known";\nexport default function Page(): unknown { return <><Widget /><Known /></>; }\n'),
+    writeFile(path.join(app, "Widget.tsx"), "export function Widget(): unknown { return null; }\n"),
+    writeFile(path.join(app, "Known.tsx"), "export function Known(): unknown { return null; }\n"),
+  ]);
+  const { events } = await run("next-projects", root);
+  const renders = events
+    .filter(({ site }) => site?.kind === "renders" && ["@/Widget", "./Known"].includes(site.specifier))
+    .map(({ site }) => [site.specifier, site.resolution_status, site.reason])
+    .sort();
+  assert.deepEqual(renders, [["./Known", "resolved", null], ["@/Widget", "candidates", "path_alias_differs_between_projects"]]);
+});
+
 test("stable IDs and events are independent of checkout directory", async (context) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-checkouts-"));
   context.after(async () => rm(temp, { recursive: true, force: true }));

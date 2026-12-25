@@ -515,8 +515,10 @@ fn classify_control_path(path: &str) -> ControlPath {
         ".depgraph.toml" => ControlPath::Config(None),
         "rust-toolchain" | "rust-toolchain.toml" => ControlPath::Config(Some("rust")),
         // A config that others reference or extend often has a longer name.
-        _ if (name.ends_with(".json")
-            && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
+        _ if name.starts_with("tsconfig.")
+            || name.starts_with("jsconfig.")
+            || (name.ends_with(".json")
+                && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
             || name.starts_with("next.config.")
             || name.starts_with("astro.config.")
             || name.starts_with("vite.config.")

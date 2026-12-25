@@ -2655,7 +2655,7 @@ export class ModuleResolver {
     const coversEveryProject = lookups.filter((lookup) => lookup.files.length > 0).length === projects.length;
     return {
       files,
-      missedBases: files.length > 0 ? [] : [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
+      missedBases: [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
       coversEveryProject,
       uncertainty: aliasUncertainty(projects, coversEveryProject && files.length === 1),
     };
@@ -3067,8 +3067,7 @@ export class ModuleResolver {
     if (!isDeclarationPackageSpecifier(specifier)) return null;
     const owner = owningPackage(this.#workspace, sourceFile);
     // Repository aliases and workspace sources already have their own confined inventory.
-    const aliases = this.#resolveAlias(specifier, sourceFile, true);
-    return aliases === null || isOverriddenInPart(aliases) ? owner : null;
+    return this.#resolveAlias(specifier, sourceFile, true) === null ? owner : null;
   }
 
   async #installedDeclarationRecord(specifier: string, sourceFile: string, owner: PackageRecord): Promise<ExternalPackageManifest | null> {
@@ -3505,7 +3504,10 @@ export class ModuleResolver {
     if (aliases !== null) {
       if (!isOverriddenInPart(aliases)) return resolutionOfAlias(aliases);
       const { resolution, isLocated } = await resolveWithoutAliases();
-      return withOrdinaryTargets(aliases, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier)));
+      const partial = withOrdinaryTargets(aliases, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier)));
+      // As above, for the projects whose alias finds no file.
+      const ofAlias = isLocated ? [] : [this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition)];
+      return { ...partial, unlocated: mergeUnlocatedTargets([...ofAlias, partial.unlocated ?? NO_UNLOCATED_TARGETS]) };
     }
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
       [...new Set([

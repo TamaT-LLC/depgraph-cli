@@ -172,6 +172,22 @@ test("a project without the alias keeps a declared package that is not installed
   assert.deepEqual(library.unlocated?.packages.map((entry) => entry.missingPaths.includes("packages/lib/dist/index.js")), [true]);
 });
 
+test("a project whose alias finds no file leaves the missing path of the other package", async (context) => {
+  const { resolver, root, workspace } = await resolverFor(context, {
+    "package.json": { ...PACKAGE, workspaces: ["packages/*"] },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { compilerOptions: aliasTo("./packages/a"), include: ["src"] },
+    "tsconfig.server.json": { compilerOptions: aliasTo("./packages/b/dist"), include: ["src"] },
+    "packages/a/package.json": { name: "a", version: "1.0.0" },
+    "packages/a/x.ts": "export {};",
+    "packages/b/package.json": { name: "b", version: "1.0.0" },
+    "src/main.ts": "export {};",
+  });
+  const { status, unlocated } = await resolver.resolve(importOf("@/x"), path.join(root, "src/main.ts"), workspace.packages.find(({ name }) => name === "app")!);
+  assert.equal(status, "candidates");
+  assert.deepEqual(unlocated?.packages.map((entry) => [entry.package.name, entry.missingPaths.includes("packages/b/dist/x.ts")]), [["b", true]]);
+});
+
 test("one target that some project may replace is not treated as the only one", async (context) => {
   const { resolver, root, workspace } = await resolverFor(context, {
     "package.json": { ...PACKAGE, workspaces: ["packages/*"], dependencies: { "@app/lib": "workspace:*" } },

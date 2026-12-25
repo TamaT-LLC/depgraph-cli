@@ -94,6 +94,17 @@ export interface NextSemanticResult {
   diagnostics: Array<Omit<Diagnostic, "id">>;
 }
 
+/** The status, reason and algorithm of a render. An uncertain import stays a candidate also with one target. */
+function renderOutcome(
+  targets: readonly GraphNode[],
+  imported: TypeScriptRawDependencyDelta["sites"][number] | null | undefined,
+  ambiguousReason: string,
+  algorithm: string,
+): [ResolutionStatus, string | null, string | null] {
+  if (targets.length > 1) return ["candidates", ambiguousReason, algorithm];
+  return imported?.status === "candidates" ? ["candidates", imported.reason, algorithm] : ["resolved", null, null];
+}
+
 function spanFor(source: string, startOffset: number, endOffset: number): Span {
   return sourceSpan(source, startOffset, Math.max(startOffset, endOffset));
 }
@@ -829,7 +840,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           }
           const uniqueTargets = [...new Map(targets.map((target) => [target.id, target])).values()]
             .sort((left, right) => compareUtf8(left.id, right.id));
-          const status: ResolutionStatus = uniqueTargets.length === 1 ? "resolved" : "candidates";
+          const outcome = renderOutcome(uniqueTargets, raw, "multiple_typechecker_component_targets", "next-typechecker-import-binding-v1");
           addRelation(
             sourceComponent,
             uniqueTargets,
@@ -840,9 +851,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
             nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
             sourceComponent.properties.environment as string,
             "next_import_render",
-            status,
-            status === "candidates" ? "multiple_typechecker_component_targets" : null,
-            status === "candidates" ? "next-typechecker-import-binding-v1" : null,
+            ...outcome,
             { typescript_site_key: raw?.key ?? "missing" },
           );
           for (const target of uniqueTargets) {
@@ -971,7 +980,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         });
         return;
       }
-      const status: ResolutionStatus = targets.length === 1 ? "resolved" : "candidates";
+      const outcome = renderOutcome(targets, raw, "multiple_dynamic_default_export_targets", "next-typechecker-dynamic-import-v1");
       addRelation(
         sourceComponent,
         targets,
@@ -982,9 +991,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
         sourceComponent.properties.environment as string,
         "next_dynamic_render",
-        status,
-        status === "candidates" ? "multiple_dynamic_default_export_targets" : null,
-        status === "candidates" ? "next-typechecker-dynamic-import-v1" : null,
+        ...outcome,
         { typescript_site_key: raw?.key ?? "missing" },
       );
     });

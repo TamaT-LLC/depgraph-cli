@@ -338,6 +338,12 @@ fn source_candidates(path: &str) -> Vec<String> {
     candidates
 }
 
+/// The inventory also has symlinks, which neither the planner nor the worker reads.
+fn is_regular_file(root: &Path, files: &BTreeMap<String, FileKind>, path: &str) -> bool {
+    files.contains_key(path)
+        && std::fs::symlink_metadata(root.join(path)).is_ok_and(|metadata| metadata.is_file())
+}
+
 /// Reads configs, each once.
 struct ProjectLoader<'a> {
     root: &'a Path,
@@ -351,12 +357,14 @@ struct ProjectLoader<'a> {
 impl ProjectLoader<'_> {
     fn load_group(&mut self, path: &str) -> Result<ProjectGroup> {
         let root = self.load_project(path)?;
-        let files = self.files;
         let references = root
             .chain
             .references
             .iter()
-            .filter(|reference| files.contains_key(*reference))
+            .filter(|reference| is_regular_file(self.root, self.files, reference))
+            .collect::<Vec<_>>();
+        let references = references
+            .into_iter()
             .map(|reference| self.load_project(reference))
             .collect::<Result<_>>()?;
         Ok(ProjectGroup { root, references })
@@ -419,7 +427,9 @@ impl ProjectLoader<'_> {
     }
 
     fn first_file(&self, paths: impl IntoIterator<Item = String>) -> Option<String> {
-        paths.into_iter().find(|path| self.files.contains_key(path))
+        paths
+            .into_iter()
+            .find(|path| is_regular_file(self.root, self.files, path))
     }
 
     fn read_chain(&mut self, path: &str, visiting: &mut BTreeSet<String>) -> Result<ConfigChain> {

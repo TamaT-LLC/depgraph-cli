@@ -739,6 +739,61 @@ fn a_project_without_the_alias_uses_the_package_name() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_config_is_skipped_when_another_names_it() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let aliases = |package: &str| {
+        format!(
+            r#""include":["src"],"compilerOptions":{{"paths":{{"@/*":["../../packages/{package}/*"]}}}}"#
+        )
+    };
+    for (path, content) in [
+        (
+            "package.json",
+            r#"{"name":"workspace","workspaces":["apps/*","packages/*"]}"#.to_owned(),
+        ),
+        ("apps/web/package.json", r#"{"name":"web"}"#.to_owned()),
+        (
+            "apps/web/src/main.ts",
+            "import { value } from '@/value';".to_owned(),
+        ),
+        (
+            "apps/web/tsconfig.json",
+            format!(
+                r#"{{"extends":"./tsconfig.base.json","references":[{{"path":"./tsconfig.app.json"}}],{}}}"#,
+                aliases("one")
+            ),
+        ),
+        ("shared/app.json", format!("{{{}}}", aliases("two"))),
+        ("packages/one/package.json", r#"{"name":"one"}"#.to_owned()),
+        (
+            "packages/one/value.ts",
+            "export const value = 1;".to_owned(),
+        ),
+        ("packages/two/package.json", r#"{"name":"two"}"#.to_owned()),
+        (
+            "packages/two/value.ts",
+            "export const value = 2;".to_owned(),
+        ),
+    ] {
+        write(temp.path(), path, &content)?;
+    }
+    for name in ["tsconfig.app.json", "tsconfig.base.json"] {
+        std::os::unix::fs::symlink(
+            "../../shared/app.json",
+            temp.path().join("apps/web").join(name),
+        )?;
+    }
+    let plan = plan(temp.path())?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
 #[test]
 fn a_malformed_referenced_config_contains_no_source() -> Result<()> {
     let plan = plan_with_web_configs(&[
