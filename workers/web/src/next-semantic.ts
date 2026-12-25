@@ -542,9 +542,10 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const kind = routerKind(entry);
     const entryMetadata = metadataFor(entry.relativeFile);
     const route = addNode(frameworkRoute(entry, owner, kind));
-    const exportNames = entry.entryKind === "route" || entry.entryKind === "api-route"
-      ? NEXT_HTTP_METHODS
-      : ["default"] as const;
+    // Only App Router handlers export one function per HTTP method. A Pages
+    // Router API route handles every method in its default export.
+    const exportsHttpMethods = entry.entryKind === "route";
+    const exportNames = exportsHttpMethods ? NEXT_HTTP_METHODS : ["default"] as const;
     const components: GraphNode[] = [];
     for (const exportName of exportNames) {
       const keys = exportedDefinitionKeys(entry.relativeFile, exportName);
@@ -559,15 +560,14 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       .sort((left, right) => compareUtf8(left.id, right.id));
     const file = input.fileNode(entry.relativeFile);
     if (!file) throw new Error(`Next semantic route has no inventory file ${entry.relativeFile}`);
-    const routeHandler = entry.entryKind === "route" || entry.entryKind === "api-route";
-    if (uniqueComponents.length === 1 || (routeHandler && uniqueComponents.length > 0)) {
+    if (uniqueComponents.length === 1 || (exportsHttpMethods && uniqueComponents.length > 0)) {
       for (const component of uniqueComponents) {
         const componentSpan = frameworkNodeSpan(component) ?? defaultEntrySpan(entry);
         const componentCondition = nextCondition(
           component.properties.environment as string,
           entryMetadata,
           kind,
-          routeHandler ? componentHttpMethod(component) : null,
+          exportsHttpMethods ? componentHttpMethod(component) : null,
         );
         addRelation(
           component,

@@ -439,7 +439,7 @@ test("worker emits deterministic protocol graph without executing project code",
   const productComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "Product");
   const clientComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "ClientPanel");
   const lazyComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "LazyPanel");
-  const getComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "GET");
+  const pingHandler = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "handler");
   const sharedHandlerRoute = frameworkNodes.find((node) => (
     node.kind === "route"
     && node.properties.canonical_identity?.route_pattern === "/shop/api/shared"
@@ -452,7 +452,7 @@ test("worker emits deterministic protocol graph without executing project code",
   assert.equal(productComponent?.properties.runtime, "edge");
   assert.equal(clientComponent?.properties.environment, "browser");
   assert.deepEqual(clientComponent?.properties.directives, ["use client"]);
-  assert.deepEqual(getComponent?.properties.directives, ["use server"]);
+  assert.deepEqual(pingHandler?.properties.directives, ["use server"]);
   assert.deepEqual(
     sharedHandlerComponents.map((node) => node.properties.component_kind).sort(),
     ["next-app-route-handler-get", "next-app-route-handler-post"],
@@ -463,7 +463,7 @@ test("worker emits deterministic protocol graph without executing project code",
     edge.kind === kind && edge.source === sourceId && edge.target === targetId
   ));
   const clientBoundary = frameworkEdge("client_boundary", productComponent?.id, clientComponent?.id);
-  const serverBoundary = frameworkEdge("server_boundary", getComponent?.id, getComponent?.id);
+  const serverBoundary = frameworkEdge("server_boundary", pingHandler?.id, pingHandler?.id);
   const literalDynamicRender = frameworkEdge("renders", productComponent?.id, lazyComponent?.id);
   const sharedHandlerIds = new Set(sharedHandlerComponents.map((node) => node.id));
   const sharedHandlerRenders = frameworkEdges.filter((edge) => (
@@ -3510,6 +3510,39 @@ test("Next compound pageExtensions remove the full suffix in App and Pages route
   assert.equal(result.events.at(-1)?.coverage.unsupported_syntax, 0);
   assert.deepEqual(result.events.at(-1)?.coverage.completeness, []);
   assert.ok(!result.events.some((event) => event.site?.kind === "unsupported_route_source"));
+});
+
+test("Next Pages Router API routes resolve their default export handler", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-api-route-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "next-api", dependencies: { next: "16.5.3" } }),
+    "pages/api/hello.js": "export default function handler(req, res) { res.status(200).json({ ok: true }); }\n",
+    "pages/api/named.js": "export function GET() {}\nexport default function named(req, res) { res.end(); }\n",
+    "app/api/ok/route.js": "export async function GET() { return Response.json({ ok: true }); }\nexport default function ignored() {}\n",
+  };
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+
+  const { events } = await run("next-api-route", root);
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  const edges = events
+    .filter((event) => event.edge?.phase === "semantic" && ["renders", "route_entry"].includes(event.edge.kind))
+    .map((event) => event.edge);
+  assert.deepEqual(edges.map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(), [
+    "renders next:app:route:/api/ok -> GET",
+    "renders next:pages:api-route:/api/hello -> handler",
+    "renders next:pages:api-route:/api/named -> named",
+    "route_entry GET -> next:app:route:/api/ok",
+    "route_entry handler -> next:pages:api-route:/api/hello",
+    "route_entry named -> next:pages:api-route:/api/named",
+  ]);
+  assert.ok(!events.some((event) => event.diagnostic?.code === "web.next_component_export_unresolved"));
+  // A Pages Router handler branches on the method at run time, so no edge claims one.
+  const methodRenders = edges.filter((edge) => edge.kind === "renders" && JSON.stringify(edge.condition).includes('"next.method"'));
+  assert.deepEqual(methodRenders.map((edge) => names.get(edge.target)), ["GET"]);
 });
 
 test("Astro Markdown and MDX routes report unsupported dependency inventory without parsing their bodies", async (context) => {
