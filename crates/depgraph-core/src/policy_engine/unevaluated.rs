@@ -20,11 +20,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    AdmittedEdge, MAX_SNAPSHOT_JSON_DEPTH, PolicyEvaluationWork, SnapshotPolicyIndex,
-    active_edge_bounded, evidence_kind, is_policy_evaluation_cancelled,
-    is_policy_evaluation_resource_exhausted, node_package, node_path, policy_entity,
-    policy_evidence_span, profile_matches_bounded, selector_matches_node_bounded, string_property,
-    validate_json_value_bounded_with_buf,
+    AdmittedEdge, PolicyEvaluationWork, SnapshotPolicyIndex, active_edge_bounded, evidence_kind,
+    is_policy_evaluation_cancelled, is_policy_evaluation_resource_exhausted, node_package,
+    node_path, policy_entity, policy_evidence_span, profile_matches_bounded,
+    selector_matches_node_bounded, string_property,
 };
 use crate::analysis_plan::{REPOSITORY_ROOT, parent_directory};
 use crate::policy::{
@@ -174,6 +173,7 @@ fn reached_packages<'a>(
     layout: &WorkspaceLayout<'a>,
 ) -> Option<Vec<ReachedPackage<'a>>> {
     let mut reached = Vec::new();
+    let mut position_of_directory = HashMap::new();
     for package in &targets.packages {
         let node = index.nodes.get(package.package_id).copied()?;
         let owners = package.missing_paths.iter();
@@ -181,7 +181,11 @@ fn reached_packages<'a>(
         let mut possible_owner_directories: BTreeSet<_> = owners
             .flat_map(|owner| layout.package_directories_of_files_in(owner))
             .collect();
-        possible_owner_directories.insert(package_directory(node)?);
+        let directory = package_directory(node)?;
+        possible_owner_directories.insert(directory);
+        position_of_directory
+            .entry(directory)
+            .or_insert(reached.len());
         reached.push(ReachedPackage {
             node,
             missing_paths: package.missing_paths.clone(),
@@ -191,10 +195,7 @@ fn reached_packages<'a>(
     }
     for path in &targets.files {
         let owner = layout.owner_directory_of(path)?;
-        let known = reached
-            .iter()
-            .position(|package| package_directory(package.node) == Some(owner));
-        let position = known.unwrap_or_else(|| {
+        let position = *position_of_directory.entry(owner).or_insert_with(|| {
             reached.push(ReachedPackage {
                 node: layout.packages[owner][0],
                 missing_paths: Vec::new(),
@@ -297,13 +298,14 @@ impl<'a> FileBoundaryRule<'a> {
 
 /// Lists the references that leave a rule incomplete, in canonical order, and
 /// tells whether entries or paths may be lacking. The list is informational: it
-/// has a work budget of its own, and running out of it or finding data that
-/// cannot be reported leaves entries out instead of failing the evaluation.
+/// has a work budget of its own, which the validation of the unlocated targets
+/// already drew on. Running out of it or finding data that cannot be reported
+/// leaves entries out instead of failing the evaluation.
 pub(super) fn list_unevaluated_references_bounded(
     snapshot: &GraphSnapshot,
     index: &SnapshotPolicyIndex<'_>,
     mut rules: Vec<FileBoundaryRule<'_>>,
-    maximum_work: usize,
+    work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<(Vec<PolicyUnevaluatedReference>, bool)> {
     let has_unlocated_targets = |evidence: &EvidenceRecord| {
@@ -315,12 +317,11 @@ pub(super) fn list_unevaluated_references_bounded(
     if rules.is_empty() || !snapshot.evidence.iter().any(has_unlocated_targets) {
         return Ok((Vec::new(), false));
     }
-    let mut work = PolicyEvaluationWork::new(maximum_work);
-    let layout = WorkspaceLayout::new_bounded(snapshot, index, &mut work, is_cancelled);
+    let layout = WorkspaceLayout::new_bounded(snapshot, index, work, is_cancelled);
     let Some(layout) = unless_exhausted(layout)? else {
         return Ok((Vec::new(), true));
     };
-    let collected = unlocated_references_bounded(snapshot, index, &layout, &mut work, is_cancelled);
+    let collected = unlocated_references_bounded(snapshot, index, &layout, work, is_cancelled);
     let Some(unlocated) = unless_exhausted(collected)? else {
         return Ok((Vec::new(), true));
     };
@@ -336,7 +337,7 @@ pub(super) fn list_unevaluated_references_bounded(
             &layout,
             &unlocated,
             &mut candidates,
-            &mut work,
+            work,
             is_cancelled,
         );
         let Some(rule_incomplete) = unless_exhausted(added)? else {
@@ -390,7 +391,7 @@ fn text_bytes(reference: &PolicyUnevaluatedReference) -> usize {
         .sum()
 }
 
-fn unless_exhausted<T>(result: Result<T>) -> Result<Option<T>> {
+pub(super) fn unless_exhausted<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Err(error) if is_policy_evaluation_resource_exhausted(&error) => Ok(None),
         result => result.map(Some),
@@ -402,33 +403,6 @@ fn compare_candidates(
     right: &UnevaluatedCandidate<'_>,
 ) -> Ordering {
     left.order_key().cmp(&right.order_key())
-}
-
-/// Charges the whole value before it is read. An unusable value gives targets that
-/// are not complete.
-fn unlocated_targets_bounded<'a>(
-    property: &'a Value,
-    work: &mut PolicyEvaluationWork,
-    is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<UnlocatedTargets<'a>> {
-    let checked = validate_json_value_bounded_with_buf(
-        property,
-        UNLOCATED_TARGETS_PROPERTY,
-        MAX_SNAPSHOT_JSON_DEPTH,
-        &mut Vec::new(),
-        work,
-        is_cancelled,
-    );
-    match checked {
-        Ok(()) => Ok(UnlocatedTargets::deserialize(property).unwrap_or_default()),
-        Err(error)
-            if is_policy_evaluation_cancelled(&error)
-                || is_policy_evaluation_resource_exhausted(&error) =>
-        {
-            Err(error)
-        }
-        Err(_) => Ok(UnlocatedTargets::default()),
-    }
 }
 
 /// Joins the unlocated targets in the evidence with their site and edges.
@@ -457,7 +431,10 @@ fn unlocated_references_bounded<'a>(
         let Some(&source) = index.nodes.get(site.source.as_str()) else {
             continue;
         };
-        let targets = unlocated_targets_bounded(property, work, is_cancelled)?;
+        let targets = UnlocatedTargets::<'a>::deserialize(property).unwrap_or_default();
+        let packages = targets.packages.iter();
+        let paths = packages.map(|package| 1 + package.missing_paths.len());
+        work.steps(paths.sum::<usize>() + targets.files.len(), is_cancelled)?;
         let search_complete = targets.complete;
         let destination = *destination_of_targets
             .entry(targets)
