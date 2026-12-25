@@ -28,6 +28,7 @@ mod read;
 mod read_cache;
 mod records;
 mod retention;
+mod root_notation;
 mod runtime;
 mod schema;
 mod snapshot;
@@ -77,6 +78,7 @@ use read::{
 pub use read_cache::enable_read_cache;
 pub use records::*;
 pub use retention::inspect_store_metadata_read_only;
+use root_notation::RootNotations;
 pub use runtime::{
     PreparedRuntimeImport, RuntimeEdgeContext, RuntimeImportRecoveryIdentity, RuntimeImportResult,
     RuntimeSessionDelta, RuntimeSessionRecord, runtime_context_for_edge,
@@ -594,9 +596,8 @@ impl Store {
         if !canonical_root.is_absolute() || self.snapshot_roots_json.is_some() {
             bail!("invalid snapshot root binding");
         }
-        self.snapshot_roots_json = Some(serde_json::to_string(&Self::repository_roots(
-            canonical_root,
-        )?)?);
+        self.snapshot_roots_json =
+            Some(self.recorded_roots_json(&RootNotations::of(canonical_root)?)?);
         Ok(())
     }
 
@@ -694,42 +695,29 @@ impl Store {
 
     /// Store と daemon の記録で同じ root の表記だけを受け入れる。
     pub fn matches_recorded_root(canonical_root: &Path, recorded: &str) -> Result<bool> {
-        Ok(Self::repository_roots(canonical_root)?
-            .iter()
-            .any(|root| root == recorded))
+        Ok(RootNotations::of(canonical_root)?.matches(recorded))
     }
 
-    fn repository_roots(canonical_root: &Path) -> Result<Vec<String>> {
-        let root = canonical_root
-            .to_str()
-            .context("repository root is not UTF-8")?;
-        // 旧 Store には OS の別表記で保存された root もある。DB 上の
-        // 任意のパスは開かず、設定から導けて実体が一致する表記だけを許す。
-        let mut roots = vec![root.to_owned()];
-        let alias = if cfg!(target_os = "macos") {
-            root.strip_prefix("/private/")
-                .map(|rest| format!("/{rest}"))
-        } else if cfg!(windows) {
-            root.strip_prefix(r"\\?\UNC\")
-                .map(|rest| format!(r"\\{rest}"))
-                .or_else(|| root.strip_prefix(r"\\?\").map(str::to_owned))
-        } else {
-            None
-        };
-        if let Some(alias) = alias
-            && Path::new(&alias)
-                .canonicalize()
-                .is_ok_and(|path| path == canonical_root)
-        {
-            roots.push(alias);
+    /// SQL で照合する表記の JSON 配列。短縮名が混ざる表記は、実際に記録された
+    /// ものだけを文字列のまま照合して加える。
+    fn recorded_roots_json(&self, notations: &RootNotations) -> Result<String> {
+        let mut roots = notations.roots().map(str::to_owned).collect::<Vec<_>>();
+        if notations.has_short_names() {
+            let mut query = self.connection.prepare("SELECT DISTINCT root FROM scans")?;
+            for recorded in query.query_map([], |row| row.get::<_, String>(0))? {
+                let recorded = recorded?;
+                if !roots.contains(&recorded) && notations.matches(&recorded) {
+                    roots.push(recorded);
+                }
+            }
         }
-        Ok(roots)
+        Ok(serde_json::to_string(&roots)?)
     }
 
     /// 差分の適用は Store 全体の current を基準にする。他のリポジトリ
     /// に切り替わっていたら、過去の親を再利用せず全体解析に戻す。
     pub fn current_incremental_base_for_root(&self, root: &Path) -> Result<Option<String>> {
-        let roots = serde_json::to_string(&Self::repository_roots(&root.canonicalize()?)?)?;
+        let roots = self.recorded_roots_json(&RootNotations::of(&root.canonicalize()?)?)?;
         let selected = self
             .connection
             .query_row(
@@ -6902,6 +6890,29 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(displaced, "alpha");
+        Ok(())
+    }
+
+    /// 旧表記のまま記録された root を、DB のパスを開かずに照合する。
+    #[test]
+    fn recorded_short_names_select_only_their_own_root() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        for (id, root) in [
+            ("short", r"C:\Users\RUNNER~1\repo"),
+            ("mixed", r"\\?\C:\Users\RUNNER~1\repo"),
+            ("foreign", r"C:\Users\RUNNER~2\repo"),
+        ] {
+            start_scan_with_recorded_notation(&mut store, id, Path::new(root))?;
+        }
+        let root = r"\\?\C:\Users\runneradmin\repo";
+        let short = r"\\?\C:\Users\RUNNER~1\repo";
+        for (short, expected) in [(Some(short), true), (None, false)] {
+            store.snapshot_roots_json =
+                Some(store.recorded_roots_json(&RootNotations::windows(root, short))?);
+            assert_eq!(store.scan("short")?.is_some(), expected, "{short:?}");
+            assert_eq!(store.scan("mixed")?.is_some(), expected, "{short:?}");
+            assert!(store.scan("foreign")?.is_none(), "{short:?}");
+        }
         Ok(())
     }
 

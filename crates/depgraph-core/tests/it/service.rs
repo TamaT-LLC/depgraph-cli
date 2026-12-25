@@ -829,6 +829,86 @@ fn terminal_partial_attempts_are_explicitly_pinned_without_a_completed_snapshot(
     Ok(())
 }
 
+/// 旧 Store が記録しえた、`root` を指す OS の別表記。
+#[cfg(target_os = "macos")]
+fn legacy_root_notations(root: &Path) -> Result<Vec<String>> {
+    let canonical = root.canonicalize()?;
+    let legacy = Path::new("/").join(canonical.strip_prefix("/private")?);
+    Ok(vec![legacy.display().to_string()])
+}
+
+#[cfg(windows)]
+fn legacy_root_notations(root: &Path) -> Result<Vec<String>> {
+    use anyhow::Context as _;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let canonical = root.canonicalize()?;
+    let long = canonical
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let mut buffer = [0_u16; 1024];
+    // SAFETY: `long` is NUL-terminated and `buffer` is writable for the passed
+    // number of UTF-16 units.
+    let length = unsafe { GetShortPathNameW(long.as_ptr(), buffer.as_mut_ptr(), 1024) };
+    let length = usize::try_from(length)?;
+    assert!((1..buffer.len()).contains(&length), "{length}");
+    let short = String::from_utf16(&buffer[..length])?;
+    let canonical = canonical.to_str().context("UTF-8")?;
+    let (long_parent, long_name) = canonical.rsplit_once('\\').context("parent")?;
+    let (short_parent, short_name) = short.rsplit_once('\\').context("parent")?;
+    assert_ne!(
+        short_name, long_name,
+        "このボリュームは 8.3 短縮名を作らない"
+    );
+    Ok([
+        short.clone(),
+        format!(r"{long_parent}\{short_name}"),
+        format!(r"{short_parent}\{long_name}"),
+    ]
+    .into_iter()
+    .flat_map(|root| [root.trim_start_matches(r"\\?\").to_owned(), root])
+    .collect())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn legacy_root_notations_stay_readable_from_their_own_root_only() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path().join("legacy repository");
+    let foreign = temporary.path().join("legacy repository two");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(&foreign)?;
+    let notations = legacy_root_notations(&root)?;
+    assert!(!notations.is_empty());
+    for (index, recorded) in notations.iter().enumerate() {
+        let store_path = temporary.path().join(format!("legacy-{index}.db"));
+        let mut writer = Store::open(&store_path)?;
+        writer.start_scan("legacy", &root, false)?;
+        // いまの Store は正規の表記で記録するため、旧表記は直接書き込む。
+        let updated = rusqlite::Connection::open(&store_path)?
+            .execute("UPDATE scans SET root=?1 WHERE id='legacy'", [recorded])?;
+        assert_eq!(updated, 1);
+        writer.finish_scan("legacy", "failed", None, false)?;
+        drop(writer);
+
+        let request =
+            read_only_service(&root, &store_path)?.start_snapshot_request("attempt:legacy")?;
+        let metadata = request.partial_metadata().expect("attempt metadata");
+        assert_eq!(metadata.root(), recorded);
+        assert!(
+            matches!(
+                read_only_service(&foreign, &store_path)?.start_snapshot_request("attempt:legacy"),
+                Err(DepgraphServiceError::NotFound)
+            ),
+            "{recorded}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn each_read_request_uses_a_read_only_store_without_cache_mutation() -> Result<()> {
     let temporary = tempfile::tempdir()?;
