@@ -252,7 +252,7 @@ type Result struct {
 }
 
 func stableID(kind, workspace string, parts ...string) string {
-	// Matches json.Marshal(map[string]any{"kind": kind, "parts": parts, "workspace": workspace})
+	// Matches Go 1.26's json.Marshal(map[string]any{"kind": kind, "parts": parts, "workspace": workspace})
 	// byte-for-byte, including HTML escaping and nil-vs-empty slice representation.
 	bufPtr := acquireCanonicalBuf()
 	buf := *bufPtr

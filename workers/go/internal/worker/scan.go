@@ -383,18 +383,18 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 		modules = append(modules, module)
 		initialDiagnostics = append(initialDiagnostics, diagnostics...)
 	}
-	if runtime.Version() != "go1.26.1" {
+	if runtime.Version() != "go"+verifiedGoVersion {
 		initialDiagnostics = append(initialDiagnostics, Diagnostic{
 			Code: "go_toolchain_best_effort", Severity: "warning", Recoverable: true,
-			Message: fmt.Sprintf("worker toolchain %s is outside the verified go1.26.1 baseline; analysis continues on a best-effort basis", runtime.Version()),
+			Message: fmt.Sprintf("worker toolchain %s is outside the verified go%s baseline; analysis continues on a best-effort basis", runtime.Version(), verifiedGoVersion),
 		})
 	}
 	for _, module := range modules {
-		if module.GoVersion != "" && module.GoVersion != "1.26.1" {
+		if module.GoVersion != "" && module.GoVersion != verifiedGoVersion {
 			initialDiagnostics = append(initialDiagnostics, Diagnostic{
 				Code: "go_module_version_best_effort", Severity: "info", Recoverable: true,
 				Path:    relativePath(absRoot, module.ManifestPath),
-				Message: fmt.Sprintf("module declares Go %s rather than the verified 1.26.1 baseline; analysis continues on a best-effort basis", module.GoVersion),
+				Message: fmt.Sprintf("module declares Go %s rather than the verified %s baseline; analysis continues on a best-effort basis", module.GoVersion, verifiedGoVersion),
 			})
 		}
 	}
@@ -566,6 +566,11 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 			goPackages = loadGoPackagesInventoryPackageScopeWith(absRoot, modules, options.loaderTargets, options.bodyPaths, goPackagesWork, configuredTags, options.buildCacheDir, inventory, progress)
 		} else {
 			goPackages = loadGoPackagesInventoryForModules(absRoot, loadModules, modules, goPackagesWork, configuredTags, inventory, progress)
+		}
+		if goPackages.typedLoadIncomplete() {
+			if diagnostic := newerGoCommandDiagnostic(goCommandVersion(absRoot), runtime.Version()); diagnostic != nil {
+				goPackages.Diagnostics = append(goPackages.Diagnostics, *diagnostic)
+			}
 		}
 		if analysisUnit != nil && analysisUnit.Stage != AnalysisUnitStageSyntax && progress != nil {
 			progress("go_typed_load", "completed", goPackages.PackageCount)

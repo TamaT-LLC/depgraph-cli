@@ -9,7 +9,7 @@ depgraph's primary user surface is the `depgraph` CLI (`crates/depgraph-cli`, bi
 
 - `depgraph-mcp` (stdio MCP server, `crates/depgraph-mcp`) requires a verified compiler pack (`--compiler-pack-requirement`); a dev build has none. Its end-to-end coverage lives in `cargo test -p depgraph-mcp --test process`.
 - `depgraph mcp setup|update` downloads and verifies an official release from GitHub and writes host config (`.mcp.json` etc.). Do not drive it from this skill: it hits the network and edits real config.
-- Go and Web (TS/JS, Next.js, Astro, TanStack) adapters need `workers/go/bin/depgraph-go-worker` and `workers/web/dist/`, built by `vdg launch --all-workers` (`cargo xtask build`, needs Go 1.26.1 and pnpm 10.33.0). The seeded fixture is Rust-only.
+- Go and Web (TS/JS, Next.js, Astro, TanStack) adapters need `workers/go/bin/depgraph-go-worker` and `workers/web/dist/`, built by `vdg launch --all-workers` (`cargo xtask build`, needs Go 1.27.5 and pnpm 10.33.0). The seeded fixture is Rust-only.
 
 The CLI is short-lived: there is no server to keep alive. "Launch" builds the binary once and creates a sandbox with a fixture repo plus a baseline scan; each drive is one `depgraph` process.
 

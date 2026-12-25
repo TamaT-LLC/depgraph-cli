@@ -789,7 +789,7 @@ async fn doctor_summary_with_diagnostic_root(
 fn doctor_supported_baselines() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("rust".to_owned(), "1.93.1".to_owned()),
-        ("go".to_owned(), "1.26.1".to_owned()),
+        ("go".to_owned(), "1.27.5".to_owned()),
         ("node".to_owned(), "24.18.0".to_owned()),
         ("python3".to_owned(), "3.11".to_owned()),
         ("pnpm".to_owned(), "10.33.0".to_owned()),

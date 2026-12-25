@@ -747,10 +747,10 @@ func (Version) String() string { return "shadow" }
 
 go 1.26.1
 
-require golang.org/x/mod v0.38.0
+require golang.org/x/mod v0.44.0
 `)
-	writeTestFile(t, filepath.Join(root, "app", "go.sum"), `golang.org/x/mod v0.38.0 h1:MECBjubtXD7yj4HrhIUcywNaGeNVUdfVnxmPajOk4yk=
-golang.org/x/mod v0.38.0/go.mod h1:V6Xz0pq8TQ3dGqVQ1FVHuelZpAL0uNhSkk9ogYP3c40=
+	writeTestFile(t, filepath.Join(root, "app", "go.sum"), `golang.org/x/mod v0.44.0 h1:hg0fDBZ88WVX4qybWUskhnZCKlW/QT+FsC6RL0a8DhQ=
+golang.org/x/mod v0.44.0/go.mod h1:xvLutBHi5/CniiRvjdOQFmiqkA+6W75eqB/YrRpUnVo=
 `)
 	writeTestFile(t, filepath.Join(root, "app", "app.go"), `package app
 

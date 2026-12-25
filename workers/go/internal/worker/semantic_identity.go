@@ -424,7 +424,7 @@ func appendCanonicalCondition(dst []byte, c Condition) []byte {
 	return append(dst, '}')
 }
 
-// appendConditionMarshalJSON encodes Condition identically to json.Marshal(c)
+// appendConditionMarshalJSON encodes Condition as Go 1.26's json.Marshal(c) did
 // (struct field order, escapeHTML=true) for deterministic sorting in canonicalCondition.
 func appendConditionMarshalJSON(dst []byte, c Condition) []byte {
 	if c.Op == "all" || c.Op == "any" {
@@ -486,11 +486,13 @@ func canonicalConditionKey(c Condition) string {
 	return key
 }
 
-// appendJSONString appends a JSON-encoded string matching Go's encoding/json
-// appendString byte-for-byte. When rawReplacement is true, invalid UTF-8 bytes
-// emit the literal UTF-8 replacement rune U+FFFD (matching a json.Marshal ->
-// json.Decoder -> json.Encoder round-trip); when false, they emit `\ufffd`
-// (matching a single-pass json.Marshal).
+// appendJSONString appends a JSON-encoded string byte-for-byte as encoding/json
+// did in Go 1.26. Published IDs hash these bytes, so they stay fixed although
+// Go 1.27's json.Marshal writes invalid UTF-8 as the raw U+FFFD. When
+// rawReplacement is true, invalid UTF-8 bytes emit the literal UTF-8
+// replacement rune U+FFFD (matching a json.Marshal -> json.Decoder ->
+// json.Encoder round-trip); when false, they emit `\ufffd` (matching a
+// single-pass json.Marshal of Go 1.26).
 func appendJSONString(dst []byte, src string, escapeHTML, rawReplacement bool) []byte {
 	dst = append(dst, '"')
 	start := 0
