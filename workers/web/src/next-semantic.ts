@@ -467,10 +467,11 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
    * class in there. The members of a class at the top of a module stand for the
    * class, which is a type.
    */
-  const isExportable = ({ graphKind, owner }: TypeScriptRawDefinitionDelta["definitions"][number]): boolean => (
-    graphKind === "symbol" && (owner.kind === "file" || isTopLevelClass(owner.key))
-  );
-  const exportableKeys = new Set(input.definitions.definitions.filter(isExportable).map((definition) => definition.key));
+  const isExportable = (key: string): boolean => {
+    const definition = definitions.get(key);
+    return definition?.graphKind === "symbol"
+      && (definition.owner.kind === "file" || isTopLevelClass(definition.owner.key));
+  };
   const exportedDefinitionKeys = (relativePath: string, exportName: string): string[] => {
     const proven = proofKeys.get(exportProofKey(relativePath, [exportName])) ?? [];
     return [...new Set([
@@ -480,7 +481,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         input.sourceFiles.get(relativePath),
         definitionsByPath.get(relativePath) ?? [],
       ),
-    ].filter((key) => exportableKeys.has(key)))].sort(compareUtf8);
+    ].filter(isExportable))].sort(compareUtf8);
   };
   const metadata = new Map<string, SourceMetadata>();
   const metadataFor = (relativePath: string): SourceMetadata | null => {
