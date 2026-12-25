@@ -198,6 +198,43 @@ fn web_import_planning_keeps_real_alias_and_type_dependencies_without_documentat
 }
 
 #[test]
+fn astro_script_sources_tie_the_page_to_the_package_they_load() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"workspace","workspaces":["apps/*","packages/*"]}"#,
+    )?;
+    write(temp.path(), "apps/site/package.json", r#"{"name":"site"}"#)?;
+    write(temp.path(), "packages/ui/package.json", r#"{"name":"ui"}"#)?;
+    let script = "../../../../packages/ui/src/client.ts";
+    write(
+        temp.path(),
+        "apps/site/src/pages/index.astro",
+        &format!("<script src=\"{script}\"></script>\n"),
+    )?;
+    write(temp.path(), "packages/ui/src/client.ts", "export {};\n")?;
+    let before = plan(temp.path())?;
+    let site = executable(&before, "apps/site").id.clone();
+    let ui = executable(&before, "packages/ui").id.clone();
+    let imports = references(executable(&before, "apps/site"), script);
+    assert_eq!(imports.len(), 1);
+    assert_eq!(imports[0].target_unit_id.as_ref(), Some(&ui));
+
+    write(
+        temp.path(),
+        "packages/ui/src/client.ts",
+        "export const changed = 1;\n",
+    )?;
+    let invalidation = plan(temp.path())?.invalidation_from(&before)?;
+    assert!(
+        invalidation.invalidated_unit_ids.contains(&site),
+        "{invalidation:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn alias_inheritance_preserves_definition_origin_and_does_not_hide_missing_targets() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(

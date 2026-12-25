@@ -1,3 +1,4 @@
+import { transform as transformAstro } from "@astrojs/compiler";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -1794,14 +1795,106 @@ const afterRequire = require("./after-require")
   assert.ok(malformedResult.parseErrors.some((error) => /CloseBraceToken expected/u.test(error.message)));
 });
 
-test("Astro extraction only scans frontmatter and preserves source spans", () => {
-  const source = `---\nimport Card from "../Card.astro";\n---\n<script>import("runtime-only")</script>`;
-  const result = extractDependencies("/repo/page.astro", "page.astro", source);
-  assert.equal(result.dependencies.length, 1);
-  assert.equal(result.dependencies[0]?.specifier, "../Card.astro");
-  assert.equal(result.dependencies[0]?.evidence.start_line, 2);
-  assert.equal(result.dependencies[0]?.evidence.extractor, "astro-compiler-frontmatter");
-  assert.equal(result.dependencies[0]?.evidence.extractor_version, "4.0.0");
+function astroDependencies(source: string) {
+  const { dependencies, parseErrors, fallbackReason } = extractDependencies("/repo/page.astro", "page.astro", source);
+  assert.equal(fallbackReason, undefined);
+  assert.deepEqual(parseErrors, []);
+  return dependencies;
+}
+
+test("Astro extraction scans frontmatter and preserves source spans", () => {
+  const dependencies = astroDependencies(`---\nimport Card from "../Card.astro";\n---\n<Card />`);
+  assert.equal(dependencies.length, 1);
+  assert.equal(dependencies[0]?.specifier, "../Card.astro");
+  assert.equal(dependencies[0]?.evidence.start_line, 2);
+  assert.equal(dependencies[0]?.evidence.extractor, "astro-compiler-frontmatter");
+  assert.equal(dependencies[0]?.evidence.extractor_version, "4.0.0");
+  assert.equal(dependencies[0]?.environment, undefined);
+});
+
+test("Astro extraction reads processed scripts and template expressions with exact spans", () => {
+  const source = [
+    "---",
+    'import Card from "../Card.astro";',
+    "---",
+    '<p>日本語😀 {(await import("../lazy")).value}</p>',
+    "{items.map((item) => <li title={await import(\"./title\")}>{import('./item')}</li>)}",
+    '<Card {...await import("./spread")} label=`あ${import("./label")}` />',
+    '<script src="../scripts/card.ts"></script>',
+    "<script>",
+    '  import { track } from "../scripts/track";',
+    '  import "./effect";',
+    '  if (1 < 2) import("./on-demand");',
+    "</script>",
+    '{show && <script>import "./conditional";</script>}',
+  ].join("\r\n");
+  const lines = source.split("\r\n");
+  assert.deepEqual(astroDependencies(source).map(({ kind, edgeKind, specifier, environment, evidence }) => ({
+    kind, edgeKind, specifier, environment, extractor: evidence.extractor,
+    text: lines[evidence.start_line - 1]!.slice(evidence.start_column - 1, evidence.end_column - 1),
+  })), [
+    { kind: "import", edgeKind: "imports", specifier: "../Card.astro", environment: undefined, extractor: "astro-compiler-frontmatter", text: 'import Card from "../Card.astro"' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "../lazy", environment: "server", extractor: "astro-compiler-expression", text: 'import("../lazy")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./title", environment: "server", extractor: "astro-compiler-expression", text: 'import("./title")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./item", environment: "server", extractor: "astro-compiler-expression", text: "import('./item')" },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./spread", environment: "server", extractor: "astro-compiler-expression", text: 'import("./spread")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./label", environment: "server", extractor: "astro-compiler-expression", text: 'import("./label")' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "../scripts/card.ts", environment: "browser", extractor: "astro-compiler-script", text: 'src="../scripts/card.ts"' },
+    { kind: "import", edgeKind: "imports", specifier: "../scripts/track", environment: "browser", extractor: "astro-compiler-script", text: 'import { track } from "../scripts/track"' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "./effect", environment: "browser", extractor: "astro-compiler-script", text: 'import "./effect"' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./on-demand", environment: "browser", extractor: "astro-compiler-script", text: 'import("./on-demand")' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "./conditional", environment: "browser", extractor: "astro-compiler-script", text: 'import "./conditional"' },
+  ]);
+});
+
+test("Astro extraction matches the scripts that the Astro compiler processes", async () => {
+  const body = 'import "./a";';
+  const cases: Array<[source: string, isExtracted: boolean]> = [
+    [`<script>${body}</script>`, true],
+    ['<script src="./a"></script>', true],
+    ["<script src='./a'></script>", true],
+    ["<script src=./a></script>", true],
+    ["<script src=`./a`></script>", true],
+    [`<script src="./a">import "./ignored";</script>`, true],
+    [`<custom-element><script>${body}</script></custom-element>`, true],
+    [`<svg>{show && <script>${body}</script>}</svg>`, true],
+    [`<script is:inline>${body}</script>`, false],
+    [`<script type="module">${body}</script>`, false],
+    [`<script define:vars={{ show }}>${body}</script>`, false],
+    [`<script {...show}>${body}</script>`, false],
+    ['<script is:inline src="./a"></script>', false],
+    ['<script src={"./a"}></script>', false],
+    [`<svg><g><script>${body}</script></g></svg>`, false],
+    [`<noscript><script>${body}</script></noscript>`, false],
+    [`<template><script>${body}</script></template>`, false],
+    [`<div is:raw><script>${body}</script></div>`, false],
+    [`<!-- <script>${body}</script> -->`, false],
+  ];
+  for (const [source, isExtracted] of cases) {
+    const compiled = await transformAstro(source, { filename: "/repo/page.astro", resolvePath: async (specifier) => specifier });
+    assert.equal(compiled.scripts.length, isExtracted ? 1 : 0, `compiler: ${source}`);
+    assert.deepEqual(astroDependencies(source).map(({ specifier }) => specifier), isExtracted ? ["./a"] : [], source);
+  }
+});
+
+test("Astro extraction leaves out sources that Astro does not bundle and text that only looks like code", () => {
+  assert.deepEqual(astroDependencies([
+    '<script src="/public.js"></script>',
+    '<script src="https://example.com/a.js"></script>',
+    '<script src="//example.com/a.js"></script>',
+    '<script src=""></script>',
+    '<p>import("./prose")</p>',
+    '<p title="import(\'./attribute\')">{/* import("./comment") */ "import(\'./string\')"}</p>',
+    '<style>@import "./a.css";</style>',
+  ].join("\n")), []);
+});
+
+test("Astro extraction reports syntax errors in scripts but not in expression fragments", () => {
+  const broken = extractDependencies("/repo/page.astro", "page.astro", '<script>import { a from "./a"; (</script>');
+  assert.ok(broken.parseErrors.length > 0);
+  assert.ok(broken.parseErrors.every((error) => error.evidence.extractor === "astro-compiler-script"));
+  const fragments = astroDependencies('{import("./a").then((m) => <b>{m.x}</b>)}');
+  assert.deepEqual(fragments.map(({ specifier }) => specifier), ["./a"]);
 });
 
 test("Astro compiler failures retain an explicit tokenizer fallback reason", () => {

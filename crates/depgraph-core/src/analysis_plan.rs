@@ -2933,7 +2933,11 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
-    web_imports::extract(&String::from_utf8_lossy(&bytes))
+    let text = String::from_utf8_lossy(&bytes);
+    if path.ends_with(".astro") {
+        return web_imports::extract_astro(&text);
+    }
+    web_imports::extract(&text)
 }
 
 fn web_import_package_name(specifier: &str) -> &str {

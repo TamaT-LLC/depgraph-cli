@@ -27,6 +27,66 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
     let mut imports = Vec::new();
     code_tokens(text, &mut 0, false, 0, &mut tokens, &mut imports)?;
     collect(&tokens, false, &mut imports);
+    normalized(imports)
+}
+
+/// Collects what an Astro file can load. An apostrophe in the markup looks like
+/// the start of a string, so scripts and `import()` calls are also read on their
+/// own. An extra dependency only makes the plan rerun more than it needs to.
+pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
+    let mut imports = extract(text)?;
+    for script in text.split("<script").skip(1) {
+        // Astro bundles a script only when `src` is its first and only attribute.
+        imports.extend(
+            leading_src_value(script)
+                .filter(|source| is_bundled_script_source(source))
+                .map(str::to_owned),
+        );
+        if let Some((_, body)) = script.split_once('>') {
+            imports.extend(extract(
+                body.split_once("</script").map_or(body, |(code, _)| code),
+            )?);
+        }
+    }
+    imports.extend(
+        text.split("import(")
+            .skip(1)
+            .filter_map(leading_quoted_value)
+            .map(str::to_owned),
+    );
+    normalized(imports)
+}
+
+fn leading_quoted_value(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let quote = text
+        .chars()
+        .next()
+        .filter(|character| matches!(character, '"' | '\'' | '`'))?;
+    text[1..].split_once(quote).map(|(value, _)| value)
+}
+
+fn leading_src_value(attributes: &str) -> Option<&str> {
+    let value = attributes
+        .strip_prefix(|character: char| character.is_ascii_whitespace())?
+        .trim_start()
+        .strip_prefix("src")?
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start();
+    leading_quoted_value(value).or_else(|| {
+        value
+            .split(|character: char| character.is_ascii_whitespace() || character == '>')
+            .next()
+    })
+}
+
+/// Astro leaves remote scripts and the files of `public/` as they are.
+fn is_bundled_script_source(source: &str) -> bool {
+    !source.is_empty() && !source.starts_with(['/', '{']) && !source.contains("://")
+}
+
+fn normalized(mut imports: Vec<String>) -> Result<Vec<String>> {
     imports.sort();
     imports.dedup();
     if imports.len() > super::MAX_IMPORTS_PER_FILE {
@@ -440,6 +500,55 @@ mod tests {
                 "actual-package",
                 "type-package"
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn includes_the_scripts_that_an_astro_template_loads() -> Result<()> {
+        let text = r#"---
+import Card from "../Card.astro";
+---
+<Card />
+<script src="../../../ui/src/double.ts"></script>
+<script
+  src = '@fixture/ui/single'></script>
+<script src=`./template.ts`></script>
+<script src=./unquoted.ts></script>
+<script src="/public.js"></script>
+<script src="https://example.com/remote.js"></script>
+<script src=""></script>
+<script src={"./expression.ts"}></script>
+<script is:inline src="./inline.js"></script>
+<script-list src="./element.ts"></script-list>
+<script>import "./body";</script>
+"#;
+        assert_eq!(
+            extract_astro(text)?,
+            [
+                "../../../ui/src/double.ts",
+                "../Card.astro",
+                "./body",
+                "./template.ts",
+                "./unquoted.ts",
+                "@fixture/ui/single"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finds_astro_imports_after_markup_that_looks_like_an_open_string() -> Result<()> {
+        let text = r#"<p>Don't panic</p>
+{(await import("./expression")).value}
+<script>
+  import { track } from "./track";
+  import './effect';
+</script>
+"#;
+        assert_eq!(
+            extract_astro(text)?,
+            ["./effect", "./expression", "./track"]
         );
         Ok(())
     }

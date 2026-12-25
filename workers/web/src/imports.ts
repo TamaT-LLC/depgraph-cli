@@ -2,6 +2,7 @@ import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { collectAstroTemplateSources, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
@@ -42,6 +43,8 @@ export interface RawDependency {
   resolutionMode?: "import" | "require";
   evidence: Evidence;
   precisionHint?: "heuristic";
+  /** The only environment that loads the module. Absent when nothing limits it to one. */
+  environment?: string;
 }
 
 export type ResolvedTarget =
@@ -78,6 +81,8 @@ const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: f
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
 export interface Resolution {
+  /** Whether several packages matched, so the environment alone cannot decide the target. */
+  packageIsAmbiguous?: boolean;
   status: ResolutionStatus;
   precision: Precision;
   targets: ResolvedTarget[];
@@ -813,6 +818,69 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   )) === index);
 }
 
+interface ExtractedDependencies {
+  dependencies: RawDependency[];
+  parseErrors: Array<{ message: string; evidence: Evidence }>;
+}
+
+const ASTRO_SCRIPT_EXTRACTOR = { extractor: "astro-compiler-script", extractor_version: "4.0.0" } as const;
+const ASTRO_EXPRESSION_EXTRACTOR = { extractor: "astro-compiler-expression", extractor_version: "4.0.0" } as const;
+
+/** Limits a dependency to the environment that runs it, unless the profile leaves that one out. */
+function runsOnlyIn(environment: "browser" | "server"): Pick<RawDependency, "environment"> {
+  return WEB_ENVIRONMENTS.includes(environment) ? { environment } : {};
+}
+
+function scriptSourceDependency(source: string, relativePath: string, { specifier, start, end }: AstroScriptSource): RawDependency {
+  const { extractor, extractor_version: extractorVersion } = ASTRO_SCRIPT_EXTRACTOR;
+  return {
+    kind: "side_effect_import",
+    edgeKind: "side_effect_imports",
+    specifier,
+    literal: true,
+    typeOnly: false,
+    evidence: span(source, start, end, relativePath, extractor, extractorVersion),
+    ...runsOnlyIn("browser"),
+  };
+}
+
+function templateCodeDependencies(source: string, relativePath: string, { kind, start, end }: AstroTemplateCode): ExtractedDependencies {
+  const tokens = scanTokens(source.slice(start, end), LanguageVariant.Standard)
+    .map((token) => ({ ...token, start: token.start + start, end: token.end + start }));
+  // The compiler removes the types from scripts and expressions, so both are TypeScript.
+  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], tokens);
+  const isScript = kind === "script";
+  const extractor = isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR;
+  // Astro evaluates the expressions while it renders the page on the server.
+  const environment = runsOnlyIn(isScript ? "browser" : "server");
+  return {
+    dependencies: dependencies.map((dependency) => ({
+      ...dependency,
+      ...environment,
+      evidence: { ...dependency.evidence, ...extractor },
+    })),
+    // Markup splits an expression into fragments with unbalanced delimiters, so
+    // errors in one fragment say nothing. The compiler accepted the whole one.
+    parseErrors: isScript
+      ? parseErrors.map((error) => ({ ...error, evidence: { ...error.evidence, ...extractor } }))
+      : [],
+  };
+}
+
+/** What the source loads outside the frontmatter. Empty unless the Astro compiler could read it. */
+function extractAstroTemplate(source: string, relativePath: string, prepared: PreparedSource): ExtractedDependencies {
+  if (prepared.extractor !== "astro-compiler-frontmatter") return { dependencies: [], parseErrors: [] };
+  const { code, scriptSources } = collectAstroTemplateSources(parseAstroCached(source).ast, source);
+  const extracted = code.map((item) => templateCodeDependencies(source, relativePath, item));
+  return {
+    dependencies: [
+      ...extracted.flatMap((item) => item.dependencies),
+      ...scriptSources.map((item) => scriptSourceDependency(source, relativePath, item)),
+    ],
+    parseErrors: extracted.flatMap((item) => item.parseErrors),
+  };
+}
+
 export function extractDependencies(
   absoluteFile: string,
   relativePath: string,
@@ -1007,13 +1075,15 @@ export function extractDependencies(
       true,
     );
   }
+  const template = extractAstroTemplate(source, relativePath, prepared);
+  dependencies.push(...template.dependencies);
   dependencies.sort((left, right) => (
     left.evidence.start_line - right.evidence.start_line
     || left.evidence.start_column - right.evidence.start_column
     || compareUtf8(left.kind, right.kind)
     || compareUtf8(left.specifier, right.specifier)
   ));
-  const parseErrors = typescriptParseDiagnostics(tokens, source, relativePath, prepared);
+  const parseErrors = [...typescriptParseDiagnostics(tokens, source, relativePath, prepared), ...template.parseErrors];
   for (const token of tokens.filter((candidate) => candidate.unterminated || candidate.scannerError !== undefined)) {
     parseErrors.push({
       message: token.scannerError ?? `Unterminated ${SyntaxKind[token.kind] ?? "token"}`,
@@ -2082,6 +2152,49 @@ function buildResolveCacheKey(
   return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}`;
 }
 
+function conditionInEnvironment(condition: Condition | undefined, environment: string): Condition {
+  return canonicalizeCondition({
+    op: "all",
+    conditions: [
+      { op: "eq", key: "mode", value: "production" },
+      { op: "eq", key: "environment", value: environment },
+      ...(condition === undefined || condition === WEB_CONDITION ? [] : [condition]),
+    ],
+  });
+}
+
+/** Whether nothing but the environment was left to choose between the targets. */
+function dependsOnlyOnEnvironment({ precision, packageIsAmbiguous, targets }: Resolution): boolean {
+  return precision === "overapprox" && packageIsAmbiguous !== true && targets.length > 1;
+}
+
+function isDecidedByEnvironment(resolution: Resolution, reachable: readonly ResolvedTarget[]): boolean {
+  return dependsOnlyOnEnvironment(resolution) && reachable.length === 1 && reachable[0]?.kind === "file";
+}
+
+function targetConditionsOf({ targets, targetConditions, condition = WEB_CONDITION }: Resolution): readonly Condition[] {
+  return targetConditions ?? targets.map(() => condition);
+}
+
+/** Drops the targets that a module loaded in this environment cannot reach. */
+function restrictToEnvironment(resolution: Resolution, environment: string): Resolution {
+  const condition = conditionInEnvironment(resolution.condition, environment);
+  const conditions = targetConditionsOf(resolution);
+  const reachable = resolution.targets
+    .map((target, index) => ({ target, condition: conditionInEnvironment(conditions[index], environment) }))
+    .filter((entry) => conditionIsSatisfiable(entry.condition));
+  // A package without a target for one of the environments is already unresolved.
+  if (reachable.length === 0) return { ...resolution, condition };
+  const targets = reachable.map((entry) => entry.target);
+  return {
+    ...resolution,
+    ...(isDecidedByEnvironment(resolution, targets) ? { status: "resolved", precision: "exact" } as const : {}),
+    condition,
+    targets,
+    targetConditions: reachable.map((entry) => entry.condition),
+  };
+}
+
 export class ModuleResolver {
   readonly #root: string;
   readonly #workspace: Workspace;
@@ -2734,6 +2847,7 @@ export class ModuleResolver {
       precision: targetReasons.length > 0 ? "heuristic" : targets.length === 1 && workspaceMatches.length === 1 ? "exact" : "overapprox",
       targets,
       targetConditions,
+      packageIsAmbiguous: workspaceMatches.length > 1,
       reason: targetReasons.length > 0
         ? targetReasons.join(",")
         : conditionNames.length > 0
@@ -3231,6 +3345,7 @@ export class ModuleResolver {
       status: entries.length === 1 && entries[0]!.target.kind === "external_package" ? "external"
         : entries.length === 1 ? "resolved" : "candidates",
       precision: hasHeuristic ? "heuristic" : entries.length === 1 ? entries[0]!.precision : "overapprox",
+      packageIsAmbiguous: nestedResolutions.some((resolution) => resolution.packageIsAmbiguous),
       targets: entries.map((entry) => entry.target),
       targetConditions,
       condition,
@@ -3239,7 +3354,12 @@ export class ModuleResolver {
     };
   }
 
-  resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+  async resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+    const resolution = await this.#resolveInAnyEnvironment(dependency, sourceFile, owner);
+    return dependency.environment === undefined ? resolution : restrictToEnvironment(resolution, dependency.environment);
+  }
+
+  #resolveInAnyEnvironment(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     if (!dependency.literal) {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
@@ -3458,6 +3578,7 @@ export class ModuleResolver {
     return {
       status: "candidates",
       precision: "overapprox",
+      packageIsAmbiguous: true,
       targets,
       targetConditions,
       reason: reasons.join(",") || "workspace_and_external_package_candidates",
