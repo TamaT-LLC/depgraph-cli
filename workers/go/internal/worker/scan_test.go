@@ -1051,6 +1051,131 @@ func TestEmbedCannotReintroduceExcludedGoSources(t *testing.T) {
 	assertSiteStatus(t, result.Sites, "embed", "data/*.go", "unresolved")
 }
 
+func TestExplicitExcludesReachEmbedDataInGeneratedDirectories(t *testing.T) {
+	// ルートのパスに glob の記号があっても、展開するのは指示のパターンだけにする。
+	root := filepath.Join(t.TempDir(), "repo[1]")
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport \"embed\"\n//go:embed target/*.txt\nvar Data embed.FS\n")
+	writeTestFile(t, filepath.Join(root, "target", "keep.txt"), "keep")
+	writeTestFile(t, filepath.Join(root, "target", "hide.txt"), "hidden")
+	file := filepath.Join(t.TempDir(), "inventory.json")
+	writeTestFile(t, file, `{"contract_version":"depgraph-repository-file-inventory-v1","paths":["go.mod","main.go"],"excluded_paths":["target/hide.txt"]}`)
+	inventory, err := readRepositoryInventory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := scan(root, inventory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSiteStatus(t, result.Sites, "embed", "target/*.txt", "resolved")
+	properties := result.Profile.Properties
+	if properties["go_packages_status"] != "loaded" || properties["go_packages_embed_files"] != "1" {
+		t.Fatalf("unexpected Go loader inputs: %+v diagnostics=%+v", properties, result.Diagnostics)
+	}
+	data, err := json.Marshal(result)
+	if err != nil || !bytes.Contains(data, []byte("target/keep.txt")) || bytes.Contains(data, []byte("hide.txt")) {
+		t.Fatalf("excluded embed data entered the graph: %v %s", err, data)
+	}
+}
+
+func TestEmbedSkipsVersionControlDirectories(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport \"embed\"\n//go:embed all:data\n//go:embed * .git/config\nvar Data embed.FS\n")
+	writeTestFile(t, filepath.Join(root, ".git", "config"), "root metadata")
+	writeTestFile(t, filepath.Join(root, "data", ".keep"), "keep")
+	writeTestFile(t, filepath.Join(root, "data", "nested", ".git", "config"), "nested metadata")
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSiteStatus(t, result.Sites, "embed", "all:data", "resolved")
+	assertSiteStatus(t, result.Sites, "embed", ".git/config", "unresolved")
+	assertSiteStatus(t, result.Sites, "embed", "*", "candidates")
+	for _, node := range result.Nodes {
+		if strings.Contains(node.Locator, ".git/") {
+			t.Fatalf("embed exposed version control data: %+v", node)
+		}
+	}
+}
+
+// Rust の go_embed.rs と同じ表。キャッシュキーとグラフの対象を一致させる。
+func TestEmbedDirectiveTokensMatchCacheKeyRules(t *testing.T) {
+	for source, expected := range map[string]int{
+		"//go:embed a":                                     1,
+		"\t//go:embed a\r\n":                               1,
+		"x := `\n//go:embed no\n`\n//go:embed a":           1,
+		"/*\n//go:embed no\n*/\n//go:embed a":              1,
+		"x := \"`\"\n//go:embed a\ny := \"`\"":             1,
+		"x := \"\\\"/*\"\n//go:embed a":                    1,
+		"x := '`'\n//go:embed a":                           1,
+		"x := '\\''; y := '\\\\'; z := '\"'\n//go:embed a": 1,
+		"// `\n//go:embed a":                               1,
+		"// /*\n//go:embed a":                              1,
+		"x := \"open\n//go:embed a":                        1,
+		"x := `open\n//go:embed no":                        0,
+		"/* open\n//go:embed no":                           0,
+		"x := 1 //go:embed no":                             0,
+		"/*\n*/ //go:embed no":                             0,
+		"`\n` //go:embed no":                               0,
+		"//go:embedded no":                                 0,
+		"//go:embed":                                       1,
+	} {
+		if directives := goEmbedDirectives([]byte(source)); len(directives) != expected {
+			t.Errorf("%q: got %+v, want %d directives", source, directives, expected)
+		}
+	}
+}
+
+func TestEmbedSymlinkCannotReachVersionControl(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport \"embed\"\n//go:embed metadata/config metadata/* nested/*.txt real/*.txt .GIT/config\nvar Data embed.FS\n")
+	writeTestFile(t, filepath.Join(root, ".git", "config"), "root metadata")
+	writeTestFile(t, filepath.Join(root, ".git", "info", "secret.txt"), "root metadata")
+	writeTestFile(t, filepath.Join(root, "assets", "keep.txt"), "keep")
+	for link, target := range map[string]string{"metadata": ".git", "nested": filepath.Join(".git", "info"), "real": "assets"} {
+		if err := os.Symlink(filepath.Join(root, target), filepath.Join(root, link)); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+	}
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pattern := range []string{"metadata/config", "metadata/*", "nested/*.txt", ".GIT/config"} {
+		assertSiteStatus(t, result.Sites, "embed", pattern, "unresolved")
+	}
+	// ルート内の通常のディレクトリへのリンクは、これまでどおり展開する。
+	assertSiteStatus(t, result.Sites, "embed", "real/*.txt", "resolved")
+}
+
+func TestEmbedDirectivesFollowGoTokens(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport _ \"embed\"\nvar text = `\n//go:embed raw.txt\n`\n/*\n//go:embed block.txt\n*/\nvar quote = '\"' //go:embed trailing.txt\n//go:embedded other.txt\n//line renamed.go:100\n\t//go:embed real.txt\nvar data string\n")
+	for _, name := range []string{"raw.txt", "block.txt", "trailing.txt", "other.txt", "real.txt"} {
+		writeTestFile(t, filepath.Join(root, name), name)
+	}
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var embeds []Site
+	for _, site := range result.Sites {
+		if site.Kind == "embed" {
+			embeds = append(embeds, site)
+		}
+	}
+	if len(embeds) != 1 || embeds[0].Specifier != "real.txt" || embeds[0].ResolutionStatus != "resolved" {
+		t.Fatalf("unexpected embed sites: %+v", embeds)
+	}
+	if len(embeds[0].Evidence) == 0 || embeds[0].Evidence[0].StartLine != 12 {
+		t.Fatalf("embed evidence does not use the physical line: %+v", embeds[0].Evidence)
+	}
+}
+
 func TestEmbedSymlinkCannotEscapeRoot(t *testing.T) {
 	parent := t.TempDir()
 	root := filepath.Join(parent, "repo")

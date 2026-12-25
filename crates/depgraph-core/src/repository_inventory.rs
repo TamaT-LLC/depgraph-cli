@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::OnceLock,
 };
@@ -14,6 +14,8 @@ use ignore::{
 use serde::{Deserialize, Serialize};
 
 use crate::{config::ScanInputError, worker::resolve_safe_executable};
+
+pub(crate) mod go_embed;
 
 pub(crate) const REPOSITORY_INVENTORY_CONTRACT_VERSION: &str =
     "depgraph-repository-file-inventory-v1";
@@ -76,6 +78,9 @@ pub(crate) struct InventoryFilter {
     exclude: Gitignore,
     languages: BTreeSet<String>,
     pub(crate) go_source_digest: OnceLock<Result<String, ()>>,
+    go_embeds: go_embed::GoEmbedMemo,
+    // スキャン中に書き換わる Store を埋め込んでいるときは、Go のキャッシュを使わない。
+    pub(crate) store_path: Option<PathBuf>,
 }
 
 /// スキャンの外で行う計画や事前確認にも、その処理の実効設定を適用する。
@@ -92,6 +97,8 @@ impl InventoryFilter {
             exclude: compile_excludes(&config.scan.exclude)?,
             languages: config.selected_languages.clone(),
             go_source_digest: OnceLock::new(),
+            go_embeds: go_embed::GoEmbedMemo::default(),
+            store_path: None,
         })
     }
 
@@ -249,12 +256,27 @@ fn is_go_source(path: &str) -> bool {
     path.ends_with(".go") || path.ends_with(".s") || path.ends_with(".S")
 }
 
-// ワーカーの解析対象には追加せず、Go コンパイラが読む一覧外の生成コードだけを
-// キャッシュの追加入力にする。明示除外は overlay で消えるため対象にしない。
+/// 現在のスキャンの明示除外に一致するかどうか。
+pub(crate) fn is_explicitly_excluded(path: &str) -> bool {
+    SCAN_FILTER
+        .try_with(|filter| filter.exclude.matched(path, false).is_ignore())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
 pub(crate) fn go_supplemental_sources(root: &Path) -> Result<Vec<String>> {
     let inventory = build_repository_file_inventory(root)?;
+    supplemental_go_sources(root, &inventory.paths, &is_explicitly_excluded)
+}
+
+// ワーカーの解析対象には追加せず、Go コンパイラが読む一覧外の生成コードだけを
+// キャッシュの追加入力にする。明示除外は overlay で消えるため対象にしない。
+pub(crate) fn supplemental_go_sources(
+    root: &Path,
+    inventory: &[String],
+    excluded: &dyn Fn(&str) -> bool,
+) -> Result<Vec<String>> {
     let modules = inventory
-        .paths
         .iter()
         .filter(|p| p.as_str() == "go.mod" || p.ends_with("/go.mod"))
         .filter_map(|p| Path::new(p).parent())
@@ -267,13 +289,10 @@ pub(crate) fn go_supplemental_sources(root: &Path) -> Result<Vec<String>> {
         Some(&|path| {
             is_go_source(path)
                 && inventory
-                    .paths
                     .binary_search_by(|p| p.as_str().cmp(path))
                     .is_err()
                 && Path::new(path).ancestors().any(|dir| modules.contains(dir))
-                && !SCAN_FILTER
-                    .try_with(|filter| filter.exclude.matched(path, false).is_ignore())
-                    .unwrap_or(false)
+                && !excluded(path)
         }),
     )
 }
@@ -442,8 +461,9 @@ pub(crate) fn serialize_repository_inventory(
         excluded_paths: Vec<String>,
     }
     let matcher = compile_excludes(go_excludes)?;
-    let excluded_paths = walk_inventory(
-        &root.canonicalize()?,
+    let root = root.canonicalize()?;
+    let mut excluded_paths = walk_inventory(
+        &root,
         Some(&|path| {
             // 通常の一覧にないデータ名だけを読み飛ばす。ソースを黙って落とすと
             // overlay で除外できず、キャッシュの追加入力にも含まれない。
@@ -452,9 +472,43 @@ pub(crate) fn serialize_repository_inventory(
         }),
     )?;
     // スキャンのタスク外から直接ワーカーを呼んだ場合にも同じ条件を適用する。
-    inventory
-        .paths
-        .retain(|path| !matcher.matched(path, false).is_ignore());
+    let excluded = |path: &str| matcher.matched(path, false).is_ignore();
+    inventory.paths.retain(|path| !excluded(path));
+    // 生成ディレクトリは走査しないが、go:embed の展開では一致する。参照されている
+    // ファイルだけを追加し、ワーカーの展開と go list の両方に除外を適用する。
+    let mut directives = go_embed::EmbedDirectives::default();
+    let supplemental = supplemental_go_sources(&root, &inventory.paths, &|path| {
+        excluded(path) || has_invalid_inventory_chars(path)
+    })?;
+    for source in inventory.paths.iter().chain(&supplemental) {
+        let Err(error) = directives.read_source(&root, source) else {
+            continue;
+        };
+        // 権限がないソースと消えたソースは、ワーカーも展開しない。ほかの失敗では
+        // ワーカーだけが読めるため、不完全な除外を渡さずに止める。
+        let unavailable = fs::File::open(root.join(source)).is_err_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            )
+        });
+        if !unavailable {
+            return Err(error).with_context(|| {
+                format!("scan exclusions cannot be applied to go:embed directives in {source}")
+            });
+        }
+    }
+    excluded_paths.extend(
+        directives
+            .resolve(&root)?
+            .inputs
+            .into_iter()
+            .filter(|(_, kind)| *kind != go_embed::EmbedInput::Directory)
+            .filter_map(|(path, _)| go_embed::inventory_name(&path))
+            .filter(|path| excluded(path)),
+    );
+    excluded_paths.sort();
+    excluded_paths.dedup();
     if inventory.paths.len() + excluded_paths.len() > MAX_REPOSITORY_INVENTORY_FILES {
         bail!("repository inventory exceeds its closed file-count limit");
     }
@@ -562,6 +616,67 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn go_exclusions_reach_embed_data_in_generated_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("app/target/nested"))?;
+        fs::create_dir_all(root.path().join("node_modules"))?;
+        fs::write(root.path().join("go.mod"), "module example.test/app\n")?;
+        fs::write(
+            root.path().join("app/main.go"),
+            "package app\n//go:embed target/*.txt target/nested\nvar data embed.FS\n",
+        )?;
+        for path in [
+            "app/target/hide.txt",
+            "app/target/keep.txt",
+            "app/target/nested/hide.txt",
+            "app/target/unreferenced/hide.txt",
+            "node_modules/hide.txt",
+        ] {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().context("fixture parent")?)?;
+            fs::write(path, "data")?;
+        }
+        let excludes = ["**/hide.txt".to_owned()];
+        let bytes = serialize_repository_inventory(root.path(), &excludes)?;
+        let go: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(go["paths"], serde_json::json!(["app/main.go", "go.mod"]));
+        // 埋め込みが参照しない生成ディレクトリは走査しない。
+        assert_eq!(
+            go["excluded_paths"],
+            serde_json::json!(["app/target/hide.txt", "app/target/nested/hide.txt"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn go_exclusions_fail_closed_when_directives_cannot_be_read() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("target"))?;
+        fs::write(root.path().join("target/hide.txt"), "hidden")?;
+        let source = root.path().join("main.go");
+        fs::write(&source, "package app\n//go:embed target/*.txt\n")?;
+        let excludes = ["target/hide.txt".to_owned()];
+        let bytes = serialize_repository_inventory(root.path(), &excludes)?;
+        let go: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(go["excluded_paths"], serde_json::json!(["target/hide.txt"]));
+
+        // ワーカーは大きなソースも読む。除外が届かないまま渡さず、原因を示して止める。
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source)?
+            .set_len(64 * 1024 * 1024 + 1)?;
+        let error = serialize_repository_inventory(root.path(), &excludes)
+            .expect_err("incomplete exclusions must not reach the worker");
+        assert!(error.to_string().contains("main.go"), "{error:#}");
+        // ソース自体を除外すれば、確認する指示が残らない。
+        let excludes = ["target/hide.txt".to_owned(), "main.go".to_owned()];
+        let bytes = serialize_repository_inventory(root.path(), &excludes)?;
+        let go: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(go["excluded_paths"], serde_json::json!(["main.go"]));
+        Ok(())
     }
 
     #[test]

@@ -27,7 +27,11 @@ use crate::{
         GO_DEPENDENCY_WITNESS_SCHEMA, GoDependencyWitness, compute_go_dependency_witness,
         recompute_go_dependency_witness,
     },
-    repository_inventory::build_repository_file_inventory,
+    repository_inventory::{
+        build_repository_file_inventory,
+        go_embed::{self, EmbedDirectives, EmbedInput},
+        is_explicitly_excluded, supplemental_go_sources,
+    },
     worker::{
         self, AdapterKind, WorkerSpec, repository::AdapterKind as RepositoryAdapter,
         resolve_safe_executable, sanitized_path,
@@ -903,6 +907,7 @@ fn fingerprint_inventory_inner(
                     update_inventory_entry_digest(&mut generated, file, &bytes);
                 }
                 if let Some((sha256, stamp)) = file_witness {
+                    go_embed::remember_source(&file.relative, stamp, &bytes);
                     witness_files.insert(
                         file.relative.clone(),
                         PreflightFileWitness {
@@ -972,6 +977,7 @@ fn fingerprint_inventory_inner(
             let stamp = file.before_stamp.filter(|stamp| {
                 file_stamp_from_metadata(&observed, RACY_STAMP_WINDOW) == Some(*stamp)
             });
+            go_embed::remember_source(&file.relative, stamp, &bytes);
             witness_files.insert(
                 file.relative.clone(),
                 PreflightFileWitness {
@@ -1519,9 +1525,16 @@ pub(crate) fn fingerprint_toolchains_with(
 // 再利用の判定はスキャン内で共有し、書き込みと公開の前には読み直す。
 fn go_source_fingerprint(root: &Path, check: ToolOutputCheck) -> Result<String, ()> {
     let compute = || {
-        let paths = crate::repository_inventory::go_supplemental_sources(root).map_err(|_| ())?;
+        let root = &root.canonicalize().map_err(|_| ())?;
+        let inventory = build_repository_file_inventory(root).map_err(|_| ())?.paths;
+        let paths =
+            supplemental_go_sources(root, &inventory, &is_explicitly_excluded).map_err(|_| ())?;
         if paths.len() > CACHE_MAX_FILES {
             return Err(());
+        }
+        let mut directives = EmbedDirectives::default();
+        for relative in &inventory {
+            directives.read_source(root, relative).map_err(|_| ())?;
         }
         let mut remaining = CACHE_MAX_TOTAL_BYTES;
         let mut sources = Vec::with_capacity(paths.len());
@@ -1533,9 +1546,11 @@ fn go_source_fingerprint(root: &Path, check: ToolOutputCheck) -> Result<String, 
             )
             .map_err(|_| ())?;
             remaining = remaining.checked_sub(bytes.len() as u64).ok_or(())?;
+            directives.add_source(&relative, &bytes).map_err(|_| ())?;
             sources.push((relative, digest_bytes("go-source-v1", &bytes)));
         }
-        Ok(digest_serialized("go-extra-sources-v1", &sources))
+        let embeds = go_embed_fingerprints(root, &inventory, &directives, remaining)?;
+        Ok(digest_serialized("go-extra-sources-v2", &(sources, embeds)))
     };
     if check == ToolOutputCheck::Memoized
         && let Ok(result) = crate::repository_inventory::SCAN_FILTER
@@ -1544,6 +1559,144 @@ fn go_source_fingerprint(root: &Path, check: ToolOutputCheck) -> Result<String, 
         return result;
     }
     compute()
+}
+
+// 一覧にあるデータは file_content のキーで検出済みなので、残りだけを読む。
+fn go_embed_fingerprints(
+    root: &Path,
+    inventory: &[String],
+    directives: &EmbedDirectives,
+    mut remaining: u64,
+) -> Result<Vec<(String, String)>, ()> {
+    let store = crate::repository_inventory::SCAN_FILTER
+        .try_with(|filter| filter.store_path.clone())
+        .ok()
+        .flatten()
+        .and_then(|path| path.canonicalize().ok());
+    let matches = directives.resolve(root).map_err(|_| ())?;
+    if matches.unrepresentable {
+        return Err(());
+    }
+    let mut embeds = Vec::new();
+    for (path, kind) in matches.inputs {
+        let identity = if kind == EmbedInput::Directory {
+            "directory".to_owned()
+        } else {
+            // 一覧で表せない名前はワーカーに除外を伝えられず、グラフにも残る。
+            let name = go_embed::inventory_name(&path);
+            if name.as_deref().is_some_and(is_explicitly_excluded) {
+                continue;
+            }
+            // Store の大きさはスキャン自体が変える。グラフには入るためキーからは外せず、
+            // 一定にもならないので、キャッシュを使わない。
+            if let Some(store) = &store
+                && root
+                    .join(&path)
+                    .canonicalize()
+                    .is_ok_and(|path| is_store_artifact(store, &path))
+            {
+                return Err(());
+            }
+            if name.is_some_and(|name| inventory.binary_search(&name).is_ok()) {
+                continue;
+            }
+            if kind == EmbedInput::Other {
+                "other".to_owned()
+            } else {
+                go_embed_file_identity(root, &path, &mut remaining)?
+            }
+        };
+        if embeds.len() >= CACHE_MAX_FILES {
+            return Err(());
+        }
+        let path = digest_bytes("go-embed-path-v1", path.as_os_str().as_encoded_bytes());
+        embeds.push((path, identity));
+    }
+    Ok(embeds)
+}
+
+// Store の名前に接尾辞を付けて隣に置かれるファイル。名前の先頭が同じだけの
+// データを漏らさないよう、名前全体が一致するものだけを対象にする。
+// store_gc の所有ファイルの一覧と同じ接尾辞を使う。
+fn is_store_artifact(store: &Path, path: &Path) -> bool {
+    const SUFFIXES: [&str; 14] = [
+        "",
+        "-wal",
+        "-shm",
+        "-journal",
+        ".writer-lock",
+        ".daemon-lock",
+        ".daemon-stop",
+        ".daemon-stop.lock",
+        ".daemon-status.json",
+        ".operations.sqlite",
+        ".operations.sqlite-wal",
+        ".operations.sqlite-shm",
+        ".operations.sqlite-journal",
+        ".operations.sqlite.runner-purge-lock",
+    ];
+    const TEMPORARY_PREFIXES: [&str; 2] = [".daemon-status.json.tmp-", ".daemon-stop.tmp-"];
+
+    // デーモンは `<プロセス ID>-<UUID v4>` を付ける。書き戻して同じ表記かも確かめる。
+    fn is_temporary_id(id: &str) -> bool {
+        id.split_once('-').is_some_and(|(process, unique)| {
+            process
+                .parse::<u32>()
+                .is_ok_and(|parsed| parsed != 0 && parsed.to_string() == process)
+                && uuid::Uuid::parse_str(unique).is_ok_and(|parsed| {
+                    parsed.get_version_num() == 4
+                        && parsed.get_variant() == uuid::Variant::RFC4122
+                        && parsed.to_string() == unique
+                })
+        })
+    }
+
+    let (Some(name), Some(store_name)) = (path.file_name(), store.file_name()) else {
+        return false;
+    };
+    path.parent() == store.parent()
+        && name
+            .as_encoded_bytes()
+            .strip_prefix(store_name.as_encoded_bytes())
+            .and_then(|suffix| std::str::from_utf8(suffix).ok())
+            .is_some_and(|suffix| {
+                SUFFIXES.contains(&suffix)
+                    || TEMPORARY_PREFIXES
+                        .iter()
+                        .filter_map(|prefix| suffix.strip_prefix(prefix))
+                        .any(is_temporary_id)
+            })
+}
+
+fn go_embed_file_identity(root: &Path, path: &Path, remaining: &mut u64) -> Result<String, ()> {
+    // 権限がないファイルもグラフには入る。内容の代わりに、読めないことを入力にする。
+    let denied = |error: io::Error| {
+        (error.kind() == io::ErrorKind::PermissionDenied)
+            .then_some(())
+            .ok_or(())
+    };
+    let canonical = match root.join(path).canonicalize() {
+        Ok(canonical) => canonical,
+        Err(error) => return denied(error).map(|()| "unreadable".to_owned()),
+    };
+    if !go_embed::is_readable_target(root, &canonical) {
+        return Err(());
+    }
+    let confined = canonical.strip_prefix(root).map_err(|_| ())?;
+    let metadata = fs::symlink_metadata(&canonical).map_err(|_| ())?;
+    // 残りの上限は読み取り側にも渡し、確認した後に増えたファイルにも適用する。
+    let limit = (*remaining).min(CACHE_MAX_FILE_BYTES);
+    *remaining = remaining.checked_sub(metadata.len()).ok_or(())?;
+    let stamp = file_stamp_from_metadata(&metadata, RACY_STAMP_WINDOW);
+    go_embed::memoized_digest(&canonical, stamp, || {
+        match depgraph_protocol::read_bounded_repository_file(root, confined, limit as usize) {
+            Ok(bytes) => Ok(digest_bytes("go-embed-data-v1", &bytes)),
+            Err(_) => match fs::File::open(&canonical) {
+                Ok(_) => Err(()),
+                Err(error) => denied(error).map(|()| format!("unreadable:{}", metadata.len())),
+            },
+        }
+    })
 }
 
 // Web の workspace.ts は一覧外の .git/config からノードと辺の ID を決める。
@@ -2273,6 +2426,292 @@ mod tests {
         assert_ne!(key()?, changed);
         fs::remove_file(root.join("renamed.pb.go"))?;
         assert_eq!(key()?, empty);
+        Ok(())
+    }
+
+    // Go コマンドもワーカーも起動せず、事前確認と再確認のキーが一致することも固定する。
+    fn go_input_key(root: &Path, config: &Config) -> String {
+        crate::repository_inventory::with_inventory_filter(config, || {
+            let memoized =
+                go_source_fingerprint(root, ToolOutputCheck::Memoized).expect("Go input");
+            let fresh = go_source_fingerprint(root, ToolOutputCheck::Rerun).expect("Go recheck");
+            assert_eq!(memoized, fresh);
+            Ok(fresh)
+        })
+        .expect("inventory filter")
+    }
+
+    #[test]
+    fn go_source_key_tracks_ignored_embed_data() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("app/data"))?;
+        fs::write(root.join("go.mod"), "module example.test/app\n")?;
+        fs::write(
+            root.join(".gitignore"),
+            "generated*\nhide.txt\nunrelated.bin\n*.pb.go\ntarget/\n",
+        )?;
+        fs::write(
+            root.join("app/main.go"),
+            "package app\nimport _ \"embed\"\n//go:embed data/*.txt\nvar data string\n",
+        )?;
+        fs::write(root.join("app/data/keep.txt"), "keep")?;
+        let config = Config::parse("[scan]\nexclude = ['app/data/hide.txt']")?;
+        let key = || go_input_key(root, &config);
+
+        let empty = key();
+        let generated = root.join("app/data/generated.txt");
+        fs::write(&generated, "one")?;
+        let added = key();
+        assert_ne!(added, empty);
+        // 長さが同じ書き換えも内容で検出する。
+        fs::write(&generated, "two")?;
+        let edited = key();
+        assert_ne!(edited, added);
+        // 明示除外、パターンに一致しないファイル、別のディレクトリは入力にしない。
+        fs::write(root.join("app/data/hide.txt"), "excluded")?;
+        fs::write(root.join("app/data/unrelated.bin"), "unmatched")?;
+        fs::write(root.join("generated.txt"), "outside the pattern")?;
+        assert_eq!(key(), edited);
+        fs::remove_file(&generated)?;
+        assert_eq!(key(), empty);
+
+        // 一覧外の生成コードが持つ指示と、一覧から外れるディレクトリも対象にする。
+        fs::write(
+            root.join("app/assets.pb.go"),
+            "package app\n//go:embed all:target\nvar assets embed.FS\n",
+        )?;
+        let directive = key();
+        fs::create_dir_all(root.join("app/target"))?;
+        fs::write(root.join("app/target/.generated"), "built")?;
+        assert_ne!(key(), directive);
+        Ok(())
+    }
+
+    #[test]
+    fn go_source_key_reuses_directives_only_while_the_source_is_unchanged() -> anyhow::Result<()> {
+        use crate::repository_inventory::with_inventory_filter;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("main.go");
+        fs::create_dir(root.join("data"))?;
+        fs::write(root.join("data/a.txt"), "a")?;
+        fs::write(&source, "package app\n//go:embed data/a.txt\n")?;
+        let resolve = || -> anyhow::Result<usize> {
+            let mut directives = EmbedDirectives::default();
+            directives.read_source(&root, "main.go")?;
+            Ok(directives.resolve(&root)?.inputs.len())
+        };
+        with_inventory_filter(&Config::default(), || {
+            // 事前のハッシュ計算が渡した内容を使い、ソースを読み直さない。
+            thread::sleep(RACY_STAMP_WINDOW + Duration::from_millis(50));
+            let stamp = file_stamp_from_metadata(&fs::metadata(&source)?, RACY_STAMP_WINDOW);
+            go_embed::remember_source("main.go", stamp, b"package app\n");
+            assert_eq!(resolve()?, usize::from(stamp.is_none()));
+            fs::write(&source, "package app\n//go:embed data/a.txt data\n")?;
+            assert_eq!(resolve()?, 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn go_source_key_is_unavailable_while_the_active_store_is_embedded() -> anyhow::Result<()> {
+        use crate::repository_inventory::{InventoryFilter, SCAN_FILTER};
+
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        fs::create_dir(root.join("data"))?;
+        fs::write(root.join(".gitignore"), "data/\n")?;
+        fs::write(root.join("data/graph.sqlite"), "store")?;
+        let key = |name: &str, exclude: bool| {
+            let source = format!("package app\n//go:embed \"data/{name}\"\n");
+            fs::write(root.join("main.go"), source).expect("fixture source");
+            let mut config = Config::default();
+            if exclude {
+                config.scan.exclude.push("data".into());
+            }
+            let mut filter = InventoryFilter::new(&config).expect("inventory filter");
+            filter.store_path = Some(root.join("data/graph.sqlite"));
+            SCAN_FILTER.sync_scope(filter, || {
+                let memoized = go_source_fingerprint(root, ToolOutputCheck::Memoized);
+                assert_eq!(
+                    memoized,
+                    go_source_fingerprint(root, ToolOutputCheck::Rerun)
+                );
+                memoized
+            })
+        };
+        // ワーカーは Store の大きさもグラフに含める。変化を追えないので再利用しない。
+        for suffix in [
+            "",
+            "-wal",
+            "-shm",
+            "-journal",
+            ".writer-lock",
+            ".daemon-lock",
+            ".daemon-stop",
+            ".daemon-stop.lock",
+            ".daemon-stop.tmp-4242-6f1c1e0a-3b52-4c0e-9f0d-2a7b8c9d0e1f",
+            ".daemon-status.json",
+            ".daemon-status.json.tmp-4242-6f1c1e0a-3b52-4c0e-9f0d-2a7b8c9d0e1f",
+            ".operations.sqlite",
+            ".operations.sqlite-wal",
+            ".operations.sqlite-shm",
+            ".operations.sqlite-journal",
+            ".operations.sqlite.runner-purge-lock",
+        ] {
+            let name = format!("graph.sqlite{suffix}");
+            fs::write(root.join("data").join(&name), "state")?;
+            assert_eq!(key(&name, false), Err(()), "{name}");
+            // 明示除外した Store はワーカーも埋め込まない。
+            assert!(key(&name, true).is_ok(), "{name}");
+        }
+        // 名前の先頭が Store と同じだけのデータは、通常の入力として追跡する。
+        for name in [
+            "graph.sqlite.txt",
+            "graph.sqlite-notes",
+            "graph.sqlite-wal.txt",
+            "graph.sqlite.daemon-stop.tmp-notes",
+            // 版番号は 4 でも variant が RFC 4122 ではない値と、実在しないプロセス。
+            "graph.sqlite.daemon-stop.tmp-4242-6f1c1e0a-3b52-4c0e-1f0d-2a7b8c9d0e1f",
+            "graph.sqlite.daemon-stop.tmp-4242-6f1c1e0a-3b52-4c0e-cf0d-2a7b8c9d0e1f",
+            "graph.sqlite.daemon-stop.tmp-0-6f1c1e0a-3b52-4c0e-9f0d-2a7b8c9d0e1f",
+            "graph.sqlite.daemon-stop.tmp-4242-6f1c1e0a-3b52-1c0e-9f0d-2a7b8c9d0e1f",
+            "graph.sqlite.daemon-status.json.tmp-1",
+            "graph.sqlite.daemon-status.json.tmp-4242-6f1c1e0a-3b52-4c0e-9f0d-2a7b8c9d0e1f.txt",
+            "graph.sqlite.daemon-status.json.tmp-4242-6f1c1e0a3b524c0e9f0d2a7b8c9d0e1f",
+            "graph.sqlite.daemon-status.json.tmp-+4242-6f1c1e0a-3b52-4c0e-9f0d-2a7b8c9d0e1f",
+        ] {
+            let path = root.join("data").join(name);
+            let missing = key(name, false).expect("Go input");
+            fs::write(&path, "one")?;
+            let added = key(name, false).expect("Go input");
+            assert_ne!(added, missing, "{name}");
+            fs::write(&path, "two")?;
+            assert_ne!(key(name, false).expect("Go input"), added, "{name}");
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_source_key_never_follows_links_into_version_control() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("app"))?;
+        fs::create_dir_all(root.join(".hg/store"))?;
+        fs::write(root.join(".hg/store/state.txt"), "one")?;
+        symlink(root.join(".hg"), root.join("app/metadata"))?;
+        symlink(root.join(".hg/store"), root.join("app/nested"))?;
+        fs::write(
+            root.join("app/main.go"),
+            "package app\n//go:embed metadata/store/*.txt metadata/store nested/state.txt nested/*\n",
+        )?;
+        let config = Config::default();
+        let before = go_input_key(root, &config);
+        fs::write(root.join(".hg/store/state.txt"), "changed")?;
+        fs::write(root.join(".hg/store/added.txt"), "added")?;
+        assert_eq!(go_input_key(root, &config), before);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    fn go_source_key_is_unavailable_for_embed_names_outside_utf8() -> anyhow::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("data"))?;
+        fs::write(root.join(".gitignore"), "data/\n")?;
+        fs::write(
+            root.join("main.go"),
+            "package app\n//go:embed data/??.txt\n",
+        )?;
+        assert!(go_source_fingerprint(root, ToolOutputCheck::Rerun).is_ok());
+        let name = std::ffi::OsStr::from_bytes(b"\xe3\x81.txt");
+        fs::write(root.join("data").join(name), "one")?;
+        assert_eq!(go_source_fingerprint(root, ToolOutputCheck::Rerun), Err(()));
+        Ok(())
+    }
+
+    #[test]
+    fn go_source_key_ignores_directives_inside_literals_and_block_comments() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("data"))?;
+        fs::write(root.join(".gitignore"), "data/\n")?;
+        fs::write(
+            root.join("main.go"),
+            "package app\nvar text = `\n//go:embed data/raw.txt\n`\n/*\n//go:embed data/block.txt\n*/\n//go:embed data/real.txt\nvar data string\n",
+        )?;
+        for name in ["raw.txt", "block.txt", "real.txt"] {
+            fs::write(root.join("data").join(name), "one")?;
+        }
+        let config = Config::default();
+        let before = go_input_key(root, &config);
+        fs::write(root.join("data/raw.txt"), "changed")?;
+        fs::write(root.join("data/block.txt"), "changed")?;
+        assert_eq!(go_input_key(root, &config), before);
+        fs::write(root.join("data/real.txt"), "changed")?;
+        assert_ne!(go_input_key(root, &config), before);
+        Ok(())
+    }
+
+    #[test]
+    fn go_source_key_fails_closed_for_unrepresentable_or_unbounded_directives() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let key = |source: &[u8]| {
+            fs::write(root.join("main.go"), source).expect("fixture source");
+            go_source_fingerprint(root, ToolOutputCheck::Rerun)
+        };
+        assert!(key(b"package app\n//go:embed data.txt\n").is_ok());
+        // Go はソースのバイト列をそのまま名前に使う。置換文字では同じ名前を探せない。
+        assert_eq!(key(b"package app\n//go:embed data/\xff.txt\n"), Err(()));
+        assert_eq!(
+            key(b"package app\n//go:embed \"data/\\xff.txt\"\n"),
+            Err(())
+        );
+        let patterns = " a".repeat(100_001);
+        let source = format!("package app\n//go:embed{patterns}\n");
+        assert_eq!(key(source.as_bytes()), Err(()));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_source_key_accepts_unreadable_and_linked_embed_data() -> anyhow::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        let outside = temp.path().join("outside.txt");
+        fs::create_dir_all(root.join("data"))?;
+        fs::write(&outside, "one")?;
+        fs::write(root.join("go.mod"), "module example.test/app\n")?;
+        fs::write(root.join(".gitignore"), "data/\n")?;
+        fs::write(root.join("main.go"), "package app\n//go:embed data/*\n")?;
+        let config = Config::default();
+        let empty = go_input_key(&root, &config);
+        // 空のディレクトリは一致するファイルがなくても go list の診断を変える。
+        fs::create_dir(root.join("data/empty"))?;
+        let directory = go_input_key(&root, &config);
+        assert_ne!(directory, empty);
+        symlink(&outside, root.join("data/link.txt"))?;
+        let linked = go_input_key(&root, &config);
+        assert_ne!(linked, directory);
+        fs::write(&outside, "two")?;
+        assert_eq!(go_input_key(&root, &config), linked);
+        let private = root.join("data/private.txt");
+        fs::write(&private, "secret")?;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+        assert_ne!(go_input_key(&root, &config), linked);
         Ok(())
     }
 
