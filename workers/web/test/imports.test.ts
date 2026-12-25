@@ -1485,6 +1485,13 @@ test("extracts ESM, CJS, re-export, type-only, literal and computed imports", ()
   assert.ok(result.dependencies.every((dependency) => dependency.evidence.start_line > 0 && dependency.evidence.start_column > 0));
 });
 
+test("Flow type imports with a name list keep their dependency", () => {
+  for (const clause of ["import typeof { Foo }", "import type { Foo }"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/source.js", "source.js", `${clause} from "./foo";`);
+    assert.deepEqual([dependencies.map(({ specifier }) => specifier), parseErrors], [["./foo"], []], clause);
+  }
+});
+
 test("module clauses of any length keep their file dependency", () => {
   const names = Array.from({ length: 2_000 }, (_, index) => `n${index}`);
   const clause = (count: number, name: (value: string) => string): string => (

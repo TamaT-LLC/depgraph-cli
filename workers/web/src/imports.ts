@@ -667,6 +667,8 @@ const BEFORE_NAME_LIST: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.ImportKeyword,
   SyntaxKind.ExportKeyword,
   SyntaxKind.TypeKeyword,
+  // Flow has `import typeof { Foo } from`.
+  SyntaxKind.TypeOfKeyword,
   SyntaxKind.CommaToken,
 ]);
 /** What follows a listed name, as `import` in `{ default as import }`. */
