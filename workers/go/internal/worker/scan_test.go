@@ -219,7 +219,7 @@ func TestScanWorkspaceFixture(t *testing.T) {
 }
 
 func TestInventoryRejectsUnsafeOrOverlappingExclusions(t *testing.T) {
-	for _, excluded := range []string{"../escape.go", "/absolute.go", "app/file.go", "app/.git/config"} {
+	for _, excluded := range []string{"../escape.go", "/absolute.go", "app/file.go", "app/.git/config", ".hg/store", "app/.svn/entries"} {
 		t.Run(excluded, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "inventory.json")
 			data, err := json.Marshal(repositoryInventoryDocument{
@@ -236,6 +236,36 @@ func TestInventoryRejectsUnsafeOrOverlappingExclusions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Rust の一覧は .bzr を走査するため、除外に一致したファイルが届く。受理しても
+// go:embed からは参照できない。
+func TestInventoryAcceptsExcludedBazaarFiles(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.test/visible\n\ngo 1.26.1\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package app\nimport \"embed\"\n//go:embed data/*.txt\nvar Data embed.FS\n")
+	writeTestFile(t, filepath.Join(root, "metadata.go"), "package app\n//go:embed .bzr/format\nvar Format string\n")
+	writeTestFile(t, filepath.Join(root, "data", "keep.txt"), "keep")
+	for _, name := range []string{".bzr/README", ".bzr/format", "app/.bzr/README"} {
+		writeTestFile(t, filepath.Join(root, filepath.FromSlash(name)), "metadata")
+	}
+	file := filepath.Join(t.TempDir(), "inventory.json")
+	writeTestFile(t, file, `{"contract_version":"depgraph-repository-file-inventory-v1","paths":[".bzr/format","data/keep.txt","go.mod","main.go","metadata.go"],"excluded_paths":[".bzr/README","app/.bzr/README"]}`)
+	inventory, err := readRepositoryInventory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".bzr/README", "app/.bzr/README"} {
+		if !inventory.excluded(name) || inventory.contains(name) {
+			t.Fatalf("exclusion was not applied: %q", name)
+		}
+	}
+	result, err := scan(root, inventory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSiteStatus(t, result.Sites, "embed", "data/*.txt", "resolved")
+	assertSiteStatus(t, result.Sites, "embed", ".bzr/format", "unresolved")
 }
 
 func TestInventoryWithoutExplicitExcludesLoadsGeneratedGoSources(t *testing.T) {

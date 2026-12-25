@@ -85,7 +85,7 @@ func readRepositoryInventory(file string) (*repositoryInventory, error) {
 	}
 	seen := make(map[string]struct{}, len(document.Paths))
 	// go:embed は生成ディレクトリも参照できるため、明示除外にはその配下も含まれる。
-	// バージョン管理の内部状態は、どちらの一覧にも含めない。
+	// Rust の一覧が走査しないバージョン管理の内部状態は、どちらの一覧にも含めない。
 	for index, paths := range [][]string{document.Paths, document.ExcludedPaths} {
 		skipped := shouldSkipInventoryDirectory
 		if index == 1 {
@@ -115,9 +115,11 @@ func readRepositoryInventory(file string) (*repositoryInventory, error) {
 	return &repositoryInventory{paths: document.Paths, pathSet: seen, excludedPaths: document.ExcludedPaths}, nil
 }
 
+// isVersionControlDirectory は Rust の GENERATED_DIRECTORIES に合わせる。Rust の一覧は
+// .bzr を走査するため、ここでは拒否しない。埋め込みでは isVersionControlName が拒否する。
 func isVersionControlDirectory(name string) bool {
 	switch name {
-	case ".bzr", ".git", ".hg", ".svn":
+	case ".git", ".hg", ".svn":
 		return true
 	default:
 		return false
