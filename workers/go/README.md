@@ -169,7 +169,7 @@ go_call_graph = "vta"
 ```
 
 The default `rta-cha` profile and its candidate topology remain unchanged. VTA
-uses the worker-pinned `golang.org/x/tools/go/callgraph/vta@v0.48.0` and
+uses the worker-pinned `golang.org/x/tools/go/callgraph/vta@v0.54.0` and
 requires a complete dependency-body closure plus an `InstantiateGenerics`
 serial SSA program. It refines a fresh sound CHA graph;
 construction failure, incomplete input, a missing site, or an empty refined set
@@ -245,8 +245,11 @@ availability can change `loaded`/`partial`/`fallback` and the resulting semantic
 graph. Compare toolchain, profile properties, diagnostics, and coverage before
 treating two runs as the same deterministic input.
 
-The verified baseline is Go 1.26.1. Other worker or module Go versions continue
-on a best-effort basis with diagnostics.
+The verified baseline is Go 1.27.5. Other worker or module Go versions continue
+on a best-effort basis with diagnostics. The `go` command on `PATH` can be older
+than the worker, but the worker cannot type-check the syntax of a newer Go
+language version, which the newer standard library also uses. When such a load is
+incomplete, the scan reports `go_toolchain_newer_than_worker`.
 
 ## Verification
 

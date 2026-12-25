@@ -13,13 +13,13 @@
 # any older interpreter that appears earlier than /usr/local/bin.
 set -euo pipefail
 
-GO_VERSION="1.26.1"
+GO_VERSION="1.27.5"
 NODE_VERSION="24.18.0"
 
 # Official upstream SHA-256 checksums for the exact release archives below.
 # Downloads are verified against these before any root-owned extraction so a
 # corrupted or tampered artifact can never be unpacked or executed.
-GO_SHA256="031f088e5d955bab8657ede27ad4e3bc5b7c1ba281f05f245bcc304f327c987a"
+GO_SHA256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
 NODE_SHA256="55aa7153f9d88f28d765fcdad5ae6945b5c0f98a36881703817e4c450fa76742"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

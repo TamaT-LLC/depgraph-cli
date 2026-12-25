@@ -66,7 +66,7 @@ updated: 2026-10-16
 | Worker incremental request / delta | `worker-delta-request-v1` / `worker-delta-v1` |
 | Rust / Cargo baseline | `1.93.1` |
 | Rust sysroot source data-tree | `rust-src-data-tree-v1` / rustc `01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf` |
-| Go baseline | `1.26.1` |
+| Go baseline | `1.27.5` |
 | Node.js / pnpm baseline | `24.18.0` / `10.33.0` |
 | Bundled TypeScript compiler | `7.0.2` |
 
@@ -874,7 +874,7 @@ release compatibilityとdoctorはtarget matrixと`separate-target-specific-first
 
 ### 10.1 Package / Type Scan（Go vertical slice実装済み）
 
-1. worker runtimeのGo version、GOOS、GOARCH、強制された`CGO_ENABLED=0`、設定済みbuild tagsをprofileへ記録し、`go.mod` / `go.work`は静的にparseする。検証baselineはGo 1.26.1であり、差異はbest-effort diagnosticとする。
+1. worker runtimeのGo version、GOOS、GOARCH、強制された`CGO_ENABLED=0`、設定済みbuild tagsをprofileへ記録し、`go.mod` / `go.work`は静的にparseする。検証baselineはGo 1.27.5であり、差異はbest-effort diagnosticとする。
 2. offline/read-only、telemetry/cgo/external driver無効、公式`x/mod`検証、repository symlink事前拒否の制約下で`go/packages.Load`を実行する。module全体のtyped loadが不完全な場合、そのmoduleのtyped結果を破棄し、parser inventoryを維持する。独立して成功したmoduleのsemantic結果は保持できる。
 3. retained ASTと`go/types.Info`からnamed/local symbol、method、closure、package initializer、named type、generic function/type instanceを生成する。
 4. semantic relationとして`declares`、`extends`、`implements`、`instantiates`、dependency siteを持つ`type_uses`を生成する。`go/types.Info.Uses` / `Selections`で解決したvalue occurrenceは`value_reference` site / `references` edgeとし、call/type-use/importとの所有規則で重複を除外する。
@@ -889,7 +889,7 @@ release compatibilityとdoctorはtarget matrixと`separate-target-specific-first
 - completeなmain/test programでRTA到達可能なsiteはRTAを使用する。
 - library、dependency bodyが不完全なprogram、RTAで到達しないsiteはCHAへfallbackする。
 - candidate callはsiteを`candidates / overapprox`とし、候補ごとに`may_call` edgeを生成する。候補が1件でもexactへ昇格しない。
-- `profiles.go_call_graph`は`rta-cha`（既定）または`vta`を受け付ける。VTAはworker-pinned `golang.org/x/tools/go/callgraph/vta@v0.48.0`を使い、明示profileでのみ、complete dependency body、`InstantiateGenerics`、serial SSAを前提としてsoundなCHA graphをrefineする。既定profile IDとcandidate topologyは維持し、VTA opt-inはprofile identityへ含める。
+- `profiles.go_call_graph`は`rta-cha`（既定）または`vta`を受け付ける。VTAはworker-pinned `golang.org/x/tools/go/callgraph/vta@v0.54.0`を使い、明示profileでのみ、complete dependency body、`InstantiateGenerics`、serial SSAを前提としてsoundなCHA graphをrefineする。既定profile IDとcandidate topologyは維持し、VTA opt-inはprofile identityへ含める。
 - VTA construction失敗、不完全program、site欠落、空candidate setは既存RTA/CHAへ明示fallbackする。canonical symbolへ写像できないcandidateが1件でもあれば部分集合を出さずunresolvedとする。profileはrequested/effective algorithm、prerequisite、status、fallback reason/countを、site/edge primary evidenceはrequested/effective algorithm、fallback reason、canonical candidate countを保持する。
 
 `reflect.Value.Call` / `CallSlice`はそれぞれ専用の`reflection_call_target_boundary` / `reflection_call_slice_target_boundary` reasonを持つunresolved callとし、`MethodByName` / `FieldByName` / `MakeFunc`は既知APIへのexact external callを維持しつつruntime target境界をprimary evidenceへ注記する。`unsafe` / `plugin` import、`go:linkname`、bodyless Go declaration、Plan 9 assembly `TEXT` declaration、cgo import/directive/library/header、`//export` callbackもparser inventoryからboundary siteへ昇格する。unresolved境界は`unknown_target`だけを指し、native境界は`native-toolchain:` / `native-library:` / `native-header:` / `native-callback:` sentinelへ正規化する。各siteは同一profile・span・reason・`site_id`を持つ`go_callgraph_limit` diagnosticと1対1で相関し、profileの`go_callgraph_boundary_*` propertyがkind別件数と完全性policyを集約する。SSA build失敗、dependency body不足、repository symbolへ写像できないcandidateはdiagnosticを残し、exact/candidate targetを捏造しない。

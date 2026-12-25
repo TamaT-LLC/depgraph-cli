@@ -18,7 +18,7 @@ import (
 	"golang.org/x/tools/go/ssa/ssautil"
 )
 
-const goVTACallGraphEngine = "golang.org/x/tools/go/callgraph/vta@v0.48.0"
+const goVTACallGraphEngine = "golang.org/x/tools/go/callgraph/vta@v0.54.0"
 
 // Heartbeat cadence for SSA candidate mapping. The Go APIs expose no
 // finer checkpoint inside packages.Load or ssa.Program.Build, so the

@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestStableIDFromValueMatchesProtocolKnownHash(t *testing.T) {
@@ -58,13 +60,41 @@ func TestCanonicalJSONResortsCustomMarshalJSONObjects(t *testing.T) {
 	}
 }
 
+// referenceStableID hashes the encoding/json form that published IDs use.
 func referenceStableID(kind, workspace string, parts ...string) string {
-	b, err := json.Marshal(map[string]any{"kind": kind, "parts": parts, "workspace": workspace})
-	if err != nil {
-		panic(err)
+	partsJSON := "null"
+	if parts != nil {
+		encoded := make([]string, len(parts))
+		for index, part := range parts {
+			encoded[index] = referenceStringJSON(part)
+		}
+		partsJSON = "[" + strings.Join(encoded, ",") + "]"
 	}
-	sum := sha256.Sum256(b)
+	sum := sha256.Sum256([]byte(`{"kind":` + referenceStringJSON(kind) + `,"parts":` + partsJSON + `,"workspace":` + referenceStringJSON(workspace) + `}`))
 	return kind + ":sha256:" + hex.EncodeToString(sum[:])
+}
+
+// referenceStringJSON encodes a string as encoding/json did until Go 1.26,
+// which wrote an invalid UTF-8 byte as the escape `\ufffd`. Go 1.27 writes the
+// replacement rune itself, so only the valid runes go through that encoder.
+func referenceStringJSON(value string) string {
+	var encoded strings.Builder
+	encoded.WriteByte('"')
+	for index := 0; index < len(value); {
+		r, size := utf8.DecodeRuneInString(value[index:])
+		if r == utf8.RuneError && size == 1 {
+			encoded.WriteString(`\ufffd`)
+		} else {
+			quoted, err := json.Marshal(value[index : index+size])
+			if err != nil {
+				panic(err)
+			}
+			encoded.Write(quoted[1 : len(quoted)-1])
+		}
+		index += size
+	}
+	encoded.WriteByte('"')
+	return encoded.String()
 }
 
 func referenceConditionMarshalJSON(c Condition) ([]byte, error) {
@@ -261,6 +291,7 @@ func TestStructuralJSONEqualityMatchesMarshal(t *testing.T) {
 
 func FuzzCanonicalJSONByteEquivalence(f *testing.F) {
 	f.Add("path/a.go", "key<&>", "val\u2028\x00\xff", 42)
+	f.Add("node", "ws", "\ufdd0\ufffd", 0)
 	f.Fuzz(func(t *testing.T, s1, s2, s3 string, n int) {
 		cond := Condition{
 			Op: "all",
