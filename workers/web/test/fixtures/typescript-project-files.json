@@ -1,0 +1,74 @@
+[
+  {
+    "name": "a config without a file list contains everything around it",
+    "configs": [{ "directory": "app", "config": {} }],
+    "contains": ["app/main.ts", "app/src/deep/main.ts"],
+    "omits": ["main.ts", "application/main.ts", "app/node_modules/x/index.ts", "app/.cache/x.ts", "app/src/.hidden.ts"]
+  },
+  {
+    "name": "an empty file list contains nothing",
+    "configs": [{ "directory": ".", "config": { "files": [] } }],
+    "contains": [],
+    "omits": ["main.ts", "src/main.ts"]
+  },
+  {
+    "name": "listed files are contained although they are excluded",
+    "configs": [{ "directory": ".", "config": { "files": ["./env.d.ts", "src/.hidden.ts"], "exclude": ["**/*"] } }],
+    "contains": ["env.d.ts", "src/.hidden.ts"],
+    "omits": ["src/env.d.ts"]
+  },
+  {
+    "name": "wildcards match within one segment",
+    "configs": [{ "directory": ".", "config": { "include": ["vite.config.*", "src/?.ts", "src/a*c*e.ts"] } }],
+    "contains": ["vite.config.ts", "src/a.ts", "src/ace.ts", "src/a-c-d-e.ts"],
+    "omits": ["config/vite.config.ts", "vite.config", "src/ab.ts", "src/aec.ts", "src/a/c/e.ts"]
+  },
+  {
+    "name": "a directory stands for everything below it",
+    "configs": [{ "directory": "packages/app", "config": { "include": ["src", "../shared/", "."] } }],
+    "contains": ["packages/app/src/main.ts", "packages/shared/deep/x.ts", "packages/app/main.ts"],
+    "omits": ["packages/other/main.ts", "packages/app/src/node_modules/x.ts"]
+  },
+  {
+    "name": "a globstar matches any number of directories",
+    "configs": [{ "directory": ".", "config": { "include": ["src/**/test/**/*.ts"] } }],
+    "contains": ["src/test/x.ts", "src/a/b/test/c/x.ts"],
+    "omits": ["src/x.ts", "src/test/x.vue", "test/x.ts", "src/node_modules/test/x.ts"]
+  },
+  {
+    "name": "a trailing globstar in include matches nothing",
+    "configs": [{ "directory": ".", "config": { "include": ["src/**"] } }],
+    "contains": [],
+    "omits": ["src/main.ts"]
+  },
+  {
+    "name": "exclude covers what is below a match",
+    "configs": [{ "directory": ".", "config": { "include": ["src/**/*"], "exclude": ["src/gen", "**/*.spec.ts", "src/old/**", "src/**/__tests__/*"] } }],
+    "contains": ["src/main.ts", "src/generated/x.ts"],
+    "omits": ["src/gen/x.ts", "src/gen/deep/x.ts", "src/a/main.spec.ts", "src/old/x.ts", "src/a/__tests__/x.ts", "src/a/__tests__/deep/x.ts"]
+  },
+  {
+    "name": "each option is inherited on its own and stays relative to the config that declares it",
+    "configs": [
+      { "directory": "configs", "config": { "include": ["../src/**/*"], "exclude": ["../src/skip"] } },
+      { "directory": ".", "config": { "exclude": ["src/other"] } }
+    ],
+    "contains": ["src/main.ts", "src/skip/x.ts"],
+    "omits": ["src/other/x.ts", "configs/main.ts"]
+  },
+  {
+    "name": "configDir means the directory of the last config",
+    "configs": [
+      { "directory": "configs", "config": { "include": ["${configDir}/src/**/*"] } },
+      { "directory": "packages/app", "config": {} }
+    ],
+    "contains": ["packages/app/src/main.ts"],
+    "omits": ["configs/src/main.ts", "src/main.ts"]
+  },
+  {
+    "name": "a path outside the repository contains nothing",
+    "configs": [{ "directory": "app", "config": { "include": ["../../outside/**/*", "/app/**/*"] } }],
+    "contains": [],
+    "omits": ["outside/main.ts", "app/main.ts"]
+  }
+]

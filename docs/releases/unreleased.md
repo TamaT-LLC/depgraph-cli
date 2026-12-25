@@ -68,6 +68,14 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `extends` に `@tsconfig/node24/tsconfig.json` や `astro/tsconfigs/strict` などのパッケージを指定した設定も、安全のため読み込まないので、この診断の対象です。
 - `next.config.*` と `astro.config.*` にリテラルでない値がある場合も、`web.static_config_unresolved` と `web.executable_config_not_executed` を出します。この 2 種類のファイルは構文解析の対象にもなるため、設定ファイル自身の import が依存グラフに加わります。
 
+## `references` 先の設定と、下位ディレクトリの `tsconfig.json` の `paths` を使う
+
+- import の `compilerOptions.paths` を、ファイルごとに選んだ設定から読みます（#740）。これまでは `package.json` と同じディレクトリの `tsconfig.json` か `jsconfig.json` だけを読んでいたため、create-vue や create-vite の雛形の形では、`@/…` の import がリポジトリ内のファイルに結び付きませんでした。
+- まず、ファイルから上へたどって最も近い `tsconfig.json`（なければ `jsconfig.json`）を選びます。パッケージの境界でも止まらないので、設定を持たないパッケージは上位の設定を使います。
+- その設定に `references` があれば、設定自身と参照先のうち、`files`、`include`、`exclude` でそのファイルを含むものを使います。どれも含まないときは、最も近い設定を使います。`.vue` などの拡張子や `allowJs` は、含むかどうかの判定に影響しません。参照先がさらに参照する設定は読みません。
+- 使う設定が複数あり、同じ指定子の行き先が違うときは、すべてを候補にし、理由に `path_alias_differs_between_projects` を記録します。
+- 参照先がない、リポジトリの外にある、または解釈できないときは、`web.static_config_unresolved` を出します。その設定を使うパッケージには `syntax-complete` と `semantic-complete` を付けません。
+
 ## Deno の設定ファイルを特別扱いしない
 
 - depgraph は Deno に対応しません。`deno.json` と `deno.jsonc` を `package.json` や `tsconfig.json` と同じプロジェクトの設定ファイルとみなす扱いをやめました。

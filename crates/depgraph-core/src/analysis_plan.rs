@@ -23,6 +23,7 @@ use crate::{config::Config, repository_inventory::build_repository_file_inventor
 #[cfg(test)]
 mod import_tests;
 mod web_imports;
+mod web_project_files;
 mod web_resolution;
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
@@ -2656,15 +2657,13 @@ fn add_static_source_imports(
 ) -> Result<()> {
     let web_inputs = web_resolution::WebInputs::discover(root, files, units, context.web)?;
     let executable_index = ExecutableUnitIndex::new(units);
-    let mut used_configs = BTreeMap::<String, BTreeSet<String>>::new();
+    // By unit. A config can bring in many files, so they are added once at the end.
+    let mut used_configs = BTreeMap::<String, BTreeSet<&str>>::new();
     for unit in units.iter() {
         if unit.adapter == AnalysisAdapter::Web && unit.is_executable() {
             used_configs.insert(
                 unit.id.clone(),
-                web_inputs
-                    .package_config_sources(&unit.unit_root)
-                    .cloned()
-                    .collect(),
+                web_inputs.package_configs(&unit.unit_root).collect(),
             );
         }
     }
@@ -2683,7 +2682,7 @@ fn add_static_source_imports(
             used_configs
                 .entry(owner_id.clone())
                 .or_default()
-                .extend(web_inputs.config_sources(path).cloned());
+                .extend(web_inputs.source_config(path));
         }
         let imports = match adapter {
             AnalysisAdapter::Go => extract_go_imports(root, path)?,
@@ -2702,9 +2701,14 @@ fn add_static_source_imports(
             active_workspace_member_ids: context.active_go_workspace,
             source_unit_id: &owner_id,
         };
+        let path_options = if adapter == AnalysisAdapter::Web {
+            web_inputs.path_options(path)
+        } else {
+            Vec::new()
+        };
         for specifier in imports {
             let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
-                .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
+                .then(|| web_resolution::resolve_alias(&path_options, &specifier, files, units))
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
@@ -2785,8 +2789,11 @@ fn add_static_source_imports(
         }
     }
     for unit in units {
-        if let Some(paths) = used_configs.remove(&unit.id) {
-            unit.config_paths.extend(paths);
+        if let Some(configs) = used_configs.remove(&unit.id) {
+            let paths = configs
+                .into_iter()
+                .flat_map(|config| web_inputs.files_read_for(config));
+            unit.config_paths.extend(paths.cloned());
         }
     }
     Ok(())

@@ -2,10 +2,11 @@ import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
-import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, portableRelativePath, readJson, readUtf8, recordProbe, resolvePortableRepositoryPath, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
+import { projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   canonicalizeCondition,
@@ -116,11 +117,47 @@ interface AliasRule {
   basePath: string;
 }
 
-interface LoadedConfig {
+/** A TypeScript config with the path aliases that it applies to its files. */
+interface TypeScriptProject {
+  /** Repository-relative. */
   configPath: string;
-  config: Record<string, unknown>;
+  rules: readonly AliasRule[];
+  containsFile: (relativePath: string) => boolean;
+  /** Some option of the config was not applied. */
+  hasIssue: boolean;
+}
+
+const NO_ALIAS_RULES: readonly AliasRule[] = [];
+/** Stands for the config of a file that has none, so that no path mapping is taken for one that all files share. */
+const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, containsFile: () => true, hasIssue: false };
+
+interface LoadedProject {
+  project: TypeScriptProject;
+  references: readonly ConfigReference[];
+  /** `false` for a config that is not valid JSONC, which contains no file of its own. */
+  isReadable: boolean;
+}
+
+/** A `tsconfig.json` or `jsconfig.json` and the projects that its `references` name. */
+interface ProjectGroup {
+  root: TypeScriptProject;
+  references: readonly TypeScriptProject[];
+  /** The root or one of `references` could not be read, so the projects of a file are uncertain. */
+  hasIssue: boolean;
+}
+
+interface LoadedConfig extends ProjectConfig {
   reportPath: string;
 }
+
+interface ParsedAliasRules {
+  rules: readonly AliasRule[];
+  /** Why some of `paths` was not applied. */
+  reasons: readonly string[];
+}
+
+/** `reportPath` is the config that the reason is reported against. Each reason is reported once for a config. */
+type ConfigIssueReporter = (reportPath: string, reason: string) => void;
 
 export interface ResolverIssue {
   path: string;
@@ -132,25 +169,6 @@ export interface ResolverIssue {
 export interface TypeScriptPathRequest {
   sourceFile: string;
   specifier: string;
-}
-
-function portableRelativePath(value: string): string | null {
-  const portable = value.replaceAll("\\", "/");
-  if (
-    portable.includes("\0")
-    || path.posix.isAbsolute(portable)
-    || /^[A-Za-z]:/u.test(portable)
-  ) return null;
-  return portable;
-}
-
-function resolvePortableRepositoryPath(baseRelative: string, value: string): string | null {
-  const portable = portableRelativePath(value);
-  if (portable === null) return null;
-  const base = baseRelative === "." ? "" : baseRelative;
-  const resolved = path.posix.normalize(path.posix.join(base, portable));
-  if (resolved === ".." || resolved.startsWith("../") || path.posix.isAbsolute(resolved)) return null;
-  return resolved === "" ? "." : resolved;
 }
 
 function astroTokenizerSource(source: string): string {
@@ -2076,23 +2094,106 @@ function buildResolveCacheKey(
   dependency: RawDependency,
   sourceDir: string,
   owner: PackageRecord,
+  projects: readonly TypeScriptProject[],
 ): string {
   const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
   const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
-  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}`;
+  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}\0${projects.map(({ configPath }) => configPath).join("\0")}`;
+}
+
+/** The `tsconfig.json` of each directory, or the `jsconfig.json` where there is none. */
+function configsByDirectory(files: readonly string[]): Map<string, string> {
+  return new Map(["jsconfig.json", "tsconfig.json"].flatMap((name) => (
+    files.filter((file) => path.basename(file) === name).map((file) => [path.dirname(file), file] as const)
+  )));
+}
+
+/** The nearest directory at or above the file, within the repository, that has an entry. */
+function nearestDirectory(root: string, file: string, entries: ReadonlyMap<string, unknown>): string | undefined {
+  let directory = path.dirname(file);
+  while (!entries.has(directory)) {
+    const parent = path.dirname(directory);
+    if (!isWithinRoot(root, parent) || parent === directory) return undefined;
+    directory = parent;
+  }
+  return directory;
+}
+
+/** Reads `paths`, relative to the config which declares it as in the bundled TS 7 resolver; `baseUrl` is deliberately not applied. */
+function aliasRulesIn(root: string, { config, directory }: ProjectConfig): ParsedAliasRules {
+  const { paths } = config.compilerOptions as Record<string, unknown>;
+  if (paths === null || typeof paths !== "object" || Array.isArray(paths)) {
+    return { rules: [], reasons: ["compilerOptions.paths is not a static object"] };
+  }
+  const rules: AliasRule[] = [];
+  const reasons: string[] = [];
+  for (const [pattern, replacements] of Object.entries(paths)) {
+    if (!Array.isArray(replacements) || !replacements.every((item) => typeof item === "string")) {
+      reasons.push(`invalid path alias replacements for ${pattern}`);
+      continue;
+    }
+    if (replacements.some((replacement) => replacement.split("*").length > 2)) {
+      reasons.push(`path alias replacement contains multiple wildcards: ${pattern}`);
+      continue;
+    }
+    const admitted = replacements
+      .map((replacement) => ({
+        replacement: portableRelativePath(replacement),
+        virtual: resolvePortableRepositoryPath(directory, replacement),
+      }))
+      .filter((entry): entry is { replacement: string; virtual: string } => (
+        entry.replacement !== null && entry.virtual !== null
+      ));
+    if (admitted.length !== replacements.length) {
+      reasons.push(`path alias replacement escapes the repository: ${pattern}`);
+    }
+    if (admitted.length > 0) {
+      const normalizedPattern = pattern.replaceAll("\\", "/");
+      if (normalizedPattern.split("*").length > 2) {
+        reasons.push(`path alias pattern contains multiple wildcards: ${pattern}`);
+        continue;
+      }
+      rules.push({
+        pattern: normalizedPattern,
+        replacements: admitted.map((entry) => entry.replacement),
+        virtualReplacements: admitted.map((entry) => entry.virtual),
+        basePath: path.join(root, ...directory.split("/")),
+      });
+    }
+  }
+  return { rules, reasons };
+}
+
+/** Repository-relative replacements by pattern, in declaration order. */
+function pathMappingsOf(rules: readonly AliasRule[]): Map<string, string[]> {
+  const mappings = new Map<string, string[]>();
+  for (const { pattern, virtualReplacements } of rules) {
+    mappings.set(pattern, [...new Set([...mappings.get(pattern) ?? [], ...virtualReplacements])]);
+  }
+  return mappings;
+}
+
+function projectsContaining({ root, references }: ProjectGroup, relativePath: string): readonly TypeScriptProject[] {
+  if (references.length === 0) return [root];
+  const containing = [root, ...references].filter((project) => project.containsFile(relativePath));
+  return containing.length === 0 ? [root] : containing;
 }
 
 export class ModuleResolver {
   readonly #root: string;
   readonly #workspace: Workspace;
   readonly #fileSet: Set<string>;
-  readonly #aliasRules = new Map<string, AliasRule[]>();
+  /** Keyed by the directory of the root config. */
+  readonly #projectGroups = new Map<string, ProjectGroup>();
+  readonly #projectsByFile = new Map<string, readonly TypeScriptProject[]>();
+  /** The rules that apply to at least one source, in the order of the sources. */
+  readonly #sourceAliasRules = new Set<readonly AliasRule[]>();
+  /** Keyed by the config that declares `paths`. */
+  readonly #aliasRules = new Map<Record<string, unknown>, ParsedAliasRules>();
   readonly #staticConfigFiles = new Set<string>();
   readonly #projectPathMappings = new Map<string, string[]>();
   readonly #projectPathMappingOwners = new Map<string, string>();
   readonly #ambiguousProjectPathMappings = new Set<string>();
-  readonly #ownerProjectPathMappings = new Map<string, Map<string, string[]>>();
-  readonly #sourceOwnerIds: Set<string>;
   readonly #externalPackages = new Map<string, Promise<ExternalPackageManifest[]>>();
   readonly #externalPackageBoundaries = new Set<string>();
   readonly #externalPackageFilesCache = new Map<string, Promise<PackageFileTargets>>();
@@ -2104,24 +2205,19 @@ export class ModuleResolver {
   readonly #declarationIssues = new Map<string, ResolverIssue>();
   readonly #directoryPackageEntries = new Map<string, string[]>();
   readonly #configIssues = new Map<string, ResolverIssue>();
-  readonly #unresolvedConfigOwners = new Set<string>();
+  readonly #unresolvedConfigReaders = new Set<PackageRecord>();
 
   private constructor(workspace: Workspace, allFiles: string[]) {
     this.#root = workspace.root;
     this.#workspace = workspace;
     this.#fileSet = new Set(allFiles.map((file) => path.resolve(file)));
-    this.#sourceOwnerIds = new Set(allFiles
-      .filter((file) => WEB_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase()))
-      .map((file) => owningPackage(workspace, path.resolve(file)).id));
   }
 
   static async create(workspace: Workspace, allFiles: string[]): Promise<ModuleResolver> {
     const resolver = new ModuleResolver(workspace, allFiles);
     await resolver.#loadDirectoryPackageEntries();
-    for (const record of workspace.packages) {
-      await resolver.#loadAliases(record);
-      await resolver.#loadWorkspaceCompilerMappings(record);
-    }
+    await resolver.#loadProjectGroups();
+    for (const record of workspace.packages) await resolver.#loadWorkspaceCompilerMappings(record);
     return resolver;
   }
 
@@ -2179,14 +2275,6 @@ export class ModuleResolver {
     this.#projectPathMappings.set(pattern, mappings);
   }
 
-  #addOwnerProjectPathMapping(ownerId: string, pattern: string, normalized: string): void {
-    const ownerMappings = this.#ownerProjectPathMappings.get(ownerId) ?? new Map<string, string[]>();
-    const replacements = ownerMappings.get(pattern) ?? [];
-    if (!replacements.includes(normalized)) replacements.push(normalized);
-    ownerMappings.set(pattern, replacements);
-    this.#ownerProjectPathMappings.set(ownerId, ownerMappings);
-  }
-
   async #loadWorkspaceCompilerMappings(record: PackageRecord): Promise<void> {
     const add = (pattern: string, targetValue: string): void => {
       if (!targetValue.startsWith("./")) return;
@@ -2229,23 +2317,20 @@ export class ModuleResolver {
 
   typeScriptStaticConfig(requests: readonly TypeScriptPathRequest[] = []): TypeScriptStaticConfig {
     const paths = new Map<string, string[]>();
-    const sourceOwnerIds = [...this.#sourceOwnerIds].sort(compareUtf8);
-    const ownerPatternSequences = sourceOwnerIds.map((ownerId) => (
-      [...(this.#ownerProjectPathMappings.get(ownerId)?.keys() ?? [])]
-    ));
-    const firstPatternSequence = ownerPatternSequences[0] ?? [];
-    const sharedPatternOrder = ownerPatternSequences.every((patterns) => (
+    const sourceMappings = [...this.#sourceAliasRules].map(pathMappingsOf);
+    const projectPatternSequences = sourceMappings.map((mappings) => [...mappings.keys()]);
+    const firstPatternSequence = projectPatternSequences[0] ?? [];
+    const sharedPatternOrder = projectPatternSequences.every((patterns) => (
       patterns.length === firstPatternSequence.length
       && patterns.every((pattern, index) => pattern === firstPatternSequence[index])
     ));
-    const ownerPatterns = new Set(ownerPatternSequences.flat());
-    const ownerPatternList = [...ownerPatterns];
-    const firstOwnerMappings = this.#ownerProjectPathMappings.get(sourceOwnerIds[0] ?? "");
-    if (sharedPatternOrder && firstOwnerMappings !== undefined) {
-      for (const [pattern, replacements] of firstOwnerMappings) {
+    const projectPatterns = new Set(projectPatternSequences.flat());
+    const projectPatternList = [...projectPatterns];
+    if (sharedPatternOrder) {
+      for (const [pattern, replacements] of sourceMappings[0] ?? []) {
         if (typeScriptPathPatternCanMatchNodeBuiltin(pattern)) continue;
-        if (sourceOwnerIds.every((ownerId) => {
-          const candidate = this.#ownerProjectPathMappings.get(ownerId)?.get(pattern);
+        if (sourceMappings.every((mappings) => {
+          const candidate = mappings.get(pattern);
           return candidate !== undefined
             && candidate.length === replacements.length
             && candidate.every((value, index) => value === replacements[index]);
@@ -2253,17 +2338,19 @@ export class ModuleResolver {
       }
     }
     for (const [pattern, replacements] of this.#projectPathMappings) {
-      // Owner resolution applies tsconfig aliases before workspace packages,
+      // Resolution applies tsconfig aliases before workspace packages,
       // while a combined TypeScript `paths` table chooses among every pattern.
       // Any intersecting workspace hint could therefore shadow or be shadowed
-      // by an owner alias and make the neutral Program prove another target.
+      // by a project alias and make the neutral Program prove another target.
       if (
         typeScriptPathPatternCanMatchNodeBuiltin(pattern)
-        || ownerPatternList.some((ownerPattern) => typeScriptPathPatternsOverlap(pattern, ownerPattern))
+        || projectPatternList.some((projectPattern) => typeScriptPathPatternsOverlap(pattern, projectPattern))
       ) continue;
       if (!paths.has(pattern)) paths.set(pattern, [...replacements]);
     }
-    if (this.#aliasRules.size > 0 && requests.length > 0) {
+    const projects = [...this.#projectGroups.values()].flatMap(({ root, references }) => [root, ...references]);
+    const aliasPatterns = new Set([...new Set(projects.map(({ rules }) => rules))].flat().map(({ pattern }) => pattern));
+    if (aliasPatterns.size > 0 && requests.length > 0) {
       const requestsBySpecifier = new Map<string, Set<string>>();
       for (const request of requests) {
         const sourceFile = path.resolve(request.sourceFile);
@@ -2285,12 +2372,7 @@ export class ModuleResolver {
         let sharedTarget: string | null = null;
         let safe = true;
         for (const sourceFile of sourceFiles) {
-          const owner = owningPackage(this.#workspace, sourceFile);
-          if (!this.#aliasRules.has(owner.id)) {
-            safe = false;
-            break;
-          }
-          const aliasTargets = this.#resolveAlias(specifier, owner, false)?.files;
+          const aliasTargets = this.#resolveAlias(specifier, sourceFile, false)?.files;
           if (aliasTargets === undefined || aliasTargets.length !== 1) {
             safe = false;
             break;
@@ -2303,101 +2385,129 @@ export class ModuleResolver {
           sharedTarget = target;
         }
         // Exact, observed request hints cannot affect a different specifier.
-        // Admit one only when every source occurrence's owner-aware alias proof
+        // Admit one only when every source occurrence's alias proof
         // selects the same repository file; otherwise retain fail-closed paths.
         if (safe && sharedTarget !== null) paths.set(specifier, [sharedTarget]);
       }
     }
     return {
       configFiles: this.#staticConfigFiles.size,
-      pathMappings: new Set([...this.#aliasRules.values()].flatMap((rules) => rules.map((rule) => rule.pattern))).size,
+      pathMappings: aliasPatterns.size,
       paths: Object.fromEntries(paths),
     };
   }
 
-  async #loadAliases(record: PackageRecord): Promise<void> {
-    for (const configName of ["tsconfig.json", "jsconfig.json"]) {
-      const configPath = path.join(record.absolutePath, configName);
-      if (!this.#fileSet.has(path.resolve(configPath))) continue;
-      const chain = await this.#loadConfigChain(record, configPath, new Set());
-      // `compilerOptions.paths` is one option: a child declaration replaces
-      // the complete parent object. Its substitutions are relative to the
-      // config which declared `paths` in the bundled TS 7 resolver; baseUrl is
-      // deliberately not inherited/applied here.
-      const declaration = [...chain].reverse().find(({ config }) => {
-        const options = config.compilerOptions;
-        return options !== null
-          && typeof options === "object"
-          && !Array.isArray(options)
-          && Object.hasOwn(options as Record<string, unknown>, "paths");
-      });
-      const rules: AliasRule[] = [];
-      if (declaration !== undefined) {
-        const { config, configPath: sourcePath, reportPath } = declaration;
-        const typed = config.compilerOptions as Record<string, unknown>;
-        const sourceDirectory = normalizeRelative(path.relative(this.#root, path.dirname(sourcePath)));
-        const baseRelative = sourceDirectory === "" ? "." : sourceDirectory;
-        const paths = typed.paths;
-        if (paths !== null && typeof paths === "object" && !Array.isArray(paths)) {
-          for (const [pattern, replacements] of Object.entries(paths)) {
-            if (!Array.isArray(replacements) || !replacements.every((item) => typeof item === "string")) {
-              this.#reportConfigIssue(record, reportPath, `invalid path alias replacements for ${pattern}`);
-              continue;
-            }
-            if (replacements.some((replacement) => replacement.split("*").length > 2)) {
-              this.#reportConfigIssue(record, reportPath, `path alias replacement contains multiple wildcards: ${pattern}`);
-              continue;
-            }
-            const admitted = replacements
-              .map((replacement) => ({
-                replacement: portableRelativePath(replacement),
-                virtual: resolvePortableRepositoryPath(baseRelative, replacement),
-              }))
-              .filter((entry): entry is { replacement: string; virtual: string } => (
-                entry.replacement !== null && entry.virtual !== null
-              ));
-            if (admitted.length !== replacements.length) {
-              this.#reportConfigIssue(record, reportPath, `path alias replacement escapes the repository: ${pattern}`);
-            }
-            if (admitted.length > 0) {
-              const normalizedPattern = pattern.replaceAll("\\", "/");
-              if (normalizedPattern.split("*").length > 2) {
-                this.#reportConfigIssue(record, reportPath, `path alias pattern contains multiple wildcards: ${pattern}`);
-                continue;
-              }
-              rules.push({
-                pattern: normalizedPattern,
-                replacements: admitted.map((entry) => entry.replacement),
-                virtualReplacements: admitted.map((entry) => entry.virtual),
-                basePath: path.join(this.#root, ...baseRelative.split("/")),
-              });
-            }
-          }
-        } else {
-          this.#reportConfigIssue(record, reportPath, "compilerOptions.paths is not a static object");
-        }
-      }
-      if (rules.length > 0) {
-        this.#aliasRules.set(record.id, rules);
-        for (const rule of rules) {
-          for (const normalized of rule.virtualReplacements) {
-            this.#addOwnerProjectPathMapping(record.id, rule.pattern, normalized);
-          }
-        }
-      }
-      break;
+  #configReaders(sources: readonly string[], configs: ReadonlyMap<string, string>): Map<string, Set<PackageRecord>> {
+    const directories = [...configs.keys()].sort(compareUtf8);
+    const readers = new Map(directories.map((directory) => [directory, new Set<PackageRecord>()]));
+    for (const record of this.#workspace.packages) readers.get(path.resolve(record.absolutePath))?.add(record);
+    for (const file of sources) {
+      const directory = nearestDirectory(this.#root, file, configs);
+      if (directory !== undefined) readers.get(directory)!.add(owningPackage(this.#workspace, file));
+    }
+    return new Map([...readers].filter(([, records]) => records.size > 0));
+  }
+
+  async #loadProjectGroups(): Promise<void> {
+    const sources = [...this.#fileSet].filter((file) => WEB_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase())).sort(compareUtf8);
+    const configs = configsByDirectory([...this.#fileSet]);
+    for (const [directory, records] of this.#configReaders(sources, configs)) {
+      const group = await this.#loadProjectGroup(configs.get(directory)!);
+      this.#projectGroups.set(directory, group);
+      if (group.hasIssue) for (const record of records) this.#unresolvedConfigReaders.add(record);
+    }
+    for (const file of sources) {
+      const projects = this.#projectsOf(file);
+      for (const { rules } of projects) this.#sourceAliasRules.add(rules);
+      if (projects.some(({ hasIssue }) => hasIssue)) this.#unresolvedConfigReaders.add(owningPackage(this.#workspace, file));
     }
   }
 
+  async #loadProjectGroup(configPath: string): Promise<ProjectGroup> {
+    const root = await this.#loadProject(configPath);
+    const loaded = await Promise.all(root.references.map((reference) => this.#loadReference(root.project, reference)));
+    const references = loaded.filter((project) => project !== null);
+    return { root: root.project, references, hasIssue: root.project.hasIssue || references.length < loaded.length };
+  }
+
+  async #loadReference(root: TypeScriptProject, { name, relativePath }: ConfigReference): Promise<TypeScriptProject | null> {
+    // Outside the repository, this is the root directory, which is not a file.
+    const configPath = path.join(this.#root, relativePath ?? "");
+    if (!this.#fileSet.has(configPath)) {
+      this.#reportConfigIssue(root.configPath, `referenced config is missing, a symlink, or outside the repository: ${name}`);
+      return null;
+    }
+    const { project, isReadable } = await this.#loadProject(configPath, root.configPath);
+    return isReadable ? project : null;
+  }
+
+  #reportConfigIssue(reportPath: string, reason: string): void {
+    this.#configIssues.set(`${reportPath}\0${reason}`, { path: reportPath, reason });
+  }
+
+  async #loadProject(configPath: string, referencedBy?: string): Promise<LoadedProject> {
+    let hasIssue = false;
+    const report: ConfigIssueReporter = (reportPath, reason) => {
+      hasIssue = true;
+      this.#reportConfigIssue(reportPath, reason);
+    };
+    const chain = await this.#loadConfigChain(report, configPath, new Set(), referencedBy);
+    const isReadable = chain.length > 0;
+    const rules = this.#aliasRulesOf(report, chain);
+    return {
+      project: {
+        configPath: repositoryPath(this.#root, configPath),
+        rules,
+        containsFile: isReadable ? projectFileMatcher(chain) : () => true,
+        hasIssue,
+      },
+      references: chain.slice(-1).flatMap(referencedConfigs),
+      isReadable,
+    };
+  }
+
+  /**
+   * The projects whose path aliases apply to a file: of the nearest config and
+   * the projects that it references, the ones that contain the file. When none
+   * does, the nearest config applies, because editors and bundlers use it for
+   * files such as tests that it excludes.
+   */
+  #projectsOf(sourceFile: string): readonly TypeScriptProject[] {
+    const cached = this.#projectsByFile.get(sourceFile);
+    if (cached !== undefined) return cached;
+    const directory = nearestDirectory(this.#root, sourceFile, this.#projectGroups);
+    const projects = directory === undefined ? [WITHOUT_PROJECT] : projectsContaining(this.#projectGroups.get(directory)!, repositoryPath(this.#root, sourceFile));
+    this.#projectsByFile.set(sourceFile, projects);
+    return projects;
+  }
+
+  /** The rules are shared by every project that takes `paths` from the same config. */
+  #aliasRulesOf(report: ConfigIssueReporter, chain: readonly LoadedConfig[]): readonly AliasRule[] {
+    // `compilerOptions.paths` is one option: a child declaration replaces
+    // the complete parent object.
+    const declaration = chain.findLast(({ config }) => {
+      const options = config.compilerOptions;
+      return options !== null
+        && typeof options === "object"
+        && !Array.isArray(options)
+        && Object.hasOwn(options as Record<string, unknown>, "paths");
+    });
+    if (declaration === undefined) return NO_ALIAS_RULES;
+    const parsed = this.#aliasRules.get(declaration.config) ?? aliasRulesIn(this.#root, declaration);
+    this.#aliasRules.set(declaration.config, parsed);
+    for (const reason of parsed.reasons) report(declaration.reportPath, reason);
+    return parsed.rules;
+  }
+
   /** `reportPath` names the config that a problem in this one is reported against. */
-  async #loadConfigChain(record: PackageRecord, configPath: string, seen: ReadonlySet<string>, extendedBy?: string): Promise<LoadedConfig[]> {
+  async #loadConfigChain(reportIssue: ConfigIssueReporter, configPath: string, seen: ReadonlySet<string>, extendedBy?: string): Promise<LoadedConfig[]> {
     const absolute = path.resolve(configPath);
     const relative = normalizeRelative(path.relative(this.#root, absolute));
     // An analysis unit owns metadata by file name, so a problem in a parent
     // with another name is reported against the config that extends it.
     const reportPath = extendedBy === undefined || isTypeScriptConfigPath(relative) ? relative : extendedBy;
     const report = (reason: string): void => {
-      this.#reportConfigIssue(record, reportPath, reportPath === relative ? reason : `${relative}: ${reason}`);
+      reportIssue(reportPath, reportPath === relative ? reason : `${relative}: ${reason}`);
     };
     if (seen.has(absolute)) {
       report("cyclic tsconfig/jsconfig extends chain");
@@ -2414,6 +2524,7 @@ export class ModuleResolver {
       return [];
     }
     this.#staticConfigFiles.add(relative);
+    const directory = normalizeRelative(path.relative(this.#root, path.dirname(absolute)));
     const parents: LoadedConfig[] = [];
     const extended = typeof config.extends === "string"
       ? [config.extends]
@@ -2428,8 +2539,7 @@ export class ModuleResolver {
         report(`package-based config extends was not loaded in safe mode: ${parent}`);
         continue;
       }
-      const configDirectory = normalizeRelative(path.relative(this.#root, path.dirname(absolute)));
-      let parentRelative = resolvePortableRepositoryPath(configDirectory, portableParent);
+      let parentRelative = resolvePortableRepositoryPath(directory, portableParent);
       if (parentRelative === null) {
         report(`extended config escapes the repository: ${parent}`);
         continue;
@@ -2442,25 +2552,19 @@ export class ModuleResolver {
         report(`extended config is missing or a symlink: ${parent}`);
         continue;
       }
-      parents.push(...await this.#loadConfigChain(record, parentPath, new Set([...seen, absolute]), reportPath));
+      parents.push(...await this.#loadConfigChain(reportIssue, parentPath, new Set([...seen, absolute]), reportPath));
     }
-    parents.push({ configPath: absolute, config, reportPath });
+    parents.push({ directory, config, reportPath });
     return parents;
-  }
-
-  /** Packages that share a config share its issues, each of which is reported once. */
-  #reportConfigIssue(record: PackageRecord, reportPath: string, reason: string): void {
-    this.#unresolvedConfigOwners.add(record.id);
-    this.#configIssues.set(`${reportPath}\0${reason}`, { path: reportPath, reason });
   }
 
   configIssues(): Iterable<ResolverIssue> {
     return this.#configIssues.values();
   }
 
-  /** Whether some option of the package's TypeScript config chain was not applied. */
+  /** Whether some option of a TypeScript config that the package or its sources use was not applied. */
   hasUnresolvedConfig(record: PackageRecord): boolean {
-    return this.#unresolvedConfigOwners.has(record.id);
+    return this.#unresolvedConfigReaders.has(record);
   }
 
   #isInventoryAsset(file: string): boolean {
@@ -2499,9 +2603,19 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): AliasLookup | null {
+  /** Every project of the file counts, so that several files mean the projects disagree. */
+  #resolveAlias(specifier: string, sourceFile: string, stripSpecifierSuffix: boolean): AliasLookup | null {
+    const lookups = this.#projectsOf(path.resolve(sourceFile))
+      .map(({ rules }) => this.#resolveAliasRules(specifier, rules, stripSpecifierSuffix))
+      .filter((lookup) => lookup !== null);
+    if (lookups.length === 0) return null;
+    const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
+    return { files, missedBases: files.length > 0 ? [] : [...new Set(lookups.flatMap((lookup) => lookup.missedBases))] };
+  }
+
+  #resolveAliasRules(specifier: string, rules: readonly AliasRule[], stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
-    for (const rule of this.#aliasRules.get(owner.id) ?? []) {
+    for (const rule of rules) {
       const star = rule.pattern.indexOf("*");
       let capture = "";
       if (star < 0) {
@@ -2905,7 +3019,7 @@ export class ModuleResolver {
     if (!isDeclarationPackageSpecifier(specifier)) return null;
     const owner = owningPackage(this.#workspace, sourceFile);
     // Repository aliases and workspace sources already have their own confined inventory.
-    return this.#resolveAlias(specifier, owner, true) === null ? owner : null;
+    return this.#resolveAlias(specifier, sourceFile, true) === null ? owner : null;
   }
 
   async #installedDeclarationRecord(specifier: string, sourceFile: string, owner: PackageRecord): Promise<ExternalPackageManifest | null> {
@@ -3244,7 +3358,7 @@ export class ModuleResolver {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
     const sourceDir = path.dirname(path.resolve(sourceFile));
-    const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner);
+    const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner, this.#projectsOf(path.resolve(sourceFile)));
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;
     const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, false, sourceDir);
@@ -3317,7 +3431,7 @@ export class ModuleResolver {
         unlocated: NO_UNLOCATED_TARGETS,
       };
     }
-    const aliases = aliasMissed ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
+    const aliases = aliasMissed ? null : this.#resolveAlias(specifier, sourceFile, !useTypesCondition);
     // TypeScript falls back to ordinary resolution when a pattern finds no file.
     if (aliases?.files.length === 0) {
       const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
@@ -3334,11 +3448,12 @@ export class ModuleResolver {
       return builtinResolution(specifier);
     }
     if (aliases !== null) {
+      const isAgreed = aliases.files.length === 1;
       return {
-        status: "resolved",
-        precision: "exact",
+        status: isAgreed ? "resolved" : "candidates",
+        precision: isAgreed ? "exact" : "overapprox",
         targets: aliases.files.map((absolutePath) => ({ kind: "file", absolutePath })),
-        reason: null,
+        reason: isAgreed ? null : "path_alias_differs_between_projects",
       };
     }
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
