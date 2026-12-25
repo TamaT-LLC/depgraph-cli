@@ -933,7 +933,10 @@ fn normalize_query_filter(name: &str, values: Vec<String>) -> Result<Vec<String>
     for value in values {
         let value = value.trim();
         if value.is_empty() {
-            bail!("{name} filter must not be empty");
+            return Err(DepgraphServiceError::graph_query(anyhow::anyhow!(
+                "{name} filter must not be empty"
+            ))
+            .into());
         }
         normalized.push(value.to_owned());
     }

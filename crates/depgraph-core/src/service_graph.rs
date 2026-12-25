@@ -925,8 +925,58 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<DeletedImpactResult> {
         let base = load_pinned_snapshot(base, cancellation)?;
-        let target = load_pinned_snapshot(target, cancellation)?;
-        crate::deleted_code_impact_between(&base, &target, filters, cancellation)
+        let after = load_pinned_snapshot(target, cancellation)?;
+        crate::deleted_impact::compare_snapshots(&base, &after, filters, cancellation, || {
+            self.deletion_comparison_changes(&base, &after, target, cancellation)
+        })
+    }
+
+    fn deletion_comparison_changes(
+        &self,
+        base: &GraphSnapshot,
+        target: &GraphSnapshot,
+        request: &mut SnapshotReadRequest,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<Option<GitChangedSet>> {
+        let root = self.config().canonical_root();
+        let Some(before) = base.scan.source_revision.as_deref() else {
+            return Ok(None);
+        };
+        if std::path::Path::new(&base.scan.root) != root
+            || std::path::Path::new(&target.scan.root) != root
+        {
+            return Ok(None);
+        }
+        // 同じグラフを再利用した場合、保存済みグラフと直近の scan の
+        // リビジョンは異なりうる。固定した比較先に対応する scan だけを使う。
+        let snapshot_id = request.snapshot_id().as_str().to_owned();
+        let store = request.store();
+        let mut after = target.scan.source_revision.clone();
+        if let Some(id) = store
+            .latest_successful_id()
+            .map_err(DepgraphServiceError::store_operation)?
+            && store
+                .snapshot_id_for_source("scan", &id)
+                .map_err(DepgraphServiceError::store_operation)?
+                .as_deref()
+                == Some(&snapshot_id)
+            && let Some(scan) = store
+                .scan(&id)
+                .map_err(DepgraphServiceError::store_operation)?
+        {
+            after = scan.source_revision;
+        } else if after.as_deref() == Some(before) {
+            // 過去の作業ツリーに現在の未コミット差分を適用しない。
+            return Ok(None);
+        }
+        check_impact_cancellation(cancellation)?;
+        let changes =
+            read_git_changed_set_cancellable(root, before, || cancellation.is_cancelled());
+        check_impact_cancellation(cancellation)?;
+        // Git 履歴を参照できないときは、スナップショット内の証拠だけで判定する。
+        Ok(changes.ok().filter(|changes| {
+            changes.merge_base == before && Some(&changes.head) == after.as_ref()
+        }))
     }
 
     pub fn affected_tests(
