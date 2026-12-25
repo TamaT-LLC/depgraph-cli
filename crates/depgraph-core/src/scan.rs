@@ -4928,6 +4928,351 @@ mod tests {
         Ok(())
     }
 
+    async fn checkpoint_scan(
+        store: &mut Store,
+        root: &Path,
+        config: &Config,
+        mode: ScanCacheMode,
+    ) -> Result<(depgraph_store::GraphSnapshot, AnalysisExecutionProgress)> {
+        let outcome = run_scan_with_cache_mode(store, root.to_owned(), config, false, mode).await?;
+        assert_eq!(outcome.exit_code, 0, "{outcome:#?}");
+        let graph = store.load_snapshot(&outcome.scan_id)?;
+        assert!(!graph.nodes.is_empty() && !graph.edges.is_empty());
+        Ok((graph, outcome.analysis.context("analysis progress")?))
+    }
+
+    fn assert_same_graph(a: &depgraph_store::GraphSnapshot, b: &depgraph_store::GraphSnapshot) {
+        // 実行ごとに変わるスキャン情報と所要時間を含む進捗ログは比較しない。
+        assert_eq!(a.nodes, b.nodes);
+        assert_eq!(a.edges, b.edges);
+        assert_eq!(a.sites, b.sites);
+        assert_eq!(a.evidence, b.evidence);
+        assert_eq!(a.profiles, b.profiles);
+        assert_eq!(a.diagnostics, b.diagnostics);
+        assert_eq!(a.coverage, b.coverage);
+        assert_eq!(a.file_coverage, b.file_coverage);
+        assert_eq!(a.profile_matrix, b.profile_matrix);
+        assert_eq!(
+            a.analysis_dependency_coverage,
+            b.analysis_dependency_coverage
+        );
+    }
+
+    fn assert_go_checkpoints(progress: &AnalysisExecutionProgress, expected: &str) {
+        assert_eq!(
+            progress
+                .units
+                .iter()
+                .map(|u| (
+                    u.stage.as_str(),
+                    u.diagnosis
+                        .as_ref()
+                        .expect("checkpoint diagnosis")
+                        .checkpoint
+                        .as_str(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("syntax", expected),
+                ("typed", expected),
+                ("semantic", expected)
+            ],
+            "{progress:#?}"
+        );
+    }
+
+    // ワーカーが未ビルドでも、各テストで入力の検証までは必ず行う。
+    // 環境変数の設定ミスやバンドルの検証失敗は見逃さない。
+    fn checkpoint_worker_available(adapter: AdapterKind) -> Result<bool> {
+        match crate::worker::locate_worker(adapter) {
+            Ok(_) => Ok(true),
+            Err(error) if error.to_string().contains("worker is unavailable; set") => {
+                eprintln!("{} ワーカー未ビルドのため実行部分のみ省略", adapter.name());
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_go_scan_with_unreadable_ignored_directory(exclude: bool) -> Result<()> {
+        use crate::repository_inventory::{
+            go_supplemental_sources, serialize_repository_inventory,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        struct RestorePermissions(PathBuf, fs::Permissions);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                fs::set_permissions(&self.0, self.1.clone()).expect("restore fixture permissions");
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        let private = root.join("private");
+        fs::create_dir_all(&private)?;
+        let git = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .output()?;
+        assert_eq!(git.status.code(), Some(0), "{git:?}");
+        fs::write(root.join(".gitignore"), "private/\n*.pb.go\n")?;
+        fs::write(
+            root.join("go.mod"),
+            "module example.test/visible\n\ngo 1.26.1\n",
+        )?;
+        fs::write(
+            root.join("main.go"),
+            "package app\nfunc Run() { Generated() }\n",
+        )?;
+        fs::write(root.join("z.pb.go"), "package app\nfunc Generated() {}\n")?;
+        fs::write(root.join("z.txt"), "data")?;
+        let _restore = RestorePermissions(private.clone(), fs::metadata(&private)?.permissions());
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+        match fs::read_dir(&private) {
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied),
+            Ok(_) => eprintln!("実行権限により chmod 000 でも読み取り可能なため、通常の走査を検証"),
+        }
+        let mut config = Config::default();
+        if exclude {
+            config.scan.exclude.push("z.txt".into());
+        }
+        with_inventory_filter(&config, || {
+            let bytes = serialize_repository_inventory(&root, &config.scan.exclude)?;
+            let inventory: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(
+                inventory.get("excluded_paths").cloned(),
+                exclude.then(|| json!(["z.txt"]))
+            );
+            assert_eq!(go_supplemental_sources(&root)?, ["z.pb.go"]);
+            Ok(())
+        })?;
+        if !checkpoint_worker_available(AdapterKind::Go)? {
+            return Ok(());
+        }
+        let mut store = Store::open(temp.path().join("graph.sqlite"))?;
+        let (_, progress) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_eq!(progress.units.len(), 3);
+        assert_eq!(
+            progress.units[0]
+                .diagnosis
+                .as_ref()
+                .expect("syntax")
+                .checkpoint,
+            "stored-complete"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_scan_skips_unreadable_ignored_directory_with_exclude() -> Result<()> {
+        check_go_scan_with_unreadable_ignored_directory(true).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_scan_skips_unreadable_ignored_directory_without_exclude() -> Result<()> {
+        check_go_scan_with_unreadable_ignored_directory(false).await
+    }
+
+    #[tokio::test]
+    async fn go_checkpoint_loads_gitignored_generated_code() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let git = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .output()?;
+        assert_eq!(git.status.code(), Some(0), "{git:?}");
+        std::fs::write(root.join(".gitignore"), "*.pb.go\n")?;
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.test/generated\n\ngo 1.26.1\n",
+        )?;
+        std::fs::write(
+            root.join("main.go"),
+            "package app\nfunc Run() { Generated() }\n",
+        )?;
+        std::fs::write(root.join("api.pb.go"), "package app\nfunc Generated() {}\n")?;
+        assert!(
+            !build_repository_file_inventory(&root)?
+                .paths
+                .iter()
+                .any(|p| p == "api.pb.go")
+        );
+        assert_eq!(
+            crate::repository_inventory::go_supplemental_sources(&root)?,
+            ["api.pb.go"]
+        );
+        if !checkpoint_worker_available(AdapterKind::Go)? {
+            return Ok(());
+        }
+        let mut store = Store::open(temp.path().join("graph.sqlite"))?;
+        let mut config = Config::default();
+        let (normal, progress) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_go_checkpoints(&progress, "stored-complete");
+        config.scan.exclude = vec!["unrelated.go".into()];
+        std::fs::write(
+            root.join("unrelated.go"),
+            "package app\nfunc Generated() {}\n",
+        )?;
+        let (filtered, progress) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_go_checkpoints(&progress, "stored-complete");
+        assert_same_graph(&normal, &filtered);
+        let (_, warm) = checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_go_checkpoints(&warm, "reused-complete");
+        std::fs::write(root.join("api.pb.go"), "package app\nfunc Updated() {}\n")?;
+        let (changed, progress) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let (fresh, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Disabled).await?;
+        assert_ne!(filtered.nodes, fresh.nodes);
+        assert!(
+            !progress
+                .units
+                .iter()
+                .any(|u| u.reused && matches!(u.stage.as_str(), "typed" | "semantic")),
+            "{progress:#?}"
+        );
+        assert_same_graph(&changed, &fresh);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn go_checkpoint_excludes_hidden_sources_even_after_an_edit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.test/visible\n\ngo 1.26.1\n",
+        )?;
+        std::fs::write(
+            root.join("main.go"),
+            "package app\nimport _ \"embed\"\n//go:embed data/*.txt\nvar data string\nfunc Kept() {}\nfunc Run() { Kept() }\n",
+        )?;
+        std::fs::create_dir(root.join("data"))?;
+        std::fs::write(root.join("data/keep.txt"), "kept")?;
+        std::fs::write(root.join("data/hide.txt"), "hidden")?;
+        std::fs::write(root.join("hide.go"), "package app\nfunc Hidden() {}\n")?;
+        let mut config = Config::default();
+        config.scan.exclude = vec!["data/h*.txt".into()];
+        ScanOptions {
+            exclude: vec!["hide.go".into()],
+            profiles: vec![],
+        }
+        .apply(&mut config)?;
+        let inventory: serde_json::Value = with_inventory_filter(&config, || {
+            let bytes = crate::repository_inventory::serialize_repository_inventory(
+                &root,
+                &config.scan.exclude,
+            )?;
+            Ok(serde_json::from_slice(&bytes)?)
+        })?;
+        assert_eq!(
+            inventory["paths"],
+            json!(["data/keep.txt", "go.mod", "main.go"])
+        );
+        assert_eq!(
+            inventory["excluded_paths"],
+            json!(["data/hide.txt", "hide.go"])
+        );
+        if !checkpoint_worker_available(AdapterKind::Go)? {
+            return Ok(());
+        }
+        let mut store = Store::open(temp.path().join("graph.sqlite"))?;
+        let (first, cold) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_go_checkpoints(&cold, "stored-complete");
+        // 除外した関数を同名に変えても、読み込まなければ二重定義にはならない。
+        std::fs::write(root.join("hide.go"), "package app\nfunc Kept() {}\n")?;
+        std::fs::remove_file(root.join("data/hide.txt"))?;
+        let (cached, progress) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_go_checkpoints(&progress, "reused-complete");
+        let (verified, verification) = crate::analysis_execution::TEST_VERIFY_CHECKPOINTS
+            .scope(
+                true,
+                checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled),
+            )
+            .await?;
+        assert_go_checkpoints(&verification, "verified-equal");
+        let (fresh, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Disabled).await?;
+        assert_same_graph(&verified, &fresh);
+        assert_same_graph(&cached, &fresh);
+        assert_same_graph(&first, &fresh);
+        assert!(!serde_json::to_string(&cached.nodes)?.contains("Hidden"));
+        assert!(!serde_json::to_string(&cached.nodes)?.contains("hide.txt"));
+        assert!(serde_json::to_string(&cached.nodes)?.contains("keep.txt"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_checkpoint_follows_git_origin_after_an_edit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let git = |args: &[&str]| -> Result<()> {
+            let output = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()?;
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        git(&["remote", "add", "origin", "https://example.test/one.git"])?;
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"visible","private":true}"#,
+        )?;
+        std::fs::write(root.join("a.ts"), "export function run() { return 1; }\n")?;
+        std::fs::write(root.join("b.ts"), "import { run } from './a'; run();\n")?;
+        assert_eq!(
+            build_repository_file_inventory(&root)?.paths,
+            ["a.ts", "b.ts", "package.json"]
+        );
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let config = Config::default();
+        let mut store = Store::open(temp.path().join("graph.sqlite"))?;
+        let (first, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let (_, warm) = checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert!(
+            warm.units.iter().any(|u| u.stage == "semantic" && u.reused),
+            "{warm:#?}"
+        );
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.test/two.git",
+        ])?;
+        let (cached, progress) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let (fresh, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Disabled).await?;
+        assert_ne!(first.nodes, fresh.nodes);
+        assert_ne!(first.edges, fresh.edges);
+        assert_same_graph(&cached, &fresh);
+        assert!(
+            progress
+                .units
+                .iter()
+                .any(|u| u.stage == "semantic" && !u.reused)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn repeated_and_cross_checkout_scans_use_validated_semantic_cache() -> Result<()> {
         let first_root = tempfile::tempdir()?;

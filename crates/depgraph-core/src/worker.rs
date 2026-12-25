@@ -42,6 +42,7 @@ use crate::{
     config::{ProfileConfig, ScanConfig},
     repository_inventory::{
         build_repository_file_inventory, with_inventory_filter, write_repository_inventory_file,
+        write_worker_inventory_file,
     },
     validate_cross_language_worker_protocol, verify_release_compatibility,
 };
@@ -2201,7 +2202,13 @@ where
 
     let neutral_cwd = neutral_working_directory(root)?;
     let generated_inventory = if input.inventory.is_none() {
-        Some(write_repository_inventory_file(root)?)
+        Some(
+            if adapter == RepositoryAdapter::Scheduled(AdapterKind::Go) {
+                write_worker_inventory_file(root, &config.exclude)?
+            } else {
+                write_repository_inventory_file(root)?
+            },
+        )
     } else {
         None
     };

@@ -23,7 +23,7 @@ type goLoaderReport struct {
 }
 
 func loadGoPackagesInventoryPackageScope(root string, modules []Module, targets []goLoaderTargetSpec, bodyPaths map[string]bool, work WorkFile, tags []string, buildCacheDir string, progress AnalysisProgressFunc) goPackagesInventory {
-	return loadGoPackagesInventoryPackageScopeWith(root, modules, targets, bodyPaths, work, tags, buildCacheDir, packages.Load, configuredGoLoaderTimeout(), progress)
+	return loadGoPackagesInventoryPackageScopeWith(root, modules, targets, bodyPaths, work, tags, buildCacheDir, nil, progress)
 }
 
 func configuredGoLoaderTimeout() time.Duration {
@@ -44,7 +44,7 @@ func configuredGoLoaderTimeout() time.Duration {
 // snapshot is computed from the module-wide metadata listing so every chunk of
 // the module derives the same base profile identity. A non-nil bodyPaths set
 // stages the bodies: only the listed target files keep function bodies.
-func loadGoPackagesInventoryPackageScopeWith(root string, modules []Module, targets []goLoaderTargetSpec, bodyPaths map[string]bool, work WorkFile, tags []string, buildCacheDir string, loader goPackagesLoadFunc, timeout time.Duration, progress AnalysisProgressFunc) (inventory goPackagesInventory) {
+func loadGoPackagesInventoryPackageScopeWith(root string, modules []Module, targets []goLoaderTargetSpec, bodyPaths map[string]bool, work WorkFile, tags []string, buildCacheDir string, files *repositoryInventory, progress AnalysisProgressFunc) (inventory goPackagesInventory) {
 	inventory = goPackagesInventory{Status: "fallback", Fallback: true}
 	dependencySnapshot := newGoDependencySnapshotBuilder(root, modules, work)
 	defer func() {
@@ -189,7 +189,7 @@ func loadGoPackagesInventoryPackageScopeWith(root string, modules []Module, targ
 		defer removeIsolatedWork()
 	}
 
-	session, err := openGoLoaderSession(root, buildCacheDir, loader, timeout)
+	session, err := openGoLoaderSession(root, buildCacheDir, packages.Load, configuredGoLoaderTimeout())
 	if err != nil {
 		code := "go_packages_environment"
 		if strings.Contains(err.Error(), "build cache") {
@@ -200,6 +200,11 @@ func loadGoPackagesInventoryPackageScopeWith(root string, modules []Module, targ
 		return inventory
 	}
 	defer session.close()
+	session.loader, err = files.bindGoOverlay(root, session.environment.NeutralRoot, session.loader)
+	if err != nil {
+		inventory.Diagnostics = append(inventory.Diagnostics, goPackagesDiagnostic(root, "go_packages_environment", "warning", err.Error()))
+		return inventory
+	}
 	dependencySnapshot.setModuleCache(session.environment.ModuleCache)
 
 	result := session.loadPackageScope(goLoaderScope{

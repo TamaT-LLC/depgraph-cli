@@ -20,11 +20,13 @@ const maxRepositoryInventoryFiles = 1_000_000
 type repositoryInventoryDocument struct {
 	ContractVersion string   `json:"contract_version"`
 	Paths           []string `json:"paths"`
+	ExcludedPaths   []string `json:"excluded_paths,omitempty"`
 }
 
 type repositoryInventory struct {
-	paths   []string
-	pathSet map[string]struct{}
+	paths         []string
+	pathSet       map[string]struct{}
+	excludedPaths []string
 }
 
 func (i *repositoryInventory) contains(relative string) bool {
@@ -37,6 +39,14 @@ func (i *repositoryInventory) contains(relative string) bool {
 	}
 	idx := sort.SearchStrings(i.paths, relative)
 	return idx < len(i.paths) && i.paths[idx] == relative
+}
+
+func (i *repositoryInventory) excluded(relative string) bool {
+	if i == nil {
+		return false
+	}
+	idx := sort.SearchStrings(i.excludedPaths, relative)
+	return idx < len(i.excludedPaths) && i.excludedPaths[idx] == relative
 }
 
 type repositoryFileEntry struct {
@@ -69,28 +79,33 @@ func readRepositoryInventory(file string) (*repositoryInventory, error) {
 	if document.ContractVersion != repositoryInventoryContractVersion {
 		return nil, fmt.Errorf("repository inventory contract version is unsupported")
 	}
-	if len(document.Paths) > maxRepositoryInventoryFiles {
+	if len(document.Paths)+len(document.ExcludedPaths) > maxRepositoryInventoryFiles {
 		return nil, fmt.Errorf("repository inventory exceeds its closed file-count limit")
 	}
 	seen := make(map[string]struct{}, len(document.Paths))
-	for _, relative := range document.Paths {
-		if !fs.ValidPath(relative) || relative == "." || path.Clean(relative) != relative ||
-			strings.Contains(relative, "\\") || strings.IndexFunc(relative, unicode.IsControl) >= 0 {
-			return nil, fmt.Errorf("repository inventory contains a non-canonical path")
-		}
-		for _, component := range strings.Split(relative, "/") {
-			if shouldSkipInventoryDirectory(component) {
-				return nil, fmt.Errorf("repository inventory contains a generated directory")
+	for _, paths := range [][]string{document.Paths, document.ExcludedPaths} {
+		for _, relative := range paths {
+			if !fs.ValidPath(relative) || !filepath.IsLocal(relative) || relative == "." || path.Clean(relative) != relative ||
+				strings.Contains(relative, "\\") || strings.IndexFunc(relative, unicode.IsControl) >= 0 {
+				return nil, fmt.Errorf("repository inventory contains a non-canonical path")
 			}
+			for _, component := range strings.Split(relative, "/") {
+				if shouldSkipInventoryDirectory(component) {
+					return nil, fmt.Errorf("repository inventory contains a generated directory")
+				}
+			}
+			if _, duplicate := seen[relative]; duplicate {
+				return nil, fmt.Errorf("repository inventory contains a duplicate path")
+			}
+			seen[relative] = struct{}{}
 		}
-		if _, duplicate := seen[relative]; duplicate {
-			return nil, fmt.Errorf("repository inventory contains a duplicate path")
-		}
-		seen[relative] = struct{}{}
 	}
-	paths := append([]string(nil), document.Paths...)
-	sort.Strings(paths)
-	return &repositoryInventory{paths: paths, pathSet: seen}, nil
+	for _, relative := range document.ExcludedPaths {
+		delete(seen, relative)
+	}
+	sort.Strings(document.Paths)
+	sort.Strings(document.ExcludedPaths)
+	return &repositoryInventory{paths: document.Paths, pathSet: seen, excludedPaths: document.ExcludedPaths}, nil
 }
 
 func shouldSkipInventoryDirectory(name string) bool {
