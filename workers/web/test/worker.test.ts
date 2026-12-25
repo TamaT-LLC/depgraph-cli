@@ -2098,10 +2098,14 @@ test("references to a workspace package without a located file name the package 
   const longOutputs = Array.from({ length: 450 }, (_, index) => `${"d".repeat(600)}${index + 100}.d.ts`);
   const sources: Record<string, string> = {
     "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*", "packages/lib/nested", "packages/app/config"] }),
+    "package-lock.json": JSON.stringify({
+      lockfileVersion: 3,
+      packages: { "node_modules/transitive": { version: "1.0.0" } },
+    }),
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.tgz" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
@@ -2127,7 +2131,7 @@ test("references to a workspace package without a located file name the package 
       },
     }),
     "packages/app/tsconfig.json": JSON.stringify({
-      compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"], "alias-published": ["./gone.ts"], "sealed/hidden": ["./gone.ts"] } },
+      compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"], "alias-published": ["./gone.ts"], transitive: ["./gone.ts"], "sealed/hidden": ["./gone.ts"] } },
     }),
     "packages/app/node_modules/sealed/package.json": JSON.stringify({ name: "sealed", version: "1.0.0", exports: { ".": "./index.js" } }),
     "packages/app/node_modules/sealed/index.js": "export {};\n",
@@ -2154,6 +2158,9 @@ test("references to a workspace package without a located file name the package 
       'import "linked";',
       'import "renamed/browser";',
       'import "aliased";',
+      'import "unbuilt";',
+      'import "packed";',
+      'import "transitive";',
       'import "@demo/undeclared";',
       'import "@demo/ranged/button";',
       'import "@demo/ranged/dist/worker.js?worker";',
@@ -2227,7 +2234,7 @@ test("references to a workspace package without a located file name the package 
     "packages/outside/package.json": JSON.stringify({ name: "@demo/outside", version: "1.0.0", main: "../../output/built.js" }),
     "packages/unbuilt-outside/package.json": JSON.stringify({ name: "@demo/unbuilt-outside", version: "1.0.0", main: "../../output/gone.js" }),
     "output/built.js": "export const value = 1;\n",
-    "packages/linked/package.json": JSON.stringify({ main: "./dist/index.js" }),
+    "packages/linked/package.json": JSON.stringify({ scripts: { build: "tsc" }, main: "./dist/index.js" }),
     "packages/root/package.json": JSON.stringify({ name: "@demo/root", version: "1.0.0", main: "." }),
     "packages/source/package.json": JSON.stringify({ name: "@demo/source", version: "1.0.0", exports: "./index.ts" }),
     "packages/source/index.ts": "export const value = 1;\n",
@@ -2256,8 +2263,8 @@ test("references to a workspace package without a located file name the package 
   });
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
   // Each of these searches meets a limit, a `#` target that it does not follow,
-  // a path alias without a file, or an alias of a workspace package.
-  const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "alias-only", "aliased", "sealed/hidden", "#a0", "#a39", "#c0", "#deep"]);
+  // a path alias without a file, or a local dependency on an unknown package.
+  const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "alias-only", "aliased", "unbuilt", "transitive", "sealed/hidden", "#a0", "#a39", "#c0", "#deep"]);
   // One missing condition drops the edge to the file of another one as well.
   const filesWithoutEdge: Record<string, string[]> = {
     "#partial": ["packages/source/index.ts"],
@@ -2299,7 +2306,7 @@ test("references to a workspace package without a located file name the package 
       "packages/legacy/dist/lib.css/index.*",
     )],
     // The file exists, but a type-only import cannot load it.
-    "@demo/legacy/component": [target("@demo/legacy")],
+    "@demo/legacy/component": [],
     "@demo/legacy/unbuilt-component": [target("@demo/legacy", "packages/legacy/dist/Card.astro")],
     "@demo/legacy/theme": [target("@demo/legacy", "packages/legacy/src/theme.css.js", "packages/legacy/src/theme.css/index.js")],
     // A manifest without a name matches by its directory name, which no import
@@ -2310,6 +2317,11 @@ test("references to a workspace package without a located file name the package 
     "renamed/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
     // The worker does not look up the package behind an alias.
     aliased: [],
+    // No package is at the path yet.
+    unbuilt: [],
+    packed: undefined,
+    // Only the lockfile knows a package of that name.
+    transitive: [],
     "#card": [target("app", "packages/app/dist/card.json")],
     "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
     // A path alias without a file falls back to the package of the same name.
@@ -2353,14 +2365,15 @@ test("references to a workspace package without a located file name the package 
     "@demo/lib/nested": [target("@demo/lib", "packages/lib/nested/dist/index.js")],
     "@demo/lib/nested-source": [target("@demo/lib", "packages/lib/dist/server.js")],
     // A main entry outside its package gets no edge, built or not.
-    "@demo/outside": [target("@demo/outside")],
+    "@demo/outside": [],
     "@demo/unbuilt-outside": [target(
       "@demo/unbuilt-outside",
       "output/gone.js",
       "packages/unbuilt-outside/index.*",
       "packages/unbuilt-outside/index/index.*",
     )],
-    "@demo/root": [target("@demo/root", "packages/root.*", "packages/root/index.*", "packages/root/index/index.*")],
+    // The entry `.` names the directory of the package, not the files beside it.
+    "@demo/root": [target("@demo/root", "packages/root/index.*", "packages/root/index/index.*")],
     "./missing": undefined,
     published: undefined,
   };
@@ -2379,8 +2392,8 @@ test("references to a workspace package without a located file name the package 
   const statusOf = (specifier: string) => sites.find((site) => site.specifier === specifier)?.resolution_status;
   assert.equal(statusOf("@demo/ranged"), "candidates");
   assert.equal(statusOf("#published-again"), "unresolved");
-  const unnamed = events.flatMap(({ node }) => node?.properties?.unnamed_manifest === true ? [node.properties.workspace_path] : []);
-  assert.deepEqual(unnamed.sort(), ["packages/app/config", "packages/linked", "packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
+  const directoryManifests = events.flatMap(({ node }) => node?.properties?.directory_manifest === true ? [node.properties.workspace_path] : []);
+  assert.deepEqual(directoryManifests.sort(), ["packages/app/config", "packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
 });
 
 test("external package exports reject private and missing subpaths", async (context) => {

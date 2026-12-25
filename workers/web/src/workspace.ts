@@ -74,9 +74,6 @@ export interface Workspace {
   ignoredManifestPaths: string[];
 }
 
-/** The version of a package that no manifest or lockfile declares. */
-export const UNKNOWN_PACKAGE_VERSION = "unknown";
-
 export interface PackageInstallSelection {
   workspacePackages: PackageRecord[];
   externalInstances: readonly LockInstance[];
@@ -216,6 +213,11 @@ function explicitLocalPackages(
   return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
 }
 
+/** A packed file of a published package, as opposed to a package of the workspace. */
+export function isPackageArchive(declared: string): boolean {
+  return /\.t(?:ar\.)?gz$/u.test(declared);
+}
+
 export function selectPackageInstallCandidates(
   workspace: Workspace,
   owner: PackageRecord,
@@ -263,8 +265,8 @@ export function selectPackageInstallCandidates(
   const externalInstances = lockedMatches.length > 0
     ? lockedMatches
     : [{
-      version: declared ?? UNKNOWN_PACKAGE_VERSION,
-      locator: `${owner.manager}:${name}@${declared ?? UNKNOWN_PACKAGE_VERSION}`,
+      version: declared ?? "unknown",
+      locator: `${owner.manager}:${name}@${declared ?? "unknown"}`,
     }];
   const candidateCount = localMatches.length + externalInstances.length;
   const mixed = localMatches.length > 0 && externalInstances.length > 0;
@@ -1369,12 +1371,20 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
 }
 
 /**
- * Without a name in the manifest, the name of the record is that of the
- * directory, which no import means. Only a dependency that declares the path
- * can select the package.
+ * Without a name in the manifest, the record is named after its directory, which
+ * no import means. `selectPackageInstallCandidates` still matches that name.
  */
 export function hasPackageName({ manifest }: PackageRecord): boolean {
   return stringValue(manifest.name, "") !== "";
+}
+
+/**
+ * A manifest such as `{"type":"module"}` configures a directory of the package
+ * around it, so core counts its files for both. An application without a name
+ * has dependencies or scripts.
+ */
+function onlyConfiguresDirectory(record: PackageRecord): boolean {
+  return !hasPackageName(record) && record.dependencies.size === 0 && !Object.hasOwn(record.manifest, "scripts");
 }
 
 export function packageProperties(record: PackageRecord, manager: string): Record<string, JsonValue> {
@@ -1386,9 +1396,7 @@ export function packageProperties(record: PackageRecord, manager: string): Recor
     manifest_path: record.manifestPath,
     locator: record.locator,
     workspace: true,
-    // Such a manifest may only configure a directory of the package around it, as
-    // `{"type":"module"}` does, so core counts its files for both.
-    ...(hasPackageName(record) ? {} : { unnamed_manifest: true }),
+    ...(onlyConfiguresDirectory(record) ? { directory_manifest: true } : {}),
   };
 }
 

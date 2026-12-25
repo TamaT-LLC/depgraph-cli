@@ -33,8 +33,8 @@ use crate::policy::{
 pub(super) const UNLOCATED_TARGETS_PROPERTY: &str = "unlocated_targets";
 
 /// Package node property written by `packageProperties` in the Web worker for a
-/// manifest without a name.
-const UNNAMED_MANIFEST_PROPERTY: &str = "unnamed_manifest";
+/// manifest that only configures a directory of the package around it.
+const DIRECTORY_MANIFEST_PROPERTY: &str = "directory_manifest";
 
 /// Total for the specifiers, reasons, locators, and paths of the entries: many
 /// rules can select one reference, and each entry repeats its paths. The entry
@@ -106,12 +106,13 @@ impl<'a> WorkspaceLayout<'a> {
         self.package_around(path).or_else(first)
     }
 
-    /// IDs of the package whose directory holds a file and, while its manifest has
-    /// no name, of the one around it. Rules for either are about the file.
+    /// IDs of the packages that the files in the directory of `package` count for:
+    /// its own and, while its manifest only configures the directory, the one
+    /// around it.
     fn package_ids_of_files_in(&self, package: &'a NodeRecord) -> Vec<&'a str> {
         let packages = std::iter::successors(Some(package), |package| {
-            let unnamed = package.properties.get(UNNAMED_MANIFEST_PROPERTY);
-            unnamed.filter(|unnamed| **unnamed == Value::Bool(true))?;
+            let configures_directory = package.properties.get(DIRECTORY_MANIFEST_PROPERTY);
+            configures_directory.filter(|configures| **configures == Value::Bool(true))?;
             self.package_around(string_property(&package.properties, &["workspace_path"])?)
         });
         packages.map(|package| package.id.as_str()).collect()
@@ -122,8 +123,9 @@ impl<'a> WorkspaceLayout<'a> {
 struct ReachedPackage<'a> {
     node: &'a NodeRecord,
     missing_paths: Vec<&'a str>,
-    /// IDs of the packages that the file could belong to once it exists: `node`,
-    /// or one that its manifest names a path in. Empty when nothing is missing.
+    /// IDs of the packages that the file could belong to once it exists: `node` and
+    /// the owners of `missing_paths`. Empty for a package that only a found file
+    /// leads to.
     possible_owners: BTreeSet<&'a str>,
     files_without_edge: Vec<&'a str>,
 }
@@ -397,17 +399,15 @@ fn unlocated_references_bounded<'a>(
         let paths = packages.map(|package| 1 + package.missing_paths.len());
         work.steps(paths.sum::<usize>() + targets.files.len(), is_cancelled)?;
         let complete = targets.complete;
-        let destination = match destination_of_targets.entry(targets) {
-            Entry::Occupied(known) => *known.get(),
-            Entry::Vacant(new) => {
-                let packages = reached_packages(new.key(), index, layout);
-                *new.insert(packages.map(|packages| {
+        let destination = destination_of_targets
+            .entry(targets)
+            .or_insert_with_key(|targets| {
+                reached_packages(targets, index, layout).map(|packages| {
                     destinations.push(packages);
                     destinations.len() - 1
-                }))
-            }
-        };
-        let Some(destination) = destination else {
+                })
+            });
+        let Some(destination) = *destination else {
             incomplete = true;
             continue;
         };

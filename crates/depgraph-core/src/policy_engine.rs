@@ -8094,8 +8094,7 @@ mod tests {
     }
 
     #[test]
-    fn files_under_a_nested_manifest_without_a_name_belong_to_the_enclosing_package() -> Result<()>
-    {
+    fn files_under_a_directory_manifest_belong_to_the_enclosing_package() -> Result<()> {
         let mut graph = unlocated_package_fixture();
         let file = graph.nodes.iter_mut().find(|node| node.id == "lib");
         file.context("the fixture has a source file")?.properties["package_id"] =
@@ -8105,7 +8104,7 @@ mod tests {
             "npm:workspace:src@0.0.0#packages/lib/src",
             "packages/lib/src",
         );
-        nested.properties["unnamed_manifest"] = json!(true);
+        nested.properties["directory_manifest"] = json!(true);
         graph.nodes.push(nested);
         let rule = rule_targeting(selector("packages/lib/src/**"));
         let result = evaluate_policy("snapshot", &graph, &config(rule))?;
@@ -8168,13 +8167,13 @@ mod tests {
             "npm:workspace:@demo/other@1.0.0#packages/other",
             "packages/other",
         );
-        let mut unnamed = workspace_package_node(
+        let mut directory_manifest = workspace_package_node(
             "package:other-esm",
             "npm:workspace:esm@0.0.0#packages/other/esm",
             "packages/other/esm",
         );
-        unnamed.properties["unnamed_manifest"] = json!(true);
-        graph.nodes.extend([other, unnamed]);
+        directory_manifest.properties["directory_manifest"] = json!(true);
+        graph.nodes.extend([other, directory_manifest]);
         let config = config(rule_targeting(selector("packages/other/src/**")));
         let result = evaluate_policy("snapshot", &graph, &config)?;
         assert!(result.unevaluated_references.is_empty());
