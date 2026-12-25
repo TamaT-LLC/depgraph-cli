@@ -3108,9 +3108,9 @@ export class ModuleResolver {
     packageName: string,
     owner: PackageRecord,
     lookupDirectory: string,
-    selectedInstances: readonly LockInstance[] | null = null,
-    typeOnly = false,
-    moduleKind: ModuleResolutionKind = "import",
+    selectedInstances: readonly LockInstance[] | null,
+    typeOnly: boolean,
+    moduleKind: ModuleResolutionKind,
     environments: readonly string[],
   ): Promise<Resolution> {
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);

@@ -2714,18 +2714,20 @@ fn add_static_source_imports(
             let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
                 .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
                 .flatten();
-            let is_local_name = alias.is_some()
-                || (adapter == AnalysisAdapter::Web
-                    && context.web.name_index.contains_key(&(
-                        context
-                            .web
-                            .scopes
-                            .get(&owner_id)
-                            .unwrap_or(&owner.unit_root)
-                            .clone(),
-                        web_import_package_name(&specifier).to_owned(),
-                    )));
-            let project_file = (adapter == AnalysisAdapter::Web && !is_certain)
+            let same_name_units = (adapter == AnalysisAdapter::Web
+                && !specifier.starts_with(['.', '/']))
+            .then(|| {
+                let scope = context
+                    .web
+                    .scopes
+                    .get(&owner_id)
+                    .unwrap_or(&owner.unit_root);
+                let package = web_import_package_name(&specifier).to_owned();
+                context.web.name_index.get(&(scope.clone(), package))
+            })
+            .flatten();
+            let is_local_name = alias.is_some() || same_name_units.is_some();
+            let project_file = (adapter == AnalysisAdapter::Web)
                 .then(|| project_root_file(path, &specifier, files))
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
@@ -2747,17 +2749,7 @@ fn add_static_source_imports(
                 (None, AnalysisDependencyResolution::External)
             } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {
                 let package = web_import_package_name(&specifier);
-                let scope = context
-                    .web
-                    .scopes
-                    .get(&owner_id)
-                    .unwrap_or(&owner.unit_root);
-                match context
-                    .web
-                    .name_index
-                    .get(&(scope.clone(), package.to_owned()))
-                    .map(Vec::as_slice)
-                {
+                match same_name_units.map(Vec::as_slice) {
                     Some([id]) => (Some(id.clone()), AnalysisDependencyResolution::Resolved),
                     Some(_) => (None, AnalysisDependencyResolution::Unknown),
                     None => {
