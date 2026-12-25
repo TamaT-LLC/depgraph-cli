@@ -207,6 +207,18 @@ test("a Yarn range that another package declares does not settle a peer", async 
   assert.equal(selection.reason, "workspace_and_external_package_candidates");
 });
 
+test("a long key in yarn.lock starts its own entry", async (context) => {
+  const others = Array.from({ length: 60 }, (_, index) => `@fx/lib@npm:~1.0.${index}`).join(", ");
+  const entry = (ranges: string) => yarnLock("placeholder", "")[1].replace('"placeholder":', `? "${ranges}"\n:`).replace(/^__metadata:[\s\S]*?\n\n/u, "\n");
+  const [name, header] = yarnLock("@fx/other@workspace:packages/other");
+  assert.deepEqual(await selectLib(context, { lock: [name, header + entry(`@fx/lib@npm:^1.0.0, ${others}, @fx/lib@workspace:packages/lib`)] }), LINKED);
+  // The entry before it installs another version for the range.
+  const external = YARN_EXTERNAL.replaceAll("^1.5.0", "^1.0.0");
+  const selection = await selectLib(context, { lock: [name, `__metadata:\n  version: 10\n${external}${entry(`${others}, @fx/lib@workspace:packages/lib`)}`] });
+  assert.equal(selection.externalInstances.length, 1);
+  assert.notEqual(selection.precision, "exact");
+});
+
 test("Yarn installs the development range of a package that is also a peer", async (context) => {
   const app = { peerDependencies: { "@fx/lib": "*" }, devDependencies: { "@fx/lib": "^1.0.0" } };
   assert.deepEqual(await selectLib(context, { lock: yarnLock(YARN_RANGES), app }), LINKED);
@@ -256,8 +268,8 @@ test("a stale link does not select a package that the declared range rejects", a
 });
 
 test("a link does not select a package whose version changed after the lockfile was written", async (context) => {
-  // Semver cannot compare the last two with the range.
-  for (const [range, version] of [["^1.0.0", "2.0.0"], ["^1", "2.0.0"], ["^1.0.0", "2.0.0-beta.1"], ["1.0.0 - 1.9.0", "2.0.0"]] as const) {
+  // The worker cannot tell the last ones from versions that fit.
+  for (const [range, version] of [["^1.0.0", "2.0.0"], ["^1", "2.0.0"], ["^1.0.0", "2.0.0-beta.1"], ["1.0.0 - 1.9.0", "2.0.0"], [">1", "1.5.0"], ["^1", "1.1.0-beta.1"], ["1.x", "1.1.0-beta.1"]] as const) {
     const app = { dependencies: { "@fx/lib": range } };
     for (const lock of [npmLock({}, {}, app), bunLock("", app)]) {
       const selection = await selectLib(context, { lock, app, lib: { version } });

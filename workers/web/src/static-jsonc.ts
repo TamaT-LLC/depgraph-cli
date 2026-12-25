@@ -15,10 +15,6 @@ const TRIVIA: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.NewLineTrivia,
   ...COMMENTS,
 ]);
-const CLOSING_BRACKETS: ReadonlySet<SyntaxKind> = new Set([
-  SyntaxKind.CloseBraceToken,
-  SyntaxKind.CloseBracketToken,
-]);
 
 /** Every token with its trivia, or `null` when a string or a comment does not end. */
 function scanJsonc(input: string): JsoncToken[] | null {
@@ -31,19 +27,14 @@ function scanJsonc(input: string): JsoncToken[] | null {
   return tokens;
 }
 
-/** The comments, and the commas with nothing but trivia before a closing bracket. */
-function tokensBeyondJson(tokens: readonly JsoncToken[]): Set<JsoncToken> {
-  const significant = tokens.filter(({ kind }) => !TRIVIA.has(kind));
-  const trailingCommas = significant.filter(({ kind }, index) => (
-    kind === SyntaxKind.CommaToken && CLOSING_BRACKETS.has(significant[index + 1]?.kind ?? SyntaxKind.Unknown)
-  ));
-  return new Set([...tokens.filter(({ kind }) => COMMENTS.has(kind)), ...trailingCommas]);
+export function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function parseJsonObject(source: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(source);
-    return parsed instanceof Object && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    return isJsonObject(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -70,6 +61,6 @@ function parseCommentedJsonc(input: string): Record<string, unknown> | null {
   if (tokens === null) return null;
   // TypeScript reads a config without any token as an empty object.
   if (tokens.every(({ kind }) => TRIVIA.has(kind))) return {};
-  const removed = tokensBeyondJson(tokens);
-  return parseJsonObject(tokens.map((token) => removed.has(token) ? " " : input.slice(token.start, token.end)).join(""));
+  const uncommented = tokens.map(({ kind, start, end }) => COMMENTS.has(kind) ? " " : input.slice(start, end));
+  return parseJsonObject(withoutTrailingCommas(uncommented.join("")));
 }

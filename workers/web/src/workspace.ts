@@ -2,7 +2,7 @@ import path from "node:path";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
-import { parseStaticJsonc } from "./static-jsonc";
+import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 
 export interface PackageRecord {
@@ -310,19 +310,18 @@ export function selectPackageInstallCandidates(
   const locked = scoped === undefined
     ? workspace.lockInstances.get(name) ?? []
     : scoped.lockInstances.get(name) ?? [];
-  const importer = importerPath(owner);
-  const request = { owner, name, installRange: owner.dependencies.get(name)?.installRange ?? declared ?? "" };
-  if (declared !== null) {
-    const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importer, name));
-    const imported = importerSelection(locked, request, lockedImport, scoped?.overrides);
-    if (imported !== null) return imported;
-  }
   const localMatches = declared === null
     ? local
     : local.filter((record) => semverSatisfies(record.version, declared) !== false);
-  const linkedPackage = declared === null ? undefined : linkedWorkspacePackage(scoped, request, localMatches);
-  if (linkedPackage !== undefined) {
-    return { workspacePackages: [linkedPackage], externalInstances: [], declaredLocal: false, precision: "exact", reason: null };
+  if (declared !== null) {
+    const request = { owner, name, installRange: owner.dependencies.get(name)?.installRange ?? declared };
+    const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importerPath(owner), name));
+    const imported = importerSelection(locked, request, lockedImport, scoped?.overrides);
+    if (imported !== null) return imported;
+    const linkedPackage = linkedWorkspacePackage(scoped, request, localMatches);
+    if (linkedPackage !== undefined) {
+      return { workspacePackages: [linkedPackage], externalInstances: [], declaredLocal: false, precision: "exact", reason: null };
+    }
   }
   const lockedMatches = declared === null
     ? locked
@@ -408,9 +407,11 @@ function linkedWorkspacePackage(
   ));
 }
 
-/** Whether a version that may have changed after the lockfile was written still fits the range. */
+/** Whether the version is the locked one, or changed to one that certainly fits the range. */
 function stillSatisfies(version: string, installRange: string, lockedVersion: string | undefined): boolean {
-  return semverSatisfies(version, expandPartialCaretsAndTildes(installRange)) ?? version === lockedVersion;
+  if (version === lockedVersion) return true;
+  // Only some ranges admit a prerelease, which `semverSatisfies` does not tell apart for `1.x`.
+  return !version.includes("-") && rangeAccepts(expandPartialCaretsAndTildes(installRange), version);
 }
 
 function pnpmImporterKey(importer: string, name: string): string {
@@ -1024,10 +1025,6 @@ function linkedPackagesOf(installs: readonly NamedInstall[], importers: LockedIm
   }]));
 }
 
-function isJsonObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function objectEntries(value: unknown): [string, unknown][] {
   return isJsonObject(value) ? Object.entries(value) : [];
 }
@@ -1070,6 +1067,11 @@ function bunLinkedPackages(source: string): LinkedPackages {
     { key, name: bunInstallName(key), workspacePath: linkedDirectory(Array.isArray(entry) ? String(entry[0]) : "") }
   ));
   return linkedPackagesOf(installs, lockedImporters(objectEntries(lock?.workspaces)));
+}
+
+/** The key that starts an entry. Yarn writes one of more than 1,024 characters as `? key`, with the `:` on the next line. */
+function yarnEntryKey(line: string): string | undefined {
+  return line.match(/^\? (.+?)\s*$/u)?.[1] ?? line.match(/^(\S.*):\s*$/u)?.[1];
 }
 
 /** Yarn lists every range that it resolved to a workspace package in the header of one entry. */
@@ -1501,18 +1503,19 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
       for (const name of names) addLockInstance(result, name, version, `yarn:${name}@${version}#${nativeIdentity}`);
     };
     for (const line of source.split(/\r?\n/u)) {
-      if (/^\S.*:\s*$/u.test(line)) {
+      const entryKey = yarnEntryKey(line);
+      if (entryKey !== undefined) {
         flush();
-        descriptor = line.trim().slice(0, -1);
+        descriptor = entryKey;
         version = "";
         resolution = "";
         resolved = "";
         // Workspace/link descriptors describe local packages, not registry
         // install instances. The manifest-level selector handles them using
         // the owning package's declaration.
-        names = /@(?:workspace|link):/u.test(line)
+        names = /@(?:workspace|link):/u.test(entryKey)
           ? []
-          : [...line.matchAll(/(?:^|,\s*)"?((?:@[^/]+\/)?[^@",\s]+)@/gu)].map((match) => match[1]!).filter(Boolean);
+          : [...entryKey.matchAll(/(?:^|,\s*)"?((?:@[^/]+\/)?[^@",\s]+)@/gu)].map((match) => match[1]!).filter(Boolean);
       } else {
         version = yarnLockScalar(line, "version") ?? version;
         resolution = yarnLockScalar(line, "resolution") ?? resolution;
