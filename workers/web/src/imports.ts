@@ -1090,16 +1090,21 @@ function packageNameOf(specifier: string): string {
  * Whether a package on npm can have the name, including old names with
  * capitals. `@/x`, `~/x` and `$lib/x` have the shape of a path alias. A few old
  * packages break the rule, so what a manifest, a lockfile or an installation
- * shows wins. A bundler query such as `?raw` is not part of the name.
+ * shows wins.
  */
 function canNamePackage(name: string): boolean {
   return name !== "node_modules"
-    && /^(?:@[A-Za-z0-9._-]+\/(?!\.)[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)$/u.test(name.replace(/[?#].*$/u, ""));
+    && /^(?:@[A-Za-z0-9._-]+\/(?!\.)[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)$/u.test(name);
 }
 
 /** `virtual:x` and `https://host/x` belong to a loader or a host, which the scan does not judge. */
 function hasScheme(specifier: string): boolean {
   return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
+}
+
+/** Drops a bundler query such as `?raw`, or a fragment, which names no package. A loader or a host reads its own. */
+function withoutQuery(specifier: string): string {
+  return hasScheme(specifier) ? specifier : specifier.replace(/[?#].*$/u, "");
 }
 
 function subpathOf(specifier: string): string {
@@ -3339,7 +3344,7 @@ export class ModuleResolver {
     if (aliases?.files.length === 0) {
       const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
       const isLocated = leadsToFileOrBuiltin(fallback)
-        || (fallback.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
+        || (fallback.targets.length > 0 && await this.#isInstalled(owner, withoutQuery(specifier), bareLookupDirectory));
       if (isLocated) return fallback;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]) };
@@ -3376,11 +3381,12 @@ export class ModuleResolver {
         aliasMissed,
       );
     }
-    const packageName = packageNameOf(specifier);
+    const packageSpecifier = withoutQuery(specifier);
+    const packageName = packageNameOf(packageSpecifier);
     const selfReferenceEnabled = owner.name === packageName
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
-      const self = await this.#resolveWorkspacePackages(specifier, [owner], useTypesCondition, moduleKind);
+      const self = await this.#resolveWorkspacePackages(packageSpecifier, [owner], useTypesCondition, moduleKind);
       return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
@@ -3400,8 +3406,8 @@ export class ModuleResolver {
     if (
       isUnlisted
       && !canNamePackage(packageName)
-      && !hasScheme(specifier)
-      && !await this.#isInstalled(owner, specifier, bareLookupDirectory)
+      && !hasScheme(packageSpecifier)
+      && !await this.#isInstalled(owner, packageSpecifier, bareLookupDirectory)
     ) {
       return {
         status: "unresolved",
@@ -3424,7 +3430,7 @@ export class ModuleResolver {
     const resolutions: Resolution[] = [];
     if (selection.workspacePackages.length > 0) {
       resolutions.push(await this.#resolveWorkspacePackages(
-        specifier,
+        packageSpecifier,
         selection.workspacePackages,
         useTypesCondition,
         moduleKind,
@@ -3433,7 +3439,7 @@ export class ModuleResolver {
     }
     if (selection.externalInstances.length > 0) {
       resolutions.push(await this.#resolveExternalPackage(
-        specifier,
+        packageSpecifier,
         packageName,
         owner,
         bareLookupDirectory,

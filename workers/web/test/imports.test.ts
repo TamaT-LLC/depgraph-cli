@@ -1134,7 +1134,7 @@ test("only a specifier that can name an npm package, or that the repository list
     const { status, reason } = await resolver.resolve(rawDependency(specifier), path.join(root, "src", "main.ts"), workspace.packages[0]!);
     return [status, reason];
   };
-  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "node_modules/x", "@/x?raw"]) {
+  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "node_modules/x", "@/x?raw", "node_modules?raw"]) {
     assert.deepEqual([specifier, ...await resolved(specifier)], [specifier, "unresolved", "package_name_invalid"]);
   }
   // The scan read the alias, so the reason also names the missing target.
@@ -1142,9 +1142,12 @@ test("only a specifier that can name an npm package, or that the repository list
   for (const specifier of ["not-declared", "@scope/not-declared", "JSONStream", "virtual:generated", "not-declared?raw", "@scope/not-declared#hash"]) {
     assert.deepEqual(await resolved(specifier), ["external", "package_not_declared_or_locked,external_package_files_unavailable"], specifier);
   }
-  assert.deepEqual(await resolved("~declared"), ["external", "external_package_files_unavailable"]);
-  assert.deepEqual(await resolved("~locked"), ["external", "external_package_files_unavailable"]);
-  assert.deepEqual(await resolved("~installed"), ["external", "package_exports_conditions=main"]);
+  // A bundler query or a fragment does not change which package is meant.
+  for (const suffix of ["", "?raw", "#fragment"]) {
+    assert.deepEqual(await resolved(`~declared${suffix}`), ["external", "external_package_files_unavailable"], suffix);
+    assert.deepEqual(await resolved(`~locked${suffix}`), ["external", "external_package_files_unavailable"], suffix);
+    assert.deepEqual(await resolved(`~installed${suffix}`), ["external", "package_exports_conditions=main"], suffix);
+  }
 });
 
 test("mixed package export-map and condition keys fail closed", async (context) => {
