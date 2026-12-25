@@ -68,6 +68,13 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `extends` に `@tsconfig/node24/tsconfig.json` や `astro/tsconfigs/strict` などのパッケージを指定した設定も、安全のため読み込まないので、この診断の対象です。
 - `next.config.*` と `astro.config.*` にリテラルでない値がある場合も、`web.static_config_unresolved` と `web.executable_config_not_executed` を出します。この 2 種類のファイルは構文解析の対象にもなるため、設定ファイル自身の import が依存グラフに加わります。
 
+## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
+
+- workspace のパッケージを `^1.0.0` のような普通の範囲で参照しているとき、lockfile がその依存を workspace のディレクトリに結び付けていれば、そのパッケージだけを `resolved`、`exact` にします（#727）。これまでは、実在しない外部パッケージを候補に加えていました。`package.json` の依存の辺と import の辺の両方が変わります。
+- 根拠は、npm の `package-lock.json` と `npm-shrinkwrap.json` の `link: true`、Yarn 2 以降の `yarn.lock` で宣言と同じ範囲を持つ項目の `workspace:`、Bun の `bun.lock` の `workspace:` です。npm と Bun では、import 元のパッケージに最も近いインストール先を見ます。
+- lockfile がないとき、最も近いインストール先が外部のパッケージのとき、lockfile の結び付きが宣言した範囲と合わないときは、これまでどおり候補を残します。Yarn 1 の `yarn.lock` は workspace のパッケージを記録しないので、対象外です。
+- Bun の `workspace:` の項目を、外部パッケージとして扱わなくなりました。
+
 ## Deno の設定ファイルを特別扱いしない
 
 - depgraph は Deno に対応しません。`deno.json` と `deno.jsonc` を `package.json` や `tsconfig.json` と同じプロジェクトの設定ファイルとみなす扱いをやめました。

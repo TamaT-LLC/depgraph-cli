@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
+
+type Manifest = Record<string, unknown>;
+
+interface WorkspaceFixture {
+  /** The lockfile name and its content. */
+  lock?: readonly [string, string];
+  app?: Manifest;
+  lib?: Manifest;
+  /** Directory of the workspace root in the repository. */
+  directory?: string;
+}
+
+const LINKED = {
+  workspacePackages: ["packages/lib"],
+  externalInstances: [],
+  declaredLocal: false,
+  precision: "exact",
+  reason: null,
+};
+
+async function discoverFixture(context: TestContext, { lock, app, lib, directory = "." }: WorkspaceFixture) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-linked-workspace-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents = new Map([
+    ["package.json", JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] })],
+    ["packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "1.0.0", ...(app ?? { dependencies: { "@fx/lib": "^1.0.0" } }) })],
+    ["packages/lib/package.json", JSON.stringify({ name: "@fx/lib", version: "1.0.0", ...lib })],
+    ...(lock === undefined ? [] : [lock]),
+  ]);
+  const files = [...contents.keys()].map((relative) => path.join(root, directory, relative));
+  for (const [index, content] of [...contents.values()].entries()) {
+    await mkdir(path.dirname(files[index]!), { recursive: true });
+    await writeFile(files[index]!, content);
+  }
+  return discoverWorkspace(root, files);
+}
+
+async function selectLib(context: TestContext, fixture: WorkspaceFixture) {
+  const workspace = await discoverFixture(context, fixture);
+  const owner = workspace.packages.find((record) => record.name === "@fx/app")!;
+  const selection = selectPackageInstallCandidates(workspace, owner, "@fx/lib");
+  return {
+    ...selection,
+    workspacePackages: selection.workspacePackages.map((record) => record.relativePath),
+    externalInstances: selection.externalInstances.map((instance) => instance.locator),
+  };
+}
+
+function npmLock(installs: Manifest, rest: Manifest = {}): readonly [string, string] {
+  return ["package-lock.json", JSON.stringify({
+    name: "root",
+    lockfileVersion: 3,
+    packages: {
+      "": { name: "root", workspaces: ["packages/*"] },
+      "node_modules/@fx/app": { resolved: "packages/app", link: true },
+      "node_modules/@fx/lib": { resolved: "packages/lib", link: true },
+      "packages/app": { name: "@fx/app", version: "1.0.0", dependencies: { "@fx/lib": "^1.0.0" } },
+      "packages/lib": { name: "@fx/lib", version: "1.0.0" },
+      ...installs,
+    },
+    ...rest,
+  })];
+}
+
+function bunLock(entries: string): readonly [string, string] {
+  return ["bun.lock", `{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": { "name": "root", },
+    "packages/app": { "name": "@fx/app", "version": "1.0.0", "dependencies": { "@fx/lib": "^1.0.0", }, },
+    "packages/lib": { "name": "@fx/lib", "version": "1.0.0", },
+  },
+  "packages": {
+    "@fx/app": ["@fx/app@workspace:packages/app"],
+
+    "@fx/lib": ["@fx/lib@workspace:packages/lib"],
+${entries}  }
+}
+`];
+}
+
+function yarnLock(ranges: string, entries = ""): readonly [string, string] {
+  return ["yarn.lock", `__metadata:
+  version: 10
+  cacheKey: 10c0
+
+"${ranges}":
+  version: 0.0.0-use.local
+  resolution: "@fx/lib@workspace:packages/lib"
+  languageName: unknown
+  linkType: soft
+${entries}`];
+}
+
+const YARN_RANGES = "@fx/lib@npm:*, @fx/lib@npm:^1.0.0, @fx/lib@workspace:packages/lib";
+const YARN_EXTERNAL = `
+"@fx/lib@npm:^1.5.0":
+  version: 1.5.0
+  resolution: "@fx/lib@npm:1.5.0"
+  languageName: node
+  linkType: hard
+`;
+
+test("a lockfile that links a range to a workspace package leaves one exact target", async (context) => {
+  const locks = [
+    npmLock({}),
+    // lockfileVersion 2 repeats the link in `dependencies`.
+    npmLock({}, { lockfileVersion: 2, dependencies: { "@fx/lib": { version: "file:packages/lib" } } }),
+    bunLock(""),
+    yarnLock(YARN_RANGES),
+  ];
+  for (const lock of locks) {
+    assert.deepEqual(await selectLib(context, { lock }), LINKED, lock[1]);
+    const nested = await selectLib(context, { lock, directory: "apps/frontend" });
+    assert.deepEqual(nested, { ...LINKED, workspacePackages: ["apps/frontend/packages/lib"] }, lock[1]);
+  }
+});
+
+test("a link settles a workspace version that semver cannot compare", async (context) => {
+  const fixture = { app: { dependencies: { "@fx/lib": "^1.0.0-beta.1" } }, lib: { version: "1.0.0-beta.2" } };
+  assert.deepEqual(await selectLib(context, { ...fixture, lock: npmLock({}) }), LINKED);
+  assert.deepEqual(await selectLib(context, { ...fixture, lock: bunLock("") }), LINKED);
+});
+
+test("an external install for another package does not blur the link", async (context) => {
+  const locks = [
+    npmLock({ "packages/other/node_modules/@fx/lib": { version: "1.5.0" } }),
+    bunLock('    "other/@fx/lib": ["@fx/lib@1.5.0", "", {}, "sha512-fixture"],\n'),
+    yarnLock(YARN_RANGES, YARN_EXTERNAL),
+  ];
+  for (const lock of locks) assert.deepEqual(await selectLib(context, { lock }), LINKED, lock[1]);
+});
+
+test("a nearer external install, or a range the link does not cover, keeps both candidates", async (context) => {
+  const cases = [
+    [npmLock({ "packages/app/node_modules/@fx/lib": { version: "1.5.0" } }), "npm:@fx/lib@1.5.0#packages/app/node_modules/@fx/lib"],
+    [bunLock('    "@fx/app/@fx/lib": ["@fx/lib@1.5.0", "", {}, "sha512-fixture"],\n'), "bun:@fx/lib@1.5.0"],
+    [yarnLock("@fx/lib@npm:^1.0.1, @fx/lib@workspace:packages/lib"), "yarn:@fx/lib@^1.0.0"],
+  ] as const;
+  for (const [lock, external] of cases) {
+    const selection = await selectLib(context, { lock });
+    assert.deepEqual(selection.workspacePackages, ["packages/lib"], lock[1]);
+    assert.deepEqual(selection.externalInstances, [external], lock[1]);
+    assert.equal(selection.reason, "workspace_and_external_package_candidates", lock[1]);
+  }
+});
+
+test("a nearer alias of another package hides the link", async (context) => {
+  const locks = [
+    npmLock({ "packages/app/node_modules/@fx/lib": { name: "@other/lib", version: "1.2.0" } }),
+    bunLock('    "@fx/app/@fx/lib": ["@other/lib@1.2.0", "", {}, "sha512-fixture"],\n'),
+  ];
+  for (const lock of locks) {
+    const selection = await selectLib(context, { lock, app: { dependencies: { "@fx/lib": "npm:@other/lib@^1.0.0" } } });
+    assert.equal(selection.externalInstances.length, 1, lock[1]);
+    assert.notEqual(selection.precision, "exact", lock[1]);
+  }
+});
+
+test("a workspace range without a lockfile keeps both candidates", async (context) => {
+  const selection = await selectLib(context, {});
+  assert.deepEqual(selection.workspacePackages, ["packages/lib"]);
+  assert.deepEqual(selection.externalInstances, ["npm:@fx/lib@^1.0.0"]);
+  assert.equal(selection.precision, "overapprox");
+});
+
+test("a stale link does not select a package that the declared range rejects", async (context) => {
+  for (const lock of [npmLock({}), bunLock(""), yarnLock("@fx/lib@npm:^2.0.0, @fx/lib@workspace:packages/lib")]) {
+    const selection = await selectLib(context, { lock, app: { dependencies: { "@fx/lib": "^2.0.0" } } });
+    assert.deepEqual(selection.workspacePackages, [], lock[1]);
+    assert.equal(selection.externalInstances.length, 1, lock[1]);
+  }
+});
+
+test("a change of the link changes the lockfile facts that the selection read", async (context) => {
+  const projectionOf = async (lock: readonly [string, string]) => {
+    const workspace = await discoverFixture(context, { lock });
+    const owner = workspace.packages.find((record) => record.name === "@fx/app")!;
+    selectPackageInstallCandidates(workspace, owner, "@fx/lib");
+    return workspace.lockfileReads.projection(workspace.lockfileReads.reads());
+  };
+  const linked = await projectionOf(npmLock({}));
+  const unrelated = await projectionOf(npmLock({ "node_modules/ms": { version: "2.1.3" } }));
+  const nearer = await projectionOf(npmLock({ "packages/app/node_modules/@fx/lib": { version: "1.5.0" } }));
+  assert.equal(unrelated, linked);
+  assert.notEqual(nearer, linked);
+});
