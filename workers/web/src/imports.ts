@@ -23,6 +23,7 @@ import {
   hasPackageName,
   owningPackage,
   packageAt,
+  packageCountingFile,
   type LockInstance,
   type PackageRecord,
   type PackageInstallSelection,
@@ -84,11 +85,10 @@ export interface Resolution {
   /** Per-target conditions, in the same order as targets. */
   targetConditions?: Condition[];
   /**
-   * Also present when other candidates of the same reference were found. Without
-   * it, a `#` import that drops a resolution without targets counts its search as
-   * incomplete.
-   * Nothing is recorded for the reference itself: relative and computed
-   * references do not name a package.
+   * Also present when other candidates of the same reference were found. A
+   * resolution without targets that lacks it leaves the search of the `#` import
+   * or path alias that led to it incomplete. For the reference itself nothing is
+   * recorded then: relative and computed references do not name a package.
    */
   unlocated?: UnlocatedTargets;
 }
@@ -2662,13 +2662,21 @@ export class ModuleResolver {
   /**
    * Where a reference leads through a path alias without a file. A path in the
    * package of the importer is like a missing relative import, which names no
-   * package.
+   * package, and a path in `node_modules` belongs to a published one.
    */
   #unlocatedTargetsOfAlias(owner: PackageRecord, missedBases: readonly string[], typeOnly: boolean): UnlocatedTargets {
-    const candidates = missedBases.flatMap((base) => this.#lookupCandidates(base, typeOnly));
-    const byPackage = Map.groupBy(candidates, (file) => owningPackage(this.#workspace, file));
-    byPackage.delete(owner);
+    const candidates = missedBases
+      .filter((base) => isWithinRoot(this.#root, base) && !base.split(path.sep).includes("node_modules"))
+      .flatMap((base) => this.#lookupCandidates(base, typeOnly));
+    const byPackage = Map.groupBy(candidates, (file) => packageCountingFile(this.#workspace, file));
+    byPackage.delete(packageCountingFile(this.#workspace, path.join(owner.absolutePath, "package.json")));
     return mergeUnlocatedTargets([...byPackage].map(([record, files]) => this.#unlocatedTargetsOfLookup(record, files, true)));
+  }
+
+  async #isInstalled(owner: PackageRecord, specifier: string, lookupDirectory: string): Promise<boolean> {
+    const packageName = packageNameOf(specifier);
+    const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
+    return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
   }
 
   async #resolveWorkspacePackages(
@@ -3296,9 +3304,11 @@ export class ModuleResolver {
     // TypeScript falls back to ordinary resolution when a pattern finds no file.
     if (aliases?.files.length === 0) {
       const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
-      if (isLocated(fallback)) return fallback;
+      const isLocated = leadsToFileOrBuiltin(fallback)
+        || (fallback.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
+      if (isLocated) return fallback;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
-      return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? NO_UNLOCATED_TARGETS]) };
+      return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]) };
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
@@ -3403,6 +3413,7 @@ export class ModuleResolver {
         : selection.precision === "heuristic" || resolution.precision === "heuristic" ? "heuristic" : "exact";
       return {
         ...resolution,
+        unlocated,
         precision,
         reason: selection.reason === "package_instance_from_lockfile_importer"
           ? [selection.reason, resolution.reason].filter(Boolean).join(",")
@@ -3439,9 +3450,8 @@ export class ModuleResolver {
   }
 }
 
-/** The reference leads to a scanned file, a builtin module, or an installed package. */
-function isLocated({ targets, precision }: Resolution): boolean {
-  return targets.some((target) => target.kind === "file" || precision === "exact");
+function leadsToFileOrBuiltin({ targets }: Resolution): boolean {
+  return targets.some((target) => target.kind === "file" || (target.kind === "external_package" && target.version === "builtin"));
 }
 
 /** One entry per package, in a canonical order. */

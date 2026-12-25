@@ -25,6 +25,7 @@ use super::{
     node_path, policy_entity, policy_evidence_span, profile_matches_bounded,
     selector_matches_node_bounded, string_property,
 };
+use crate::analysis_plan::{REPOSITORY_ROOT, parent_directory};
 use crate::policy::{
     MAX_UNEVALUATED_POLICY_REFERENCES, PolicyRule, PolicyRuleKind, PolicySelector,
     PolicySelectorKind, PolicyUnevaluatedReference, unevaluated_reference_order_key,
@@ -113,7 +114,7 @@ impl<'a> WorkspaceLayout<'a> {
     /// The nearest directory of a package above a file or a package directory.
     fn package_directory_around(&self, path: &'a str) -> Option<&'a str> {
         let parents = std::iter::successors(Some(path), |path| {
-            (*path != ".").then(|| parent_directory(path))
+            (*path != REPOSITORY_ROOT).then(|| parent_directory(path))
         });
         parents
             .skip(1)
@@ -148,10 +149,6 @@ impl<'a> WorkspaceLayout<'a> {
             only_configured.then(|| self.package_directory_around(directory))?
         })
     }
-}
-
-fn parent_directory(path: &str) -> &str {
-    path.rsplit_once('/').map_or(".", |(parent, _)| parent)
 }
 
 fn package_directory(package: &NodeRecord) -> Option<&str> {

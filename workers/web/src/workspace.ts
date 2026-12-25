@@ -1488,3 +1488,13 @@ export function owningPackage(workspace: Workspace, absoluteFile: string): Packa
   const slash = absoluteFile.lastIndexOf(path.sep);
   return slash < 0 ? lookup.fallback : lookupPackageForDirectory(lookup, absoluteFile.slice(0, slash));
 }
+
+/** Like `owningPackage`, but a manifest that only configures a directory counts as part of the package around it. */
+export function packageCountingFile(workspace: Workspace, absoluteFile: string): PackageRecord {
+  const record = owningPackage(workspace, absoluteFile);
+  if (!onlyConfiguresDirectory(record)) return record;
+  const around = owningPackage(workspace, path.dirname(record.absolutePath));
+  return record.absolutePath.startsWith(`${around.absolutePath}${path.sep}`)
+    ? packageCountingFile(workspace, path.join(around.absolutePath, "package.json"))
+    : record;
+}
