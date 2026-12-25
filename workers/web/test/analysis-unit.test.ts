@@ -640,3 +640,31 @@ test("isolated TypeScript diagnostics identify their environment and omitted cou
   assert.match(truncated?.message ?? "", /omitted 14/u);
   assert.ok(!model.coverage.completeness.includes("semantic-complete"));
 });
+
+test("a Next API route that re-exports a handler of another batch keeps the results of its batch", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-next-api-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "next-api-batch", dependencies: { next: "16.5.3" } }),
+    "pages/api/own.ts": "export default function own() {}\n",
+    "pages/api/shared.ts": 'export { default } from "../../server/shared";\n',
+    "server/shared.ts": "export default function shared() {}\n",
+  };
+  for (const [relative, content] of Object.entries(contents)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-api-batch", adapter: "web",
+    unit_root: ".", source_paths: ["pages/api/own.ts", "pages/api/shared.ts"],
+    context_paths: ["pages/api/own.ts", "pages/api/shared.ts", "server/shared.ts"], auxiliary_paths: ["package.json"],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
+    context_fingerprint: "d".repeat(64),
+  }));
+  const names = new Map(model.nodes.map((node) => [node.id, node.display_name]));
+  assert.deepEqual(model.diagnostics.filter((diagnostic) => diagnostic.code.startsWith("web.next_")), []);
+  assert.deepEqual(
+    model.edges.filter((edge) => edge.kind === "renders").map((edge) => `${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(),
+    ["next:pages:api-route:/api/own -> own", "next:pages:api-route:/api/shared -> shared"],
+  );
+});

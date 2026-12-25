@@ -3520,9 +3520,11 @@ test("Next Pages Router API routes resolve their default export handler", async 
     "pages/api/hello.js": "export default function handler(req, res) { res.status(200).json({ ok: true }); }\n",
     "pages/api/named.js": "export function GET() {}\nexport default function named(req, res) { res.end(); }\n",
     "pages/api/renamed.js": "function renamed(req, res) { res.end(); }\nexport { renamed as default };\n",
+    "pages/api/service.js": "class Service { service() {} }\nconst service = () => new Service().service();\nexport default service;\n",
     "pages/api/typed.ts": "function typed() {}\nexport default (typed as Function) satisfies Function;\n",
     "pages/api/shared.js": "export { default } from \"../../server/shared\";\n",
     "server/shared.js": "\n\n\nexport default function shared(req, res) { res.end(); }\n",
+    "app/api/alias/route.js": "function handle() {}\nexport { handle as PUT };\n",
     "app/api/ok/route.js": "export async function GET() { return Response.json({ ok: true }); }\nexport default function ignored() {}\n",
   };
   for (const [file, source] of Object.entries(files)) {
@@ -3536,26 +3538,30 @@ test("Next Pages Router API routes resolve their default export handler", async 
     .filter((event) => event.edge?.phase === "semantic" && ["renders", "route_entry"].includes(event.edge.kind))
     .map((event) => event.edge);
   assert.deepEqual(edges.map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(), [
+    "renders next:app:route:/api/alias -> handle",
     "renders next:app:route:/api/ok -> GET",
     "renders next:pages:api-route:/api/hello -> handler",
     "renders next:pages:api-route:/api/named -> named",
     "renders next:pages:api-route:/api/renamed -> renamed",
+    "renders next:pages:api-route:/api/service -> service",
     "renders next:pages:api-route:/api/shared -> shared",
     "renders next:pages:api-route:/api/typed -> typed",
     "route_entry GET -> next:app:route:/api/ok",
+    "route_entry handle -> next:app:route:/api/alias",
     "route_entry handler -> next:pages:api-route:/api/hello",
     "route_entry named -> next:pages:api-route:/api/named",
     "route_entry renamed -> next:pages:api-route:/api/renamed",
+    "route_entry service -> next:pages:api-route:/api/service",
     "route_entry shared -> next:pages:api-route:/api/shared",
     "route_entry typed -> next:pages:api-route:/api/typed",
   ]);
   // The evidence of a re-exported handler stays inside the file that it names.
   const reexported = edges.filter((edge) => edge.evidence[0].path === "pages/api/shared.js");
-  assert.deepEqual(reexported.map((edge) => edge.evidence[0].span?.start_line ?? edge.evidence[0].start_line), [1, 1]);
+  assert.deepEqual(reexported.map((edge) => edge.evidence[0].start_line), [1, 1]);
   assert.ok(!events.some((event) => event.diagnostic?.code === "web.next_component_export_unresolved"));
   // A Pages Router handler branches on the method at run time, so no edge claims one.
   const methodRenders = edges.filter((edge) => edge.kind === "renders" && JSON.stringify(edge.condition).includes('"next.method"'));
-  assert.deepEqual(methodRenders.map((edge) => names.get(edge.target)), ["GET"]);
+  assert.deepEqual(methodRenders.map((edge) => names.get(edge.target)).sort(), ["GET", "handle"]);
 });
 
 test("Astro Markdown and MDX routes report unsupported dependency inventory without parsing their bodies", async (context) => {

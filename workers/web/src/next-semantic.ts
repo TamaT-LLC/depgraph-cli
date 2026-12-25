@@ -167,6 +167,14 @@ function routeEntryKind(entry: RouteEntry, kind: RouteContext["routerKind"]): st
   return `next-${kind}-${entry.entryKind}`;
 }
 
+/**
+ * The exports that Next calls. Only App Router handlers export one function per
+ * HTTP method. A Pages Router API route handles every method in its default export.
+ */
+export function nextEntryExportNames(entry: RouteEntry): readonly string[] {
+  return entry.entryKind === "route" ? NEXT_HTTP_METHODS : ["default"];
+}
+
 function isComponentEntry(entry: RouteEntry): boolean {
   return [
     "page", "layout", "template", "loading", "error", "global-error",
@@ -439,7 +447,8 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const definitions = new Map(input.definitions.definitions.map((definition) => [definition.key, definition]));
   const definitionsByPath = new Map<string, TypeScriptRawDefinitionDelta["definitions"]>();
   for (const definition of input.definitions.definitions) {
-    if (definition.graphKind !== "symbol") continue;
+    // A module exports only what it declares itself, not class members or local functions.
+    if (definition.graphKind !== "symbol" || definition.owner.kind !== "file") continue;
     const local = definitionsByPath.get(definition.relativePath) ?? [];
     local.push(definition);
     definitionsByPath.set(definition.relativePath, local);
@@ -555,12 +564,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const kind = routerKind(entry);
     const entryMetadata = metadataFor(entry.relativeFile);
     const route = addNode(frameworkRoute(entry, owner, kind));
-    // Only App Router handlers export one function per HTTP method. A Pages
-    // Router API route handles every method in its default export.
     const exportsHttpMethods = entry.entryKind === "route";
-    const exportNames = exportsHttpMethods ? NEXT_HTTP_METHODS : ["default"] as const;
     const components: GraphNode[] = [];
-    for (const exportName of exportNames) {
+    for (const exportName of nextEntryExportNames(entry)) {
       const keys = exportedDefinitionKeys(entry.relativeFile, exportName);
       for (const key of keys) {
         const component = componentFor(key, componentEntryKind(entry, kind, exportName), kind);
