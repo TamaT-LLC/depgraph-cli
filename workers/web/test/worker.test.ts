@@ -2105,7 +2105,7 @@ test("references to a workspace package without a located file name the package 
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.tgz" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.tgz", neighbor: "link:../../../neighbor", relative: "workspace:../linked" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
@@ -2160,6 +2160,8 @@ test("references to a workspace package without a located file name the package 
       'import "aliased";',
       'import "unbuilt";',
       'import "packed";',
+      'import "neighbor";',
+      'import "relative";',
       'import "transitive";',
       'import "@demo/undeclared";',
       'import "@demo/ranged/button";',
@@ -2181,7 +2183,7 @@ test("references to a workspace package without a located file name the package 
       'import "@demo/unbuilt-outside";',
       'import "@demo/lib/nested";',
       'import "@demo/lib/nested-source";',
-      'import "@demo/root";',
+      'import "@demo/dotted.root";',
       'import type { Typed } from "@demo/lib/typed";',
       'import "alias-only";',
       'import "alias-published";',
@@ -2235,7 +2237,7 @@ test("references to a workspace package without a located file name the package 
     "packages/unbuilt-outside/package.json": JSON.stringify({ name: "@demo/unbuilt-outside", version: "1.0.0", main: "../../output/gone.js" }),
     "output/built.js": "export const value = 1;\n",
     "packages/linked/package.json": JSON.stringify({ scripts: { build: "tsc" }, main: "./dist/index.js" }),
-    "packages/root/package.json": JSON.stringify({ name: "@demo/root", version: "1.0.0", main: "." }),
+    "packages/dotted.root/package.json": JSON.stringify({ name: "@demo/dotted.root", version: "1.0.0", main: "." }),
     "packages/source/package.json": JSON.stringify({ name: "@demo/source", version: "1.0.0", exports: "./index.ts" }),
     "packages/source/index.ts": "export const value = 1;\n",
   };
@@ -2262,6 +2264,7 @@ test("references to a workspace package without a located file name the package 
     missing_paths: missingPaths.flatMap(lookedFor).sort(),
   });
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
+  const linked = target("linked", "packages/linked/dist/index.js", "packages/linked/index.*", "packages/linked/index/index.*");
   // Each of these searches meets a limit, a `#` target that it does not follow,
   // a path alias without a file, or a local dependency on an unknown package.
   const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "alias-only", "aliased", "unbuilt", "transitive", "sealed/hidden", "#a0", "#a39", "#c0", "#deep"]);
@@ -2312,7 +2315,8 @@ test("references to a workspace package without a located file name the package 
     // A manifest without a name matches by its directory name, which no import
     // means. A dependency that declares the path does select it.
     config: undefined,
-    linked: [target("linked", "packages/linked/dist/index.js", "packages/linked/index.*", "packages/linked/index/index.*")],
+    linked: [linked],
+    relative: [linked],
     // The dependency has another name than the package at its path.
     "renamed/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
     // The worker does not look up the package behind an alias.
@@ -2320,6 +2324,8 @@ test("references to a workspace package without a located file name the package 
     // No package is at the path yet.
     unbuilt: [],
     packed: undefined,
+    // The path is outside the repository.
+    neighbor: undefined,
     // Only the lockfile knows a package of that name.
     transitive: [],
     "#card": [target("app", "packages/app/dist/card.json")],
@@ -2373,7 +2379,7 @@ test("references to a workspace package without a located file name the package 
       "packages/unbuilt-outside/index/index.*",
     )],
     // The entry `.` names the directory of the package, not the files beside it.
-    "@demo/root": [target("@demo/root", "packages/root/index.*", "packages/root/index/index.*")],
+    "@demo/dotted.root": [target("@demo/dotted.root", "packages/dotted.root/index.*", "packages/dotted.root/index/index.*")],
     "./missing": undefined,
     published: undefined,
   };

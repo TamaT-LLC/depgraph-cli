@@ -194,28 +194,26 @@ function semverSatisfiesAlternative(version: Semver, range: string): boolean | n
   return null;
 }
 
+/** The directory or archive that a dependency declares by its path instead of a package name. */
+export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
+  const reference = declared.match(/^(?:(?:file|link|portal):|workspace:(?=\.))(.+)$/u)?.[1];
+  if (reference === undefined) return undefined;
+  try {
+    return path.resolve(owner.absolutePath, decodeURIComponent(reference));
+  } catch {
+    return path.resolve(owner.absolutePath, reference);
+  }
+}
+
 function explicitLocalPackages(
   owner: PackageRecord,
   declared: string,
   namedLocal: PackageRecord[],
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
-  if (declared.startsWith("workspace:")) return namedLocal;
-  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
-  if (reference === undefined) return null;
-  let decoded = reference;
-  try {
-    decoded = decodeURIComponent(reference);
-  } catch {
-    return [];
-  }
-  const target = path.resolve(owner.absolutePath, decoded);
-  return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
-}
-
-/** A packed file of a published package, as opposed to a package of the workspace. */
-export function isPackageArchive(declared: string): boolean {
-  return /\.t(?:ar\.)?gz$/u.test(declared);
+  const target = declaredLocalPath(owner, declared);
+  if (target !== undefined) return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  return declared.startsWith("workspace:") ? namedLocal : null;
 }
 
 export function selectPackageInstallCandidates(
@@ -234,7 +232,7 @@ export function selectPackageInstallCandidates(
       return {
         workspacePackages: explicit,
         externalInstances: [],
-        matchedByPath: !declared.startsWith("workspace:"),
+        matchedByPath: declaredLocalPath(owner, declared) !== undefined,
         precision: explicit.length === 1 ? "exact" : explicit.length > 1 ? "overapprox" : "heuristic",
         reason: explicit.length === 1 ? null : explicit.length > 1 ? "multiple_explicit_workspace_package_instances" : "explicit_local_package_target_not_found",
       };

@@ -19,8 +19,8 @@ import {
 } from "./types";
 import {
   selectPackageInstallCandidates,
+  declaredLocalPath,
   hasPackageName,
-  isPackageArchive,
   owningPackage,
   type LockInstance,
   type PackageRecord,
@@ -2574,6 +2574,16 @@ export class ModuleResolver {
     };
   }
 
+  /**
+   * A local dependency can declare a package of the repository that the scan does
+   * not know, for example `link:../lib/dist` before a build. An archive holds a
+   * published package.
+   */
+  #canLeadIntoRepository(owner: PackageRecord, declared: string): boolean {
+    const target = declaredLocalPath(owner, declared) ?? owner.absolutePath;
+    return isWithinRoot(this.#root, target) && !/\.t(?:ar\.)?gz$/u.test(target);
+  }
+
   /** Where the targets of a resolution lead when all of them are dropped. */
   #unlocatedTargetsOfDropped({ targets, unlocated }: Resolution): UnlocatedTargets[] {
     if (targets.length === 0) return [unlocated ?? UNKNOWN_TARGETS];
@@ -2609,7 +2619,7 @@ export class ModuleResolver {
     if (files.length > 0) return { files, candidates: files };
     const candidates = this.#lookupBases(base).flatMap((item) => this.#lookupCandidates(item, typeOnly));
     // An entry that names the directory of the package does not mean the files beside it.
-    return { files, candidates: base === record.absolutePath ? candidates.filter((file) => isWithinRoot(base, file)) : candidates };
+    return { files, candidates: base === record.absolutePath ? candidates.filter((file) => file !== base && isWithinRoot(base, file)) : candidates };
   }
 
   /** Where a reference leads when its lookups in the package get no edge. */
@@ -3305,9 +3315,7 @@ export class ModuleResolver {
         precision: "heuristic",
         targets: [],
         reason: unresolvedReason(selection.reason),
-        // The dependency declares a package of the repository that the scan does not know,
-        // for example `link:../lib/dist` before a build.
-        unlocated: isPackageArchive(declared ?? "") ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+        unlocated: this.#canLeadIntoRepository(owner, declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
       };
     }
     const resolutions: Resolution[] = [];
@@ -3331,13 +3339,14 @@ export class ModuleResolver {
         moduleKind,
       ));
     }
+    // A published package leads nowhere in the workspace.
+    const unlocated = mergeUnlocatedTargets(resolutions.flatMap((resolution) => resolution.unlocated ?? []));
     if (resolutions.length === 1) {
       const resolution = resolutions[0]!;
       if (resolution.targets.length === 0) {
         return {
-          // A published package that cannot be resolved leads nowhere in the workspace.
-          unlocated: NO_UNLOCATED_TARGETS,
           ...resolution,
+          unlocated,
           reason: unresolvedReason(resolution.reason, selection.reason),
         };
       }
@@ -3359,7 +3368,6 @@ export class ModuleResolver {
     }
 
     const targets = resolutions.flatMap((resolution) => resolution.targets);
-    const unlocated = mergeUnlocatedTargets(resolutions.flatMap((resolution) => resolution.unlocated ?? []));
     const reasons = [...new Set([
       selection.reason,
       ...resolutions.map((resolution) => resolution.reason),

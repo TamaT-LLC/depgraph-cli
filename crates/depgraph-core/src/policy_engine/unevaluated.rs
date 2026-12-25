@@ -9,6 +9,7 @@
 //! files, or another file of a package that a missing file could belong to.
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
 };
@@ -21,8 +22,8 @@ use serde_json::{Value, json};
 use super::{
     AdmittedEdge, PolicyEvaluationWork, SnapshotPolicyIndex, active_edge_bounded, evidence_kind,
     is_policy_evaluation_cancelled, is_policy_evaluation_resource_exhausted, node_package,
-    policy_entity, policy_evidence_span, profile_matches_bounded, selector_matches_node_bounded,
-    string_property,
+    node_path, policy_entity, policy_evidence_span, profile_matches_bounded,
+    selector_matches_node_bounded, string_property,
 };
 use crate::policy::{
     MAX_UNEVALUATED_POLICY_REFERENCES, PolicyRule, PolicyRuleKind, PolicySelector,
@@ -61,11 +62,12 @@ struct UnlocatedPackage<'a> {
     missing_paths: Vec<&'a str>,
 }
 
-/// Which package owns a path, by the directories of the current snapshot. The
-/// worker cannot record the owner: a batch replayed from a checkpoint would keep
-/// the ID of a package that has a new version since.
+/// The files of the current snapshot, and which package owns a path, by the
+/// package directories. The worker cannot record the owner: a batch replayed from
+/// a checkpoint would keep the ID of a package that has a new version since.
 struct WorkspaceLayout<'a> {
     packages: BTreeMap<&'a str, &'a NodeRecord>,
+    files: BTreeMap<&'a str, &'a NodeRecord>,
 }
 
 impl<'a> WorkspaceLayout<'a> {
@@ -74,18 +76,19 @@ impl<'a> WorkspaceLayout<'a> {
         work: &mut PolicyEvaluationWork,
         is_cancelled: &mut impl FnMut() -> bool,
     ) -> Result<Self> {
-        let mut packages = BTreeMap::new();
-        for &node in index
-            .nodes_by_kind
-            .get("package_instance")
-            .into_iter()
-            .flatten()
-        {
-            work.step(is_cancelled)?;
-            let path = string_property(&node.properties, &["workspace_path"]);
-            packages.extend(path.map(|path| (path, node)));
-        }
-        Ok(Self { packages })
+        let mut nodes_by_path = |kind, path_of: fn(&'a NodeRecord) -> Option<&'a str>| {
+            let nodes = index.nodes_by_kind.get(kind).into_iter().flatten();
+            let entries = nodes.map(|&node| {
+                work.step(is_cancelled)?;
+                Ok(path_of(node).map(|path| (path, node)))
+            });
+            let entries = entries.filter_map(Result::transpose);
+            entries.collect::<Result<BTreeMap<_, _>>>()
+        };
+        Ok(Self {
+            packages: nodes_by_path("package_instance", workspace_path)?,
+            files: nodes_by_path("file", node_path)?,
+        })
     }
 
     /// The package of the nearest directory above a file or a package directory.
@@ -111,12 +114,18 @@ impl<'a> WorkspaceLayout<'a> {
     /// around it.
     fn package_ids_of_files_in(&self, package: &'a NodeRecord) -> Vec<&'a str> {
         let packages = std::iter::successors(Some(package), |package| {
-            let configures_directory = package.properties.get(DIRECTORY_MANIFEST_PROPERTY);
-            configures_directory.filter(|configures| **configures == Value::Bool(true))?;
-            self.package_around(string_property(&package.properties, &["workspace_path"])?)
+            let property = package.properties.get(DIRECTORY_MANIFEST_PROPERTY);
+            if property.and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            self.package_around(workspace_path(package)?)
         });
         packages.map(|package| package.id.as_str()).collect()
     }
+}
+
+fn workspace_path(package: &NodeRecord) -> Option<&str> {
+    string_property(&package.properties, &["workspace_path"])
 }
 
 /// A package that references lead to.
@@ -571,7 +580,10 @@ impl<'a> RuleTarget<'a> {
             let matches = match self.matched_paths.get(path) {
                 Some(&matches) => matches,
                 None => {
-                    let file = file_at(path, self.layout.owner_of(path));
+                    let file = match self.layout.files.get(path) {
+                        Some(file) => Cow::Borrowed(*file),
+                        None => Cow::Owned(file_at(path, self.layout.owner_of(path))),
+                    };
                     let matches =
                         selector_matches_node_bounded(&file, self.selector, work, is_cancelled)?;
                     self.matched_paths.insert(path, matches);

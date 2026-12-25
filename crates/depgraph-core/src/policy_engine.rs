@@ -7799,6 +7799,23 @@ mod tests {
         package
     }
 
+    fn other_package_node() -> NodeRecord {
+        workspace_package_node(
+            "package:other",
+            "npm:workspace:@demo/other@1.0.0#packages/other",
+            "packages/other",
+        )
+    }
+
+    fn set_missing_paths(graph: &mut GraphSnapshot, paths: Value) {
+        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] = paths;
+    }
+
+    fn copies_of_rule(rule: &PolicyRule, count: usize) -> Vec<PolicyRule> {
+        let ids = (0..count).map(|index| format!("rule-{index:02}"));
+        ids.map(|id| PolicyRule { id, ..rule.clone() }).collect()
+    }
+
     /// `src/ui/a.ts` names the workspace package `lib`, whose declared output
     /// was never built.
     fn unlocated_package_fixture() -> GraphSnapshot {
@@ -8127,8 +8144,10 @@ mod tests {
             );
             graph.nodes.push(package);
         }
-        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
-            json!(["output/gone.js", "packages/lib/nested/dist/index.js",]);
+        set_missing_paths(
+            &mut graph,
+            json!(["output/gone.js", "packages/lib/nested/dist/index.js",]),
+        );
         let scoped = |path: &str, package: &str| PolicySelector {
             scope: PolicySelectorScope {
                 paths: Vec::new(),
@@ -8162,11 +8181,7 @@ mod tests {
     #[test]
     fn a_missing_path_in_another_package_is_checked_with_its_owner() -> Result<()> {
         let mut graph = unlocated_package_fixture();
-        let other = workspace_package_node(
-            "package:other",
-            "npm:workspace:@demo/other@1.0.0#packages/other",
-            "packages/other",
-        );
+        let other = other_package_node();
         let mut directory_manifest = workspace_package_node(
             "package:other-esm",
             "npm:workspace:esm@0.0.0#packages/other/esm",
@@ -8182,8 +8197,7 @@ mod tests {
             "packages/other/dist/index.js",
             "packages/other/esm/index.js",
         ] {
-            graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
-                json!([path]);
+            set_missing_paths(&mut graph, json!([path]));
             let result = evaluate_policy("snapshot", &graph, &config)?;
             assert_eq!(result.unevaluated_references.len(), 1, "{path}");
             let reference = &result.unevaluated_references[0];
@@ -8196,11 +8210,7 @@ mod tests {
     #[test]
     fn a_file_found_for_a_failed_branch_is_checked_with_its_owner() -> Result<()> {
         let mut graph = unlocated_package_fixture();
-        let other = workspace_package_node(
-            "package:other",
-            "npm:workspace:@demo/other@1.0.0#packages/other",
-            "packages/other",
-        );
+        let other = other_package_node();
         graph.nodes.push(other);
         graph.evidence[1].properties["unlocated_targets"]["files"] =
             json!(["packages/other/src/index.ts"]);
@@ -8220,6 +8230,15 @@ mod tests {
             assert_eq!(packages, listed, "{target}");
             assert!(!result.unevaluated_references_incomplete, "{target}");
         }
+        // The graph has a node for the file, so a rule can name it by its ID.
+        let rule = rule_targeting(PolicySelector {
+            field: PolicySelectorField::Id,
+            match_kind: PolicyMatchKind::Exact,
+            cardinality: PolicySelectorCardinality::One,
+            ..selector("other")
+        });
+        let result = evaluate_policy("snapshot", &graph, &config(rule))?;
+        assert_eq!(result.unevaluated_references.len(), 1);
         Ok(())
     }
 
@@ -8363,16 +8382,10 @@ mod tests {
         const LISTED: usize = MAX_UNEVALUATED_REFERENCES_TEXT_BYTES / PATH_BYTES - 1;
         let mut graph = unlocated_package_fixture();
         let path = format!("packages/lib/{}.js", "p".repeat(PATH_BYTES));
-        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
-            json!([path]);
+        set_missing_paths(&mut graph, json!([path]));
         let mut config = unevaluated_reference_config();
         let rule = config.rules[0].clone();
-        config.rules = (0..LISTED + 2)
-            .map(|index| PolicyRule {
-                id: format!("rule-{index:02}"),
-                ..rule.clone()
-            })
-            .collect();
+        config.rules = copies_of_rule(&rule, LISTED + 2);
         let result = evaluate_policy("snapshot", &graph, &config)?;
         let listed: Vec<_> = result
             .unevaluated_references
@@ -8418,17 +8431,11 @@ mod tests {
         let paths: Vec<_> = (0..PATHS)
             .map(|index| format!("packages/lib/dist/{index}.js"))
             .collect();
-        graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
-            json!(paths);
+        set_missing_paths(&mut graph, json!(paths));
         add_copies_of_the_reference(&mut graph, REFERENCES);
         let rule = rule_targeting(selector("packages/none/**"));
         let config = PolicyConfig {
-            rules: (0..RULES)
-                .map(|index| PolicyRule {
-                    id: format!("rule-{index:02}"),
-                    ..rule.clone()
-                })
-                .collect(),
+            rules: copies_of_rule(&rule, RULES),
             ..config(rule)
         };
         let result = evaluate_policy_cancellable(
@@ -8471,8 +8478,10 @@ mod tests {
                 .map(|_| work.used)
         };
         let mut many_paths = graph.clone();
-        many_paths.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] =
-            json!(vec!["packages/lib/dist/index.js"; 1_000]);
+        set_missing_paths(
+            &mut many_paths,
+            json!(vec!["packages/lib/dist/index.js"; 1_000]),
+        );
         assert_eq!(work_of_rules(&many_paths)?, work_of_rules(&graph)?);
 
         // The list has a work budget of its own, as large as that of the rules.
