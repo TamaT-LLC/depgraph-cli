@@ -55,6 +55,13 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - 再解析した単位の `diagnosis.rerun_reasons` は、同じ計画単位・段階・chunk 位置の前回のチェックポイントのキーと比べて変わった部分（`sources`、`configs`、`lockfiles`、`declarations`、`dependencies`、`execution`、`lockfile-reads` など）を示します。前回の記録がなければ `no-previous-checkpoint` です。読み取り記録が拒否されて保存しなかった単位（`not-stored:node-modules-changed`、`not-stored:lockfile-witness-missing`）では、照合に使ったキーで比べます。テキスト出力は段階ごとに `re-run <段階>: <理由> <件数>` を表示します。`--no-cache` と `--plan` では出しません。
 - MCP の応答には、この診断は含まれません。
 
+## 読み込めない Web のメタデータを診断と完全性に反映する
+
+- これまで `depgraph scan` は、`tsconfig.json` の `extends` 先がない、lockfile を解釈できない、パッケージマネージャーを 1 つに決められない、といった問題を診断に出さず、`syntax-complete` と `semantic-complete` も付けていました。今後は `web.static_config_unresolved`、`web.lockfile_invalid`、`web.lockfile_unsupported`、`web.package_manager_ambiguous` をファイルのパスとともに出し、`syntax-complete` と `semantic-complete` を付けません。理由には `project_metadata_unresolved` を記録します。
+- 複数のパッケージが同じ lockfile や基底の `tsconfig.*.json` を読む場合、診断は 1 回だけ出します。`base.json` のように名前が `tsconfig` や `jsconfig` で始まらない基底の問題は、それを `extends` する設定ごとに出します。そのファイルを読むパッケージの解析単位は、どれも不完全になります。
+- `extends` に `@tsconfig/node24/tsconfig.json` や `astro/tsconfigs/strict` などのパッケージを指定した設定も、安全のため読み込まないので、この診断の対象です。
+- `next.config.*` と `astro.config.*` にリテラルでない値がある場合も、`web.static_config_unresolved` と `web.executable_config_not_executed` を出します。この 2 種類のファイルは構文解析の対象にもなるため、設定ファイル自身の import が依存グラフに加わります。
+
 ## チェックポイントの再利用
 
 - Web の意味解析が不完全でも、不完全理由が入力だけで決まるもの（型宣言不足などによる TypeScript 診断、未解決サイト、定義グラフの不完全）に限り、部分結果を診断と不完全フラグごとチェックポイントに保存して再利用します。失敗（`web.file_read_failed` など）、上限、予算、タイムアウト、切り詰め、読み取り不能に当たった結果は保存しません。存在しないこと以外のファイルシステムのエラー（シンボリックリンクのループ、I/O エラー、読み取り中に変わった型宣言など）に当たった意味解析の結果も保存しません。再利用した結果は `semantic-complete` に数えず、`--strict` の終了コードも `--no-cache` と同じです。

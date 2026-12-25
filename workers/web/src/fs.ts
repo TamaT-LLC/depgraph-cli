@@ -48,6 +48,10 @@ export interface FileInventory {
   issues: FileInventoryIssue[];
 }
 
+export function isTypeScriptConfigPath(relativePath: string): boolean {
+  return /^(?:tsconfig|jsconfig)(?:\.[^.]+)*\.json$/u.test(path.posix.basename(relativePath));
+}
+
 export const WEB_SOURCE_EXTENSIONS = new Set([
   ".ts",
   ".tsx",

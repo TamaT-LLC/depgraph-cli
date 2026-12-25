@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { normalizeRelative, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { isTypeScriptConfigPath, normalizeRelative, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { type LockfileReads, parseLockfileProjectionQueries } from "./lockfile-witness";
 import { compareUtf8 } from "./types";
 
@@ -77,15 +77,26 @@ const ANALYSIS_AUXILIARY_BASENAMES = new Set([
 function isAnalysisAuxiliaryPath(relativePath: string): boolean {
   const basename = path.basename(relativePath);
   return ANALYSIS_AUXILIARY_BASENAMES.has(basename)
-    || /^(?:tsconfig|jsconfig)(?:\.[^.]+)*\.json$/u.test(basename)
+    || isTypeScriptConfigPath(relativePath)
     || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(basename);
 }
+
+const WORKSPACE_MANIFEST_BASENAMES = new Set(["package.json", "pnpm-workspace.yaml", "pnpm-workspace.yml"]);
 
 function isAncestorWorkspaceManifest(relativePath: string, unitRoot: string): boolean {
   const directory = path.posix.dirname(relativePath.replaceAll("\\", "/"));
   if (unitRoot === "." || path.posix.relative(directory, unitRoot).split("/").includes("..")) return false;
+  return WORKSPACE_MANIFEST_BASENAMES.has(path.basename(relativePath));
+}
+
+/**
+ * Lockfiles and TypeScript configs that units share. One that no unit's root
+ * contains is assigned to one of the units that read it.
+ */
+function isSharedStaticMetadata(relativePath: string): boolean {
   const basename = path.basename(relativePath);
-  return basename === "package.json" || basename === "pnpm-workspace.yaml" || basename === "pnpm-workspace.yml";
+  return isTypeScriptConfigPath(relativePath)
+    || (ANALYSIS_AUXILIARY_BASENAMES.has(basename) && !WORKSPACE_MANIFEST_BASENAMES.has(basename));
 }
 
 /** Profile identity is scoped to one source chunk and stage. */
@@ -266,7 +277,9 @@ function validateAnalysisUnitAuxiliaryPath(auxiliary: string, unitRoot: string):
 function analysisUnitAuxiliaryPathWithinRoot(auxiliary: string, unitRoot: string): boolean {
   if (unitRoot === ".") return true;
   const unitPrefix = `${unitRoot}/`;
-  return auxiliary.startsWith(unitPrefix) || isAncestorWorkspaceManifest(auxiliary, unitRoot);
+  return auxiliary.startsWith(unitPrefix)
+    || isAncestorWorkspaceManifest(auxiliary, unitRoot)
+    || isSharedStaticMetadata(auxiliary);
 }
 
 function validateAnalysisUnitAuxiliaryPaths(identity: ParsedAnalysisUnitIdentity): void {

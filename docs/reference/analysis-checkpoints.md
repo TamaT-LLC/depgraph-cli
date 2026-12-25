@@ -221,6 +221,7 @@ execution unit:
 | `dependencies` | The inputs of the unit's dependency closure. |
 | `execution`, `root`, `references` | The key part of the same name. |
 | `lockfile-reads` | `lockfile_digest`: the `pnpm-lock.yaml` bytes of a Web unit, or the projection of the lockfile facts a Web semantic run read. |
+| `shared-metadata` | What this unit reports for other units: which lockfiles and TypeScript configs outside its root it owns, or the configs of a unit that reads a TypeScript config it owns. |
 | `context` | Only the input digest, for a reason no other part names. |
 | `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored. |
 | `no-previous-checkpoint` | There is no record for this plan unit, stage and chunk position. |

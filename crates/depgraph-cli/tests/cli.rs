@@ -8215,6 +8215,205 @@ fn write_next_checkout_project(root: &Path) {
 }
 
 #[test]
+fn web_metadata_the_worker_could_not_read_is_reported_once_and_is_not_complete() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let write = |path: &str, contents: &str| {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    for package in ["a", "b"] {
+        write(
+            &format!("packages/{package}/package.json"),
+            &format!(r#"{{"name":"{package}","version":"1.0.0"}}"#),
+        );
+        write(
+            &format!("packages/{package}/tsconfig.json"),
+            r#"{"extends":"../../tsconfig.base.json"}"#,
+        );
+        write(
+            &format!("packages/{package}/src/index.ts"),
+            "export const value = 1;\n",
+        );
+    }
+    let store = cache.path().join("graph.sqlite");
+    let scan = || web_scan_report(&worker, root.path(), &store, &["--no-cache"]);
+
+    write("tsconfig.base.json", "{}");
+    let readable = scan();
+    assert_eq!(web_problems(&readable), Vec::<String>::new());
+    assert_eq!(
+        readable["coverage"]["completeness"],
+        serde_json::json!(["semantic-complete", "syntax-complete"])
+    );
+
+    write(
+        "tsconfig.base.json",
+        r#"{"extends":"@tsconfig/node24/tsconfig.json"}"#,
+    );
+    write("package-lock.json", "{\n<<<<<<< HEAD\n");
+    let unreadable = scan();
+    assert_eq!(
+        web_problems(&unreadable),
+        [
+            "web.lockfile_invalid package-lock.json",
+            "web.static_config_unresolved tsconfig.base.json",
+        ]
+    );
+    assert_eq!(
+        unreadable["coverage"]["completeness"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn cached_scan_reports_shared_web_metadata_after_only_one_reader_changes() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    const UNREADABLE_PATHS: &str = r#"{"compilerOptions":{"paths":{"@x/*":["./a/*/b/*"]}}}"#;
+    const CONFIG: &str = "config/tsconfig.shared.json";
+    const IN_PACKAGE: &str = "packages/a/tsconfig.shared.json";
+    let extending = |path: &str, options: &str| {
+        format!(r#"{{"extends":"../../{path}","compilerOptions":{{{options}}}}}"#)
+    };
+    let own = || "{}".to_owned();
+    let overriding = |path: &str| extending(path, r#""paths":{}"#);
+    // The configs of packages a and b in consecutive scans, and the file that
+    // the last scan must report. Only one package changes in between.
+    let cases = [
+        (
+            "a stops reading",
+            [extending(CONFIG, ""), extending(CONFIG, "")],
+            [own(), extending(CONFIG, "")],
+            Some(CONFIG),
+        ),
+        (
+            "b stops reading",
+            [extending(CONFIG, ""), extending(CONFIG, "")],
+            [extending(CONFIG, ""), own()],
+            Some(CONFIG),
+        ),
+        (
+            "a starts using the paths",
+            [overriding(CONFIG), overriding(CONFIG)],
+            [extending(CONFIG, ""), overriding(CONFIG)],
+            Some(CONFIG),
+        ),
+        (
+            "a stops using the paths",
+            [extending(CONFIG, ""), overriding(CONFIG)],
+            [overriding(CONFIG), overriding(CONFIG)],
+            None,
+        ),
+        (
+            "b starts reading a file of a",
+            [own(), own()],
+            [own(), extending(IN_PACKAGE, "")],
+            Some(IN_PACKAGE),
+        ),
+    ];
+    for (name, before, after, reported) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let write = |path: &str, contents: &str| {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+        write(
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        write(CONFIG, UNREADABLE_PATHS);
+        write(IN_PACKAGE, UNREADABLE_PATHS);
+        for package in ["a", "b"] {
+            write(
+                &format!("packages/{package}/package.json"),
+                &format!(r#"{{"name":"{package}","version":"1.0.0"}}"#),
+            );
+            // A nearer config hides the package's own one from its sources.
+            write(&format!("packages/{package}/src/tsconfig.json"), "{}");
+            write(
+                &format!("packages/{package}/src/index.ts"),
+                "export const value = 1;\n",
+            );
+        }
+        let store = cache.path().join("graph.sqlite");
+        let mut report = serde_json::Value::Null;
+        for configs in [before, after] {
+            for (package, config) in ["a", "b"].into_iter().zip(configs) {
+                write(&format!("packages/{package}/tsconfig.json"), &config);
+            }
+            report = web_scan_report(&worker, root.path(), &store, &[]);
+        }
+        let expected: Vec<_> = reported
+            .iter()
+            .map(|path| format!("web.static_config_unresolved {path}"))
+            .collect();
+        assert_eq!(web_problems(&report), expected, "{name}");
+        assert_eq!(
+            report["coverage"]["completeness"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            reported.is_some(),
+            "{name}"
+        );
+    }
+}
+
+fn web_scan_report(
+    worker: &Path,
+    root: &Path,
+    store: &Path,
+    arguments: &[&str],
+) -> serde_json::Value {
+    let output = Command::cargo_bin("depgraph")
+        .unwrap()
+        .env("DEPGRAPH_WEB_WORKER", worker)
+        .arg("--store")
+        .arg(store)
+        .arg("scan")
+        .arg(root)
+        .arg("--json")
+        .args(arguments)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    serde_json::from_slice(&output).unwrap()
+}
+
+/// Code and path of every diagnostic above `info`.
+fn web_problems(report: &serde_json::Value) -> Vec<String> {
+    let mut problems = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["severity"] != "info")
+        .map(|diagnostic| {
+            format!(
+                "{} {}",
+                diagnostic["code"].as_str().unwrap(),
+                diagnostic["path"].as_str().unwrap()
+            )
+        })
+        .collect::<Vec<_>>();
+    problems.sort();
+    problems
+}
+
+#[test]
 fn next_semantic_route_reaches_and_is_impacted_by_implementation_symbols() {
     let Some(worker) = web_worker_for_e2e() else {
         return;

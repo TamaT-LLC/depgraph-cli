@@ -135,6 +135,48 @@ impl AnalysisResplitContext {
     }
 }
 
+/// Digest of what a request reports for units other than its own: metadata it
+/// owns from outside its unit's root, and the configs of every other unit that
+/// reads an owned TypeScript config. Whether an option of a shared config is
+/// used at all, and so whether it is a problem, depends on those readers.
+fn shared_metadata_digest(
+    unit: &AnalysisUnit,
+    units: &[&AnalysisUnit],
+    request: &serde_json::Value,
+) -> Option<String> {
+    let mut shared = Vec::new();
+    for path in request["auxiliary_paths"]
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+    {
+        let readers: Vec<_> = units
+            .iter()
+            .filter(|reader| {
+                reader.id != unit.id
+                    && crate::analysis_plan::is_typescript_config(path)
+                    && reader
+                        .config_paths
+                        .binary_search_by(|config| config.as_str().cmp(path))
+                        .is_ok()
+            })
+            .map(|reader| (&reader.id, &reader.config_fingerprint))
+            .collect();
+        if !readers.is_empty() || !crate::analysis_plan::is_within(path, &unit.unit_root) {
+            shared.push((path, readers));
+        }
+    }
+    (!shared.is_empty()).then(|| format!("{:x}", Sha256::digest(json!(shared).to_string())))
+}
+
+fn bind_shared_metadata(input_digest: String, shared_digest: Option<&str>) -> String {
+    let Some(shared) = shared_digest else {
+        return input_digest;
+    };
+    let payload = format!("analysis-shared-metadata-v1\0{input_digest}\0{shared}");
+    format!("{:x}", Sha256::digest(payload))
+}
+
 /// Every work item of one source-batch adapter under `split_plan`, with the
 /// split-plan execution unit it runs.
 fn source_batch_work_items(
@@ -166,6 +208,7 @@ fn source_batch_work_items(
                 loader_scope,
             );
             for (execution_unit_id, mut request) in requests {
+                let shared_digest = shared_metadata_digest(unit, units, &request);
                 let unit_id = format!(
                     "{}:{}:{}",
                     unit.id,
@@ -189,8 +232,11 @@ fn source_batch_work_items(
                         .zip(execution_digest)
                         .map(|(input, execution)| UnitCheckpointKey {
                             unit_id: unit_id.clone(),
-                            input_digest: read_witness
-                                .map_or(input, |witness| witness.neutral_context.clone()),
+                            input_digest: bind_shared_metadata(
+                                read_witness
+                                    .map_or(input, |witness| witness.neutral_context.clone()),
+                                shared_digest.as_deref(),
+                            ),
                             execution_digest: execution.to_owned(),
                             root_digest: root_digest(context.root),
                             reference_digest: None,
@@ -220,11 +266,14 @@ fn source_batch_work_items(
                     declarations_digest: witness.declarations.clone(),
                     lockfile_reads: witness.lockfile_reads && stage == AnalysisStage::Semantic,
                 });
+                let mut key_parts = unit.checkpoint_parts.0.clone();
+                key_parts
+                    .extend(shared_digest.map(|digest| ("shared-metadata".to_owned(), digest)));
                 work.push((
                     execution_unit_id,
                     AnalysisWorkItem {
                         read_witness,
-                        key_parts: unit.checkpoint_parts.0.clone(),
+                        key_parts,
                         unit_id,
                         request: Some(request),
                         checkpoint_key,
@@ -966,27 +1015,35 @@ fn collect_auxiliary_paths_by_unit<'a>(
         }
         return by_unit;
     }
-    let mut relevant_paths = std::collections::HashSet::<&str>::new();
+    // The value is the unit that owns the path when no unit root contains it.
+    // Every unit below a lockfile or TypeScript config reads it, so the first
+    // reader reports for all of them.
+    let mut relevant_paths = HashMap::<&str, Option<&'a AnalysisUnit>>::new();
     for candidate in &plan.units {
         if candidate.adapter != adapter {
             continue;
         }
         for manifest in &candidate.manifest_paths {
-            relevant_paths.insert(manifest.as_str());
+            relevant_paths.entry(manifest.as_str()).or_default();
         }
-        if adapter == AnalysisAdapter::Web {
-            for config in &candidate.config_paths {
-                if is_web_route_config_path(config) {
-                    relevant_paths.insert(config.as_str());
-                }
+        if adapter != AnalysisAdapter::Web || !candidate.is_executable() {
+            continue;
+        }
+        for config in &candidate.config_paths {
+            if crate::analysis_plan::is_web_shared_metadata(config) {
+                relevant_paths
+                    .entry(config.as_str())
+                    .or_insert(Some(candidate));
+            } else if is_web_framework_config_path(config) {
+                relevant_paths.entry(config.as_str()).or_default();
             }
         }
     }
     for path in inventory {
-        if !relevant_paths.contains(path.as_str()) {
+        let Some(reader) = relevant_paths.get(path.as_str()) else {
             continue;
-        }
-        if let Some(owner) = owner_index.owner(path) {
+        };
+        if let Some(owner) = owner_index.owner(path).or(*reader) {
             by_unit
                 .entry(owner.id.as_str())
                 .or_default()
@@ -996,13 +1053,23 @@ fn collect_auxiliary_paths_by_unit<'a>(
     by_unit
 }
 
+/// Configs whose static literals the Web worker reads for route discovery.
+fn is_web_framework_config_path(path: &str) -> bool {
+    matches!(
+        web_config_stem(path),
+        Some("next" | "astro" | "vite" | "tanstack" | "router")
+    )
+}
+
+/// Configs that can also declare virtual routes, which are semantic output.
 fn is_web_route_config_path(path: &str) -> bool {
+    matches!(web_config_stem(path), Some("vite" | "tanstack" | "router"))
+}
+
+fn web_config_stem(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let Some((stem, extension)) = name.rsplit_once(".config.") else {
-        return false;
-    };
-    matches!(stem, "vite" | "tanstack" | "router")
-        && matches!(extension, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs")
+    let (stem, extension) = name.rsplit_once(".config.")?;
+    matches!(extension, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs").then_some(stem)
 }
 
 fn source_batch_auxiliary_paths(
@@ -1688,6 +1755,82 @@ mod tests {
                 .unwrap()
                 .contains(&json!("vite.config.ts"))
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn every_web_metadata_file_is_assigned_to_exactly_one_unit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for (path, contents) in [
+            (
+                "package.json",
+                r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+            ),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            (
+                "tsconfig.base.json",
+                r#"{"extends":"./config/tsconfig.strict"}"#,
+            ),
+            ("config/tsconfig.strict.json", "{ unreadable"),
+            ("packages/a/package.json", r#"{"name":"a"}"#),
+            (
+                "packages/a/tsconfig.json",
+                r#"{"extends":"../../tsconfig.base.json"}"#,
+            ),
+            ("packages/a/next.config.mjs", "export default {};\n"),
+            ("packages/a/src/index.ts", "export const a = 1;\n"),
+            ("packages/b/package.json", r#"{"name":"b"}"#),
+            (
+                "packages/b/tsconfig.json",
+                r#"{"extends":"../../tsconfig.base.json"}"#,
+            ),
+            ("packages/b/astro.config.ts", "export default {};\n"),
+            ("packages/b/src/index.ts", "export const b = 1;\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, contents)?;
+        }
+        let config = crate::Config::default();
+        let plan = plan_analysis_units(root, &config, None)?;
+        let assigned = |stage: &str| -> Result<Vec<(String, String)>> {
+            let mut assigned = Vec::new();
+            for unit in plan.executable_units() {
+                for request in source_batch_requests(root, &config, &plan, unit, stage, None)? {
+                    for path in request["auxiliary_paths"].as_array().unwrap() {
+                        let path = path.as_str().unwrap();
+                        assigned.push((path.to_owned(), unit.unit_root.clone()));
+                    }
+                }
+            }
+            assigned.sort();
+            Ok(assigned)
+        };
+        let syntax = assigned("syntax")?;
+        let owner_of = |path: &str| {
+            syntax
+                .iter()
+                .filter(|(assigned, _)| assigned == path)
+                .map(|(_, unit_root)| unit_root.as_str())
+                .collect::<Vec<_>>()
+        };
+        for (path, owner) in [
+            ("packages/a/next.config.mjs", "packages/a"),
+            ("packages/a/tsconfig.json", "packages/a"),
+            ("packages/b/astro.config.ts", "packages/b"),
+            ("packages/b/tsconfig.json", "packages/b"),
+        ] {
+            assert_eq!(owner_of(path), [owner], "{path}");
+        }
+        for path in [
+            "config/tsconfig.strict.json",
+            "pnpm-lock.yaml",
+            "tsconfig.base.json",
+        ] {
+            assert_eq!(owner_of(path).len(), 1, "{path}: {syntax:?}");
+        }
+        assert_eq!(assigned("semantic")?, []);
         Ok(())
     }
 
