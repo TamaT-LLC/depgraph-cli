@@ -4,6 +4,7 @@ import {
   SyntaxKind,
   type SyntaxKind as SyntaxKindValue,
 } from "typescript/unstable/ast";
+import { contentHash } from "./ids";
 import { scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
 import { sourceLineStarts } from "./source-positions";
 
@@ -59,7 +60,7 @@ export function analysisContentHash(
 ): string {
   const extension = path.extname(filePath).toLowerCase();
   // Text in Astro markup can look like a comment, such as a URL, and hide code.
-  if (extension === ".astro") return `sha256:${createHash("sha256").update(source, "utf8").digest("hex")}`;
+  if (extension === ".astro") return contentHash(source);
   const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(
     source,
     extension === ".tsx" || extension === ".jsx",

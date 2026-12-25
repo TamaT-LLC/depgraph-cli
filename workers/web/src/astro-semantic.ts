@@ -24,7 +24,7 @@ import {
   type ResolvedTarget,
   type TypeScriptSyntaxToken,
 } from "./imports";
-import { sourcePosition, sourceSpan } from "./source-positions";
+import { sourceOffset, sourcePosition, sourceSpan } from "./source-positions";
 import { stableId } from "./ids";
 import type { RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
@@ -133,16 +133,6 @@ function spanFor(source: string, startOffset: number, endOffset: number): Span {
   return sourceSpan(source, startOffset, Math.max(startOffset, endOffset));
 }
 
-function offsetForPosition(source: string, line: number, column: number): number {
-  let offset = 0;
-  for (let current = 1; current < line; current += 1) {
-    const newline = source.indexOf("\n", offset);
-    if (newline < 0) return source.length;
-    offset = newline + 1;
-  }
-  return Math.min(source.length, offset + Math.max(0, column - 1));
-}
-
 function fileSpan(source: string): Span {
   return spanFor(source, 0, source.length);
 }
@@ -164,7 +154,7 @@ function parseAstro(source: string, _options?: { position: true }): ReturnType<t
 
 function approximateTagOffset(source: string, node: AstroComponentNode): number {
   const point = node.position?.start;
-  return point ? offsetForPosition(source, point.line, point.column) : 0;
+  return point ? sourceOffset(source, point) : 0;
 }
 
 function matchTagNameSpan(source: string, name: string, approximate: number): Span | null {
@@ -195,7 +185,7 @@ function tagSpan(source: string, node: AstroComponentNode): Span {
 }
 
 function diagnosticSpan(source: string, line: number, column: number, length: number): Span {
-  const start = offsetForPosition(source, Math.max(1, line), Math.max(1, column));
+  const start = sourceOffset(source, { line: Math.max(1, line), column: Math.max(1, column) });
   return spanFor(source, start, Math.min(source.length, start + Math.max(1, length)));
 }
 

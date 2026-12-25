@@ -1856,6 +1856,8 @@ test("Astro extraction matches the scripts that the Astro compiler processes", a
     ["<script src=./a></script>", true],
     ["<script src=`./a`></script>", true],
     [`<script src="./a">import "./ignored";</script>`, true],
+    [`<script hoist>${body}</script>`, true],
+    ['<script hoist src="./a"></script>', true],
     [`<custom-element><script>${body}</script></custom-element>`, true],
     [`<svg>{show && <script>${body}</script>}</svg>`, true],
     [`<script is:inline>${body}</script>`, false],

@@ -50,9 +50,8 @@ pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
         }
     }
     imports.extend(
-        text.split("import")
-            .skip(1)
-            .filter_map(|rest| skip_trivia(rest).strip_prefix('('))
+        text.match_indices("import")
+            .filter_map(|(at, keyword)| skip_trivia(&text[at + keyword.len()..]).strip_prefix('('))
             .filter_map(|argument| leading_quoted_value(skip_trivia(argument)))
             .map(str::to_owned),
     );
@@ -83,9 +82,12 @@ fn leading_quoted_value(text: &str) -> Option<&str> {
 }
 
 fn leading_src_value(attributes: &str) -> Option<&str> {
-    let value = attributes
+    let attributes = attributes
         .strip_prefix(|character: char| character.is_ascii_whitespace())?
-        .trim_start()
+        .trim_start();
+    let value = attributes
+        .strip_prefix("hoist")
+        .map_or(attributes, str::trim_start)
         .strip_prefix("src")?
         .trim_start()
         .strip_prefix('=')?
@@ -532,6 +534,7 @@ import Card from "../Card.astro";
   src = '@fixture/ui/single'></script>
 <script src=`./template.ts`></script>
 <script src=./unquoted.ts></script>
+<script hoist src="./hoisted.ts"></script>
 <script src="/public.js"></script>
 <script src="https://example.com/remote.js"></script>
 <script src=""></script>
@@ -546,6 +549,7 @@ import Card from "../Card.astro";
                 "../../../ui/src/double.ts",
                 "../Card.astro",
                 "./body",
+                "./hoisted.ts",
                 "./template.ts",
                 "./unquoted.ts",
                 "@fixture/ui/single"
@@ -559,6 +563,7 @@ import Card from "../Card.astro";
         let text = r#"<p>Don't panic</p>
 {(await import("./expression")).value}
 {import ("./spaced")}
+{import(/* import later */ "./important")}
 {import(/* @vite-ignore */ "./commented")}
 <script>
   import { track } from "./track";
@@ -571,6 +576,7 @@ import Card from "../Card.astro";
                 "./commented",
                 "./effect",
                 "./expression",
+                "./important",
                 "./spaced",
                 "./track"
             ]

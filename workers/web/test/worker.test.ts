@@ -3989,6 +3989,8 @@ test("Astro processed scripts and template expressions reach the files they load
     "packages/docs/package.json": JSON.stringify({ name: "@site/docs", version: "1.0.0", dependencies: { astro: "7.5.3" } }),
     "packages/docs/public/analytics.js": "",
     "packages/docs/src/scripts/entry.ts": "export {};\n",
+    // This manifest only configures its directory.
+    "packages/docs/src/pages/package.json": JSON.stringify({ type: "module" }),
     "packages/docs/src/pages/index.astro": '<script src="/src/scripts/entry.ts"></script>\n<script src="/analytics.js"></script>\n',
     "packages/browser-only/package.json": JSON.stringify({ name: "@site/browser-only", version: "1.0.0", exports: { ".": { browser: "./index.js" } } }),
     "packages/browser-only/index.js": "export {};\n",

@@ -1721,7 +1721,7 @@ async function searchPackageTargets(
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
   probe: (value: string) => boolean | Promise<boolean>,
-  environments: readonly string[] = WEB_ENVIRONMENTS,
+  environments: readonly string[],
 ): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "searchComplete" | "reason">> {
   const profiles = typeOnly
     ? [{ environment: "neutral", guards: [] as Condition[] }]
@@ -1807,7 +1807,7 @@ async function packageImportSelection(
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
   probe: (value: string) => boolean | Promise<boolean>,
-  environments: readonly string[] = WEB_ENVIRONMENTS,
+  environments: readonly string[],
 ): Promise<PackageEntrySelection> {
   if (specifier === "#") {
     return { targets: [], searchComplete: true, exportsDefined: false, matched: false, reason: "package_import_specifier_invalid" };
@@ -3111,7 +3111,7 @@ export class ModuleResolver {
     selectedInstances: readonly LockInstance[] | null = null,
     typeOnly = false,
     moduleKind: ModuleResolutionKind = "import",
-    environments: readonly string[] = WEB_ENVIRONMENTS,
+    environments: readonly string[],
   ): Promise<Resolution> {
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     if (lookup === null) {
@@ -3393,7 +3393,7 @@ export class ModuleResolver {
     nextSeen.add(cycleKey);
     if (specifier.startsWith(".") || specifier.startsWith("/")) {
       const base = specifier.startsWith("/")
-        ? useTypesCondition ? path.resolve(specifier) : path.resolve(owner.absolutePath, `.${specifier}`)
+        ? useTypesCondition ? path.resolve(specifier) : path.resolve(packageCountingFile(this.#workspace, sourceFile).absolutePath, `.${specifier}`)
         : path.resolve(path.dirname(sourceFile), specifier);
       // Runtime profiles intentionally support bundler resource suffixes.
       // Semantic/type promotion must mirror TS Bundler, which does not strip
