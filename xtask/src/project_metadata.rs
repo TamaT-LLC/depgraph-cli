@@ -2014,7 +2014,7 @@ pub(crate) fn verify_japanese_documentation_contract(docs: &JapaneseDocumentatio
         &docs.readme,
         &[
             "日本語 | [English](README.en.md)",
-            "Rust 1.93.1、Go 1.26.1、Node.js 24.18.0、pnpm 10.33.0",
+            "Rust 1.93.1、Go 1.27.5、Node.js 24.18.0、pnpm 10.33.0",
             release_note.as_str(),
             release_package.as_str(),
             "`npm i -g @tamat-llc/depgraph`",
@@ -2027,7 +2027,7 @@ pub(crate) fn verify_japanese_documentation_contract(docs: &JapaneseDocumentatio
         &docs.install,
         &[
             "日本語 | [English](install.en.md)",
-            "Rust 1.93.1、Go 1.26.1、Node.js 24.18.0、pnpm 10.33.0",
+            "Rust 1.93.1、Go 1.27.5、Node.js 24.18.0、pnpm 10.33.0",
             published_version_assignment.as_str(),
             "`npm i -g @tamat-llc/depgraph`",
             "[コンパイラーパックとリリース検証](../reference/compiler-pack-and-release-verification.md)",
@@ -2252,7 +2252,7 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
     let rust_toolchain = fs::read_to_string(root.join("rust-toolchain.toml"))?;
     let rust_worker = fs::read_to_string(root.join("workers/rust/Cargo.toml"))?;
     let protocol_crate = fs::read_to_string(root.join("crates/depgraph-protocol/Cargo.toml"))?;
-    if !go_mod.lines().any(|line| line.trim() == "go 1.26.1")
+    if !go_mod.lines().any(|line| line.trim() == "go 1.27.5")
         || !rust_toolchain
             .lines()
             .any(|line| line.trim() == format!("channel = \"{RUST_SYSROOT_TOOLCHAIN_VERSION}\""))
@@ -2342,7 +2342,7 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
         ENGLISH_README_PATH,
         english_readme,
         &[
-            "Rust 1.93.1, Go 1.26.1, Node.js 24.18.0, and pnpm 10.33.0",
+            "Rust 1.93.1, Go 1.27.5, Node.js 24.18.0, and pnpm 10.33.0",
             "TypeScript/JavaScript symbol/type/import/re-export/type-use",
             "[the system design](docs/40_arch_design/arch-dependency-graph-cli-system-design.md)",
             "[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)",

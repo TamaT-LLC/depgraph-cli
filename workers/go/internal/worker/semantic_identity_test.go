@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestStableIDFromValueMatchesProtocolKnownHash(t *testing.T) {
@@ -58,12 +61,34 @@ func TestCanonicalJSONResortsCustomMarshalJSONObjects(t *testing.T) {
 	}
 }
 
+// referenceStableID hashes the encoding/json form that published IDs use.
+// Until Go 1.26 that encoder wrote an invalid UTF-8 byte as the escape
+// `\ufffd`; Go 1.27 writes the replacement rune itself. IDs keep the escape, so
+// the reference marks each invalid byte before encoding and restores it after.
 func referenceStableID(kind, workspace string, parts ...string) string {
-	b, err := json.Marshal(map[string]any{"kind": kind, "parts": parts, "workspace": workspace})
+	const invalidByte = "\ufdd0"
+	mark := func(value string) string {
+		var marked strings.Builder
+		for index := 0; index < len(value); {
+			r, size := utf8.DecodeRuneInString(value[index:])
+			if r == utf8.RuneError && size == 1 {
+				marked.WriteString(invalidByte)
+			} else {
+				marked.WriteString(value[index : index+size])
+			}
+			index += size
+		}
+		return marked.String()
+	}
+	markedParts := slices.Clone(parts)
+	for index, part := range markedParts {
+		markedParts[index] = mark(part)
+	}
+	b, err := json.Marshal(map[string]any{"kind": mark(kind), "parts": markedParts, "workspace": mark(workspace)})
 	if err != nil {
 		panic(err)
 	}
-	sum := sha256.Sum256(b)
+	sum := sha256.Sum256(bytes.ReplaceAll(b, []byte(invalidByte), []byte(`\ufffd`)))
 	return kind + ":sha256:" + hex.EncodeToString(sum[:])
 }
 
