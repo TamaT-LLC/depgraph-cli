@@ -4024,6 +4024,7 @@ test("Next loads a wrapped _app, and root files only from the directory that hol
     "loads next:pages:_app:/_next/special/_app -> src/pages/_app.jsx",
     "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.js",
     "loads next:root:instrumentation:/_next/special/instrumentation -> src/instrumentation.js",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> mdx-components.jsx",
     "loads next:root:mdx-components:/_next/special/mdx-components -> src/mdx-components.tsx",
     "parent_route next:pages:page:/about -> next:pages:_app:/_next/special/_app",
   ]);

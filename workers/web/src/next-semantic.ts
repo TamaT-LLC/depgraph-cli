@@ -624,9 +624,11 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const file = input.fileNode(entry.relativeFile);
     if (!file) throw new Error(`Next semantic route has no inventory file ${entry.relativeFile}`);
     const routeCondition = nextCondition(entryEnvironment(entry), entryMetadata, kind);
-    // `declared_in` leads to the entry file only when that file declares a
-    // component. Next loads the file even when it only re-exports or wraps one.
-    if (!uniqueComponents.some((component) => component.properties.source_path === entry.relativeFile)) {
+    const routeHandler = entry.entryKind === "route" || entry.entryKind === "api-route";
+    const isLinked = uniqueComponents.length === 1 || (routeHandler && uniqueComponents.length > 0);
+    // `declared_in` leads to the entry file only when that file declares the
+    // component of the route. Next loads the file even when it only re-exports or wraps one.
+    if (!isLinked || !uniqueComponents.some((component) => component.properties.source_path === entry.relativeFile)) {
       addRelation(
         route,
         [file],
@@ -639,8 +641,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         "next_route_file_load",
       );
     }
-    const routeHandler = entry.entryKind === "route" || entry.entryKind === "api-route";
-    if (uniqueComponents.length === 1 || (routeHandler && uniqueComponents.length > 0)) {
+    if (isLinked) {
       for (const component of uniqueComponents) {
         const componentSpan = frameworkNodeSpan(component) ?? defaultEntrySpan(entry);
         const componentCondition = nextCondition(
