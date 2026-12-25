@@ -1102,18 +1102,20 @@ function hasScheme(specifier: string): boolean {
  * A scheme reads its own query, and so does a loader in `loader?option!./x`.
  */
 function withoutQuery(specifier: string): string {
-  return hasScheme(specifier) || specifier.includes("!") ? specifier : specifier.replace(/[?#].*$/u, "");
+  if (hasScheme(specifier) || specifier.includes("!")) return specifier;
+  const end = specifier.search(/[?#]/u);
+  return end < 0 ? specifier : specifier.slice(0, end);
 }
 
-function packageNameOf(specifierWithQuery: string): string {
-  const specifier = withoutQuery(specifierWithQuery);
-  if (specifier.startsWith("@")) return specifier.split("/").slice(0, 2).join("/");
-  return specifier.split("/")[0] ?? specifier;
+function packageNameOf(specifier: string): string {
+  const segments = withoutQuery(specifier).split("/");
+  return segments.slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
 }
 
 function subpathOf(specifier: string): string {
   const packageName = packageNameOf(specifier);
-  return specifier === packageName ? "." : `.${specifier.slice(packageName.length)}`;
+  // A query that TypeScript keeps on a package root names no file in it.
+  return specifier === packageName ? "." : `./${specifier.slice(packageName.length).replace(/^\//u, "")}`;
 }
 
 interface ConditionalStringTarget {
@@ -2525,6 +2527,11 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
+  /** Whether a pattern other than the catch-all `*` matches the specifier and finds no file. */
+  #hasSpecificAlias(specifier: string, owner: PackageRecord): boolean {
+    return (this.#resolveAlias(specifier, owner, false)?.missedBases.length ?? 0) > 0;
+  }
+
   #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
     for (const rule of this.#aliasRules.get(owner.id) ?? []) {
@@ -3419,8 +3426,8 @@ export class ModuleResolver {
         precision: "heuristic",
         targets: [],
         reason: unresolvedReason("package_name_invalid"),
-        // Only an alias that the scan did not read can give the name a meaning.
-        unlocated: aliasMissed ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+        // Unless an alias of the repository claims the name, one that the scan did not read may.
+        unlocated: aliasMissed && this.#hasSpecificAlias(specifier, owner) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
       };
     }
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {

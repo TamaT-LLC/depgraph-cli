@@ -316,8 +316,7 @@ export function selectPackageInstallCandidates(
       ? "workspace_and_external_package_candidates"
       : localMatches.length > 1 ? "multiple_workspace_package_instances"
       : externalInstances.length > 1 ? "multiple_locked_package_instances"
-      : declared === null && lockedMatches.length === 0 ? UNLISTED_PACKAGE_REASON
-      : declared === null ? "package_declaration_not_found"
+      : declared === null ? lockedMatches.length === 0 ? UNLISTED_PACKAGE_REASON : "package_declaration_not_found"
       : lockedMatches.length === 0 && externalInstances.length > 0 ? "version_from_manifest_range"
       : uncertain && localMatches.length > 0 ? "workspace_package_resolution_not_proven"
       : candidateCount === 0 ? "package_target_not_found"

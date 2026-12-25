@@ -1159,6 +1159,7 @@ test("a query on a package subpath leads to the file only outside TypeScript", a
     ["packages/app/main.ts", "export {};\n"],
     ["packages/ui/package.json", JSON.stringify({ name: "@fx/ui", version: "1.0.0" })],
     ["packages/ui/component.ts", "export {};\n"],
+    ["packages/ui/types.ts", "export {};\n"],
   ]);
   for (const [relative, content] of contents) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
@@ -1168,13 +1169,32 @@ test("a query on a package subpath leads to the file only outside TypeScript", a
   const workspace = await discoverWorkspace(root, files);
   const resolver = await ModuleResolver.create(workspace, files);
   const app = workspace.packages.find((record) => record.name === "app")!;
-  const targetsOf = async (useTypesCondition: boolean) => {
-    const dependency = rawDependency("@fx/ui/component?raw", { useTypesCondition });
+  const targetsOf = async (useTypesCondition: boolean, specifier = "@fx/ui/component?raw") => {
+    const dependency = rawDependency(specifier, { useTypesCondition });
     const { targets } = await resolver.resolve(dependency, path.join(root, "packages/app/main.ts"), app);
     return targets.map((target) => target.kind === "file" ? path.relative(root, target.absolutePath) : target.kind);
   };
   assert.deepEqual(await targetsOf(false), ["packages/ui/component.ts"]);
   assert.deepEqual(await targetsOf(true), []);
+  // The query is not the path of a file in the package.
+  assert.deepEqual(await targetsOf(true, "@fx/ui?types"), []);
+});
+
+test("a catch-all alias does not settle a name that no package can have", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-catch-all-alias-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const searchFor = async (pattern: string) => {
+    await writeFile(path.join(root, "package.json"), JSON.stringify({ name: "catch-all" }));
+    await writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { [pattern]: ["./types/*"] } } }));
+    await writeFile(path.join(root, "main.ts"), "export {};\n");
+    const files = ["package.json", "tsconfig.json", "main.ts"].map((name) => path.join(root, name));
+    const workspace = await discoverWorkspace(root, files);
+    const resolver = await ModuleResolver.create(workspace, files);
+    const { status, unlocated } = await resolver.resolve(rawDependency("@/x"), files[2]!, workspace.packages[0]!);
+    return [status, unlocated?.complete];
+  };
+  assert.deepEqual(await searchFor("*"), ["unresolved", false]);
+  assert.deepEqual(await searchFor("@/*"), ["unresolved", true]);
 });
 
 test("mixed package export-map and condition keys fail closed", async (context) => {
