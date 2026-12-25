@@ -645,11 +645,12 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-next-api-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const contents: Record<string, string> = {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "preserve", moduleResolution: "bundler", paths: { "@/*": ["./*"] } } }),
     "package.json": JSON.stringify({ name: "next-api-batch", dependencies: { next: "16.5.3" } }),
     "pages/api/own.ts": "export default function own() {}\n",
     "pages/api/shared.ts": 'export { default } from "../../server/shared";\n',
     "app/api/mixed/route.ts": 'export { GET } from "../../../server/shared";\nexport function POST() {}\n',
-    "pages/api/mail.tsx": 'import Welcome from "../../server/welcome";\nexport default function mail() { return <Welcome />; }\n',
+    "pages/api/mail.tsx": 'import Welcome from "@/server/welcome";\nexport default function mail() { return <Welcome />; }\n',
     "server/shared.ts": "export default function shared() {}\nexport function GET() {}\n",
     "server/welcome.tsx": "export default function Welcome() { return null; }\n",
   };
@@ -660,7 +661,7 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
   const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
     contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-api-batch", adapter: "web",
     unit_root: ".", source_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts"],
-    context_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "server/shared.ts", "server/welcome.tsx"], auxiliary_paths: ["package.json"],
+    context_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "server/shared.ts", "server/welcome.tsx"], auxiliary_paths: ["package.json", "tsconfig.json"],
     stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
     context_fingerprint: "d".repeat(64),
   }));
@@ -678,7 +679,6 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
     model.edges.filter((edge) => edge.phase === "semantic" && ["renders", "route_entry"].includes(edge.kind))
       .map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(),
     [
-      "renders mail -> Unresolved web dependency",
       "renders next:app:route:/api/mixed -> POST",
       "renders next:pages:api-route:/api/mail -> mail",
       "renders next:pages:api-route:/api/own -> own",

@@ -776,9 +776,32 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   }
 
   const routeContextByPath = new Map(contexts.map((context) => [context.entry.relativeFile, context]));
+  // A relative import without a target gets its diagnostic where the entry renders it.
+  const isPackageImportOfEntry = ({ evidence: { relativePath }, moduleSpecifier }: TypeScriptRawDependencyDelta["sites"][number]): boolean => (
+    routeContextByPath.has(relativePath) && moduleSpecifier !== null && !moduleSpecifier.startsWith(".")
+  );
+  const reportComponentInOtherUnit = (key: string): void => {
+    for (const site of input.dependencies.sites.filter(isPackageImportOfEntry)) {
+      if (!site.targets.some((target) => target.kind === "definition" && target.key === key)) continue;
+      const { relativePath, startOffset, endOffset } = site.evidence;
+      addDiagnostic({
+        severity: "warning",
+        code: "web.next_component_import_unresolved",
+        message: `JSX component import ${site.moduleSpecifier} in ${relativePath} leads to a file of another analysis unit`,
+        path: relativePath,
+        profile_id: PROFILE_ID,
+        evidence: [evidence(relativePath, spanFor(input.sources.get(relativePath)!, startOffset, endOffset), "next_component_import_unresolved")[1]!],
+        properties: { framework_semantic_issue: true },
+      });
+    }
+  };
   const componentForImportedDefinition = (key: string, sourceKind: RouteContext["routerKind"]): GraphNode | null => {
     const definition = definitions.get(key);
-    if (!definition || !isDefinedInUnit(key)) return null;
+    if (!definition) return null;
+    if (!isDefinedInUnit(key)) {
+      reportComponentInOtherUnit(key);
+      return null;
+    }
     const routeContext = routeContextByPath.get(definition.relativePath);
     const entryKind = routeContext
       ? componentEntryKind(routeContext.entry, routeContext.routerKind)
