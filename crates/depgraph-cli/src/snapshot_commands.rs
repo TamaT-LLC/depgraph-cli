@@ -1,10 +1,7 @@
 use crate::cli_args::{DiffArgs, ExportArgs, ExportFormatArg, SnapshotCommands};
 use crate::output::display_list;
 use crate::output::print_snapshot_json;
-use crate::service::{
-    canonical_directory, normalize_cli_repository_output, repository_write_service,
-    snapshot_read_service, store_path, store_write_service,
-};
+use crate::service::{InvocationStore, canonical_directory, normalize_cli_repository_output};
 use crate::snapshot_diff::{self, render_service_human_diff};
 use anyhow::{Context, Result};
 use depgraph_core::service::{
@@ -24,10 +21,10 @@ pub(crate) fn snapshot(
     scan_id: Option<String>,
 ) -> Result<u8> {
     let root = std::env::current_dir()?;
-    let store_path = std::path::absolute(store_path(store, &root)?)?;
+    let store = InvocationStore::select(store, &root)?;
     match command {
         SnapshotCommands::Create { name, json } => {
-            let service = store_write_service(&root, &store_path)?;
+            let service = store.store_write_service(&root)?;
             let request = if let Some(scan_id) = scan_id {
                 SnapshotNameCreateRequest::for_scan(name, scan_id)
             } else {
@@ -77,7 +74,7 @@ pub(crate) fn snapshot(
             }
         }
         SnapshotCommands::List { json } => {
-            let service = snapshot_read_service(&root, &store_path)?;
+            let service = store.read_service(&root)?;
             let output = service.list_completed_snapshots()?;
             if json {
                 print_snapshot_json("snapshot.list", &output)?;
@@ -99,7 +96,7 @@ pub(crate) fn snapshot(
             }
         }
         SnapshotCommands::Show { selector, json } => {
-            let service = snapshot_read_service(&root, &store_path)?;
+            let service = store.read_service(&root)?;
             let selector = SnapshotLocator::parse(&selector)?;
             let output = service.show_completed_snapshot(&selector)?;
             if json {
@@ -126,8 +123,8 @@ pub(crate) fn diff(args: DiffArgs, store: Option<PathBuf>) -> Result<u8> {
     let filters =
         SnapshotDiffFilters::try_new(filters.kind, filters.profile, filters.phase, filters.status)?;
     let root = std::env::current_dir()?;
-    let store_path = store_path(store, &root)?;
-    let service = snapshot_read_service(&root, &store_path)?;
+    let store = InvocationStore::select(store, &root)?;
+    let service = store.read_service(&root)?;
     let request = SnapshotDiffRequest::new(
         SnapshotLocator::parse(&from)?,
         SnapshotLocator::parse(&to)?,
@@ -167,11 +164,11 @@ pub(crate) fn export(
         ExportFormatArg::Graphml => GraphExportFormat::Graphml,
     };
     let root = canonical_directory(std::env::current_dir()?)?;
-    let store_path = store_path(store, &root)?;
+    let store = InvocationStore::select(store, &root)?;
     let service = if output.is_some() {
-        repository_write_service(&root, &store_path)?
+        store.repository_write_service(&root)?
     } else {
-        snapshot_read_service(&root, &store_path)?
+        store.read_service(&root)?
     };
     let locator = match scan_id.as_deref() {
         Some(selector) if selector.starts_with("attempt:") => SnapshotLocator::parse(selector)?,

@@ -148,7 +148,7 @@ depgraphは依存先を推測で決めません。
 
 ## インストール
 
-`v0.7.8`は、Linux x86-64、Linux ARM64、macOS Apple Silicon、Windows x86-64向けの4ターゲットを提供します。
+`v0.8.0`は、Linux x86-64、Linux ARM64、macOS Apple Silicon、Windows x86-64向けの4ターゲットを提供します。
 Intel macOSには対応していません。
 
 - **Homebrew**（macOS Apple Silicon / Linux）：`brew install tamat-llc/tap/depgraph`
@@ -192,7 +192,7 @@ Intel macOSには対応していません。
 
 現在のサポート対象は、公開済み`v0.6.4`リリースです。
 そのtagより後の`main`の変更は開発版として扱います。
-次のリリースの変更と移行手順は[`v0.7.8`リリースノート](docs/releases/v0.7.8.md)を参照してください。
+次のリリースの変更と移行手順は[`v0.8.0`リリースノート](docs/releases/v0.8.0.md)を参照してください。
 製品サポートはベストエフォートであり、応答時間や解決時間のSLAは設けていません。
 
 利用上の質問と不具合報告は[SUPPORT.md](SUPPORT.md)の案内に従ってください。
