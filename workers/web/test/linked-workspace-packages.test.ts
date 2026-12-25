@@ -14,6 +14,7 @@ interface WorkspaceFixture {
   lib?: Manifest;
   /** Directory of the workspace root in the repository. */
   directory?: string;
+  root?: Manifest;
 }
 
 const LINKED = {
@@ -24,11 +25,11 @@ const LINKED = {
   reason: null,
 };
 
-async function discoverFixture(context: TestContext, { lock, app, lib, directory = "." }: WorkspaceFixture) {
+async function discoverFixture(context: TestContext, { lock, app, lib, root: rootManifest, directory = "." }: WorkspaceFixture) {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-linked-workspace-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const contents = new Map([
-    ["package.json", JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] })],
+    ["package.json", JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"], ...rootManifest })],
     ["packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "1.0.0", ...(app ?? { dependencies: { "@fx/lib": "^1.0.0" } }) })],
     ["packages/lib/package.json", JSON.stringify({ name: "@fx/lib", version: "1.0.0", ...lib })],
     ...(lock === undefined ? [] : [lock]),
@@ -161,6 +162,27 @@ test("a nearer alias of another package hides the link", async (context) => {
     assert.equal(selection.externalInstances.length, 1, lock[1]);
     assert.notEqual(selection.precision, "exact", lock[1]);
   }
+});
+
+test("a link left from an earlier declaration does not stand for another source", async (context) => {
+  for (const lock of [npmLock({}), bunLock("")]) {
+    for (const range of ["npm:@other/lib@^1.0.0", "npm:other@^1.0.0", "github:other/lib", "https://example.test/lib.tgz"]) {
+      const selection = await selectLib(context, { lock, app: { dependencies: { "@fx/lib": range } } });
+      assert.equal(selection.externalInstances.length, 1, `${range}\n${lock[1]}`);
+      assert.notEqual(selection.precision, "exact", `${range}\n${lock[1]}`);
+    }
+  }
+});
+
+test("Yarn resolutions of the package keep both candidates", async (context) => {
+  const lock = yarnLock(YARN_RANGES, YARN_EXTERNAL);
+  for (const pattern of ["@fx/lib", "@fx/app/@fx/lib", "**/@fx/lib", "@fx/lib@npm:^1.0.0"]) {
+    const selection = await selectLib(context, { lock, root: { resolutions: { [pattern]: "npm:1.5.0" } } });
+    assert.deepEqual(selection.workspacePackages, ["packages/lib"], pattern);
+    assert.equal(selection.externalInstances.length, 1, pattern);
+    assert.equal(selection.reason, "workspace_and_external_package_candidates", pattern);
+  }
+  assert.deepEqual(await selectLib(context, { lock, root: { resolutions: { "@fx/library": "1.0.0" } } }), LINKED);
 });
 
 test("a workspace range without a lockfile keeps both candidates", async (context) => {

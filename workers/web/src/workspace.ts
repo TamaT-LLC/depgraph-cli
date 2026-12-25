@@ -365,6 +365,12 @@ function lockedInstallKeys(owner: PackageRecord, name: string): string[] {
   return owner.manager === "yarn" ? yarnInstallKeys(owner, name) : [];
 }
 
+/** Whether the owner declares an alias of another package, a git repository or a URL, which no workspace link satisfies. */
+function declaresAnotherSource(owner: PackageRecord, name: string): boolean {
+  const range = owner.dependencies.get(name)?.range ?? "";
+  return range.includes("/") || /^npm:.+@/u.test(range);
+}
+
 function lockedWorkspacePath(scope: WorkspaceScope | undefined, keys: readonly string[]): string | null {
   for (const key of keys) {
     const install = scope?.linkedInstalls?.get(key);
@@ -381,7 +387,7 @@ function linkedWorkspacePackage(
   localMatches: readonly PackageRecord[],
 ): PackageRecord | undefined {
   // Every lookup binds the semantic checkpoint to a lockfile fact, so look only when the answer matters.
-  if (localMatches.length === 0) return undefined;
+  if (localMatches.length === 0 || declaresAnotherSource(owner, name)) return undefined;
   const workspacePath = lockedWorkspacePath(scope, lockedInstallKeys(owner, name));
   if (workspacePath === null) return undefined;
   const relativePath = normalizeRelative(path.join(owner.workspaceRoot, workspacePath));
@@ -940,6 +946,18 @@ function addLockInstance(result: Map<string, LockInstance[]>, name: string, vers
   if (!instances.some((instance) => instance.locator === locator)) instances.push({ version, locator });
 }
 
+/**
+ * Drops the links of every package that Yarn `resolutions` mention. They can
+ * replace a range for one importer only, and the lockfile does not say which.
+ */
+function withoutYarnResolutions(installs: LinkedInstalls, manifest: Record<string, unknown> | null): LinkedInstalls {
+  const patterns = isJsonObject(manifest?.resolutions) ? Object.keys(manifest.resolutions).map((pattern) => `/${pattern}@`) : [];
+  return new Map([...installs].filter(([descriptor]) => {
+    const name = descriptor.slice(0, descriptor.indexOf("@", 1));
+    return !patterns.some((pattern) => pattern.includes(`/${name}@`));
+  }));
+}
+
 interface NamedInstall extends LockedInstall {
   readonly key: string;
   readonly name: string;
@@ -1361,6 +1379,11 @@ function pnpmLockIsRecognized(sourceLines: readonly string[], applicationLines: 
   return (hasApplication ? applicationLines : sourceLines).some((line) => /^lockfileVersion\s*:/u.test(line));
 }
 
+function linkedInstallsIn(lock: LockLoadResult, manager: string, manifest: Record<string, unknown> | null): LinkedInstalls {
+  const installs = lock.linkedInstalls ?? new Map<string, LockedInstall>();
+  return manager === "yarn" ? withoutYarnResolutions(installs, manifest) : installs;
+}
+
 async function loadLockInstances(root: string, manager: string, lockfile: string | null): Promise<LockLoadResult> {
   const result = new Map<string, LockInstance[]>();
   if (lockfile === null) return { instances: result, invalidReason: null };
@@ -1599,7 +1622,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     lockInstances,
     importerResolutions: lockLoad.importerResolutions ?? new Map(),
     overrides: lockLoad.overrides ?? new Map(),
-    linkedInstalls: lockLoad.linkedInstalls ?? new Map(),
+    linkedInstalls: linkedInstallsIn(lockLoad, manager, rootManifest),
   };
   const scopes: WorkspaceScope[] = [];
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
@@ -1636,7 +1659,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       lockInstances: loaded.instances,
       importerResolutions: loaded.importerResolutions ?? new Map(),
       overrides: loaded.overrides ?? new Map(),
-      linkedInstalls: loaded.linkedInstalls ?? new Map(),
+      linkedInstalls: linkedInstallsIn(loaded, detected.manager, scopeManifest),
     });
   }
   if (scopes.length === 0) scopes.push(rootScope);
