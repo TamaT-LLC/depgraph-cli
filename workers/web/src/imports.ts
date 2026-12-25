@@ -19,6 +19,7 @@ import {
 } from "./types";
 import {
   LOCKFILE_IMPORTER_REASONS,
+  UNLISTED_PACKAGE_REASON,
   selectPackageInstallCandidates,
   declaredLocalPath,
   hasPackageName,
@@ -1083,6 +1084,22 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
 function packageNameOf(specifier: string): string {
   if (specifier.startsWith("@")) return specifier.split("/").slice(0, 2).join("/");
   return specifier.split("/")[0] ?? specifier;
+}
+
+/**
+ * Whether a package on npm can have the name, including old names with
+ * capitals. `@/x`, `~/x` and `$lib/x` have the shape of a path alias. A few old
+ * packages break the rule, so what a manifest, a lockfile or an installation
+ * shows wins. A bundler query such as `?raw` is not part of the name.
+ */
+function canNamePackage(name: string): boolean {
+  return name !== "node_modules"
+    && /^(?:@[A-Za-z0-9._-]+\/(?!\.)[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)$/u.test(name.replace(/[?#].*$/u, ""));
+}
+
+/** `virtual:x` and `https://host/x` belong to a loader or a host, which the scan does not judge. */
+function hasScheme(specifier: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
 }
 
 function subpathOf(specifier: string): string {
@@ -3379,6 +3396,22 @@ export class ModuleResolver {
           : scopedPackages.get(packageName) ?? []).map((record) => record.id))
         : new Set(),
     );
+    const isUnlisted = selection.reason === UNLISTED_PACKAGE_REASON;
+    if (
+      isUnlisted
+      && !canNamePackage(packageName)
+      && !hasScheme(specifier)
+      && !await this.#isInstalled(owner, specifier, bareLookupDirectory)
+    ) {
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: unresolvedReason("package_name_invalid"),
+        // Only an alias that the scan did not read can give the name a meaning.
+        unlocated: aliasMissed ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+      };
+    }
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {
       return {
         status: "unresolved",
@@ -3432,7 +3465,7 @@ export class ModuleResolver {
         ...resolution,
         unlocated,
         precision,
-        reason: LOCKFILE_IMPORTER_REASONS.has(selection.reason)
+        reason: LOCKFILE_IMPORTER_REASONS.has(selection.reason) || (isUnlisted && !inspectedExternalExact)
           ? [selection.reason, resolution.reason].filter(Boolean).join(",")
           : resolution.reason ?? (inspectedExternalExact ? null : selection.reason),
       };

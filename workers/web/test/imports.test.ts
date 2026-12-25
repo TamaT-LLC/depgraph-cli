@@ -624,10 +624,8 @@ test("TypeScript paths use the nearest whole-option declaration and its config d
   assert.equal(child.status, "resolved");
   assert.equal(child.targets[0]?.kind, "file");
   assert.equal(child.targets[0]?.kind === "file" ? child.targets[0].absolutePath : null, files[4]);
-  assert.equal(parent.status, "external");
-  assert.equal(parent.precision, "heuristic");
-  assert.equal(parent.targets[0]?.kind, "external_package");
-  assert.equal(parent.targets[0]?.kind === "external_package" ? parent.targets[0].name : null, "@parent");
+  assert.equal(parent.status, "unresolved");
+  assert.equal(parent.reason, "package_name_invalid");
   assert.deepEqual(Object.keys(resolver.typeScriptStaticConfig().paths).filter((key) => key.startsWith("@")), ["@child"]);
 });
 
@@ -1109,6 +1107,44 @@ test("alias misses fall through and package self-reference wins before external 
   const external = await resolver.resolve(rawDependency("external-package"), files[2]!, owner);
   assert.equal(external.status, "external");
   assert.doesNotMatch(external.reason ?? "", /path_alias_target_not_found/u);
+});
+
+test("only a specifier that can name an npm package, or that the repository lists, is external", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-package-names-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents = new Map([
+    ["package.json", JSON.stringify({ name: "names", version: "1.0.0", dependencies: { "~declared": "1.0.0" } })],
+    ["package-lock.json", JSON.stringify({
+      lockfileVersion: 3,
+      packages: { "": { name: "names" }, "node_modules/~locked": { version: "1.0.0" } },
+    })],
+    ["tsconfig.json", JSON.stringify({ compilerOptions: { paths: { "#/*": ["./src/*"], "~/*": ["./src/*"] } } })],
+    ["node_modules/~installed/package.json", JSON.stringify({ name: "~installed", version: "1.0.0", main: "index.js" })],
+    ["node_modules/~installed/index.js", "export {};\n"],
+    ["src/main.ts", "export {};\n"],
+  ]);
+  for (const [relative, content] of contents) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const files = [...contents.keys()].map((relative) => path.join(root, relative));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const resolved = async (specifier: string) => {
+    const { status, reason } = await resolver.resolve(rawDependency(specifier), path.join(root, "src", "main.ts"), workspace.packages[0]!);
+    return [status, reason];
+  };
+  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "node_modules/x", "@/x?raw"]) {
+    assert.deepEqual([specifier, ...await resolved(specifier)], [specifier, "unresolved", "package_name_invalid"]);
+  }
+  // The scan read the alias, so the reason also names the missing target.
+  assert.deepEqual(await resolved("~/missing"), ["unresolved", "package_name_invalid,path_alias_target_not_found"]);
+  for (const specifier of ["not-declared", "@scope/not-declared", "JSONStream", "virtual:generated", "not-declared?raw", "@scope/not-declared#hash"]) {
+    assert.deepEqual(await resolved(specifier), ["external", "package_not_declared_or_locked,external_package_files_unavailable"], specifier);
+  }
+  assert.deepEqual(await resolved("~declared"), ["external", "external_package_files_unavailable"]);
+  assert.deepEqual(await resolved("~locked"), ["external", "external_package_files_unavailable"]);
+  assert.deepEqual(await resolved("~installed"), ["external", "package_exports_conditions=main"]);
 });
 
 test("mixed package export-map and condition keys fail closed", async (context) => {

@@ -64,6 +64,9 @@ export const LOCKFILE_IMPORTER_REASONS: ReadonlySet<string | null> = new Set([
   "package_instance_from_lockfile_override",
 ]);
 
+/** The importer does not declare the package, the lockfile does not list it, and no workspace package has its name. */
+export const UNLISTED_PACKAGE_REASON = "package_not_declared_or_locked";
+
 export interface LockInstance {
   readonly version: string;
   /** A manager-native, repository-relative identity for this exact install instance. */
@@ -313,6 +316,7 @@ export function selectPackageInstallCandidates(
       ? "workspace_and_external_package_candidates"
       : localMatches.length > 1 ? "multiple_workspace_package_instances"
       : externalInstances.length > 1 ? "multiple_locked_package_instances"
+      : declared === null && lockedMatches.length === 0 ? UNLISTED_PACKAGE_REASON
       : declared === null ? "package_declaration_not_found"
       : lockedMatches.length === 0 && externalInstances.length > 0 ? "version_from_manifest_range"
       : uncertain && localMatches.length > 0 ? "workspace_package_resolution_not_proven"
