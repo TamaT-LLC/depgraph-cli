@@ -8387,7 +8387,7 @@ fn web_scan_report(
         .arg("--json")
         .args(arguments)
         .assert()
-        .success()
+        .code(0)
         .get_output()
         .stdout
         .clone();

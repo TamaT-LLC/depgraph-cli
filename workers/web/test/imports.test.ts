@@ -2199,6 +2199,11 @@ test("pnpm importers follow an override of the declared range", async (context) 
       reason: "package_instance_from_lockfile_override",
     }, selector);
   }
+  // `>1` means `>=2.0.0`, so it does not cover 1.5.0.
+  const partialParent = await pnpmAppSelection(context, {
+    manifest: { ...manifest, version: "1.5.0" }, app, packages, overrides: "overrides:\n  'app@>1>ms': 2.0.0\n",
+  });
+  assert.deepEqual(partialParent.externalInstances.map((instance) => instance.locator), ["pnpm:ms@2.1.3"]);
   // Without an override that explains the difference, the lock is stale.
   const unrelated = [
     "debug: 2.0.0", "ms: 2.0.1", "ms>debug: 2.0.0", "debug>ms: 2.0.0", "app@2>ms: 2.0.0", "ms@^1: 2.0.0", "ms@latest: 2.0.0", "'ms@>2': 2.0.0", "ms:optional: 2.0.0", "'m*x': 2.0.0",
@@ -2232,14 +2237,43 @@ test("pnpm importers settle peers from the section that installs them", async (c
   assert.equal(absent.precision, "overapprox");
 });
 
+test("pnpm importers do not join sections that lock the same name", async (context) => {
+  const manifest = { dependencies: { ms: "^2.1.0" } };
+  const packages = ["ms@2.1.3", "ms@2.1.4"];
+  const entry = pnpmLockedImport("dependencies", "ms", "^2.1.0", "2.1.3");
+  const both = ["pnpm:ms@2.1.3", "pnpm:ms@2.1.4"];
+  for (const [label, app, expected] of [
+    ["one section", entry, ["pnpm:ms@2.1.3"]],
+    ["beside a config dependency", `${pnpmLockedImport("configDependencies", "ms", "2.1.4", "2.1.4")}${entry}`, ["pnpm:ms@2.1.3"]],
+    ["halves in two sections", "    dependencies:\n      ms:\n        specifier: ^2.1.0\n    devDependencies:\n      ms:\n        version: 2.1.3\n", both],
+    ["complete in two sections", `${entry}${pnpmLockedImport("devDependencies", "ms", "^2.1.0", "2.1.3")}`, both],
+    ["in three sections", `${entry}${pnpmLockedImport("devDependencies", "ms", "^2.1.0", "2.1.3")}${pnpmLockedImport("optionalDependencies", "ms", "^2.1.0", "2.1.3")}`, both],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, { manifest, app, packages });
+    assert.deepEqual(selection.externalInstances.map((instance) => instance.locator), expected, label);
+  }
+});
+
 test("pnpm importers reject a version that contradicts its specifier", async (context) => {
-  const selection = await pnpmAppSelection(context, {
-    manifest: { dependencies: { ms: "^2.1.0" } },
-    app: pnpmLockedImport("dependencies", "ms", "^2.1.0", "2.0.0"),
-    packages: ["ms@2.0.0", "ms@2.1.3"],
-  });
-  assert.deepEqual(selection.externalInstances.map((instance) => instance.locator), ["pnpm:ms@2.1.3"]);
-  assert.equal(selection.reason, null);
+  for (const [specifier, locked, contradicts] of [
+    ["^2.1.0", "2.0.0", true],
+    ["^2", "3.0.0", true],
+    ["^2", "2.5.0", false],
+    ["~2", "2.5.0", false],
+    ["~2.1", "2.2.0", true],
+    ["^2.1", "2.0.9", true],
+    ["^2.1", "2.5.0", false],
+    ["^0", "0.5.0", false],
+    ["^0.0", "0.0.5", false],
+    ["^0.3", "0.4.0", true],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      manifest: { dependencies: { ms: specifier } },
+      app: pnpmLockedImport("dependencies", "ms", specifier, locked),
+      packages: [`ms@${locked}`, "ms@2.1.3"],
+    });
+    assert.equal(selection.reason === "package_instance_from_lockfile_importer", !contradicts, `${specifier} ${locked}`);
+  }
 });
 
 test("pnpm importers separate workspace owners and preserve export conditions", async (context) => {
