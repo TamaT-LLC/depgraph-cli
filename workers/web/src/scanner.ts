@@ -5,6 +5,7 @@ import ts from "typescript";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
+  INVALID_PACKAGE_NAME_REASON,
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
@@ -54,6 +55,7 @@ import type {
   TypeScriptDependencyValidationSource,
   TypeScriptRawCallSource,
   TypeScriptRawDependencyDelta,
+  TypeScriptRawCallSite,
   TypeScriptRawDependencySite,
   TypeScriptRawDependencyTarget,
 } from "./typescript-dependencies";
@@ -1471,6 +1473,31 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
+/** A call through a binding leads to an external package only if the import of the binding does. */
+function withoutInvalidPackages(
+  calls: readonly TypeScriptRawCallSite[],
+  sites: readonly TypeScriptRawDependencySite[],
+): TypeScriptRawCallSite[] {
+  const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
+  const reasons = new Map(sites
+    .filter(({ reason }) => reason?.split(",").includes(INVALID_PACKAGE_NAME_REASON))
+    .map((site) => [keyOf(site.evidence.relativePath, site.moduleSpecifier), site.reason]));
+  return calls.map((call) => {
+    const reason = reasons.get(keyOf(call.evidence.relativePath, call.moduleSpecifier));
+    if (reason === undefined || call.status !== "external") return call;
+    return {
+      ...call,
+      dispatch: "dynamic",
+      status: "unresolved",
+      precision: "heuristic",
+      reason,
+      targets: [{ kind: "unknown" }],
+      targetConditions: [call.condition],
+      evidence: { ...call.evidence, targetBasis: "unresolved" },
+    };
+  });
+}
+
 async function refineTypeScriptDependencyDelta(
   delta: TypeScriptRawDependencyDelta,
   definitions: TypeScriptRawDefinitionDelta,
@@ -1747,7 +1774,7 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined };
+  const result = { ...delta, sites: refined, calls: withoutInvalidPackages(delta.calls, refined) };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,

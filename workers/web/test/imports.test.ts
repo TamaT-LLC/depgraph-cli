@@ -1134,7 +1134,7 @@ test("only a specifier that can name an npm package, or that the repository list
     const { status, reason } = await resolver.resolve(rawDependency(specifier), path.join(root, "src", "main.ts"), workspace.packages[0]!);
     return [status, reason];
   };
-  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "raw-loader?esModule=false!./x", "node_modules/x", "@/x?raw", "node_modules?raw"]) {
+  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "raw-loader?esModule=false!./x", "node_modules/x", "@/../package.json", "@installed", "@/x?raw", "node_modules?raw"]) {
     assert.deepEqual([specifier, ...await resolved(specifier)], [specifier, "unresolved", "package_name_invalid"]);
   }
   // The scan read the alias, so the reason also names the missing target.

@@ -1081,6 +1081,9 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
   }
 }
 
+/** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
+export const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
+
 /**
  * Whether a package on npm can have the name, including old names with
  * capitals. `@/x`, `~/x` and `$lib/x` have the shape of a path alias. A few old
@@ -1090,6 +1093,22 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
 function canNamePackage(name: string): boolean {
   return name !== "node_modules"
     && /^(?:@[A-Za-z0-9._-]+\/(?!\.)[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)$/u.test(name);
+}
+
+/** Every distinct reason, with one for a path alias that leads to no file. */
+function unresolvedReasons(missedAlias: AliasLookup | null, reasons: ReadonlyArray<string | null | undefined>): string {
+  const aliasReason = missedAlias === null ? [] : ["path_alias_target_not_found"];
+  const known = reasons.filter((reason): reason is string => typeof reason === "string" && reason !== "");
+  return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
+}
+
+function hasMissedBases(alias: AliasLookup | null): boolean {
+  return alias !== null && alias.missedBases.length > 0;
+}
+
+/** Whether the name is a directory of `node_modules`. `@scope` holds packages, and `@/..` leads out of its scope. */
+function canBeInstalled(name: string): boolean {
+  return /^(?:@[^/]*\/[^/]+|[^@/][^/]*)$/u.test(name) && !/(?:^|\/)\.{1,2}$/u.test(name);
 }
 
 /** `virtual:x` and `https://host/x` belong to a loader or a host, which the scan does not judge. */
@@ -1103,11 +1122,12 @@ function hasScheme(specifier: string): boolean {
  */
 function withoutQuery(specifier: string): string {
   if (hasScheme(specifier) || specifier.includes("!")) return specifier;
-  const end = specifier.search(/[?#]/u);
+  // A `#` at the start names an import of the package itself.
+  const end = specifier.search(/(?<!^)[?#]/u);
   return end < 0 ? specifier : specifier.slice(0, end);
 }
 
-function packageNameOf(specifier: string): string {
+export function packageNameOf(specifier: string): string {
   const segments = withoutQuery(specifier).split("/");
   return segments.slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
 }
@@ -2527,11 +2547,6 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  /** Whether a pattern other than the catch-all `*` matches the specifier and finds no file. */
-  #hasSpecificAlias(specifier: string, owner: PackageRecord): boolean {
-    return (this.#resolveAlias(specifier, owner, false)?.missedBases.length ?? 0) > 0;
-  }
-
   #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
     for (const rule of this.#aliasRules.get(owner.id) ?? []) {
@@ -2726,6 +2741,7 @@ export class ModuleResolver {
 
   async #isInstalled(owner: PackageRecord, specifier: string, lookupDirectory: string): Promise<boolean> {
     const packageName = packageNameOf(specifier);
+    if (!canBeInstalled(packageName)) return false;
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
   }
@@ -3151,15 +3167,12 @@ export class ModuleResolver {
     moduleKind: ModuleResolutionKind,
     seen: ReadonlySet<string>,
     depth: number,
-    aliasMissed: boolean,
+    /** The path alias that matches the specifier and leads to no file. */
+    missedAlias: AliasLookup | null,
   ): Promise<Resolution> {
     const effectiveTypes = dependency.typeOnly || dependency.useTypesCondition === true;
     const prefixReasons = (...reasons: Array<string | null | undefined>): string => (
-      [...new Set([
-        ...(aliasMissed ? ["path_alias_target_not_found"] : []),
-        ...reasons,
-      ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
-      || "package_import_target_not_found"
+      unresolvedReasons(missedAlias, reasons) || "package_import_target_not_found"
     );
     const resolveOwnFile = (target: string): Resolution => {
       const { files, candidates } = this.#packageFiles(owner, target, effectiveTypes);
@@ -3188,7 +3201,7 @@ export class ModuleResolver {
           owner,
           seen,
           depth + 1,
-          false,
+          null,
           owner.absolutePath,
         )
     ));
@@ -3280,7 +3293,7 @@ export class ModuleResolver {
     const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner);
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;
-    const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, false, sourceDir);
+    const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, null, sourceDir);
     this.#resolveCache.set(cacheKey, pending);
     return pending;
   }
@@ -3291,7 +3304,8 @@ export class ModuleResolver {
     owner: PackageRecord,
     seen: ReadonlySet<string>,
     depth: number,
-    aliasMissed: boolean,
+    /** The path alias that matches the specifier and leads to no file. */
+    missedAlias: AliasLookup | null,
     bareLookupDirectory: string,
   ): Promise<Resolution> {
     if (!dependency.literal) {
@@ -3350,10 +3364,10 @@ export class ModuleResolver {
         unlocated: NO_UNLOCATED_TARGETS,
       };
     }
-    const aliases = aliasMissed ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
+    const aliases = missedAlias !== null ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
     // TypeScript falls back to ordinary resolution when a pattern finds no file.
     if (aliases?.files.length === 0) {
-      const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
+      const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, aliases, bareLookupDirectory);
       const isLocated = leadsToFileOrBuiltin(fallback)
         || (fallback.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
       if (isLocated) return fallback;
@@ -3375,11 +3389,7 @@ export class ModuleResolver {
       };
     }
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
-      [...new Set([
-        ...(aliasMissed ? ["path_alias_target_not_found"] : []),
-        ...reasons,
-      ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
-      || "package_target_not_found"
+      unresolvedReasons(missedAlias, reasons) || "package_target_not_found"
     );
     if (specifier.startsWith("#")) {
       return await this.#resolvePackageImport(
@@ -3389,7 +3399,7 @@ export class ModuleResolver {
         moduleKind,
         nextSeen,
         depth,
-        aliasMissed,
+        missedAlias,
       );
     }
     const packageName = packageNameOf(specifier);
@@ -3425,9 +3435,9 @@ export class ModuleResolver {
         status: "unresolved",
         precision: "heuristic",
         targets: [],
-        reason: unresolvedReason("package_name_invalid"),
-        // Unless an alias of the repository claims the name, one that the scan did not read may.
-        unlocated: aliasMissed && this.#hasSpecificAlias(specifier, owner) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+        reason: unresolvedReason(INVALID_PACKAGE_NAME_REASON),
+        // Unless an alias of the repository names its target, one that the scan did not read may.
+        unlocated: hasMissedBases(missedAlias) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
       };
     }
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {

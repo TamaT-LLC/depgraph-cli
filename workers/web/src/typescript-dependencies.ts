@@ -41,7 +41,7 @@ import type {
   TypeScriptSemanticIssue,
   TypeScriptSemanticSource,
 } from "./typescript-semantic";
-import { isRuntimeProvidedModule, scanTypeScriptSyntaxTokens } from "./imports";
+import { isRuntimeProvidedModule, packageNameOf, scanTypeScriptSyntaxTokens } from "./imports";
 import { nodeBuiltinLocator } from "./node-builtins";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
 import {
@@ -994,11 +994,6 @@ function qualifiedIdentifierPath(node: Node): Identifier[] {
   return [];
 }
 
-function packageName(specifier: string): string {
-  const parts = specifier.split("/");
-  return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0] ?? specifier;
-}
-
 /** Externals whose identity is fixed by the compiler, Node, or a host runtime rather than an install. */
 function canonicalExternalLocator(locator: string): boolean {
   return locator.startsWith("typescript:stdlib:") || locator.startsWith("node:") || isRuntimeProvidedModule(locator);
@@ -1008,7 +1003,7 @@ function externalTarget(specifier: string, symbolName?: string): TypeScriptRawDe
   const identity = specifier.startsWith("typescript:stdlib:")
     ? specifier
     : nodeBuiltinLocator(specifier)
-      ?? (isRuntimeProvidedModule(specifier) ? specifier : `npm:${packageName(specifier)}`);
+      ?? (isRuntimeProvidedModule(specifier) ? specifier : `npm:${packageNameOf(specifier)}`);
   return {
     kind: "external",
     locator: identity,
