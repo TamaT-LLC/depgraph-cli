@@ -2707,8 +2707,26 @@ fn add_static_source_imports(
             Vec::new()
         };
         for specifier in imports {
+            let units_named = |package: &str| {
+                let scope = context
+                    .web
+                    .scopes
+                    .get(&owner_id)
+                    .unwrap_or(&owner.unit_root);
+                context
+                    .web
+                    .name_index
+                    .get(&(scope.clone(), package.to_owned()))
+                    .map(Vec::as_slice)
+            };
             let alias = (!specifier.starts_with(['.', '/']))
-                .then(|| web_resolution::resolve_alias(&path_options, &specifier, files, units))
+                .then(|| {
+                    let named = || match units_named(web_import_package_name(&specifier)) {
+                        Some([id]) => Some(id.clone()),
+                        _ => None,
+                    };
+                    web_resolution::resolve_alias(&path_options, &specifier, files, units, named)
+                })
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
@@ -2719,17 +2737,7 @@ fn add_static_source_imports(
                 (None, AnalysisDependencyResolution::External)
             } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {
                 let package = web_import_package_name(&specifier);
-                let scope = context
-                    .web
-                    .scopes
-                    .get(&owner_id)
-                    .unwrap_or(&owner.unit_root);
-                match context
-                    .web
-                    .name_index
-                    .get(&(scope.clone(), package.to_owned()))
-                    .map(Vec::as_slice)
-                {
+                match units_named(package) {
                     Some([id]) => (Some(id.clone()), AnalysisDependencyResolution::Resolved),
                     Some(_) => (None, AnalysisDependencyResolution::Unknown),
                     None => {

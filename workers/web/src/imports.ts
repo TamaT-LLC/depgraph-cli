@@ -2124,15 +2124,20 @@ function configsByDirectory(files: readonly string[]): Map<string, string> {
   )));
 }
 
-/** The nearest directory at or above the file, within the repository, that has an entry. */
-function nearestDirectory(root: string, file: string, entries: ReadonlyMap<string, unknown>): string | undefined {
-  let directory = path.dirname(file);
-  while (!entries.has(directory)) {
-    const parent = path.dirname(directory);
-    if (!isWithinRoot(root, parent) || parent === directory) return undefined;
-    directory = parent;
-  }
-  return directory;
+type DirectoryLookup = (directory: string) => string | undefined;
+
+/** Finds the nearest directory at or above another, within the repository, that has an entry. Remembers each answer. */
+function nearestDirectoryIn(root: string, entries: ReadonlyMap<string, unknown>): DirectoryLookup {
+  const known = new Map<string, string | undefined>();
+  const search = (directory: string): string | undefined => {
+    if (entries.has(directory)) return directory;
+    return directory === root || !isWithinRoot(root, directory) ? undefined : nearest(path.dirname(directory));
+  };
+  const nearest: DirectoryLookup = (directory) => {
+    if (!known.has(directory)) known.set(directory, search(directory));
+    return known.get(directory);
+  };
+  return nearest;
 }
 
 /** Reads `paths`, relative to the config which declares it as in the bundled TS 7 resolver; `baseUrl` is deliberately not applied. */
@@ -2223,10 +2228,9 @@ export class ModuleResolver {
   /** Keyed by the directory of the root config. */
   readonly #projectGroups = new Map<string, ProjectGroup>();
   readonly #projectsByFile = new Map<string, readonly TypeScriptProject[]>();
-  /** The rules that apply to at least one source, in the order of the sources. */
-  readonly #sourceAliasRules = new Set<readonly AliasRule[]>();
-  /** Whether a parent that was not read may replace some of `#sourceAliasRules`. */
-  #hasUnknownAliasRules = false;
+  /** The projects that apply to at least one source, in the order of the sources. */
+  readonly #sourceProjects = new Set<TypeScriptProject>();
+  readonly #nearestProjectGroup: DirectoryLookup;
   /** Keyed by the config that declares `paths`. */
   readonly #aliasRules = new Map<Record<string, unknown>, ParsedAliasRules>();
   readonly #staticConfigFiles = new Set<string>();
@@ -2248,6 +2252,7 @@ export class ModuleResolver {
 
   private constructor(workspace: Workspace, allFiles: string[]) {
     this.#root = workspace.root;
+    this.#nearestProjectGroup = nearestDirectoryIn(workspace.root, this.#projectGroups);
     this.#workspace = workspace;
     this.#fileSet = new Set(allFiles.map((file) => path.resolve(file)));
   }
@@ -2356,7 +2361,8 @@ export class ModuleResolver {
 
   typeScriptStaticConfig(requests: readonly TypeScriptPathRequest[] = []): TypeScriptStaticConfig {
     const paths = new Map<string, string[]>();
-    const sourceMappings = [...this.#sourceAliasRules].map(pathMappingsOf);
+    const sourceProjects = [...this.#sourceProjects];
+    const sourceMappings = [...new Set(sourceProjects.map(({ rules }) => rules))].map(pathMappingsOf);
     const projectPatternSequences = sourceMappings.map((mappings) => [...mappings.keys()]);
     const firstPatternSequence = projectPatternSequences[0] ?? [];
     const sharedPatternOrder = projectPatternSequences.every((patterns) => (
@@ -2365,7 +2371,7 @@ export class ModuleResolver {
     ));
     const projectPatterns = new Set(projectPatternSequences.flat());
     const projectPatternList = [...projectPatterns];
-    if (sharedPatternOrder && !this.#hasUnknownAliasRules) {
+    if (sharedPatternOrder && sourceProjects.every(({ knowsRules }) => knowsRules)) {
       for (const [pattern, replacements] of sourceMappings[0] ?? []) {
         if (typeScriptPathPatternCanMatchNodeBuiltin(pattern)) continue;
         if (sourceMappings.every((mappings) => {
@@ -2437,11 +2443,12 @@ export class ModuleResolver {
   }
 
   #configReaders(sources: readonly string[], configs: ReadonlyMap<string, string>): Map<string, Set<PackageRecord>> {
+    const nearestConfig = nearestDirectoryIn(this.#root, configs);
     const directories = [...configs.keys()].sort(compareUtf8);
     const readers = new Map(directories.map((directory) => [directory, new Set<PackageRecord>()]));
     for (const record of this.#workspace.packages) readers.get(path.resolve(record.absolutePath))?.add(record);
     for (const file of sources) {
-      const directory = nearestDirectory(this.#root, file, configs);
+      const directory = nearestConfig(path.dirname(file));
       if (directory !== undefined) readers.get(directory)!.add(owningPackage(this.#workspace, file));
     }
     return new Map([...readers].filter(([, records]) => records.size > 0));
@@ -2457,8 +2464,7 @@ export class ModuleResolver {
     }
     for (const file of sources) {
       const projects = this.#projectsOf(file);
-      for (const { rules } of projects) this.#sourceAliasRules.add(rules);
-      this.#hasUnknownAliasRules ||= projects.some(({ knowsRules }) => !knowsRules);
+      for (const project of projects) this.#sourceProjects.add(project);
       if (projects.some(({ hasIssue }) => hasIssue)) this.#unresolvedConfigReaders.add(owningPackage(this.#workspace, file));
     }
   }
@@ -2515,7 +2521,7 @@ export class ModuleResolver {
   #projectsOf(sourceFile: string): readonly TypeScriptProject[] {
     const cached = this.#projectsByFile.get(sourceFile);
     if (cached !== undefined) return cached;
-    const directory = nearestDirectory(this.#root, sourceFile, this.#projectGroups);
+    const directory = this.#nearestProjectGroup(path.dirname(sourceFile));
     const projects = directory === undefined ? [WITHOUT_PROJECT] : projectsContaining(this.#projectGroups.get(directory)!, repositoryPath(this.#root, sourceFile));
     this.#projectsByFile.set(sourceFile, projects);
     return projects;
@@ -3636,7 +3642,7 @@ function resolutionOfAlias({ files, uncertainty }: ProjectAliasLookup): Resoluti
     ...(uncertainty === null ? { status: "resolved", precision: "exact" } : { status: "candidates", precision: "overapprox" }),
     targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
     reason: uncertainty,
-    ...(uncertainty === UNKNOWN_CONFIG_REASON ? { mayHaveOtherTargets: true } : {}),
+    ...(uncertainty === UNKNOWN_CONFIG_REASON ? { mayHaveOtherTargets: true, unlocated: UNKNOWN_TARGETS } : {}),
   };
 }
 
@@ -3666,8 +3672,9 @@ function isExactInEveryProject({ uncertainty }: ProjectAliasLookup, ordinary: Re
  * alias. `isKnown` is `false` for a package that is only a guess from the name.
  */
 function withOrdinaryTargets(aliases: ProjectAliasLookup, resolution: Resolution, isKnown: boolean): Resolution {
-  const unlocated = resolution.unlocated === undefined ? {} : { unlocated: resolution.unlocated };
-  const ofAlias = { ...resolutionOfAlias(aliases), ...unlocated };
+  const ofAlias = resolutionOfAlias(aliases);
+  const unlocated = [ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? []);
+  if (unlocated.length > 0) ofAlias.unlocated = mergeUnlocatedTargets(unlocated);
   if (!isKnown || resolution.targets.length === 0) return { ...ofAlias, mayHaveOtherTargets: true };
   return mergedTargets(aliases, ofAlias, resolution);
 }
@@ -3680,6 +3687,7 @@ function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolut
   return {
     ...ofAlias,
     targets: entries.map(([entry]) => entry!.target),
+    mayHaveOtherTargets: entries.length === 1 || [ofAlias, resolution].some((outcome) => outcome.mayHaveOtherTargets),
     targetConditions,
     condition: canonicalizeCondition({ op: "any", conditions: targetConditions }),
   };

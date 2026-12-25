@@ -172,6 +172,21 @@ test("a project without the alias keeps a declared package that is not installed
   assert.deepEqual(library.unlocated?.packages.map((entry) => entry.missingPaths.includes("packages/lib/dist/index.js")), [true]);
 });
 
+test("one target that some project may replace is not treated as the only one", async (context) => {
+  const { resolver, root, workspace } = await resolverFor(context, {
+    "package.json": { ...PACKAGE, workspaces: ["packages/*"], dependencies: { "@app/lib": "workspace:*" } },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { compilerOptions: { paths: { "@app/lib": ["./packages/lib/index.ts"] } }, include: ["src"] },
+    // The package that this one extends may set `paths`.
+    "tsconfig.server.json": { extends: "@example/tsconfig/server.json", include: ["src"] },
+    "packages/lib/package.json": { name: "@app/lib", version: "1.0.0", exports: "./index.ts" },
+    "packages/lib/index.ts": "export {};",
+    "src/main.ts": "export {};",
+  });
+  const { status, targets, mayHaveOtherTargets, unlocated } = await resolver.resolve(importOf("@app/lib"), path.join(root, "src/main.ts"), workspace.packages.find(({ name }) => name === "app")!);
+  assert.deepEqual([status, targets.length, mayHaveOtherTargets, unlocated?.complete], ["candidates", 1, true, false]);
+});
+
 test("a package import through an uncertain alias stays uncertain", async (context) => {
   const { resolve } = await resolverFor(context, {
     "package.json": { ...PACKAGE, imports: { "#x": "@/x" } },

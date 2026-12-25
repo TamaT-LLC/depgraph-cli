@@ -131,7 +131,7 @@ function includePattern(segments: readonly string[]): string[][] {
 
 /** The text that every match starts with: the segments before the first wildcard. */
 function literalStart(pattern: readonly string[]): string {
-  const wildcard = pattern.findIndex((segment) => /[*?]/u.test(segment));
+  const wildcard = pattern.findIndex((segment) => WILDCARD.test(segment));
   return pattern.slice(0, wildcard < 0 ? pattern.length : wildcard).join("/");
 }
 

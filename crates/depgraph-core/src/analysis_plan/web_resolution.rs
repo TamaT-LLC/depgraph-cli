@@ -198,35 +198,32 @@ impl WebInputs {
     }
 }
 
-/// Every project of the source counts. The projects disagree when they name two
-/// owners or when only some find a file, and one with unknown options might.
-/// Then no single unit is the target.
+/// Every project of the source counts, and one without the alias means the unit
+/// that `named` finds for the package name. When they do not all name one
+/// owner, or one has unknown options, no single unit is the target.
 pub(super) fn resolve_alias(
     path_options: &[Option<&PathOptions>],
     specifier: &str,
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],
+    named: impl Fn() -> Option<String>,
 ) -> Option<AliasTarget> {
     let targets = path_options
         .iter()
-        .flatten()
-        .filter_map(|paths| paths.resolve(specifier, files, units))
+        .map(|paths| paths.map(|paths| paths.resolve(specifier, files, units)))
         .collect::<Vec<_>>();
+    let mut found = targets.iter().flatten().flatten();
+    if !found.clone().any(|(owner, _)| owner.is_some()) {
+        return found.next().cloned();
+    }
     let owners = targets
-        .iter()
-        .filter_map(|(owner, _)| owner.as_ref())
-        .collect::<Vec<_>>();
-    match owners.first() {
-        Some(owner)
-            if owners.len() == path_options.len() && owners.iter().all(|other| other == owner) =>
-        {
-            Some((
-                Some((*owner).clone()),
-                AnalysisDependencyResolution::Resolved,
-            ))
-        }
-        Some(_) => Some((None, AnalysisDependencyResolution::Unknown)),
-        None => targets.into_iter().next(),
+        .into_iter()
+        .map(|target| target?.map_or_else(&named, |(owner, _)| owner))
+        .collect::<BTreeSet<_>>();
+    let mut owners = owners.into_iter();
+    match (owners.next(), owners.next()) {
+        (Some(Some(owner)), None) => Some((Some(owner), AnalysisDependencyResolution::Resolved)),
+        _ => Some((None, AnalysisDependencyResolution::Unknown)),
     }
 }
 
@@ -476,16 +473,15 @@ impl ProjectLoader<'_> {
             }
             if parent_config.patterns_defined {
                 // These replace whatever an earlier parent sets, read or not.
-                interpreted = !is_cut_short;
+                interpreted = true;
                 config.patterns_defined = true;
                 config.patterns = parent_config.patterns;
                 config.origin = parent_config.origin;
             }
         }
         if let Some(patterns) = declared_patterns(&value) {
-            // These replace whatever a parent sets, read or not. TypeScript
-            // rejects a config that was cut short, so its options stay unknown.
-            interpreted = !is_cut_short;
+            // These replace whatever a parent sets, read or not.
+            interpreted = true;
             config.patterns_defined = true;
             config.patterns = Rc::new(patterns);
             config.origin = directory.to_owned();
@@ -498,7 +494,8 @@ impl ProjectLoader<'_> {
             sources,
             is_readable: true,
             is_cut_short,
-            paths: interpreted.then_some(config),
+            // TypeScript rejects a config that extends itself, so its options stay unknown.
+            paths: (interpreted && !is_cut_short).then_some(config),
             file_lists: inherited_lists.overridden_by(FileLists::read(directory, &value)),
             references: referenced_configs(directory, &value),
         })

@@ -715,6 +715,31 @@ fn a_containing_project_with_unknown_aliases_leaves_the_target_open() -> Result<
 }
 
 #[test]
+fn a_project_without_the_alias_uses_the_package_name() -> Result<()> {
+    for (target, expected) in [
+        ("one", AnalysisDependencyResolution::Resolved),
+        ("two", AnalysisDependencyResolution::Unknown),
+    ] {
+        let client = format!(
+            r#"{{"include":["src"],"compilerOptions":{{"paths":{{"one":["../../packages/{target}/value.ts"]}}}}}}"#
+        );
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.client.json"},{"path":"./tsconfig.server.json"}]}"#,
+            ),
+            ("apps/web/tsconfig.client.json", &client),
+            ("apps/web/tsconfig.server.json", r#"{"include":["src"]}"#),
+            ("apps/web/src/main.ts", "import { value } from 'one';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        let owner = (expected == AnalysisDependencyResolution::Resolved).then_some(one);
+        assert_eq!(only_web_import(&plan), (owner, expected), "{target}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_malformed_referenced_config_contains_no_source() -> Result<()> {
     let plan = plan_with_web_configs(&[
         (

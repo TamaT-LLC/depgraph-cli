@@ -165,6 +165,15 @@ impl ProjectFiles {
 }
 
 fn includes_path(pattern: &[String], segments: &[&str]) -> bool {
+    // Most files are far from most of the projects that a config references.
+    let is_reachable = pattern
+        .iter()
+        .take_while(|segment| !segment.contains(['*', '?']))
+        .zip(segments)
+        .all(|(expected, segment)| expected == segment);
+    if !is_reachable {
+        return false;
+    }
     let pattern = pattern.iter().map(String::as_str);
     glob_segments(pattern, segments, matches_included_segment)[segments.len()]
 }
