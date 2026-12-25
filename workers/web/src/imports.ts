@@ -93,7 +93,7 @@ export interface Resolution {
   unlocated?: UnlocatedTargets;
 }
 
-interface PackageFileLookup {
+interface FileLookup {
   files: string[];
   /** The files, or every path that was tried when there are none. */
   candidates: string[];
@@ -2277,8 +2277,8 @@ export class ModuleResolver {
             safe = false;
             break;
           }
-          const aliasTargets = this.#resolveAlias(specifier, owner, false);
-          if (aliasTargets === null || aliasTargets.length !== 1) {
+          const aliasTargets = this.#resolveAlias(specifier, owner, false)?.files;
+          if (aliasTargets === undefined || aliasTargets.length !== 1) {
             safe = false;
             break;
           }
@@ -2472,7 +2472,7 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): string[] | null {
+  #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): FileLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
     for (const rule of this.#aliasRules.get(owner.id) ?? []) {
       const star = rule.pattern.indexOf("*");
@@ -2497,17 +2497,20 @@ export class ModuleResolver {
       if (selected === undefined || (!selected.exact && match.prefixLength > selected.prefixLength)) selected = match;
     }
     if (selected === undefined) return null;
-    for (const replacement of selected.rule.replacements) {
-      const resolved = this.#resolveFileBase(path.resolve(
-        selected.rule.basePath,
-        replacement.replaceAll("*", () => selected.capture),
-      ), new Set(), 0, stripSpecifierSuffix, !stripSpecifierSuffix);
+    const bases = selected.rule.replacements.map((replacement) => (
+      path.resolve(selected.rule.basePath, replacement.replaceAll("*", () => selected.capture))
+    ));
+    for (const base of bases) {
+      const resolved = this.#resolveFileBase(base, new Set(), 0, stripSpecifierSuffix, !stripSpecifierSuffix);
       if (resolved.length === 0) continue;
       // `compilerOptions.paths` replacements are ordered fallbacks. Once a
       // replacement resolves, later entries are not alternative targets.
-      return [...new Set(resolved)].sort(compareUtf8);
+      const files = [...new Set(resolved)].sort(compareUtf8);
+      return { files, candidates: files };
     }
-    return [];
+    // The pattern `*` matches every import, so it does not say where one leads.
+    const named = selected.rule.pattern === "*" ? [] : bases;
+    return { files: [], candidates: named.flatMap((base) => this.#lookupCandidates(base, !stripSpecifierSuffix)) };
   }
 
   async #workspacePackageTargets(
@@ -2525,7 +2528,7 @@ export class ModuleResolver {
     searchComplete: boolean;
   }> {
     const subpath = subpathOf(specifier);
-    const lookups = new Map<string, PackageFileLookup>();
+    const lookups = new Map<string, FileLookup>();
     const findFiles = (target: string): string[] => (
       memoizeTarget(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
     );
@@ -2610,20 +2613,29 @@ export class ModuleResolver {
     return this.#directoryPackageEntries.get(base) ?? [];
   }
 
-  /** The paths that a lookup tries for one base. */
-  #candidatesAt(base: string, record: PackageRecord, typeOnly: boolean): string[] {
+  /** The paths that `#resolveFileBase` tries. */
+  #lookupCandidates(base: string, typeOnly: boolean): string[] {
+    return this.#lookupBases(base).flatMap((item) => this.#candidatesAt(item, typeOnly));
+  }
+
+  #isNamedPackage(directory: string): boolean {
+    const record = packageAt(this.#workspace, directory);
+    return record !== undefined && hasPackageName(record);
+  }
+
+  #candidatesAt(base: string, typeOnly: boolean): string[] {
     const candidates = fileBaseCandidates(base, true, !typeOnly, typeOnly);
-    // An entry that names the directory of the package does not mean the files beside it.
-    if (base === record.absolutePath) return candidates.filter((file) => file !== base && isWithinRoot(base, file));
+    // An entry that names the directory of a package does not mean the files beside it.
+    if (this.#isNamedPackage(base)) return candidates.filter((file) => file !== base && isWithinRoot(base, file));
     // A type-only lookup skips a target that TypeScript cannot load, such as .astro or .css.
     return typeOnly && path.extname(base) !== "" ? [base, ...candidates] : candidates;
   }
 
-  #packageFiles(record: PackageRecord, target: string, typeOnly: boolean): PackageFileLookup {
+  #packageFiles(record: PackageRecord, target: string, typeOnly: boolean): FileLookup {
     const base = path.resolve(record.absolutePath, target);
     const files = this.#resolveFileBase(base, new Set(), 0, !typeOnly, typeOnly);
     if (files.length > 0) return { files, candidates: files };
-    return { files, candidates: this.#lookupBases(base).flatMap((item) => this.#candidatesAt(item, record, typeOnly)) };
+    return { files, candidates: this.#lookupCandidates(base, typeOnly) };
   }
 
   /** Where a reference leads when its lookups in the package get no edge. */
@@ -2639,6 +2651,17 @@ export class ModuleResolver {
       files: found.map((file) => repositoryPath(this.#root, file)),
       complete,
     };
+  }
+
+  /**
+   * Where a reference leads through a path alias without a file. A path in the
+   * package of the importer is like a missing relative import, which names no
+   * package.
+   */
+  #unlocatedTargetsOfAlias(owner: PackageRecord, candidates: readonly string[]): UnlocatedTargets {
+    const byPackage = Map.groupBy(candidates, (file) => owningPackage(this.#workspace, file));
+    byPackage.delete(owner);
+    return mergeUnlocatedTargets([...byPackage].map(([record, files]) => this.#unlocatedTargetsOfLookup(record, files, true)));
   }
 
   async #resolveWorkspacePackages(
@@ -3257,21 +3280,23 @@ export class ModuleResolver {
     }
     const aliases = aliasMissed ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
     // TypeScript falls back to ordinary resolution when a pattern finds no file.
-    if (aliases !== null && aliases.length === 0) {
+    if (aliases?.files.length === 0) {
       const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
-      return afterMissedAlias(fallback, [owner, packageAt(this.#workspace, path.resolve(this.#root, owner.workspaceRoot))]);
+      if (isLocated(fallback)) return fallback;
+      const unlocated = mergeUnlocatedTargets([this.#unlocatedTargetsOfAlias(owner, aliases.candidates), fallback.unlocated ?? NO_UNLOCATED_TARGETS]);
+      return { ...fallback, unlocated };
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
     if (isRuntimeProvidedModule(specifier) && (aliases === null
-      || (!useTypesCondition && aliases.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
+      || (!useTypesCondition && aliases.files.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
       return builtinResolution(specifier);
     }
     if (aliases !== null) {
       return {
         status: "resolved",
         precision: "exact",
-        targets: aliases.map((absolutePath) => ({ kind: "file", absolutePath })),
+        targets: aliases.files.map((absolutePath) => ({ kind: "file", absolutePath })),
         reason: null,
       };
     }
@@ -3400,21 +3425,9 @@ export class ModuleResolver {
   }
 }
 
-/**
- * The missing file of a path alias is not recorded. It matters when the fallback
- * finds nothing either: no target, or only a package that is not installed and
- * that neither the owner nor the root of its workspace depends on, not even for
- * its types. The lockfile and other manifests can hold an unrelated package of
- * the same name.
- */
-function afterMissedAlias(fallback: Resolution, dependents: ReadonlyArray<PackageRecord | undefined>): Resolution {
-  const isDeclared = (name: string): boolean => dependents.some((record) => (
-    record?.dependencies.has(name) || record?.dependencies.has(declarationTypesSpecifier(name) ?? name)
-  ));
-  const found = fallback.targets.some((target) => (
-    target.kind !== "external_package" || fallback.precision === "exact" || isDeclared(target.name)
-  ));
-  return found ? fallback : { ...fallback, unlocated: { ...(fallback.unlocated ?? NO_UNLOCATED_TARGETS), complete: false } };
+/** The reference leads to a scanned file, a builtin module, or an installed package. */
+function isLocated({ targets, precision }: Resolution): boolean {
+  return targets.some((target) => target.kind === "file" || precision === "exact");
 }
 
 /** One entry per package, in a canonical order. */

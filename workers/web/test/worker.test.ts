@@ -2098,14 +2098,10 @@ test("references to a workspace package without a located file name the package 
   const longOutputs = Array.from({ length: 450 }, (_, index) => `${"d".repeat(600)}${index + 100}.d.ts`);
   const sources: Record<string, string> = {
     "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*", "packages/lib/nested", "packages/app/config"] }),
-    "package-lock.json": JSON.stringify({
-      lockfileVersion: 3,
-      packages: { "node_modules/transitive": { version: "1.0.0" } },
-    }),
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", "@types/scope__typed": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.TAR", neighbor: "link:../../../neighbor", unnamed: "workspace:../unnamed" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.TAR", neighbor: "link:../../../neighbor", unnamed: "workspace:../unnamed" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
@@ -2131,7 +2127,16 @@ test("references to a workspace package without a located file name the package 
       },
     }),
     "packages/app/tsconfig.json": JSON.stringify({
-      compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"], "alias-published": ["./gone.ts"], "@scope/typed": ["./gone.ts"], transitive: ["./gone.ts"], "sealed/hidden": ["./gone.ts"] } },
+      compilerOptions: {
+        paths: {
+          "@demo/undeclared": ["./gone.ts"],
+          "alias-own": ["./gone.ts"],
+          "alias-only": ["../lib/generated/index.ts"],
+          "alias-published": ["../lib/generated/published.ts"],
+          sealed: ["../lib/generated/sealed.ts"],
+          "*": ["../lib/types/*"],
+        },
+      },
     }),
     "packages/app/node_modules/sealed/package.json": JSON.stringify({ name: "sealed", version: "1.0.0", exports: { ".": "./index.js" } }),
     "packages/app/node_modules/sealed/index.js": "export {};\n",
@@ -2162,7 +2167,6 @@ test("references to a workspace package without a located file name the package 
       'import "packed";',
       'import "neighbor";',
       'import "unnamed";',
-      'import "transitive";',
       'import "@demo/undeclared";',
       'import "@demo/ranged/button";',
       'import "@demo/ranged/dist/worker.js?worker";',
@@ -2187,8 +2191,8 @@ test("references to a workspace package without a located file name the package 
       'import type { Typed } from "@demo/lib/typed";',
       'import "alias-only";',
       'import "alias-published";',
-      'import type { Typed } from "@scope/typed";',
-      'import "sealed/hidden";',
+      'import "sealed";',
+      'import "alias-own";',
       'import "./missing";',
       'import "published";',
     ].join("\n"),
@@ -2238,8 +2242,6 @@ test("references to a workspace package without a located file name the package 
     "packages/unbuilt-outside/package.json": JSON.stringify({ name: "@demo/unbuilt-outside", version: "1.0.0", main: "../../output/gone.js" }),
     "output/built.js": "export const value = 1;\n",
     "packages/unnamed/package.json": JSON.stringify({ private: true }),
-    // Another package of the workspace depends on a published `transitive`.
-    "packages/sibling/package.json": JSON.stringify({ name: "sibling", dependencies: { transitive: "^1.0.0" } }),
     "packages/linked/package.json": JSON.stringify({ scripts: { build: "tsc" }, main: "./dist/index.js" }),
     "packages/dotted.root/package.json": JSON.stringify({ name: "@demo/dotted.root", version: "1.0.0", main: ".", types: "../../output/root.d.ts" }),
     "packages/source/package.json": JSON.stringify({ name: "@demo/source", version: "1.0.0", exports: "./index.ts" }),
@@ -2269,8 +2271,8 @@ test("references to a workspace package without a located file name the package 
   });
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
   // Each of these searches meets a limit, a `#` target that it does not follow,
-  // a path alias without a file, or a local dependency on an unknown package.
-  const incompleteSearches = new Set(["@demo/lib/many", "@demo/undeclared", "alias-only", "aliased", "unbuilt", "transitive", "sealed/hidden", "#a0", "#a39", "#c0", "#deep"]);
+  // or a local dependency on an unknown package.
+  const incompleteSearches = new Set(["@demo/lib/many", "aliased", "unbuilt", "#a0", "#a39", "#c0", "#deep"]);
   // One missing condition drops the edge to the file of another one as well.
   const filesWithoutEdge: Record<string, string[]> = {
     "#partial": ["packages/source/index.ts"],
@@ -2329,16 +2331,14 @@ test("references to a workspace package without a located file name the package 
     packed: undefined,
     // The path is outside the repository.
     neighbor: undefined,
-    // Only the lockfile and an unrelated manifest know a package of that name.
-    transitive: [],
     "#card": [target("app", "packages/app/dist/card.json")],
     "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
-    // A path alias without a file falls back to the package of the same name.
-    // Nothing is known of a package that only the alias names.
-    "alias-only": [],
-    "alias-published": undefined,
-    "@scope/typed": undefined,
-    "sealed/hidden": [],
+    // A path alias can name a file of another package. Whether the fallback is
+    // published is unknown until it is installed.
+    "alias-only": [target("@demo/lib", "packages/lib/generated/index.ts")],
+    "alias-published": [target("@demo/lib", "packages/lib/generated/published.ts")],
+    sealed: undefined,
+    "alias-own": undefined,
     "@demo/undeclared": [target("@demo/undeclared", "packages/undeclared/dist/index.js")],
     // A nested manifest names the file of a directory import.
     "@demo/ranged/button": [target(
