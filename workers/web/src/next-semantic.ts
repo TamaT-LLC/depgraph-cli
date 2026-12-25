@@ -30,6 +30,7 @@ import {
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
   frameworkNodeSpan,
+  frameworkSemanticResult,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
@@ -94,15 +95,15 @@ export interface NextSemanticResult {
   diagnostics: Array<Omit<Diagnostic, "id">>;
 }
 
-/** The status, reason and algorithm of a render. An uncertain import stays a candidate also with one target. */
-function renderOutcome(
-  targets: readonly GraphNode[],
-  imported: TypeScriptRawDependencyDelta["sites"][number] | null | undefined,
-  ambiguousReason: string,
-  algorithm: string,
-): [ResolutionStatus, string | null, string | null] {
-  if (targets.length > 1) return ["candidates", ambiguousReason, algorithm];
-  return imported?.status === "candidates" ? ["candidates", imported.reason, algorithm] : ["resolved", null, null];
+type ImportSite = TypeScriptRawDependencyDelta["sites"][number];
+
+/** Whether a render has one certain target. The target of an uncertain import stays a candidate. */
+function hasCertainTarget(targets: readonly GraphNode[], imported: ImportSite | null | undefined): boolean {
+  return targets.length === 1 && imported?.status !== "candidates";
+}
+
+function candidateReason(targets: readonly GraphNode[], imported: ImportSite | null | undefined, ofManyTargets: string): string {
+  return targets.length > 1 ? ofManyTargets : imported?.reason ?? ofManyTargets;
 }
 
 function spanFor(source: string, startOffset: number, endOffset: number): Span {
@@ -840,7 +841,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           }
           const uniqueTargets = [...new Map(targets.map((target) => [target.id, target])).values()]
             .sort((left, right) => compareUtf8(left.id, right.id));
-          const outcome = renderOutcome(uniqueTargets, raw, "multiple_typechecker_component_targets", "next-typechecker-import-binding-v1");
+          const status: ResolutionStatus = hasCertainTarget(uniqueTargets, raw) ? "resolved" : "candidates";
           addRelation(
             sourceComponent,
             uniqueTargets,
@@ -851,7 +852,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
             nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
             sourceComponent.properties.environment as string,
             "next_import_render",
-            ...outcome,
+            status,
+            status === "candidates" ? candidateReason(uniqueTargets, raw, "multiple_typechecker_component_targets") : null,
+            status === "candidates" ? "next-typechecker-import-binding-v1" : null,
             { typescript_site_key: raw?.key ?? "missing" },
           );
           for (const target of uniqueTargets) {
@@ -980,7 +983,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         });
         return;
       }
-      const outcome = renderOutcome(targets, raw, "multiple_dynamic_default_export_targets", "next-typechecker-dynamic-import-v1");
+      const status: ResolutionStatus = hasCertainTarget(targets, raw) ? "resolved" : "candidates";
       addRelation(
         sourceComponent,
         targets,
@@ -991,23 +994,15 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
         sourceComponent.properties.environment as string,
         "next_dynamic_render",
-        ...outcome,
+        status,
+        status === "candidates" ? candidateReason(targets, raw, "multiple_dynamic_default_export_targets") : null,
+        status === "candidates" ? "next-typechecker-dynamic-import-v1" : null,
         { typescript_site_key: raw?.key ?? "missing" },
       );
     });
   }
 
-  return {
-    delta: {
-      nodes: [...nodes.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      sites: [...sites.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      edges: [...edges.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-    },
-    diagnostics: diagnostics.sort((left, right) => compareUtf8(
-      `${left.path ?? ""}\0${left.code}\0${left.message}`,
-      `${right.path ?? ""}\0${right.code}\0${right.message}`,
-    )),
-  };
+  return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
 }
 
 function positionOffset(source: string, line: number, column: number): number {

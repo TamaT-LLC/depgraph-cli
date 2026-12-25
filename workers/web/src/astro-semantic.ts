@@ -13,6 +13,7 @@ import {
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
   frameworkNodeSpan,
+  frameworkSemanticResult,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import {
@@ -1158,15 +1159,5 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     }
   }
 
-  return {
-    delta: {
-      nodes: [...nodes.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      sites: [...sites.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      edges: [...edges.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-    },
-    diagnostics: diagnostics.sort((left, right) => compareUtf8(
-      `${left.path ?? ""}\0${left.code}\0${left.message}`,
-      `${right.path ?? ""}\0${right.code}\0${right.message}`,
-    )),
-  };
+  return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
 }
