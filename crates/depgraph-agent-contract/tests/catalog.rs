@@ -1531,6 +1531,19 @@ fn find_property<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
 }
 
 #[test]
+fn impact_path_schemas_declare_the_component_byte_limit() {
+    let catalog = ToolCatalog::for_capabilities(&DepgraphCapabilitySet::read_only()).unwrap();
+    let input = catalog.tool("graph_impact_get").unwrap().input_schema();
+    let properties = &input["properties"];
+    let path = &properties["paths"]["items"]["allOf"][0];
+    let file = &properties["selector"]["oneOf"][1]["allOf"][0];
+    for schema in [path, file] {
+        assert_eq!(schema["x-depgraph-maxComponentUtf8Bytes"], 255);
+        assert_eq!(schema["x-depgraph-maxUtf8Bytes"], 4096);
+    }
+}
+
+#[test]
 fn impact_file_selectors_reject_invalid_path_components_like_paths() {
     let catalog = ToolCatalog::for_capabilities(&DepgraphCapabilitySet::read_only()).unwrap();
     let input = Value::Object(
@@ -1564,6 +1577,9 @@ fn impact_file_selectors_reject_invalid_path_components_like_paths() {
         assert!(!validator.is_valid(&json!({"paths":[path]})), "{path}");
     }
     assert!(validator.is_valid(&json!({"selector": format!("file:src/{}", "a".repeat(255))})));
+    let path = format!("src/{}", "あ".repeat(85));
+    assert!(validator.is_valid(&json!({"paths": [path]})));
+    assert!(validator.is_valid(&json!({"selector": format!("file:{path}")})));
     assert!(validator.is_valid(&json!({"selector":"file:src/nulled.rs"})));
 }
 

@@ -5209,6 +5209,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn impact_paths_and_file_selectors_enforce_component_utf8_bytes() {
+        for (component, valid) in [
+            ("あ".repeat(85), true),
+            ("あ".repeat(86), false),
+            (format!("{}a", "あ".repeat(85)), false),
+        ] {
+            for path in [component.clone(), format!("src/{component}/lib.rs")] {
+                for input in [
+                    json!({"paths": [&path]}),
+                    json!({"selector": format!("file:{path}")}),
+                ] {
+                    let target = decode_arguments::<GraphImpactArguments>(
+                        input.as_object().unwrap().clone(),
+                    )
+                    .and_then(GraphImpactArguments::into_target);
+                    assert_eq!(target.is_ok(), valid, "{input}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn issue_543_hotspot_cursor_input_keeps_legacy_keys_without_result_filter() {
         let unfiltered = HealthHotspotsRequest::try_new(
             MAX_HEALTH_CHURN_COMMITS,

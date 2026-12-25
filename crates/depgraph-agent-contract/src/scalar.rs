@@ -2,7 +2,8 @@ use std::{borrow::Cow, convert::Infallible, fmt, str::FromStr};
 
 use depgraph_core::{
     DepgraphServiceError, RepositoryRelativePath as CoreRepositoryRelativePath,
-    SnapshotLocator as CoreSnapshotLocator, service::MAX_REPOSITORY_PATH_BYTES,
+    SnapshotLocator as CoreSnapshotLocator,
+    service::{MAX_REPOSITORY_PATH_BYTES, MAX_REPOSITORY_PATH_COMPONENT_BYTES},
 };
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
@@ -230,6 +231,7 @@ pub(crate) fn repository_path_schema(file_selector: bool) -> Schema {
         ("", r"/\\:\u0000")
     };
     let start = format!("(?:^{prefix}|/)");
+    let overlong = MAX_REPOSITORY_PATH_COMPONENT_BYTES + 1;
     let device = concat!(
         r"(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|",
         r"[Nn][Uu][Ll]|[Cc][Ll][Oo][Cc][Kk]\$|[Cc][Oo][Nn][Ii][Nn]\$|",
@@ -243,9 +245,13 @@ pub(crate) fn repository_path_schema(file_selector: bool) -> Schema {
                 "minLength": prefix.len()+1,
                 "maxLength": MAX_REPOSITORY_PATH_BYTES,
                 "x-depgraph-maxUtf8Bytes": MAX_REPOSITORY_PATH_BYTES,
+                "x-depgraph-maxComponentUtf8Bytes": MAX_REPOSITORY_PATH_COMPONENT_BYTES,
+                "description": format!(
+                    "パスの各成分（file: 接頭辞を除く）は UTF-8 で最大 {MAX_REPOSITORY_PATH_COMPONENT_BYTES} バイトです。標準 JSON Schema の文字数制限は近似のため、実行時に全体と各成分のバイト数を検証します。"
+                ),
                 "pattern": format!(r"^{prefix}[^{invalid}]+(?:/[^{invalid}]+){{0,255}}$")
             },
-            { "not": { "pattern": format!(r"{start}[^/\\:\u0000]{{256}}") } },
+            { "not": { "pattern": format!(r"{start}[^/\\:\u0000]{{{overlong}}}") } },
             { "not": { "pattern": format!(r"{start}\.{{1,2}}(?:/|$)") } },
             { "not": { "pattern": format!(r"{start}[^/]*[. ](?:/|$)") } },
             { "not": { "pattern": format!("{start}{device}") } }
