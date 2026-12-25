@@ -199,7 +199,8 @@ impl WebInputs {
     }
 }
 
-fn source_owner(
+/// The unit of the file that an import of `path` names.
+pub(super) fn source_owner(
     path: &str,
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],

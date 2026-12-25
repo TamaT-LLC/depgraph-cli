@@ -3349,6 +3349,13 @@ export class ModuleResolver {
     return dependency.environment === undefined ? resolution : limitToEnvironment(resolution, dependency.environment);
   }
 
+  /** A path from the project root starts at the package of the source, or at the repository root. */
+  #projectRootImportBase(specifier: string, sourceFile: string): string {
+    const base = path.resolve(packageCountingFile(this.#workspace, sourceFile).absolutePath, `.${specifier}`);
+    const isFound = this.#resolveFileBase(base, new Set(), 0, true, false).length > 0;
+    return isFound ? base : path.resolve(this.#root, `.${specifier}`);
+  }
+
   #resolveCached(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     if (!dependency.literal) {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
@@ -3393,7 +3400,7 @@ export class ModuleResolver {
     nextSeen.add(cycleKey);
     if (specifier.startsWith(".") || specifier.startsWith("/")) {
       const base = specifier.startsWith("/")
-        ? useTypesCondition ? path.resolve(specifier) : path.resolve(packageCountingFile(this.#workspace, sourceFile).absolutePath, `.${specifier}`)
+        ? useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile)
         : path.resolve(path.dirname(sourceFile), specifier);
       // Runtime profiles intentionally support bundler resource suffixes.
       // Semantic/type promotion must mirror TS Bundler, which does not strip

@@ -2726,22 +2726,15 @@ fn add_static_source_imports(
                 context.web.name_index.get(&(scope.clone(), package))
             })
             .flatten();
-            let is_local_name = alias.is_some() || same_name_units.is_some();
-            let project_file = (adapter == AnalysisAdapter::Web)
-                .then(|| project_root_file(path, &specifier, files))
+            let is_local_name =
+                alias.is_some() || same_name_units.is_some() || specifier.starts_with("/src/");
+            let project_root_owner = (adapter == AnalysisAdapter::Web)
+                .then(|| project_root_import_owner(path, &specifier, files, units))
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
-            } else if let Some(file) = project_file {
-                executable_index.lookup(&file, adapter).map_or(
-                    (None, AnalysisDependencyResolution::Unknown),
-                    |unit| {
-                        (
-                            Some(unit.id.clone()),
-                            AnalysisDependencyResolution::Resolved,
-                        )
-                    },
-                )
+            } else if let Some(owner) = project_root_owner {
+                (Some(owner), AnalysisDependencyResolution::Resolved)
             } else if adapter == AnalysisAdapter::Web
                 && (web_imports::node_builtin(&specifier)
                     || web_imports::runtime_provided_module(&specifier))
@@ -3009,20 +3002,21 @@ fn quoted_value(value: &str) -> Option<String> {
     Some(value[..end].to_owned())
 }
 
-/// The file that a path from the project root, such as `/src/a.ts`, names. The
-/// project root is the closest directory above the source that has the file.
-fn project_root_file(
+/// The unit of the file that a path from the project root, such as `/src/a.ts`,
+/// names. The project root is the closest directory above the source that has it.
+fn project_root_import_owner(
     source_path: &str,
     specifier: &str,
     files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
 ) -> Option<String> {
-    let relative = specifier.strip_prefix('/')?;
+    let relative = specifier.strip_prefix('/')?.split(['?', '#']).next()?;
     source_path
         .rmatch_indices('/')
         .map(|(slash, _)| &source_path[..slash])
         .chain([REPOSITORY_ROOT])
         .filter_map(|directory| join_relative(directory, relative))
-        .find(|candidate| files.contains_key(candidate))
+        .find_map(|candidate| web_resolution::source_owner(&candidate, files, units))
 }
 
 fn resolve_source_import(

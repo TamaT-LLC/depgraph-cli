@@ -3988,7 +3988,8 @@ test("Astro processed scripts and template expressions reach the files they load
     "src/scripts/client.ts": "export {};\n",
     "packages/docs/package.json": JSON.stringify({ name: "@site/docs", version: "1.0.0", dependencies: { astro: "7.5.3" } }),
     "packages/docs/public/analytics.js": "",
-    "packages/docs/src/scripts/entry.ts": "export {};\n",
+    "packages/docs/src/scripts/entry.ts": 'import "/shared/setup";\n',
+    "shared/setup.ts": "export {};\n",
     // This manifest only configures its directory.
     "packages/docs/src/pages/package.json": JSON.stringify({ type: "module" }),
     "packages/docs/src/pages/index.astro": '<script src="/src/scripts/entry.ts"></script>\n<script src="/analytics.js"></script>\n',
@@ -4050,6 +4051,10 @@ test("Astro processed scripts and template expressions reach the files they load
     "side_effect_imports src/pages/index.astro -> packages/duplicate-a/browser.js",
     "side_effect_imports src/pages/index.astro -> src/scripts/client.ts",
   ]);
+  // The application can also be rooted at the repository.
+  assert.ok(events.some((event) => (
+    event.edge?.kind === "side_effect_imports" && paths.get(event.edge.source) === "packages/docs/src/scripts/entry.ts" && paths.get(event.edge.target) === "shared/setup.ts"
+  )));
   const edgesTo = (target: string) => sourceEdges.filter(({ edge }) => paths.get(edge.target) === target).map(({ edge }) => edge);
   assert.deepEqual(edgesTo("src/scripts/lazy.ts").map((edge) => edge.environment), ["server"]);
   // Two packages have this name, and leaving out the server files does not tell which one is meant.

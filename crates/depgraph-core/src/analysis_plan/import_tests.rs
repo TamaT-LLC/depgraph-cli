@@ -261,7 +261,7 @@ fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() ->
     write(
         temp.path(),
         "packages/docs/src/pages/index.astro",
-        "<p>Don't</p>\n<script src=\"/src/scripts/entry.ts\"></script>\n",
+        "<p>Don't</p>\n<script src=\"/src/scripts/entry.js?v=1\"></script>\n",
     )?;
     write(
         temp.path(),
@@ -278,7 +278,7 @@ fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() ->
     let plan = plan(temp.path())?;
     let docs = executable(&plan, "packages/docs").id.clone();
     let pages = executable(&plan, "packages/docs/src/pages");
-    let entry = references(pages, "/src/scripts/entry.ts");
+    let entry = references(pages, "/src/scripts/entry.js?v=1");
     assert_eq!(entry.len(), 1);
     assert_eq!(entry[0].target_unit_id.as_ref(), Some(&docs));
     let duplicate = references(executable(&plan, "packages/docs"), "@site/duplicate");
