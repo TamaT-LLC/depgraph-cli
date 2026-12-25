@@ -10,5 +10,5 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - フレームワークが用意する仮想モジュールのうち、`$app/navigation` や `~icons/…` のように scheme のないものは alias と見分けられないため、未解決になります。
 - npm の名前として正しくても、import 元の `package.json`、lockfile、workspace のどこにもないパッケージは、外部パッケージのまま、理由に `package_not_declared_or_locked` を加えます。`node_modules` で実体を確認できたものには付けません。
 - `dep?raw` や `dep/style.css#x` のように query や fragment が付いた指定子は、それを除いた `dep` を、パッケージの名前として調べます。
-- `package_name_invalid` で未解決にした import から得た名前の呼び出しも、外部パッケージへの辺ではなく未解決にします。
-- `@/logo.svg` のように alias が画像やスタイルシートを指すときは、`./logo.svg` と同じ理由 `asset_type_declaration_unavailable` を、意味解析の結果に記録します。
+- モジュールの import がどれも未解決のとき、そこから得た名前の呼び出しも、外部パッケージへの辺ではなく未解決にします。
+- `@/logo.svg` や `@/data.json` のように、alias の先のファイルを TypeScript が読み込まないときは、理由 `asset_type_declaration_unavailable` を意味解析の結果に記録します。

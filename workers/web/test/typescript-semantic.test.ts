@@ -4133,7 +4133,7 @@ test("a call through an import that names no package leads to no external packag
   const sources = {
     "package.json": '{"name":"calls-fixture","version":"1.0.0","type":"module"}',
     "tsconfig.json": '{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","target":"esnext"}}',
-    "index.ts": 'import { load } from "@/load";\nimport { fetch } from "not-installed";\nexport const loaded = load();\nexport const fetched = fetch();\n',
+    "index.ts": 'import { load } from "@/load";\nimport { fetch } from "not-installed";\nimport { missing } from "#missing";\nexport const absent = missing();\nexport const loaded = load();\nexport const fetched = fetch();\n',
   };
   const files = [];
   for (const [relativePath, text] of Object.entries(sources)) {
@@ -4147,8 +4147,9 @@ test("a call through an import that names no package leads to no external packag
     return calls.map(({ resolution_status, reason }) => [resolution_status, reason]);
   };
   assert.deepEqual(callOf("load"), [["unresolved", "package_name_invalid"]], JSON.stringify(model.diagnostics));
+  assert.deepEqual(callOf("missing").map(([status]) => status), ["unresolved"]);
   assert.deepEqual(callOf("fetch"), [["external", "external_package_instance_unavailable"]]);
-  assert.deepEqual(model.nodes.filter(({ locator }) => locator?.includes("@/load")), []);
+  assert.deepEqual(model.nodes.filter(({ locator }) => locator?.includes("@/load") || locator?.includes("#missing")), []);
 });
 
 test("semantic asset imports distinguish file dependencies from missing type declarations", async (context) => {

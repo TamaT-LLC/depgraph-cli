@@ -5,7 +5,6 @@ import ts from "typescript";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
-  INVALID_PACKAGE_NAME_REASON,
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
@@ -1473,19 +1472,21 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
-/** A call through a binding leads to an external package only if the import of the binding does. */
-function withoutCallsToInvalidPackages(
+/** A call through a binding leads to an external package only if some import of the module does. */
+function withoutCallsToUnresolvedImports(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
   const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
-  const reasons = new Map(sites
-    .filter(({ reason }) => reason?.split(",").includes(INVALID_PACKAGE_NAME_REASON))
-    .map((site) => [keyOf(site.evidence.relativePath, site.moduleSpecifier), site.reason]));
-  if (reasons.size === 0) return [...calls];
+  const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
+  // Only the modules that no import resolves, with the reason of the first one.
+  const unresolved = new Map([...imports]
+    .filter(([, ofModule]) => ofModule.every(({ status }) => status === "unresolved"))
+    .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const reason = reasons.get(keyOf(call.evidence.relativePath, call.moduleSpecifier));
-    if (reason === undefined || call.status !== "external") return call;
+    const key = call.status === "external" ? keyOf(call.evidence.relativePath, call.moduleSpecifier) : "";
+    const reason = unresolved.get(key);
+    if (reason === undefined) return call;
     return {
       ...call,
       dispatch: "dynamic",
@@ -1775,7 +1776,7 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined, calls: withoutCallsToInvalidPackages(delta.calls, refined) };
+  const result = { ...delta, sites: refined, calls: withoutCallsToUnresolvedImports(delta.calls, refined) };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,

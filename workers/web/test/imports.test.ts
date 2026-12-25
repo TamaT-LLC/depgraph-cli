@@ -1157,18 +1157,19 @@ test("only a specifier that can name an npm package, or that the repository list
   }
 });
 
-test("an asset behind a path alias has the same outcome as one behind a relative path", async (context) => {
+test("an alias to a file that TypeScript does not load has the outcome of an asset", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-alias-asset-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
-  const files = ["package.json", "tsconfig.json", "src/logo.svg", "src/main.ts"].map((relative) => path.join(root, relative));
+  const files = ["package.json", "tsconfig.json", "src/logo.svg", "src/main.ts", "src/data.json"].map((relative) => path.join(root, relative));
   await mkdir(path.join(root, "src"));
   await writeFile(files[0]!, JSON.stringify({ name: "assets" }));
-  await writeFile(files[1]!, JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }));
+  await writeFile(files[1]!, JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"], "*": ["./src/*"] } } }));
   await writeFile(files[2]!, "<svg/>");
+  await writeFile(files[4]!, "{}");
   await writeFile(files[3]!, "export {};\n");
   const workspace = await discoverWorkspace(root, files);
   const resolver = await ModuleResolver.create(workspace, files);
-  for (const specifier of ["@/logo.svg", "./logo.svg"]) {
+  for (const specifier of ["./logo.svg", "@/logo.svg", "@/logo.svg?raw", "@/data.json", "logo.svg"]) {
     const outcomes = await Promise.all([false, true].map((useTypesCondition) => (
       resolver.resolve(rawDependency(specifier, { useTypesCondition }), files[3]!, workspace.packages[0]!)
     )));

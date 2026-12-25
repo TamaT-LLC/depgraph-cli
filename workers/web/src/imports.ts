@@ -77,7 +77,7 @@ export interface UnlocatedTargets {
 }
 
 const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: false };
-/** TypeScript does not load an image or a style sheet, although the file is there. */
+/** The file is there, but TypeScript does not load it, as for an image or a style sheet. */
 const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
@@ -1085,7 +1085,7 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
 }
 
 /** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
-export const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
+const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
 
 /** Every distinct reason, with one for a path alias that leads to no file. */
 function unresolvedReasons(missedAlias: AliasLookup | null, reasons: ReadonlyArray<string | null | undefined>): string {
@@ -2539,6 +2539,13 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
+  /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. */
+  #hasUntypedAliasFile(specifier: string, owner: PackageRecord, useTypesCondition: boolean): boolean {
+    if (!useTypesCondition) return false;
+    const atRuntime = this.#resolveAlias(specifier, owner, true);
+    return atRuntime !== null && atRuntime.files.length > 0;
+  }
+
   #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
     for (const rule of this.#aliasRules.get(owner.id) ?? []) {
@@ -3363,9 +3370,11 @@ export class ModuleResolver {
       const isLocated = leadsToFileOrBuiltin(fallback)
         || (fallback.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
       if (isLocated) return fallback;
-      if (aliases.missedBases.some((base) => this.#isInventoryAsset(base))) return UNTYPED_ASSET;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
-      return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]) };
+      return {
+        ...(this.#hasUntypedAliasFile(specifier, owner, useTypesCondition) ? UNTYPED_ASSET : fallback),
+        unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]),
+      };
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
