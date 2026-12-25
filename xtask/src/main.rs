@@ -40,9 +40,9 @@ use sbom::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STABLE_RELEASE_GATE_SCHEMA_VERSION: &str = "stable-release-gate-v2";
 const RELEASE_POST_PUBLISH_EVIDENCE_SCHEMA_VERSION: &str = "release-post-publish-evidence-v1";
-const STABLE_RELEASE_VERSION: &str = "0.7.8";
+const STABLE_RELEASE_VERSION: &str = "0.8.0";
 const STABLE_RELEASE_BASELINE_STATUS: &str = "maintenance-ref-pinned";
-const STABLE_RELEASE_MAINTENANCE_BRANCH: &str = "refs/heads/release/0.7";
+const STABLE_RELEASE_MAINTENANCE_BRANCH: &str = "refs/heads/release/0.8";
 const AGENT_DOGFOOD_REPORT_SCHEMA_VERSION: &str = "agent-dogfood-report-v1";
 const AGENT_DOGFOOD_REPORT_PATH: &str =
     "fixtures/agent-dogfood-v1/evidence/v0.5.0-rc.7/report.json";
@@ -731,12 +731,15 @@ fn verify_stable_release_source_guard(root: &Path) -> Result<()> {
         "github.event.workflow_run.head_branch == 'v0.7.7'",
         "V0_7_7_RELEASE_SOURCE_SHA: bfd6729af34fd359e47b8d11caaf1a869c4b22ad",
         "historical_source_sha=\"$V0_7_7_RELEASE_SOURCE_SHA\"",
-        "STABLE_MAINTENANCE_REF: heads/release/0.7",
+        "github.event.workflow_run.head_branch == 'v0.7.8'",
+        "V0_7_8_RELEASE_SOURCE_SHA: 5ee7b4b01ebc0f4c42779db518c69b02ee8617e6",
+        "historical_source_sha=\"$V0_7_8_RELEASE_SOURCE_SHA\"",
+        "STABLE_MAINTENANCE_REF: heads/release/0.8",
         "STABLE_MAIN_REF: heads/main",
         "STABLE_BASELINE_STATUS: maintenance-ref-pinned",
         "signed tag preserved for retry",
         "http_status\" == \"404\"",
-        "$STABLE_RELEASE_TAG source $RELEASE_SOURCE_SHA is not the exact main/release/0.7 baseline",
+        "$STABLE_RELEASE_TAG source $RELEASE_SOURCE_SHA is not the exact main/release/0.8 baseline",
     ] {
         if !source_guard.contains(required) {
             bail!(
