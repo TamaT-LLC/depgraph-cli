@@ -1,3 +1,4 @@
+import path from "node:path";
 import { sourceSpan } from "./source-positions";
 import {
   SyntaxKind,
@@ -381,10 +382,31 @@ function exportProofKey(relativePath: string, exportPath: readonly string[]): st
   return JSON.stringify([relativePath, exportPath]);
 }
 
-function isPathAncestor(parentPath: string, childPath: string): boolean {
-  const parent = parentPath.replaceAll("\\", "/").replace(/\/[^/]+$/u, "");
-  const child = childPath.replaceAll("\\", "/").replace(/\/[^/]+$/u, "");
-  return child === parent || child.startsWith(`${parent}/`);
+/** The files of one wrapper kind, by package and directory. */
+type WrapperIndex = ReadonlyMap<string, RouteFile>;
+
+function wrapperKey(owner: PackageRecord, directory: string): string {
+  return `${owner.locator}\0${directory}`;
+}
+
+function indexWrappers(routes: readonly RouteFile[], entryKind: string): WrapperIndex {
+  const index = new Map<string, RouteFile>();
+  for (const route of routes.filter(({ entry }) => entry.entryKind === entryKind)) {
+    const key = wrapperKey(route.owner, path.posix.dirname(route.entry.relativeFile));
+    // Files of one kind in one directory share their route.
+    if (!index.has(key)) index.set(key, route);
+  }
+  return index;
+}
+
+function nearestWrapper({ entry, owner }: RouteFile, wrappers: WrapperIndex): RouteFile | null {
+  let directory = path.posix.dirname(entry.relativeFile);
+  while (directory !== ".") {
+    const wrapper = wrappers.get(wrapperKey(owner, directory));
+    if (wrapper !== undefined) return wrapper;
+    directory = path.posix.dirname(directory);
+  }
+  return null;
 }
 
 function jsxTagRoot(node: JsxTagNameExpression): string | null {
@@ -752,46 +774,33 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     contexts.push({ ...routeFile, components: uniqueComponents, metadata: entryMetadata });
   }
 
-  const linkNearestParent = (child: RouteContext, wrappers: readonly RouteFile[], wrapperKind: string): boolean => {
-    const directoryLength = (file: RouteFile): number => file.entry.relativeFile.replace(/\/[^/]+$/u, "").length;
-    const ancestors = wrappers.filter((wrapper) => wrapper.owner.locator === child.owner.locator
-      && wrapper.route.id !== child.route.id
-      && isPathAncestor(wrapper.entry.relativeFile, child.entry.relativeFile));
-    const nearestLength = Math.max(...ancestors.map(directoryLength));
-    const parents = [...new Map(ancestors
-      .filter((ancestor) => directoryLength(ancestor) === nearestLength)
-      .map((ancestor) => [ancestor.route.id, ancestor])).values()]
-      .sort((left, right) => right.entry.relativeFile.length - left.entry.relativeFile.length
-        || compareUtf8(left.route.id, right.route.id));
-    if (parents.length === 0) return false;
-    const resolution: [ResolutionStatus, string | null, string | null] = parents.length === 1
-      ? ["resolved", null, null]
-      : ["candidates", `parallel_${wrapperKind}_candidates`, `next-filesystem-${wrapperKind}-ancestry-v1`];
+  const linkNearestParent = (child: RouteContext, wrappers: WrapperIndex, wrapperKind: string): boolean => {
+    const parent = nearestWrapper(child, wrappers);
+    if (parent === null) return false;
     addRelation(
       child.route,
-      parents.map((parent) => addNode(parent.route)),
+      [addNode(parent.route)],
       "parent_route",
-      parents.map((parent) => parent.entry.pattern).join(","),
+      parent.entry.pattern,
       child.entry.relativeFile,
       defaultEntrySpan(child.entry),
       nextCondition(preferredWebEnvironment("server"), child.metadata, child.routerKind),
       preferredWebEnvironment("server"),
       `next_parent_${wrapperKind}`,
-      ...resolution,
     );
     return true;
   };
   // A wrapper can belong to another analysis unit than the files it wraps.
-  const layouts = repositoryRoutes.filter(({ entry, routerKind: kind }) => entry.entryKind === "layout" && kind === "app");
-  const apps = repositoryRoutes.filter(({ entry }) => entry.entryKind === "_app");
-  const documents = repositoryRoutes.filter(({ entry }) => entry.entryKind === "_document");
-  const contextsOfKind = (entryKind: string): RouteContext[] => contexts.filter((context) => context.entry.entryKind === entryKind);
+  const layouts = indexWrappers(repositoryRoutes, "layout");
+  const apps = indexWrappers(repositoryRoutes, "_app");
+  const documents = indexWrappers(repositoryRoutes, "_document");
   for (const child of contexts.filter((context) => context.routerKind === "app" && context.entry.entryKind !== "layout")) {
     linkNearestParent(child, layouts, "layout");
   }
   // Pages Router nests document > app > page, and API routes stay outside it.
-  for (const app of contextsOfKind("_app")) linkNearestParent(app, documents, "document");
-  for (const page of [...contextsOfKind("page"), ...contextsOfKind("_error")]) {
+  const pagesContexts = contexts.filter((context) => context.routerKind === "pages");
+  for (const app of pagesContexts.filter(({ entry }) => entry.entryKind === "_app")) linkNearestParent(app, documents, "document");
+  for (const page of pagesContexts.filter(({ entry }) => entry.entryKind === "page" || entry.entryKind === "_error")) {
     if (!linkNearestParent(page, apps, "app")) linkNearestParent(page, documents, "document");
   }
 

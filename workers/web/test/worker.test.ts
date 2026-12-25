@@ -3897,6 +3897,10 @@ async function writeRepository(prefix: string, files: Record<string, string>): P
   return root;
 }
 
+function component(name: string): string {
+  return `export default function ${name}() { return null; }\n`;
+}
+
 /** Semantic edges as `kind source -> target`, in sorted order. */
 function semanticEdgeLabels(events: Array<Record<string, any>>, kinds: readonly string[]): string[] {
   const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
@@ -3911,7 +3915,6 @@ function diagnosticCodes(events: Array<Record<string, any>>): string[] {
 }
 
 test("Next files loaded by name have an incoming edge and wrap every Pages Router page", async (context) => {
-  const component = (name: string) => `export default function ${name}() { return null; }\n`;
   const root = await writeRepository("depgraph-next-special-files-", {
     "package.json": JSON.stringify({ name: "next-special", dependencies: { next: "16.5.3", react: "19.3.1" } }),
     "app/page.jsx": component("Page"),
@@ -3956,7 +3959,6 @@ test("Next files loaded by name have an incoming edge and wrap every Pages Route
 });
 
 test("Next pages use _document as the parent when there is no _app", async (context) => {
-  const component = (name: string) => `export default function ${name}() { return null; }\n`;
   const root = await writeRepository("depgraph-next-document-only-", {
     "package.json": JSON.stringify({ name: "next-document", dependencies: { next: "16.5.3" } }),
     "src/pages/_document.tsx": component("Doc"),
