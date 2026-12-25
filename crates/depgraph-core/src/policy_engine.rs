@@ -1023,10 +1023,10 @@ fn push_json_entry_bounded<'a>(
 }
 
 /// Validates the pending values, each with its depth, and everything in them.
-fn validate_pending_json_bounded<'a>(
+fn validate_pending_json_bounded(
     description: &str,
     maximum_depth: usize,
-    pending: &mut Vec<(&'a Value, usize)>,
+    pending: &mut Vec<(&Value, usize)>,
     work: &mut PolicyEvaluationWork,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<()> {
