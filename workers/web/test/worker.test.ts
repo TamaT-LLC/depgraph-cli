@@ -2101,11 +2101,12 @@ test("references to a workspace package without a located file name the package 
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
         "#card": "./dist/card.json",
+        "#published": "sealed/private",
         "#fallback": ["./dist/own.js", "./src/own.ts"],
         "#partial": { browser: "@demo/source", default: "@demo/lib" },
         "#browser": { browser: "@demo/source" },
@@ -2127,6 +2128,8 @@ test("references to a workspace package without a located file name the package 
     "packages/app/tsconfig.json": JSON.stringify({
       compilerOptions: { paths: { "@demo/undeclared": ["./gone.ts"], "alias-only": ["./gone.ts"] } },
     }),
+    "packages/app/node_modules/sealed/package.json": JSON.stringify({ name: "sealed", version: "1.0.0", exports: { ".": "./index.js" } }),
+    "packages/app/node_modules/sealed/index.js": "export {};\n",
     "packages/app/src/own.ts": "export const own = 1;\n",
     "packages/app/src/main.ts": [
       'import "@demo/lib";',
@@ -2156,6 +2159,7 @@ test("references to a workspace package without a located file name the package 
       'import "#browser";',
       'import "#deep";',
       'import "#a0";',
+      'import "#published";',
       'import "#c0";',
       'import "#a39";',
       'import "@demo/outside";',
@@ -2243,6 +2247,10 @@ test("references to a workspace package without a located file name the package 
   );
   // Each of these searches meets a limit, or a `#` target that it does not follow.
   const incompleteSearches = new Set(["@demo/lib/many", "#a0", "#a39", "#c0", "#deep"]);
+  // One missing condition drops the edge to the file of another one as well.
+  const filesOfFailedImports: Record<string, string[]> = Object.fromEntries(
+    ["#partial", "#browser", "#deep"].map((specifier) => [specifier, ["packages/source/index.ts"]]),
+  );
   const expected: Record<string, unknown[] | undefined> = {
     "@demo/lib": [lib],
     "@demo/lib/conditional": [target("@demo/lib", "packages/lib/dist/browser.js", "packages/lib/dist/server.js")],
@@ -2299,14 +2307,16 @@ test("references to a workspace package without a located file name the package 
     "@demo/lib/many": [target("@demo/lib", ...longOutputs.slice(0, 26).map((output) => `packages/lib/dist/${output}`))],
     "#lib": [lib],
     // One missing condition drops the edge to the located package as well.
-    "#partial": byId(target("@demo/source", "packages/source/index.ts"), lib),
+    "#partial": [lib],
     "#own": [target("app", "packages/app/dist/own.js")],
     "#fallback": [target("app", "packages/app/dist/own.js")],
     // The server environment has no target, which drops the browser one.
-    "#browser": [target("@demo/source", "packages/source/index.ts")],
+    "#browser": [],
     // The search of the server conditions stops at its depth limit.
-    "#deep": [target("@demo/source", "packages/source/index.ts")],
+    "#deep": [],
     "#a0": [],
+    // Only a published package is involved.
+    "#published": undefined,
     "#c0": [],
     "#a39": [lib],
     // Several packages are listed in the order of their IDs.
@@ -2332,11 +2342,13 @@ test("references to a workspace package without a located file name the package 
     const packages = expected[site.specifier];
     assert.deepEqual(
       site.evidence[0].properties?.unlocated_targets,
-      packages && { packages, complete: !incompleteSearches.has(site.specifier) },
+      packages && { packages, files: filesOfFailedImports[site.specifier] ?? [], complete: !incompleteSearches.has(site.specifier) },
       site.specifier,
     );
   }
-  assert.equal(sites.find((site) => site.specifier === "@demo/ranged")?.resolution_status, "candidates");
+  const statusOf = (specifier: string) => sites.find((site) => site.specifier === specifier)?.resolution_status;
+  assert.equal(statusOf("@demo/ranged"), "candidates");
+  assert.equal(statusOf("#published"), "unresolved");
   const unnamed = events.flatMap(({ node }) => node?.properties?.unnamed_manifest === true ? [node.properties.workspace_path] : []);
   assert.deepEqual(unnamed.sort(), ["packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
 });

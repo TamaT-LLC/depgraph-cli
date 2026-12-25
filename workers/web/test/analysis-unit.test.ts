@@ -596,6 +596,7 @@ test("a source batch keeps the package that only its site evidence names", async
     packages: [
       { package_id: packageNode.id, paths: ["d.ts", "js", "jsx", "ts", "tsx"].map((suffix) => `packages/undeclared/dist/index.${suffix}`) },
     ],
+    files: [],
     complete: true,
   });
 });

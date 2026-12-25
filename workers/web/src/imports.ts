@@ -59,9 +59,12 @@ export interface UnlocatedPackage {
   readonly paths: readonly string[];
 }
 
-/** Where a reference without an edge can lead in the workspace. */
+/** Where a reference can lead in the workspace without getting an edge there. */
 export interface UnlocatedTargets {
+  /** The workspace packages that the reference or its import map names. */
   readonly packages: readonly UnlocatedPackage[];
+  /** Repository-relative files that were found for a branch of a failed `#` import. */
+  readonly files: readonly string[];
   /**
    * The search followed every branch, so the packages and paths are all there
    * are. False unless the code that searched has established it.
@@ -69,7 +72,8 @@ export interface UnlocatedTargets {
   readonly complete: boolean;
 }
 
-const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], complete: false };
+const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: false };
+export const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
 export interface Resolution {
   status: ResolutionStatus;
@@ -2506,11 +2510,11 @@ export class ModuleResolver {
     unlocated: UnlocatedTargets;
   }> {
     const subpath = subpathOf(specifier, record.name);
-    const found = new Map<string, { files: string[]; paths: string[] }>();
+    const lookups = new Map<string, { files: string[]; paths: string[] }>();
     const findFiles = (target: string): string[] => {
-      const result = found.get(target) ?? this.#packageFiles(record, target, typeOnly);
-      found.set(target, result);
-      return result.files;
+      const lookup = lookups.get(target) ?? this.#packageFiles(record, target, typeOnly);
+      lookups.set(target, lookup);
+      return lookup.files;
     };
     const selection = await packageEntrySelection(
       record.manifest,
@@ -2530,8 +2534,8 @@ export class ModuleResolver {
         conditionsByFile.set(file, conditions);
       }
     }
-    const paths = [...found.values()].flatMap((result) => result.paths);
-    const unlocated = { packages: [{ package: record, paths }], complete: selection.searchComplete };
+    const paths = [...lookups.values()].flatMap((lookup) => lookup.paths);
+    const unlocated = { packages: [{ package: record, paths }], files: [], complete: selection.searchComplete };
     const files = [...conditionsByFile.keys()].sort(compareUtf8);
     const resolvedDeclarations = [...conditionsByFile.values()].flat();
     if (resolvedDeclarations.length < selection.targets.length) {
@@ -2561,16 +2565,9 @@ export class ModuleResolver {
   /** Where the targets of a resolution lead when all of them are dropped. */
   #unlocatedTargetsOf({ targets, unlocated }: Resolution): UnlocatedTargets[] {
     if (targets.length === 0) return [unlocated ?? UNKNOWN_TARGETS];
-    const packages = targets.flatMap((target) => {
-      if (target.kind === "external_package") return [];
-      if (target.kind === "workspace_package") return [{ package: target.package, paths: [] }];
-      return [{ package: owningPackage(this.#workspace, target.absolutePath), paths: [this.#repositoryPath(target.absolutePath)] }];
-    });
-    return [{ packages, complete: true }, ...(unlocated === undefined ? [] : [unlocated])];
-  }
-
-  #repositoryPath(file: string): string {
-    return normalizeRelative(path.relative(this.#root, file));
+    const packages = targets.flatMap((target) => target.kind === "workspace_package" ? [{ package: target.package, paths: [] }] : []);
+    const files = targets.flatMap((target) => target.kind === "file" ? [repositoryPath(this.#root, target.absolutePath)] : []);
+    return [{ packages, files, complete: true }, ...(unlocated === undefined ? [] : [unlocated])];
   }
 
   /** The base and, transitively, what the manifests of directories name, as `#resolveFileBase` follows them. */
@@ -2603,7 +2600,7 @@ export class ModuleResolver {
       ? files
       : this.#lookupBases(base).flatMap((item) => this.#lookupCandidates(item, typeOnly));
     // No rule selects a file outside the repository.
-    const paths = tried.filter((file) => isWithinRoot(this.#root, file)).map((file) => this.#repositoryPath(file));
+    const paths = tried.filter((file) => isWithinRoot(this.#root, file)).map((file) => repositoryPath(this.#root, file));
     return { files, paths };
   }
 
@@ -3039,7 +3036,7 @@ export class ModuleResolver {
           precision: "heuristic",
           targets: [],
           reason: "package_import_target_not_found",
-          unlocated: { packages: [{ package: owner, paths }], complete: true },
+          unlocated: { packages: [{ package: owner, paths }], files: [], complete: true },
         }
         : {
           status: "resolved",
@@ -3117,7 +3114,7 @@ export class ModuleResolver {
           nestedFailed && entries.length > 0 ? "package_import_target_partially_unavailable" : null,
         ),
         ...mergeUnlocatedTargets([
-          { packages: [], complete: selection.searchComplete && !skipsImport },
+          { ...NO_UNLOCATED_TARGETS, complete: selection.searchComplete && !skipsImport },
           ...tried.flatMap((resolution) => this.#unlocatedTargetsOf(resolution)),
         ]),
       };
@@ -3289,7 +3286,12 @@ export class ModuleResolver {
     if (resolutions.length === 1) {
       const resolution = resolutions[0]!;
       if (resolution.targets.length === 0) {
-        return { ...resolution, reason: unresolvedReason(resolution.reason, selection.reason) };
+        return {
+          // A published package that cannot be resolved leads nowhere in the workspace.
+          unlocated: NO_UNLOCATED_TARGETS,
+          ...resolution,
+          reason: unresolvedReason(resolution.reason, selection.reason),
+        };
       }
       const inspectedExternalExact = selection.workspacePackages.length === 0
         && resolution.precision === "exact"
@@ -3338,18 +3340,17 @@ export class ModuleResolver {
   }
 }
 
-/** One entry per package, in a canonical order. Absent only when a complete search leads to no package. */
+/** One entry per package, in a canonical order. Absent only when a complete search leads nowhere in the workspace. */
 function mergeUnlocatedTargets(searches: readonly UnlocatedTargets[]): Pick<Resolution, "unlocated"> {
-  const entries = searches.flatMap((search) => search.packages);
-  const complete = searches.every((search) => search.complete);
-  if (entries.length === 0 && complete) return {};
-  const packages = [...Map.groupBy(entries, (entry) => entry.package)]
+  const packages = [...Map.groupBy(searches.flatMap((search) => search.packages), (entry) => entry.package)]
     .sort(([left], [right]) => compareById(left, right))
     .map(([record, group]) => ({
       package: record,
       paths: [...new Set(group.flatMap((entry) => entry.paths))].sort(compareUtf8),
     }));
-  return { unlocated: { packages, complete } };
+  const files = [...new Set(searches.flatMap((search) => search.files))].sort(compareUtf8);
+  const complete = searches.every((search) => search.complete);
+  return packages.length + files.length === 0 && complete ? {} : { unlocated: { packages, files, complete } };
 }
 
 /** A module the host runtime or Node.js supplies; the scanner keys it by locator. */
@@ -3377,6 +3378,6 @@ export function isRuntimeProvidedModule(specifier: string): boolean {
   return specifier === "cloudflare:workers";
 }
 
-export function relativeImportPath(root: string, file: string): string {
+function repositoryPath(root: string, file: string): string {
   return normalizeRelative(path.relative(root, file));
 }

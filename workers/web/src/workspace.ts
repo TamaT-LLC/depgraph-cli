@@ -1370,8 +1370,9 @@ export function packageProperties(record: PackageRecord, manager: string): Recor
     manifest_path: record.manifestPath,
     locator: record.locator,
     workspace: true,
-    // Such a manifest can only describe a directory of the package around it,
-    // as `{"type":"module"}` does. Core then counts its files for both.
+    // Nothing can import a package whose manifest has no name. The manifest may
+    // only configure a directory of the package around it, as `{"type":"module"}`
+    // does, so core counts its files for both.
     ...(stringValue(record.manifest.name, "") === "" ? { unnamed_manifest: true } : {}),
   };
 }

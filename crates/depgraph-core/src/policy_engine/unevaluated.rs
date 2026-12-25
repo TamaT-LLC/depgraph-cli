@@ -8,8 +8,9 @@
 //! selects files of one of them.
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
 };
 
 use anyhow::Result;
@@ -46,6 +47,10 @@ pub(super) const MAX_UNEVALUATED_REFERENCES_TEXT_BYTES: usize = 4 * 1024 * 1024;
 struct UnlocatedTargets<'a> {
     #[serde(borrow)]
     packages: Vec<UnlocatedPackage<'a>>,
+    /// Found for a branch of a failed `#` import. The worker leaves the owner to
+    /// core.
+    #[serde(borrow)]
+    files: Vec<&'a str>,
     /// The worker followed every branch of the search and left nothing out.
     complete: bool,
 }
@@ -62,8 +67,8 @@ struct UnlocatedPackage<'a> {
 /// worker cannot record the owner: a batch replayed from a checkpoint would keep
 /// the ID of a package that has a new version since.
 struct WorkspaceLayout<'a> {
-    packages: HashMap<&'a str, &'a NodeRecord>,
-    files: HashSet<&'a str>,
+    packages: BTreeMap<&'a str, &'a NodeRecord>,
+    files: HashMap<&'a str, &'a NodeRecord>,
 }
 
 impl<'a> WorkspaceLayout<'a> {
@@ -87,10 +92,7 @@ impl<'a> WorkspaceLayout<'a> {
             packages: property_of_nodes("package_instance", "workspace_path")?
                 .into_iter()
                 .collect(),
-            files: property_of_nodes("file", "path")?
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect(),
+            files: property_of_nodes("file", "path")?.into_iter().collect(),
         })
     }
 
@@ -104,6 +106,12 @@ impl<'a> WorkspaceLayout<'a> {
             }
         }
         None
+    }
+
+    /// Like the Web worker, gives a file outside every package to the first one.
+    fn owner_of(&self, path: &str) -> Option<&'a NodeRecord> {
+        let first = || self.packages.values().next().copied();
+        self.package_around(path).or_else(first)
     }
 
     /// The package itself and, while its manifest has no name, the one around it.
@@ -122,6 +130,8 @@ struct UnlocatedReference<'a> {
     source: &'a NodeRecord,
     evidence: &'a EvidenceRecord,
     packages: Vec<(&'a NodeRecord, Vec<&'a str>)>,
+    /// Files whose owners are still to be added to the packages.
+    files: Vec<&'a str>,
     /// Neither the worker nor the edges left anything out. Otherwise a rule that
     /// selects the source may lack an entry or a path.
     complete: bool,
@@ -143,6 +153,7 @@ impl<'a> UnlocatedReference<'a> {
             site,
             source: node(&site.source)?,
             evidence,
+            files: targets.files,
             complete: targets.complete,
             packages: targets
                 .packages
@@ -151,6 +162,20 @@ impl<'a> UnlocatedReference<'a> {
                 .collect::<Option<_>>()?,
             edges: Vec::new(),
         })
+    }
+
+    fn add_owners_of_files(&mut self, layout: &WorkspaceLayout<'a>) {
+        for path in std::mem::take(&mut self.files) {
+            let Some(owner) = layout.owner_of(path) else {
+                self.complete = false;
+                continue;
+            };
+            let mut packages = self.packages.iter_mut();
+            match packages.find(|(package, _)| package.id == owner.id) {
+                Some((_, paths)) => paths.push(path),
+                None => self.packages.push((owner, vec![path])),
+            }
+        }
     }
 }
 
@@ -177,7 +202,7 @@ impl UnevaluatedCandidate<'_> {
         let missing = self
             .paths
             .iter()
-            .filter(|path| !layout.files.contains(**path));
+            .filter(|path| !layout.files.contains_key(**path));
         missing.map(|path| (*path).to_owned()).collect()
     }
 
@@ -265,7 +290,7 @@ pub(super) fn list_unevaluated_references_bounded(
     }
     let mut work = PolicyEvaluationWork::new(maximum_work);
     let collected = unlocated_references_bounded(snapshot, index, &mut work, is_cancelled);
-    let Some((references, mut incomplete)) = unless_exhausted(collected)? else {
+    let Some((mut references, mut incomplete)) = unless_exhausted(collected)? else {
         return Ok((Vec::new(), true));
     };
     if references.is_empty() {
@@ -275,6 +300,9 @@ pub(super) fn list_unevaluated_references_bounded(
     let Some(layout) = unless_exhausted(layout)? else {
         return Ok((Vec::new(), true));
     };
+    for reference in &mut references {
+        reference.add_owners_of_files(&layout);
+    }
     // The canonical order starts with the rule, so once the list is full, no
     // later rule can add to it.
     rules.sort_unstable_by_key(|rule| &rule.rule.id);
@@ -356,7 +384,10 @@ fn unlocated_references_bounded<'a>(
         if let Some(reference) = UnlocatedReference::new(site, evidence, property, index) {
             let packages = reference.packages.iter();
             work.steps(
-                packages.map(|(_, paths)| 1 + paths.len()).sum(),
+                packages
+                    .map(|(_, paths)| 1 + paths.len())
+                    .sum::<usize>()
+                    .saturating_add(reference.files.len()),
                 is_cancelled,
             )?;
             positions.insert(site.id.as_str(), references.len());
@@ -432,7 +463,7 @@ fn add_candidates_bounded<'a>(
         let mut packages = Vec::new();
         for (package, paths) in &reference.packages {
             if packages_with_target_files.contains(package.id.as_str())
-                || path_matcher.matches_any_bounded(package, paths, work, is_cancelled)?
+                || path_matcher.matches_any_bounded(paths, work, is_cancelled)?
             {
                 packages.push((package, paths));
             }
@@ -482,11 +513,8 @@ struct PathMatcher<'a> {
 }
 
 impl<'a> PathMatcher<'a> {
-    /// `named` stands in for the owner of a path in a snapshot without package
-    /// directories.
     fn matches_any_bounded(
         &mut self,
-        named: &'a NodeRecord,
         paths: &'a [&'a str],
         work: &mut PolicyEvaluationWork,
         is_cancelled: &mut impl FnMut() -> bool,
@@ -496,13 +524,12 @@ impl<'a> PathMatcher<'a> {
             let matches = match self.matches.get(path) {
                 Some(&matches) => matches,
                 None => {
-                    let owner = self.layout.package_around(path).unwrap_or(named);
-                    let matches = selector_matches_node_bounded(
-                        &file_at(path, owner),
-                        self.target,
-                        work,
-                        is_cancelled,
-                    )?;
+                    let file = match self.layout.files.get(path) {
+                        Some(file) => Cow::Borrowed(*file),
+                        None => Cow::Owned(missing_file(path, self.layout.owner_of(path))),
+                    };
+                    let matches =
+                        selector_matches_node_bounded(&file, self.target, work, is_cancelled)?;
                     self.matches.insert(path, matches);
                     matches
                 }
@@ -515,12 +542,12 @@ impl<'a> PathMatcher<'a> {
     }
 }
 
-fn file_at(path: &str, package: &NodeRecord) -> NodeRecord {
+fn missing_file(path: &str, owner: Option<&NodeRecord>) -> NodeRecord {
     NodeRecord {
         id: String::new(),
         kind: "file".to_owned(),
         locator: format!("file://{path}"),
         display_name: path.to_owned(),
-        properties: json!({ "path": path, "package_locator": node_package(package) }),
+        properties: json!({ "path": path, "package_locator": owner.and_then(node_package) }),
     }
 }

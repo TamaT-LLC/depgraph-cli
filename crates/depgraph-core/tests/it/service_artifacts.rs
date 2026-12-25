@@ -220,6 +220,7 @@ fn seed_unlocated_reference(store: &mut Store, root: &Path) -> Result<String> {
                 "evidence": fixture_evidence(json!({
                     "unlocated_targets": {
                         "packages": [{"package_id": "package:b", "paths": ["dist/b.js"]}],
+                        "files": [],
                         "complete": true
                     }
                 }))

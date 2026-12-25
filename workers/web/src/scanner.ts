@@ -8,6 +8,7 @@ import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
+  NO_UNLOCATED_TARGETS,
   scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
@@ -149,6 +150,7 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
 /** The site evidence property `unlocated_targets`, which core reads. */
 type UnlocatedTargetsProperty = {
   packages: Array<{ package_id: string; paths: string[] }>;
+  files: string[];
   /** Nothing is left out. */
   complete: boolean;
 };
@@ -1272,18 +1274,19 @@ class GraphBuilder {
    * could not evaluate for the reference.
    */
   withUnlocatedTargets(evidence: Evidence, { unlocated }: Resolution): Evidence {
-    if (unlocated === undefined) return evidence;
+    if (unlocated === undefined || unlocated === NO_UNLOCATED_TARGETS) return evidence;
     let remainingBytes = MAX_RECORDED_PATHS_BYTES;
     // The first path that does not fit ends the list for all packages.
-    const fitsRemainingBytes = (recordedPath: string): boolean => {
+    const takeBytesOf = (recordedPath: string): boolean => {
       remainingBytes -= Buffer.byteLength(recordedPath);
       return remainingBytes >= 0;
     };
     const packages = unlocated.packages.map((entry) => ({
       package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
-      paths: entry.paths.filter(fitsRemainingBytes),
+      paths: entry.paths.filter(takeBytesOf),
     }));
-    const property: UnlocatedTargetsProperty = { packages, complete: unlocated.complete && remainingBytes >= 0 };
+    const files = unlocated.files.filter(takeBytesOf);
+    const property: UnlocatedTargetsProperty = { packages, files, complete: unlocated.complete && remainingBytes >= 0 };
     return { ...evidence, properties: { ...evidence.properties, unlocated_targets: property } };
   }
 
