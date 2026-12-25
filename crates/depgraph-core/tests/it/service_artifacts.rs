@@ -182,7 +182,11 @@ fn seed_snapshot(
 }
 
 /// `src/a.rs` names the package of `src/b.rs`, whose built file is missing.
-fn seed_unlocated_reference(store: &mut Store, root: &Path) -> Result<String> {
+fn seed_unlocated_reference(
+    store: &mut Store,
+    root: &Path,
+    search_complete: bool,
+) -> Result<String> {
     let mut edge = edge_event("edge:a-unknown", "file:a", "unknown:b");
     edge["edge"]["site_id"] = json!("site:a-b");
     edge["edge"]["resolution_status"] = json!("unresolved");
@@ -221,7 +225,7 @@ fn seed_unlocated_reference(store: &mut Store, root: &Path) -> Result<String> {
                     "unlocated_targets": {
                         "packages": [{"package_id": "package:b", "missing_paths": ["dist/b.js"]}],
                         "files": [],
-                        "complete": true
+                        "complete": search_complete
                     }
                 }))
             }
@@ -709,7 +713,7 @@ fn unevaluated_references_are_returned_only_on_request() -> Result<()> {
     let root = temporary.path().join("repository");
     let store_path = temporary.path().join("cache/graph.db");
     fs::create_dir_all(&root)?;
-    seed_unlocated_reference(&mut Store::open(&store_path)?, &root)?;
+    seed_unlocated_reference(&mut Store::open(&store_path)?, &root, true)?;
     write_policy(&root, artifact_policy_config()?)?;
     let service = service(&root, &store_path)?;
     let evaluate = |request| service.policy_evaluate(&request, &CancellationToken::new());
@@ -752,6 +756,34 @@ fn unevaluated_references_are_returned_only_on_request() -> Result<()> {
         evaluate_within(without_list - 1)?,
         Err(DepgraphServiceError::ResourceExhausted)
     ));
+    Ok(())
+}
+
+#[test]
+fn the_incomplete_flag_does_not_count_towards_the_output_limit() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path().join("repository");
+    let store_path = temporary.path().join("cache/graph.db");
+    fs::create_dir_all(&root)?;
+    seed_unlocated_reference(&mut Store::open(&store_path)?, &root, false)?;
+    write_policy(&root, artifact_policy_config()?)?;
+    let service = service(&root, &store_path)?;
+    let request = PolicyEvaluateRequest::new(SnapshotLocator::Current, SnapshotLocator::Current);
+    let without_list = service.policy_evaluate(&request, &CancellationToken::new())?;
+    let request = request.with_unevaluated_references();
+    let mut with_list = service.policy_evaluate(&request, &CancellationToken::new())?;
+    assert!(with_list.result.unevaluated_references_incomplete);
+    with_list.result.unevaluated_references_incomplete = false;
+
+    for (fitting, listed) in [(&without_list, 0), (&with_list, 1)] {
+        let maximum = serde_json::to_vec(fitting)?.len();
+        let result = service_with_output_limit(&root, &store_path, maximum)?
+            .policy_evaluate(&request, &CancellationToken::new())?
+            .result;
+        assert_eq!(result.unevaluated_references.len(), listed);
+        assert!(result.unevaluated_references_incomplete);
+        assert_eq!(result.violations.len(), 1);
+    }
     Ok(())
 }
 
