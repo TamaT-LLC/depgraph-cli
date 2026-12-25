@@ -118,7 +118,8 @@ complete before the semantic profile can claim `semantic-complete`.
 
 ## Static coverage
 
-- `go.work` membership and workspace-level replacements
+- `go.work` membership and workspace-level replacements; one member resolves an
+  import of another without a `require`, as the Go command does
 - `go.mod` module, require, and local/remote replace directives
 - package, normal/internal-test/external-test build units, and files
 - source imports, blank imports, vendored packages, and external imports
