@@ -535,6 +535,7 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
     }
   }
   for (const routerRoot of [path.join(record.absolutePath, "app"), path.join(record.absolutePath, "src", "app")]) {
+    const appRoot = normalizeRelative(path.relative(root, routerRoot));
     for (const file of filesUnderDirectory(fileIndex, routerRoot)) {
       const parts = relativeUnder(routerRoot, file);
       if (!parts || parts.length === 0) continue;
@@ -558,13 +559,14 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
         absoluteFile: file,
         relativeFile,
         entryKind: staticMetadata ? "static-metadata" : base,
-        nextRouter: { kind: "app", root: normalizeRelative(path.relative(root, routerRoot)), directories: parts.slice(0, -1) },
+        nextRouter: { kind: "app", root: appRoot, directories: parts.slice(0, -1) },
         generated: false,
         evidence: evidence(relativeFile, "next-filesystem-routes", false, `convention=${staticMetadata ?? base};basePath=${config.nextBasePath || "/"}`),
       });
     }
   }
   for (const routerRoot of [path.join(record.absolutePath, "pages"), path.join(record.absolutePath, "src", "pages")]) {
+    const pagesRoot = normalizeRelative(path.relative(root, routerRoot));
     for (const file of filesUnderDirectory(fileIndex, routerRoot)) {
       const parts = relativeUnder(routerRoot, file);
       if (!parts || parts.length === 0) continue;
@@ -573,7 +575,6 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
       if (extension === null) continue;
       const base = filename.slice(0, -extension.length);
       const routeSegments = pageRouteSegments(parts, base);
-      const pagesRoot = normalizeRelative(path.relative(root, routerRoot));
       // `_app.tsx` and `_app/index.tsx` are the same special file.
       if (routeSegments.length === 1 && NEXT_PAGES_SPECIAL_FILES.has(routeSegments[0]!)) {
         entries.push(nextSpecialFileEntry(file, root, routeSegments[0]!, { kind: "pages", root: pagesRoot, directories: [] }));
