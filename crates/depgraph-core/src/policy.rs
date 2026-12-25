@@ -1353,7 +1353,7 @@ pub struct PolicyUnevaluatedReference {
     pub target_package: PolicyEntity,
     /// Repository-relative paths that were looked for and are not among the
     /// scanned files, for example unbuilt or ignored output. Paths outside the
-    /// package, and those beyond a length limit, are left out, which also sets
+    /// package, and those beyond a total length, are left out, which also sets
     /// `unevaluated_references_incomplete`.
     pub missing_paths: Vec<String>,
     pub profile_id: String,
@@ -1433,8 +1433,8 @@ pub struct PolicyResult {
     pub unevaluated_references: Vec<PolicyUnevaluatedReference>,
     /// The list may lack entries, or an entry may lack paths: there are more than
     /// [`MAX_UNEVALUATED_POLICY_REFERENCES`], finding them took too much work,
-    /// a name cannot be reported, or the paths are too long to record or list
-    /// in full. Absent from JSON when false.
+    /// a name cannot be reported, the worker left out paths of a reference, or
+    /// the text of the entries is too long. Absent from JSON when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unevaluated_references_incomplete: bool,
     pub summary: PolicyResultSummary,

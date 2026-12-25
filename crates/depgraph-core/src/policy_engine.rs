@@ -888,19 +888,21 @@ fn validate_snapshot_values_bounded(
     }
     for evidence in &snapshot.evidence {
         work.step(is_cancelled)?;
-        // The list of unevaluated references pays for its property, so that long
-        // paths do not use up the budget of the rules.
-        let properties = evidence.properties.as_object();
-        let own_values = properties
-            .filter(|properties| properties.contains_key(UNLOCATED_PACKAGES_PROPERTY))
-            .map(|properties| {
-                let entries = properties.iter();
-                entries
-                    .filter(|(key, _)| *key != UNLOCATED_PACKAGES_PROPERTY)
-                    .map(|(_, value)| value)
-                    .collect()
-            });
-        for value in own_values.unwrap_or_else(|| vec![&evidence.properties]) {
+        // Only the list of unevaluated references reads this property, and it
+        // has a work budget of its own.
+        let has_unlocated_packages = evidence
+            .properties
+            .get(UNLOCATED_PACKAGES_PROPERTY)
+            .is_some();
+        let properties = match evidence.properties.as_object() {
+            Some(properties) if has_unlocated_packages => properties
+                .iter()
+                .filter(|(key, _)| *key != UNLOCATED_PACKAGES_PROPERTY)
+                .map(|(_, value)| value)
+                .collect(),
+            _ => vec![&evidence.properties],
+        };
+        for value in properties {
             validate_json_value_bounded_with_buf(
                 value,
                 description,
@@ -7594,7 +7596,7 @@ mod tests {
     use depgraph_store::{CoverageRecord, ProfileMatrixRecord, ScanRecord, SiteRecord};
     use serde_json::json;
 
-    use super::unevaluated::MAX_UNEVALUATED_REFERENCE_TEXT_BYTES;
+    use super::unevaluated::MAX_UNEVALUATED_REFERENCES_TEXT_BYTES;
     use super::*;
     use crate::policy::{
         MAX_UNEVALUATED_POLICY_REFERENCES, POLICY_SCHEMA_VERSION, PolicyFailOn,
@@ -8175,7 +8177,7 @@ mod tests {
     #[test]
     fn the_reference_list_is_cut_when_its_text_exceeds_the_budget() -> Result<()> {
         const PATH_BYTES: usize = 1024 * 1024;
-        const LISTED: usize = MAX_UNEVALUATED_REFERENCE_TEXT_BYTES / PATH_BYTES - 1;
+        const LISTED: usize = MAX_UNEVALUATED_REFERENCES_TEXT_BYTES / PATH_BYTES - 1;
         let mut graph = unlocated_package_fixture();
         let path = format!("packages/lib/{}.js", "p".repeat(PATH_BYTES));
         graph.evidence[1].properties["unlocated_packages"] =

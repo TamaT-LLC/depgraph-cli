@@ -150,7 +150,7 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
 type UnlocatedPackageItem = {
   package_id: string;
   missing_paths: string[];
-  /** Paths that are too long to record or lie outside the package are left out. */
+  /** Some paths are left out: the search led out of the package, or they exceed the total for the site. */
   missing_paths_incomplete?: true;
 };
 
@@ -158,7 +158,7 @@ type UnlocatedPackageItem = {
  * Total for the paths of one site. Core rejects a scan with an event line above
  * 1 MiB, and `depgraph unresolved` prints the evidence of a site as one item.
  */
-const MAX_REPORTED_MISSING_PATHS_BYTES = 16 * 1024;
+const MAX_RECORDED_MISSING_PATHS_BYTES = 16 * 1024;
 
 class GraphBuilder {
   nodes = new Map<string, GraphNode>();
@@ -1274,14 +1274,14 @@ class GraphBuilder {
    */
   withUnlocatedPackages(evidence: Evidence, { unlocatedPackages }: Resolution): Evidence {
     if (unlocatedPackages === undefined) return evidence;
-    let remainingBytes = MAX_REPORTED_MISSING_PATHS_BYTES;
+    let remainingBytes = MAX_RECORDED_MISSING_PATHS_BYTES;
     // The first path that does not fit ends the list for all packages.
-    const takeFromLimit = (missingPath: string): boolean => {
+    const fitsRemainingBytes = (missingPath: string): boolean => {
       remainingBytes -= Buffer.byteLength(missingPath);
       return remainingBytes >= 0;
     };
     const unlocated = unlocatedPackages.map((entry): UnlocatedPackageItem => {
-      const missingPaths = entry.missingPaths.filter(takeFromLimit);
+      const missingPaths = entry.missingPaths.filter(fitsRemainingBytes);
       const incomplete = entry.missingPathsIncomplete || missingPaths.length < entry.missingPaths.length;
       return {
         package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,

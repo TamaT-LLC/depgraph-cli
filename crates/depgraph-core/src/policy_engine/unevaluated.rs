@@ -36,14 +36,14 @@ pub(super) const UNLOCATED_PACKAGES_PROPERTY: &str = "unlocated_packages";
 /// limit alone bounds the IDs and evidence positions. This leaves most of
 /// `DEFAULT_SERVICE_MAX_OUTPUT_BYTES` to the violations and the JSON around the
 /// text, because `policy` drops the whole list when its output is too large.
-pub(super) const MAX_UNEVALUATED_REFERENCE_TEXT_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_UNEVALUATED_REFERENCES_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct UnlocatedPackage<'a> {
     package_id: &'a str,
     #[serde(borrow)]
     missing_paths: Vec<&'a str>,
-    /// Some paths are too long to record or lie outside the package.
+    /// The worker left out some paths.
     #[serde(default)]
     missing_paths_incomplete: bool,
 }
@@ -211,7 +211,7 @@ pub(super) fn list_unevaluated_references_bounded(
     candidates.dedup_by(|left, right| compare_candidates(left, right).is_eq());
     candidates.truncate(MAX_UNEVALUATED_POLICY_REFERENCES);
     let mut unevaluated = Vec::with_capacity(candidates.len());
-    let mut remaining_bytes = MAX_UNEVALUATED_REFERENCE_TEXT_BYTES;
+    let mut remaining_bytes = MAX_UNEVALUATED_REFERENCES_TEXT_BYTES;
     for candidate in &candidates {
         let Some(remaining) = remaining_bytes.checked_sub(candidate.text_bytes()) else {
             incomplete = true;

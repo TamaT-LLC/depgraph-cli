@@ -49,13 +49,18 @@ const MODULE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
   ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".astro",
 ]);
 
-/** A workspace package that a reference names without an edge to any file of it. */
-export interface UnlocatedPackage {
-  readonly package: PackageRecord;
+interface MissingPaths {
   /** Repository-relative paths in the package that were looked for and are not scanned files. */
   readonly missingPaths: readonly string[];
-  /** The search also led outside the package, where a file gets no edge, built or not. */
+  /** The search also led to a file of another package or to a `#` import, which the paths do not show. */
   readonly missingPathsIncomplete: boolean;
+}
+
+const NO_MISSING_PATHS: MissingPaths = { missingPaths: [], missingPathsIncomplete: false };
+
+/** A workspace package that a reference names without an edge to any file of it. */
+export interface UnlocatedPackage extends MissingPaths {
+  readonly package: PackageRecord;
 }
 
 export interface Resolution {
@@ -2484,16 +2489,16 @@ export class ModuleResolver {
     targetConditions?: Condition[];
     conditionNames: string[];
     reason: string | null;
-    missingPaths: readonly string[];
-    missingPathsIncomplete: boolean;
+    missing: MissingPaths;
   }> {
     const subpath = subpathOf(specifier, record.name);
-    const missingPaths: string[] = [];
-    let missingPathsIncomplete = false;
+    let missing = NO_MISSING_PATHS;
     const findFiles = (target: string): string[] => {
       const found = this.#packageFiles(record, target, typeOnly);
-      missingPaths.push(...found.missingPaths);
-      missingPathsIncomplete ||= found.missingPathsIncomplete;
+      missing = {
+        missingPaths: [...missing.missingPaths, ...found.missing.missingPaths],
+        missingPathsIncomplete: missing.missingPathsIncomplete || found.missing.missingPathsIncomplete,
+      };
       return found.files;
     };
     const selection = await packageEntrySelection(
@@ -2509,7 +2514,7 @@ export class ModuleResolver {
     for (const target of selection.targets) {
       for (const file of findFiles(target.value)) {
         if (!isWithinRoot(record.absolutePath, file)) {
-          missingPathsIncomplete = true;
+          missing = { ...missing, missingPathsIncomplete: true };
           continue;
         }
         const conditions = conditionsByFile.get(file) ?? [];
@@ -2526,8 +2531,7 @@ export class ModuleResolver {
         reason: resolvedDeclarations.length > 0
           ? "package_export_target_partially_unavailable"
           : selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found",
-        missingPaths,
-        missingPathsIncomplete,
+        missing,
       };
     }
     const conditionNames = [...new Set(resolvedDeclarations.flatMap((target) => target.conditions))].sort(compareUtf8);
@@ -2540,8 +2544,7 @@ export class ModuleResolver {
       reason: selection.reason ?? (files.length === 0
         ? selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found"
         : resolvedDeclarations.length < selection.targets.length ? "package_export_target_partially_unavailable" : null),
-      missingPaths,
-      missingPathsIncomplete,
+      missing,
     };
   }
 
@@ -2551,7 +2554,7 @@ export class ModuleResolver {
       if (target.kind === "external_package") return [];
       return [target.kind === "file" ? owningPackage(this.#workspace, target.absolutePath) : target.package];
     });
-    return [...unlocatedPackages, ...located.map((record) => ({ package: record, missingPaths: [], missingPathsIncomplete: false }))];
+    return [...unlocatedPackages, ...located.map((record) => ({ package: record, ...NO_MISSING_PATHS }))];
   }
 
   /** The base and, transitively, what the manifests of directories name, as `#resolveFileBase` follows them. */
@@ -2574,20 +2577,28 @@ export class ModuleResolver {
     record: PackageRecord,
     target: string,
     typeOnly: boolean,
-  ): { files: string[]; missingPaths: string[]; missingPathsIncomplete: boolean } {
-    const files = this.#resolveFileBase(path.resolve(record.absolutePath, target), new Set(), 0, !typeOnly, typeOnly);
-    if (files.length > 0) return { files, missingPaths: [], missingPathsIncomplete: false };
-    const outputBase = path.resolve(record.absolutePath, typeOnly ? target : target.replace(/[?#].*$/u, ""));
-    const bases = this.#lookupBases(outputBase);
+  ): { files: string[]; missing: MissingPaths } {
+    const base = path.resolve(record.absolutePath, target);
+    const files = this.#resolveFileBase(base, new Set(), 0, !typeOnly, typeOnly);
+    if (files.length > 0) return { files, missing: NO_MISSING_PATHS };
+    const bases = this.#lookupBases(base);
     return {
       files,
-      missingPathsIncomplete: bases.some((base) => !isWithinRoot(record.absolutePath, base)),
-      missingPaths: bases
-        .flatMap((base) => outputPaths(base))
-        // A type-only lookup skips some files that exist, such as .astro.
-        .filter((output) => isWithinRoot(record.absolutePath, output) && !this.#fileSet.has(output))
-        .map((output) => normalizeRelative(path.relative(this.#root, output))),
+      missing: {
+        missingPaths: bases
+          .flatMap((item) => fileBaseCandidates(item, true, !typeOnly, typeOnly))
+          // A type-only lookup skips some files that exist, such as .astro.
+          .filter((file) => isWithinRoot(record.absolutePath, file) && !this.#fileSet.has(file))
+          .map((file) => normalizeRelative(path.relative(this.#root, file))),
+        missingPathsIncomplete: !bases.every((item) => this.#belongsToPackage(record, item)),
+      },
     };
+  }
+
+  /** A nested manifest without a name only describes a directory of the package. */
+  #belongsToPackage(record: PackageRecord, file: string): boolean {
+    const owner = owningPackage(this.#workspace, file);
+    return owner === record || (isWithinRoot(record.absolutePath, file) && owner.manifest.name === undefined);
   }
 
   async #resolveWorkspacePackages(
@@ -2601,7 +2612,7 @@ export class ModuleResolver {
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
     const unlocated = mergeUnlocatedPackages(resolved.flatMap((entry, index) => (
-      entry.targets.length > 0 ? [] : [{ ...entry, package: workspaceMatches[index]! }]
+      entry.targets.length > 0 ? [] : [{ package: workspaceMatches[index]!, ...entry.missing }]
     )));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
@@ -3017,7 +3028,7 @@ export class ModuleResolver {
       || "package_import_target_not_found"
     );
     const resolveOwnFile = (target: string): Resolution => {
-      const { files, ...missing } = this.#packageFiles(owner, target, effectiveTypes);
+      const { files, missing } = this.#packageFiles(owner, target, effectiveTypes);
       return files.length === 0
         ? {
           status: "unresolved",
@@ -3087,10 +3098,10 @@ export class ModuleResolver {
     ));
     const nestedReasons = nestedResolutions.flatMap(({ reason }) => reason ?? []);
     if (entries.length === 0 || nestedFailed) {
-      // Node.js does not follow a `#` target, and a chain of them would double
-      // the work at each level.
-      const droppedTargets = (selection.droppedTargets ?? []).filter((target) => !target.value.startsWith("#"));
-      await Promise.all(droppedTargets.map((target) => resolveTarget(target.value)));
+      const dropped = Object.groupBy(selection.droppedTargets ?? [], ({ value }) => value.startsWith("#") ? "imports" : "files");
+      await Promise.all((dropped.files ?? []).map((target) => resolveTarget(target.value)));
+      // Following these too would double the work at each level of a chain.
+      const skipped = (dropped.imports ?? []).map(() => ({ package: owner, missingPaths: [], missingPathsIncomplete: true }));
       const tried = await Promise.all(targetCache.values());
       return {
         status: "unresolved",
@@ -3101,7 +3112,10 @@ export class ModuleResolver {
           ...nestedReasons,
           nestedFailed && entries.length > 0 ? "package_import_target_partially_unavailable" : null,
         ),
-        ...mergeUnlocatedPackages(tried.flatMap((resolution) => this.#packagesOfDroppedResolution(resolution))),
+        ...mergeUnlocatedPackages([
+          ...tried.flatMap((resolution) => this.#packagesOfDroppedResolution(resolution)),
+          ...skipped,
+        ]),
       };
     }
     const targetConditions = entries.map((entry) => canonicalizeCondition({ op: "any", conditions: entry.conditions }));
@@ -3318,18 +3332,6 @@ export class ModuleResolver {
       ...(conditions.length > 0 ? { condition: canonicalizeCondition({ op: "any", conditions }) } : {}),
     };
   }
-}
-
-/** The files that a build would create for a package target, which may omit the extension. */
-function outputPaths(base: string): string[] {
-  const suffix = path.extname(base).toLowerCase();
-  if (MODULE_FILE_EXTENSIONS.has(suffix)) {
-    // The lookup prefers the declaration next to a script.
-    return [...new Set([base, base.replace(/\.([cm]?)jsx?$/iu, ".d.$1ts")])];
-  }
-  const extended = [base, path.join(base, "index")].flatMap((file) => [`${file}.js`, `${file}.d.ts`]);
-  // An unknown suffix is either an asset or a part of the module name.
-  return suffix === "" ? extended : [base, ...extended];
 }
 
 /** One entry per package, in a canonical order. Empty without entries. */
