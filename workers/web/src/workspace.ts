@@ -19,7 +19,14 @@ export interface PackageRecord {
   /** Manager and lockfile selected within this workspace scope. */
   manager: string;
   lockfile: string | null;
-  dependencies: Map<string, { range: string; section: DependencySection }>;
+  dependencies: Map<string, DeclaredDependency>;
+}
+
+interface DeclaredDependency {
+  range: string;
+  section: DependencySection;
+  /** The range the manager installs: a peer range only without any other declaration. */
+  installRange: string;
 }
 
 export interface WorkspaceScope {
@@ -28,12 +35,34 @@ export interface WorkspaceScope {
   lockfile: string | null;
   readonly lockInstances: ReadonlyMap<string, readonly LockInstance[]>;
   readonly importerResolutions?: ReadonlyMap<string, PnpmImporterResolution>;
+  readonly overrides?: PnpmOverrides;
 }
 
 interface PnpmImporterResolution {
-  readonly specifier: string | null;
-  readonly version: string | null;
+  readonly specifier: string;
+  readonly version: string;
 }
+
+/** The lockfile's `overrides` by the dependency they replace; `*` holds every wildcard. */
+type PnpmOverrides = ReadonlyMap<string, readonly PnpmOverride[]>;
+
+interface PnpmOverride {
+  readonly parent: PnpmOverrideSelector | null;
+  readonly target: PnpmOverrideSelector;
+  readonly specifier: string;
+}
+
+interface PnpmOverrideSelector {
+  /** One `*` matches any run of characters. */
+  readonly name: string;
+  readonly range: string | null;
+}
+
+/** Reasons of a selection that the lockfile's importer entry proves. */
+export const LOCKFILE_IMPORTER_REASONS: ReadonlySet<string | null> = new Set([
+  "package_instance_from_lockfile_importer",
+  "package_instance_from_lockfile_override",
+]);
 
 export interface LockInstance {
   readonly version: string;
@@ -87,6 +116,10 @@ function stringValue(value: unknown, fallback: string): string {
   return typeof value === "string" && value.length > 0 ? value : fallback;
 }
 
+function installRangeOf(range: string, section: DependencySection, weaker: DeclaredDependency | undefined): string {
+  return section === "peerDependencies" ? weaker?.installRange ?? range : range;
+}
+
 function dependenciesOf(manifest: Record<string, unknown>): PackageRecord["dependencies"] {
   const dependencies: PackageRecord["dependencies"] = new Map();
   // Later production sections override weaker declarations. In particular,
@@ -95,7 +128,9 @@ function dependenciesOf(manifest: Record<string, unknown>): PackageRecord["depen
     const values = manifest[section];
     if (values === null || typeof values !== "object" || Array.isArray(values)) continue;
     for (const [name, range] of Object.entries(values)) {
-      if (typeof range === "string") dependencies.set(name, { range, section });
+      if (typeof range === "string") {
+        dependencies.set(name, { range, section, installRange: installRangeOf(range, section, dependencies.get(name)) });
+      }
     }
   }
   return dependencies;
@@ -245,15 +280,11 @@ export function selectPackageInstallCandidates(
     ? workspace.lockInstances.get(name) ?? []
     : scoped.lockInstances.get(name) ?? [];
   const importer = normalizeRelative(path.relative(owner.workspaceRoot, owner.relativePath));
-  const dependency = owner.dependencies.get(name);
-  const importerKey = JSON.stringify([importer, dependency?.section, name]);
-  const lockedImport = scoped?.importerResolutions?.get(importerKey);
-  const correlated = correlatedImporterInstances(locked, name, declared, lockedImport);
-  if (correlated.length === 1) {
-    return {
-      workspacePackages: [], externalInstances: correlated, declaredLocal: false, precision: "exact",
-      reason: "package_instance_from_lockfile_importer",
-    };
+  if (declared !== null) {
+    const installRange = owner.dependencies.get(name)?.installRange ?? declared;
+    const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importer, name));
+    const imported = importerSelection(locked, { owner, name, installRange }, lockedImport, scoped?.overrides);
+    if (imported !== null) return imported;
   }
   const localMatches = declared === null
     ? local
@@ -290,14 +321,78 @@ export function selectPackageInstallCandidates(
   };
 }
 
-function correlatedImporterInstances(
+function pnpmImporterKey(importer: string, name: string): string {
+  return JSON.stringify([importer, name]);
+}
+
+interface InstallRequest {
+  readonly owner: PackageRecord;
+  readonly name: string;
+  readonly installRange: string;
+}
+
+function fullVersion(spelled: string): string {
+  return `${spelled}.0.0`.split(".").slice(0, 3).join(".");
+}
+
+/**
+ * Whether the ranges are the same text, or a version spelled in one of them
+ * satisfies both. `false` can also mean unproven: `^2` is read as `^2.0.0`,
+ * which never accepts more, and a partial `>2` or `<=2` is not read at all.
+ */
+function rangesShareVersion(left: string, right: string): boolean {
+  if (left === right) return true;
+  if (/(?:>(?!=)|<=)\s*v?\d+(?:\.\d+)?(?![\d.])/u.test(`${left} ${right}`)) return false;
+  const ranges = [left, right].map((range) => range.replace(/(?<=[~^])\d+(?:\.\d+)?(?![\d.])/gu, fullVersion));
+  return [...ranges.join(" ").matchAll(/\d+(?:\.\d+){0,2}/gu)]
+    .some(([spelled]) => ranges.every((range) => semverSatisfies(fullVersion(spelled), range) === true));
+}
+
+function wildcardMatches(pattern: string, name: string): boolean {
+  const star = pattern.indexOf("*");
+  if (star < 0) return pattern === name;
+  return name.length >= pattern.length - 1 && name.startsWith(pattern.slice(0, star)) && name.endsWith(pattern.slice(star + 1));
+}
+
+function overrideParentIsOwner({ parent }: PnpmOverride, owner: PackageRecord): boolean {
+  if (parent === null) return true;
+  return wildcardMatches(parent.name, owner.name) && (parent.range === null || semverSatisfies(owner.version, parent.range) === true);
+}
+
+function overrideReplaces(override: PnpmOverride, { owner, name, installRange }: InstallRequest): boolean {
+  const { name: pattern, range } = override.target;
+  return wildcardMatches(pattern, name)
+    && overrideParentIsOwner(override, owner)
+    && (range === null || rangesShareVersion(range, installRange));
+}
+
+function importerSelectionReason(specifier: string, request: InstallRequest, overrides: PnpmOverrides = new Map()): string | null {
+  if (specifier === request.installRange) return "package_instance_from_lockfile_importer";
+  const replaced = [request.name, "*"].some((key) => (
+    overrides.get(key)?.some((override) => override.specifier === specifier && overrideReplaces(override, request))
+  ));
+  return replaced ? "package_instance_from_lockfile_override" : null;
+}
+
+/**
+ * The instance that the importer's own lock entry names. The entry counts only
+ * while it still describes the manifest: its specifier is the declared range or
+ * an override of it. A specifier semver cannot read (`catalog:`, a dist-tag)
+ * is still proof; a version that contradicts its specifier marks a stale lock.
+ */
+function importerSelection(
   locked: readonly LockInstance[],
-  name: string,
-  declared: string | null,
+  request: InstallRequest,
   imported: PnpmImporterResolution | undefined,
-): LockInstance[] {
-  if (declared === null || imported === undefined || imported.specifier !== declared) return [];
-  return locked.filter((instance) => instance.locator === `pnpm:${name}@${imported.version}` && semverSatisfies(instance.version, declared) === true);
+  overrides: PnpmOverrides | undefined,
+): PackageInstallSelection | null {
+  if (imported === undefined) return null;
+  const reason = importerSelectionReason(imported.specifier, request, overrides);
+  const externalInstances = locked.filter((instance) => (
+    instance.locator === `pnpm:${request.name}@${imported.version}` && semverSatisfies(instance.version, imported.specifier) !== false
+  ));
+  if (reason === null || externalInstances.length !== 1) return null;
+  return { workspacePackages: [], externalInstances, declaredLocal: false, precision: "exact", reason };
 }
 
 async function loadManifest(root: string, file: string): Promise<{ manifest: Record<string, unknown> | null; source?: string | null; issue?: WorkspaceIssue }> {
@@ -855,6 +950,7 @@ function canonicalYarnDescriptor(value: string, root: string): string {
 interface LockLoadResult {
   instances: Map<string, LockInstance[]>;
   importerResolutions?: ReadonlyMap<string, PnpmImporterResolution>;
+  overrides?: PnpmOverrides;
   invalidReason: string | null;
 }
 
@@ -908,18 +1004,16 @@ function parsePnpmLineEntry(line: string, ancestry: string[], keyStack: string[]
 interface PnpmImporterState {
   blocks: Set<string>;
   seenKeys: Set<string>;
-  versions: Map<string, string | null>;
-  specifiers: Map<string, string | null>;
-}
-
-function pnpmFieldTargetMap(leaf: string, state: PnpmImporterState): Map<string, string | null> | null {
-  if (leaf === "version") return state.versions;
-  if (leaf === "specifier") return state.specifiers;
-  return null;
+  imports: Map<string, Partial<Record<"specifier" | "version", string | null>>>;
+  overrides: Map<string, PnpmOverride[]>;
 }
 
 function parseOptionalPnpmPattern(rawValue: string | undefined): string | null {
   return rawValue === undefined ? null : parsePnpmPattern(rawValue);
+}
+
+function isPnpmImporterField(field: string | undefined): field is "specifier" | "version" {
+  return field === "specifier" || field === "version";
 }
 
 function recordPnpmImporterField(
@@ -927,13 +1021,48 @@ function recordPnpmImporterField(
   rawValue: string | undefined,
   state: PnpmImporterState,
 ): void {
-  if (ancestry.length !== 5 || ancestry[0] !== "importers") return;
-  const target = pnpmFieldTargetMap(ancestry[4]!, state);
-  if (target === null) return;
-  target.set(
-    JSON.stringify([ancestry[1]!, ancestry[2]!, ancestry[3]!]),
-    parseOptionalPnpmPattern(rawValue),
-  );
+  const [block, importer, , name, field] = ancestry;
+  if (ancestry.length !== 5 || block !== "importers" || !isPnpmImporterField(field)) return;
+  // pnpm locks a name once per importer, in the section it installs from. That
+  // section can differ from the manifest's strongest one (`peerDependencies`).
+  const key = pnpmImporterKey(importer!, name!);
+  state.imports.set(key, { ...state.imports.get(key), [field]: parseOptionalPnpmPattern(rawValue) });
+}
+
+/** Reads `name` or `name@range`. Another form, such as `name:group`, stays whole and names no package. */
+function parsePnpmOverrideSelector(source: string): PnpmOverrideSelector {
+  const [, name = source, range = null] = source.match(/^(@?[^@:]+)(?:@(.+))?$/u) ?? [];
+  return { name, range };
+}
+
+/** Splits `parent>target`; a `>` that starts a range, as in `name@>=2`, is not a separator. */
+function splitPnpmOverrideKey(key: string): [parent: string | null, target: string] {
+  const separator = key.search(/[^ |@]>/u) + 1;
+  return separator === 0 ? [null, key] : [key.slice(0, separator), key.slice(separator + 1)];
+}
+
+function parsePnpmOverride(key: string, rawValue: string | undefined): PnpmOverride | null {
+  const specifier = parseOptionalPnpmPattern(rawValue);
+  if (specifier === null) return null;
+  const [parent, target] = splitPnpmOverrideKey(key);
+  return {
+    parent: parent === null ? null : parsePnpmOverrideSelector(parent),
+    target: parsePnpmOverrideSelector(target),
+    specifier,
+  };
+}
+
+function recordPnpmOverride(ancestry: readonly string[], rawValue: string | undefined, state: PnpmImporterState): void {
+  if (ancestry.length !== 2 || ancestry[0] !== "overrides") return;
+  const override = parsePnpmOverride(ancestry[1]!, rawValue);
+  if (override !== null) addPnpmOverride(state.overrides, override);
+}
+
+function addPnpmOverride(overrides: Map<string, PnpmOverride[]>, override: PnpmOverride): void {
+  const key = override.target.name.includes("*") ? "*" : override.target.name;
+  const recorded = overrides.get(key);
+  if (recorded === undefined) overrides.set(key, [override]);
+  else recorded.push(override);
 }
 
 function isOrphanPnpmEntry(entry: PnpmLineEntry, state: PnpmImporterState): boolean {
@@ -950,6 +1079,7 @@ function applyParsedPnpmEntry(entry: PnpmLineEntry, ancestry: readonly string[],
   if (state.seenKeys.has(entry.identity)) return false;
   recordPnpmEntryKey(entry, state);
   recordPnpmImporterField(ancestry, entry.rawValue, state);
+  recordPnpmOverride(ancestry, entry.rawValue, state);
   return true;
 }
 
@@ -965,28 +1095,28 @@ function createPnpmImporterState(): PnpmImporterState {
   return {
     blocks: new Set(),
     seenKeys: new Set(),
-    versions: new Map(),
-    specifiers: new Map(),
+    imports: new Map(),
+    overrides: new Map(),
   };
 }
 
 function buildPnpmImporterResolutions(state: PnpmImporterState): ReadonlyMap<string, PnpmImporterResolution> {
   const result = new Map<string, PnpmImporterResolution>();
-  for (const [key, version] of state.versions) {
-    result.set(key, { specifier: state.specifiers.get(key) ?? null, version });
+  for (const [key, { specifier, version }] of state.imports) {
+    if (typeof specifier === "string" && typeof version === "string") result.set(key, { specifier, version });
   }
   return result;
 }
 
-function parsePnpmImporterResolutionsFromLines(lines: readonly string[]): ReadonlyMap<string, PnpmImporterResolution> {
+function parsePnpmImporters(lines: readonly string[]): Pick<LockLoadResult, "importerResolutions" | "overrides"> {
   const ancestry: string[] = [];
   const keyStack: string[] = [];
   const state = createPnpmImporterState();
   for (const line of lines) {
     if (pnpmIgnorableLine(line)) continue;
-    if (!applyPnpmLine(line, ancestry, keyStack, state)) return new Map();
+    if (!applyPnpmLine(line, ancestry, keyStack, state)) return {};
   }
-  return buildPnpmImporterResolutions(state);
+  return { importerResolutions: buildPnpmImporterResolutions(state), overrides: state.overrides };
 }
 
 function isYamlDocumentStart(line: string): boolean {
@@ -1114,7 +1244,7 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
   sortAllLockInstances(result);
   return {
     instances: result,
-    ...(manager === "pnpm" ? { importerResolutions: parsePnpmImporterResolutionsFromLines(pnpmLines) } : {}),
+    ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
   };
 }
@@ -1257,7 +1387,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   const scopes: WorkspaceScope[] = [];
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
     if (workspaceRoot === ".") {
-      scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map() });
+      scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map(), overrides: lockLoad.overrides ?? new Map() });
       continue;
     }
     const scopeFiles = scopeLockFiles(relativeFiles, workspaceRoot);
@@ -1288,9 +1418,10 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       lockfile: detected.lockfile === null ? null : scopeIssuesPath(detected.lockfile),
       lockInstances: loaded.instances,
       importerResolutions: loaded.importerResolutions ?? new Map(),
+      overrides: loaded.overrides ?? new Map(),
     });
   }
-  if (scopes.length === 0) scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map() });
+  if (scopes.length === 0) scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map(), overrides: lockLoad.overrides ?? new Map() });
   // Every later lookup of lockfile-derived facts goes through these wrappers,
   // so a semantic checkpoint can bind exactly the facts its analysis read.
   const lockfileReads = new LockfileReadRecorder({
@@ -1309,6 +1440,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     ...scope,
     lockInstances: lockfileReads.record(`instances:${scope.root}`, scope.lockInstances),
     importerResolutions: lockfileReads.record(`importers:${scope.root}`, scope.importerResolutions ?? new Map<string, PnpmImporterResolution>()),
+    overrides: lockfileReads.record(`overrides:${scope.root}`, scope.overrides ?? new Map<string, PnpmOverride[]>()),
   }));
   // No scope label can produce this one: scope labels start with `instances:`.
   const recordedLockInstances = lockfileReads.record("workspace-instances", lockInstances);
