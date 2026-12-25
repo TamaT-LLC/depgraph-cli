@@ -32,8 +32,8 @@ interface Collector extends AstroTemplateSources {
 
 /** The compiler does not process scripts below these elements, unless an expression is in between. */
 const UNPROCESSED_SCRIPT_ANCESTORS: ReadonlySet<string> = new Set(["svg", "noscript", "template"]);
-/** Astro bundles neither remote scripts nor files that it serves from `public/`. */
-const UNBUNDLED_SCRIPT_SOURCE = /^(?:\/|https?:|data:|$)/iu;
+/** Astro bundles neither remote scripts nor files of `public/`. `/src/` is a path from the project root. */
+const UNBUNDLED_SCRIPT_SOURCE = /^(?:\/(?!src\/)|https?:|data:|$)/iu;
 const MODULE_LOAD_KEYWORD = /\b(?:import|require)\b/u;
 const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], (attribute: AttributeNode) => string | undefined>> = {
   expression: (attribute) => attribute.value,

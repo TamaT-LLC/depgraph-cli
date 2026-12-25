@@ -97,7 +97,8 @@ fn leading_src_value(attributes: &str) -> Option<&str> {
     })
 }
 
-/// Astro leaves remote scripts and the files of `public/` as they are.
+/// Astro leaves remote scripts and the files of `public/` as they are. A path
+/// from the project root, such as `/src/a.ts`, stays in the same package.
 fn is_bundled_script_source(source: &str) -> bool {
     !source.is_empty() && !source.starts_with(['/', '{']) && !source.contains("://")
 }

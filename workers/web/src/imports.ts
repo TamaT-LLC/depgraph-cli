@@ -3393,7 +3393,7 @@ export class ModuleResolver {
     nextSeen.add(cycleKey);
     if (specifier.startsWith(".") || specifier.startsWith("/")) {
       const base = specifier.startsWith("/")
-        ? useTypesCondition ? path.resolve(specifier) : path.resolve(this.#root, `.${specifier}`)
+        ? useTypesCondition ? path.resolve(specifier) : path.resolve(owner.absolutePath, `.${specifier}`)
         : path.resolve(path.dirname(sourceFile), specifier);
       // Runtime profiles intentionally support bundler resource suffixes.
       // Semantic/type promotion must mirror TS Bundler, which does not strip

@@ -3986,6 +3986,10 @@ test("Astro processed scripts and template expressions reach the files they load
   const files: Record<string, string> = {
     "package.json": JSON.stringify({ name: "site", private: true, workspaces: ["packages/*"], dependencies: { astro: "7.5.3", "@site/env": "workspace:*", "@site/server-only": "workspace:*", "@site/browser-only": "workspace:*" }, imports: { "#client": { browser: "./src/scripts/client.ts" } } }),
     "src/scripts/client.ts": "export {};\n",
+    "packages/docs/package.json": JSON.stringify({ name: "@site/docs", version: "1.0.0", dependencies: { astro: "7.5.3" } }),
+    "packages/docs/public/analytics.js": "",
+    "packages/docs/src/scripts/entry.ts": "export {};\n",
+    "packages/docs/src/pages/index.astro": '<script src="/src/scripts/entry.ts"></script>\n<script src="/analytics.js"></script>\n',
     "packages/browser-only/package.json": JSON.stringify({ name: "@site/browser-only", version: "1.0.0", exports: { ".": { browser: "./index.js" } } }),
     "packages/browser-only/index.js": "export {};\n",
     "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }),
@@ -4037,6 +4041,7 @@ test("Astro processed scripts and template expressions reach the files they load
     "imports src/pages/index.astro -> src/components/Card.astro",
     "imports src/pages/index.astro -> src/scripts/track.ts",
     "lazy_imports src/pages/index.astro -> src/scripts/lazy.ts",
+    "side_effect_imports packages/docs/src/pages/index.astro -> packages/docs/src/scripts/entry.ts",
     "side_effect_imports src/components/Card.astro -> src/scripts/alias.ts",
     "side_effect_imports src/components/Card.astro -> src/scripts/card.ts",
     "side_effect_imports src/pages/index.astro -> packages/browser-only/index.js",
