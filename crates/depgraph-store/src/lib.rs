@@ -6916,6 +6916,33 @@ mod tests {
         Ok(())
     }
 
+    /// 追加の表記がなければ、root の固定で履歴を走査しない。
+    #[test]
+    fn recorded_roots_are_only_searched_for_distinct_short_names() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        let root = r"\\?\C:\Users\runneradmin\repo";
+        let short = r"\\?\C:\Users\RUNNER~1\repo";
+        let recorded = r"C:\Users\RUNNER~1\repo";
+        start_scan_with_recorded_notation(&mut store, "short", Path::new(recorded))?;
+        let roots = |short| -> Result<Vec<String>> {
+            let notations = RootNotations::windows(root, Some(short));
+            Ok(serde_json::from_str(
+                &store.recorded_roots_json(&notations)?,
+            )?)
+        };
+        let derived = [root, r"C:\Users\runneradmin\repo"];
+        assert_eq!(roots(short)?, [derived[0], derived[1], recorded]);
+        assert_eq!(roots(root)?, derived);
+
+        // scans を読めない状態にして、走査の有無を直接確かめる。
+        store
+            .connection
+            .execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE scans RENAME TO hidden_scans;")?;
+        assert!(roots(short).is_err());
+        assert_eq!(roots(root)?, derived);
+        Ok(())
+    }
+
     #[test]
     fn enclosing_scan_root_accepts_descendants_by_path_component() -> Result<()> {
         let temp = tempfile::tempdir()?;

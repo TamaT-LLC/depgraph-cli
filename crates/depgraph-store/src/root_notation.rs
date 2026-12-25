@@ -28,19 +28,38 @@ impl RootNotations {
                 .canonicalize()
                 .is_ok_and(|path| path == canonical_root)
         };
-        let short = short_path(canonical_root).filter(|short| names_root(short));
-        // 旧 Store には OS の別表記で保存された root もある。
-        let alias = system_alias(root).filter(|alias| names_root(alias));
-        let short_alias = short.as_deref().and_then(system_alias);
+        Ok(Self::derive(
+            root,
+            short_path(canonical_root),
+            system_alias,
+            names_root,
+        ))
+    }
+
+    /// `names_root` が認めた表記だけを使う。
+    fn derive(
+        root: &str,
+        short: Option<String>,
+        alias: impl Fn(&str) -> Option<String>,
+        names_root: impl Fn(&str) -> bool,
+    ) -> Self {
+        // 短縮名がなければ OS は元のパスを返す。追加の表記にはならない。
+        let short = short.filter(|short| short != root && names_root(short));
+        let short_alias = short.as_deref().and_then(&alias);
         let mut notations = vec![Notation {
             root: root.to_owned(),
             short,
         }];
-        notations.extend(alias.map(|root| Notation {
-            root,
-            short: short_alias,
-        }));
-        Ok(Self(notations))
+        // 旧 Store には OS の別表記で保存された root もある。
+        notations.extend(
+            alias(root)
+                .filter(|alias| names_root(alias))
+                .map(|root| Notation {
+                    root,
+                    short: short_alias,
+                }),
+        );
+        Self(notations)
     }
 
     pub(crate) fn roots(&self) -> impl Iterator<Item = &str> {
@@ -130,12 +149,12 @@ fn short_path(_path: &Path) -> Option<String> {
 impl RootNotations {
     /// Windows の正規 root と、OS が返した短縮名から作る。
     pub(crate) fn windows(root: &str, short: Option<&str>) -> Self {
-        let notation = |root: String, short: Option<String>| Notation { root, short };
-        let alias = without_verbatim_prefix(root).expect("verbatim root");
-        Self(vec![
-            notation(root.to_owned(), short.map(str::to_owned)),
-            notation(alias, short.and_then(without_verbatim_prefix)),
-        ])
+        Self::derive(
+            root,
+            short.map(str::to_owned),
+            without_verbatim_prefix,
+            |_| true,
+        )
     }
 }
 
@@ -183,6 +202,20 @@ mod tests {
         assert!(!unnamed.has_short_names());
         assert!(unnamed.matches(r"C:\Users\runneradmin"));
         assert!(!unnamed.matches(r"C:\Users\RUNNER~1"));
+    }
+
+    /// 短縮名がないボリュームでは、OS は渡したパスをそのまま返す。
+    #[test]
+    fn a_short_path_equal_to_the_root_adds_no_short_names() {
+        for root in [r"\\?\D:\work\long repository", r"\\?\C:\work\repo"] {
+            let notations = RootNotations::windows(root, Some(root));
+            assert!(!notations.has_short_names(), "{root}");
+            let alias = root.trim_start_matches(r"\\?\");
+            assert_eq!(notations.roots().collect::<Vec<_>>(), [root, alias]);
+            assert!(notations.matches(root), "{root}");
+            assert!(notations.matches(alias), "{root}");
+            assert!(!notations.matches(r"D:\work\LONGRE~1"), "{root}");
+        }
     }
 
     #[test]

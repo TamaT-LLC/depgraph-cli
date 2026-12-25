@@ -854,23 +854,55 @@ fn legacy_root_notations(root: &Path) -> Result<Vec<String>> {
     // number of UTF-16 units.
     let length = unsafe { GetShortPathNameW(long.as_ptr(), buffer.as_mut_ptr(), 1024) };
     let length = usize::try_from(length)?;
-    assert!((1..buffer.len()).contains(&length), "{length}");
-    let short = String::from_utf16(&buffer[..length])?;
+    assert!(length < buffer.len(), "{length}");
     let canonical = canonical.to_str().context("UTF-8")?;
-    let (long_parent, long_name) = canonical.rsplit_once('\\').context("parent")?;
-    let (short_parent, short_name) = short.rsplit_once('\\').context("parent")?;
-    assert_ne!(
-        short_name, long_name,
-        "このボリュームは 8.3 短縮名を作らない"
+    // 短縮名を扱わないボリュームでは、呼び出しの失敗か元のパスが返る。
+    let short = match length {
+        0 => canonical.to_owned(),
+        length => String::from_utf16(&buffer[..length])?,
+    };
+    Ok(windows_root_notations(canonical, &short))
+}
+
+/// Windows の正規 root と OS が返した短縮名から、記録されうる表記を重複なく作る。
+fn windows_root_notations(canonical: &str, short: &str) -> Vec<String> {
+    let (long_parent, long_name) = canonical.rsplit_once('\\').expect("parent");
+    let (short_parent, short_name) = short.rsplit_once('\\').expect("parent");
+    let mut notations = BTreeSet::new();
+    for parent in [long_parent, short_parent] {
+        for name in [long_name, short_name] {
+            let root = format!(r"{parent}\{name}");
+            let plain = match root.strip_prefix(r"\\?\UNC\") {
+                Some(share) => format!(r"\\{share}"),
+                None => root.trim_start_matches(r"\\?\").to_owned(),
+            };
+            notations.extend([root, plain]);
+        }
+    }
+    notations.into_iter().collect()
+}
+
+#[test]
+fn windows_root_notations_add_mixed_forms_only_for_real_short_names() {
+    let canonical = r"\\?\C:\Users\runneradmin\legacy repository";
+    let plain = r"C:\Users\runneradmin\legacy repository";
+    // 8.3 短縮名を作らないボリュームでは、verbatim prefix の有無だけが残る。
+    assert_eq!(
+        windows_root_notations(canonical, canonical),
+        [plain, canonical]
     );
-    Ok([
-        short.clone(),
-        format!(r"{long_parent}\{short_name}"),
-        format!(r"{short_parent}\{long_name}"),
-    ]
-    .into_iter()
-    .flat_map(|root| [root.trim_start_matches(r"\\?\").to_owned(), root])
-    .collect())
+    let parent_only = windows_root_notations(canonical, r"\\?\C:\Users\RUNNER~1\legacy repository");
+    assert_eq!(parent_only.len(), 4, "{parent_only:?}");
+    let every_part = windows_root_notations(canonical, r"\\?\C:\Users\RUNNER~1\LEGACY~1");
+    assert_eq!(every_part.len(), 8, "{every_part:?}");
+    for expected in [
+        plain,
+        r"C:\Users\RUNNER~1\legacy repository",
+        r"C:\Users\runneradmin\LEGACY~1",
+        r"\\?\C:\Users\RUNNER~1\LEGACY~1",
+    ] {
+        assert!(every_part.iter().any(|root| root == expected), "{expected}");
+    }
 }
 
 #[cfg(any(target_os = "macos", windows))]
