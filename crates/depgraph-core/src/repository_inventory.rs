@@ -245,6 +245,10 @@ fn fallback_inventory(root: &Path) -> Result<Vec<String>> {
     walk_inventory(root, None)
 }
 
+fn is_go_source(path: &str) -> bool {
+    path.ends_with(".go") || path.ends_with(".s") || path.ends_with(".S")
+}
+
 // ワーカーの解析対象には追加せず、Go コンパイラが読む一覧外の生成コードだけを
 // キャッシュの追加入力にする。明示除外は overlay で消えるため対象にしない。
 pub(crate) fn go_supplemental_sources(root: &Path) -> Result<Vec<String>> {
@@ -261,7 +265,7 @@ pub(crate) fn go_supplemental_sources(root: &Path) -> Result<Vec<String>> {
     walk_inventory(
         root,
         Some(&|path| {
-            (path.ends_with(".go") || path.ends_with(".s") || path.ends_with(".S"))
+            is_go_source(path)
                 && inventory
                     .paths
                     .binary_search_by(|p| p.as_str().cmp(path))
@@ -393,8 +397,12 @@ fn include_fallback_entry(root: &Path, entry: &DirEntry) -> bool {
     fs::symlink_metadata(entry.path().join(".git")).is_err()
 }
 
+fn has_invalid_inventory_chars(relative: &str) -> bool {
+    relative.contains('\\') || relative.chars().any(char::is_control)
+}
+
 fn excluded_relative_path(relative: &str) -> Result<bool> {
-    if relative.is_empty() || relative.contains('\\') || relative.chars().any(char::is_control) {
+    if relative.is_empty() || has_invalid_inventory_chars(relative) {
         bail!("repository inventory path is not a canonical slash-separated relative path");
     }
     let path = Path::new(relative);
@@ -436,7 +444,12 @@ pub(crate) fn serialize_repository_inventory(
     let matcher = compile_excludes(go_excludes)?;
     let excluded_paths = walk_inventory(
         &root.canonicalize()?,
-        Some(&|path| matcher.matched(path, false).is_ignore()),
+        Some(&|path| {
+            // 通常の一覧にないデータ名だけを読み飛ばす。ソースを黙って落とすと
+            // overlay で除外できず、キャッシュの追加入力にも含まれない。
+            matcher.matched(path, false).is_ignore()
+                && (is_go_source(path) || !has_invalid_inventory_chars(path))
+        }),
     )?;
     // スキャンのタスク外から直接ワーカーを呼んだ場合にも同じ条件を適用する。
     inventory
@@ -702,6 +715,37 @@ mod tests {
             go["excluded_paths"],
             serde_json::json!(["ignored/drop.txt"])
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_exclusions_skip_unrepresentable_ignored_data_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let git = Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .output()?;
+        assert_eq!(git.status.code(), Some(0), "{git:?}");
+        fs::write(root.join(".gitignore"), "generated/\n")?;
+        fs::write(root.join("go.mod"), "module example.test/app\n")?;
+        fs::create_dir(root.join("generated"))?;
+        for name in [r"a\b.txt", "Icon\r", "hide.go", "hide.txt"] {
+            fs::write(root.join("generated").join(name), "")?;
+        }
+        let excludes = ["generated".into()];
+        let bytes = serialize_repository_inventory(&root, &excludes)?;
+        let go: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(go["paths"], serde_json::json!([".gitignore", "go.mod"]));
+        assert_eq!(
+            go["excluded_paths"],
+            serde_json::json!(["generated/hide.go", "generated/hide.txt"])
+        );
+
+        fs::write(root.join(r"generated/a\b.go"), "package app\n")?;
+        assert!(serialize_repository_inventory(&root, &excludes).is_err());
+        assert!(go_supplemental_sources(&root).is_err());
         Ok(())
     }
 
