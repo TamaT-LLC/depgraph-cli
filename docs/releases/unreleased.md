@@ -42,7 +42,7 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 
 ## 複数文書の `pnpm-lock.yaml` でアプリの依存だけを読む
 
-- pnpm 12 などが `pnpm-lock.yaml` の先頭に置く、pnpm 本体と config dependency 用の YAML 文書を、Web の解析計画とワーカーがアプリの依存から除くようにしました（#706）。先頭の `---` と次の `---` の間にあり、importer にアプリの依存がない文書が対象です。これまでは、この文書があるとアプリ側の importer が示す解決先を使えず、同じ依存が複数の peer 候補に広がっていました。
+- pnpm 12 などが `pnpm-lock.yaml` の先頭に置く、pnpm 本体と config dependency 用の YAML 文書を、Web の解析計画とワーカーがアプリの依存から除くようにしました（#706）。先頭の `---` と次の `---` の間にあり、importer の直下に `dependencies`、`devDependencies`、`optionalDependencies` のどれもない文書が対象です。importer の値を空でない `{…}` で書いた文書は除きません。これまでは、この文書があるとアプリ側の importer が示す解決先を使えず、同じ依存が複数の peer 候補に広がっていました。
 - 同じ文書でキーが重複する lockfile と、アプリ用の文書が複数ある lockfile では、これまでどおり候補を 1 つに絞りません。
 
 ## pnpm の lockfile が記録したバージョンに、より多くの import を結び付ける

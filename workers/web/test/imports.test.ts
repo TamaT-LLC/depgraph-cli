@@ -2047,6 +2047,7 @@ snapshots:
   const peer1 = application("1.0.0(peer@1.0.0)");
   const peer2 = application("1.0.0(peer@2.0.0)");
   const beforeApplication = `---\n${environment}\n---\n`;
+  const withEmptyImporter = (lock: string) => lock.replace("  .:\n", "  packages/empty: {}\n\n  .:\n");
   const single = await select(peer1);
   assert.deepEqual(single.locators, ["pnpm:lib@1.0.0(peer@1.0.0)"]);
   assert.match(single.reason ?? "", /package_instance_from_lockfile_importer/u);
@@ -2055,6 +2056,10 @@ snapshots:
     ["byte order mark", `\uFEFF${beforeApplication}${peer1}`],
     ["CRLF", `${beforeApplication}${peer1}`.replaceAll("\n", "\r\n")],
     ["another environment section", `---\n${environment.replace("configDependencies: {}", "futureDependencies: {}")}\n---\n${peer1}`],
+    // A config dependency can have the name of an application section.
+    ["dependency named like a section", `---\n${environment.replace("configDependencies: {}", "configDependencies:\n      dependencies:\n        specifier: 1.0.0\n        version: 1.0.0")}\n---\n${peer1}`],
+    ["environment importer without dependencies", `---\n${withEmptyImporter(environment)}\n---\n${peer1}`],
+    ["application importer without dependencies", `---\n${withEmptyImporter(peer1)}`],
     ["annotated markers", `# generated\n--- # environment\n${environment}--- # application\n${peer1}`],
     ["application document only", `---\n${peer1}`],
     ["quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies":')}`],
@@ -2064,8 +2069,24 @@ snapshots:
   const reformatted = await select(`---\n${peer1.replace("    dependencies:", "      dependencies:")}`);
   assert.deepEqual(reformatted.instances, single.instances);
 
+  // So does one that no longer has its sections on lines directly below an importer.
+  const lib = "{lib: {specifier: ^1.0.0, version: 1.0.0(peer@1.0.0)}}";
+  for (const importer of [
+    `  .: {dependencies: ${lib}}\n`,
+    `  .: {dependencies:\n      ${lib}}\n`,
+    `  .:\n    {\n      dependencies:\n        ${lib},\n    }\n`,
+    `  .:\n    dependenciesMeta: {}\n  packages/a:\n      dependencies:\n        ${lib}\n`,
+  ]) {
+    const { instances } = await select(`---\n${peer1.replace(/ {2}\.:\n(?: {4,}.*\n)+/u, importer)}`);
+    assert.deepEqual(instances, single.instances, importer);
+  }
+
   const other = await select(`${beforeApplication}${peer2}`);
   assert.deepEqual(other.locators, ["pnpm:lib@1.0.0(peer@2.0.0)"]);
+
+  // The lockfile of a single project had no importers before version 9.
+  const withoutImporters = peer1.replace(/importers:\n\n {2}\.:\n(?: {4,}.*\n)+/u, "dependencies:\n  lib:\n    specifier: ^1.0.0\n    version: 1.0.0\n");
+  assert.deepEqual((await select(`---\n${withoutImporters}`)).instances, single.instances);
 
   // An environment document alone locks nothing for the application.
   // pnpm ends that document with a marker even when nothing follows.

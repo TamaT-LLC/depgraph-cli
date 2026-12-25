@@ -323,9 +323,10 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
         "        version: 1.0.0\n\npackages:\n\n  tool@1.0.0:\n    resolution: {integrity: env}\n\n",
         "snapshots:\n\n  tool@1.0.0: {}\n\n",
     );
+    const DEPENDENCIES: &str = "  .:\n    dependencies:\n      direct:\n        version: 1.0.0\n";
     const APPLICATION: &str = concat!(
-        "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n",
-        "      direct:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n",
+        "---\nlockfileVersion: '9.0'\n\nimporters:\n\n",
+        "  .:\n    dependencies:\n      direct:\n        version: 1.0.0\n\npackages:\n\n",
         "  direct@1.0.0:\n    resolution: {integrity: app}\n\n",
         "  transitive@1.0.0:\n    resolution: {integrity: app}\n",
     );
@@ -346,11 +347,53 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             combined.replace("configDependencies", "futureDependencies"),
             [Unknown, External],
         ),
+        // A package manager dependency can have the name of an application section.
+        (
+            combined.replacen("      tool:", "      dependencies:", 1),
+            [Unknown, External],
+        ),
+        (
+            combined.replacen("  .:\n", "  packages/a: {}\n\n  .:\n", 1),
+            [Unknown, External],
+        ),
         (ENVIRONMENT.to_owned(), [Unknown, Unknown]),
         // A leading application document is kept, also in front of another one.
         (APPLICATION.to_owned(), [Unknown, External]),
         (
             APPLICATION.replace("dependencies:", "\"dependencies\":"),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  .: {dependencies: {direct: {version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  .: {dependencies:\n      {direct: {version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  .:\n    {\n      dependencies:\n        {direct: {version: 1.0.0}},\n    }\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace("importers:\n\n  .:\n    dependencies:", "dependencies:"),
+            [Unknown, External],
+        ),
+        // Every importer has an indentation of its own for its sections.
+        (
+            APPLICATION.replace(
+                "  .:\n    dependencies:",
+                "  .:\n    dependenciesMeta: {}\n  packages/a:\n      dependencies:",
+            ),
             [Unknown, External],
         ),
         (format!("{APPLICATION}{ENVIRONMENT}"), [External, External]),

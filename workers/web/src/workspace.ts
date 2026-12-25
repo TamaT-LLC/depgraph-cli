@@ -1123,14 +1123,40 @@ function isYamlDocumentStart(line: string): boolean {
   return /^---(?:\s|$)/u.test(line);
 }
 
+/** The lines below `importers:`, without blank lines and comments. */
+function pnpmImporterLines(lines: readonly string[]): readonly string[] {
+  const importers = lines.findIndex((line) => /^importers:\s*$/u.test(line));
+  if (importers < 0) return [];
+  const next = lines.findIndex((line, index) => index > importers && /^[^\s#]/u.test(line));
+  return lines.slice(importers + 1, next < 0 ? undefined : next).filter((line) => !pnpmIgnorableLine(line));
+}
+
+function indentOf(line: string): number {
+  return line.search(/\S/u);
+}
+
+/** The lines of each importer: its own key, then everything below it. */
+function pnpmImporterBlocks(lines: readonly string[]): readonly (readonly string[])[] {
+  const importerLines = pnpmImporterLines(lines);
+  const importerIndent = indentOf(importerLines[0] ?? "");
+  const starts = importerLines.flatMap((line, index) => indentOf(line) <= importerIndent ? [index] : []);
+  return starts.map((start, position) => importerLines.slice(start, starts[position + 1]));
+}
+
+/**
+ * Only the keys directly below an importer are sections: a package can have the
+ * name of one. An inline mapping that is not empty can hold any section.
+ */
+function hasNoApplicationSection([importer = "", ...below]: readonly string[]): boolean {
+  const sectionIndent = indentOf(below[0] ?? "");
+  return /^[^{]*:(?:\s*\{\})?\s*$/u.test(importer) && !below.some((line) => indentOf(line) === sectionIndent
+    && /^\s+(?:\{|(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:)/u.test(line));
+}
+
 /** A lockfile document whose importers declare no application dependencies. */
 function isPnpmEnvironmentDocument(lines: readonly string[]): boolean {
-  const importers = lines.findIndex((line) => /^importers:\s*$/u.test(line));
-  if (importers < 0) return false;
-  const next = lines.findIndex((line, index) => index > importers && /^[^\s#]/u.test(line));
-  return !lines
-    .slice(importers, next < 0 ? undefined : next)
-    .some((line) => /^\s+(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:/u.test(line));
+  const importers = pnpmImporterBlocks(lines);
+  return importers.length > 0 && importers.every(hasNoApplicationSection);
 }
 
 /** Where the document that a leading `---` opens ends, or 0 without that marker. */
