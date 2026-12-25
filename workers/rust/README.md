@@ -83,8 +83,9 @@ it does not run build scripts or child processes. The only admitted
 non-repository source is the core-verified bundled sysroot data tree. When it is
 unavailable, the worker adds the lang item declarations compiled into it
 (`src/hir_desugar_items.rs`), because rust-analyzer otherwise drops `for`, `?`,
-and every range except `a..=b` together with the calls inside. The
-implemented semantic pass emits stable named/local and bundled-sysroot symbol
+and most range expressions together with the calls inside.
+
+The implemented semantic pass emits stable named/local and bundled-sysroot symbol
 and type identities, definition relations, HIR-resolved import/re-export and
 `extern crate` sites, signature/field/bound/type-alias/body `type_uses`, and
 exact/candidate call sites into an isolated delta. Each HIR-refined dependency
@@ -503,7 +504,7 @@ scan boundary:
    builds remain `release-gate-pending`; only core-attested archives emit
    `release-gate-verified`.
 9. **Completed 2026-07-25 — package the Rust sysroot (Issue #146):** normalize
-   the exact Rust `1.93.1` `rust-src` library tree into a licensed/SBOM-recorded
+   the exact baseline `rust-src` library tree into a licensed/SBOM-recorded
    data-tree compatibility unit, pin its source identity and complete-tree
    digest, and reject missing, added, tampered, symlinked, or cross-target
    inconsistent inputs before worker launch.

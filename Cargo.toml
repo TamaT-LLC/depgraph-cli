@@ -24,8 +24,8 @@ license = "MIT OR Apache-2.0"
 # builds `depgraph-rustc-wrapper` with its own nightly 1.99.
 rust-version = "1.98"
 
-# `workspace-hack` only unifies features, so nothing imports it or its
-# dependencies, and Cargo would report them all as unused.
+# Cargo would report `workspace-hack` as unused, because it only unifies
+# features, and the lint has no way to except such a dependency. The compiler pack's nightly Cargo warns that it ignores this table.
 [workspace.lints.cargo]
 unused_dependencies = "allow"
 

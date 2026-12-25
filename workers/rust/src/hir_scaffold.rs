@@ -5,13 +5,14 @@
 //! emit semantic graph events. The confined multi-file project model is added
 //! by the follow-up Rust HIR tasks.
 
+use crate::hir_project::LIBRARY_TARGET;
 use anyhow::{Context, Result, bail};
 use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, HirDisplay, Semantics, attach_db};
 use ra_ap_ide_db::{
     RootDatabase,
     base_db::{
         CrateGraphBuilder, CrateOrigin, CrateWorkspaceData, Env, FileId, FileSet, SourceRoot,
-        TargetKind, VfsPath,
+        VfsPath,
     },
     span::Edition,
 };
@@ -65,9 +66,7 @@ pub fn smoke_inventory_source(source: &[u8], neutral_cwd: &Path) -> Result<HirSm
             name: None,
         },
         Vec::new(),
-        TargetKind::Lib {
-            is_proc_macro: false,
-        },
+        LIBRARY_TARGET,
         proc_macro_cwd.into(),
         CrateWorkspaceData {
             target: Err("inventory-only HIR smoke has no target layout".into()),

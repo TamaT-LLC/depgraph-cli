@@ -4629,15 +4629,11 @@ fn validate_aggregate_profile_coverage(
     }
 
     let blocking_reason = "rust-hir-backend-failure";
-    if profiles.values().any(|profile| {
-        profile
-            .reasons
-            .iter()
-            .any(|reason| reason == blocking_reason)
-    }) && !aggregate
-        .reasons
-        .iter()
-        .any(|reason| reason == blocking_reason)
+    let is_blocked = |reasons: &[String]| reasons.iter().any(|reason| reason == blocking_reason);
+    if profiles
+        .values()
+        .any(|profile| is_blocked(&profile.reasons))
+        && !is_blocked(&aggregate.reasons)
     {
         return invariant(format!(
             "scan coverage omits blocking profile reason {blocking_reason}"

@@ -4304,9 +4304,9 @@ impl<'db> Extractor<'db> {
         let Definition::Function(function) = origin else {
             return false;
         };
-        let Some(AssocItemContainer::Trait(declaring_trait)) = function
+        let Some(declaring_trait) = function
             .as_assoc_item(self.db)
-            .map(|item| item.container(self.db))
+            .and_then(|item| item.container_trait(self.db))
         else {
             return false;
         };

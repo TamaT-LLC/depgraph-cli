@@ -254,11 +254,9 @@ pub fn plan_repository_profiles(
             .contains(&ProfileLanguage::Rust)
             .then(|| ProfileToolchainGuidance {
                 language: ProfileLanguage::Rust,
-                required_baseline: "1.101.0".to_owned(),
+                required_baseline: crate::RUST_SYSROOT_TOOLCHAIN_VERSION.to_owned(),
                 selection: "installed-verified-baseline-or-host-default".to_owned(),
-                remediation:
-                    "rustup toolchain install 1.101.0 --profile minimal --component rust-src"
-                        .to_owned(),
+                remediation: crate::doctor::rust_toolchain_install_command(),
             })
             .into_iter()
             .collect(),

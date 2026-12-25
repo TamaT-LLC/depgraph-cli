@@ -1594,19 +1594,25 @@ fn calls_inside_desugared_expressions_resolve_without_a_sysroot() {
         "..=callee();\n",
         "callee()..=callee();\n",
     );
-    write_minimal_crate(
-        &root,
-        "desugared-calls",
-        &format!("fn callee() -> u8 {{ 0 }}\npub fn run() {{\n{body}}}\n"),
-    );
+    for crate_attribute in ["", "#![feature(new_range)]\n"] {
+        write_minimal_crate(
+            &root,
+            "desugared-calls",
+            &format!("{crate_attribute}fn callee() -> u8 {{ 0 }}\npub fn run() {{\n{body}}}\n"),
+        );
 
-    let result = scan(&root).unwrap();
-    let exact_calls = result
-        .edges
-        .iter()
-        .filter(|edge| edge.kind == "calls" && edge.precision == Precision::Exact)
-        .count();
-    assert_eq!(exact_calls, body.matches("callee()").count());
+        let result = scan(&root).unwrap();
+        let exact_calls = result
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls" && edge.precision == Precision::Exact)
+            .count();
+        assert_eq!(
+            exact_calls,
+            body.matches("callee()").count(),
+            "crate attribute: {crate_attribute:?}"
+        );
+    }
 }
 
 #[test]

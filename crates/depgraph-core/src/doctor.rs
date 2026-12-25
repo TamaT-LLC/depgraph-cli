@@ -788,7 +788,10 @@ async fn doctor_summary_with_diagnostic_root(
 
 fn doctor_supported_baselines() -> BTreeMap<String, String> {
     BTreeMap::from([
-        ("rust".to_owned(), "1.101.0".to_owned()),
+        (
+            "rust".to_owned(),
+            crate::RUST_SYSROOT_TOOLCHAIN_VERSION.to_owned(),
+        ),
         ("go".to_owned(), "1.27.5".to_owned()),
         ("node".to_owned(), "24.18.0".to_owned()),
         ("python3".to_owned(), "3.11".to_owned()),
@@ -861,16 +864,28 @@ async fn toolchain_versions(
     versions
 }
 
+/// Command that installs the baseline toolchain. depgraph only shows it and
+/// never runs it.
+pub(crate) fn rust_toolchain_install_command() -> String {
+    format!(
+        "rustup toolchain install {} --profile minimal --component rust-src",
+        crate::RUST_SYSROOT_TOOLCHAIN_VERSION
+    )
+}
+
 fn doctor_toolchain_remediation(toolchains: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut remediation = BTreeMap::new();
+    let baseline = crate::RUST_SYSROOT_TOOLCHAIN_VERSION;
     if toolchains
         .get("rust")
-        .is_none_or(|version| !version.starts_with("rustc 1.101.0 "))
+        .is_none_or(|version| !version.starts_with(&format!("rustc {baseline} ")))
     {
         remediation.insert(
             "rust".to_owned(),
-            "safe HIR automatically selects an already-installed verified Rust 1.101.0 pair; if it is unavailable, run `rustup toolchain install 1.101.0 --profile minimal --component rust-src`; depgraph never installs or switches toolchains automatically"
-                .to_owned(),
+            format!(
+                "safe HIR automatically selects an already-installed verified Rust {baseline} pair; if it is unavailable, run `{}`; depgraph never installs or switches toolchains automatically",
+                rust_toolchain_install_command()
+            ),
         );
     }
     remediation

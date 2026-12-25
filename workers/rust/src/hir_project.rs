@@ -743,9 +743,10 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         .enumerate()
         .filter(|(_, package)| {
             package.targets.iter().any(|target| target.proc_macro)
-                && !package.targets.iter().any(|target| {
-                    supported_target_kind(&target.kind).is_some() && !target.proc_macro
-                })
+                && !package
+                    .targets
+                    .iter()
+                    .any(|target| hir_target_kind(&target.kind).is_some() && !target.proc_macro)
         })
         .map(|(index, _)| index)
         .collect();
@@ -819,7 +820,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 });
                 continue;
             }
-            let Some(target_kind) = supported_target_kind(&target.kind) else {
+            let Some(target_kind) = hir_target_kind(&target.kind) else {
                 return Err(ProjectModelError::unsupported(
                     Some(&target.src_path),
                     format!(
@@ -991,9 +992,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 Env::default(),
                 CrateOrigin::Lang(origin),
                 Vec::new(),
-                TargetKind::Lib {
-                    is_proc_macro: false,
-                },
+                LIBRARY_TARGET,
                 proc_macro_cwd.clone(),
                 workspace_data.clone(),
             );
@@ -1343,10 +1342,13 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
     })
 }
 
+pub(crate) const LIBRARY_TARGET: TargetKind = TargetKind::Lib {
+    is_proc_macro: false,
+};
 const DESUGAR_ITEMS_CRATE: &str = "depgraph-desugar-items";
 
-/// The pinned rust-analyzer drops `for`, `?`, and every range except `a..=b`,
-/// with the calls inside, when the crate graph lacks the lang items of `core`.
+/// The pinned rust-analyzer drops `for`, `?`, and most range expressions, with
+/// the calls inside, when the crate graph lacks the lang items of `core`.
 /// This worker-owned crate declares those items for runs without an attested
 /// sysroot. No source names it, and the reported model leaves it out.
 fn add_desugar_items_crate(
@@ -1377,9 +1379,7 @@ fn add_desugar_items_crate(
             name: Symbol::intern(DESUGAR_ITEMS_CRATE),
         },
         Vec::new(),
-        TargetKind::Lib {
-            is_proc_macro: false,
-        },
+        LIBRARY_TARGET,
         proc_macro_cwd.clone(),
         workspace_data.clone(),
     ))
@@ -1700,11 +1700,9 @@ fn sorted_dependencies(package: &Package) -> Vec<&Dependency> {
     dependencies
 }
 
-fn supported_target_kind(kind: &str) -> Option<TargetKind> {
+fn hir_target_kind(kind: &str) -> Option<TargetKind> {
     match kind {
-        "lib" => Some(TargetKind::Lib {
-            is_proc_macro: false,
-        }),
+        "lib" => Some(LIBRARY_TARGET),
         "bin" => Some(TargetKind::Bin),
         "example" => Some(TargetKind::Example),
         "test" => Some(TargetKind::Test),
