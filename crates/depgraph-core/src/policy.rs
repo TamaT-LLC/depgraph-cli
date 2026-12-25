@@ -1352,9 +1352,9 @@ pub struct PolicyUnevaluatedReference {
     pub reason: String,
     pub target_package: PolicyEntity,
     /// Repository-relative paths that were looked for and are not among the
-    /// scanned files, for example unbuilt or ignored output. Only the leading
-    /// ones when they are too long to record, which also sets
-    /// `unevaluated_references_incomplete`.
+    /// scanned files, for example unbuilt or ignored output, or that lie outside
+    /// the package and get no edge. Only the leading ones when they are too long
+    /// to record, which also sets `unevaluated_references_incomplete`.
     pub missing_paths: Vec<String>,
     pub profile_id: String,
     pub evidence: Vec<PolicyEvidenceSpan>,

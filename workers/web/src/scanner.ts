@@ -1275,12 +1275,13 @@ class GraphBuilder {
   withUnlocatedPackages(evidence: Evidence, { unlocatedPackages }: Resolution): Evidence {
     if (unlocatedPackages === undefined) return evidence;
     let remainingBytes = MAX_REPORTED_MISSING_PATHS_BYTES;
-    const isWithinLimit = (missingPath: string): boolean => {
+    // The first path that does not fit ends the list for all packages.
+    const takeFromLimit = (missingPath: string): boolean => {
       remainingBytes -= Buffer.byteLength(missingPath);
       return remainingBytes >= 0;
     };
     const unlocated = unlocatedPackages.map((entry): UnlocatedPackageItem => {
-      const missingPaths = entry.missingPaths.filter(isWithinLimit);
+      const missingPaths = entry.missingPaths.filter(takeFromLimit);
       return {
         package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
         missing_paths: missingPaths,

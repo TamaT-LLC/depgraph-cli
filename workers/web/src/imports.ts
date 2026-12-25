@@ -52,7 +52,7 @@ const MODULE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
 /** A workspace package that a reference names without an edge to any file of it. */
 export interface UnlocatedPackage {
   readonly package: PackageRecord;
-  /** Repository-relative paths that were looked for and are not scanned files. */
+  /** Repository-relative paths that were looked for: no scanned file, or a file outside the package. */
   readonly missingPaths: readonly string[];
 }
 
@@ -2503,7 +2503,11 @@ export class ModuleResolver {
     const conditionsByFile = new Map<string, ConditionalStringTarget[]>();
     for (const target of selection.targets) {
       for (const file of findFiles(target.value)) {
-        if (!isWithinRoot(record.absolutePath, file)) continue;
+        if (!isWithinRoot(record.absolutePath, file)) {
+          // The file exists, but it gets no edge from here.
+          missingPaths.push(normalizeRelative(path.relative(this.#root, file)));
+          continue;
+        }
         const conditions = conditionsByFile.get(file) ?? [];
         conditions.push(target);
         conditionsByFile.set(file, conditions);
@@ -2554,7 +2558,7 @@ export class ModuleResolver {
     return [...bases];
   }
 
-  /** The files that the manifest of a directory names. A base with a module suffix is never looked up as a directory. */
+  /** The files or directories that the manifest of a directory names. A base with a module suffix is never looked up as a directory. */
   #directoryManifestTargets(base: string): readonly string[] {
     if (MODULE_FILE_EXTENSIONS.has(path.extname(base).toLowerCase())) return [];
     return this.#directoryPackageEntries.get(base) ?? [];
@@ -2573,7 +2577,7 @@ export class ModuleResolver {
       missingPaths: this.#lookupBases(outputBase)
         .flatMap((base) => outputPaths(base))
         // A type-only lookup skips some files that exist, such as .astro.
-        .filter((output) => isWithinRoot(record.absolutePath, output) && !this.#fileSet.has(output))
+        .filter((output) => isWithinRoot(this.#root, output) && !this.#fileSet.has(output))
         .map((output) => normalizeRelative(path.relative(this.#root, output))),
     };
   }
@@ -3075,7 +3079,10 @@ export class ModuleResolver {
     ));
     const nestedReasons = nestedResolutions.flatMap(({ reason }) => reason ?? []);
     if (entries.length === 0 || nestedFailed) {
-      await Promise.all((selection.droppedTargets ?? []).map((target) => resolveTarget(target.value)));
+      // Node.js does not follow a `#` target, and a chain of them would double
+      // the work at each level.
+      const droppedTargets = (selection.droppedTargets ?? []).filter((target) => !target.value.startsWith("#"));
+      await Promise.all(droppedTargets.map((target) => resolveTarget(target.value)));
       const tried = await Promise.all(targetCache.values());
       return {
         status: "unresolved",

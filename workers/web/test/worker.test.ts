@@ -2108,6 +2108,11 @@ test("references to a workspace package without a located file name the package 
         "#fallback": ["./dist/own.js", "./src/own.ts"],
         "#partial": { browser: "@demo/source", default: "@demo/lib" },
         "#browser": { browser: "@demo/source" },
+        // Following every dropped target of the chain would take 2^40 lookups.
+        ...Object.fromEntries(Array.from({ length: 40 }, (_, level) => ["a", "b"].map((side) => [
+          `#${side}${level}`,
+          { first: level === 39 ? "@demo/lib" : `#a${level + 1}`, second: `#b${level + 1}`, default: null },
+        ])).flat()),
         "#deep": {
           browser: "@demo/source",
           default: Array.from({ length: 100 }).reduce<unknown>((value) => ({ default: value }), "@demo/lib"),
@@ -2143,6 +2148,10 @@ test("references to a workspace package without a located file name the package 
       'import "#partial";',
       'import "#browser";',
       'import "#deep";',
+      'import "#a0";',
+      'import "#a39";',
+      'import "@demo/outside";',
+      'import "@demo/unbuilt-outside";',
       'import "@demo/root";',
       'import type { Typed } from "@demo/lib/typed";',
       'import "alias-only";',
@@ -2184,6 +2193,9 @@ test("references to a workspace package without a located file name the package 
     }),
     "packages/legacy/src/Card.astro": "<p />\n",
     "packages/undeclared/package.json": JSON.stringify({ name: "@demo/undeclared", version: "1.0.0", exports: "./dist/index.js" }),
+    "packages/outside/package.json": JSON.stringify({ name: "@demo/outside", version: "1.0.0", main: "../../output/built.js" }),
+    "packages/unbuilt-outside/package.json": JSON.stringify({ name: "@demo/unbuilt-outside", version: "1.0.0", main: "../../output/gone.js" }),
+    "output/built.js": "export const value = 1;\n",
     "packages/root/package.json": JSON.stringify({ name: "@demo/root", version: "1.0.0", main: "." }),
     "packages/source/package.json": JSON.stringify({ name: "@demo/source", version: "1.0.0", exports: "./index.ts" }),
     "packages/source/index.ts": "export const value = 1;\n",
@@ -2269,7 +2281,17 @@ test("references to a workspace package without a located file name the package 
     "#browser": [target("@demo/source")],
     // The search of the server conditions stops at its depth limit.
     "#deep": [target("@demo/source")],
-    "@demo/root": [target("@demo/root", "packages/root/index.js", "packages/root/index/index.js")],
+    "#a0": undefined,
+    "#a39": [lib],
+    // A main entry outside its package gets no edge, built or not.
+    "@demo/outside": [{ package_id: packageNode("@demo/outside").id, missing_paths: ["output/built.js"] }],
+    "@demo/unbuilt-outside": [target(
+      "@demo/unbuilt-outside",
+      "output/gone.js",
+      "packages/unbuilt-outside/index.js",
+      "packages/unbuilt-outside/index/index.js",
+    )],
+    "@demo/root": [target("@demo/root", "packages/root.js", "packages/root/index.js", "packages/root/index/index.js")],
     "./missing": undefined,
     published: undefined,
   };

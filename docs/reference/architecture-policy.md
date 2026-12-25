@@ -160,7 +160,7 @@ depgraph scan . --json | jq '.policy.unevaluated_references // []'
 | `source`、`evidence` | 参照元のファイルと位置 |
 | `specifier`、`reason`、`site_id` | 参照の文字列、理由、参照の ID。未解決の参照では `depgraph unresolved --json` と共通 |
 | `target_package` | 参照先の workspace パッケージ |
-| `missing_paths` | 探したが、スキャン対象のファイルになかったパス。スクリプトには、対応する `.d.ts` も並べる。拡張子を省いた公開先には、ビルドで作られる `.js` と `.d.ts` を補う。公開していないサブパスや、条件付き `#` import の別の条件だけが見つからないときは空 |
+| `missing_paths` | 探したが、スキャン対象のファイルになかったパス。スクリプトには、対応する `.d.ts` も並べる。拡張子を省いた公開先には、ビルドで作られる `.js` と `.d.ts` を補う。パッケージの外を指す `main` は、ファイルがあっても辺にしないため、そのパスを並べる。公開していないサブパスや、条件付き `#` import の別の条件だけが見つからないときは空 |
 | `profile_id` | 参照を見つけたプロファイル |
 
 - 対象は、`target` が `file` の `layer_boundary` と `forbidden_dependency` です。`deny` から展開したルールも含みます。
@@ -184,10 +184,10 @@ depgraph scan . --json | jq '.policy.unevaluated_references // []'
 - 相対パスの参照先がない場合と、所有者が分からないパッケージは対象外です。`depgraph unresolved` で確認します。
   `compilerOptions.paths` の参照先がない場合は、参照の文字列が workspace パッケージの名前でもあるときだけ出力します。
 
-CI で境界の評価漏れだけを失敗にするには、一覧が空かを調べます。
+CI で境界の評価漏れだけを失敗にするには、一覧が空かを調べます。`scan` は違反があると終了コード 1 を返すので、ここでは通します。
 
 ```sh
-depgraph scan . --json > scan.json
+depgraph scan . --json > scan.json || [ $? -eq 1 ]
 jq -e '.policy != null and (.policy | (.unevaluated_references // []) == [] and (.unevaluated_references_incomplete | not))' scan.json
 ```
 

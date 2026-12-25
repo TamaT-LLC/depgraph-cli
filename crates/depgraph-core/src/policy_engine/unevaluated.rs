@@ -188,18 +188,18 @@ pub(super) fn list_unevaluated_references_bounded(
     rules.sort_unstable_by_key(|rule| &rule.rule.id);
     let mut candidates = Vec::new();
     for rule in &rules {
-        let checked =
+        let added =
             add_candidates_bounded(rule, &references, &mut candidates, &mut work, is_cancelled);
-        let checked = unless_exhausted(checked)?;
-        incomplete |= checked.unwrap_or(true);
+        let rule_incomplete = unless_exhausted(added)?;
+        let exhausted = rule_incomplete.is_none();
         let full = candidates.len() > MAX_UNEVALUATED_POLICY_REFERENCES;
         if full {
             candidates
                 .select_nth_unstable_by(MAX_UNEVALUATED_POLICY_REFERENCES, compare_candidates);
             candidates.truncate(MAX_UNEVALUATED_POLICY_REFERENCES);
         }
-        incomplete |= full;
-        if full || checked.is_none() {
+        incomplete |= rule_incomplete.unwrap_or(true) || full;
+        if exhausted || full {
             break;
         }
     }
@@ -237,7 +237,7 @@ fn compare_candidates(
 }
 
 /// Joins the evidence that names unlocated packages with its site and edges, and
-/// tells whether some of it was unusable.
+/// tells whether some of it was unusable. An unusable edge marks its reference.
 fn unlocated_references_bounded<'a>(
     snapshot: &'a GraphSnapshot,
     index: &SnapshotPolicyIndex<'a>,

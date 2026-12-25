@@ -252,7 +252,7 @@ pub(crate) fn print_unevaluated_references(
         );
     }
     if incomplete {
-        println!("policy unevaluated references: the list is incomplete");
+        println!("policy unevaluated references: the list may lack references or paths");
     }
 }
 

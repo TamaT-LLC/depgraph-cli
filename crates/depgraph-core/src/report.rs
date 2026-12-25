@@ -570,7 +570,9 @@ fn policy_report(result: &PolicyResult, format: Format) -> String {
         ));
     }
     if result.unevaluated_references_incomplete {
-        report.paragraph("評価できなかった参照の一覧には、載せきれなかったものがあります。");
+        report.paragraph(
+            "評価できなかった参照の一覧には、載っていない参照やパスがあるかもしれません。",
+        );
     }
     violation_sections(&mut report, &result.violations);
     unevaluated_reference_table(&mut report, &result.unevaluated_references);
@@ -1026,7 +1028,7 @@ mod tests {
         assert!(policy.contains("エラー 1 件 · 警告 0 件 · 抑制済み 1 件"));
         assert!(policy.contains("理由&quot;"));
         assert!(policy.contains("評価できなかった参照が 1 件あります"));
-        assert!(policy.contains("載せきれなかったものがあります"));
+        assert!(policy.contains("載っていない参照やパスがあるかもしれません"));
         assert!(policy.contains("### 評価できなかった参照"));
         assert!(policy.contains(&Format::Markdown.escape("package_export_target_not_found")));
     }
