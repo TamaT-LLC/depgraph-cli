@@ -343,8 +343,8 @@ pub use policy::{
     PolicyProfileFilter, PolicyResult, PolicyResultSummary, PolicyRule, PolicyRuleKind,
     PolicySelector, PolicySelectorCardinality, PolicySelectorField, PolicySelectorKind,
     PolicySelectorPattern, PolicySelectorScope, PolicySeverity, PolicySuppression,
-    PolicySuppressionScope, PolicyThreshold, PolicyViolation, PublicApiChange, PublicApiChangeKind,
-    policy_annotations, render_github_annotations,
+    PolicySuppressionScope, PolicyThreshold, PolicyUnevaluatedReference, PolicyViolation,
+    PublicApiChange, PublicApiChangeKind, policy_annotations, render_github_annotations,
 };
 pub use policy_engine::{evaluate_policy, evaluate_policy_diff};
 pub use profile_selection::{

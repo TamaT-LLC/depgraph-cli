@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 
 use crate::{
     ChangedSetImpactResult, HealthAuditResult, HealthFinding, ImpactDiagnostic, ImpactResult,
-    PolicyResult, PolicySeverity, Severity, UnmappedChange, query::PathStep,
+    PolicyResult, PolicySeverity, PolicyUnevaluatedReference, PolicyViolation, Severity,
+    UnmappedChange, query::PathStep,
 };
 
 // ホスト OS にかかわらず Windows のドライブ名や UNC も拒否する。
@@ -562,8 +563,25 @@ fn policy_report(result: &PolicyResult, format: Format) -> String {
         "エラー {} 件 · 警告 {} 件 · 抑制済み {} 件",
         summary.errors, summary.warnings, summary.suppressed
     ));
-    if result.violations.is_empty() {
-        return report.finish();
+    let listed = result.unevaluated_references.len();
+    if listed > 0 {
+        report.paragraph(&format!(
+            "参照先のファイルが決まらず、評価できなかった参照が {listed} 件あります。違反には数えません。"
+        ));
+    }
+    if result.unevaluated_references_incomplete {
+        report.paragraph(
+            "評価できなかった参照の一覧には、載っていない参照やパスがあるかもしれません。",
+        );
+    }
+    violation_sections(&mut report, &result.violations);
+    unevaluated_reference_table(&mut report, &result.unevaluated_references);
+    report.finish()
+}
+
+fn violation_sections(report: &mut Report, violations: &[PolicyViolation]) {
+    if violations.is_empty() {
+        return;
     }
     report.table(
         "違反一覧",
@@ -576,7 +594,7 @@ fn policy_report(result: &PolicyResult, format: Format) -> String {
             "抑制理由",
         ],
     );
-    for v in &result.violations {
+    for v in violations {
         if !report.row(&[
             policy_level(v.severity),
             &v.rule_id,
@@ -585,11 +603,11 @@ fn policy_report(result: &PolicyResult, format: Format) -> String {
             &v.message,
             v.suppression.as_ref().map_or("—", |s| &s.reason),
         ]) {
-            return report.finish();
+            return;
         }
     }
     report.end_table();
-    for v in &result.violations {
+    for v in violations {
         report.details(&format!("根拠 — {}（{}）", v.rule_id, v.id), |r| {
             for step in &v.dependency_path {
                 if !r.item(&format!(
@@ -609,10 +627,44 @@ fn policy_report(result: &PolicyResult, format: Format) -> String {
             }
         });
         if report.truncated {
-            break;
+            return;
         }
     }
-    report.finish()
+}
+
+fn unevaluated_reference_table(report: &mut Report, references: &[PolicyUnevaluatedReference]) {
+    if references.is_empty() {
+        return;
+    }
+    report.table(
+        "評価できなかった参照",
+        &[
+            "ルール",
+            "依存元",
+            "参照",
+            "パッケージ",
+            "理由",
+            "見つからなかったパス",
+        ],
+    );
+    for r in references {
+        let (paths, more) = r.leading_missing_paths();
+        let mut missing_paths = paths.join(", ");
+        if more > 0 {
+            missing_paths.push_str(&format!(" ほか {more} 件"));
+        }
+        if !report.row(&[
+            &r.rule_id,
+            &r.source.locator,
+            &r.specifier,
+            &r.target_package.locator,
+            &r.reason,
+            &missing_paths,
+        ]) {
+            return;
+        }
+    }
+    report.end_table();
 }
 
 /// 抑制理由を含む違反一覧と根拠を自己完結 HTML に変換する。
@@ -633,7 +685,7 @@ mod tests {
     use crate::{
         AppliedPolicySuppression, ChangedSetImpactNode, FindingIdentity, FindingKind,
         GitChangedSet, ImpactFilters, ImpactNode, PolicyEntity, PolicyEvidenceSpan, PolicyPathStep,
-        PolicySelectorKind, PolicyViolation, SourceLocation, health::finish_finding,
+        PolicySelectorKind, SourceLocation, health::finish_finding,
     };
     use depgraph_protocol::EvidenceKind;
 
@@ -897,7 +949,27 @@ mod tests {
             id: "s".into(),
             reason: format!("理由{ATTACK}"),
         });
-        PolicyResult::new("snapshot", vec![v, violation("active", "target")])
+        let entity = PolicyEntity {
+            id: "e".into(),
+            kind: PolicySelectorKind::File,
+            locator: format!("参照元{ATTACK}"),
+        };
+        PolicyResult {
+            unevaluated_references: vec![PolicyUnevaluatedReference {
+                rule_id: "active".into(),
+                site_id: "site".into(),
+                severity: PolicySeverity::Error,
+                source: entity.clone(),
+                specifier: format!("参照{ATTACK}"),
+                reason: "package_export_target_not_found".into(),
+                target_package: entity,
+                missing_paths: (1..=5).map(|i| format!("dist/{i}{ATTACK}")).collect(),
+                profile_id: "p".into(),
+                evidence: vec![],
+            }],
+            unevaluated_references_incomplete: true,
+            ..PolicyResult::new("snapshot", vec![v, violation("active", "target")])
+        }
     }
 
     fn assert_safe_html(html: &str) {
@@ -931,6 +1003,7 @@ mod tests {
         assert!(policy.contains(&format!("内容{ESCAPED}")));
         assert!(policy.contains(&format!("理由{ESCAPED}")));
         assert!(policy.contains(&format!("根拠 — {ESCAPED}")));
+        assert!(policy.contains(&format!("参照{ESCAPED}")));
     }
 
     fn assert_safe_markdown(md: &str) {
@@ -967,6 +1040,11 @@ mod tests {
         assert_safe_markdown(&policy);
         assert!(policy.contains("エラー 1 件 · 警告 0 件 · 抑制済み 1 件"));
         assert!(policy.contains("理由&quot;"));
+        assert!(policy.contains("評価できなかった参照が 1 件あります"));
+        assert!(policy.contains("載っていない参照やパスがあるかもしれません"));
+        assert!(policy.contains("### 評価できなかった参照"));
+        assert!(policy.contains(&Format::Markdown.escape("package_export_target_not_found")));
+        assert!(policy.contains("ほか 2 件"));
     }
 
     fn assert_truncated(md: &str) {
@@ -1011,6 +1089,7 @@ mod tests {
         );
         assert!(!render_policy_html(&empty).contains("<table>"));
         assert!(render_policy_markdown(&empty).contains("エラー 0 件"));
+        assert!(!render_policy_markdown(&empty).contains("評価できなかった参照"));
         let mut result = impact();
         result.root_impacted = false;
         result.impacts.clear();

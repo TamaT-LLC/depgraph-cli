@@ -180,8 +180,10 @@ mod cli {
     use assert_cmd::Command;
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
+    const WORKER: &str = "go-worker";
+
     // 外部ツールチェーンに依存せず、Go ワーカー境界だけを固定する。
-    fn write_worker(path: &Path, partial: bool) {
+    fn worker_events() -> Vec<Value> {
         let evidence = json!([{"kind":"source","extractor":"fixture","extractor_version":"1.0",
             "path":"main.go","start_line":1,"start_column":1,"end_line":1,"end_column":2,"properties":{}}]);
         let coverage = json!({"profiles":1,"files_discovered":1,"files_analyzed":1,"files_skipped":0,
@@ -194,7 +196,7 @@ mod cli {
                         "display_name":path, "properties":{"path":path}}
             })
         };
-        let events = [
+        vec![
             json!({"event":"scan_started","root":"$root","project_code_executed":false,"safe_mode":true}),
             json!({"event":"profile_declared","profile":{"id":"go:test","language":"go","features":[],"environment":{},"properties":{}}}),
             node("file:main", "main.go"),
@@ -214,7 +216,11 @@ mod cli {
                    "emitted_sites":1,"skipped_sites":0,"skipped":false}),
             json!({"event":"profile_completed","profile_id":"go:test","coverage":coverage}),
             json!({"event":"scan_completed","coverage":coverage}),
-        ];
+        ]
+    }
+
+    fn write_worker(cache: &Path, events: Vec<Value>) {
+        let path = cache.join(WORKER);
         let mut script = String::from(
             r#"#!/bin/sh
 set -eu
@@ -229,9 +235,6 @@ cat <<EVENTS
 "#,
         );
         for (index, mut event) in events.into_iter().enumerate() {
-            if partial && event["event"] == "scan_completed" {
-                break;
-            }
             event["protocol_version"] = json!("1.0");
             event["scan_id"] = json!("$scan");
             event["adapter"] = json!("go");
@@ -240,8 +243,18 @@ cat <<EVENTS
             script.push_str(&format!("{event}\n"));
         }
         script.push_str("EVENTS\n");
-        fs::write(path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn depgraph(root: &Path, cache: &Path) -> Command {
+        let mut command = Command::cargo_bin("depgraph").unwrap();
+        command
+            .current_dir(root)
+            .env("DEPGRAPH_GO_WORKER", cache.join(WORKER))
+            .arg("--store")
+            .arg(cache.join("graph.db"));
+        command
     }
 
     #[test]
@@ -249,8 +262,7 @@ cat <<EVENTS
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         let cache = tempfile::tempdir().unwrap();
-        let worker = cache.path().join("go-worker");
-        write_worker(&worker, false);
+        write_worker(cache.path(), worker_events());
         fs::write(
             root.join("go.mod"),
             "module example.test/fixture\n\ngo 1.26.1\n",
@@ -284,15 +296,7 @@ cat <<EVENTS
         fs::write(root.join("lib.go"), "package main\nfunc lib() { return }\n").unwrap();
         fs::write(root.join("untracked.txt"), "unmapped").unwrap();
 
-        let depgraph = || {
-            let mut command = Command::cargo_bin("depgraph").unwrap();
-            command
-                .current_dir(root)
-                .env("DEPGRAPH_GO_WORKER", &worker)
-                .arg("--store")
-                .arg(cache.path().join("graph.db"));
-            command
-        };
+        let depgraph = || depgraph(root, cache.path());
         let run = |args: &[&str]| -> Value {
             let output = depgraph().args(args).arg("--json").assert().code(0);
             serde_json::from_slice(&output.get_output().stdout).unwrap()
@@ -313,7 +317,9 @@ cat <<EVENTS
         let combined = run(&["impact", "id:file:main", "--changed", "HEAD"]);
         let why = run(&["why", "id:file:main", "id:file:lib"]);
         // scan_completed を省いた試行から同じ経路を読み出す。
-        write_worker(&worker, true);
+        let mut partial_events = worker_events();
+        partial_events.retain(|event| event["event"] != "scan_completed");
+        write_worker(cache.path(), partial_events);
         let failed = depgraph()
             .args(["scan", ".", "--no-cache", "--json"])
             .assert()
@@ -393,5 +399,120 @@ cat <<EVENTS
         invalid["data"]["changed_set"]["changes"][0]["status"] = json!("unknown");
         let contract = schema(IMPACT);
         assert!(validate(&contract, &contract, &invalid).is_err());
+    }
+
+    // どの違反にもならない参照を、scan と policy が同じ内容で示すことを固定する。
+    #[test]
+    fn scan_and_policy_list_references_that_a_boundary_rule_could_not_evaluate() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let cache = tempfile::tempdir().unwrap();
+        let mut events = worker_events();
+        for event in &mut events {
+            match event["event"].as_str().unwrap() {
+                "node_upsert" if event["node"]["id"] == "file:lib" => {
+                    event["node"]["properties"]["package_id"] = json!("package:lib");
+                }
+                "dependency_site" => {
+                    let site = &mut event["site"];
+                    site["resolution_status"] = json!("unresolved");
+                    site["precision"] = json!("heuristic");
+                    site["target_ids"] = json!(["unknown:lib"]);
+                    site["reason"] = json!("package_export_target_not_found");
+                    site["evidence"][0]["properties"] = json!({"unlocated_targets":{
+                        "packages":[{"package_id":"package:lib","missing_paths":["gen/lib.go"]}],
+                        "files":[],
+                        "complete":true
+                    }});
+                }
+                "edge_upsert" => {
+                    let edge = &mut event["edge"];
+                    edge["resolution_status"] = json!("unresolved");
+                    edge["precision"] = json!("heuristic");
+                    edge["target"] = json!("unknown:lib");
+                }
+                "profile_completed" | "scan_completed" => {
+                    event["coverage"]["resolved"] = json!(0);
+                    event["coverage"]["unresolved"] = json!(1);
+                }
+                _ => {}
+            }
+        }
+        for (id, kind, locator, properties) in [
+            ("unknown:lib", "unknown_target", "unknown://lib", json!({})),
+            (
+                "package:lib",
+                "package_instance",
+                "package://go:lib",
+                json!({"workspace_path": "."}),
+            ),
+        ] {
+            events.insert(
+                2,
+                json!({"event":"node_upsert","node":{"id":id,"kind":kind,"locator":locator,
+                    "display_name":"lib","properties":properties}}),
+            );
+        }
+        write_worker(cache.path(), events);
+        fs::write(
+            root.join("go.mod"),
+            "module example.test/fixture\n\ngo 1.26.1\n",
+        )
+        .unwrap();
+        fs::write(root.join("main.go"), "package main\n").unwrap();
+        fs::write(root.join("lib.go"), "package main\n").unwrap();
+        fs::write(
+            root.join(".depgraph.toml"),
+            r#"
+schema_version = 1
+[policy]
+schema_version = "1.0"
+layers = [{name="app", glob="main.go"}, {name="lib", glob="lib.go"}]
+deny = [{id="boundary", from="app", to="lib"}]
+"#,
+        )
+        .unwrap();
+        let run = |args: &[&str]| -> String {
+            let output = depgraph(root, cache.path()).args(args).assert().code(0);
+            String::from_utf8(output.get_output().stdout.clone()).unwrap()
+        };
+
+        let scan: Value =
+            serde_json::from_str(&run(&["scan", ".", "--fail-on", "info", "--json"])).unwrap();
+        let contract = schema(SCAN);
+        validate(&contract, &contract, &scan).unwrap();
+        assert_eq!(scan["status"], "completed");
+        assert_eq!(
+            scan["policy"]["summary"],
+            json!({"errors":0,"warnings":0,"suppressed":0})
+        );
+        let references = &scan["policy"]["unevaluated_references"];
+        assert_eq!(references.as_array().unwrap().len(), 1);
+        let reference = &references[0];
+        assert_eq!(reference["rule_id"], "boundary");
+        assert_eq!(reference["source"]["locator"], "file://main.go");
+        assert_eq!(reference["specifier"], "./lib");
+        assert_eq!(reference["reason"], "package_export_target_not_found");
+        assert_eq!(reference["target_package"]["locator"], "package://go:lib");
+        assert_eq!(reference["missing_paths"], json!(["gen/lib.go"]));
+
+        let policy: Value =
+            serde_json::from_str(&run(&["policy", "current", "current", "--json"])).unwrap();
+        assert_eq!(
+            policy["data"]["result"]["unevaluated_references"],
+            *references
+        );
+        let line = "policy boundary [unevaluated] package_export_target_not_found: \
+                    file://main.go:1:1 -> package://go:lib (\"./lib\"; missing [\"gen/lib.go\"])\n";
+        for args in [&["scan", "."][..], &["policy", "current", "current"]] {
+            let text = run(args);
+            assert!(
+                text.contains("policy unevaluated references: 1\n"),
+                "{text}"
+            );
+            assert!(text.contains(line), "{text}");
+        }
+        let markdown = run(&["policy", "current", "current", "--format", "markdown"]);
+        assert!(markdown.contains("### 評価できなかった参照"), "{markdown}");
     }
 }

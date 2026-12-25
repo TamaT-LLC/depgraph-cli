@@ -144,6 +144,62 @@ suppressed-only results return `0`.
 The matching JSON Schema is
 [`schemas/depgraph-policy-v1.schema.json`](../../schemas/depgraph-policy-v1.schema.json).
 
+## 評価できなかった参照を見つける
+
+workspace パッケージの公開先が未生成の `dist` を指すときなど、参照先のパッケージは分かってもファイルが見つからないことがあります。
+グラフにはそのファイルへの辺がないため、ファイル同士の境界を調べるルールは何も報告しません。
+`scan` と `policy` は、この参照を違反とは別に `unevaluated_references` に出力します。
+
+```sh
+depgraph scan . --json | jq '.policy.unevaluated_references // []'
+```
+
+| 項目 | 内容 |
+| --- | --- |
+| `rule_id`、`severity` | 評価が不完全になり得るルール |
+| `source`、`evidence` | 参照元のファイルと位置 |
+| `specifier`、`reason`、`site_id` | 参照の文字列、理由、参照の ID。未解決の参照では `depgraph unresolved --json` と共通 |
+| `target_package` | 参照先の workspace パッケージ |
+| `missing_paths` | 探したが、スキャン対象のファイルになかったパス。スクリプトの公開先では、解決時に代わりに使う `.ts` や `.d.ts` なども並べる。JSON 以外の出力では先頭の 3 件と残りの件数を表示する。公開していないサブパスなど探すパスがないときと、ファイルが見つかって辺だけを作れず、ほかに探したパスもないときは空 |
+| `profile_id` | 参照を見つけたプロファイル |
+
+- 対象は、`target` が `file` の `layer_boundary` と `forbidden_dependency` です。`deny` から展開したルールも含みます。
+- `target` が、ファイルの見つからないパッケージにあるファイル、`missing_paths` のパス、見つかっても辺を作れなかったファイルのどれかを選ぶルールだけを出力します。
+  `missing_paths` のパスが別のパッケージの中にあるときは、そのパッケージのファイルを選ぶルールも出力します。
+  ほかのパッケージだけを禁止するルールには出しません。
+  参照元と同じパッケージを指す `#` import でも、パッケージのファイルを選ぶルールをすべて出力します。
+- `source`、`profiles`、`condition` は通常の辺と同じように適用します。
+  `precisions`、`resolution_statuses`、`evidence` は、ファイルが見つかったときの辺の条件なので適用しません。
+  `suppressions` も適用しません。
+  `condition` は未解決の辺で評価するので、`precision`、`resolution_status`、`exports` の条件名を調べるルールや、`phase` を `semantic` に限るルールには出ないことがあります。
+- 1 つの参照は、ルールとパッケージの組ごとに 1 件です。構文解析で見つけた参照を数え、同じ行の意味解析の辺は数えません。
+- 違反ではないため、`summary`、`exit_code`、`--fail-on`、スキャンの昇格は変わりません。1 件もなければ項目を省きます。
+- 一覧はルール ID、参照元の順に先頭の 1,000 件までです。次のときは `unevaluated_references_incomplete` に `true` を出力します。違反の評価には影響しません。
+  - 1,000 件より多い。
+  - 一覧の計算量が上限に達した。このときは、先頭から順にそろっているとは限りません。
+  - 参照元のパスかパッケージの名前に制御文字があるなど、出力できない参照がある。
+  - ルールの `source` と `profiles` に合う参照のうち、参照先を最後まで調べきれなかったものがある。その参照が一覧になくても `true` になります。
+    探したパスが合計 16 KiB を超える場合、公開先の条件が多すぎる場合、`#` import の条件の先に別の `#` import がある場合、`workspace:`、`link:`、`file:`、`portal:` の依存がリポジトリ内を指し、そのパッケージが見つからない場合などです。
+  - 一覧に載せるパスなどの文字列が合計 4 MiB を超えた。このときは、超える手前までを出力します。
+  - `policy` の出力がサイズの上限を超える。このときは一覧を空にします。
+- バージョン範囲での依存のように、公開パッケージも候補に残る参照は、workspace パッケージ側のファイルがないことだけを示します。
+- 相対パスの参照先がない場合、`import(name)` のように参照先を実行時に決める場合、所有者が分からないパッケージは対象外です。`depgraph unresolved` で確認します。
+- `compilerOptions.paths` が別の workspace パッケージのファイルを指し、そのファイルも、代わりになるファイルやインストール済みのパッケージもない場合は、そのパスを `missing_paths` に出力します。同じパッケージの中や `node_modules` を指す場合と、パターンが `*` だけの場合は対象外です。
+
+CI で境界の評価漏れだけを失敗にするには、一覧が空かを調べます。`scan` は違反があると終了コード 1 を返すので、ここでは通します。
+
+```sh
+depgraph scan . --json > scan.json || [ $? -eq 1 ]
+jq -e '.policy != null and (.policy | (.unevaluated_references // []) == [] and (.unevaluated_references_incomplete | not))' scan.json
+```
+
+`policy` では `data.result.unevaluated_references` にあります。どちらのテキスト出力も件数と一覧を表示し、`policy` の Markdown と HTML にも表が付きます。
+CLI の SARIF と GitHub 注釈には含まれません。MCP の `policy_evaluate` の応答にも含まれません。Web 以外のワーカーは、まだこの参照を報告しません。
+この情報を記録する前のバージョンで作ったスナップショットにも出ません。スキャンし直してください。
+
+`.gitignore` で除外した `dist` はスキャンしません。このときはビルドしても参照が残ります。
+境界を評価するには、参照元の `tsconfig.json` の `compilerOptions.paths` で、パッケージ名をソースに対応付けます。
+
 ## CI で合否を判定する
 
 `depgraph_core::policy::PolicyResult` の `gate_passed` に、CI で失敗とする最小重大度を渡します。

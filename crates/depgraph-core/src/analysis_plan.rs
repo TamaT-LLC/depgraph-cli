@@ -1544,14 +1544,14 @@ fn parse_manifests(root: &Path, paths: &[String]) -> Result<Vec<ParsedManifest>>
         .filter(|manifest| classify_file(&manifest.path) == FileKind::WebWorkspace)
         .map(|manifest| {
             (
-                manifest_directory(&manifest.path).to_owned(),
+                parent_directory(&manifest.path).to_owned(),
                 manifest.workspace_members.clone(),
             )
         })
         .collect::<BTreeMap<_, _>>();
     for manifest in &mut parsed {
         if classify_file(&manifest.path) == FileKind::WebManifest
-            && let Some(members) = pnpm_members.get(manifest_directory(&manifest.path))
+            && let Some(members) = pnpm_members.get(parent_directory(&manifest.path))
         {
             manifest.workspace = true;
             manifest.workspace_members = members.clone();
@@ -1774,7 +1774,7 @@ fn parse_go_work_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
     })
 }
 
-fn manifest_directory(path: &str) -> &str {
+pub(crate) fn parent_directory(path: &str) -> &str {
     path.rsplit_once('/')
         .map_or(REPOSITORY_ROOT, |(parent, _)| parent)
 }
@@ -1971,7 +1971,7 @@ fn attach_web_workspace_manifests(
         .iter()
         .filter(|manifest| manifest.adapter == AnalysisAdapter::Web && manifest.workspace)
     {
-        let root = manifest_directory(&manifest.path).to_owned();
+        let root = parent_directory(&manifest.path).to_owned();
         let entry = workspaces.entry(root).or_insert((manifest, Vec::new()));
         entry.1.push(manifest.path.clone());
         if classify_file(&manifest.path) == FileKind::WebWorkspace {
@@ -2148,7 +2148,7 @@ fn find_manifest_owner(manifest: &ParsedManifest, units: &[AnalysisUnit]) -> Opt
         .filter(|unit| unit.adapter == manifest.adapter)
         .filter(|unit| {
             manifest.adapter != AnalysisAdapter::Web
-                || unit.unit_root == manifest_directory(&manifest.path)
+                || unit.unit_root == parent_directory(&manifest.path)
         })
         .filter(|unit| unit.manifest_paths.contains(&manifest.path))
         .filter(|unit| {
@@ -2371,7 +2371,7 @@ fn resolve_manifest_dependency(
     } else if manifest.adapter == AnalysisAdapter::Web {
         let scope = find_manifest_owner(manifest, units)
             .and_then(|id| web_resolution.scopes.get(&id).cloned())
-            .unwrap_or_else(|| manifest_directory(&manifest.path).to_owned());
+            .unwrap_or_else(|| parent_directory(&manifest.path).to_owned());
         if let Some(ids) = web_resolution
             .name_index
             .get(&(scope, raw.specifier.clone()))
@@ -3175,7 +3175,7 @@ fn finalize_units(
                     *path == ".depgraph.toml"
                         || !path.contains('/')
                         || is_within(path, &unit.unit_root)
-                        || is_within(&unit.unit_root, manifest_directory(path))
+                        || is_within(&unit.unit_root, parent_directory(path))
                 })
                 .cloned()
                 .collect()

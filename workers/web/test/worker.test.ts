@@ -2092,6 +2092,342 @@ test("TypeScript path mappings normalize Windows separators before repository co
   )));
 });
 
+test("references to a workspace package without a located file name the package in their evidence", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-unlocated-package-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const longOutputs = Array.from({ length: 450 }, (_, index) => `${"d".repeat(600)}${index + 100}.d.ts`);
+  const sources: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*", "packages/lib/nested", "packages/app/config"] }),
+    "packages/app/package.json": JSON.stringify({
+      name: "app",
+      version: "1.0.0",
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.TAR", neighbor: "link:../../../neighbor", unnamed: "workspace:../unnamed" },
+      imports: {
+        "#lib": "@demo/lib",
+        "#own": "./dist/own.js",
+        "#card": "./dist/card.json",
+        "#cycle": "#cycle-back",
+        "#cycle-back": "#cycle",
+        "#published": "sealed/private",
+        "#published-again": "#published",
+        "#fallback": ["./dist/own.js", "./src/own.ts"],
+        "#partial": { browser: "@demo/source", default: "@demo/lib" },
+        "#browser": { browser: "@demo/source" },
+        // Following every dropped target of the chain would take 2^40 lookups.
+        ...Object.fromEntries(Array.from({ length: 40 }, (_, level) => ["a", "b"].map((side) => [
+          `#${side}${level}`,
+          { first: level === 39 ? "@demo/lib" : `#a${level + 1}`, second: `#b${level + 1}`, default: null },
+        ])).flat()),
+        // The search gives up before the end of this chain.
+        ...Object.fromEntries(Array.from({ length: 30 }, (_, level) => (
+          [`#c${level}`, level === 29 ? "@demo/lib" : `#c${level + 1}`]
+        ))),
+        "#deep": {
+          browser: "@demo/source",
+          default: Array.from({ length: 100 }).reduce<unknown>((value) => ({ default: value }), "@demo/lib"),
+        },
+      },
+    }),
+    "packages/app/tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        paths: {
+          "@demo/undeclared": ["./gone.ts"],
+          "alias-own": ["./gone.ts"],
+          "alias-only": ["../lib/generated/index.ts"],
+          "alias-published": ["../lib/generated/published.ts"],
+          sealed: ["../lib/generated/sealed.ts"],
+          versionless: ["../lib/generated/versionless.ts"],
+          "alias-config": ["./config/gone.ts"],
+          "alias-installed": ["../../node_modules/@types/react/index.d.ts"],
+          "@app/*": ["./src/*"],
+          "*": ["../lib/types/*"],
+        },
+      },
+    }),
+    "packages/app/node_modules/sealed/package.json": JSON.stringify({ name: "sealed", version: "1.0.0", exports: { ".": "./index.js" } }),
+    "packages/app/node_modules/versionless/package.json": JSON.stringify({ name: "versionless" }),
+    "packages/app/node_modules/versionless/index.js": "export {};\n",
+    "packages/app/node_modules/sealed/index.js": "export {};\n",
+    "packages/app/config/package.json": JSON.stringify({ type: "commonjs" }),
+    "packages/app/src/own.ts": "export const own = 1;\n",
+    "packages/app/src/main.ts": [
+      'import "@demo/lib";',
+      'import "@demo/lib/conditional";',
+      'import "@demo/lib/fallback";',
+      'import "@demo/lib/source";',
+      'import "@demo/lib/private";',
+      'import "@demo/lib/mixed";',
+      'import "@demo/lib/browser";',
+      'import "@demo/ranged";',
+      'import "@demo/legacy";',
+      'import type { Legacy } from "@demo/legacy/types";',
+      'import "@demo/legacy/generated";',
+      'import "@demo/legacy/styles";',
+      'import type { Card } from "@demo/legacy/component";',
+      'import type { Unbuilt } from "@demo/legacy/unbuilt-component";',
+      'import type { OwnCard } from "#card";',
+      'import type { Theme } from "@demo/legacy/theme";',
+      'import "config";',
+      'import "linked";',
+      'import "renamed/browser";',
+      'import "aliased";',
+      'import "unbuilt";',
+      'import "packed";',
+      'import "neighbor";',
+      'import "unnamed";',
+      'import "@demo/undeclared";',
+      'import "@demo/ranged/button";',
+      'import "@demo/ranged/dist/worker.js?worker";',
+      'import "@demo/ranged/menu";',
+      'import type { Many } from "@demo/lib/many";',
+      'import "#lib";',
+      'import "#own";',
+      'import "#fallback";',
+      'import "#partial";',
+      'import "#browser";',
+      'import "#deep";',
+      'import "#a0";',
+      'import "#published";',
+      'import "#published-again";',
+      'import "#c0";',
+      'import "#a39";',
+      'import "@demo/outside";',
+      'import "@demo/unbuilt-outside";',
+      'import "@demo/lib/nested";',
+      'import "@demo/lib/nested-source";',
+      'import "@demo/dotted.root";',
+      'import type { Typed } from "@demo/lib/typed";',
+      'import "alias-only";',
+      'import "alias-published";',
+      'import "sealed";',
+      'import "versionless";',
+      'import "alias-config";',
+      'import "alias-installed";',
+      'import "@app/../../../../outside";',
+      'import "#cycle";',
+      'import "alias-own";',
+      'import "./missing";',
+      'import "published";',
+    ].join("\n"),
+    "packages/lib/package.json": JSON.stringify({
+      name: "@demo/lib",
+      version: "1.0.0",
+      exports: {
+        ".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
+        "./conditional": { browser: "./dist/browser.js", default: "./dist/server.js" },
+        "./fallback": ["./dist/fallback.js", "./src/index.ts"],
+        "./source": "./src/index.ts",
+        "./mixed": { browser: "./src/index.ts", default: "./dist/server.js" },
+        "./browser": { browser: "./dist/browser.js" },
+        "./typed": ["./dist/typed.d.ts", "./src/typed.ts"],
+        "./nested": "./nested/dist/index.js",
+        "./nested-source": { browser: "./nested/src/index.ts", default: "./dist/server.js" },
+        "./many": longOutputs.map((output) => `./dist/${output}`),
+      },
+    }),
+    "packages/lib/nested/src/index.ts": "export const value = 1;\n",
+    "packages/lib/nested/package.json": JSON.stringify({ name: "@demo/nested", version: "1.0.0" }),
+    "packages/lib/src/index.ts": "export const value = 1;\n",
+    "packages/lib/src/typed.ts": "export type Typed = number;\n",
+    "packages/ranged/package.json": JSON.stringify({ name: "@demo/ranged", version: "1.0.0", main: "dist/index.js" }),
+    "packages/ranged/button/package.json": JSON.stringify({ main: "../dist/button.js" }),
+    // The manifests of two directories lead to the file and back.
+    "packages/ranged/menu/package.json": JSON.stringify({ main: "./nested" }),
+    "packages/ranged/menu/nested/package.json": JSON.stringify({ types: "..", main: "../../dist/menu.js" }),
+    "packages/ranged/src/index.ts": "export const value = 1;\n",
+    "packages/legacy/package.json": JSON.stringify({
+      name: "@demo/legacy",
+      version: "1.0.0",
+      exports: {
+        ".": "./dist/main",
+        "./types": "./dist/types",
+        "./generated": "./dist/routes.gen",
+        "./styles": "./dist/lib.css",
+        "./component": "./src/Card.astro",
+        "./theme": "./src/theme.css",
+        "./unbuilt-component": "./dist/Card.astro",
+      },
+    }),
+    "packages/legacy/src/Card.astro": "<p />\n",
+    "packages/legacy/src/theme.css": "p {}\n",
+    "packages/undeclared/package.json": JSON.stringify({ name: "@demo/undeclared", version: "1.0.0", exports: "./dist/index.js" }),
+    "packages/outside/package.json": JSON.stringify({ name: "@demo/outside", version: "1.0.0", main: "../../output/built.js" }),
+    "packages/unbuilt-outside/package.json": JSON.stringify({ name: "@demo/unbuilt-outside", version: "1.0.0", main: "../../output/gone.js" }),
+    "output/built.js": "export const value = 1;\n",
+    "packages/unnamed/package.json": JSON.stringify({ private: true }),
+    "packages/linked/package.json": JSON.stringify({ scripts: { build: "tsc" }, main: "./dist/index.js" }),
+    "packages/dotted.root/package.json": JSON.stringify({ name: "@demo/dotted.root", version: "1.0.0", main: ".", types: "../../output/root.d.ts" }),
+    "packages/source/package.json": JSON.stringify({ name: "@demo/source", version: "1.0.0", exports: "./index.ts" }),
+    "packages/source/index.ts": "export const value = 1;\n",
+  };
+  for (const [relative, source] of Object.entries(sources)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+
+  const { events } = await run("unlocated-package", root);
+  const packageNode = (name: string) => {
+    const node = events.find((event) => event.node?.kind === "package_instance" && event.node.display_name === name)?.node;
+    assert.ok(node, name);
+    return node;
+  };
+  const scriptSuffixes = ["ts", "tsx", "d.ts", "js", "jsx"];
+  // The lookup also accepts the source or declaration of a script (`.js`), and
+  // completes a path without an extension (`.*`).
+  const lookedFor = (file: string) => {
+    const suffixes = file.endsWith(".js") ? scriptSuffixes : file.endsWith(".*") ? [...scriptSuffixes, "json", "astro"] : [];
+    return suffixes.length === 0 ? [file] : suffixes.map((suffix) => file.replace(/(js|\*)$/u, suffix));
+  };
+  const target = (name: string, ...missingPaths: string[]) => ({
+    package_id: packageNode(name).id,
+    missing_paths: missingPaths.flatMap(lookedFor).sort(),
+  });
+  const lib = target("@demo/lib", "packages/lib/dist/index.js");
+  // Each of these searches meets a limit, a `#` target that it does not follow,
+  // or a local dependency on an unknown package.
+  const incompleteSearches = new Set(["@demo/lib/many", "aliased", "unbuilt", "#a0", "#a39", "#c0", "#deep"]);
+  // One missing condition drops the edge to the file of another one as well.
+  const filesWithoutEdge: Record<string, string[]> = {
+    "#partial": ["packages/source/index.ts"],
+    "#browser": ["packages/source/index.ts"],
+    "#deep": ["packages/source/index.ts"],
+    "@demo/lib/mixed": ["packages/lib/src/index.ts"],
+    "@demo/lib/nested-source": ["packages/lib/nested/src/index.ts"],
+    "@demo/legacy/component": ["packages/legacy/src/Card.astro"],
+    "@demo/legacy/theme": ["packages/legacy/src/theme.css"],
+    "@demo/outside": ["output/built.js"],
+  };
+  const expected: Record<string, unknown[] | undefined> = {
+    "@demo/lib": [lib],
+    "@demo/lib/conditional": [target("@demo/lib", "packages/lib/dist/browser.js", "packages/lib/dist/server.js")],
+    // Node takes the first runtime entry even when its file is absent;
+    // TypeScript moves on to the next one.
+    "@demo/lib/fallback": [target("@demo/lib", "packages/lib/dist/fallback.js")],
+    "@demo/lib/typed": undefined,
+    "@demo/lib/source": undefined,
+    "@demo/lib/private": [target("@demo/lib")],
+    // Both conditions lose their edge when the target of one is missing.
+    "@demo/lib/mixed": [target("@demo/lib", "packages/lib/dist/server.js")],
+    "@demo/lib/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
+    // The range could also select a published package, which stays a candidate.
+    "@demo/ranged": [target("@demo/ranged", "packages/ranged/dist/index.js", "packages/ranged/index.*", "packages/ranged/index/index.*")],
+    "@demo/legacy": [target("@demo/legacy", "packages/legacy/dist/main.*", "packages/legacy/dist/main/index.*")],
+    "@demo/legacy/types": [target("@demo/legacy", "packages/legacy/dist/types.js", "packages/legacy/dist/types/index.js")],
+    // The suffix can belong to the module name or name an asset.
+    "@demo/legacy/generated": [target(
+      "@demo/legacy",
+      "packages/legacy/dist/routes.gen",
+      "packages/legacy/dist/routes.gen.*",
+      "packages/legacy/dist/routes.gen/index.*",
+    )],
+    "@demo/legacy/styles": [target(
+      "@demo/legacy",
+      "packages/legacy/dist/lib.css",
+      "packages/legacy/dist/lib.css.*",
+      "packages/legacy/dist/lib.css/index.*",
+    )],
+    // The file exists, but a type-only import cannot load it.
+    "@demo/legacy/component": [],
+    "@demo/legacy/unbuilt-component": [target("@demo/legacy", "packages/legacy/dist/Card.astro")],
+    "@demo/legacy/theme": [target("@demo/legacy", "packages/legacy/src/theme.css.js", "packages/legacy/src/theme.css/index.js")],
+    // A manifest without a name matches by its directory name, which no import
+    // means. A dependency that is declared as local does select it.
+    config: undefined,
+    linked: [target("linked", "packages/linked/dist/index.js", "packages/linked/index.*", "packages/linked/index/index.*")],
+    unnamed: [target("unnamed", "packages/unnamed/index.*", "packages/unnamed/index/index.*")],
+    // The dependency has another name than the package at its path.
+    "renamed/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
+    // The worker does not look up the package behind an alias.
+    aliased: [],
+    // No package is at the path yet.
+    unbuilt: [],
+    packed: undefined,
+    // The path is outside the repository.
+    neighbor: undefined,
+    "#card": [target("app", "packages/app/dist/card.json")],
+    "@demo/ranged/dist/worker.js?worker": [target("@demo/ranged", "packages/ranged/dist/worker.js")],
+    // A path alias can name a file of another package. Whether the fallback is
+    // published is unknown until it is installed.
+    "alias-only": [target("@demo/lib", "packages/lib/generated/index.ts")],
+    "alias-published": [target("@demo/lib", "packages/lib/generated/published.ts")],
+    sealed: undefined,
+    versionless: undefined,
+    // These lead into the package of the importer, to a published package, and
+    // out of the repository.
+    "alias-own": undefined,
+    "alias-config": undefined,
+    "alias-installed": undefined,
+    "@app/../../../../outside": undefined,
+    "@demo/undeclared": [target("@demo/undeclared", "packages/undeclared/dist/index.js")],
+    // A nested manifest names the file of a directory import.
+    "@demo/ranged/button": [target(
+      "@demo/ranged",
+      "packages/ranged/button.*",
+      "packages/ranged/button/index.*",
+      "packages/ranged/dist/button.js",
+    )],
+    "@demo/ranged/menu": [target(
+      "@demo/ranged",
+      "packages/ranged/menu.*",
+      "packages/ranged/menu/index.*",
+      "packages/ranged/menu/nested.*",
+      "packages/ranged/menu/nested/index.*",
+      "packages/ranged/dist/menu.js",
+    )],
+    // The paths of one site are cut at 16 KiB, far below the limit of an event line.
+    "@demo/lib/many": [target("@demo/lib", ...longOutputs.slice(0, 26).map((output) => `packages/lib/dist/${output}`))],
+    "#lib": [lib],
+    // One missing condition drops the edge to the located package as well.
+    "#partial": [lib],
+    "#own": [target("app", "packages/app/dist/own.js")],
+    "#fallback": [target("app", "packages/app/dist/own.js")],
+    // The server environment has no target, which drops the browser one.
+    "#browser": [],
+    // The search of the server conditions stops at its depth limit.
+    "#deep": [],
+    "#a0": [],
+    "#cycle": undefined,
+    // Only a published package is involved.
+    "#published": undefined,
+    "#published-again": undefined,
+    "#c0": [],
+    "#a39": [lib],
+    "@demo/lib/nested": [target("@demo/lib", "packages/lib/nested/dist/index.js")],
+    "@demo/lib/nested-source": [target("@demo/lib", "packages/lib/dist/server.js")],
+    // A main entry outside its package gets no edge, built or not.
+    "@demo/outside": [],
+    "@demo/unbuilt-outside": [target(
+      "@demo/unbuilt-outside",
+      "output/gone.js",
+      "packages/unbuilt-outside/index.*",
+      "packages/unbuilt-outside/index/index.*",
+    )],
+    // The entry `.` names the directory of the package, not the files beside it.
+    "@demo/dotted.root": [target("@demo/dotted.root", "output/root.d.ts", "packages/dotted.root/index.*", "packages/dotted.root/index/index.*")],
+    "./missing": undefined,
+    published: undefined,
+  };
+  const sites = events
+    .filter((event) => event.site?.evidence[0].kind === "source" && event.site.evidence[0].path === "packages/app/src/main.ts")
+    .map((event) => event.site);
+  assert.deepEqual(sites.map((site) => site.specifier).sort(), Object.keys(expected).sort());
+  for (const site of sites) {
+    const packages = expected[site.specifier];
+    assert.deepEqual(
+      site.evidence[0].properties?.unlocated_targets,
+      packages && { packages, files: filesWithoutEdge[site.specifier] ?? [], complete: !incompleteSearches.has(site.specifier) },
+      site.specifier,
+    );
+  }
+  const statusOf = (specifier: string) => sites.find((site) => site.specifier === specifier)?.resolution_status;
+  assert.equal(statusOf("@demo/ranged"), "candidates");
+  assert.equal(statusOf("#published-again"), "unresolved");
+  const directoryManifests = events.flatMap(({ edge }) => (
+    edge?.evidence.flatMap((item: any) => item.properties?.directory_manifest === true ? [path.posix.dirname(item.path)] : []) ?? []
+  ));
+  assert.deepEqual(directoryManifests.sort(), ["packages/app/config", "packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
+});
+
 test("external package exports reject private and missing subpaths", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-external-exports-"));
   context.after(async () => rm(root, { recursive: true, force: true }));

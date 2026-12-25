@@ -557,6 +557,50 @@ test("semantic source batches retain transitive workspace dependency context", a
   assert.equal(transfer?.detail.ast_retained_source_files, 2);
 });
 
+test("a source batch keeps the package that only its site evidence names", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-unlocated-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const source = "apps/web/index.ts";
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["apps/*", "packages/*"] }),
+    "apps/web/package.json": JSON.stringify({ name: "web", version: "1.0.0" }),
+    [source]: 'import "undeclared";\n',
+    "packages/undeclared/package.json": JSON.stringify({ name: "undeclared", version: "1.0.0", exports: "./dist/index.js" }),
+  };
+  const files = await Promise.all(Object.entries(contents).map(async ([relative, content]) => {
+    const file = path.join(root, relative);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, content);
+    return file;
+  }));
+  const request = parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2",
+    unit_id: "web:app",
+    adapter: "web",
+    unit_root: "apps/web",
+    source_paths: [source],
+    stage: "syntax",
+    context_paths: [source],
+    auxiliary_paths: ["apps/web/package.json", "package.json"],
+    context_fingerprint: "d".repeat(64),
+    chunk_id: "chunk-0",
+    chunk_index: 0,
+    chunk_count: 1,
+  });
+  const model = await scan(root, files, [], progressRecorder().reporter, request);
+
+  const site = model.sites.find((candidate) => candidate.specifier === "undeclared");
+  const packageNode = model.nodes.find((node) => node.properties.locator === "npm:workspace:undeclared@1.0.0#packages/undeclared");
+  assert.ok(packageNode);
+  assert.deepEqual(site?.evidence[0]?.properties?.unlocated_targets, {
+    packages: [
+      { package_id: packageNode.id, missing_paths: ["d.ts", "js", "jsx", "ts", "tsx"].map((suffix) => `packages/undeclared/dist/index.${suffix}`) },
+    ],
+    files: [],
+    complete: true,
+  });
+});
+
 test("unsupported README inventory remains a skipped file in both stages, not syntax failures", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-unsupported-file-"));
   context.after(async () => rm(root, { recursive: true, force: true }));

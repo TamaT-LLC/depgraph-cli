@@ -2,7 +2,7 @@
 
 use super::{
     AnalysisAdapter, AnalysisDependencyResolution, AnalysisUnit, FileKind, MAX_MANIFEST_BYTES,
-    WebResolutionContext, is_within, join_relative, manifest_directory, most_specific_executable,
+    WebResolutionContext, is_within, join_relative, most_specific_executable, parent_directory,
     read_bounded, web_import_package_name,
 };
 use anyhow::Result;
@@ -52,7 +52,7 @@ impl WebInputs {
             if name == "pnpm-lock.yaml" || name == "pnpm-lock.yml" {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
                 locked.insert(
-                    manifest_directory(path).to_owned(),
+                    parent_directory(path).to_owned(),
                     pnpm_packages(&String::from_utf8_lossy(&bytes)),
                 );
             } else if matches!(name, "package-lock.json" | "npm-shrinkwrap.json") {
@@ -72,7 +72,7 @@ impl WebInputs {
                             (!package.is_empty()).then(|| package.to_owned())
                         })
                         .collect();
-                    locked.insert(manifest_directory(path).to_owned(), packages);
+                    locked.insert(parent_directory(path).to_owned(), packages);
                 }
             }
         }
@@ -82,10 +82,10 @@ impl WebInputs {
     fn config(&self, source: &str) -> Option<&Paths> {
         self.configs
             .iter()
-            .filter(|(path, _)| is_within(source, manifest_directory(path)))
+            .filter(|(path, _)| is_within(source, parent_directory(path)))
             .max_by_key(|(path, _)| {
                 (
-                    manifest_directory(path).len(),
+                    parent_directory(path).len(),
                     path.ends_with("tsconfig.json"),
                 )
             })
@@ -254,7 +254,7 @@ fn load_paths_inner(
     let Some(value) = jsonc(&bytes) else {
         return Ok(None);
     };
-    let directory = manifest_directory(path);
+    let directory = parent_directory(path);
     let mut config = Paths {
         origin: directory.to_owned(),
         ..Paths::default()

@@ -284,7 +284,12 @@
           }
         },
         "exit_code": { "enum": [0, 1] },
-        "api_changes": { "type": "array", "items": { "$ref": "#/$defs/PublicApiChange" } }
+        "api_changes": { "type": "array", "items": { "$ref": "#/$defs/PublicApiChange" } },
+        "unevaluated_references": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PolicyUnevaluatedReference" }
+        },
+        "unevaluated_references_incomplete": { "type": "boolean" }
       }
     },
     "PolicyEntity": {
@@ -308,6 +313,34 @@
         "start_column": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "end_line": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "end_column": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+      }
+    },
+    "PolicyUnevaluatedReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule_id",
+        "site_id",
+        "severity",
+        "source",
+        "specifier",
+        "reason",
+        "target_package",
+        "missing_paths",
+        "profile_id",
+        "evidence"
+      ],
+      "properties": {
+        "rule_id": { "type": "string" },
+        "site_id": { "type": "string" },
+        "severity": { "enum": ["warning", "error"] },
+        "source": { "$ref": "#/$defs/PolicyEntity" },
+        "specifier": { "type": "string" },
+        "reason": { "type": "string" },
+        "target_package": { "$ref": "#/$defs/PolicyEntity" },
+        "missing_paths": { "type": "array", "items": { "type": "string" } },
+        "profile_id": { "type": "string" },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/PolicyEvidenceSpan" } }
       }
     },
     "PolicyViolation": {

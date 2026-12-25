@@ -14,6 +14,7 @@ import {
   type ResolvedTarget,
   type TypeScriptPathRequest,
   type TypeScriptSyntaxToken,
+  type UnlocatedTargets,
 } from "./imports";
 import { analysisContentHash } from "./source-fingerprint";
 import {
@@ -86,6 +87,7 @@ import {
 import {
   discoverWorkspace,
   owningPackage,
+  onlyConfiguresDirectory,
   packageProperties,
   selectPackageInstallCandidates,
   type DependencySection,
@@ -145,6 +147,24 @@ function mergeEvidence(left: readonly Evidence[], right: readonly Evidence[]): E
   const unique = new Map([...left, ...right].map((item) => [JSON.stringify(item), item]));
   return [...unique.entries()].sort(([leftKey], [rightKey]) => compareUtf8(leftKey, rightKey)).map(([, item]) => item);
 }
+
+/** The site evidence property `unlocated_targets`, which core reads. */
+type UnlocatedTargetsProperty = {
+  packages: Array<{ package_id: string; missing_paths: string[] }>;
+  files: string[];
+  /** Nothing is left out. */
+  complete: boolean;
+};
+
+function nothingUnlocated({ packages, files, complete }: UnlocatedTargets): boolean {
+  return complete && packages.length + files.length === 0;
+}
+
+/**
+ * Total for the paths of one site. Core rejects a scan with an event line above
+ * 1 MiB.
+ */
+const MAX_RECORDED_PATHS_BYTES = 16 * 1024;
 
 class GraphBuilder {
   nodes = new Map<string, GraphNode>();
@@ -1253,6 +1273,30 @@ class GraphBuilder {
     });
   }
 
+  /**
+   * Records in the evidence where the reference leads without an edge: the
+   * packages, whose nodes this adds to the graph, the paths that no file has,
+   * and the files that were found, whose packages core finds. Core then reports
+   * the architecture rules that it could not evaluate for the reference. Paths
+   * beyond the limit are left out, and `complete` is then false.
+   */
+  withUnlocatedTargets(evidence: Evidence, { unlocated }: Resolution): Evidence {
+    if (unlocated === undefined || nothingUnlocated(unlocated)) return evidence;
+    let remainingBytes = MAX_RECORDED_PATHS_BYTES;
+    // The first path that does not fit ends the lists after it.
+    const takeBytesOf = (recordedPath: string): boolean => {
+      remainingBytes -= Buffer.byteLength(recordedPath);
+      return remainingBytes >= 0;
+    };
+    const files = unlocated.files.filter(takeBytesOf);
+    const packages = unlocated.packages.map((entry) => ({
+      package_id: this.targetNode({ kind: "workspace_package", package: entry.package }).id,
+      missing_paths: entry.missingPaths.filter(takeBytesOf),
+    }));
+    const property: UnlocatedTargetsProperty = { packages, files, complete: unlocated.complete && remainingBytes >= 0 };
+    return { ...evidence, properties: { ...evidence.properties, unlocated_targets: property } };
+  }
+
   dependency(
     source: GraphNode,
     raw: Pick<RawDependency, "kind" | "edgeKind" | "specifier" | "evidence">,
@@ -1287,7 +1331,7 @@ class GraphBuilder {
       condition,
       precision: resolution.precision,
       reason: resolution.reason,
-      evidence: [raw.evidence],
+      evidence: [this.withUnlocatedTargets(raw.evidence, resolution)],
     });
     for (const target of targets) {
       const edgeId = stableId("edge", {
@@ -1983,10 +2027,18 @@ function analysisUnitOwnedNodeIds(model: ScanModel, ownedPaths: ReadonlySet<stri
   return new Set(model.nodes.filter((node) => analysisUnitNodeIsOwned(node, ownedPaths)).map((node) => node.id));
 }
 
-function addAnalysisUnitSiteEndpoints(retainedNodeIds: Set<string>, sites: readonly DependencySite[]): void {
+function unlocatedPackageIds(evidence: readonly Evidence[]): string[] {
+  return evidence
+    .flatMap((item) => (item.properties?.unlocated_targets as UnlocatedTargetsProperty | undefined)?.packages ?? [])
+    .map((item) => item.package_id);
+}
+
+/** Site evidence also names packages that no edge of the site reaches. */
+function addAnalysisUnitSiteNodes(retainedNodeIds: Set<string>, sites: readonly DependencySite[]): void {
   for (const site of sites) {
     retainedNodeIds.add(site.source);
     for (const target of site.target_ids) retainedNodeIds.add(target);
+    for (const packageId of unlocatedPackageIds(site.evidence)) retainedNodeIds.add(packageId);
   }
 }
 
@@ -2004,7 +2056,7 @@ function analysisUnitInitialNodeIds(
   edges: readonly GraphEdge[],
 ): Set<string> {
   const retainedNodeIds = analysisUnitOwnedNodeIds(model, ownedPaths);
-  addAnalysisUnitSiteEndpoints(retainedNodeIds, sites);
+  addAnalysisUnitSiteNodes(retainedNodeIds, sites);
   addAnalysisUnitEdgeEndpoints(retainedNodeIds, edges);
   return retainedNodeIds;
 }
@@ -2914,7 +2966,12 @@ export async function scan(
     graph.structureEdge(workspace.workspaceNode, packageNode, "contains", sourceEvidence(record.manifestPath, "workspace-manifest"));
     const manifestNode = graph.fileNode(path.join(record.absolutePath, "package.json"));
     graph.ensureCoverage(manifestNode, record.manifestPath);
-    graph.structureEdge(packageNode, manifestNode, "contains", sourceEvidence(record.manifestPath, "workspace-manifest"));
+    graph.structureEdge(packageNode, manifestNode, "contains", {
+      ...sourceEvidence(record.manifestPath, "workspace-manifest"),
+      // Not on the package node: every unit that emits the node would have to
+      // agree on it, but only the unit of the manifest reads its changes.
+      ...(onlyConfiguresDirectory(record) ? { properties: { directory_manifest: true } } : {}),
+    });
     const manifestSource = record.manifestSource !== undefined
       ? record.manifestSource
       : await readUtf8(root, path.join(record.absolutePath, "package.json"));

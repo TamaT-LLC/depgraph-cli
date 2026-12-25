@@ -77,6 +77,8 @@ export interface Workspace {
 export interface PackageInstallSelection {
   workspacePackages: PackageRecord[];
   externalInstances: readonly LockInstance[];
+  /** The dependency is declared as local (`workspace:`, `file:`, `link:`, or `portal:`), so it means these packages. */
+  declaredLocal: boolean;
   precision: "exact" | "overapprox" | "heuristic";
   reason: string | null;
 }
@@ -192,6 +194,17 @@ function semverSatisfiesAlternative(version: Semver, range: string): boolean | n
   return null;
 }
 
+/** The directory or archive that a `file:`, `link:`, or `portal:` dependency names. */
+export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
+  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
+  if (reference === undefined) return undefined;
+  try {
+    return path.resolve(owner.absolutePath, decodeURIComponent(reference));
+  } catch {
+    return path.resolve(owner.absolutePath, reference);
+  }
+}
+
 function explicitLocalPackages(
   owner: PackageRecord,
   declared: string,
@@ -199,15 +212,8 @@ function explicitLocalPackages(
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
   if (declared.startsWith("workspace:")) return namedLocal;
-  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
-  if (reference === undefined) return null;
-  let decoded = reference;
-  try {
-    decoded = decodeURIComponent(reference);
-  } catch {
-    return [];
-  }
-  const target = path.resolve(owner.absolutePath, decoded);
+  const target = declaredLocalPath(owner, declared);
+  if (target === undefined) return null;
   return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
 }
 
@@ -227,6 +233,7 @@ export function selectPackageInstallCandidates(
       return {
         workspacePackages: explicit,
         externalInstances: [],
+        declaredLocal: true,
         precision: explicit.length === 1 ? "exact" : explicit.length > 1 ? "overapprox" : "heuristic",
         reason: explicit.length === 1 ? null : explicit.length > 1 ? "multiple_explicit_workspace_package_instances" : "explicit_local_package_target_not_found",
       };
@@ -244,7 +251,7 @@ export function selectPackageInstallCandidates(
   const correlated = correlatedImporterInstances(locked, name, declared, lockedImport);
   if (correlated.length === 1) {
     return {
-      workspacePackages: [], externalInstances: correlated, precision: "exact",
+      workspacePackages: [], externalInstances: correlated, declaredLocal: false, precision: "exact",
       reason: "package_instance_from_lockfile_importer",
     };
   }
@@ -269,6 +276,7 @@ export function selectPackageInstallCandidates(
   return {
     workspacePackages: localMatches,
     externalInstances,
+    declaredLocal: false,
     precision: candidateCount > 1 ? "overapprox" : uncertain || lockedMatches.length === 0 ? "heuristic" : "exact",
     reason: mixed
       ? "workspace_and_external_package_candidates"
@@ -1361,6 +1369,26 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   };
 }
 
+/**
+ * Without a name in the manifest, the record is named after its directory, which
+ * no import means. `selectPackageInstallCandidates` still matches that name.
+ */
+export function hasPackageName({ manifest }: PackageRecord): boolean {
+  return stringValue(manifest.name, "") !== "";
+}
+
+const APPLICATION_MANIFEST_FIELDS = ["private", "scripts", "workspaces"] as const;
+
+/**
+ * A manifest such as `{"type":"module"}` configures a directory of the package
+ * around it, so core counts its files for both. An application without a name has
+ * dependencies or one of the fields above.
+ */
+export function onlyConfiguresDirectory(record: PackageRecord): boolean {
+  return !hasPackageName(record) && record.dependencies.size === 0
+    && !APPLICATION_MANIFEST_FIELDS.some((field) => Object.hasOwn(record.manifest, field));
+}
+
 export function packageProperties(record: PackageRecord, manager: string): Record<string, JsonValue> {
   return {
     name: record.name,
@@ -1447,6 +1475,11 @@ function packageLookupFor(packages: readonly PackageRecord[]): PackageLookup {
   return lookup;
 }
 
+/** The package whose manifest is in the directory. */
+export function packageAt(workspace: Workspace, directory: string): PackageRecord | undefined {
+  return packageLookupFor(workspace.packages).byPath.get(directory);
+}
+
 export function owningPackage(workspace: Workspace, absoluteFile: string): PackageRecord {
   if (workspace.packages.length <= 1) return workspace.packages[0]!;
   const lookup = packageLookupFor(workspace.packages);
@@ -1454,4 +1487,14 @@ export function owningPackage(workspace: Workspace, absoluteFile: string): Packa
   if (exact !== undefined) return exact;
   const slash = absoluteFile.lastIndexOf(path.sep);
   return slash < 0 ? lookup.fallback : lookupPackageForDirectory(lookup, absoluteFile.slice(0, slash));
+}
+
+/** Like `owningPackage`, but a manifest that only configures a directory counts as part of the package around it. */
+export function packageCountingFile(workspace: Workspace, absoluteFile: string): PackageRecord {
+  const record = owningPackage(workspace, absoluteFile);
+  if (!onlyConfiguresDirectory(record)) return record;
+  const around = owningPackage(workspace, path.dirname(record.absolutePath));
+  return record.absolutePath.startsWith(`${around.absolutePath}${path.sep}`)
+    ? packageCountingFile(workspace, path.join(around.absolutePath, "package.json"))
+    : record;
 }

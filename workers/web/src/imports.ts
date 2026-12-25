@@ -4,6 +4,7 @@ import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { isFile, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { compareById } from "./ids";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -18,7 +19,11 @@ import {
 } from "./types";
 import {
   selectPackageInstallCandidates,
+  declaredLocalPath,
+  hasPackageName,
   owningPackage,
+  packageAt,
+  packageCountingFile,
   type LockInstance,
   type PackageRecord,
   type PackageInstallSelection,
@@ -43,6 +48,34 @@ export type ResolvedTarget =
   | { kind: "workspace_package"; package: PackageRecord }
   | { kind: "external_package"; name: string; version: string; locator: string };
 
+/** Suffixes that are always a file extension. Any other suffix can belong to the module name. */
+const MODULE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".astro",
+]);
+
+/** A workspace package that a reference leads to without an edge to any file of it. */
+export interface UnlocatedPackage {
+  readonly package: PackageRecord;
+  /** Repository-relative paths that the lookup tried and no file has. They can lie outside the package. */
+  readonly missingPaths: readonly string[];
+}
+
+/** Where a reference can lead in the workspace without getting an edge there. */
+export interface UnlocatedTargets {
+  /** The workspace packages that the reference or its import map names, or that a path alias leads into. */
+  readonly packages: readonly UnlocatedPackage[];
+  /** Repository-relative files that were found but get no edge, because another branch failed or they cannot be used. */
+  readonly files: readonly string[];
+  /**
+   * The search followed every branch, so the packages and paths are all there
+   * are. False unless the code that searched has established it.
+   */
+  readonly complete: boolean;
+}
+
+const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: false };
+const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
+
 export interface Resolution {
   status: ResolutionStatus;
   precision: Precision;
@@ -51,6 +84,28 @@ export interface Resolution {
   condition?: Condition;
   /** Per-target conditions, in the same order as targets. */
   targetConditions?: Condition[];
+  /**
+   * Also present when other candidates of the same reference were found. A
+   * resolution without targets that lacks it leaves the search of the `#` import
+   * or path alias that led to it incomplete. For the reference itself nothing is
+   * recorded then: relative and computed references do not name a package.
+   */
+  unlocated?: UnlocatedTargets;
+}
+
+interface FileLookup {
+  files: string[];
+  /** The files, or every path that was tried when there are none. */
+  candidates: string[];
+}
+
+interface AliasLookup {
+  files: string[];
+  /**
+   * What the alias names without a file. Empty for the pattern `*`: it matches
+   * every import, so it does not say where one leads.
+   */
+  missedBases: string[];
 }
 
 interface AliasRule {
@@ -1021,7 +1076,8 @@ function packageNameOf(specifier: string): string {
   return specifier.split("/")[0] ?? specifier;
 }
 
-function subpathOf(specifier: string, packageName: string): string {
+function subpathOf(specifier: string): string {
+  const packageName = packageNameOf(specifier);
   return specifier === packageName ? "." : `.${specifier.slice(packageName.length)}`;
 }
 
@@ -1035,6 +1091,14 @@ interface ConditionalStringTarget {
 
 interface PackageEntrySelection {
   targets: ConditionalStringTarget[];
+  /**
+   * Targets that some branches of the search selected (an environment or a
+   * custom condition), unused because another branch failed. A runtime search
+   * does not check that their files exist.
+   */
+  droppedTargets?: ConditionalStringTarget[];
+  /** The search decided every branch. A limit or an unsupported selector ends it early. */
+  searchComplete: boolean;
   exportsDefined: boolean;
   matched: boolean;
   reason: string | null;
@@ -1549,6 +1613,70 @@ function packageExportsAreEnabled(manifest: Record<string, unknown>, effectiveTy
   return effectiveTypes ? Boolean(value) : value !== null && value !== undefined;
 }
 
+/**
+ * Why a search failed, by the state that decides it. The first one present
+ * applies: beside a failed branch, `target` means that only a part succeeded.
+ */
+const SEARCH_FAILURE_REASONS: Record<"exports" | "imports", ReadonlyMap<ConditionalSearchState, string>> = {
+  exports: new Map([
+    ["exhausted", "package_condition_state_limit_exceeded"],
+    ["unsupported", "package_types_version_selector_unsupported"],
+    ["target", "package_export_target_partially_unavailable"],
+    ["blocked", "package_subpath_blocked"],
+    ["invalid", "package_export_target_invalid"],
+    ["missing", "package_export_target_not_found"],
+  ]),
+  imports: new Map([
+    ["exhausted", "package_condition_state_limit_exceeded"],
+    ["unsupported", "package_types_version_selector_unsupported"],
+    ["target", "package_import_target_partially_unavailable"],
+    ["blocked", "package_import_blocked"],
+    ["invalid", "package_import_target_invalid"],
+    ["missing", "package_import_target_not_found"],
+  ]),
+};
+
+const DECIDED_SEARCH_STATES: ReadonlySet<ConditionalSearchState> = new Set(["target", "missing", "blocked", "invalid"]);
+
+/** Searches the conditions of one manifest entry in every environment that applies. */
+async function searchPackageTargets(
+  entry: PackageMapEntry,
+  targetKind: "exports" | "imports",
+  typeOnly: boolean,
+  moduleKind: ModuleResolutionKind,
+  probe: (value: string) => boolean | Promise<boolean>,
+): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "searchComplete" | "reason">> {
+  const profiles = typeOnly
+    ? [{ environment: "neutral", guards: [] as Condition[] }]
+    : WEB_ENVIRONMENTS.map((environment) => ({
+      environment,
+      guards: [{ op: "eq", key: "environment", value: environment } as Condition],
+    }));
+  const outcomes = (await Promise.all(profiles.map(async ({ environment, guards }) => searchConditionalTarget(
+    entry.value,
+    {
+      environment,
+      typeOnly,
+      moduleKind,
+      targetKind,
+      ...(entry.capture === undefined ? {} : { patternCapture: entry.capture }),
+      probe,
+      budget: { remaining: MAX_CONDITIONAL_TARGET_NODES },
+    },
+    guards,
+  )))).flat();
+  const targets = outcomes
+    .filter((outcome): outcome is ConditionalSearchResult & { state: "target"; value: string } => (
+      outcome.state === "target" && outcome.value !== undefined
+    ))
+    .map((outcome) => ({ value: outcome.value, conditions: outcome.conditions, guards: outcome.guards }));
+  const searchComplete = outcomes.every((outcome) => DECIDED_SEARCH_STATES.has(outcome.state));
+  if (targets.length === outcomes.length && targets.length > 0) return { targets, searchComplete, reason: null };
+  const failure = [...SEARCH_FAILURE_REASONS[targetKind]]
+    .find(([state]) => outcomes.some((outcome) => outcome.state === state));
+  return { targets: [], droppedTargets: targets, searchComplete, reason: failure![1] };
+}
+
 async function packageEntrySelection(
   manifest: Record<string, unknown>,
   subpath: string,
@@ -1559,54 +1687,12 @@ async function packageEntrySelection(
   const exportsDefined = packageExportsAreEnabled(manifest, typeOnly);
   if (exportsDefined) {
     const entry = declaredPackageEntry(manifest, subpath);
-    if (entry === null) return { targets: [], exportsDefined: true, matched: false, reason: "package_subpath_not_exported" };
+    if (entry === null) return { targets: [], searchComplete: true, exportsDefined: true, matched: false, reason: "package_subpath_not_exported" };
     if (entry.invalid === true) {
-      return { targets: [], exportsDefined: true, matched: true, reason: "package_exports_configuration_invalid" };
+      return { targets: [], searchComplete: true, exportsDefined: true, matched: true, reason: "package_exports_configuration_invalid" };
     }
-    const profiles = typeOnly
-      ? [{ environment: "neutral", guards: [] as Condition[] }]
-      : WEB_ENVIRONMENTS.map((environment) => ({
-        environment,
-        guards: [{ op: "eq", key: "environment", value: environment } as Condition],
-      }));
-    const outcomes = (await Promise.all(profiles.map(async ({ environment, guards }) => searchConditionalTarget(
-      entry.value,
-      {
-        environment,
-        typeOnly,
-        moduleKind,
-        targetKind: "exports",
-        ...(entry.capture === undefined ? {} : { patternCapture: entry.capture }),
-        probe,
-        budget: { remaining: MAX_CONDITIONAL_TARGET_NODES },
-      },
-      guards,
-    )))).flat();
-    const targets = outcomes
-      .filter((outcome): outcome is ConditionalSearchResult & { state: "target"; value: string } => (
-        outcome.state === "target" && outcome.value !== undefined
-      ))
-      .map((outcome) => ({ value: outcome.value, conditions: outcome.conditions, guards: outcome.guards }));
-    const states = new Set(outcomes.map((outcome) => outcome.state));
-    if (states.has("exhausted")) {
-      return { targets: [], exportsDefined: true, matched: true, reason: "package_condition_state_limit_exceeded" };
-    }
-    if (states.has("unsupported")) {
-      return { targets: [], exportsDefined: true, matched: true, reason: "package_types_version_selector_unsupported" };
-    }
-    const incomplete = outcomes.some((outcome) => outcome.state !== "target");
-    return {
-      targets: incomplete ? [] : targets,
-      exportsDefined: true,
-      matched: true,
-      reason: incomplete && targets.length > 0
-        ? "package_export_target_partially_unavailable"
-        : targets.length > 0
-        ? null
-        : states.has("blocked") ? "package_subpath_blocked"
-          : states.has("invalid") ? "package_export_target_invalid"
-            : "package_export_target_not_found",
-    };
+    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, probe);
+    return { ...search, exportsDefined: true, matched: true };
   }
 
   const legacy: Array<{ value: string; condition: string }> = [];
@@ -1627,13 +1713,14 @@ async function packageEntrySelection(
           conditions: [target.condition],
           guards: [],
         }],
+        searchComplete: true,
         exportsDefined: false,
         matched: true,
         reason: null,
       };
     }
   }
-  return { targets: [], exportsDefined: false, matched: true, reason: "package_legacy_target_not_found" };
+  return { targets: [], searchComplete: true, exportsDefined: false, matched: true, reason: "package_legacy_target_not_found" };
 }
 
 async function packageImportSelection(
@@ -1644,63 +1731,21 @@ async function packageImportSelection(
   probe: (value: string) => boolean | Promise<boolean>,
 ): Promise<PackageEntrySelection> {
   if (specifier === "#") {
-    return { targets: [], exportsDefined: false, matched: false, reason: "package_import_specifier_invalid" };
+    return { targets: [], searchComplete: true, exportsDefined: false, matched: false, reason: "package_import_specifier_invalid" };
   }
   const imports = manifest.imports;
   if (imports === null || typeof imports !== "object" || Array.isArray(imports)) {
-    return { targets: [], exportsDefined: false, matched: false, reason: "package_import_not_defined" };
+    return { targets: [], searchComplete: true, exportsDefined: false, matched: false, reason: "package_import_not_defined" };
   }
   const entry = selectPackageMapEntry(imports as Record<string, unknown>, specifier, "#");
   if (entry === null) {
-    return { targets: [], exportsDefined: false, matched: false, reason: "package_import_not_defined" };
+    return { targets: [], searchComplete: true, exportsDefined: false, matched: false, reason: "package_import_not_defined" };
   }
   if (entry.invalid === true) {
-    return { targets: [], exportsDefined: false, matched: true, reason: "package_import_specifier_invalid" };
+    return { targets: [], searchComplete: true, exportsDefined: false, matched: true, reason: "package_import_specifier_invalid" };
   }
-  const profiles = typeOnly
-    ? [{ environment: "neutral", guards: [] as Condition[] }]
-    : WEB_ENVIRONMENTS.map((environment) => ({
-      environment,
-      guards: [{ op: "eq", key: "environment", value: environment } as Condition],
-    }));
-  const outcomes = (await Promise.all(profiles.map(async ({ environment, guards }) => searchConditionalTarget(
-    entry.value,
-    {
-      environment,
-      typeOnly,
-      moduleKind,
-      targetKind: "imports",
-      ...(entry.capture === undefined ? {} : { patternCapture: entry.capture }),
-      probe,
-      budget: { remaining: MAX_CONDITIONAL_TARGET_NODES },
-    },
-    guards,
-  )))).flat();
-  const targets = outcomes
-    .filter((outcome): outcome is ConditionalSearchResult & { state: "target"; value: string } => (
-      outcome.state === "target" && outcome.value !== undefined
-    ))
-    .map((outcome) => ({ value: outcome.value, conditions: outcome.conditions, guards: outcome.guards }));
-  const states = new Set(outcomes.map((outcome) => outcome.state));
-  if (states.has("exhausted")) {
-    return { targets: [], exportsDefined: false, matched: true, reason: "package_condition_state_limit_exceeded" };
-  }
-  if (states.has("unsupported")) {
-    return { targets: [], exportsDefined: false, matched: true, reason: "package_types_version_selector_unsupported" };
-  }
-  const incomplete = outcomes.some((outcome) => outcome.state !== "target");
-  return {
-    targets: incomplete ? [] : targets,
-    exportsDefined: false,
-    matched: true,
-    reason: incomplete && targets.length > 0
-      ? "package_import_target_partially_unavailable"
-      : targets.length > 0
-      ? null
-      : states.has("blocked") ? "package_import_blocked"
-        : states.has("invalid") ? "package_import_target_invalid"
-          : "package_import_target_not_found",
-  };
+  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, probe);
+  return { ...search, exportsDefined: false, matched: true };
 }
 
 function combineConditions(...conditions: Array<Condition | undefined>): Condition {
@@ -1938,16 +1983,16 @@ async function probePackageAtNodeModules(
   return { lexicalBoundary: true, record: await loadExternalPackageManifestAt(root, resolvedDir) };
 }
 
-function memoizeRootTarget(
-  targetCache: Map<string, Promise<string | null>>,
+function memoizeTarget<T>(
+  targetCache: Map<string, T>,
   target: string,
-  compute: () => Promise<string | null>,
-): Promise<string | null> {
+  compute: () => T,
+): T {
   const existing = targetCache.get(target);
   if (existing !== undefined) return existing;
-  const pending = compute();
-  targetCache.set(target, pending);
-  return pending;
+  const computed = compute();
+  targetCache.set(target, computed);
+  return computed;
 }
 
 function missingExternalTargetReason(exportsDefined: boolean): string {
@@ -2241,8 +2286,8 @@ export class ModuleResolver {
             safe = false;
             break;
           }
-          const aliasTargets = this.#resolveAlias(specifier, owner, false);
-          if (aliasTargets === null || aliasTargets.length !== 1) {
+          const aliasTargets = this.#resolveAlias(specifier, owner, false)?.files;
+          if (aliasTargets === undefined || aliasTargets.length !== 1) {
             safe = false;
             break;
           }
@@ -2419,8 +2464,7 @@ export class ModuleResolver {
     const direct = fileBaseCandidates(absolute, false, stripSpecifierSuffix, typeScriptLoadableOnly)
       .find((item) => isWithinRoot(this.#root, item) && this.#fileSet.has(item));
     if (direct !== undefined) return [direct];
-    if ([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".astro"]
-      .includes(path.extname(absolute).toLowerCase())) return [];
+    if (MODULE_FILE_EXTENSIONS.has(path.extname(absolute).toLowerCase())) return [];
     for (const entry of this.#directoryPackageEntries.get(absolute) ?? []) {
       const resolved = this.#resolveFileBase(
         entry,
@@ -2437,7 +2481,7 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): string[] | null {
+  #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
     for (const rule of this.#aliasRules.get(owner.id) ?? []) {
       const star = rule.pattern.indexOf("*");
@@ -2462,17 +2506,17 @@ export class ModuleResolver {
       if (selected === undefined || (!selected.exact && match.prefixLength > selected.prefixLength)) selected = match;
     }
     if (selected === undefined) return null;
-    for (const replacement of selected.rule.replacements) {
-      const resolved = this.#resolveFileBase(path.resolve(
-        selected.rule.basePath,
-        replacement.replaceAll("*", () => selected.capture),
-      ), new Set(), 0, stripSpecifierSuffix, !stripSpecifierSuffix);
+    const bases = selected.rule.replacements.map((replacement) => (
+      path.resolve(selected.rule.basePath, replacement.replaceAll("*", () => selected.capture))
+    ));
+    for (const base of bases) {
+      const resolved = this.#resolveFileBase(base, new Set(), 0, stripSpecifierSuffix, !stripSpecifierSuffix);
       if (resolved.length === 0) continue;
       // `compilerOptions.paths` replacements are ordered fallbacks. Once a
       // replacement resolves, later entries are not alternative targets.
-      return [...new Set(resolved)].sort(compareUtf8);
+      return { files: [...new Set(resolved)].sort(compareUtf8), missedBases: [] };
     }
-    return [];
+    return { files: [], missedBases: selected.rule.pattern === "*" ? [] : bases };
   }
 
   async #workspacePackageTargets(
@@ -2486,36 +2530,33 @@ export class ModuleResolver {
     targetConditions?: Condition[];
     conditionNames: string[];
     reason: string | null;
+    candidates: readonly string[];
+    searchComplete: boolean;
   }> {
-    const subpath = subpathOf(specifier, record.name);
+    const subpath = subpathOf(specifier);
+    const lookups = new Map<string, FileLookup>();
+    const findFiles = (target: string): string[] => (
+      memoizeTarget(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
+    );
     const selection = await packageEntrySelection(
       record.manifest,
       subpath,
       typeOnly,
       moduleKind,
-      (target) => this.#resolveFileBase(
-        path.resolve(record.absolutePath, target),
-        new Set(),
-        0,
-        !typeOnly,
-        typeOnly,
-      ).length > 0,
+      (target) => findFiles(target).length > 0,
     );
+    // A dropped target gets no edge; this only adds what is known about it.
+    for (const target of selection.droppedTargets ?? []) findFiles(target.value);
     const conditionsByFile = new Map<string, ConditionalStringTarget[]>();
     for (const target of selection.targets) {
-      for (const file of this.#resolveFileBase(
-        path.resolve(record.absolutePath, target.value),
-        new Set(),
-        0,
-        !typeOnly,
-        typeOnly,
-      )) {
+      for (const file of findFiles(target.value)) {
         if (!isWithinRoot(record.absolutePath, file)) continue;
         const conditions = conditionsByFile.get(file) ?? [];
         conditions.push(target);
         conditionsByFile.set(file, conditions);
       }
     }
+    const candidates = [...lookups.values()].flatMap((lookup) => lookup.candidates);
     const files = [...conditionsByFile.keys()].sort(compareUtf8);
     const resolvedDeclarations = [...conditionsByFile.values()].flat();
     if (resolvedDeclarations.length < selection.targets.length) {
@@ -2525,6 +2566,8 @@ export class ModuleResolver {
         reason: resolvedDeclarations.length > 0
           ? "package_export_target_partially_unavailable"
           : selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found",
+        candidates,
+        searchComplete: selection.searchComplete,
       };
     }
     const conditionNames = [...new Set(resolvedDeclarations.flatMap((target) => target.conditions))].sort(compareUtf8);
@@ -2537,7 +2580,103 @@ export class ModuleResolver {
       reason: selection.reason ?? (files.length === 0
         ? selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found"
         : resolvedDeclarations.length < selection.targets.length ? "package_export_target_partially_unavailable" : null),
+      candidates,
+      searchComplete: selection.searchComplete,
     };
+  }
+
+  /**
+   * A local dependency can declare a package of the repository that the scan does
+   * not know, for example `link:../lib/dist` before a build. `workspace:` always
+   * does; a path can lead out of the repository or to an archive.
+   */
+  #declaresRepositoryPackage(owner: PackageRecord, declared: string): boolean {
+    if (declared.startsWith("workspace:")) return true;
+    const target = declaredLocalPath(owner, declared);
+    return target !== undefined && (isWithinRoot(this.#root, target) && !/\.(?:tgz|tar|tar\.gz)$/iu.test(target));
+  }
+
+  /** Where the targets of a resolution lead when all of them are dropped. */
+  #unlocatedTargetsOfDropped({ targets, unlocated }: Resolution): UnlocatedTargets[] {
+    if (targets.length === 0) return [unlocated ?? UNKNOWN_TARGETS];
+    const files = targets.flatMap((target) => target.kind === "file" ? [repositoryPath(this.#root, target.absolutePath)] : []);
+    return [{ ...NO_UNLOCATED_TARGETS, files }, ...(unlocated === undefined ? [] : [unlocated])];
+  }
+
+  /** The base and, transitively, what the manifests of directories name, as `#resolveFileBase` follows them. */
+  #lookupBases(base: string): string[] {
+    const bases = new Set([base]);
+    // The loop also visits the entries that it adds.
+    for (const current of bases) {
+      for (const entry of this.#directoryManifestTargets(current)) bases.add(entry);
+    }
+    return [...bases];
+  }
+
+  /** The files or directories that the manifest of a directory names. A base with a module suffix is never looked up as a directory. */
+  #directoryManifestTargets(base: string): readonly string[] {
+    if (MODULE_FILE_EXTENSIONS.has(path.extname(base).toLowerCase())) return [];
+    return this.#directoryPackageEntries.get(base) ?? [];
+  }
+
+  /** The paths that `#resolveFileBase` tries. */
+  #lookupCandidates(base: string, typeOnly: boolean): string[] {
+    return this.#lookupBases(base).flatMap((item) => this.#candidatesAt(item, typeOnly));
+  }
+
+  #isNamedPackage(directory: string): boolean {
+    const record = packageAt(this.#workspace, directory);
+    return record !== undefined && hasPackageName(record);
+  }
+
+  #candidatesAt(base: string, typeOnly: boolean): string[] {
+    const candidates = fileBaseCandidates(base, true, !typeOnly, typeOnly);
+    // An entry that names the directory of a package does not mean the files beside it.
+    if (this.#isNamedPackage(base)) return candidates.filter((file) => file !== base && isWithinRoot(base, file));
+    // A type-only lookup skips a target that TypeScript cannot load, such as .astro or .css.
+    return typeOnly && path.extname(base) !== "" ? [base, ...candidates] : candidates;
+  }
+
+  #packageFiles(record: PackageRecord, target: string, typeOnly: boolean): FileLookup {
+    const base = path.resolve(record.absolutePath, target);
+    const files = this.#resolveFileBase(base, new Set(), 0, !typeOnly, typeOnly);
+    if (files.length > 0) return { files, candidates: files };
+    return { files, candidates: this.#lookupCandidates(base, typeOnly) };
+  }
+
+  /** Where a reference leads when its lookups in the package get no edge. */
+  #unlocatedTargetsOfLookup(record: PackageRecord, candidates: readonly string[], complete: boolean): UnlocatedTargets {
+    // No rule selects a file outside the repository.
+    const inRepository = candidates.filter((file) => isWithinRoot(this.#root, file));
+    const missing = inRepository.filter((file) => !this.#fileSet.has(file));
+    const found = inRepository.filter((file) => this.#fileSet.has(file));
+    // Once a file is found and none is missing, the reference leads only to that file.
+    const mayBeElsewhere = missing.length > 0 || found.length === 0;
+    return {
+      packages: mayBeElsewhere ? [{ package: record, missingPaths: missing.map((file) => repositoryPath(this.#root, file)) }] : [],
+      files: found.map((file) => repositoryPath(this.#root, file)),
+      complete,
+    };
+  }
+
+  /**
+   * Where a reference leads through a path alias without a file. A path in the
+   * package of the importer is like a missing relative import, which names no
+   * package, and a path in `node_modules` belongs to a published one.
+   */
+  #unlocatedTargetsOfAlias(owner: PackageRecord, missedBases: readonly string[], typeOnly: boolean): UnlocatedTargets {
+    const candidates = missedBases
+      .filter((base) => isWithinRoot(this.#root, base) && !base.split(path.sep).includes("node_modules"))
+      .flatMap((base) => this.#lookupCandidates(base, typeOnly));
+    const byPackage = Map.groupBy(candidates, (file) => packageCountingFile(this.#workspace, file));
+    byPackage.delete(packageCountingFile(this.#workspace, path.join(owner.absolutePath, "package.json")));
+    return mergeUnlocatedTargets([...byPackage].map(([record, files]) => this.#unlocatedTargetsOfLookup(record, files, true)));
+  }
+
+  async #isInstalled(owner: PackageRecord, specifier: string, lookupDirectory: string): Promise<boolean> {
+    const packageName = packageNameOf(specifier);
+    const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
+    return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
   }
 
   async #resolveWorkspacePackages(
@@ -2545,11 +2684,19 @@ export class ModuleResolver {
     workspaceMatches: PackageRecord[],
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    declaredLocal = false,
   ): Promise<Resolution> {
     const resolved = await Promise.all(workspaceMatches.map((record) => (
       this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind)
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
+    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => {
+      const record = workspaceMatches[index]!;
+      // A package without a name otherwise matches by its directory name, which no specifier means.
+      const importable = declaredLocal || hasPackageName(record);
+      if (entry.targets.length > 0 || !importable) return [];
+      return [this.#unlocatedTargetsOfLookup(record, entry.candidates, entry.searchComplete)];
+    }));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
       return {
@@ -2557,6 +2704,7 @@ export class ModuleResolver {
         precision: "heuristic",
         targets: [],
         reason: reasons.join(",") || "workspace_package_target_not_found",
+        unlocated,
       };
     }
     const targetConditions = resolved.flatMap((entry) => entry.targetConditions ?? entry.targets.map(() => entry.condition ?? WEB_CONDITION));
@@ -2573,6 +2721,7 @@ export class ModuleResolver {
         : conditionNames.length > 0
           ? `package_exports_conditions=${conditionNames.join(",")}`
           : targets.length === 1 ? null : "multiple_workspace_package_targets",
+      unlocated,
       ...(conditions.length > 0 ? { condition: canonicalizeCondition({ op: "any", conditions }) } : {}),
     };
   }
@@ -2722,7 +2871,7 @@ export class ModuleResolver {
       return null;
     };
     const resolveRootTarget = (target: string): Promise<string | null> => (
-      memoizeRootTarget(targetCache, target, () => resolveTarget(target))
+      memoizeTarget(targetCache, target, () => resolveTarget(target))
     );
     const selection = await packageEntrySelection(
       record.manifest,
@@ -2749,7 +2898,7 @@ export class ModuleResolver {
   }
 
   async #sharedDeclarationEntry(specifier: string, record: ExternalPackageManifest): Promise<string | null> {
-    const subpath = subpathOf(specifier, packageNameOf(specifier));
+    const subpath = subpathOf(specifier);
     const imported = await this.#externalPackageFiles(record, subpath, true, "import");
     const required = await this.#externalPackageFiles(record, subpath, true, "require");
     if (!singlePackageFileSelection(imported) || !singlePackageFileSelection(required)) return null;
@@ -2847,7 +2996,7 @@ export class ModuleResolver {
       return { status: "unresolved", precision: "heuristic", targets: [], reason: "external_package_lookup_outside_repository" };
     }
     const installed = await this.#loadExternalPackages(packageName, lookup);
-    const subpath = subpathOf(specifier, packageName);
+    const subpath = subpathOf(specifier);
     const scoped = this.#workspace.scopes.find((scope) => scope.root === owner.workspaceRoot);
     const candidateInstances = selectedInstances
       ?? (scoped === undefined
@@ -2961,27 +3110,38 @@ export class ModuleResolver {
       ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
       || "package_import_target_not_found"
     );
-    const probe = async (target: string): Promise<boolean> => {
-      if (target.startsWith("./")) {
-        return this.#resolveFileBase(
-          path.resolve(owner.absolutePath, target),
-          new Set(),
-          0,
-          !effectiveTypes,
-          effectiveTypes,
-        ).length > 0;
-      }
-      const nested = await this.#resolve(
-        { ...dependency, specifier: target },
-        sourceFile,
-        owner,
-        seen,
-        depth + 1,
-        false,
-        owner.absolutePath,
-      );
-      return nested.targets.length > 0;
+    const resolveOwnFile = (target: string): Resolution => {
+      const { files, candidates } = this.#packageFiles(owner, target, effectiveTypes);
+      return files.length === 0
+        ? {
+          status: "unresolved",
+          precision: "heuristic",
+          targets: [],
+          reason: "package_import_target_not_found",
+          unlocated: this.#unlocatedTargetsOfLookup(owner, candidates, true),
+        }
+        : {
+          status: "resolved",
+          precision: "exact",
+          targets: files.map((absolutePath) => ({ kind: "file" as const, absolutePath })),
+          reason: null,
+        };
     };
+    const targetCache = new Map<string, Promise<Resolution>>();
+    const resolveTarget = (target: string): Promise<Resolution> => memoizeTarget(targetCache, target, async () => (
+      target.startsWith("./")
+        ? resolveOwnFile(target)
+        : await this.#resolve(
+          { ...dependency, specifier: target },
+          sourceFile,
+          owner,
+          seen,
+          depth + 1,
+          false,
+          owner.absolutePath,
+        )
+    ));
+    const probe = async (target: string): Promise<boolean> => (await resolveTarget(target)).targets.length > 0;
     const selection = await packageImportSelection(
       owner.manifest,
       dependency.specifier,
@@ -2990,39 +3150,12 @@ export class ModuleResolver {
       probe,
     );
     const byTarget = new Map<string, { target: ResolvedTarget; conditions: Condition[]; precision: Precision }>();
-    const nestedReasons: string[] = [];
+    const nestedResolutions: Resolution[] = [];
     let nestedFailed = false;
     for (const declaration of selection.targets) {
       const declarationCondition = conditionForTargets([declaration]) ?? WEB_CONDITION;
-      let nested: Resolution;
-      if (declaration.value.startsWith("./")) {
-        const files = this.#resolveFileBase(
-          path.resolve(owner.absolutePath, declaration.value),
-          new Set(),
-          0,
-          !effectiveTypes,
-          effectiveTypes,
-        );
-        nested = files.length === 0
-          ? { status: "unresolved", precision: "heuristic", targets: [], reason: "package_import_target_not_found" }
-          : {
-            status: "resolved",
-            precision: "exact",
-            targets: files.map((absolutePath) => ({ kind: "file" as const, absolutePath })),
-            reason: null,
-          };
-      } else {
-        nested = await this.#resolve(
-          { ...dependency, specifier: declaration.value },
-          sourceFile,
-          owner,
-          seen,
-          depth + 1,
-          false,
-          owner.absolutePath,
-        );
-      }
-      if (nested.reason !== null) nestedReasons.push(nested.reason);
+      const nested = await resolveTarget(declaration.value);
+      nestedResolutions.push(nested);
       if (nested.targets.length === 0) nestedFailed = true;
       let compatibleTargets = 0;
       for (let index = 0; index < nested.targets.length; index += 1) {
@@ -3046,7 +3179,13 @@ export class ModuleResolver {
     const entries = [...byTarget.values()].sort((left, right) => (
       compareUtf8(resolvedTargetKey(left.target), resolvedTargetKey(right.target))
     ));
+    const nestedReasons = nestedResolutions.flatMap(({ reason }) => reason ?? []);
     if (entries.length === 0 || nestedFailed) {
+      const dropped = (selection.droppedTargets ?? []).map(({ value }) => value);
+      // Following these too would double the work at each level of a chain.
+      const skipsImport = dropped.some((value) => value.startsWith("#") && !targetCache.has(value));
+      await Promise.all(dropped.filter((value) => !value.startsWith("#")).map(resolveTarget));
+      const tried = await Promise.all(targetCache.values());
       return {
         status: "unresolved",
         precision: "heuristic",
@@ -3056,6 +3195,10 @@ export class ModuleResolver {
           ...nestedReasons,
           nestedFailed && entries.length > 0 ? "package_import_target_partially_unavailable" : null,
         ),
+        unlocated: mergeUnlocatedTargets([
+          { ...NO_UNLOCATED_TARGETS, complete: selection.searchComplete && !skipsImport },
+          ...tried.flatMap((resolution) => this.#unlocatedTargetsOfDropped(resolution)),
+        ]),
       };
     }
     const targetConditions = entries.map((entry) => canonicalizeCondition({ op: "any", conditions: entry.conditions }));
@@ -3074,6 +3217,7 @@ export class ModuleResolver {
       targetConditions,
       condition,
       reason: reasons.length > 0 ? reasons.join(",") : entries.length === 1 ? null : "multiple_package_import_targets",
+      unlocated: mergeUnlocatedTargets(nestedResolutions.flatMap((resolution) => resolution.unlocated ?? [])),
     };
   }
 
@@ -3096,7 +3240,7 @@ export class ModuleResolver {
     owner: PackageRecord,
     seen: ReadonlySet<string>,
     depth: number,
-    skipAliases: boolean,
+    aliasMissed: boolean,
     bareLookupDirectory: string,
   ): Promise<Resolution> {
     if (!dependency.literal) {
@@ -3108,7 +3252,14 @@ export class ModuleResolver {
     const normalizedLookupDirectory = normalizeRelative(path.relative(this.#root, path.resolve(bareLookupDirectory)));
     const cycleKey = `${owner.id}\0${specifier}\0${useTypesCondition ? "types" : "runtime"}\0${moduleKind}\0${normalizedLookupDirectory}`;
     if (depth > 24 || seen.has(cycleKey)) {
-      return { status: "unresolved", precision: "heuristic", targets: [], reason: "package_import_cycle_or_depth_limit" };
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: "package_import_cycle_or_depth_limit",
+        // A cycle leads nowhere that the search has not already been.
+        unlocated: seen.has(cycleKey) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+      };
     }
     const nextSeen = new Set(seen);
     nextSeen.add(cycleKey);
@@ -3144,25 +3295,32 @@ export class ModuleResolver {
           precision: "heuristic",
           targets: [],
           reason: "unknown_node_builtin",
+          unlocated: NO_UNLOCATED_TARGETS,
         };
       }
       return builtinResolution(specifier.startsWith("node:") ? specifier : `node:${specifier}`);
     }
-    const aliases = skipAliases ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
-    const aliasMissed = aliases !== null && aliases.length === 0;
+    const aliases = aliasMissed ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
+    // TypeScript falls back to ordinary resolution when a pattern finds no file.
+    if (aliases?.files.length === 0) {
+      const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
+      const isLocated = leadsToFileOrBuiltin(fallback)
+        || (fallback.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
+      if (isLocated) return fallback;
+      const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
+      return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]) };
+    }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
-    // A pattern that finds no file falls back to the runtime, as TypeScript
-    // falls back to ordinary resolution.
-    if (isRuntimeProvidedModule(specifier) && (aliases === null || aliasMissed
-      || (!useTypesCondition && aliases.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
+    if (isRuntimeProvidedModule(specifier) && (aliases === null
+      || (!useTypesCondition && aliases.files.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
       return builtinResolution(specifier);
     }
-    if (aliases !== null && aliases.length > 0) {
+    if (aliases !== null) {
       return {
         status: "resolved",
         precision: "exact",
-        targets: aliases.map((absolutePath) => ({ kind: "file", absolutePath })),
+        targets: aliases.files.map((absolutePath) => ({ kind: "file", absolutePath })),
         reason: null,
       };
     }
@@ -3192,11 +3350,12 @@ export class ModuleResolver {
       return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
+    const declared = owner.dependencies.get(packageName)?.range ?? null;
     const selection = selectPackageInstallCandidates(
       this.#workspace,
       owner,
       packageName,
-      owner.dependencies.get(packageName)?.range ?? null,
+      declared,
       owner.name === packageName
         ? new Set((scopedPackages === undefined
           ? this.#workspace.packageByName.get(packageName) ?? []
@@ -3204,11 +3363,23 @@ export class ModuleResolver {
         : new Set(),
     );
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {
-      return { status: "unresolved", precision: "heuristic", targets: [], reason: unresolvedReason(selection.reason) };
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: unresolvedReason(selection.reason),
+        unlocated: this.#declaresRepositoryPackage(owner, declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
+      };
     }
     const resolutions: Resolution[] = [];
     if (selection.workspacePackages.length > 0) {
-      resolutions.push(await this.#resolveWorkspacePackages(specifier, selection.workspacePackages, useTypesCondition, moduleKind));
+      resolutions.push(await this.#resolveWorkspacePackages(
+        specifier,
+        selection.workspacePackages,
+        useTypesCondition,
+        moduleKind,
+        selection.declaredLocal,
+      ));
     }
     if (selection.externalInstances.length > 0) {
       resolutions.push(await this.#resolveExternalPackage(
@@ -3221,10 +3392,16 @@ export class ModuleResolver {
         moduleKind,
       ));
     }
+    // A published package leads nowhere in the workspace.
+    const unlocated = mergeUnlocatedTargets(resolutions.flatMap((resolution) => resolution.unlocated ?? []));
     if (resolutions.length === 1) {
       const resolution = resolutions[0]!;
       if (resolution.targets.length === 0) {
-        return { ...resolution, reason: unresolvedReason(resolution.reason, selection.reason) };
+        return {
+          ...resolution,
+          unlocated,
+          reason: unresolvedReason(resolution.reason, selection.reason),
+        };
       }
       const inspectedExternalExact = selection.workspacePackages.length === 0
         && resolution.precision === "exact"
@@ -3236,6 +3413,7 @@ export class ModuleResolver {
         : selection.precision === "heuristic" || resolution.precision === "heuristic" ? "heuristic" : "exact";
       return {
         ...resolution,
+        unlocated,
         precision,
         reason: selection.reason === "package_instance_from_lockfile_importer"
           ? [selection.reason, resolution.reason].filter(Boolean).join(",")
@@ -3249,7 +3427,7 @@ export class ModuleResolver {
       ...resolutions.map((resolution) => resolution.reason),
     ].filter((reason): reason is string => reason !== null))].sort(compareUtf8);
     if (targets.length === 0) {
-      return { status: "unresolved", precision: "heuristic", targets: [], reason: unresolvedReason(...reasons) };
+      return { status: "unresolved", precision: "heuristic", targets: [], reason: unresolvedReason(...reasons), unlocated };
     }
     const targetConditions = resolutions.flatMap((resolution) => (
       resolution.targetConditions ?? resolution.targets.map(() => resolution.condition ?? WEB_CONDITION)
@@ -3266,9 +3444,28 @@ export class ModuleResolver {
       targets,
       targetConditions,
       reason: reasons.join(",") || "workspace_and_external_package_candidates",
+      unlocated,
       ...(conditions.length > 0 ? { condition: canonicalizeCondition({ op: "any", conditions }) } : {}),
     };
   }
+}
+
+function leadsToFileOrBuiltin({ targets }: Resolution): boolean {
+  return targets.some((target) => target.kind === "file" || (target.kind === "external_package" && target.version === "builtin"));
+}
+
+/** One entry per package, in a canonical order. */
+function mergeUnlocatedTargets(searches: readonly UnlocatedTargets[]): UnlocatedTargets {
+  return {
+    packages: [...Map.groupBy(searches.flatMap((search) => search.packages), (entry) => entry.package)]
+      .sort(([left], [right]) => compareById(left, right))
+      .map(([record, group]) => ({
+        package: record,
+        missingPaths: [...new Set(group.flatMap((entry) => entry.missingPaths))].sort(compareUtf8),
+      })),
+    files: [...new Set(searches.flatMap((search) => search.files))].sort(compareUtf8),
+    complete: searches.every((search) => search.complete),
+  };
 }
 
 /** A module the host runtime or Node.js supplies; the scanner keys it by locator. */
@@ -3296,6 +3493,6 @@ export function isRuntimeProvidedModule(specifier: string): boolean {
   return specifier === "cloudflare:workers";
 }
 
-export function relativeImportPath(root: string, file: string): string {
+function repositoryPath(root: string, file: string): string {
   return normalizeRelative(path.relative(root, file));
 }

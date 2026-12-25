@@ -15,8 +15,8 @@ use crate::{
     query::{
         BoundedTraversalResult, CycleLevel, CycleResult, GraphQueryFilter, PathStep,
         QueryPageDiagnostic, TraversalPageItem, TraversalResult, UnresolvedResult, WhyResult,
-        is_cancelled as is_query_cancelled, is_integrity as is_query_integrity,
-        is_resource_exhausted as is_query_resource_exhausted,
+        evidence_without_unlocated_targets, is_cancelled as is_query_cancelled,
+        is_integrity as is_query_integrity, is_resource_exhausted as is_query_resource_exhausted,
         materialize_path_steps_bounded_cancellable, preprocessing_work_limit,
         resolve_selector_bounded_cancellable, tag_selector_argument, traversal_page_items,
         traverse_bounded_filtered_cancellable,
@@ -1895,7 +1895,12 @@ fn unresolved_bounded_with_budget(
         let correlation = correlations.get(site.id.as_str()).copied();
         let site_evidence = evidence
             .remove(site.id.as_str())
-            .map(|records| records.into_iter().cloned().collect())
+            .map(|records| {
+                records
+                    .into_iter()
+                    .map(evidence_without_unlocated_targets)
+                    .collect()
+            })
             .unwrap_or_default();
         let mut site_phases = phases.remove(site.id.as_str()).unwrap_or_default();
         site_phases.sort_unstable();
@@ -2729,6 +2734,36 @@ mod tests {
             })
             .collect();
         snapshot
+    }
+
+    #[test]
+    fn unresolved_items_leave_out_the_paths_for_the_policy() {
+        let _guard = SERVICE_GRAPH_COUNTER_TEST_LOCK
+            .lock()
+            .expect("unresolved ordering test lock");
+        let mut snapshot = unresolved_snapshot(1);
+        snapshot.evidence = vec![
+            serde_json::from_value(json!({
+                "owner_type": "site",
+                "owner_id": "site:0000",
+                "ordinal": 0,
+                "kind": "source",
+                "extractor": "fixture",
+                "extractor_version": "1.0",
+                "path": "src/main.ts",
+                "start_line": 1,
+                "start_column": 1,
+                "end_line": 1,
+                "end_column": 2,
+                "detail": null,
+                "properties": {"kept": true, "unlocated_targets": {"packages": []}}
+            }))
+            .expect("valid evidence"),
+        ];
+        let request = UnresolvedRequest::try_new(Vec::new(), 1).expect("one site is admitted");
+        let items = unresolved_bounded_with_budget(&snapshot, &request, 100, &mut || false)
+            .expect("the site is unresolved");
+        assert_eq!(items[0].evidence[0].properties, json!({"kept": true}));
     }
 
     fn path_correlation_snapshot(reason_count: usize, phase_count: usize) -> GraphSnapshot {
