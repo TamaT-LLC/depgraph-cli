@@ -1539,8 +1539,8 @@ test("a malformed module clause still leads to its module", () => {
     const { dependencies } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
     assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./module"], clause);
   }
-  // Where the clause cannot go on, the file is not reported as fully analyzed.
-  for (const clause of ["import foo()", "import a = b", "import foo { a }", "export * = a", "export type * ;"]) {
+  // Where the clause cannot go on, the file is not reported as fully analyzed. The compiler reports an `export`.
+  for (const clause of ["import foo()", "import a = b", "import foo { a }"]) {
     const { dependencies, parseErrors } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
     assert.deepEqual(dependencies, [], clause);
     assert.match(parseErrors[0]?.message ?? "", /expected/u, clause);
@@ -1551,12 +1551,15 @@ test("a template literal names no module", () => {
   for (const clause of ["import foo", "import { a }", "export *", "export type * as a", "export { a }", "export type { a as b }"]) {
     const { dependencies, parseErrors } = extractDependencies("/repo/template.ts", "template.ts", `${clause} from \`./module\`\n`);
     assert.deepEqual(dependencies, [], clause);
-    assert.match(parseErrors[0]?.message ?? "", /module string literal expected/u, clause);
+    assert.deepEqual(parseErrors.map(({ message }) => /module string literal expected/u.test(message)), clause.startsWith("import") ? [true] : [], clause);
   }
   const tagged = extractDependencies("/repo/tagged.ts", "tagged.ts", "export default from`./module`\n");
   assert.deepEqual([tagged.dependencies, tagged.parseErrors], [[], []]);
-  const member = extractDependencies("/repo/member.ts", "member.ts", "export const total = rates.export * quantity;\nexport { total };\n");
-  assert.deepEqual([member.dependencies, member.parseErrors], [[], []]);
+  // `export` is also the name of a member, a field or an attribute.
+  for (const source of ["const total = rates.export * quantity;", "class Rates { export\n* names() {} }", 'const link = <Link export {...props} from="a" />;']) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/member.tsx", "member.tsx", `${source}\nexport {};\n`);
+    assert.deepEqual([dependencies, parseErrors], [[], []], source);
+  }
 });
 
 test("the body of an exported declaration is not a list of names", () => {

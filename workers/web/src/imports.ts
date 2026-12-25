@@ -732,22 +732,6 @@ function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
   return isModuleFrom(tokens, clauseEnd) ? clauseEnd : -1;
 }
 
-/** Whether the `export` at the index needs a module: `export *`, or a list of names with `from` after it. */
-function exportsFromModule(tokens: readonly Token[], declarationIndex: number, clauseEnd: number): boolean {
-  const isTypeOnly = tokens[declarationIndex + 1]?.kind === SyntaxKind.TypeKeyword;
-  return listsNamesOrAll(tokens.slice(declarationIndex + (isTypeOnly ? 2 : 1), clauseEnd + 1));
-}
-
-function listsNamesOrAll(exported: readonly Token[]): boolean {
-  return exported[0]?.kind === SyntaxKind.AsteriskToken || listsNamesFrom(exported);
-}
-
-function listsNamesFrom(tokens: readonly Token[]): boolean {
-  if (tokens[0]?.kind !== SyntaxKind.OpenBraceToken) return false;
-  const end = tokens.findIndex(({ kind }) => kind === SyntaxKind.CloseBraceToken);
-  return tokens[end + 1]?.kind === SyntaxKind.FromKeyword;
-}
-
 /** The index of `require` in `import name = require("module")`, or -1. */
 function importEqualsRequireIndex(tokens: readonly Token[], clauseEnd: number): number {
   const [equals, callee, open] = tokens.slice(clauseEnd, clauseEnd + 3);
@@ -854,10 +838,8 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd && !isMemberName(tokens, index)) {
-      clauseEnd = moduleClauseEnd(tokens, index);
-      if (moduleFromIndex(tokens, clauseEnd) < 0 && exportsFromModule(tokens, index, clauseEnd)) addIncompleteClause(index, clauseEnd);
-    }
+    // A name listed in an `export`, as in `{ default as import }`, starts no declaration.
+    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd) clauseEnd = moduleClauseEnd(tokens, index);
     if (token.kind === SyntaxKind.ImportKeyword && index >= clauseEnd) {
       const first = tokens[index + 1];
       if (
