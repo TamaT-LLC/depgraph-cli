@@ -20,10 +20,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    AdmittedEdge, PolicyEvaluationWork, SnapshotPolicyIndex, active_edge_bounded, evidence_kind,
-    is_policy_evaluation_cancelled, is_policy_evaluation_resource_exhausted, node_package,
-    node_path, policy_entity, policy_evidence_span, profile_matches_bounded,
-    selector_matches_node_bounded, string_property,
+    AdmittedEdge, MAX_SNAPSHOT_JSON_DEPTH, PolicyEvaluationWork, SnapshotPolicyIndex,
+    active_edge_bounded, evidence_kind, is_policy_evaluation_cancelled,
+    is_policy_evaluation_resource_exhausted, node_package, node_path, policy_entity,
+    policy_evidence_span, profile_matches_bounded, selector_matches_node_bounded, string_property,
+    validate_json_value_bounded_with_buf,
 };
 use crate::analysis_plan::{REPOSITORY_ROOT, parent_directory};
 use crate::policy::{
@@ -403,6 +404,33 @@ fn compare_candidates(
     left.order_key().cmp(&right.order_key())
 }
 
+/// Charges the whole value before it is read. An unusable value gives targets that
+/// are not complete.
+fn unlocated_targets_bounded<'a>(
+    property: &'a Value,
+    work: &mut PolicyEvaluationWork,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<UnlocatedTargets<'a>> {
+    let checked = validate_json_value_bounded_with_buf(
+        property,
+        UNLOCATED_TARGETS_PROPERTY,
+        MAX_SNAPSHOT_JSON_DEPTH,
+        &mut Vec::new(),
+        work,
+        is_cancelled,
+    );
+    match checked {
+        Ok(()) => Ok(UnlocatedTargets::deserialize(property).unwrap_or_default()),
+        Err(error)
+            if is_policy_evaluation_cancelled(&error)
+                || is_policy_evaluation_resource_exhausted(&error) =>
+        {
+            Err(error)
+        }
+        Err(_) => Ok(UnlocatedTargets::default()),
+    }
+}
+
 /// Joins the unlocated targets in the evidence with their site and edges.
 /// Unusable targets or edges mark their reference as incomplete.
 fn unlocated_references_bounded<'a>(
@@ -429,10 +457,7 @@ fn unlocated_references_bounded<'a>(
         let Some(&source) = index.nodes.get(site.source.as_str()) else {
             continue;
         };
-        let targets = UnlocatedTargets::<'a>::deserialize(property).unwrap_or_default();
-        let packages = targets.packages.iter();
-        let paths = packages.map(|package| 1 + package.missing_paths.len());
-        work.steps(paths.sum::<usize>() + targets.files.len(), is_cancelled)?;
+        let targets = unlocated_targets_bounded(property, work, is_cancelled)?;
         let search_complete = targets.complete;
         let destination = *destination_of_targets
             .entry(targets)

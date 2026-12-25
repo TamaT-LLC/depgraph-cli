@@ -897,16 +897,16 @@ fn validate_snapshot_values_bounded(
                 is_cancelled,
             )
         };
-        let Some(unlocated_targets) = evidence.properties.get(UNLOCATED_TARGETS_PROPERTY) else {
+        if evidence
+            .properties
+            .get(UNLOCATED_TARGETS_PROPERTY)
+            .is_none()
+        {
             validate(&evidence.properties, work)?;
             continue;
-        };
-        // Only the list of unevaluated references reads this property, so its
-        // size must not use up the budget of the rules.
-        validate(
-            unlocated_targets,
-            &mut PolicyEvaluationWork::new(usize::MAX),
-        )?;
+        }
+        // Only the list of unevaluated references reads this property. It checks
+        // the value within its own budget, so that the rules keep theirs.
         let properties = evidence.properties.as_object().into_iter().flatten();
         for (_, value) in properties.filter(|(key, _)| *key != UNLOCATED_TARGETS_PROPERTY) {
             validate(value, work)?;
@@ -8263,17 +8263,64 @@ mod tests {
         Ok(())
     }
 
+    fn nested_too_deeply() -> Value {
+        (0..=MAX_SNAPSHOT_JSON_DEPTH).fold(json!(0), |value, _| json!([value]))
+    }
+
     #[test]
-    fn deeply_nested_evidence_is_rejected_under_every_key() -> Result<()> {
-        for key in [UNLOCATED_TARGETS_PROPERTY, "other"] {
+    fn deeply_nested_evidence_is_rejected() {
+        let mut graph = unlocated_package_fixture();
+        graph.evidence[1].properties["other"] = nested_too_deeply();
+        let error = evaluate_policy("snapshot", &graph, &unevaluated_reference_config())
+            .expect_err("the evidence is nested too deeply");
+        assert!(error.to_string().contains("nested deeper than"), "{error}");
+    }
+
+    #[test]
+    fn unusable_unlocated_targets_only_leave_the_list_incomplete() -> Result<()> {
+        const MAXIMUM_WORK: usize = 10_000;
+        let too_many =
+            json!({ "packages": [], "files": vec!["a.js"; MAXIMUM_WORK], "complete": true });
+        for (label, targets) in [("deep", nested_too_deeply()), ("large", too_many)] {
             let mut graph = unlocated_package_fixture();
-            graph.evidence[1].properties = json!({
-                key: (0..=MAX_SNAPSHOT_JSON_DEPTH).fold(json!(0), |value, _| json!([value])),
-            });
-            let error = evaluate_policy("snapshot", &graph, &unevaluated_reference_config())
-                .expect_err(key);
-            assert!(error.to_string().contains("nested deeper than"), "{error}");
+            graph.evidence[1].properties[UNLOCATED_TARGETS_PROPERTY] = targets;
+            let config = unevaluated_reference_config();
+            let evaluate = |plan| {
+                evaluate_policy_cancellable("snapshot", &graph, plan, MAXIMUM_WORK, || false)
+            };
+            let listed = evaluate(PolicyEvaluationPlan::with_unevaluated_references(&config))?;
+            assert!(listed.unevaluated_references.is_empty(), "{label}");
+            assert!(listed.unevaluated_references_incomplete, "{label}");
+            assert_eq!(listed.exit_code, 0, "{label}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unlocated_targets_are_read_within_the_budget_of_the_list() -> Result<()> {
+        const MAXIMUM_WORK: usize = 10_000;
+        let cancellation_checks = |targets: Value, listed: bool| -> Result<usize> {
+            let mut graph = unlocated_package_fixture();
+            graph.evidence[1].properties[UNLOCATED_TARGETS_PROPERTY] = targets;
+            let config = unevaluated_reference_config();
+            let plan = if listed {
+                PolicyEvaluationPlan::with_unevaluated_references(&config)
+            } else {
+                PolicyEvaluationPlan::from(&config)
+            };
+            let mut checks = 0;
+            evaluate_policy_cancellable("snapshot", &graph, plan, MAXIMUM_WORK, || {
+                checks += 1;
+                false
+            })?;
+            Ok(checks)
+        };
+        let large = json!({ "files": vec!["a.js"; 20 * MAXIMUM_WORK] });
+        assert_eq!(
+            cancellation_checks(large.clone(), false)?,
+            cancellation_checks(json!({}), false)?,
+        );
+        assert!(cancellation_checks(large, true)? < 3 * MAXIMUM_WORK);
         Ok(())
     }
 

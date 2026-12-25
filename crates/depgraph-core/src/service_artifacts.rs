@@ -863,16 +863,17 @@ impl DepgraphService {
             annotations: projected_annotations,
             collection_digest,
         };
-        let bounded = enforce_output_bound(self, &response, cancellation);
-        if matches!(bounded, Err(DepgraphServiceError::ResourceExhausted))
-            && !response.result.unevaluated_references.is_empty()
-        {
-            // The informational list gives way to the violations.
-            response.result.unevaluated_references.clear();
-            response.result.unevaluated_references_incomplete = true;
-            enforce_output_bound(self, &response, cancellation)?;
-        } else {
-            bounded?;
+        match enforce_output_bound(self, &response, cancellation) {
+            Err(DepgraphServiceError::ResourceExhausted) => {
+                // The informational list gives way to the violations. The flag that
+                // tells so does not count: a response that would fit without the
+                // list must not fail because of it.
+                response.result.unevaluated_references.clear();
+                response.result.unevaluated_references_incomplete = false;
+                enforce_output_bound(self, &response, cancellation)?;
+                response.result.unevaluated_references_incomplete = true;
+            }
+            bounded => bounded?,
         }
         Ok(response)
     }

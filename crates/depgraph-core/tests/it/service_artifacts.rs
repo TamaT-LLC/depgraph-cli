@@ -729,19 +729,29 @@ fn unevaluated_references_are_returned_only_on_request() -> Result<()> {
     assert_eq!(omitted.violations, included.violations);
     assert_eq!(omitted.summary, included.summary);
 
-    // A list that does not fit gives way instead of failing the evaluation.
+    // A list that does not fit gives way instead of failing the evaluation, even
+    // when the limit has no room for the flag that tells so.
     let request = PolicyEvaluateRequest::new(SnapshotLocator::Current, SnapshotLocator::Current);
-    let maximum =
-        serde_json::to_vec(&service.policy_evaluate(&request, &CancellationToken::new())?)?.len()
-            + 100;
-    let tight = service_with_output_limit(&root, &store_path, maximum)?
-        .policy_evaluate(
-            &request.with_unevaluated_references(),
-            &CancellationToken::new(),
-        )?
-        .result;
-    assert!(tight.unevaluated_references.is_empty());
-    assert!(tight.unevaluated_references_incomplete);
+    let without_list = serde_json::to_vec(&evaluate(request.clone())?)?.len();
+    let evaluate_within = |maximum| {
+        service_with_output_limit(&root, &store_path, maximum)?
+            .policy_evaluate(
+                &request.clone().with_unevaluated_references(),
+                &CancellationToken::new(),
+            )
+            .map_err(anyhow::Error::from)
+    };
+    for maximum in [without_list, without_list + 100] {
+        let tight = evaluate_within(maximum)?.result;
+        assert!(tight.unevaluated_references.is_empty(), "{maximum}");
+        assert!(tight.unevaluated_references_incomplete, "{maximum}");
+        assert_eq!(tight.violations, omitted.violations, "{maximum}");
+    }
+    let error = evaluate_within(without_list - 1).expect_err("the violations do not fit");
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(DepgraphServiceError::ResourceExhausted)
+    ));
     Ok(())
 }
 
