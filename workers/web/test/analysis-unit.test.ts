@@ -640,3 +640,55 @@ test("isolated TypeScript diagnostics identify their environment and omitted cou
   assert.match(truncated?.message ?? "", /omitted 14/u);
   assert.ok(!model.coverage.completeness.includes("semantic-complete"));
 });
+
+test("Next source batches keep the wrappers and shared routes that other batches own", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-next-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const component = (name: string): string => `export default function ${name}() { return null; }\n`;
+  const sources: Record<string, string> = {
+    "app/dash/page.jsx": component("Dash"),
+    "app/layout.jsx": component("Root"),
+    "pages/_app.jsx": component("OldApp"),
+    "pages/_app.tsx": component("NewApp"),
+    "pages/_document.jsx": component("Doc"),
+    "pages/report.jsx": component("Report"),
+  };
+  const contents = { "package.json": JSON.stringify({ name: "next-batches", dependencies: { next: "16.5.3" } }), ...sources };
+  for (const [relative, content] of Object.entries(contents)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const files = await walkFiles(root);
+  const sourcePaths = Object.keys(sources);
+  const scanBatch = (paths: string[], index: number, count: number) => scan(root, files, [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-batches", adapter: "web",
+    unit_root: ".", source_paths: paths, context_paths: sourcePaths, auxiliary_paths: ["package.json"],
+    stage: "semantic", chunk_id: `chunk-${index}`, chunk_index: index, chunk_count: count,
+    context_fingerprint: "d".repeat(64),
+  }));
+  const frameworkGraph = (models: Array<Awaited<ReturnType<typeof scan>>>): { routes: string[]; parents: string[] } => {
+    const nodes = models.flatMap((model) => model.nodes);
+    const names = new Map(nodes.map((node) => [node.id, node.display_name]));
+    return {
+      routes: [...new Set(nodes
+        .filter((node) => node.kind === "route" && node.properties.route_kind !== undefined)
+        .map((node) => `${node.display_name} ${node.properties.source_path}`))].sort(),
+      parents: models.flatMap((model) => model.edges)
+        .filter((edge) => edge.kind === "parent_route" && edge.phase === "semantic")
+        .map((edge) => `${names.get(edge.source)} -> ${names.get(edge.target)}`)
+        .sort(),
+    };
+  };
+
+  const batches = [];
+  for (const [index, source] of sourcePaths.entries()) batches.push(await scanBatch([source], index, sourcePaths.length));
+  const whole = frameworkGraph([await scanBatch(sourcePaths, 0, 1)]);
+  const split = frameworkGraph(batches);
+  assert.deepEqual(split.routes, whole.routes);
+  assert.deepEqual([...new Set(split.parents)], [...new Set(whole.parents)]);
+  assert.deepEqual([...new Set(whole.parents)], [
+    "next:app:page:/dash -> next:app:layout:/",
+    "next:pages:_app:/_next/special/_app -> next:pages:_document:/_next/special/_document",
+    "next:pages:page:/report -> next:pages:_app:/_next/special/_app",
+  ]);
+});

@@ -40,6 +40,14 @@ v0.7.7 以降の変更と互換性は [v0.7.8 リリースノート](v0.7.8.md) 
 - `declare module` などで型宣言を与えても、`.d.ts` への実装辺は作りません。
 - `cloudflare:worker` や `workerd:workers` など、完全一致しない specifier は従来どおり `unknown` のままです。
 
+## Next.js が名前で読み込むファイルを使用中と数える
+
+- これまで `cleanup` と `health` は、`proxy`、`middleware`、`instrumentation`、`instrumentation-client`、`mdx-components`、`pages/_app`、`pages/_document`、`pages/_error` を、どこからも import されないという理由で `unused-file` に数えることがありました（#757）。`export { default } from "../../lib/view"` のような再エクスポートだけのページやルート、名前のない関数を既定エクスポートにしたページも同じです。今後は、ルートから入り口のファイルへの `loads` の辺を出し、使用中と数えます。
+- `pages/_app`、`pages/_document`、`pages/_error`、`mdx-components` をルートのグラフに加えました。Pages Router の各ページは `parent_route` で `_app` に、`_app` は `_document` につながります。`_app` が描画する共通の部品を変えたとき、その影響を受けるページをたどれます。
+- `/_next/special/` で始まる、URL を持たないルートから `/` への `parent_route` の辺を出さなくなりました。
+- Next.js のルートの既定エクスポートがクラスのとき、メソッドではなくクラスをコンポーネントとして結びます。
+- `app/` の下にある `proxy` と `instrumentation` をルートに数えなくなりました。Next.js はこの 2 つを、プロジェクトのルートか `src/` の直下からしか読み込みません。`instrumentation-client` と `mdx-components` は、`pageExtensions` の設定によらず見つけます。
+
 ## 複数文書の `pnpm-lock.yaml` でアプリの依存だけを読む
 
 - pnpm 12 などが `pnpm-lock.yaml` の先頭に置く、pnpm 本体と config dependency 用の YAML 文書を、Web の解析計画とワーカーがアプリの依存から除くようにしました（#706）。先頭の `---` と次の `---` の間にあり、importer の直下に `dependencies`、`devDependencies`、`optionalDependencies` のどれもない文書が対象です。importer の値を空でない `{…}` で書いた文書は除きません。これまでは、この文書があるとアプリ側の importer が示す解決先を使えず、同じ依存が複数の peer 候補に広がっていました。
