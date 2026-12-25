@@ -5,7 +5,8 @@ use crate::{
     RUST_TOOLCHAIN_BASELINE, RUSTC_BASELINE_COMMIT,
     hir_project::{
         HirProjectMode, HirProjectProfile, HirSyntaxFacts, InventorySource, ProjectModelErrorKind,
-        SafeProjectModel, build_safe_project_model_with_sysroot_owned,
+        ProjectModelIssue, SafeProjectModel, TARGET_KIND_UNSUPPORTED,
+        build_safe_project_model_with_sysroot_owned,
     },
     hir_semantic::{
         SemanticCrateContext, SemanticDelta, extract_semantic_delta, hir_evidence_property_defaults,
@@ -1475,6 +1476,7 @@ impl State {
                         "rust-hir-external-definition-unavailable",
                     );
                 }
+                self.record_project_model_issues(&model.snapshot().issues);
                 Some(model)
             }
             Err(error) => {
@@ -1847,6 +1849,26 @@ impl State {
                 file.discovered_sites -= 1;
                 file.emitted_sites -= 1;
             }
+        }
+    }
+
+    /// Reports the targets that the ready project model left out. The other
+    /// issues of the model already have a diagnostic of their own.
+    fn record_project_model_issues(&mut self, issues: &[ProjectModelIssue]) {
+        for issue in issues
+            .iter()
+            .filter(|issue| issue.code == TARGET_KIND_UNSUPPORTED)
+        {
+            self.reasons
+                .insert("rust-hir-project-model-incomplete".into());
+            self.add_diagnostic(
+                DiagnosticSeverity::Warning,
+                &issue.code,
+                &issue.reason,
+                issue.path.as_deref(),
+                None,
+                &format!("{}:{}", issue.code, issue.reason),
+            );
         }
     }
 
