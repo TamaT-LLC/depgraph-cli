@@ -25,6 +25,8 @@ struct ConfigChain {
     sources: BTreeSet<String>,
     /// `None` when a part of the chain could not be interpreted.
     paths: Option<Paths>,
+    /// The `paths` patterns of every file read, also when `paths` is `None`.
+    alias_patterns: BTreeSet<String>,
 }
 
 pub(super) struct WebInputs {
@@ -141,24 +143,22 @@ impl WebInputs {
             .is_some_and(|(_, packages)| packages.contains(package) || packages.contains(&types))
     }
 
-    /// Whether a path alias may name `specifier`. The bare `*` matches every
-    /// name, so it says nothing about this one. A config that could not be
-    /// interpreted may define any alias.
-    pub(super) fn may_be_alias(&self, source: &str, specifier: &str) -> bool {
-        let Some(chain) = self.nearest(source, |_| true) else {
-            return false;
-        };
-        chain.paths.as_ref().is_none_or(|config| {
-            config.patterns.keys().any(|pattern| {
+    /// Whether a path alias of the project covers `specifier`. The bare `*`
+    /// covers every name, so it says nothing about this one.
+    pub(super) fn has_alias_for(&self, source: &str, specifier: &str) -> bool {
+        self.nearest(source, |_| true)
+            .into_iter()
+            .chain(self.nearest(source, |chain| chain.paths.is_some()))
+            .flat_map(|chain| &chain.alias_patterns)
+            .filter(|pattern| *pattern != "*")
+            .any(|pattern| {
                 pattern == specifier
                     || pattern.split_once('*').is_some_and(|(prefix, suffix)| {
-                        pattern != "*"
-                            && specifier
-                                .strip_prefix(prefix)
-                                .is_some_and(|rest| rest.ends_with(suffix))
+                        specifier
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.ends_with(suffix))
                     })
             })
-        })
     }
 
     pub(super) fn resolve_alias(
@@ -306,7 +306,7 @@ fn read_config_chain(
     let Some(value) = jsonc(&bytes) else {
         return Ok(ConfigChain {
             sources,
-            paths: None,
+            ..ConfigChain::default()
         });
     };
     let directory = parent_directory(path);
@@ -327,6 +327,7 @@ fn read_config_chain(
         });
     // An unreadable parent does not end the walk: the worker reads every one.
     let mut interpreted = true;
+    let mut alias_patterns = BTreeSet::new();
     for parent in parents {
         let candidate = if parent.starts_with('.') {
             join_relative(directory, parent)
@@ -366,6 +367,7 @@ fn read_config_chain(
         let parent_chain =
             load_config_chain(root, &parent_path, files, units, web, cache, visiting)?;
         sources.extend(parent_chain.sources);
+        alias_patterns.extend(parent_chain.alias_patterns);
         let Some(parent_config) = parent_chain.paths else {
             interpreted = false;
             continue;
@@ -385,6 +387,7 @@ fn read_config_chain(
     }
     if let Some(patterns) = value["compilerOptions"]["paths"].as_object() {
         config.patterns_defined = true;
+        alias_patterns.extend(patterns.keys().cloned());
         config.patterns = patterns
             .iter()
             .map(|(pattern, values)| {
@@ -405,6 +408,7 @@ fn read_config_chain(
     Ok(ConfigChain {
         sources,
         paths: interpreted.then_some(config),
+        alias_patterns,
     })
 }
 

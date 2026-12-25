@@ -300,7 +300,11 @@ fn astro_scripts_keep_aliases_that_the_plan_cannot_follow() -> Result<()> {
         "<p>Don't</p>\n<script src=\"@ui/client.ts\"></script>\n",
     )?;
     for (config, is_kept) in [
-        (r#"{"extends":"astro/tsconfigs/strict"}"#, true),
+        (r#"{"extends":"astro/tsconfigs/strict"}"#, false),
+        (
+            r#"{"extends":"astro/tsconfigs/strict","compilerOptions":{"paths":{"@ui/*":["./ui/*"]}}}"#,
+            true,
+        ),
         (
             r#"{"compilerOptions":{"paths":{"@ui/*":["./ui/*"]}}}"#,
             true,
@@ -342,6 +346,13 @@ fn project_root_paths_ignore_directories_that_are_not_a_package() -> Result<()> 
     let setup = references(executable(&plan, "apps/site"), "/shared/setup");
     assert_eq!(setup.len(), 1);
     assert_eq!(setup[0].target_unit_id.as_ref(), Some(&root));
+
+    // Two packages above the page have the file, and the plan cannot tell which one the worker takes.
+    write(temp.path(), "apps/site/shared/setup.ts", "export {};\n")?;
+    let plan = self::plan(temp.path())?;
+    let setup = references(executable(&plan, "apps/site"), "/shared/setup");
+    assert_eq!(setup.len(), 1);
+    assert_eq!(setup[0].resolution, AnalysisDependencyResolution::Unknown);
     Ok(())
 }
 

@@ -2732,8 +2732,8 @@ fn add_static_source_imports(
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
-            } else if let Some(owner) = project_root_owner {
-                (Some(owner), AnalysisDependencyResolution::Resolved)
+            } else if let Some(owner) = project_root_owner.clone() {
+                owner
             } else if adapter == AnalysisAdapter::Web
                 && (web_imports::node_builtin(&specifier)
                     || web_imports::runtime_provided_module(&specifier))
@@ -2789,7 +2789,8 @@ fn add_static_source_imports(
                 )
             };
             let is_local_name = same_name_units.is_some()
-                || (is_web_package && web_inputs.may_be_alias(path, &specifier))
+                || project_root_owner.is_some()
+                || (is_web_package && web_inputs.has_alias_for(path, &specifier))
                 || specifier.starts_with("/src/")
                 || specifier.starts_with('#');
             // Text that only looks like an import must not count as an unknown
@@ -3007,22 +3008,28 @@ fn quoted_value(value: &str) -> Option<String> {
 
 /// The unit of the file that a path from the project root, such as `/src/a.ts`,
 /// names. The worker looks in the package of the source, then in the repository
-/// root. A manifest that only configures a directory is not that package, so the
-/// packages around it count too.
+/// root. The plan does not know which manifest above the source is that package,
+/// so the unit is unknown when they lead to different ones.
 fn project_root_import_owner(
     source_path: &str,
     specifier: &str,
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],
-) -> Option<String> {
+) -> Option<(Option<String>, AnalysisDependencyResolution)> {
     let relative = specifier.strip_prefix('/')?.split(['?', '#']).next()?;
-    source_path
+    let mut owners = source_path
         .rmatch_indices('/')
         .map(|(slash, _)| &source_path[..slash])
         .filter(|directory| files.contains_key(&format!("{directory}/package.json")))
         .chain([REPOSITORY_ROOT])
         .filter_map(|directory| join_relative(directory, relative))
-        .find_map(|candidate| web_resolution::source_owner(&candidate, files, units))
+        .filter_map(|candidate| web_resolution::source_owner(&candidate, files, units));
+    let owner = owners.next()?;
+    Some(if owners.all(|other| other == owner) {
+        (Some(owner), AnalysisDependencyResolution::Resolved)
+    } else {
+        (None, AnalysisDependencyResolution::Unknown)
+    })
 }
 
 fn resolve_source_import(
