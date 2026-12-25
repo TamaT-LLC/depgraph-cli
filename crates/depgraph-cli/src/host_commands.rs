@@ -2,7 +2,7 @@ use crate::agent_config::{AgentConfigRequest, generate as generate_agent_config}
 use crate::cli_args::{AgentConfigArgs, DaemonCommands, DoctorArgs, McpCommands};
 use crate::mcp_setup::{self, McpHost, McpScope, McpWorkflowRequest, StateRetention};
 use crate::service::{
-    canonical_directory, daemon_control_service, snapshot_read_service, store_path,
+    InvocationStore, canonical_directory, daemon_control_service, snapshot_read_service, store_path,
 };
 use anyhow::{Context, Result};
 use depgraph_agent_contract::{AgentDaemonStatus, AgentDoctor};
@@ -237,12 +237,10 @@ pub(crate) fn doctor(args: DoctorArgs, store: Option<PathBuf>) -> Result<u8> {
     } = args;
     let invocation_root = std::env::current_dir()?;
     let diagnostic_root = root.map(canonical_directory).transpose()?;
-    let store_path = store_path(
-        store,
-        diagnostic_root.as_deref().unwrap_or(&invocation_root),
-    )?;
-    let service_root = diagnostic_root.as_deref().unwrap_or(&invocation_root);
-    let service = snapshot_read_service(service_root, &store_path)?;
+    let service = match &diagnostic_root {
+        Some(root) => snapshot_read_service(root, &store_path(store, root)?)?,
+        None => InvocationStore::select(store, &invocation_root)?.read_service(&invocation_root)?,
+    };
     let result = service.doctor_cancellable(
         &DoctorRequest {
             details,

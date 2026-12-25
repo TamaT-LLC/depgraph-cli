@@ -8,8 +8,8 @@ use crate::output::{
     print_snapshot_json, print_structured,
 };
 use crate::service::{
-    canonical_directory, cli_snapshot_selector, health_snapshot_request,
-    repository_relative_cli_input, snapshot_read_service, store_path, store_write_service,
+    InvocationStore, canonical_directory, cli_snapshot_selector, health_snapshot_request,
+    repository_relative_cli_input,
 };
 use anyhow::{Context, Result};
 use depgraph_agent_contract::AgentRuntimeOutcome;
@@ -38,8 +38,8 @@ pub(crate) fn runtime(
     match command {
         RuntimeCommands::Validate { trace, file, json } => {
             let repository_root = canonical_directory(std::env::current_dir()?)?;
-            let store_path = store_path(store, &repository_root)?;
-            let service = snapshot_read_service(&repository_root, &store_path)?;
+            let service =
+                InvocationStore::select(store, &repository_root)?.read_service(&repository_root)?;
             let request = RuntimeValidateRequest {
                 trace,
                 trace_file: file
@@ -79,8 +79,7 @@ pub(crate) fn runtime(
             json,
         } => {
             let root = canonical_directory(std::env::current_dir()?)?;
-            let store_path = store_path(store, &root)?;
-            let service = store_write_service(&root, &store_path)?;
+            let service = InvocationStore::select(store, &root)?.store_write_service(&root)?;
             let request = RuntimeValidateRequest {
                 trace,
                 trace_file: trace_file
@@ -160,8 +159,7 @@ pub(crate) fn policy(args: PolicyArgs, store: Option<PathBuf>) -> Result<u8> {
         format,
     } = args;
     let root = canonical_directory(std::env::current_dir()?)?;
-    let store_path = store_path(store, &root)?;
-    let service = snapshot_read_service(&root, &store_path)?;
+    let service = InvocationStore::select(store, &root)?.read_service(&root)?;
     let format = format.unwrap_or(if json {
         PolicyFormat::Json
     } else {
