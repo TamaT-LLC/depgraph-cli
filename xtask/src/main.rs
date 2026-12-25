@@ -201,39 +201,39 @@ struct TargetNativeSmokeExpectation {
 
 // These outputs bind the core/adapter versions as well as native target context.
 // Refresh them from native gates after a version bump, preserving semantic checks.
-const TARGET_NATIVE_SMOKE_EXPECTATION_VERSION: &str = "0.7.8";
+const TARGET_NATIVE_SMOKE_EXPECTATION_VERSION: &str = "0.8.0";
 const TARGET_NATIVE_SMOKE_EXPECTATIONS: &[TargetNativeSmokeExpectation] = &[
     TargetNativeSmokeExpectation {
         target: "x86_64-unknown-linux-gnu",
-        query_plan_digest: "bounded-query-plan:sha256:85c15699edcd1d6cfce662ddccde322f1c1c3f267eb882ee31a1c5e6915c3d00",
-        query_result_digest: "bounded-query-result:sha256:c6e6e9ff176c886b458a51901972b542ec1c2da8fd25a80a06c2375d87c8b3f8",
-        query_output_sha256: "deddd6d6feefb33f7084bde6a9e1eb5bad2697a85b72b357aa48ffce3ac3acff",
-        profile_plan_digest: "profile-selection-plan:sha256:cc4b4546436d93152762bf77d857c2b0776b1038d639ff3350c5a1ed9f432dfb",
-        profile_plan_output_sha256: "4e921fe9fce3b19e2a87b80726dce428a06b5b14bf5d4b82361f2acbcf8906ce",
+        query_plan_digest: "bounded-query-plan:sha256:dbbb47e691239158b4820934179e70ed9eba8094a62e697a9d8b7d39a07d7d1b",
+        query_result_digest: "bounded-query-result:sha256:c76de9a2862aa9c21b179c397964eef7a4c2e18d8cd5eb6ea920a9379e18ed86",
+        query_output_sha256: "b3fc45f0a3755e99faaa7daa63bba41b6843446f368e4507cb53eccc3dca13dc",
+        profile_plan_digest: "profile-selection-plan:sha256:76b8f1e93bfda84b2f6c15c7dc5cd28f15897501941feb848f90b6ad7cc71dbc",
+        profile_plan_output_sha256: "375e7698b10e256cc144f804ec9477e76b6dd2f238dcd3edb37f168b2154b4bc",
     },
     TargetNativeSmokeExpectation {
         target: "aarch64-unknown-linux-gnu",
-        query_plan_digest: "bounded-query-plan:sha256:ec17451449beb8f6b135de37f28bc29b09ba18a9bfeb5212dcd02604cf0e330b",
-        query_result_digest: "bounded-query-result:sha256:3e9a2bd776a4aa7b7f5bbc9c3516b90c3e34aedf51197f9e93813996e831b45c",
-        query_output_sha256: "f46877a40a90aa52557eb21ff3e8bb3bcc281418c7557faafceb64aeccf50664",
-        profile_plan_digest: "profile-selection-plan:sha256:304563335cc68a35b1230639cab90f9953fdf61db058052b93218fb6a0ed8c60",
-        profile_plan_output_sha256: "c087a390147b14c76ecce82d976cc92a2a4f65047c461ca8184704398071305e",
+        query_plan_digest: "bounded-query-plan:sha256:c9d7604f6af48faccea6190163181682b95fb7814d51f3e7bf031f633d9dd77e",
+        query_result_digest: "bounded-query-result:sha256:cd7752e7a1b5ca7f8eb68bd72677dd6f1e62f2e1de625ee85205c510e30332a5",
+        query_output_sha256: "dfe7655c1af242eaecb5efb5c0fe4cc93e77145ddc280dc3da256ed34792351f",
+        profile_plan_digest: "profile-selection-plan:sha256:26e7003582d729d1f0b606f2c06007962405ac4eeb9b0254f87ad0128cb04272",
+        profile_plan_output_sha256: "3d9d338d089394d4661e102ec81b6e074230a7dbb831be07f584ded116595f5a",
     },
     TargetNativeSmokeExpectation {
         target: "aarch64-apple-darwin",
-        query_plan_digest: "bounded-query-plan:sha256:a1b6e8743394fbc17737cc0072b7fdd6a47fede20a770b10da49d65a35c50ce9",
-        query_result_digest: "bounded-query-result:sha256:1881c385e156be76a95ad69ccb5879195be32d42b4e4d390a3c4d145de27c994",
-        query_output_sha256: "609a5add88dad8ca6ce5a6b02fce608a6e6dd34e8d777edfa00d8f65da24960f",
-        profile_plan_digest: "profile-selection-plan:sha256:5b618af34d3871db70ae76f4f0abfdad095d633a1ab309ab70b0cf4341d68eb8",
-        profile_plan_output_sha256: "b70f3ac60136018f8418c9298d67c09b7734dfac335c81fd83c651ed9cea24a0",
+        query_plan_digest: "bounded-query-plan:sha256:5b5f8c76ef97ae933a119282ef8bfa506a88eb1e78ac119e17398361279a93eb",
+        query_result_digest: "bounded-query-result:sha256:cb1a137e63500bb544ca5def5e15c083852e9eada4152a1bf0dbe9b17cf62a96",
+        query_output_sha256: "fd815464322e09b3589fc42d961ef294ba48ef9a461414aea4327930d33e44c5",
+        profile_plan_digest: "profile-selection-plan:sha256:25b267b484251b42c176853521ba06927d31924e6c69b0493a438a23207dba03",
+        profile_plan_output_sha256: "46f806710be5d149765f0afc13110a40ad508ba0a58ea962ca23786aff6901ad",
     },
     TargetNativeSmokeExpectation {
         target: "x86_64-pc-windows-msvc",
-        query_plan_digest: "bounded-query-plan:sha256:0cdad9e9a9ca12b9e782a79e42eb4d73990ea5dc73e1548cdf9a34eaa6015227",
-        query_result_digest: "bounded-query-result:sha256:c2e62829dcee36fcdbe4ecaa892315e8c69254ef6f0d3cfec9d2979522d2a951",
-        query_output_sha256: "bb23861d02c97b06a6ed724febae80fb36d22a04ec707749829d00869c818d08",
-        profile_plan_digest: "profile-selection-plan:sha256:a7f17ca354317d9113d91efdc91f3ac840df939912d34362b3c781d49bfdfc72",
-        profile_plan_output_sha256: "efe7253eb8c469f9350a08374dc45c01493a2d6d1f572b9027613121699ed833",
+        query_plan_digest: "bounded-query-plan:sha256:4dc5b3c78b7a5dd37f926adc186fee4e8ba95c2bee1b37ca6f7bfa0fa93f606b",
+        query_result_digest: "bounded-query-result:sha256:ea2cb06ef4e2b8253eb903f2a77a413a281113eb64678e09b8557e02197059e4",
+        query_output_sha256: "74f203180c09ae40e54e38df50604327e126eb441c360f247bcbde429935467b",
+        profile_plan_digest: "profile-selection-plan:sha256:99fbdd1071a448c327fb2c4ddf044706fc8c614b7f9b56c5f64c70fa8639633a",
+        profile_plan_output_sha256: "d7fa26a5c7c25d8b9490563df8cf8bb35ad50defa424455ad33b4423aff018d8",
     },
 ];
 const SBOM_SCOPE: &str = "Scope: package-manager component boundary; system runtimes/toolchains and dependencies embedded inside upstream prebuilt packages are not recursively enumerated.";
@@ -7805,7 +7805,7 @@ jobs:
     #[test]
     fn native_smoke_pins_match_recorded_native_observations() {
         let evidence: Value = serde_json::from_str(include_str!(
-            "../fixtures/native-smoke-v0.7.8-observations.json"
+            "../fixtures/native-smoke-v0.8.0-observations.json"
         ))
         .unwrap();
         assert_eq!(evidence["version"], VERSION);
@@ -7820,24 +7820,24 @@ jobs:
             let observed = observations[0];
             let (run, job, source_commit) = match *target {
                 "aarch64-apple-darwin" => (
-                    49931853637_u64,
-                    153897227344_u64,
-                    "d988063dc7a6176c28998145223f6a61c0da8a60",
+                    51824086331_u64,
+                    160217527737_u64,
+                    "fbb7420eb702df1f0e60d065867fdb49cf4dc830",
                 ),
                 "aarch64-unknown-linux-gnu" => (
-                    49931853637_u64,
-                    153897227397_u64,
-                    "d988063dc7a6176c28998145223f6a61c0da8a60",
+                    51824086331_u64,
+                    160217527631_u64,
+                    "fbb7420eb702df1f0e60d065867fdb49cf4dc830",
                 ),
                 "x86_64-pc-windows-msvc" => (
-                    49931853637_u64,
-                    153897227367_u64,
-                    "d988063dc7a6176c28998145223f6a61c0da8a60",
+                    51824086331_u64,
+                    160217527519_u64,
+                    "fbb7420eb702df1f0e60d065867fdb49cf4dc830",
                 ),
                 "x86_64-unknown-linux-gnu" => (
-                    49931853637_u64,
-                    153897227485_u64,
-                    "d988063dc7a6176c28998145223f6a61c0da8a60",
+                    51824086331_u64,
+                    160217527526_u64,
+                    "fbb7420eb702df1f0e60d065867fdb49cf4dc830",
                 ),
                 _ => panic!("missing recorded native job for {target}"),
             };
