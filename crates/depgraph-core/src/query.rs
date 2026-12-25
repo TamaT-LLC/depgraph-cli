@@ -1790,9 +1790,9 @@ fn representative_cycle_dense(
     None
 }
 
-/// A copy without the paths that only the policy evaluation reads. Up to 16 KiB
-/// of them would make one item larger than a small page.
-pub(crate) fn unresolved_evidence(record: &EvidenceRecord) -> EvidenceRecord {
+/// A copy without the property that only the policy evaluation reads. With up to
+/// 16 KiB of paths, one item would be larger than a small page.
+pub(crate) fn evidence_without_unlocated_targets(record: &EvidenceRecord) -> EvidenceRecord {
     let mut record = record.clone();
     if let Some(properties) = record.properties.as_object_mut() {
         properties.remove(UNLOCATED_TARGETS_PROPERTY);
@@ -1842,7 +1842,13 @@ pub fn unresolved(snapshot: &GraphSnapshot) -> Vec<UnresolvedResult> {
                 site: site.clone(),
                 evidence: evidence
                     .get(site.id.as_str())
-                    .map(|records| records.iter().copied().map(unresolved_evidence).collect())
+                    .map(|records| {
+                        records
+                            .iter()
+                            .copied()
+                            .map(evidence_without_unlocated_targets)
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 phases: phases
                     .get(site.id.as_str())

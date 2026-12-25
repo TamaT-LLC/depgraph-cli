@@ -7806,6 +7806,14 @@ mod tests {
         )
     }
 
+    fn directory_manifest(path: &str) -> EvidenceRecord {
+        EvidenceRecord {
+            path: path.to_owned(),
+            properties: json!({"directory_manifest": true}),
+            ..evidence("a-imports-lib", 1)
+        }
+    }
+
     fn set_missing_paths(graph: &mut GraphSnapshot, paths: Value) {
         graph.evidence[1].properties["unlocated_targets"]["packages"][0]["missing_paths"] = paths;
     }
@@ -8115,12 +8123,14 @@ mod tests {
         let file = graph.nodes.iter_mut().find(|node| node.id == "lib");
         file.context("the fixture has a source file")?.properties["package_id"] =
             json!("package:lib-src");
-        let mut nested = workspace_package_node(
+        let nested = workspace_package_node(
             "package:lib-src",
             "npm:workspace:src@0.0.0#packages/lib/src",
             "packages/lib/src",
         );
-        nested.properties["directory_manifest"] = json!(true);
+        graph
+            .evidence
+            .push(directory_manifest("packages/lib/src/package.json"));
         graph.nodes.push(nested);
         let rule = rule_targeting(selector("packages/lib/src/**"));
         let result = evaluate_policy("snapshot", &graph, &config(rule))?;
@@ -8181,13 +8191,18 @@ mod tests {
     fn a_missing_path_in_another_package_is_checked_with_its_owner() -> Result<()> {
         let mut graph = unlocated_package_fixture();
         let other = other_package_node();
-        let mut directory_manifest = workspace_package_node(
+        let nested = workspace_package_node(
             "package:other-esm",
             "npm:workspace:esm@0.0.0#packages/other/esm",
             "packages/other/esm",
         );
-        directory_manifest.properties["directory_manifest"] = json!(true);
-        graph.nodes.extend([other, directory_manifest]);
+        // A replayed batch can keep the node of an older version.
+        let mut older = other_package_node();
+        older.id = "package:zz-older-other".to_owned();
+        graph.nodes.extend([other, nested, older]);
+        graph
+            .evidence
+            .push(directory_manifest("packages/other/esm/package.json"));
         let config = config(rule_targeting(selector("packages/other/src/**")));
         let result = evaluate_policy("snapshot", &graph, &config)?;
         assert!(result.unevaluated_references.is_empty());

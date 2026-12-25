@@ -1377,14 +1377,16 @@ export function hasPackageName({ manifest }: PackageRecord): boolean {
   return stringValue(manifest.name, "") !== "";
 }
 
+const APPLICATION_MANIFEST_FIELDS = ["private", "scripts", "workspaces"] as const;
+
 /**
  * A manifest such as `{"type":"module"}` configures a directory of the package
- * around it, so core counts its files for both. An application without a name is
- * private or has dependencies or scripts.
+ * around it, so core counts its files for both. An application without a name has
+ * dependencies or one of the fields above.
  */
-function onlyConfiguresDirectory(record: PackageRecord): boolean {
-  const isApplication = record.manifest.private === true || record.dependencies.size > 0 || Object.hasOwn(record.manifest, "scripts");
-  return !hasPackageName(record) && !isApplication;
+export function onlyConfiguresDirectory(record: PackageRecord): boolean {
+  return !hasPackageName(record) && record.dependencies.size === 0
+    && !APPLICATION_MANIFEST_FIELDS.some((field) => Object.hasOwn(record.manifest, field));
 }
 
 export function packageProperties(record: PackageRecord, manager: string): Record<string, JsonValue> {
@@ -1396,7 +1398,6 @@ export function packageProperties(record: PackageRecord, manager: string): Recor
     manifest_path: record.manifestPath,
     locator: record.locator,
     workspace: true,
-    ...(onlyConfiguresDirectory(record) ? { directory_manifest: true } : {}),
   };
 }
 

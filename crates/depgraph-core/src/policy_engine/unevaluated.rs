@@ -33,8 +33,9 @@ use crate::policy::{
 /// Site evidence property written by `withUnlocatedTargets` in the Web worker.
 pub(crate) const UNLOCATED_TARGETS_PROPERTY: &str = "unlocated_targets";
 
-/// Package node property written by `packageProperties` in the Web worker for a
-/// manifest that only configures a directory of the package around it.
+/// Property on the evidence of the edge from a package to its manifest, written by
+/// the Web worker when the manifest only configures a directory of the package
+/// around it.
 const DIRECTORY_MANIFEST_PROPERTY: &str = "directory_manifest";
 
 /// Total for the specifiers, reasons, locators, and paths of the entries: many
@@ -62,16 +63,19 @@ struct UnlocatedPackage<'a> {
     missing_paths: Vec<&'a str>,
 }
 
-/// The files of the current snapshot, and which package owns a path, by the
-/// package directories. The worker cannot record the owner: a batch replayed from
-/// a checkpoint would keep the ID of a package that has a new version since.
+/// The files and packages of the current snapshot by their paths. A package is
+/// known by its directory: a batch replayed from a checkpoint can keep the node of
+/// an older version, which has another ID.
 struct WorkspaceLayout<'a> {
     packages: BTreeMap<&'a str, &'a NodeRecord>,
     files: BTreeMap<&'a str, &'a NodeRecord>,
+    /// The directories of the manifests with `DIRECTORY_MANIFEST_PROPERTY`.
+    configured_directories: BTreeSet<&'a str>,
 }
 
 impl<'a> WorkspaceLayout<'a> {
     fn new_bounded(
+        snapshot: &'a GraphSnapshot,
         index: &SnapshotPolicyIndex<'a>,
         work: &mut PolicyEvaluationWork,
         is_cancelled: &mut impl FnMut() -> bool,
@@ -85,46 +89,55 @@ impl<'a> WorkspaceLayout<'a> {
             let entries = entries.filter_map(Result::transpose);
             entries.collect::<Result<BTreeMap<_, _>>>()
         };
+        let packages = nodes_by_path("package_instance", package_directory)?;
+        let files = nodes_by_path("file", node_path)?;
+        let mut configured_directories = BTreeSet::new();
+        for evidence in &snapshot.evidence {
+            work.step(is_cancelled)?;
+            let property = evidence.properties.get(DIRECTORY_MANIFEST_PROPERTY);
+            if property.and_then(Value::as_bool) == Some(true) {
+                configured_directories.insert(parent_directory(&evidence.path));
+            }
+        }
         Ok(Self {
-            packages: nodes_by_path("package_instance", workspace_path)?,
-            files: nodes_by_path("file", node_path)?,
+            packages,
+            files,
+            configured_directories,
         })
     }
 
-    /// The package of the nearest directory above a file or a package directory.
-    fn package_around(&self, path: &str) -> Option<&'a NodeRecord> {
-        let mut directory = path;
-        while directory != "." {
-            directory = directory.rsplit_once('/').map_or(".", |(parent, _)| parent);
-            if let Some(package) = self.packages.get(directory) {
-                return Some(package);
-            }
-        }
-        None
+    /// The nearest directory of a package above a file or a package directory.
+    fn package_directory_around(&self, path: &'a str) -> Option<&'a str> {
+        let parents = std::iter::successors(Some(path), |path| {
+            (*path != ".").then(|| parent_directory(path))
+        });
+        parents
+            .skip(1)
+            .find(|directory| self.packages.contains_key(directory))
     }
 
     /// Like the Web worker, gives a file outside every package to the first one.
-    fn owner_of(&self, path: &str) -> Option<&'a NodeRecord> {
-        let first = || self.packages.values().next().copied();
-        self.package_around(path).or_else(first)
+    fn owner_of(&self, path: &'a str) -> Option<&'a str> {
+        let first = || self.packages.keys().next().copied();
+        self.package_directory_around(path).or_else(first)
     }
 
-    /// IDs of the packages that the files in the directory of `package` count for:
-    /// its own and, while its manifest only configures the directory, the one
-    /// around it.
-    fn package_ids_of_files_in(&self, package: &'a NodeRecord) -> Vec<&'a str> {
-        let packages = std::iter::successors(Some(package), |package| {
-            let property = package.properties.get(DIRECTORY_MANIFEST_PROPERTY);
-            if property.and_then(Value::as_bool) != Some(true) {
-                return None;
-            }
-            self.package_around(workspace_path(package)?)
-        });
-        packages.map(|package| package.id.as_str()).collect()
+    /// The directories of the packages that the files of the package in `directory`
+    /// count for: its own and, while its manifest only configures the directory,
+    /// the one around it.
+    fn packages_of_files_in(&self, directory: &'a str) -> impl Iterator<Item = &'a str> {
+        std::iter::successors(Some(directory), |directory| {
+            let only_configured = self.configured_directories.contains(directory);
+            only_configured.then(|| self.package_directory_around(directory))?
+        })
     }
 }
 
-fn workspace_path(package: &NodeRecord) -> Option<&str> {
+fn parent_directory(path: &str) -> &str {
+    path.rsplit_once('/').map_or(".", |(parent, _)| parent)
+}
+
+fn package_directory(package: &NodeRecord) -> Option<&str> {
     string_property(&package.properties, &["workspace_path"])
 }
 
@@ -132,14 +145,14 @@ fn workspace_path(package: &NodeRecord) -> Option<&str> {
 struct ReachedPackage<'a> {
     node: &'a NodeRecord,
     missing_paths: Vec<&'a str>,
-    /// IDs of the packages that the file could belong to once it exists: `node` and
-    /// the owners of `missing_paths`. Empty for a package that only a found file
-    /// leads to.
+    /// Directories of the packages that the file could belong to once it exists:
+    /// `node` and the owners of `missing_paths`. Empty for a package that only a
+    /// found file leads to.
     possible_owners: BTreeSet<&'a str>,
     files_without_edge: Vec<&'a str>,
 }
 
-/// `None` when the snapshot lacks a node.
+/// `None` when the snapshot lacks a node or the directory of a package.
 fn reached_packages<'a>(
     targets: &UnlocatedTargets<'a>,
     index: &SnapshotPolicyIndex<'a>,
@@ -151,9 +164,9 @@ fn reached_packages<'a>(
         let owners = package.missing_paths.iter();
         let owners = owners.filter_map(|path| layout.owner_of(path));
         let mut possible_owners: BTreeSet<_> = owners
-            .flat_map(|owner| layout.package_ids_of_files_in(owner))
+            .flat_map(|owner| layout.packages_of_files_in(owner))
             .collect();
-        possible_owners.insert(&node.id);
+        possible_owners.insert(package_directory(node)?);
         reached.push(ReachedPackage {
             node,
             missing_paths: package.missing_paths.clone(),
@@ -165,10 +178,10 @@ fn reached_packages<'a>(
         let owner = layout.owner_of(path)?;
         let known = reached
             .iter()
-            .position(|package| package.node.id == owner.id);
+            .position(|package| package_directory(package.node) == Some(owner));
         let position = known.unwrap_or_else(|| {
             reached.push(ReachedPackage {
-                node: owner,
+                node: layout.packages[owner],
                 missing_paths: Vec::new(),
                 possible_owners: BTreeSet::new(),
                 files_without_edge: Vec::new(),
@@ -290,7 +303,7 @@ pub(super) fn list_unevaluated_references_bounded(
         return Ok((Vec::new(), false));
     }
     let mut work = PolicyEvaluationWork::new(maximum_work);
-    let layout = WorkspaceLayout::new_bounded(index, &mut work, is_cancelled);
+    let layout = WorkspaceLayout::new_bounded(snapshot, index, &mut work, is_cancelled);
     let Some(layout) = unless_exhausted(layout)? else {
         return Ok((Vec::new(), true));
     };
@@ -483,17 +496,19 @@ fn add_candidates_bounded<'a>(
     let mut target = RuleTarget {
         selector: &rule.target,
         layout,
-        package_ids: BTreeSet::new(),
+        packages: BTreeSet::new(),
         matched_paths: HashMap::new(),
     };
     for node in target_nodes {
         work.step(is_cancelled)?;
-        if let Some(package_id) = string_property(&node.properties, &["package_id"])
-            && target.package_ids.insert(package_id)
-            && let Some(package) = index.nodes.get(package_id)
+        let package_id = string_property(&node.properties, &["package_id"]);
+        let package = package_id.and_then(|id| index.nodes.get(id).copied());
+        if let Some(directory) = package.and_then(package_directory)
+            && target.packages.insert(directory)
         {
-            let package_ids = layout.package_ids_of_files_in(package);
-            target.package_ids.extend(package_ids);
+            target
+                .packages
+                .extend(layout.packages_of_files_in(directory));
         }
     }
     let mut selected_packages = HashMap::new();
@@ -549,8 +564,8 @@ fn condition_matches_bounded(
 struct RuleTarget<'a> {
     selector: &'a PolicySelector,
     layout: &'a WorkspaceLayout<'a>,
-    /// The packages of the files in the graph that the target selects.
-    package_ids: BTreeSet<&'a str>,
+    /// Directories of the packages that the selected files in the graph count for.
+    packages: BTreeSet<&'a str>,
     /// Lists of paths can overlap, so each path is matched once.
     matched_paths: HashMap<&'a str, bool>,
 }
@@ -565,7 +580,7 @@ impl<'a> RuleTarget<'a> {
         let mut selected = Vec::new();
         for package in packages {
             work.step(is_cancelled)?;
-            if !self.package_ids.is_disjoint(&package.possible_owners)
+            if !self.packages.is_disjoint(&package.possible_owners)
                 || self.matches_any_bounded(&package.missing_paths, work, is_cancelled)?
                 || self.matches_any_bounded(&package.files_without_edge, work, is_cancelled)?
             {
@@ -588,7 +603,13 @@ impl<'a> RuleTarget<'a> {
                 None => {
                     let file = match self.layout.files.get(path) {
                         Some(file) => Cow::Borrowed(*file),
-                        None => Cow::Owned(file_at(path, self.layout.owner_of(path))),
+                        None => {
+                            let owner = self.layout.owner_of(path);
+                            Cow::Owned(file_at(
+                                path,
+                                owner.map(|owner| self.layout.packages[owner]),
+                            ))
+                        }
                     };
                     let matches =
                         selector_matches_node_bounded(&file, self.selector, work, is_cancelled)?;

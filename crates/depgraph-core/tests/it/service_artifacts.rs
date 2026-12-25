@@ -201,7 +201,7 @@ fn seed_unlocated_reference(store: &mut Store, root: &Path) -> Result<String> {
             "package_instance",
             "package://b",
             "b",
-            json!({}),
+            json!({"workspace_path": "."}),
         ),
         node_event("unknown:b", "unknown_target", "unknown://b", "b", json!({})),
         json!({

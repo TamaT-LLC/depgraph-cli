@@ -15,11 +15,11 @@ use crate::{
     query::{
         BoundedTraversalResult, CycleLevel, CycleResult, GraphQueryFilter, PathStep,
         QueryPageDiagnostic, TraversalPageItem, TraversalResult, UnresolvedResult, WhyResult,
-        is_cancelled as is_query_cancelled, is_integrity as is_query_integrity,
-        is_resource_exhausted as is_query_resource_exhausted,
+        evidence_without_unlocated_targets, is_cancelled as is_query_cancelled,
+        is_integrity as is_query_integrity, is_resource_exhausted as is_query_resource_exhausted,
         materialize_path_steps_bounded_cancellable, preprocessing_work_limit,
         resolve_selector_bounded_cancellable, tag_selector_argument, traversal_page_items,
-        traverse_bounded_filtered_cancellable, unresolved_evidence,
+        traverse_bounded_filtered_cancellable,
     },
     select_affected_tests,
     service::{
@@ -1844,7 +1844,12 @@ fn unresolved_bounded_with_budget(
         let correlation = correlations.get(site.id.as_str()).copied();
         let site_evidence = evidence
             .remove(site.id.as_str())
-            .map(|records| records.into_iter().map(unresolved_evidence).collect())
+            .map(|records| {
+                records
+                    .into_iter()
+                    .map(evidence_without_unlocated_targets)
+                    .collect()
+            })
             .unwrap_or_default();
         let mut site_phases = phases.remove(site.id.as_str()).unwrap_or_default();
         site_phases.sort_unstable();

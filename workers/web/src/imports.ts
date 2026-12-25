@@ -1082,7 +1082,8 @@ interface PackageEntrySelection {
   targets: ConditionalStringTarget[];
   /**
    * Targets that some branches of the search selected (an environment or a
-   * custom condition), unused because another branch failed. A runtime search does not check that their files exist.
+   * custom condition), unused because another branch failed. A runtime search
+   * does not check that their files exist.
    */
   droppedTargets?: ConditionalStringTarget[];
   /** The search decided every branch. A limit or an unsupported selector ends it early. */
@@ -2582,7 +2583,7 @@ export class ModuleResolver {
    */
   #declaresRepositoryPackage(owner: PackageRecord, declared: string): boolean {
     const target = declaredLocalPath(owner, declared);
-    return target === undefined || (isWithinRoot(this.#root, target) && !/\.t(?:ar\.)?gz$/u.test(target));
+    return target === undefined || (isWithinRoot(this.#root, target) && !/\.(?:tgz|tar|tar\.gz)$/iu.test(target));
   }
 
   /** Where the targets of a resolution lead when all of them are dropped. */
@@ -3401,8 +3402,8 @@ export class ModuleResolver {
  * The missing file of a path alias is not recorded. It matters when the fallback
  * finds nothing either: no target, or only a package that is not installed and
  * that neither the owner nor the root of its workspace depends on, not even for
- * its types. The lockfile
- * and other manifests can hold an unrelated package of the same name.
+ * its types. The lockfile and other manifests can hold an unrelated package of
+ * the same name.
  */
 function afterMissedAlias(fallback: Resolution, dependents: ReadonlyArray<PackageRecord | undefined>): Resolution {
   const isDeclared = (name: string): boolean => dependents.some((record) => (

@@ -438,14 +438,19 @@ cat <<EVENTS
                 _ => {}
             }
         }
-        for (id, kind, locator) in [
-            ("unknown:lib", "unknown_target", "unknown://lib"),
-            ("package:lib", "package_instance", "package://go:lib"),
+        for (id, kind, locator, properties) in [
+            ("unknown:lib", "unknown_target", "unknown://lib", json!({})),
+            (
+                "package:lib",
+                "package_instance",
+                "package://go:lib",
+                json!({"workspace_path": "."}),
+            ),
         ] {
             events.insert(
                 2,
                 json!({"event":"node_upsert","node":{"id":id,"kind":kind,"locator":locator,
-                    "display_name":"lib","properties":{}}}),
+                    "display_name":"lib","properties":properties}}),
             );
         }
         write_worker(cache.path(), events);

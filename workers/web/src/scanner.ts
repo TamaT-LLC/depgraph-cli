@@ -87,6 +87,7 @@ import {
 import {
   discoverWorkspace,
   owningPackage,
+  onlyConfiguresDirectory,
   packageProperties,
   selectPackageInstallCandidates,
   type DependencySection,
@@ -2965,7 +2966,12 @@ export async function scan(
     graph.structureEdge(workspace.workspaceNode, packageNode, "contains", sourceEvidence(record.manifestPath, "workspace-manifest"));
     const manifestNode = graph.fileNode(path.join(record.absolutePath, "package.json"));
     graph.ensureCoverage(manifestNode, record.manifestPath);
-    graph.structureEdge(packageNode, manifestNode, "contains", sourceEvidence(record.manifestPath, "workspace-manifest"));
+    graph.structureEdge(packageNode, manifestNode, "contains", {
+      ...sourceEvidence(record.manifestPath, "workspace-manifest"),
+      // Not on the package node: every unit that emits the node would have to
+      // agree on it, but only the unit of the manifest reads its changes.
+      ...(onlyConfiguresDirectory(record) ? { properties: { directory_manifest: true } } : {}),
+    });
     const manifestSource = record.manifestSource !== undefined
       ? record.manifestSource
       : await readUtf8(root, path.join(record.absolutePath, "package.json"));

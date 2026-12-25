@@ -2105,7 +2105,7 @@ test("references to a workspace package without a located file name the package 
     "packages/app/package.json": JSON.stringify({
       name: "app",
       version: "1.0.0",
-      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", "@types/scope__typed": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.tgz", neighbor: "link:../../../neighbor", unnamed: "workspace:../unnamed" },
+      dependencies: { "@demo/lib": "workspace:*", "@demo/legacy": "workspace:*", "@demo/ranged": "^1.0.0", published: "1.0.0", sealed: "1.0.0", config: "^3.3.9", "alias-published": "^1.0.0", "@types/scope__typed": "^1.0.0", linked: "link:../linked", renamed: "link:../lib", aliased: "workspace:@demo/lib@*", unbuilt: "link:../lib/dist", packed: "file:./vendor/packed-1.0.0.TAR", neighbor: "link:../../../neighbor", unnamed: "workspace:../unnamed" },
       imports: {
         "#lib": "@demo/lib",
         "#own": "./dist/own.js",
@@ -2402,7 +2402,9 @@ test("references to a workspace package without a located file name the package 
   const statusOf = (specifier: string) => sites.find((site) => site.specifier === specifier)?.resolution_status;
   assert.equal(statusOf("@demo/ranged"), "candidates");
   assert.equal(statusOf("#published-again"), "unresolved");
-  const directoryManifests = events.flatMap(({ node }) => node?.properties?.directory_manifest === true ? [node.properties.workspace_path] : []);
+  const directoryManifests = events.flatMap(({ edge }) => (
+    edge?.evidence.flatMap((item: any) => item.properties?.directory_manifest === true ? [path.posix.dirname(item.path)] : []) ?? []
+  ));
   assert.deepEqual(directoryManifests.sort(), ["packages/app/config", "packages/ranged/button", "packages/ranged/menu", "packages/ranged/menu/nested"]);
 });
 
