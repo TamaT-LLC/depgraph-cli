@@ -30,19 +30,14 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
     sorted_within_limit(imports)
 }
 
-/// Collects what an Astro file can load. An apostrophe in the markup looks like
-/// the start of a string, so scripts and `import()` calls are also read on their
-/// own. An extra dependency only makes the plan rerun more than it needs to.
-pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
-    let mut imports = extract(text)?;
+/// Collects what the template of an Astro file may load. An apostrophe in the
+/// markup looks like the start of a string and hides code from [`extract`], so
+/// scripts and `import()` calls are read on their own. Prose and scripts that
+/// Astro does not process can match too.
+pub(super) fn extract_astro_template(text: &str) -> Result<Vec<String>> {
+    let mut imports = Vec::new();
     for script in text.split("<script").skip(1) {
-        // Astro bundles a script only when `src` is its only attribute. Here `src`
-        // only has to come first, so attributes after it can add a dependency.
-        imports.extend(
-            leading_src_value(script)
-                .filter(|source| is_bundled_script_source(source))
-                .map(str::to_owned),
-        );
+        imports.extend(leading_src_value(script).map(str::to_owned));
         if let Some((_, body)) = script.split_once('>') {
             imports.extend(extract(
                 body.split_once("</script").map_or(body, |(code, _)| code),
@@ -97,12 +92,6 @@ fn leading_src_value(attributes: &str) -> Option<&str> {
             .split(|character: char| character.is_ascii_whitespace() || character == '>')
             .next()
     })
-}
-
-/// Astro leaves remote scripts and the files of `public/` as they are. A path
-/// from the project root, such as `/src/a.ts`, stays in the same package.
-fn is_bundled_script_source(source: &str) -> bool {
-    !source.is_empty() && !source.starts_with(['/', '{']) && !source.contains("://")
 }
 
 fn sorted_within_limit(mut imports: Vec<String>) -> Result<Vec<String>> {
@@ -524,61 +513,37 @@ mod tests {
     }
 
     #[test]
-    fn includes_the_scripts_that_an_astro_template_loads() -> Result<()> {
-        let text = r#"---
-import Card from "../Card.astro";
----
-<Card />
-<script src="../../../ui/src/double.ts"></script>
+    fn finds_what_an_astro_template_loads_after_an_apostrophe() -> Result<()> {
+        let text = r#"<p>Don't panic</p>
+<script src="./double.ts"></script>
 <script
-  src = '@fixture/ui/single'></script>
+  src = './single.ts'></script>
 <script src=`./template.ts`></script>
 <script src=./unquoted.ts></script>
 <script hoist src="./hoisted.ts"></script>
-<script src="/public.js"></script>
-<script src="https://example.com/remote.js"></script>
-<script src=""></script>
-<script src={"./expression.ts"}></script>
 <script is:inline src="./inline.js"></script>
 <script-list src="./element.ts"></script-list>
-<script>import "./body";</script>
-"#;
-        assert_eq!(
-            extract_astro(text)?,
-            [
-                "../../../ui/src/double.ts",
-                "../Card.astro",
-                "./body",
-                "./hoisted.ts",
-                "./template.ts",
-                "./unquoted.ts",
-                "@fixture/ui/single"
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn finds_astro_imports_after_markup_that_looks_like_an_open_string() -> Result<()> {
-        let text = r#"<p>Don't panic</p>
 {(await import("./expression")).value}
 {import ("./spaced")}
 {import(/* import later */ "./important")}
-{import(/* @vite-ignore */ "./commented")}
 <script>
   import { track } from "./track";
   import './effect';
 </script>
 "#;
         assert_eq!(
-            extract_astro(text)?,
+            extract_astro_template(text)?,
             [
-                "./commented",
+                "./double.ts",
                 "./effect",
                 "./expression",
+                "./hoisted.ts",
                 "./important",
+                "./single.ts",
                 "./spaced",
-                "./track"
+                "./template.ts",
+                "./track",
+                "./unquoted.ts"
             ]
         );
         Ok(())

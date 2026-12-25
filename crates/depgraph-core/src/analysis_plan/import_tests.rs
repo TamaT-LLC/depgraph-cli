@@ -235,6 +235,27 @@ fn astro_script_sources_tie_the_page_to_the_package_they_load() -> Result<()> {
 }
 
 #[test]
+fn astro_text_that_only_looks_like_an_import_is_not_an_unknown_dependency() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(temp.path(), "package.json", r#"{"name":"site"}"#)?;
+    write(
+        temp.path(),
+        "src/pages/index.astro",
+        "<p>Don't load it with import('your-library')</p>\n\
+         <script src=\"analytics.js\" defer></script>\n\
+         <script src=\"https://example.com/remote.js\"></script>\n",
+    )?;
+    let plan = plan(temp.path())?;
+    let site = executable(&plan, ".");
+    assert!(
+        !site.unknown_dependencies,
+        "{:?}",
+        site.dependency_references
+    );
+    Ok(())
+}
+
+#[test]
 fn alias_inheritance_preserves_definition_origin_and_does_not_hide_missing_targets() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(

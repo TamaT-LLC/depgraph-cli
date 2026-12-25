@@ -2686,11 +2686,11 @@ fn add_static_source_imports(
                 .extend(web_inputs.config_sources(path).cloned());
         }
         let imports = match adapter {
-            AnalysisAdapter::Go => extract_go_imports(root, path)?,
+            AnalysisAdapter::Go => SourceImports::certain(extract_go_imports(root, path)?),
             AnalysisAdapter::Web => extract_web_imports(root, path)?,
-            AnalysisAdapter::Rust => Vec::new(),
+            AnalysisAdapter::Rust => SourceImports::default(),
         };
-        if imports.is_empty() {
+        if imports.certain.is_empty() && imports.possible.is_empty() {
             continue;
         }
         let go_resolution = GoImportResolutionContext {
@@ -2702,7 +2702,15 @@ fn add_static_source_imports(
             active_workspace_member_ids: context.active_go_workspace,
             source_unit_id: &owner_id,
         };
-        for specifier in imports {
+        let certain = imports
+            .certain
+            .into_iter()
+            .map(|specifier| (specifier, true));
+        let possible = imports
+            .possible
+            .into_iter()
+            .map(|specifier| (specifier, false));
+        for (specifier, is_certain) in certain.chain(possible) {
             let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
                 .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
                 .flatten();
@@ -2772,6 +2780,10 @@ fn add_static_source_imports(
                     &go_resolution,
                 )
             };
+            // Text that only looks like an import must not count as an unknown dependency.
+            if !is_certain && resolution != AnalysisDependencyResolution::Resolved {
+                continue;
+            }
             references
                 .entry(owner_id.clone())
                 .or_default()
@@ -2926,18 +2938,39 @@ fn extract_go_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     Ok(imports)
 }
 
-fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
+#[derive(Default)]
+struct SourceImports {
+    certain: Vec<String>,
+    /// Read from text that may not be code, so these count only when they
+    /// resolve to a unit. Such a dependency at worst reruns more than needed.
+    possible: Vec<String>,
+}
+
+impl SourceImports {
+    fn certain(certain: Vec<String>) -> Self {
+        Self {
+            certain,
+            possible: Vec::new(),
+        }
+    }
+}
+
+fn extract_web_imports(root: &Path, path: &str) -> Result<SourceImports> {
     // Plain Markdown is still an owned source, but fenced documentation is
     // not an executable JavaScript module. MDX keeps its real ESM imports.
     if path.ends_with(".md") {
-        return Ok(Vec::new());
+        return Ok(SourceImports::default());
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
-    if path.ends_with(".astro") {
-        return web_imports::extract_astro(&text);
-    }
-    web_imports::extract(&text)
+    Ok(SourceImports {
+        certain: web_imports::extract(&text)?,
+        possible: if path.ends_with(".astro") {
+            web_imports::extract_astro_template(&text)?
+        } else {
+            Vec::new()
+        },
+    })
 }
 
 fn web_import_package_name(specifier: &str) -> &str {
