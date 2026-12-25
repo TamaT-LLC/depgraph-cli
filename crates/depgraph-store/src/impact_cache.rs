@@ -6,7 +6,10 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{Store, snapshot::Sha256BufferedWriter};
+use super::{
+    Store,
+    snapshot::{CanonicalJsonSink, Sha256BufferedWriter},
+};
 
 pub const IMPACT_QUERY_CACHE_CONTRACT_VERSION: u32 = 1;
 pub const IMPACT_QUERY_CACHE_MAX_ENTRIES: usize = 128;

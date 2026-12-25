@@ -15,9 +15,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{
     COMPACT_EVIDENCE_ENCODING_V1, COMPACT_EVIDENCE_REQUEST_ENV, CompactEvidenceDecoder,
-    CompletenessLevel, EvidenceKind, MAX_EVENT_LINE_BYTES, Phase, Precision, ProtocolError,
-    ProtocolEvent, ProtocolValidator, ResolutionStatus, ValidatedDelta, WorkerDeltaRequest,
-    validate_delta_ndjson, validate_semantic_contract,
+    CompletenessLevel, EvidenceKind, GraphObjects, MAX_EVENT_LINE_BYTES, Phase, Precision,
+    ProtocolError, ProtocolEvent, ProtocolValidator, ResolutionStatus, ValidatedDelta,
+    ValidatedProtocol, WorkerDeltaRequest, validate_delta_ndjson, validate_semantic_contract,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,6 +30,7 @@ use tokio::{
 use walkdir::WalkDir;
 
 mod events;
+use events::AcceptedEvents;
 pub(crate) use events::EncodedEvent;
 pub use events::WorkerEvents;
 
@@ -3507,38 +3508,38 @@ fn parse_events_with_expansion_limit(
     expansion_limit: usize,
 ) -> ParsedProtocol {
     let line_limit = configured_line_limit.min(MAX_EVENT_LINE_BYTES);
-    let lines =
-        stdout
-            .split(|byte| *byte == b'\n')
-            .enumerate()
-            .filter_map(|(line_index, mut line)| {
-                if line.last() == Some(&b'\r') {
-                    line = &line[..line.len() - 1];
-                }
-                if line.iter().all(u8::is_ascii_whitespace) {
-                    return None;
-                }
-                let line_number = line_index + 1;
-                if line.len() > line_limit {
-                    return Some((line_number, DecodedProtocolLine::LineTooLong));
-                }
-                match serde_json::from_slice(line) {
-                    Ok(event) => Some((line_number, DecodedProtocolLine::Event(event))),
-                    Err(error) => Some((
-                        line_number,
-                        DecodedProtocolLine::Malformed(error.to_string()),
-                    )),
-                }
-            });
-    validate_parsed_protocol_events(
-        lines,
-        expected_scan_id,
-        expected_adapter,
-        root,
-        line_limit,
-        expected_adapter_version,
-        release_attested,
-        expansion_limit,
+    let lines = stdout
+        .split(|byte| *byte == b'\n')
+        .enumerate()
+        .map(|(line_index, line)| (line_index + 1, line.strip_suffix(b"\r").unwrap_or(line)))
+        .filter(|(_, line)| !line.iter().all(u8::is_ascii_whitespace))
+        .collect::<Vec<_>>();
+    let decode = |line: &[u8]| {
+        if line.len() > line_limit {
+            return DecodedProtocolLine::LineTooLong;
+        }
+        match serde_json::from_slice::<ProtocolEvent>(line) {
+            Ok(event) => DecodedProtocolLine::Event(event),
+            Err(error) => DecodedProtocolLine::Malformed(error.to_string()),
+        }
+    };
+    // The checks depend on every earlier event, but decoding a line does not.
+    depgraph_store::map_ahead(
+        &lines,
+        || (),
+        |(), (line_number, line)| (*line_number, decode(line)),
+        |lines| {
+            validate_parsed_protocol_events(
+                lines,
+                expected_scan_id,
+                expected_adapter,
+                root,
+                line_limit,
+                expected_adapter_version,
+                release_attested,
+                expansion_limit,
+            )
+        },
     )
 }
 
@@ -3569,7 +3570,7 @@ fn validate_parsed_protocol_events(
     } else {
         ProtocolValidator::for_safe_scan().without_graph_event_retention()
     };
-    let mut accepted = WorkerEvents::default();
+    let mut accepted = AcceptedEvents::default();
     let mut web_profiles = BTreeSet::new();
     let mut web_definition_profiles = BTreeSet::new();
     let mut web_import_type_profiles = BTreeSet::new();
@@ -4197,7 +4198,7 @@ fn validate_parsed_protocol_events(
         saw_web_framework_semantic_delta |= current_web_framework_semantic_delta;
         if let Err(error) = validator.push_observed(event, |event| {
             if !retain_typed_prefix {
-                accepted.push_protocol(event);
+                accepted.push(event);
             }
         }) {
             if let Some(site_id) = current_site_closure {
@@ -4222,12 +4223,17 @@ fn validate_parsed_protocol_events(
             web_framework_node_ids.insert(node_id);
         }
     }
+    // The validator keeps every graph object that `accepted` refers to.
+    let encode_accepted =
+        |objects: GraphObjects<'_>| (!retain_typed_prefix).then(|| accepted.encode(objects));
     let mut prefix;
+    let encoded;
     if parse_error.is_none() {
         if !matches!(
             validator.validated_events().last(),
             Some(ProtocolEvent::ScanCompleted(_))
         ) {
+            encoded = encode_accepted(validator.graph_objects());
             prefix = validator.validated_events().to_vec();
             parse_error = Some(format!(
                 "incomplete protocol stream: {}",
@@ -4270,7 +4276,8 @@ fn validate_parsed_protocol_events(
                         failure_kind = Some(WorkerFailureKind::MalformedProtocol);
                         security_violation = true;
                     }
-                    prefix = protocol.events;
+                    encoded = None;
+                    prefix = into_events(protocol);
                 }
                 Ok(protocol) => {
                     if let Err(error) = validate_cross_language_worker_protocol(&protocol) {
@@ -4280,7 +4287,8 @@ fn validate_parsed_protocol_events(
                         failure_kind = Some(WorkerFailureKind::MalformedProtocol);
                         security_violation = true;
                     }
-                    prefix = protocol.events;
+                    encoded = encode_accepted(protocol.graph_objects());
+                    prefix = into_events(protocol);
                 }
                 Err(_) => {
                     unreachable!("scan_completed leaves the protocol validator completed")
@@ -4288,6 +4296,7 @@ fn validate_parsed_protocol_events(
             }
         }
     } else {
+        encoded = encode_accepted(validator.graph_objects());
         prefix = validator.validated_events().to_vec();
     }
     if enforce_web_definition_graph && parse_error.is_some() {
@@ -4303,21 +4312,37 @@ fn validate_parsed_protocol_events(
             );
         }
     }
-    let events = if retain_typed_prefix {
-        let mut events = WorkerEvents::default();
-        for event in prefix {
-            events.push_protocol(&event);
-        }
-        events
-    } else {
-        accepted
-    };
+    let events = encoded.unwrap_or_else(|| WorkerEvents::from_protocol(&prefix));
     ParsedProtocol {
         events,
         error: parse_error,
         failure_kind,
         security_violation,
     }
+}
+
+/// The objects of a stream that are worth freeing on several threads.
+const LARGE_STREAM_OBJECTS: usize = 10_000;
+
+/// Takes the events out of `protocol` and frees its objects, on several threads
+/// after a large stream.
+fn into_events(protocol: ValidatedProtocol) -> Vec<ProtocolEvent> {
+    let ValidatedProtocol {
+        events,
+        nodes,
+        sites,
+        edges,
+        ..
+    } = protocol;
+    if nodes.len() + sites.len() + edges.len() < LARGE_STREAM_OBJECTS {
+        return events;
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(move || drop(nodes));
+        scope.spawn(move || drop(sites));
+        drop(edges);
+    });
+    events
 }
 
 #[cfg(test)]

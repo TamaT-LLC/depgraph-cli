@@ -8,10 +8,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use depgraph_protocol::{GraphEventKind, JsonTape};
 use depgraph_store::{
-    AnalysisCoverageSummary, AnalysisUnitLedgerRecord, CacheEventRecord, CacheLayer,
-    CompletedScanSnapshot, CoverageRecord, DiagnosticRecord, ScanHealthProvenance,
-    ScanOperationStagingIdentity, Store, ValidatedScan, ValidatedScanCacheHit,
+    AnalysisCoverageSummary, AnalysisUnitLedgerRecord, AnalysisUnitResult, CacheEventRecord,
+    CacheLayer, CompletedScanSnapshot, CoverageRecord, DiagnosticRecord, GraphRecordIdentity,
+    ScanHealthProvenance, ScanOperationStagingIdentity, Store, ValidatedScan,
+    ValidatedScanCacheHit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +23,7 @@ use tokio::task::{Id, JoinError, JoinSet};
 use uuid::Uuid;
 
 use crate::{
+    analysis_canonical::SourceBatchAliases,
     analysis_execution::{
         AnalysisExecutionContext, AnalysisExecutionProgress, AnalysisInputValidation,
         AnalysisWorkItem, TypedReferenceFingerprint, execute_analysis_units,
@@ -3037,103 +3040,192 @@ struct NodeIdKindFields<'a> {
     kind: Option<Cow<'a, str>>,
 }
 
-#[derive(Debug)]
-struct Sha256Writer {
-    hasher: Sha256,
-}
-
-impl Sha256Writer {
-    fn new() -> Self {
-        Self {
-            hasher: Sha256::new(),
-        }
-    }
-
-    fn finish(self) -> [u8; 32] {
-        self.hasher.finalize().into()
-    }
-}
-
-impl Write for Sha256Writer {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn write_canonical_json_stream(value: &Value, writer: &mut impl Write) -> std::io::Result<()> {
-    match value {
-        Value::Object(object) => {
-            let mut entries: Vec<(&str, &Value)> = object
-                .iter()
-                .map(|(key, value)| (key.as_str(), value))
-                .collect();
-            entries.sort_unstable_by_key(|(key, _)| *key);
-            writer.write_all(b"{")?;
-            for (index, (key, value)) in entries.into_iter().enumerate() {
-                if index > 0 {
-                    writer.write_all(b",")?;
-                }
-                serde_json::to_writer(&mut *writer, key).map_err(std::io::Error::other)?;
-                writer.write_all(b":")?;
-                write_canonical_json_stream(value, writer)?;
-            }
-            writer.write_all(b"}")
-        }
-        Value::Array(items) => {
-            writer.write_all(b"[")?;
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    writer.write_all(b",")?;
-                }
-                write_canonical_json_stream(item, writer)?;
-            }
-            writer.write_all(b"]")
-        }
-        scalar => serde_json::to_writer(&mut *writer, scalar).map_err(std::io::Error::other),
-    }
-}
-
 /// Computes `Sha256::digest(canonical_json(value).as_bytes())` directly without
 /// deep-cloning the JSON value tree or allocating a serialized `String`.
 fn canonical_sha256_value(value: &Value) -> [u8; 32] {
-    let mut writer = BufWriter::with_capacity(4096, Sha256Writer::new());
-    write_canonical_json_stream(value, &mut writer)
-        .expect("writing canonical JSON into Sha256 cannot fail");
-    writer
-        .into_inner()
-        .expect("flushing canonical JSON into Sha256 cannot fail")
-        .finish()
+    depgraph_protocol::canonical_json_sha256(value)
 }
 
-fn check_global_upsert(
+/// Refuses a `profile_declared` event that declares a profile differently than
+/// another worker or an earlier event, and adds it to `delta` otherwise.
+fn check_profile_upsert(
     event: &Value,
     existing: &BTreeMap<(String, String), [u8; 32]>,
     delta: &mut BTreeMap<(String, String), [u8; 32]>,
     merged_profiles: &BTreeSet<String>,
-    merged_nodes: &BTreeSet<String>,
 ) -> Result<()> {
-    if let Some((kind, object)) = upsert_object(event) {
-        let id = object
-            .get("id")
-            .and_then(Value::as_str)
-            .context("upsert object is missing id")?;
-        let key = (kind.to_owned(), id.to_owned());
-        let serialized = canonical_sha256_value(object);
-        if let Some(previous) = existing.get(&key).or_else(|| delta.get(&key))
-            && previous != &serialized
-            && !((kind == "profile" && merged_profiles.contains(id))
-                || (kind == "node" && merged_nodes.contains(id)))
-        {
-            anyhow::bail!("conflicting cross-worker {kind} upsert for {id}");
-        }
-        delta.insert(key, serialized);
+    if event["event"] != "profile_declared" {
+        return Ok(());
     }
+    let Some(profile) = event.get("profile") else {
+        return Ok(());
+    };
+    let id = profile
+        .get("id")
+        .and_then(Value::as_str)
+        .context("upsert object is missing id")?;
+    let key = ("profile".to_owned(), id.to_owned());
+    let digest = canonical_sha256_value(profile);
+    if let Some(previous) = existing.get(&key).or_else(|| delta.get(&key))
+        && previous != &digest
+        && !merged_profiles.contains(id)
+    {
+        anyhow::bail!("conflicting cross-worker profile upsert for {id}");
+    }
+    delta.insert(key, digest);
     Ok(())
+}
+
+/// A graph event with the identity of its record, once it is finished.
+struct GraphEvent {
+    encoded: EncodedEvent,
+    /// Its place among the graph events of the worker.
+    position: usize,
+    record: GraphRecordIdentity,
+    /// Whether the record was merged with one of an earlier worker.
+    merged: bool,
+    failure: Option<anyhow::Error>,
+}
+
+/// Finishes `events` in place, on several threads when there are many.
+/// Returns the events before the first failure along with it.
+fn finish_graph_events(
+    events: impl Iterator<Item = EncodedEvent>,
+    aliases: Option<&SourceBatchAliases>,
+    previous_web_nodes: &HashMap<String, Value>,
+) -> (Vec<GraphEvent>, Result<()>) {
+    let mut events = events
+        .enumerate()
+        .map(|(position, encoded)| GraphEvent {
+            encoded,
+            position,
+            record: GraphRecordIdentity::default(),
+            merged: false,
+            failure: None,
+        })
+        .collect::<Vec<_>>();
+    depgraph_store::update_all(&mut events, JsonTape::default, |tape, event| {
+        event.failure = finish_graph_event(event, aliases, previous_web_nodes, tape).err();
+    });
+    let failed = events.iter().position(|event| event.failure.is_some());
+    let failure = failed.and_then(|failed| {
+        events.truncate(failed + 1);
+        events.pop()?.failure
+    });
+    (events, failure.map_or(Ok(()), Err))
+}
+
+/// Applies `aliases` to a graph event, merges its node with what an earlier
+/// worker stored of it, and identifies its record.
+fn finish_graph_event(
+    event: &mut GraphEvent,
+    aliases: Option<&SourceBatchAliases>,
+    previous_web_nodes: &HashMap<String, Value>,
+    tape: &mut JsonTape,
+) -> Result<()> {
+    let is_node = event.encoded.name() == Some("node_upsert");
+    let may_share_node = is_node && !previous_web_nodes.is_empty();
+    let json = event.encoded.as_json();
+    let normalized = if may_share_node {
+        None
+    } else {
+        aliases.map_or(Some(Cow::Borrowed(json)), |aliases| {
+            aliases.normalized_graph_event(json, is_node, tape)
+        })
+    };
+    match normalized {
+        Some(Cow::Borrowed(_)) => {}
+        Some(Cow::Owned(json)) => event.encoded.replace_json(json),
+        None => {
+            let mut value = event.encoded.value()?;
+            if let Some(aliases) = aliases {
+                aliases.normalize(&mut value)?;
+            }
+            event.merged = may_share_node && merge_shared_node(&mut value, previous_web_nodes)?;
+            event.encoded = EncodedEvent::from_value(&value);
+        }
+    }
+    event.record = GraphRecordIdentity::of_event(event.encoded.as_json(), tape)?;
+    Ok(())
+}
+
+/// Merges a shared node with what an earlier worker stored of it.
+fn merge_shared_node(
+    event: &mut Value,
+    previous_web_nodes: &HashMap<String, Value>,
+) -> Result<bool> {
+    let node = &event["node"];
+    if !node["properties"]["profile_ids"].is_array()
+        || !matches!(
+            node["kind"].as_str(),
+            Some("file" | "symbol" | "type" | "external_system")
+        )
+    {
+        return Ok(false);
+    }
+    let id = node["id"].as_str().context("semantic node has no ID")?;
+    let Some(previous) = previous_web_nodes.get(id) else {
+        return Ok(false);
+    };
+    crate::analysis_canonical::merge_shared_web_node(previous, &mut event["node"])?;
+    Ok(true)
+}
+
+/// Refuses the first of `events` that upserts a record differently than
+/// another worker or an earlier event, and adds the others to `delta`. The
+/// events have one name and come by ID and then by position.
+fn check_graph_upserts(
+    events: &[GraphEvent],
+    existing: &BTreeMap<(String, String), [u8; 32]>,
+    delta: &mut BTreeMap<(String, String), [u8; 32]>,
+) -> Result<()> {
+    let kind = events
+        .first()
+        .and_then(|event| GraphEventKind::of_event_name(event.encoded.name()?))
+        .context("event is not a graph event")?
+        .record_key();
+    let mut upserts = Vec::with_capacity(events.len());
+    let mut refused = None::<&GraphEvent>;
+    for same_id in events.chunk_by(|left, right| left.record.id == right.record.id) {
+        let conflict = match &same_id[0].record.id {
+            // An event without an ID is refused below.
+            None => Some(&same_id[0]),
+            Some(id) => {
+                let key = (kind.to_owned(), id.clone());
+                let conflict = conflicting_upsert(same_id, existing.get(&key));
+                upserts.push((key, same_id[same_id.len() - 1].record.digest));
+                conflict
+            }
+        };
+        refused = refused
+            .into_iter()
+            .chain(conflict)
+            .min_by_key(|event| event.position);
+    }
+    if let Some(event) = refused {
+        let id = event
+            .record
+            .id
+            .as_deref()
+            .context("upsert object is missing id")?;
+        anyhow::bail!("conflicting cross-worker {kind} upsert for {id}");
+    }
+    delta.append(&mut upserts.into_iter().collect());
+    Ok(())
+}
+
+/// The first of the upserts of one record that differs from what another
+/// worker `stored`, or else from the first upsert. A record that was merged may
+/// differ, and so may its later upserts.
+fn conflicting_upsert<'a>(
+    upserts: &'a [GraphEvent],
+    stored: Option<&[u8; 32]>,
+) -> Option<&'a GraphEvent> {
+    let expected = stored.unwrap_or(&upserts[0].record.digest);
+    upserts
+        .iter()
+        .take_while(|upsert| !upsert.merged)
+        .find(|upsert| &upsert.record.digest != expected)
 }
 
 fn ingest_worker_output(
@@ -3153,10 +3245,10 @@ fn ingest_worker_output(
         output.stderr_truncated,
     )?;
     let worker_error = output.error.clone();
-    // Node, site, edge, and diagnostic events stay compact and are parsed once
-    // on the fly inside the Store transaction stream; a large stream held as
-    // JSON values dominated the core's memory (#598). The few events before and
-    // after them are parsed once.
+    // Node, site, edge, and diagnostic events stay JSON text; a large stream
+    // held as JSON values dominated the core's memory (#598). They are finished
+    // and identified here, and the Store reads their rows from the text. The few
+    // events before and after them are parsed once.
     let mut buckets: [Vec<EncodedEvent>; INGEST_ORDER.len()] = Default::default();
     for event in output.events.into_encoded() {
         if let Some(rank) = event
@@ -3237,7 +3329,7 @@ fn ingest_worker_output(
         tail = control.split_off(head_len);
         head = control;
     }
-    let aliases = crate::analysis_canonical::SourceBatchAliases::collect(&head)?;
+    let aliases = SourceBatchAliases::collect(&head)?;
     if let Some(aliases) = aliases.as_ref() {
         for event in &mut head {
             aliases.normalize(event)?;
@@ -3253,7 +3345,6 @@ fn ingest_worker_output(
                     == "depgraph-analysis-unit-v2"
         });
     let mut merged_profiles = BTreeSet::new();
-    let mut merged_nodes = BTreeSet::new();
     for event in &mut head {
         if event["event"] != "profile_declared"
             || event["profile"]["properties"]["analysis_unit_contract"]
@@ -3337,121 +3428,72 @@ fn ingest_worker_output(
     let mut global_upsert_delta = BTreeMap::new();
     if let Some(existing) = global_upserts.as_deref() {
         for event in &head {
-            check_global_upsert(
-                event,
-                existing,
-                &mut global_upsert_delta,
-                &merged_profiles,
-                &merged_nodes,
-            )?;
-        }
-        for event in &tail {
-            check_global_upsert(
-                event,
-                existing,
-                &mut global_upsert_delta,
-                &merged_profiles,
-                &merged_nodes,
-            )?;
+            check_profile_upsert(event, existing, &mut global_upsert_delta, &merged_profiles)?;
         }
     }
-    let in_ledger = match ledger_identity.as_ref() {
-        Some((unit_id, unit_root, stage, chunk_id)) => {
-            store.analysis_unit_ledger_contains(scan_id, unit_id, unit_root, stage, chunk_id)?
-        }
-        None => false,
-    };
+    let graph_events = [nodes_bucket, sites_bucket, edges_bucket, diagnostics_bucket]
+        .into_iter()
+        .flatten();
+    let (mut graph_events, finished) =
+        finish_graph_events(graph_events, aliases.as_ref(), &previous_web_nodes);
+    for events in
+        graph_events.chunk_by_mut(|left, right| left.encoded.name() == right.encoded.name())
     {
-        let existing_upserts = global_upserts.as_deref();
-        let aliases_ref = aliases.as_ref();
-        let previous_web_nodes_ref = &previous_web_nodes;
-        let merged_profiles_ref = &merged_profiles;
-        let global_upsert_delta_ref = &mut global_upsert_delta;
-        let merged_nodes_ref = &mut merged_nodes;
-        let graph_stream = nodes_bucket
-            .into_iter()
-            .map(|event| (true, event))
-            .chain(
-                sites_bucket
-                    .into_iter()
-                    .chain(edges_bucket)
-                    .chain(diagnostics_bucket)
-                    .map(|event| (false, event)),
-            )
-            .map(move |(is_node, event)| -> Result<Cow<'_, Value>> {
-                let mut value = event.value()?;
-                if let Some(aliases) = aliases_ref {
-                    aliases.normalize(&mut value)?;
-                }
-                if is_node
-                    && merge_web_memberships
-                    && !previous_web_nodes_ref.is_empty()
-                    && value["node"]["properties"]["profile_ids"].is_array()
-                    && matches!(
-                        value["node"]["kind"].as_str(),
-                        Some("file" | "symbol" | "type" | "external_system")
-                    )
-                {
-                    let id = value["node"]["id"]
-                        .as_str()
-                        .context("semantic node has no ID")?
-                        .to_owned();
-                    if let Some(previous) = previous_web_nodes_ref.get(&id) {
-                        crate::analysis_canonical::merge_shared_web_node(
-                            previous,
-                            &mut value["node"],
-                        )?;
-                        merged_nodes_ref.insert(id);
-                    }
-                }
-                if let Some(existing) = existing_upserts {
-                    check_global_upsert(
-                        &value,
-                        existing,
-                        global_upsert_delta_ref,
-                        merged_profiles_ref,
-                        merged_nodes_ref,
-                    )?;
-                }
-                Ok(Cow::Owned(value))
-            });
-        let ordered = head
-            .iter()
-            .map(|event| Ok(Cow::Borrowed(event)))
-            .chain(graph_stream)
-            .chain(tail.iter().map(|event| Ok(Cow::Borrowed(event))));
-        if let Some((unit_id, unit_root, stage, chunk_id)) = ledger_identity
-            && in_ledger
+        // The store keeps nodes, sites and edges in ID order, so writing them in
+        // that order touches each of its pages once. Events with one ID keep
+        // their order, because the last one wins.
+        events.sort_by(|left, right| left.record.id.cmp(&right.record.id));
+        if let Some(existing) = global_upserts.as_deref() {
+            check_graph_upserts(events, existing, &mut global_upsert_delta)?;
+        }
+        if events[0].encoded.name() == Some("diagnostic") {
+            // The position of a diagnostic becomes its ordinal.
+            events.sort_unstable_by_key(|event| event.position);
+        }
+    }
+    finished?;
+    let mut graph_events = graph_events
+        .into_iter()
+        .map(|event| event.encoded.into_json())
+        .collect::<Vec<_>>();
+    // The list still has the room of the larger events.
+    graph_events.shrink_to_fit();
+    let ledger = match &ledger_identity {
+        Some((unit_id, unit_root, stage, chunk_id))
+            if store
+                .analysis_unit_ledger_contains(scan_id, unit_id, unit_root, stage, chunk_id)? =>
         {
-            store.ingest_event_stream_with_analysis_unit(
-                scan_id,
-                ordered,
-                &unit_id,
-                &unit_root,
-                &stage,
-                &chunk_id,
-                if worker_error.is_some() {
+            Some(AnalysisUnitResult {
+                unit_id,
+                unit_root,
+                stage,
+                chunk_id,
+                status: if worker_error.is_some() {
                     "failed"
                 } else {
                     "completed"
                 },
-                false,
-                worker_error.as_deref(),
-            )?;
-        } else {
-            // Keep the legacy ingestion contract for callers that pass a
-            // worker-prefixed stream without initializing a unit ledger.
-            // Scheduled attempts always initialize the row above, so this
-            // fallback cannot make an unplanned unit complete an attempt.
-            store.ingest_event_stream(ordered)?;
+                reused: false,
+                error: worker_error.as_deref(),
+            })
         }
-    }
+        // Keep the legacy ingestion contract for callers that pass a
+        // worker-prefixed stream without initializing a unit ledger.
+        // Scheduled attempts always initialize the row above, so this
+        // fallback cannot make an unplanned unit complete an attempt.
+        _ => None,
+    };
+    store.ingest_graph_events(scan_id, &head, graph_events, &tail, ledger.as_ref())?;
 
     // The Store transaction is the commit point for the in-memory indexes as
     // well.  A failed event batch must not leave a global upsert, file
     // coverage entry, or deferred completion visible to a later unit.
     if let Some(global_upserts) = global_upserts {
-        global_upserts.extend(global_upsert_delta);
+        if global_upserts.is_empty() {
+            *global_upserts = global_upsert_delta;
+        } else {
+            global_upserts.extend(global_upsert_delta);
+        }
     }
     if let Some(file_coverage_ledgers) = file_coverage_ledgers {
         file_coverage_ledgers.extend(file_coverage_delta);
@@ -3688,17 +3730,6 @@ fn remove_coverage_reason(event: &mut Value, reason: &str) -> Result<()> {
     };
     reasons.retain(|value| value.as_str() != Some(reason));
     Ok(())
-}
-
-fn upsert_object(event: &Value) -> Option<(&'static str, &Value)> {
-    match event.get("event").and_then(Value::as_str) {
-        Some("profile_declared") => event.get("profile").map(|value| ("profile", value)),
-        Some("node_upsert") => event.get("node").map(|value| ("node", value)),
-        Some("dependency_site") => event.get("site").map(|value| ("site", value)),
-        Some("edge_upsert") => event.get("edge").map(|value| ("edge", value)),
-        Some("diagnostic") => event.get("diagnostic").map(|value| ("diagnostic", value)),
-        _ => None,
-    }
 }
 
 fn add_core_diagnostic(

@@ -7,6 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::read::evidence_order;
+
 use super::{
     CoverageRecord, DiagnosticRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord,
     ProfileRecord, SiteRecord, SnapshotSource, Store, canonical_effective_input_id,
@@ -1020,12 +1022,7 @@ fn normalize_runtime_delta(delta: &mut RuntimeSessionDelta) {
     delta.nodes.sort_by(|left, right| left.id.cmp(&right.id));
     delta.sites.sort_by(|left, right| left.id.cmp(&right.id));
     delta.edges.sort_by(|left, right| left.id.cmp(&right.id));
-    delta.evidence.sort_by(|left, right| {
-        left.owner_type
-            .cmp(&right.owner_type)
-            .then(left.owner_id.cmp(&right.owner_id))
-            .then(left.ordinal.cmp(&right.ordinal))
-    });
+    delta.evidence.sort_by(evidence_order);
     delta.diagnostics.sort_by(|left, right| {
         left.ordinal
             .cmp(&right.ordinal)

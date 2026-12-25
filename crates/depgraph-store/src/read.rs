@@ -8,6 +8,7 @@
 //! sibling modules (e.g. `cache`) call across module boundaries are
 //! `pub(crate)`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -24,7 +25,9 @@ use crate::{
     DiagnosticSampleSummaryRecord, DiagnosticSummaryRecord, EdgeRecord, EvidenceRecord,
     FileCoverageRecord, FileCoverageSummaryRecord, GraphSnapshot, GraphTopology, GraphTopologyEdge,
     GraphTopologyNode, NodeRecord, ProfileRecord, ScanAttemptSummaryRecord, ScanRecord, SiteRecord,
-    required_str, runtime, union_coverage,
+    required_str,
+    row_scan::{RecordTable, RowCells, load_records},
+    runtime, union_coverage,
 };
 
 pub(crate) fn load_scan_attempt_summary(
@@ -475,36 +478,27 @@ pub(crate) fn load_profiles(connection: &Connection, scan_id: &str) -> Result<Ve
     .collect()
 }
 
-pub(crate) fn load_nodes(connection: &Connection, scan_id: &str) -> Result<Vec<NodeRecord>> {
-    let mut records = Vec::new();
-    visit_nodes(connection, scan_id, |record| {
-        records.push(record);
-        Ok(())
-    })?;
-    Ok(records)
+pub(crate) const NODES: RecordTable = RecordTable {
+    name: "nodes",
+    columns: &["id", "kind", "locator", "display_name", "properties_json"],
+    key: "id",
+};
+
+pub(crate) fn node_record(row: RowCells<'_>) -> Result<NodeRecord> {
+    let properties = row.json(4)?;
+    Ok(NodeRecord {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        locator: row.get(2)?,
+        display_name: row.get(3)?,
+        properties,
+    })
 }
 
-pub(crate) fn visit_nodes(
-    connection: &Connection,
-    scan_id: &str,
-    mut visit: impl FnMut(NodeRecord) -> Result<()>,
-) -> Result<()> {
-    let mut statement = connection.prepare_cached(
-        "SELECT id, kind, locator, display_name, properties_json FROM nodes
-         WHERE scan_id=?1 ORDER BY id",
-    )?;
-    let mut rows = statement.query([scan_id])?;
-    while let Some(row) = rows.next()? {
-        let properties = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
-        visit(NodeRecord {
-            id: row.get(0)?,
-            kind: row.get(1)?,
-            locator: row.get(2)?,
-            display_name: row.get(3)?,
-            properties,
-        })?;
-    }
-    Ok(())
+pub(crate) fn load_nodes(connection: &Connection, scan_id: &str) -> Result<Vec<NodeRecord>> {
+    let mut nodes = load_records(connection, &NODES, scan_id, node_record)?;
+    nodes.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(nodes)
 }
 
 pub(crate) fn load_scan_topology(connection: &Connection, scan_id: &str) -> Result<GraphTopology> {
@@ -552,43 +546,44 @@ pub(crate) fn topology_from_snapshot(snapshot: GraphSnapshot) -> GraphTopology {
     }
 }
 
-pub(crate) fn load_sites(connection: &Connection, scan_id: &str) -> Result<Vec<SiteRecord>> {
-    let mut records = Vec::new();
-    visit_sites(connection, scan_id, |record| {
-        records.push(record);
-        Ok(())
-    })?;
-    Ok(records)
+pub(crate) const SITES: RecordTable = RecordTable {
+    name: "sites",
+    columns: &[
+        "id",
+        "source",
+        "kind",
+        "specifier",
+        "profile_id",
+        "resolution_status",
+        "precision",
+        "condition_json",
+        "target_ids_json",
+        "reason",
+    ],
+    key: "id",
+};
+
+pub(crate) fn site_record(row: RowCells<'_>) -> Result<SiteRecord> {
+    let condition = row.json(7)?;
+    let target_ids = row.json(8)?;
+    Ok(SiteRecord {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        kind: row.get(2)?,
+        specifier: row.get(3)?,
+        profile_id: row.get(4)?,
+        resolution_status: row.get(5)?,
+        precision: row.get(6)?,
+        condition,
+        target_ids,
+        reason: row.get(9)?,
+    })
 }
 
-pub(crate) fn visit_sites(
-    connection: &Connection,
-    scan_id: &str,
-    mut visit: impl FnMut(SiteRecord) -> Result<()>,
-) -> Result<()> {
-    let mut statement = connection.prepare_cached(
-        "SELECT id, source, kind, specifier, profile_id, resolution_status, precision,
-                condition_json, target_ids_json, reason
-         FROM sites WHERE scan_id=?1 ORDER BY id",
-    )?;
-    let mut rows = statement.query([scan_id])?;
-    while let Some(row) = rows.next()? {
-        let condition = serde_json::from_str(row.get_ref(7)?.as_str()?)?;
-        let target_ids = serde_json::from_str(row.get_ref(8)?.as_str()?)?;
-        visit(SiteRecord {
-            id: row.get(0)?,
-            source: row.get(1)?,
-            kind: row.get(2)?,
-            specifier: row.get(3)?,
-            profile_id: row.get(4)?,
-            resolution_status: row.get(5)?,
-            precision: row.get(6)?,
-            condition,
-            target_ids,
-            reason: row.get(9)?,
-        })?;
-    }
-    Ok(())
+pub(crate) fn load_sites(connection: &Connection, scan_id: &str) -> Result<Vec<SiteRecord>> {
+    let mut sites = load_records(connection, &SITES, scan_id, site_record)?;
+    sites.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(sites)
 }
 
 pub(crate) struct SiteValidationRecord {
@@ -705,44 +700,47 @@ pub(crate) fn visit_site_validation_groups(
     Ok(())
 }
 
-pub(crate) fn load_edges(connection: &Connection, scan_id: &str) -> Result<Vec<EdgeRecord>> {
-    let mut records = Vec::new();
-    visit_edges(connection, scan_id, |record| {
-        records.push(record);
-        Ok(())
-    })?;
-    Ok(records)
+pub(crate) const EDGES: RecordTable = RecordTable {
+    name: "edges",
+    columns: &[
+        "id",
+        "site_id",
+        "source",
+        "target",
+        "kind",
+        "phase",
+        "environment",
+        "profile_id",
+        "resolution_status",
+        "precision",
+        "condition_json",
+        "generated",
+    ],
+    key: "id",
+};
+
+pub(crate) fn edge_record(row: RowCells<'_>) -> Result<EdgeRecord> {
+    let condition = row.json(10)?;
+    Ok(EdgeRecord {
+        id: row.get(0)?,
+        site_id: row.get(1)?,
+        source: row.get(2)?,
+        target: row.get(3)?,
+        kind: row.get(4)?,
+        phase: row.get(5)?,
+        environment: row.get(6)?,
+        profile_id: row.get(7)?,
+        resolution_status: row.get(8)?,
+        precision: row.get(9)?,
+        condition,
+        generated: row.get(11)?,
+    })
 }
 
-pub(crate) fn visit_edges(
-    connection: &Connection,
-    scan_id: &str,
-    mut visit: impl FnMut(EdgeRecord) -> Result<()>,
-) -> Result<()> {
-    let mut statement = connection.prepare_cached(
-        "SELECT id, site_id, source, target, kind, phase, environment, profile_id,
-                resolution_status, precision, condition_json, generated
-         FROM edges WHERE scan_id=?1 ORDER BY id",
-    )?;
-    let mut rows = statement.query([scan_id])?;
-    while let Some(row) = rows.next()? {
-        let condition = serde_json::from_str(row.get_ref(10)?.as_str()?)?;
-        visit(EdgeRecord {
-            id: row.get(0)?,
-            site_id: row.get(1)?,
-            source: row.get(2)?,
-            target: row.get(3)?,
-            kind: row.get(4)?,
-            phase: row.get(5)?,
-            environment: row.get(6)?,
-            profile_id: row.get(7)?,
-            resolution_status: row.get(8)?,
-            precision: row.get(9)?,
-            condition,
-            generated: row.get(11)?,
-        })?;
-    }
-    Ok(())
+pub(crate) fn load_edges(connection: &Connection, scan_id: &str) -> Result<Vec<EdgeRecord>> {
+    let mut edges = load_records(connection, &EDGES, scan_id, edge_record)?;
+    edges.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(edges)
 }
 
 struct BorrowedJsonKey<'de>(std::borrow::Cow<'de, str>);
@@ -784,9 +782,9 @@ impl<'de> de::Deserialize<'de> for BorrowedJsonKey<'de> {
 /// Extract only `detail` (if JSON string) and `properties` from an evidence
 /// `raw_json` object, ignoring all other fields without allocating them while
 /// still validating that the entire JSON payload is syntactically valid.
-struct EvidenceExtraFields {
-    detail: Option<String>,
-    properties: Option<Value>,
+pub(crate) struct EvidenceExtraFields {
+    pub(crate) detail: Option<String>,
+    pub(crate) properties: Option<Value>,
 }
 
 struct OptionalJsonString(Option<String>);
@@ -1139,45 +1137,61 @@ impl<'de> de::Deserialize<'de> for DiagnosticExtraFields {
     }
 }
 
-pub(crate) fn load_evidence(connection: &Connection, scan_id: &str) -> Result<Vec<EvidenceRecord>> {
-    let mut records = Vec::new();
-    visit_evidence(connection, scan_id, |record| {
-        records.push(record);
-        Ok(())
-    })?;
-    Ok(records)
+pub(crate) const EVIDENCE: RecordTable = RecordTable {
+    name: "evidence",
+    columns: &[
+        "owner_type",
+        "owner_id",
+        "ordinal",
+        "kind",
+        "extractor",
+        "extractor_version",
+        "path",
+        "start_line",
+        "start_column",
+        "end_line",
+        "end_column",
+        "raw_json",
+    ],
+    key: "owner_type, owner_id, ordinal",
+};
+
+pub(crate) fn evidence_record(row: RowCells<'_>) -> Result<EvidenceRecord> {
+    let extra = row.json::<EvidenceExtraFields>(11)?;
+    Ok(EvidenceRecord {
+        owner_type: row.get(0)?,
+        owner_id: row.get(1)?,
+        ordinal: row.get(2)?,
+        kind: row.get(3)?,
+        extractor: row.get(4)?,
+        extractor_version: row.get(5)?,
+        path: row.get(6)?,
+        start_line: row.get(7)?,
+        start_column: row.get(8)?,
+        end_line: row.get(9)?,
+        end_column: row.get(10)?,
+        detail: extra.detail,
+        properties: extra.properties.unwrap_or_else(|| json!({})),
+    })
 }
 
-pub(crate) fn visit_evidence(
-    connection: &Connection,
-    scan_id: &str,
-    mut visit: impl FnMut(EvidenceRecord) -> Result<()>,
-) -> Result<()> {
-    let mut statement = connection.prepare_cached(
-        "SELECT owner_type, owner_id, ordinal, kind, extractor, extractor_version, path,
-                start_line, start_column, end_line, end_column, raw_json
-         FROM evidence WHERE scan_id=?1 ORDER BY owner_type, owner_id, ordinal",
-    )?;
-    let mut rows = statement.query([scan_id])?;
-    while let Some(row) = rows.next()? {
-        let extra: EvidenceExtraFields = serde_json::from_str(row.get_ref(11)?.as_str()?)?;
-        visit(EvidenceRecord {
-            owner_type: row.get(0)?,
-            owner_id: row.get(1)?,
-            ordinal: row.get(2)?,
-            kind: row.get(3)?,
-            extractor: row.get(4)?,
-            extractor_version: row.get(5)?,
-            path: row.get(6)?,
-            start_line: row.get(7)?,
-            start_column: row.get(8)?,
-            end_line: row.get(9)?,
-            end_column: row.get(10)?,
-            detail: extra.detail,
-            properties: extra.properties.unwrap_or_else(|| json!({})),
-        })?;
-    }
-    Ok(())
+pub(crate) fn load_evidence(connection: &Connection, scan_id: &str) -> Result<Vec<EvidenceRecord>> {
+    let mut evidence = load_records(connection, &EVIDENCE, scan_id, evidence_record)?;
+    sort_evidence(&mut evidence);
+    Ok(evidence)
+}
+
+/// The order of evidence by its primary key.
+pub(crate) fn evidence_order(left: &EvidenceRecord, right: &EvidenceRecord) -> Ordering {
+    (&left.owner_type, &left.owner_id, left.ordinal).cmp(&(
+        &right.owner_type,
+        &right.owner_id,
+        right.ordinal,
+    ))
+}
+
+pub(crate) fn sort_evidence(evidence: &mut [EvidenceRecord]) {
+    evidence.sort_unstable_by(evidence_order);
 }
 
 pub(crate) fn load_diagnostics(
@@ -1214,35 +1228,24 @@ pub(crate) fn load_file_coverage(
     connection: &Connection,
     scan_id: &str,
 ) -> Result<Vec<FileCoverageRecord>> {
-    let mut records = Vec::new();
-    visit_file_coverage(connection, scan_id, |record| {
-        records.push(record);
-        Ok(())
-    })?;
-    Ok(records)
-}
-
-pub(crate) fn visit_file_coverage(
-    connection: &Connection,
-    scan_id: &str,
-    mut visit: impl FnMut(FileCoverageRecord) -> Result<()>,
-) -> Result<()> {
     let mut statement = connection.prepare(
         "SELECT adapter, path, discovered_sites, emitted_sites, skipped_sites, skipped, reason
            FROM file_coverage WHERE scan_id=?1 ORDER BY adapter, path",
     )?;
-    let mut rows = statement.query_map([scan_id], |row| {
-        Ok(FileCoverageRecord {
-            adapter: row.get(0)?,
-            path: row.get(1)?,
-            discovered_sites: row.get(2)?,
-            emitted_sites: row.get(3)?,
-            skipped_sites: row.get(4)?,
-            skipped: row.get(5)?,
-            reason: row.get(6)?,
-        })
-    })?;
-    rows.try_for_each(|row| visit(row?))
+    let records = statement
+        .query_map([scan_id], |row| {
+            Ok(FileCoverageRecord {
+                adapter: row.get(0)?,
+                path: row.get(1)?,
+                discovered_sites: row.get(2)?,
+                emitted_sites: row.get(3)?,
+                skipped_sites: row.get(4)?,
+                skipped: row.get(5)?,
+                reason: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(records)
 }
 
 pub(crate) fn load_adapter_logs(

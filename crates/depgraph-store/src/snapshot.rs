@@ -1,7 +1,7 @@
 //! Completed-snapshot storage seals and completed-snapshot creation,
 //! loading, and promotion for the SQLite store.
 //!
-//! `SnapshotSealHasher` and the free functions built on it hash every row a
+//! `SealWriter` and the free functions built on it hash every row a
 //! completed snapshot's closure can reach, so `create_completed_snapshot`,
 //! `promote_completed_snapshot`, and friends can detect silent corruption of
 //! immutable history. The remaining free functions load, reconstruct, and
@@ -13,14 +13,16 @@
 //! the module boundary are `pub(crate)`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
+    sync::mpsc::{SyncSender, sync_channel},
 };
 
-use anyhow::{Context, Result, bail};
-use depgraph_protocol::stable_id_from_value;
+use anyhow::{Context, Result, bail, ensure};
+use depgraph_protocol::{JsonTape, stable_id_from_value};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -30,17 +32,23 @@ use crate::{
     LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION, LEGACY_COMPLETED_SNAPSHOT_SEAL_VERSION_V2, NodeRecord,
     ProfileMatrixRecord, ProfileRecord, ScanRecord, SiteRecord,
     build::union_coverage,
+    graph_rows::JsonView,
     incremental, load_adapter_logs, load_diagnostics, load_edges, load_evidence,
     load_file_coverage, load_nodes, load_profiles, load_sites, merge_build_delta,
     observed_coverage,
+    parallel::joined,
     profile_matrix::{
-        is_profile_matrix_diagnostic, refresh_profile_matrix, refresh_profile_matrix_for_identity,
+        correlated_fields, is_observation, refresh_profile_matrix,
+        refresh_profile_matrix_for_identity,
     },
     read::{
-        load_staging_coverage, visit_adapter_logs, visit_edges, visit_evidence,
-        visit_file_coverage, visit_nodes, visit_sites,
+        EDGES, EVIDENCE, EvidenceExtraFields, NODES, SITES, evidence_record, load_staging_coverage,
+        sort_evidence, visit_adapter_logs,
     },
     root_notation::RootNotations,
+    row_scan::{
+        RecordTable, RowBatch, RowCells, load_some_records, map_ordered_rows, select_records,
+    },
     runtime, table_exists, table_has_column,
 };
 
@@ -61,7 +69,31 @@ impl<'a> Sha256BufferedWriter<'a> {
         }
     }
 
-    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn finish(mut self) {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+/// Where canonical JSON is written: compact, with the keys of every object in
+/// order.
+pub(crate) trait CanonicalJsonSink: std::io::Write + Sized {
+    fn write_bytes(&mut self, bytes: &[u8]);
+
+    fn write_json_str(&mut self, value: &str) {
+        serde_json::to_writer(&mut *self, value).expect("JSON string serialization cannot fail");
+    }
+
+    fn write_canonical_json_value(&mut self, value: &Value) {
+        depgraph_protocol::write_canonical_json(value, self)
+            .expect("writing canonical JSON cannot fail");
+    }
+}
+
+impl CanonicalJsonSink for Sha256BufferedWriter<'_> {
+    fn write_bytes(&mut self, bytes: &[u8]) {
         if self.len + bytes.len() <= self.buf.len() {
             self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
             self.len += bytes.len();
@@ -78,64 +110,11 @@ impl<'a> Sha256BufferedWriter<'a> {
             self.len = bytes.len();
         }
     }
+}
 
-    pub(crate) fn write_json_str(&mut self, value: &str) {
-        serde_json::to_writer(&mut *self, value).expect("JSON string serialization cannot fail");
-    }
-
-    pub(crate) fn write_canonical_json_value(&mut self, value: &Value) {
-        match value {
-            Value::Null => self.write_bytes(b"null"),
-            Value::Bool(true) => self.write_bytes(b"true"),
-            Value::Bool(false) => self.write_bytes(b"false"),
-            Value::Number(number) => {
-                serde_json::to_writer(&mut *self, number)
-                    .expect("JSON number serialization cannot fail");
-            }
-            Value::String(text) => self.write_json_str(text),
-            Value::Array(items) => {
-                self.write_bytes(b"[");
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        self.write_bytes(b",");
-                    }
-                    self.write_canonical_json_value(item);
-                }
-                self.write_bytes(b"]");
-            }
-            Value::Object(map) => {
-                self.write_bytes(b"{");
-                if map.len() <= 1 || map.keys().is_sorted() {
-                    for (index, (key, entry)) in map.iter().enumerate() {
-                        if index > 0 {
-                            self.write_bytes(b",");
-                        }
-                        self.write_json_str(key);
-                        self.write_bytes(b":");
-                        self.write_canonical_json_value(entry);
-                    }
-                } else {
-                    let mut entries = map.iter().collect::<Vec<_>>();
-                    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-                    for (index, (key, entry)) in entries.into_iter().enumerate() {
-                        if index > 0 {
-                            self.write_bytes(b",");
-                        }
-                        self.write_json_str(key);
-                        self.write_bytes(b":");
-                        self.write_canonical_json_value(entry);
-                    }
-                }
-                self.write_bytes(b"}");
-            }
-        }
-    }
-
-    pub(crate) fn finish(mut self) {
-        if self.len > 0 {
-            self.hasher.update(&self.buf[..self.len]);
-            self.len = 0;
-        }
+impl CanonicalJsonSink for Vec<u8> {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
     }
 }
 
@@ -361,6 +340,7 @@ referenced_runtime_sessions(id) AS (
 )";
 
 const SEAL_BUFFER_CAPACITY: usize = 64 * 1024;
+const SEAL_WAITING_CHUNKS: usize = 16;
 const SEAL_TAG_ROW: &[u8] = b"\0\0\0\0\0\0\0\x03row";
 const SEAL_TAG_NULL: &[u8] = b"\0\0\0\0\0\0\0\x04null";
 const SEAL_TAG_INTEGER: &[u8] = b"\0\0\0\0\0\0\0\x07integer";
@@ -368,21 +348,45 @@ const SEAL_TAG_REAL: &[u8] = b"\0\0\0\0\0\0\0\x04real";
 const SEAL_TAG_TEXT: &[u8] = b"\0\0\0\0\0\0\0\x04text";
 const SEAL_TAG_BLOB: &[u8] = b"\0\0\0\0\0\0\0\x04blob";
 
-struct SnapshotSealHasher {
-    hasher: Sha256,
+/// Collects the sealed bytes and hands them to the hashing thread in chunks.
+struct SealWriter {
+    chunks: SyncSender<Vec<u8>>,
     buf: Vec<u8>,
 }
 
-impl SnapshotSealHasher {
-    fn new(snapshot_id: &str, version: i64) -> Self {
-        let mut hasher = Self {
-            hasher: Sha256::new(),
+/// Hashes on another thread what `write` adds to the seal while this one
+/// reads the next rows.
+fn hash_snapshot_seal(
+    snapshot_id: &str,
+    version: i64,
+    write: impl FnOnce(&mut SealWriter) -> Result<()>,
+) -> Result<String> {
+    let (chunks, waiting_chunks) = sync_channel::<Vec<u8>>(SEAL_WAITING_CHUNKS);
+    std::thread::scope(|scope| {
+        let digest = scope.spawn(move || {
+            let mut hasher = Sha256::new();
+            for chunk in waiting_chunks {
+                hasher.update(&chunk);
+            }
+            hasher.finalize()
+        });
+        let mut seal = SealWriter::new(snapshot_id, version, chunks);
+        let written = write(&mut seal);
+        seal.finish();
+        let digest = joined(digest);
+        written.map(|()| format!("{digest:x}"))
+    })
+}
+
+impl SealWriter {
+    fn new(snapshot_id: &str, version: i64, chunks: SyncSender<Vec<u8>>) -> Self {
+        let mut seal = Self {
+            chunks,
             buf: Vec::with_capacity(SEAL_BUFFER_CAPACITY),
         };
-        hasher
-            .write_bytes(format!("depgraph-completed-snapshot-storage-seal-v{version}").as_bytes());
-        hasher.write_bytes(snapshot_id.as_bytes());
-        hasher
+        seal.write_bytes(format!("depgraph-completed-snapshot-storage-seal-v{version}").as_bytes());
+        seal.write_bytes(snapshot_id.as_bytes());
+        seal
     }
 
     #[inline]
@@ -391,15 +395,18 @@ impl SnapshotSealHasher {
             self.buf.extend_from_slice(bytes);
             return;
         }
-        if !self.buf.is_empty() {
-            self.hasher.update(&self.buf);
-            self.buf.clear();
-        }
-        if bytes.len() >= self.buf.capacity() {
-            self.hasher.update(bytes);
-        } else {
-            self.buf.extend_from_slice(bytes);
-        }
+        let full = std::mem::replace(
+            &mut self.buf,
+            Vec::with_capacity(SEAL_BUFFER_CAPACITY.max(bytes.len())),
+        );
+        self.hand_over(full);
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn hand_over(&self, chunk: Vec<u8>) {
+        self.chunks
+            .send(chunk)
+            .expect("the hashing thread takes every chunk");
     }
 
     #[inline]
@@ -467,18 +474,9 @@ impl SnapshotSealHasher {
         })
     }
 
-    fn finish(mut self) -> String {
-        if !self.buf.is_empty() {
-            self.hasher.update(&self.buf);
-            self.buf.clear();
-        }
-        let digest = self.hasher.finalize();
-        let mut out = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{byte:02x}");
-        }
-        out
+    fn finish(mut self) {
+        let rest = std::mem::take(&mut self.buf);
+        self.hand_over(rest);
     }
 }
 
@@ -570,9 +568,18 @@ pub(crate) fn completed_snapshot_storage_seal_with_version(
         SNAPSHOT_SEAL_CLOSURE_CTE_LEGACY
     };
     let closure = resolve_seal_closure(connection, snapshot_id, closure_cte)?;
-    let mut hasher = SnapshotSealHasher::new(snapshot_id, version);
+    hash_snapshot_seal(snapshot_id, version, |seal| {
+        write_snapshot_seal(seal, connection, &closure, include_health_provenance)
+    })
+}
 
-    hasher.write_domain_for_keys(
+fn write_snapshot_seal(
+    seal: &mut SealWriter,
+    connection: &Connection,
+    closure: &ResolvedSealClosure,
+    include_health_provenance: bool,
+) -> Result<()> {
+    seal.write_domain_for_keys(
         connection,
         "completed_snapshots",
         "SELECT snapshot.id, snapshot.source_kind, snapshot.source_attempt_id,
@@ -700,13 +707,13 @@ pub(crate) fn completed_snapshot_storage_seal_with_version(
               ORDER BY delta.delta_id COLLATE BINARY",
         ),
     ] {
-        hasher.write_domain_for_keys(connection, domain, sql, &closure.scan_ids)?;
+        seal.write_domain_for_keys(connection, domain, sql, &closure.scan_ids)?;
     }
 
     if closure.build_attempt_ids.is_empty() {
-        hasher.write_empty_domain("build_attempts")?;
+        seal.write_empty_domain("build_attempts")?;
     } else {
-        hasher.write_domain_for_keys(
+        seal.write_domain_for_keys(
             connection,
             "build_attempts",
             "SELECT attempt.id, attempt.base_scan_id, attempt.base_snapshot_id,
@@ -730,7 +737,7 @@ pub(crate) fn completed_snapshot_storage_seal_with_version(
     if table_exists(connection, "analysis_scan_metadata")?
         && closure_has_analysis_metadata(connection, &closure.scan_ids)?
     {
-        hasher.write_domain_for_keys(
+        seal.write_domain_for_keys(
             connection,
             "analysis_scan_metadata",
             "SELECT metadata.scan_id, metadata.contract_version, metadata.plan_id,
@@ -739,7 +746,7 @@ pub(crate) fn completed_snapshot_storage_seal_with_version(
               WHERE metadata.scan_id=?1",
             &closure.scan_ids,
         )?;
-        hasher.write_domain_for_keys(
+        seal.write_domain_for_keys(
             connection,
             "analysis_unit_ledger",
             "SELECT ledger.scan_id, ledger.contract_version, ledger.unit_id,
@@ -767,7 +774,7 @@ pub(crate) fn completed_snapshot_storage_seal_with_version(
             "runtime_evidence",
             "runtime_diagnostics",
         ] {
-            hasher.write_empty_domain(domain)?;
+            seal.write_empty_domain(domain)?;
         }
     } else {
         for (domain, sql) in [
@@ -825,10 +832,10 @@ pub(crate) fn completed_snapshot_storage_seal_with_version(
                   ORDER BY diagnostic.ordinal, diagnostic.id COLLATE BINARY",
             ),
         ] {
-            hasher.write_domain_for_keys(connection, domain, sql, &closure.runtime_session_ids)?;
+            seal.write_domain_for_keys(connection, domain, sql, &closure.runtime_session_ids)?;
         }
     }
-    Ok(hasher.finish())
+    Ok(())
 }
 
 fn completed_snapshot_storage_seal(connection: &Connection, snapshot_id: &str) -> Result<String> {
@@ -1132,7 +1139,7 @@ pub(crate) fn load_base_snapshot_from_connection(
     load_base_snapshot(connection, scan_id, SnapshotPurpose::View)
 }
 
-fn load_scan_record(connection: &Connection, scan_id: &str) -> Result<ScanRecord> {
+pub(crate) fn load_scan_record(connection: &Connection, scan_id: &str) -> Result<ScanRecord> {
     let health_columns_available =
         table_has_column(connection, "scans", "health_policy_config_digest")?;
     let health_projection = if health_columns_available {
@@ -1171,7 +1178,9 @@ fn load_scan_record(connection: &Connection, scan_id: &str) -> Result<ScanRecord
 }
 
 enum SnapshotPurpose {
+    /// The whole graph and its profile matrix.
     View,
+    /// [`load_identity_metadata`] of a scan with build or runtime evidence.
     Identity,
 }
 
@@ -1182,6 +1191,16 @@ fn load_base_snapshot(
 ) -> Result<GraphSnapshot> {
     #[cfg(test)]
     identity_tests::observe_work(0);
+    match purpose {
+        SnapshotPurpose::View => load_whole_scan(connection, scan_id),
+        SnapshotPurpose::Identity => {
+            let (sites, evidence) = load_observed_records(connection, scan_id)?;
+            load_identity_metadata(connection, scan_id, sites, evidence)
+        }
+    }
+}
+
+fn load_whole_scan(connection: &Connection, scan_id: &str) -> Result<GraphSnapshot> {
     let scan = load_scan_record(connection, scan_id)?;
     let profiles = load_profiles(connection, scan_id)?;
     let nodes = load_nodes(connection, scan_id)?;
@@ -1226,11 +1245,109 @@ fn load_base_snapshot(
                 || Ok(()),
             )?,
     };
-    match purpose {
-        SnapshotPurpose::View => refresh_profile_matrix(&mut snapshot, false),
-        SnapshotPurpose::Identity => refresh_profile_matrix_for_identity(&mut snapshot),
-    }
+    refresh_profile_matrix(&mut snapshot, false);
     Ok(snapshot)
+}
+
+/// The snapshot of a scan with its profiles, but without the other records.
+pub(crate) fn load_empty_graph(connection: &Connection, scan_id: &str) -> Result<GraphSnapshot> {
+    Ok(GraphSnapshot {
+        scan: load_scan_record(connection, scan_id)?,
+        profiles: load_profiles(connection, scan_id)?,
+        nodes: Vec::new(),
+        sites: Vec::new(),
+        edges: Vec::new(),
+        evidence: Vec::new(),
+        diagnostics: Vec::new(),
+        file_coverage: Vec::new(),
+        adapter_logs: Vec::new(),
+        coverage: CoverageRecord::default(),
+        profile_matrix: ProfileMatrixRecord::default(),
+        analysis_dependency_coverage: None,
+    })
+}
+
+/// What the identity of a scan does not take row by row from the store: its
+/// profiles, its coverage, and its diagnostics with their evidence.
+///
+/// `sites` and `evidence` have to hold the evidence of the diagnostics and
+/// everything that the derived diagnostics are about.
+fn load_identity_metadata(
+    connection: &Connection,
+    scan_id: &str,
+    sites: Vec<SiteRecord>,
+    evidence: Vec<EvidenceRecord>,
+) -> Result<GraphSnapshot> {
+    let mut metadata = GraphSnapshot {
+        sites,
+        evidence,
+        diagnostics: load_diagnostics(connection, scan_id)?,
+        file_coverage: load_file_coverage(connection, scan_id)?,
+        coverage: load_staging_coverage(connection, scan_id)?,
+        ..load_empty_graph(connection, scan_id)?
+    };
+    refresh_profile_matrix_for_identity(&mut metadata);
+    Ok(metadata)
+}
+
+/// The sites that a build or runtime observation may conflict with, and the
+/// evidence that derived diagnostics can cite: that of those sites, of
+/// diagnostics, and of every observation.
+fn load_observed_records(
+    connection: &Connection,
+    scan_id: &str,
+) -> Result<(Vec<SiteRecord>, Vec<EvidenceRecord>)> {
+    let mut evidence = load_some_records(connection, &EVIDENCE, scan_id, |row| {
+        // Every record is decoded, as corrupt JSON must not go unnoticed.
+        row.json::<IgnoredAny>(11)?;
+        (row.text(0)? == "diagnostic" || is_observation(row.text(3)?))
+            .then(|| evidence_record(row))
+            .transpose()
+    })?;
+    let observed = evidence
+        .iter()
+        .filter(|evidence| evidence.owner_type == "site" && is_observation(&evidence.kind))
+        .map(|evidence| evidence.owner_id.as_str())
+        .collect::<HashSet<_>>();
+    if observed.is_empty() {
+        sort_evidence(&mut evidence);
+        return Ok((Vec::new(), evidence));
+    }
+    fn fields(site: &SiteRecord) -> (&str, &str, &str) {
+        correlated_fields(&site.source, &site.kind, site.specifier.as_deref())
+    }
+    let sites = load_sites(connection, scan_id)?;
+    let observed_fields = sites
+        .iter()
+        .filter(|site| observed.contains(site.id.as_str()))
+        .map(fields)
+        .collect::<HashSet<_>>();
+    let is_correlated = sites
+        .iter()
+        .map(|site| observed_fields.contains(&fields(site)))
+        .collect::<Vec<_>>();
+    let sites = sites
+        .into_iter()
+        .zip(is_correlated)
+        .filter_map(|(site, is_correlated)| is_correlated.then_some(site))
+        .collect::<Vec<_>>();
+
+    // The other evidence of the correlated sites is still missing.
+    evidence.retain(|evidence| {
+        evidence.owner_type != "site"
+            || sites
+                .binary_search_by(|site| site.id.cmp(&evidence.owner_id))
+                .is_err()
+    });
+    evidence.append(&mut select_records(
+        connection,
+        &EVIDENCE,
+        "scan_id=?1 AND owner_type='site' AND owner_id=?2",
+        sites.iter().map(|site| [scan_id, site.id.as_str()]),
+        evidence_record,
+    )?);
+    sort_evidence(&mut evidence);
+    Ok((sites, evidence))
 }
 
 pub(crate) fn load_completed_snapshot_from_connection(
@@ -1817,22 +1934,12 @@ fn graph_snapshot_identity(
         None
     };
     if !layered {
-        match streamed_scan_identity(connection, scan_id, parent_snapshot_id, source_revision) {
-            Ok(identity) => return Ok(identity),
-            Err(error) if error.is::<ObservedScanIdentity>() => {}
-            Err(error) => return Err(error),
-        }
+        return scan_identity(connection, scan_id, parent_snapshot_id, source_revision);
     }
-    let mut snapshot = if layered {
-        if let Some(parent_id) = parent_snapshot_id {
-            load_completed_snapshot_from_connection(connection, parent_id)?
-        } else {
-            load_effective_scan_snapshot(connection, scan_id)?
-        }
+    let mut snapshot = if let Some(parent_id) = parent_snapshot_id {
+        load_completed_snapshot_from_connection(connection, parent_id)?
     } else {
-        // Semantic no-op overlays returned above. A full scan needs the
-        // canonical graph and its diagnostics, not the public matrix view.
-        load_base_snapshot(connection, scan_id, SnapshotPurpose::Identity)?
+        load_effective_scan_snapshot(connection, scan_id)?
     };
     if let Some(attempt_id) = build_attempt_id
         && parent_record
@@ -1873,43 +1980,79 @@ fn graph_snapshot_identity(
     Ok((snapshot_id, profile_ids))
 }
 
-/// A static scan needs only profiles and diagnostics together in memory.
-/// Build evidence can also become profile-axis diagnostic evidence regardless
-/// of its owner, so observed scans retain the existing reconstruction path.
-/// Detect observations during hashing to avoid a separate full evidence read.
-fn streamed_scan_identity(
+/// The identity of a scan without layers, taking nodes, edges, sites and most
+/// evidence row by row from the store.
+///
+/// Only build and runtime evidence can add derived diagnostics about more than
+/// the profiles, and it can be found on any owner. It is noticed while the
+/// evidence is hashed, which saves other scans a separate full evidence read.
+fn scan_identity(
     connection: &Connection,
     scan_id: &str,
     parent_snapshot_id: Option<&str>,
     source_revision: Option<&str>,
 ) -> Result<(String, Vec<String>)> {
-    let mut metadata = GraphSnapshot {
-        scan: load_scan_record(connection, scan_id)?,
-        profiles: load_profiles(connection, scan_id)?,
-        nodes: Vec::new(),
-        sites: Vec::new(),
-        edges: Vec::new(),
-        evidence: Vec::new(),
-        diagnostics: load_diagnostics(connection, scan_id)?,
-        file_coverage: Vec::new(),
-        adapter_logs: Vec::new(),
-        coverage: load_staging_coverage(connection, scan_id)?,
-        profile_matrix: ProfileMatrixRecord::default(),
-        analysis_dependency_coverage: None,
-    };
-    // Match the evidence pruning performed before derived diagnostics are
-    // rebuilt. A stale derived diagnostic ID must not retain its old evidence
-    // merely because a newly generated diagnostic has the same ID.
-    let retained_diagnostic_ids = metadata
-        .diagnostics
+    let mut diagnostic_evidence = select_records(
+        connection,
+        &EVIDENCE,
+        "scan_id=?1 AND owner_type='diagnostic'",
+        [[scan_id]],
+        evidence_record,
+    )?;
+    sort_evidence(&mut diagnostic_evidence);
+    let is_observed = diagnostic_evidence
         .iter()
-        .filter(|diagnostic| !is_profile_matrix_diagnostic(diagnostic))
-        .map(|diagnostic| diagnostic.id.clone())
-        .collect::<BTreeSet<_>>();
-    refresh_profile_matrix_for_identity(&mut metadata);
+        .any(|evidence| is_observation(&evidence.kind));
+    let observations = if is_observed {
+        Observations::Found
+    } else {
+        Observations::Unknown
+    };
+    let metadata = load_identity_metadata(connection, scan_id, Vec::new(), diagnostic_evidence)?;
     // Logs are absent from the identity contract, but a full graph load also
     // decodes them. Keep those validation errors without retaining all logs.
     visit_adapter_logs(connection, scan_id, |_| Ok(()))?;
+    let hash = |metadata: &GraphSnapshot, observations| {
+        hash_scan_identity(
+            connection,
+            metadata,
+            observations,
+            parent_snapshot_id,
+            source_revision,
+        )
+    };
+    match hash(&metadata, observations) {
+        Err(error) if error.is::<ObservedScanIdentity>() => {
+            let metadata = load_base_snapshot(connection, scan_id, SnapshotPurpose::Identity)?;
+            hash(&metadata, Observations::Loaded)
+        }
+        identity => identity,
+    }
+}
+
+/// What is known about the build and runtime evidence of a scan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observations {
+    /// None was seen, but not all evidence was read.
+    Unknown,
+    /// A diagnostic has some, and the derived diagnostics lack it.
+    Found,
+    /// The derived diagnostics take all of it into account.
+    Loaded,
+}
+
+/// Hashes the identity of the scan of `metadata`, which comes from
+/// [`load_identity_metadata`]. Fails with [`ObservedScanIdentity`] when there
+/// is build or runtime evidence that is not [`Observations::Loaded`], after the
+/// errors of the rows before it.
+fn hash_scan_identity(
+    connection: &Connection,
+    metadata: &GraphSnapshot,
+    observations: Observations,
+    parent_snapshot_id: Option<&str>,
+    source_revision: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+    let scan_id = metadata.scan.id.as_str();
     let mut profile_ids = metadata
         .profiles
         .iter()
@@ -1918,53 +2061,234 @@ fn streamed_scan_identity(
     profile_ids.sort();
     profile_ids.dedup();
     let analysis_digest = analysis_proof_digest(connection, scan_id)?;
+    let write_evidence = |row: RowCells<'_>, tape: &mut JsonTape, json: &mut Vec<u8>| {
+        // A row that cannot be decoded fails as such.
+        write_evidence_identity(row, tape, json)?;
+        ensure!(
+            observations == Observations::Loaded || !is_observation(row.text(3)?),
+            ObservedScanIdentity
+        );
+        Ok(())
+    };
     let snapshot_id = hash_snapshot_identity_with(
-        &metadata,
+        metadata,
         &profile_ids,
         analysis_digest.as_deref(),
         &[],
         parent_snapshot_id,
         source_revision,
-        |hash, array| match array {
-            IdentityArray::Edges => {
-                hash_identity_records(hash, |emit| visit_edges(connection, scan_id, emit))
+        |hash, array| {
+            let mut array_hash = IdentityArrayHash::start(hash);
+            let mut rows = |table, filter, write: WriteRowIdentity<'_>| {
+                array_hash.rows(connection, table, scan_id, filter, write)
+            };
+            match array {
+                IdentityArray::Edges => rows(&EDGES, "", &write_edge_identity)?,
+                IdentityArray::Evidence => {
+                    rows(&EVIDENCE, "AND owner_type<'diagnostic'", &write_evidence)?;
+                    ensure!(observations != Observations::Found, ObservedScanIdentity);
+                    metadata
+                        .evidence
+                        .iter()
+                        .filter(|evidence| evidence.owner_type == "diagnostic")
+                        .for_each(|evidence| array_hash.record(evidence));
+                    array_hash.rows(
+                        connection,
+                        &EVIDENCE,
+                        scan_id,
+                        "AND owner_type>'diagnostic'",
+                        &write_evidence,
+                    )?;
+                }
+                IdentityArray::FileCoverage => metadata
+                    .file_coverage
+                    .iter()
+                    .for_each(|record| array_hash.record(record)),
+                IdentityArray::Nodes => rows(&NODES, "", &write_node_identity)?,
+                IdentityArray::Sites => rows(&SITES, "", &write_site_identity)?,
             }
-            IdentityArray::Evidence => hash_identity_records(hash, |emit| {
-                visit_evidence(connection, scan_id, |evidence| {
-                    // Check before pruning: even evidence absent from the
-                    // final identity must select the reconstruction path.
-                    // The caller discards this partial hash and starts over.
-                    if matches!(evidence.kind.as_str(), "build" | "runtime") {
-                        return Err(ObservedScanIdentity.into());
-                    }
-                    // Decode even discarded evidence, just as the full load
-                    // does, so corrupt JSON cannot disappear through pruning.
-                    if evidence.owner_type != "diagnostic"
-                        || retained_diagnostic_ids.contains(&evidence.owner_id)
-                    {
-                        emit(evidence)?;
-                    }
-                    Ok(())
-                })
-            }),
-            IdentityArray::FileCoverage => {
-                hash_identity_records(hash, |emit| visit_file_coverage(connection, scan_id, emit))
-            }
-            IdentityArray::Nodes => {
-                hash_identity_records(hash, |emit| visit_nodes(connection, scan_id, emit))
-            }
-            IdentityArray::Sites => {
-                hash_identity_records(hash, |emit| visit_sites(connection, scan_id, emit))
-            }
+            array_hash.finish();
+            Ok(())
         },
     )?;
     Ok((snapshot_id, profile_ids))
 }
 
-/// Internal control flow, caught only by the unlayered identity dispatcher.
+/// Appends the canonical JSON that the identity has for a row.
+type WriteRowIdentity<'a> =
+    &'a (dyn Fn(RowCells<'_>, &mut JsonTape, &mut Vec<u8>) -> Result<()> + Sync);
+
+fn write_node_identity(row: RowCells<'_>, tape: &mut JsonTape, json: &mut Vec<u8>) -> Result<()> {
+    let mut parsed = Value::Null;
+    NodeIdentity {
+        properties: JsonView::read(row.json_text(4)?, tape, &mut parsed)?,
+        id: row.text(0)?,
+        kind: row.text(1)?,
+        locator: row.text(2)?,
+        display_name: row.text(3)?,
+    }
+    .write_canonical(json);
+    Ok(())
+}
+
+fn write_site_identity(row: RowCells<'_>, tape: &mut JsonTape, json: &mut Vec<u8>) -> Result<()> {
+    let mut parsed = Value::Null;
+    SiteIdentity {
+        condition: JsonView::read(row.json_text(7)?, tape, &mut parsed)?,
+        target_ids: &row.json::<Vec<String>>(8)?,
+        id: row.text(0)?,
+        source: row.text(1)?,
+        kind: row.text(2)?,
+        specifier: row.optional_text(3)?,
+        profile_id: row.text(4)?,
+        resolution_status: row.text(5)?,
+        precision: row.text(6)?,
+        reason: row.optional_text(9)?,
+    }
+    .write_canonical(json);
+    Ok(())
+}
+
+fn write_edge_identity(row: RowCells<'_>, tape: &mut JsonTape, json: &mut Vec<u8>) -> Result<()> {
+    let mut parsed = Value::Null;
+    EdgeIdentity {
+        condition: JsonView::read(row.json_text(10)?, tape, &mut parsed)?,
+        id: row.text(0)?,
+        site_id: row.optional_text(1)?,
+        source: row.text(2)?,
+        target: row.text(3)?,
+        kind: row.text(4)?,
+        phase: row.text(5)?,
+        environment: row.text(6)?,
+        profile_id: row.text(7)?,
+        resolution_status: row.text(8)?,
+        precision: row.text(9)?,
+        generated: row.get(11)?,
+    }
+    .write_canonical(json);
+    Ok(())
+}
+
+fn write_evidence_identity(
+    row: RowCells<'_>,
+    tape: &mut JsonTape,
+    json: &mut Vec<u8>,
+) -> Result<()> {
+    let extra = row.json_text(11)?;
+    let parsed;
+    let empty = json!({});
+    let (detail, properties) = match tape.parse(extra).map(JsonView::Written) {
+        Some(extra) => (
+            extra.get("detail").and_then(JsonView::as_str),
+            extra.get("properties"),
+        ),
+        None => {
+            parsed = serde_json::from_str::<EvidenceExtraFields>(extra)?;
+            (
+                parsed.detail.as_deref().map(Cow::Borrowed),
+                parsed.properties.as_ref().map(JsonView::Parsed),
+            )
+        }
+    };
+    EvidenceIdentity {
+        owner_type: row.text(0)?,
+        owner_id: row.text(1)?,
+        ordinal: row.get(2)?,
+        kind: row.text(3)?,
+        extractor: row.text(4)?,
+        extractor_version: row.text(5)?,
+        path: row.text(6)?,
+        start_line: row.get(7)?,
+        start_column: row.get(8)?,
+        end_line: row.get(9)?,
+        end_column: row.get(10)?,
+        detail: detail.as_deref(),
+        properties: properties.unwrap_or(JsonView::Parsed(&empty)),
+    }
+    .write_canonical(json);
+    Ok(())
+}
+
+/// A JSON array of the identity whose records are hashed one after another.
+struct IdentityArrayHash<'hash, 'hasher> {
+    hash: &'hash mut Sha256BufferedWriter<'hasher>,
+    is_empty: bool,
+}
+
+impl<'hash, 'hasher> IdentityArrayHash<'hash, 'hasher> {
+    fn start(hash: &'hash mut Sha256BufferedWriter<'hasher>) -> Self {
+        hash.write_bytes(b"[");
+        Self {
+            hash,
+            is_empty: true,
+        }
+    }
+
+    fn separate(&mut self) {
+        if !self.is_empty {
+            self.hash.write_bytes(b",");
+        }
+        self.is_empty = false;
+    }
+
+    /// Adds records that are already joined with commas.
+    fn add(&mut self, records: &[u8]) {
+        if !records.is_empty() {
+            self.separate();
+            self.hash.write_bytes(records);
+        }
+    }
+
+    fn record(&mut self, record: &impl CanonicalJsonWrite) {
+        self.separate();
+        record.write_canonical(self.hash);
+    }
+
+    /// Adds the rows of `table` in key order as `write` writes them. `filter`
+    /// is a further SQL condition on them.
+    fn rows(
+        &mut self,
+        connection: &Connection,
+        table: &RecordTable,
+        scan_id: &str,
+        filter: &str,
+        write: WriteRowIdentity<'_>,
+    ) -> Result<()> {
+        let records = |batch: &RowBatch| {
+            let mut json = Vec::with_capacity(batch.byte_len() + batch.byte_len() / 2);
+            let mut tape = JsonTape::default();
+            for row in batch.rows() {
+                if !json.is_empty() {
+                    json.push(b',');
+                }
+                write(row, &mut tape, &mut json)?;
+            }
+            Ok(json)
+        };
+        map_ordered_rows(
+            connection,
+            table,
+            scan_id,
+            filter,
+            records,
+            self,
+            |array, json| {
+                array.add(&json);
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
+    fn finish(self) {
+        self.hash.write_bytes(b"]");
+    }
+}
+
+/// Internal control flow, caught only by [`scan_identity`].
 /// Storage and decoding failures must propagate rather than trigger a retry.
 #[derive(Debug, thiserror::Error)]
-#[error("observed evidence requires full snapshot reconstruction")]
+#[error("observed evidence can change the derived diagnostics")]
 struct ObservedScanIdentity;
 
 enum IdentityArray {
@@ -2065,53 +2389,53 @@ fn hash_snapshot_identity_with(
 }
 
 trait CanonicalJsonWrite {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>);
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink);
 }
 
 impl CanonicalJsonWrite for str {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_json_str(self);
     }
 }
 
 impl CanonicalJsonWrite for &str {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_json_str(self);
     }
 }
 
 impl CanonicalJsonWrite for String {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_json_str(self);
     }
 }
 
 impl CanonicalJsonWrite for bool {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(if *self { b"true" } else { b"false" });
     }
 }
 
 impl CanonicalJsonWrite for u64 {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         serde_json::to_writer(&mut *writer, self).expect("u64 serialization cannot fail");
     }
 }
 
 impl CanonicalJsonWrite for i64 {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         serde_json::to_writer(&mut *writer, self).expect("i64 serialization cannot fail");
     }
 }
 
 impl CanonicalJsonWrite for Value {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_canonical_json_value(self);
     }
 }
 
 impl<T: CanonicalJsonWrite> CanonicalJsonWrite for Option<T> {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         match self {
             Some(value) => value.write_canonical(writer),
             None => writer.write_bytes(b"null"),
@@ -2120,85 +2444,213 @@ impl<T: CanonicalJsonWrite> CanonicalJsonWrite for Option<T> {
 }
 
 impl<T: CanonicalJsonWrite> CanonicalJsonWrite for Vec<T> {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         write_canonical_slice(writer, self);
     }
 }
 
+/// The identity fields of a node, whose JSON may still be text.
+struct NodeIdentity<'a, 'tape> {
+    display_name: &'a str,
+    id: &'a str,
+    kind: &'a str,
+    locator: &'a str,
+    properties: JsonView<'a, 'tape>,
+}
+
 impl CanonicalJsonWrite for NodeRecord {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
+        NodeIdentity {
+            display_name: &self.display_name,
+            id: &self.id,
+            kind: &self.kind,
+            locator: &self.locator,
+            properties: JsonView::Parsed(&self.properties),
+        }
+        .write_canonical(writer);
+    }
+}
+
+impl CanonicalJsonWrite for NodeIdentity<'_, '_> {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(b"{\"display_name\":");
-        writer.write_json_str(&self.display_name);
+        writer.write_json_str(self.display_name);
         writer.write_bytes(b",\"id\":");
-        writer.write_json_str(&self.id);
+        writer.write_json_str(self.id);
         writer.write_bytes(b",\"kind\":");
-        writer.write_json_str(&self.kind);
+        writer.write_json_str(self.kind);
         writer.write_bytes(b",\"locator\":");
-        writer.write_json_str(&self.locator);
+        writer.write_json_str(self.locator);
         writer.write_bytes(b",\"properties\":");
-        writer.write_canonical_json_value(&self.properties);
+        self.properties.write_canonical(writer);
         writer.write_bytes(b"}");
     }
+}
+
+/// The identity fields of a site, whose JSON may still be text.
+struct SiteIdentity<'a, 'tape> {
+    condition: JsonView<'a, 'tape>,
+    id: &'a str,
+    kind: &'a str,
+    precision: &'a str,
+    profile_id: &'a str,
+    reason: Option<&'a str>,
+    resolution_status: &'a str,
+    source: &'a str,
+    specifier: Option<&'a str>,
+    target_ids: &'a [String],
 }
 
 impl CanonicalJsonWrite for SiteRecord {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
+        SiteIdentity {
+            condition: JsonView::Parsed(&self.condition),
+            id: &self.id,
+            kind: &self.kind,
+            precision: &self.precision,
+            profile_id: &self.profile_id,
+            reason: self.reason.as_deref(),
+            resolution_status: &self.resolution_status,
+            source: &self.source,
+            specifier: self.specifier.as_deref(),
+            target_ids: &self.target_ids,
+        }
+        .write_canonical(writer);
+    }
+}
+
+impl CanonicalJsonWrite for SiteIdentity<'_, '_> {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(b"{\"condition\":");
-        writer.write_canonical_json_value(&self.condition);
+        self.condition.write_canonical(writer);
         writer.write_bytes(b",\"id\":");
-        writer.write_json_str(&self.id);
+        writer.write_json_str(self.id);
         writer.write_bytes(b",\"kind\":");
-        writer.write_json_str(&self.kind);
+        writer.write_json_str(self.kind);
         writer.write_bytes(b",\"precision\":");
-        writer.write_json_str(&self.precision);
+        writer.write_json_str(self.precision);
         writer.write_bytes(b",\"profile_id\":");
-        writer.write_json_str(&self.profile_id);
+        writer.write_json_str(self.profile_id);
         writer.write_bytes(b",\"reason\":");
         self.reason.write_canonical(writer);
         writer.write_bytes(b",\"resolution_status\":");
-        writer.write_json_str(&self.resolution_status);
+        writer.write_json_str(self.resolution_status);
         writer.write_bytes(b",\"source\":");
-        writer.write_json_str(&self.source);
+        writer.write_json_str(self.source);
         writer.write_bytes(b",\"specifier\":");
         self.specifier.write_canonical(writer);
         writer.write_bytes(b",\"target_ids\":");
-        write_canonical_slice(writer, &self.target_ids);
+        write_canonical_slice(writer, self.target_ids);
         writer.write_bytes(b"}");
     }
+}
+
+/// The identity fields of an edge, whose JSON may still be text.
+struct EdgeIdentity<'a, 'tape> {
+    condition: JsonView<'a, 'tape>,
+    environment: &'a str,
+    generated: bool,
+    id: &'a str,
+    kind: &'a str,
+    phase: &'a str,
+    precision: &'a str,
+    profile_id: &'a str,
+    resolution_status: &'a str,
+    site_id: Option<&'a str>,
+    source: &'a str,
+    target: &'a str,
 }
 
 impl CanonicalJsonWrite for EdgeRecord {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
+        EdgeIdentity {
+            condition: JsonView::Parsed(&self.condition),
+            environment: &self.environment,
+            generated: self.generated,
+            id: &self.id,
+            kind: &self.kind,
+            phase: &self.phase,
+            precision: &self.precision,
+            profile_id: &self.profile_id,
+            resolution_status: &self.resolution_status,
+            site_id: self.site_id.as_deref(),
+            source: &self.source,
+            target: &self.target,
+        }
+        .write_canonical(writer);
+    }
+}
+
+impl CanonicalJsonWrite for EdgeIdentity<'_, '_> {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(b"{\"condition\":");
-        writer.write_canonical_json_value(&self.condition);
+        self.condition.write_canonical(writer);
         writer.write_bytes(b",\"environment\":");
-        writer.write_json_str(&self.environment);
+        writer.write_json_str(self.environment);
         writer.write_bytes(b",\"generated\":");
         self.generated.write_canonical(writer);
         writer.write_bytes(b",\"id\":");
-        writer.write_json_str(&self.id);
+        writer.write_json_str(self.id);
         writer.write_bytes(b",\"kind\":");
-        writer.write_json_str(&self.kind);
+        writer.write_json_str(self.kind);
         writer.write_bytes(b",\"phase\":");
-        writer.write_json_str(&self.phase);
+        writer.write_json_str(self.phase);
         writer.write_bytes(b",\"precision\":");
-        writer.write_json_str(&self.precision);
+        writer.write_json_str(self.precision);
         writer.write_bytes(b",\"profile_id\":");
-        writer.write_json_str(&self.profile_id);
+        writer.write_json_str(self.profile_id);
         writer.write_bytes(b",\"resolution_status\":");
-        writer.write_json_str(&self.resolution_status);
+        writer.write_json_str(self.resolution_status);
         writer.write_bytes(b",\"site_id\":");
         self.site_id.write_canonical(writer);
         writer.write_bytes(b",\"source\":");
-        writer.write_json_str(&self.source);
+        writer.write_json_str(self.source);
         writer.write_bytes(b",\"target\":");
-        writer.write_json_str(&self.target);
+        writer.write_json_str(self.target);
         writer.write_bytes(b"}");
     }
 }
 
+/// The identity fields of an evidence record, whose JSON may still be text.
+struct EvidenceIdentity<'a, 'tape> {
+    detail: Option<&'a str>,
+    end_column: u64,
+    end_line: u64,
+    extractor: &'a str,
+    extractor_version: &'a str,
+    kind: &'a str,
+    ordinal: i64,
+    owner_id: &'a str,
+    owner_type: &'a str,
+    path: &'a str,
+    properties: JsonView<'a, 'tape>,
+    start_column: u64,
+    start_line: u64,
+}
+
 impl CanonicalJsonWrite for EvidenceRecord {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
+        EvidenceIdentity {
+            detail: self.detail.as_deref(),
+            end_column: self.end_column,
+            end_line: self.end_line,
+            extractor: &self.extractor,
+            extractor_version: &self.extractor_version,
+            kind: &self.kind,
+            ordinal: self.ordinal,
+            owner_id: &self.owner_id,
+            owner_type: &self.owner_type,
+            path: &self.path,
+            properties: JsonView::Parsed(&self.properties),
+            start_column: self.start_column,
+            start_line: self.start_line,
+        }
+        .write_canonical(writer);
+    }
+}
+
+impl CanonicalJsonWrite for EvidenceIdentity<'_, '_> {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(b"{\"detail\":");
         self.detail.write_canonical(writer);
         writer.write_bytes(b",\"end_column\":");
@@ -2206,21 +2658,21 @@ impl CanonicalJsonWrite for EvidenceRecord {
         writer.write_bytes(b",\"end_line\":");
         self.end_line.write_canonical(writer);
         writer.write_bytes(b",\"extractor\":");
-        writer.write_json_str(&self.extractor);
+        writer.write_json_str(self.extractor);
         writer.write_bytes(b",\"extractor_version\":");
-        writer.write_json_str(&self.extractor_version);
+        writer.write_json_str(self.extractor_version);
         writer.write_bytes(b",\"kind\":");
-        writer.write_json_str(&self.kind);
+        writer.write_json_str(self.kind);
         writer.write_bytes(b",\"ordinal\":");
         self.ordinal.write_canonical(writer);
         writer.write_bytes(b",\"owner_id\":");
-        writer.write_json_str(&self.owner_id);
+        writer.write_json_str(self.owner_id);
         writer.write_bytes(b",\"owner_type\":");
-        writer.write_json_str(&self.owner_type);
+        writer.write_json_str(self.owner_type);
         writer.write_bytes(b",\"path\":");
-        writer.write_json_str(&self.path);
+        writer.write_json_str(self.path);
         writer.write_bytes(b",\"properties\":");
-        writer.write_canonical_json_value(&self.properties);
+        self.properties.write_canonical(writer);
         writer.write_bytes(b",\"start_column\":");
         self.start_column.write_canonical(writer);
         writer.write_bytes(b",\"start_line\":");
@@ -2230,7 +2682,7 @@ impl CanonicalJsonWrite for EvidenceRecord {
 }
 
 impl CanonicalJsonWrite for FileCoverageRecord {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(b"{\"adapter\":");
         writer.write_json_str(&self.adapter);
         writer.write_bytes(b",\"discovered_sites\":");
@@ -2250,7 +2702,7 @@ impl CanonicalJsonWrite for FileCoverageRecord {
 }
 
 impl CanonicalJsonWrite for DiagnosticRecord {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(b"{\"adapter\":");
         self.adapter.write_canonical(writer);
         writer.write_bytes(b",\"code\":");
@@ -2280,7 +2732,7 @@ impl CanonicalJsonWrite for DiagnosticRecord {
 }
 
 impl CanonicalJsonWrite for CoverageRecord {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(b"{\"candidates\":");
         self.candidates.write_canonical(writer);
         writer.write_bytes(b",\"completeness\":");
@@ -2312,7 +2764,7 @@ impl CanonicalJsonWrite for CoverageRecord {
 }
 
 impl CanonicalJsonWrite for ProfileRecord {
-    fn write_canonical(&self, writer: &mut Sha256BufferedWriter<'_>) {
+    fn write_canonical(&self, writer: &mut impl CanonicalJsonSink) {
         writer.write_bytes(b"{\"command\":");
         self.command.write_canonical(writer);
         writer.write_bytes(b",\"coverage\":");
@@ -2339,10 +2791,7 @@ impl CanonicalJsonWrite for ProfileRecord {
     }
 }
 
-fn write_canonical_slice<T: CanonicalJsonWrite>(
-    writer: &mut Sha256BufferedWriter<'_>,
-    values: &[T],
-) {
+fn write_canonical_slice<T: CanonicalJsonWrite>(writer: &mut impl CanonicalJsonSink, values: &[T]) {
     writer.write_bytes(b"[");
     for (index, value) in values.iter().enumerate() {
         if index > 0 {
@@ -2358,24 +2807,6 @@ fn hash_identity_array<T: CanonicalJsonWrite>(
     values: &[T],
 ) -> Result<()> {
     write_canonical_slice(writer, values);
-    Ok(())
-}
-
-fn hash_identity_records<T: CanonicalJsonWrite>(
-    writer: &mut Sha256BufferedWriter<'_>,
-    read: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
-) -> Result<()> {
-    writer.write_bytes(b"[");
-    let mut first = true;
-    read(&mut |value| {
-        if !first {
-            writer.write_bytes(b",");
-        }
-        first = false;
-        value.write_canonical(writer);
-        Ok(())
-    })?;
-    writer.write_bytes(b"]");
     Ok(())
 }
 
@@ -2990,6 +3421,54 @@ mod identity_tests {
         assert_eq!(actual, (expected, profiles));
         assert_eq!(WORK.get(), [graph_loads, graph_loads + 1, 0]);
         Ok(view)
+    }
+
+    #[test]
+    fn observed_scans_have_the_identity_of_their_view() -> Result<()> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |end: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % end as u64) as usize
+        };
+        let mut conflicts = 0;
+        for case in 0..40 {
+            let mut store = Store::open_in_memory()?;
+            store.start_scan("scan", Path::new("/fixture"), false)?;
+            let mut events = vec![
+                json!({"event":"profile_declared","profile":{"id":"p","language":"go"}}),
+                json!({"event":"profile_declared","profile":{"id":"q","language":"go",
+                    "properties":{"parent_profile_id":"p"}}}),
+            ];
+            let mut is_observed = false;
+            for site in 0..8 + below(8) {
+                let mut evidence = Vec::new();
+                for _ in 0..below(3) {
+                    let kind = ["source", "semantic", "build", "runtime"][below(4)];
+                    is_observed |= is_observation(kind);
+                    evidence.push(json!({"kind":kind,"path":"a.go","start_line":below(9)}));
+                }
+                // Sites with an empty and with a missing specifier correlate.
+                let specifier = [json!("x"), json!(""), json!(null)][below(3)].clone();
+                events.push(json!({"event":"dependency_site","site":{
+                    "id":format!("site:{site}"),"source":(["a", "b"][below(2)]),
+                    "kind":(["import", "call"][below(2)]),"specifier":specifier,
+                    "profile_id":(["p", "q"][below(2)]),"resolution_status":"resolved",
+                    "precision":"exact","target_ids":[(["c", "d"][below(2)])],
+                    "evidence":evidence}}));
+            }
+            for event in &mut events {
+                event["scan_id"] = json!("scan");
+                store.ingest_event(event)?;
+            }
+            let loads = usize::from(is_observed);
+            let view = assert_scan_identity_matches_view(&store, "scan", None, None, loads)
+                .with_context(|| format!("case {case}"))?;
+            conflicts += view.profile_matrix.difference_counts["conflict"];
+        }
+        assert!(conflicts > 20, "{conflicts}");
+        Ok(())
     }
 
     #[test]

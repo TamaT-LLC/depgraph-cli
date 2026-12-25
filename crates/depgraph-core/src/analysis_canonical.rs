@@ -1,9 +1,12 @@
 //! Normalize validated source-batch streams before joining their graph records.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use anyhow::{Context, Result, ensure};
-use depgraph_protocol::stable_id_from_value;
+use depgraph_protocol::{JsonKind, JsonRef, JsonTape, stable_id_from_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -110,6 +113,36 @@ impl SourceBatchAliases {
             aliases,
             web_profiles,
         }))
+    }
+
+    /// The JSON text that [`Self::normalize`] turns a graph event into, without
+    /// building its value. `None` when only `normalize` can tell: for nodes
+    /// that may be shared, and for text that `tape` refuses.
+    pub(crate) fn normalized_graph_event<'a>(
+        &self,
+        event_json: &'a str,
+        is_node: bool,
+        tape: &mut JsonTape,
+    ) -> Option<Cow<'a, str>> {
+        if is_node && !self.web_profiles.is_empty() {
+            return None;
+        }
+        let mut normalized = String::new();
+        let mut copied = 0;
+        visit_profile_references(tape.parse(event_json)?, &mut |reference| {
+            let logical = reference.as_str().and_then(|wire| self.aliases.get(&*wire));
+            if let Some(logical) = logical {
+                let range = reference.range();
+                normalized.push_str(&event_json[copied..range.start]);
+                normalized.push_str(&json!(logical).to_string());
+                copied = range.end;
+            }
+        });
+        if copied == 0 {
+            return Some(Cow::Borrowed(event_json));
+        }
+        normalized.push_str(&event_json[copied..]);
+        Some(Cow::Owned(normalized))
     }
 
     pub(crate) fn normalize(&self, event: &mut Value) -> Result<()> {
@@ -546,33 +579,60 @@ fn adopt_known_profile_metadata(previous: &Value, incoming: &mut Value, key: &st
     Ok(())
 }
 
+/// What the member of an object with a certain key refers to.
+#[derive(Clone, Copy)]
+enum ProfileReference {
+    One,
+    Many,
+}
+
+fn profile_reference(key: &str) -> Option<ProfileReference> {
+    match key {
+        "profile_id" | "parent_profile_id" => Some(ProfileReference::One),
+        "profile_ids" | "participating_profile_ids" => Some(ProfileReference::Many),
+        _ => None,
+    }
+}
+
 fn rewrite_profile_references(value: &mut Value, aliases: &BTreeMap<String, String>) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                rewrite_profile_references(value, aliases);
-            }
+    let rewrite = |id: &mut Value| {
+        if let Some(logical) = id.as_str().and_then(|wire| aliases.get(wire)) {
+            *id = json!(logical);
         }
+    };
+    match value {
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| rewrite_profile_references(value, aliases)),
         Value::Object(values) => {
             for (key, value) in values {
-                if matches!(key.as_str(), "profile_id" | "parent_profile_id") {
-                    if let Some(logical) = value.as_str().and_then(|wire| aliases.get(wire)) {
-                        *value = json!(logical);
+                match profile_reference(key) {
+                    Some(ProfileReference::One) => rewrite(value),
+                    Some(ProfileReference::Many) => {
+                        value.as_array_mut().into_iter().flatten().for_each(rewrite);
                     }
-                } else if matches!(key.as_str(), "profile_ids" | "participating_profile_ids") {
-                    if let Some(ids) = value.as_array_mut() {
-                        for id in ids {
-                            if let Some(logical) = id.as_str().and_then(|wire| aliases.get(wire)) {
-                                *id = json!(logical);
-                            }
-                        }
-                    }
-                } else {
-                    rewrite_profile_references(value, aliases);
+                    None => rewrite_profile_references(value, aliases),
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// Visits, in text order, the strings that [`rewrite_profile_references`]
+/// looks up.
+fn visit_profile_references(value: JsonRef<'_, '_>, visit: &mut impl FnMut(JsonRef<'_, '_>)) {
+    for child in value.children() {
+        // The key of an array item is empty, which names no profile.
+        match profile_reference(child.key()) {
+            Some(ProfileReference::One) => visit(child),
+            Some(ProfileReference::Many) => {
+                if child.kind() == JsonKind::Array {
+                    child.children().for_each(&mut *visit);
+                }
+            }
+            None => visit_profile_references(child, visit),
+        }
     }
 }
 
@@ -1028,6 +1088,69 @@ fn merge_coverage(target: &mut Value, incoming: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_event_text_is_normalized_like_its_value() -> Result<()> {
+        let aliases = SourceBatchAliases {
+            aliases: BTreeMap::from([
+                ("wire".to_owned(), "logical".to_owned()),
+                (
+                    "wire \"two\"".to_owned(),
+                    "logical \"two\" \u{3042}".to_owned(),
+                ),
+            ]),
+            web_profiles: BTreeSet::from(["logical".to_owned()]),
+        };
+        let mut tape = JsonTape::default();
+        let ids = [
+            json!("wire"),
+            json!("wire \"two\""),
+            json!("other"),
+            json!(null),
+            json!(["wire", "other", 3, ["wire"], {"profile_id":"wire"}]),
+            json!({"profile_id":"wire"}),
+        ];
+        let mut normalized = 0;
+        for key in [
+            "profile_id",
+            "parent_profile_id",
+            "profile_ids",
+            "participating_profile_ids",
+            "profile",
+        ] {
+            assert_eq!(profile_reference(key).is_some(), key != "profile");
+            for id in &ids {
+                for event in [
+                    json!({"event":"dependency_site","site":{"id":"s",key:id,"z":[{key:id}, 1]}}),
+                    json!({"event":"edge_upsert",key:id,"edge":{"condition":{"any":[[{key:id}]]}}}),
+                    json!({"event":"diagnostic","diagnostic":{"message":"\u{1}wire","a":{},key:id}}),
+                ] {
+                    let text = event.to_string();
+                    let found = aliases
+                        .normalized_graph_event(&text, false, &mut tape)
+                        .expect("text written by serde_json");
+                    let mut expected = event.clone();
+                    aliases.normalize(&mut expected)?;
+                    assert_eq!(found, expected.to_string());
+                    normalized += usize::from(expected != event);
+                }
+            }
+        }
+        assert!(normalized > 20, "{normalized}");
+        // Shared nodes also gain memberships, and other text has to be parsed.
+        let node = json!({"event":"node_upsert","node":{"id":"n"}}).to_string();
+        assert!(
+            aliases
+                .normalized_graph_event(&node, true, &mut tape)
+                .is_none()
+        );
+        assert!(
+            aliases
+                .normalized_graph_event("{ }", false, &mut tape)
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn syntax_parser_sizes_do_not_change_logical_profiles() -> Result<()> {

@@ -12,10 +12,14 @@ use crate::{
         ChangedSetImpactResult, GitChangedSet, ImpactFilters, ImpactResult, impact_cancellable,
         impact_changed_set_cancellable, paths_changed_set, read_git_changed_set_cancellable,
     },
+    partial_snapshot::{
+        cycles_from_part, load_dependency_graph, load_impact_graph, load_path_graph,
+        unresolved_from_part,
+    },
     query::{
         BoundedTraversalResult, CycleLevel, CycleResult, GraphQueryFilter, PathStep,
         QueryPageDiagnostic, TraversalPageItem, TraversalResult, UnresolvedResult, WhyResult,
-        evidence_without_unlocated_targets, is_cancelled as is_query_cancelled,
+        evidence_without_unlocated_targets, filter_allows, is_cancelled as is_query_cancelled,
         is_integrity as is_query_integrity, is_resource_exhausted as is_query_resource_exhausted,
         materialize_path_steps_bounded_cancellable, preprocessing_work_limit,
         resolve_selector_bounded_cancellable, tag_selector_argument, traversal_page_items,
@@ -691,7 +695,7 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<DependenciesResult> {
         let snapshot_id = snapshot_request.snapshot_id().clone();
-        let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+        let snapshot = load_dependency_graph(snapshot_request, request, cancellation)?;
         let scan_id = snapshot.scan.id.clone();
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
@@ -761,7 +765,7 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ExplainPathResult> {
         let snapshot_id = snapshot_request.snapshot_id().clone();
-        let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+        let snapshot = load_path_graph(snapshot_request, request, cancellation)?;
         let scan_id = snapshot.scan.id.clone();
         let (path, traversed_edges) = explain_path_bounded(&snapshot, request, cancellation)?;
         let items = path_page_items(&snapshot, &path, cancellation)?;
@@ -780,7 +784,21 @@ impl DepgraphService {
         request: &ImpactRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ImpactServiceResult> {
-        let (snapshot, impact) = self.selector_impact(snapshot_request, request, cancellation)?;
+        let part = load_impact_graph(snapshot_request, request, cancellation)?;
+        let (snapshot, impact) = match part {
+            Some(part) => {
+                let impact = impact_on_snapshot(
+                    &part,
+                    request.selector(),
+                    None,
+                    request.filters(),
+                    request.allow_partial,
+                    cancellation,
+                )?;
+                (part.into(), impact)
+            }
+            None => self.selector_impact(snapshot_request, request, cancellation)?,
+        };
         Ok(ImpactServiceResult {
             snapshot_id: snapshot_request.snapshot_id().clone(),
             scan_id: snapshot.scan.id.clone(),
@@ -1044,6 +1062,14 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<CyclesResult> {
         let snapshot_id = snapshot_request.snapshot_id().clone();
+        if let Some(found) = cycles_from_part(snapshot_request, request, cancellation)? {
+            return Ok(CyclesResult {
+                snapshot_id,
+                scan_id: found.scan_id,
+                cycles: found.cycles,
+                nodes: found.nodes,
+            });
+        }
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
         let cycles = cycles_bounded_cancellable(&snapshot, request, cancellation)?;
         if cancellation.is_cancelled() {
@@ -1075,6 +1101,15 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<UnresolvedServiceResult> {
         let snapshot_id = snapshot_request.snapshot_id().clone();
+        if let Some((scan_id, items)) =
+            unresolved_from_part(snapshot_request, request, cancellation)?
+        {
+            return Ok(UnresolvedServiceResult {
+                snapshot_id,
+                scan_id,
+                items,
+            });
+        }
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
         let items = unresolved_bounded_cancellable(&snapshot, request, cancellation)?;
         if cancellation.is_cancelled() {
@@ -1406,13 +1441,37 @@ fn cycles_bounded_with_budget(
     scan_maximum: usize,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> DepgraphServiceResult<Vec<CycleResult>> {
+    cycles_of_topology(
+        snapshot
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.kind.as_str())),
+        snapshot
+            .edges
+            .iter()
+            .map(|edge| (edge.source.as_str(), edge.target.as_str())),
+        request,
+        scan_maximum,
+        is_cancelled,
+    )
+}
+
+/// [`cycles_bounded_with_budget`] of the graph with these node IDs and kinds
+/// and these edge sources and targets.
+pub(crate) fn cycles_of_topology<'a>(
+    nodes: impl Iterator<Item = (&'a str, &'a str)>,
+    edges: impl Iterator<Item = (&'a str, &'a str)>,
+    request: &CyclesRequest,
+    scan_maximum: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> DepgraphServiceResult<Vec<CycleResult>> {
     let mut work = CycleWork::new(scan_maximum, request.max_traversal(), is_cancelled);
     let target_kind = request.level().node_kind();
     let mut id_list = Vec::<&str>::new();
-    for node in &snapshot.nodes {
+    for (id, kind) in nodes {
         work.scan(CycleWorkPhase::Preprocessing)?;
-        if node.kind == target_kind {
-            id_list.push(node.id.as_str());
+        if kind == target_kind {
+            id_list.push(id);
         }
     }
     id_list.sort_unstable();
@@ -1428,12 +1487,9 @@ fn cycles_bounded_with_budget(
 
     let mut adjacency = vec![Vec::<u32>::new(); vertex_count];
     let mut reverse = vec![Vec::<u32>::new(); vertex_count];
-    for edge in &snapshot.edges {
+    for (source, target) in edges {
         work.scan(CycleWorkPhase::Preprocessing)?;
-        if let (Some(&src), Some(&dst)) = (
-            id_to_index.get(edge.source.as_str()),
-            id_to_index.get(edge.target.as_str()),
-        ) {
+        if let (Some(&src), Some(&dst)) = (id_to_index.get(source), id_to_index.get(target)) {
             work.scan(CycleWorkPhase::Preprocessing)?;
             adjacency[src as usize].push(dst);
             #[cfg(test)]
@@ -1782,7 +1838,7 @@ fn unresolved_bounded_with_cancellation(
 /// unresolved sites the caller returns: one page of a paged listing, or every
 /// match of an unpaged one (Issue #617). It is checked before any
 /// site is materialized, so its error reports that number.
-fn unresolved_bounded_with_budget(
+pub(crate) fn unresolved_bounded_with_budget(
     snapshot: &GraphSnapshot,
     request: &UnresolvedRequest,
     scan_maximum: usize,
@@ -1798,9 +1854,7 @@ fn unresolved_bounded_with_budget(
     let mut selected_ids = HashSet::<&str>::new();
     for site in &snapshot.sites {
         phase_step(&mut work, maximum, is_cancelled)?;
-        if site.resolution_status != "unresolved"
-            || (!request.kinds().is_empty() && request.kinds().binary_search(&site.kind).is_err())
-        {
+        if site.resolution_status != "unresolved" || !filter_allows(request.kinds(), &site.kind) {
             continue;
         }
         selected_ids.insert(site.id.as_str());
@@ -2133,7 +2187,7 @@ pub(crate) fn load_pinned_snapshot(
     loaded.map_err(DepgraphServiceError::store_operation)
 }
 
-fn explain_path_bounded(
+pub(crate) fn explain_path_bounded(
     snapshot: &GraphSnapshot,
     request: &ExplainPathRequest,
     cancellation: &CancellationToken,
