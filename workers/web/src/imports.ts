@@ -110,6 +110,12 @@ interface AliasLookup {
   missedBases: string[];
 }
 
+/** What the projects of one source make of an alias. */
+interface ProjectAliasLookup extends AliasLookup {
+  /** Why the files are not certain to be the target, or `null` for one file that every project agrees on. */
+  uncertainty: string | null;
+}
+
 interface AliasRule {
   pattern: string;
   replacements: string[];
@@ -122,6 +128,8 @@ interface TypeScriptProject {
   /** Repository-relative. */
   configPath: string;
   rules: readonly AliasRule[];
+  /** `false` when a parent that was not read may set `paths`. */
+  knowsRules: boolean;
   containsFile: (relativePath: string) => boolean;
   /** Some option of the config was not applied. */
   hasIssue: boolean;
@@ -129,7 +137,7 @@ interface TypeScriptProject {
 
 const NO_ALIAS_RULES: readonly AliasRule[] = [];
 /** Stands for the config of a file that has none, so that no path mapping is taken for one that all files share. */
-const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, containsFile: () => true, hasIssue: false };
+const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, containsFile: () => true, hasIssue: false };
 
 interface LoadedProject {
   project: TypeScriptProject;
@@ -148,6 +156,7 @@ interface ProjectGroup {
 
 interface LoadedConfig extends ProjectConfig {
   reportPath: string;
+  hasUnreadParent: boolean;
 }
 
 interface ParsedAliasRules {
@@ -2173,6 +2182,24 @@ function pathMappingsOf(rules: readonly AliasRule[]): Map<string, string[]> {
   return mappings;
 }
 
+function declaresPaths({ config }: ProjectConfig): boolean {
+  const options = config.compilerOptions;
+  return options !== null
+    && typeof options === "object"
+    && !Array.isArray(options)
+    && Object.hasOwn(options as Record<string, unknown>, "paths");
+}
+
+/** Whether no unread parent can replace the `paths` that apply. A config that declares `paths` replaces its parents'. */
+function knowsPaths(chain: readonly LoadedConfig[]): boolean {
+  return chain.slice(chain.findLastIndex(declaresPaths) + 1).every(({ hasUnreadParent }) => !hasUnreadParent);
+}
+
+function aliasUncertainty(projects: readonly TypeScriptProject[], matchingProjects: number, files: number): string | null {
+  if (projects.some(({ knowsRules }) => !knowsRules)) return "path_alias_config_unresolved";
+  return matchingProjects === projects.length && files === 1 ? null : "path_alias_differs_between_projects";
+}
+
 function projectsContaining({ root, references }: ProjectGroup, relativePath: string): readonly TypeScriptProject[] {
   if (references.length === 0) return [root];
   const containing = [root, ...references].filter((project) => project.containsFile(relativePath));
@@ -2372,12 +2399,12 @@ export class ModuleResolver {
         let sharedTarget: string | null = null;
         let safe = true;
         for (const sourceFile of sourceFiles) {
-          const aliasTargets = this.#resolveAlias(specifier, sourceFile, false)?.files;
-          if (aliasTargets === undefined || aliasTargets.length !== 1) {
+          const aliases = this.#resolveAlias(specifier, sourceFile, false);
+          if (aliases?.uncertainty !== null) {
             safe = false;
             break;
           }
-          const target = normalizeRelative(path.relative(this.#root, aliasTargets[0]!));
+          const target = normalizeRelative(path.relative(this.#root, aliases.files[0]!));
           if (sharedTarget !== null && target !== sharedTarget) {
             safe = false;
             break;
@@ -2458,7 +2485,8 @@ export class ModuleResolver {
       project: {
         configPath: repositoryPath(this.#root, configPath),
         rules,
-        containsFile: isReadable ? projectFileMatcher(chain) : () => true,
+        knowsRules: isReadable && knowsPaths(chain),
+        containsFile: isReadable ? projectFileMatcher(chain) : () => false,
         hasIssue,
       },
       references: chain.slice(-1).flatMap(referencedConfigs),
@@ -2485,13 +2513,7 @@ export class ModuleResolver {
   #aliasRulesOf(report: ConfigIssueReporter, chain: readonly LoadedConfig[]): readonly AliasRule[] {
     // `compilerOptions.paths` is one option: a child declaration replaces
     // the complete parent object.
-    const declaration = chain.findLast(({ config }) => {
-      const options = config.compilerOptions;
-      return options !== null
-        && typeof options === "object"
-        && !Array.isArray(options)
-        && Object.hasOwn(options as Record<string, unknown>, "paths");
-    });
+    const declaration = chain.findLast(declaresPaths);
     if (declaration === undefined) return NO_ALIAS_RULES;
     const parsed = this.#aliasRules.get(declaration.config) ?? aliasRulesIn(this.#root, declaration);
     this.#aliasRules.set(declaration.config, parsed);
@@ -2524,8 +2546,8 @@ export class ModuleResolver {
       return [];
     }
     this.#staticConfigFiles.add(relative);
-    const directory = normalizeRelative(path.relative(this.#root, path.dirname(absolute)));
-    const parents: LoadedConfig[] = [];
+    const directory = repositoryPath(this.#root, path.dirname(absolute));
+    const parents: LoadedConfig[][] = [];
     const extended = typeof config.extends === "string"
       ? [config.extends]
       : Array.isArray(config.extends) ? config.extends.filter((item): item is string => typeof item === "string") : [];
@@ -2552,10 +2574,10 @@ export class ModuleResolver {
         report(`extended config is missing or a symlink: ${parent}`);
         continue;
       }
-      parents.push(...await this.#loadConfigChain(reportIssue, parentPath, new Set([...seen, absolute]), reportPath));
+      parents.push(await this.#loadConfigChain(reportIssue, parentPath, new Set([...seen, absolute]), reportPath));
     }
-    parents.push({ directory, config, reportPath });
-    return parents;
+    const hasUnreadParent = parents.length < extended.length || parents.some((chain) => chain.length === 0);
+    return [...parents.flat(), { directory, config, reportPath, hasUnreadParent }];
   }
 
   configIssues(): Iterable<ResolverIssue> {
@@ -2603,14 +2625,19 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  /** Every project of the file counts, so that several files mean the projects disagree. */
-  #resolveAlias(specifier: string, sourceFile: string, stripSpecifierSuffix: boolean): AliasLookup | null {
-    const lookups = this.#projectsOf(path.resolve(sourceFile))
+  /** Every project of the file counts, because each one decides what the import means in it. */
+  #resolveAlias(specifier: string, sourceFile: string, stripSpecifierSuffix: boolean): ProjectAliasLookup | null {
+    const projects = this.#projectsOf(path.resolve(sourceFile));
+    const lookups = projects
       .map(({ rules }) => this.#resolveAliasRules(specifier, rules, stripSpecifierSuffix))
       .filter((lookup) => lookup !== null);
     if (lookups.length === 0) return null;
     const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
-    return { files, missedBases: files.length > 0 ? [] : [...new Set(lookups.flatMap((lookup) => lookup.missedBases))] };
+    return {
+      files,
+      missedBases: files.length > 0 ? [] : [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
+      uncertainty: aliasUncertainty(projects, lookups.length, files.length),
+    };
   }
 
   #resolveAliasRules(specifier: string, rules: readonly AliasRule[], stripSpecifierSuffix: boolean): AliasLookup | null {
@@ -3448,12 +3475,12 @@ export class ModuleResolver {
       return builtinResolution(specifier);
     }
     if (aliases !== null) {
-      const isAgreed = aliases.files.length === 1;
+      const isCertain = aliases.uncertainty === null;
       return {
-        status: isAgreed ? "resolved" : "candidates",
-        precision: isAgreed ? "exact" : "overapprox",
+        status: isCertain ? "resolved" : "candidates",
+        precision: isCertain ? "exact" : "overapprox",
         targets: aliases.files.map((absolutePath) => ({ kind: "file", absolutePath })),
-        reason: isAgreed ? null : "path_alias_differs_between_projects",
+        reason: aliases.uncertainty,
       };
     }
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (

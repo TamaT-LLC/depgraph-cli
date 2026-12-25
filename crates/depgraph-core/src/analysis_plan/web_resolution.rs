@@ -28,8 +28,8 @@ struct ConfigChain {
     sources: BTreeSet<String>,
     /// Whether the config itself is valid. Its parents may still be missing.
     is_readable: bool,
-    /// Whether the config or a parent extends itself.
-    is_cyclic: bool,
+    /// Whether the walk through the parents stopped at a cycle or at the depth limit.
+    is_cut_short: bool,
     /// `None` when a part of the chain that can decide them could not be interpreted.
     paths: Option<PathOptions>,
     file_lists: FileLists,
@@ -198,9 +198,9 @@ impl WebInputs {
     }
 }
 
-/// Every project of the source counts. Two owners mean that the projects
-/// disagree, and a project with unknown options might, so no single unit is the
-/// target.
+/// Every project of the source counts. The projects disagree when they name two
+/// owners or when only some have the alias, and one with unknown options might.
+/// Then no single unit is the target.
 pub(super) fn resolve_alias(
     path_options: &[Option<&PathOptions>],
     specifier: &str,
@@ -217,7 +217,7 @@ pub(super) fn resolve_alias(
         .filter_map(|(owner, _)| owner.as_ref())
         .collect::<BTreeSet<_>>();
     match owners.first() {
-        Some(owner) if owners.len() == 1 && path_options.iter().all(Option::is_some) => Some((
+        Some(owner) if owners.len() == 1 && targets.len() == path_options.len() => Some((
             Some((*owner).clone()),
             AnalysisDependencyResolution::Resolved,
         )),
@@ -378,7 +378,7 @@ impl ProjectLoader<'_> {
         }
         if visiting.len() >= 32 || !visiting.insert(path.to_owned()) {
             return Ok(ConfigChain {
-                is_cyclic: true,
+                is_cut_short: true,
                 ..ConfigChain::default()
             });
         }
@@ -388,16 +388,42 @@ impl ProjectLoader<'_> {
         Ok(chain)
     }
 
+    /// The repository path of a parent that the config at `path` extends.
+    fn parent_config(&self, path: &str, parent: &str) -> Option<String> {
+        if parent.starts_with('.') {
+            let named = join_relative(parent_directory(path), parent)?;
+            return self.first_file([named.clone(), format!("{named}.json")]);
+        }
+        let owner = most_specific_executable(path, AnalysisAdapter::Web, self.units)?;
+        let package = web_import_package_name(parent);
+        let scope = self.web.scopes.get(&owner.id)?;
+        let ids = self
+            .web
+            .name_index
+            .get(&(scope.clone(), package.to_owned()))?;
+        let [id] = ids.as_slice() else {
+            return None;
+        };
+        let unit = self.units.iter().find(|unit| unit.id == *id)?;
+        let subpath = match parent.strip_prefix(package)?.trim_start_matches('/') {
+            "" => "tsconfig.json",
+            subpath => subpath,
+        };
+        let named = join_relative(&unit.unit_root, subpath)?;
+        self.first_file([
+            named.clone(),
+            format!("{named}.json"),
+            format!("{named}/tsconfig.json"),
+        ])
+    }
+
+    fn first_file(&self, paths: impl IntoIterator<Item = String>) -> Option<String> {
+        paths.into_iter().find(|path| self.files.contains_key(path))
+    }
+
     fn read_chain(&mut self, path: &str, visiting: &mut BTreeSet<String>) -> Result<ConfigChain> {
-        let Self {
-            root,
-            files,
-            units,
-            web,
-            ..
-        } = *self;
         let mut sources = BTreeSet::from([path.to_owned()]);
-        let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
+        let bytes = read_bounded(self.root, path, MAX_MANIFEST_BYTES)?;
         let Some(value) = jsonc(&bytes) else {
             return Ok(ConfigChain {
                 sources,
@@ -422,50 +448,19 @@ impl ProjectLoader<'_> {
             });
         // An unreadable parent does not end the walk: the worker reads every one.
         let mut interpreted = true;
-        let mut is_cyclic = false;
+        let mut is_cut_short = false;
         let mut inherited_lists = FileLists::default();
         for parent in parents {
-            let candidate = if parent.starts_with('.') {
-                join_relative(directory, parent)
-            } else {
-                let owner = most_specific_executable(path, AnalysisAdapter::Web, units);
-                let package = web_import_package_name(parent);
-                let ids = owner
-                    .and_then(|owner| web.scopes.get(&owner.id))
-                    .and_then(|scope| web.name_index.get(&(scope.clone(), package.to_owned())));
-                ids.filter(|ids| ids.len() == 1)
-                    .and_then(|ids| units.iter().find(|unit| unit.id == ids[0]))
-                    .and_then(|unit| {
-                        let suffix = parent.strip_prefix(package)?.trim_start_matches('/');
-                        join_relative(
-                            &unit.unit_root,
-                            if suffix.is_empty() {
-                                "tsconfig.json"
-                            } else {
-                                suffix
-                            },
-                        )
-                    })
-            };
-            let parent_path = candidate.and_then(|candidate| {
-                [
-                    (candidate.clone(), false),
-                    (format!("{candidate}.json"), false),
-                    (format!("{candidate}/tsconfig.json"), true),
-                ]
-                .into_iter()
-                .find(|(path, _)| files.contains_key(path))
-            });
-            let Some((parent_path, names_directory)) = parent_path else {
+            let Some(parent_path) = self.parent_config(path, parent) else {
                 interpreted = false;
                 continue;
             };
             let parent_chain = self.load_chain(&parent_path, visiting)?;
             sources.extend(parent_chain.sources);
-            is_cyclic |= parent_chain.is_cyclic;
-            // The worker reads only relative parents that name a file, and the
-            // file lists must select the same projects on both sides.
-            if parent.starts_with('.') && !names_directory {
+            is_cut_short |= parent_chain.is_cut_short;
+            // The worker does not read a parent from a package, and the file
+            // lists must select the same projects on both sides.
+            if parent.starts_with('.') {
                 inherited_lists = inherited_lists.overridden_by(parent_chain.file_lists);
             }
             let Some(parent_config) = parent_chain.paths else {
@@ -481,43 +476,37 @@ impl ProjectLoader<'_> {
                 config.origin = parent_config.origin;
             }
         }
-        let mut has_known_base = true;
-        if let Some(base) = value["compilerOptions"]["baseUrl"].as_str() {
-            config.base_url = join_relative(directory, base);
-            has_known_base = config.base_url.is_some();
-            interpreted &= has_known_base;
-        }
-        if let Some(patterns) = value["compilerOptions"]["paths"].as_object() {
+        if let Some(patterns) = declared_patterns(&value) {
             // As in the worker, these replace whatever an unread parent sets.
-            interpreted = has_known_base && !is_cyclic;
+            interpreted = !is_cut_short;
             config.patterns_defined = true;
-            let patterns = patterns
-                .iter()
-                .map(|(pattern, values)| {
-                    (
-                        pattern.clone(),
-                        values
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect(),
-                    )
-                })
-                .collect();
             config.patterns = Rc::new(patterns);
             config.origin = directory.to_owned();
+        }
+        if let Some(base) = value["compilerOptions"]["baseUrl"].as_str() {
+            config.base_url = join_relative(directory, base);
+            interpreted &= config.base_url.is_some();
         }
         Ok(ConfigChain {
             sources,
             is_readable: true,
-            is_cyclic,
+            is_cut_short,
             paths: interpreted.then_some(config),
             file_lists: inherited_lists.overridden_by(FileLists::read(directory, &value)),
             references: referenced_configs(directory, &value),
         })
     }
+}
+
+/// The `paths` that the config itself sets.
+fn declared_patterns(config: &Value) -> Option<BTreeMap<String, Vec<String>>> {
+    let paths = config["compilerOptions"]["paths"].as_object()?;
+    let patterns = paths.iter().map(|(pattern, values)| {
+        let targets = values.as_array().into_iter().flatten();
+        let targets = targets.filter_map(Value::as_str).map(str::to_owned);
+        (pattern.clone(), targets.collect())
+    });
+    Some(patterns.collect())
 }
 
 fn local_version(version: &str) -> bool {
@@ -654,7 +643,10 @@ fn yaml_key(line: &str) -> Option<&str> {
 }
 
 fn jsonc(bytes: &[u8]) -> Option<Value> {
-    let mut clean = bytes.to_vec();
+    let mut clean = bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(bytes)
+        .to_vec();
     let mut at = 0;
     let mut quoted = false;
     while at < clean.len() {
@@ -714,6 +706,10 @@ fn jsonc(bytes: &[u8]) -> Option<Value> {
             clean[at] = b' ';
         }
         at += 1;
+    }
+    // As in TypeScript and the worker, a config without any token sets nothing.
+    if clean.trim_ascii().is_empty() {
+        return Some(Value::Object(serde_json::Map::new()));
     }
     serde_json::from_slice(&clean).ok()
 }

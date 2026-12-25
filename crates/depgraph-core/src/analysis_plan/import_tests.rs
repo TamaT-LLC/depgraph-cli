@@ -778,3 +778,46 @@ fn file_lists_are_inherited_only_from_parents_that_the_worker_reads() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn referenced_configs_can_be_empty_or_start_with_a_byte_order_mark() -> Result<()> {
+    const ROOT: &str = r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#;
+    let with_mark = "\u{feff}{\"include\":[\"src\"],\"compilerOptions\":{\"paths\":{\"@/*\":[\"../../packages/two/*\"]}}}";
+    for (app, target) in [(with_mark, Some("packages/two")), ("// empty\n", None)] {
+        let plan = plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", ROOT),
+            ("apps/web/tsconfig.app.json", app),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let expected = match target {
+            Some(unit) => (
+                Some(executable(&plan, unit).id.clone()),
+                AnalysisDependencyResolution::Resolved,
+            ),
+            None => (None, AnalysisDependencyResolution::Unknown),
+        };
+        assert_eq!(only_web_import(&plan), expected, "{app}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_alias_that_only_one_containing_project_has_leaves_the_target_open() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./tsconfig.client.json"},{"path":"./tsconfig.server.json"}]}"#,
+        ),
+        (
+            "apps/web/tsconfig.client.json",
+            r#"{"include":["src"],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+        ),
+        ("apps/web/tsconfig.server.json", r#"{"include":["src"]}"#),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    assert_eq!(
+        only_web_import(&plan),
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    Ok(())
+}

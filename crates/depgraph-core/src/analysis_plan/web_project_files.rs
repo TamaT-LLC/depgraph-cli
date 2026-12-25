@@ -3,7 +3,7 @@
 //! `typescript-project-files.ts` in the Web worker applies the same rules, and
 //! both run the cases of `typescript-project-files.json`.
 
-use super::{REPOSITORY_ROOT, join_relative, segment_matches};
+use super::{REPOSITORY_ROOT, glob_segments, join_relative, segment_matches};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -153,51 +153,14 @@ impl ProjectFiles {
 }
 
 fn includes_path(pattern: &[String], segments: &[&str]) -> bool {
-    let mut positions = with_skipped_globstars(pattern, BTreeSet::from([0]));
-    for segment in segments {
-        positions = advance(pattern, &positions, |expected| {
-            matches_included_segment(expected, segment)
-        });
-    }
-    positions.contains(&pattern.len())
+    let pattern = pattern.iter().map(String::as_str);
+    glob_segments(pattern, segments, matches_included_segment)[segments.len()]
 }
 
 /// `exclude` also covers everything below a directory that it matches.
 fn excludes_path(pattern: &[String], segments: &[&str]) -> bool {
-    let mut positions = with_skipped_globstars(pattern, BTreeSet::from([0]));
-    segments.iter().any(|segment| {
-        positions = advance(pattern, &positions, |expected| {
-            segment_matches(expected, segment)
-        });
-        positions.contains(&pattern.len())
-    })
-}
-
-/// The positions in the pattern after one more path segment.
-fn advance(
-    pattern: &[String],
-    positions: &BTreeSet<usize>,
-    matches: impl Fn(&str) -> bool,
-) -> BTreeSet<usize> {
-    let next = positions
-        .iter()
-        .filter_map(|&position| {
-            let expected = pattern.get(position)?;
-            let consumed = usize::from(expected != "**");
-            matches(expected).then_some(position + consumed)
-        })
-        .collect();
-    with_skipped_globstars(pattern, next)
-}
-
-/// Adds the positions after a `**`, which can also match no segment.
-fn with_skipped_globstars(pattern: &[String], mut positions: BTreeSet<usize>) -> BTreeSet<usize> {
-    for (position, expected) in pattern.iter().enumerate() {
-        if expected == "**" && positions.contains(&position) {
-            positions.insert(position + 1);
-        }
-    }
-    positions
+    let pattern = pattern.iter().map(String::as_str);
+    glob_segments(pattern, segments, segment_matches)[1..].contains(&true)
 }
 
 /// A wildcard does not mean hidden files or installed packages.

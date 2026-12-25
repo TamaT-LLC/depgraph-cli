@@ -2707,7 +2707,7 @@ fn add_static_source_imports(
             Vec::new()
         };
         for specifier in imports {
-            let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
+            let alias = (!specifier.starts_with(['.', '/']))
                 .then(|| web_resolution::resolve_alias(&path_options, &specifier, files, units))
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
@@ -4180,10 +4180,17 @@ pub(crate) fn is_within(path: &str, root: &str) -> bool {
 fn glob_matches(pattern: &str, value: &str) -> bool {
     let pattern = pattern.trim_matches('/').trim_start_matches("./");
     let value = value.trim_matches('/');
-    glob_segments(pattern.split('/').collect(), value.split('/').collect())
+    let value = value.split('/').collect::<Vec<_>>();
+    glob_segments(pattern.split('/'), &value, segment_matches)[value.len()]
 }
 
-fn glob_segments(pattern: Vec<&str>, value: Vec<&str>) -> bool {
+/// Whether the pattern matches the first `n` segments, for each `n`. `matches`
+/// also decides which segments a `**` can stand for.
+fn glob_segments<'a>(
+    pattern: impl IntoIterator<Item = &'a str>,
+    value: &[&str],
+    matches: impl Fn(&str, &str) -> bool,
+) -> Vec<bool> {
     let mut matched = vec![false; value.len() + 1];
     matched[0] = true;
     for segment in pattern {
@@ -4193,14 +4200,14 @@ fn glob_segments(pattern: Vec<&str>, value: Vec<&str>) -> bool {
         }
         for index in 0..value.len() {
             next[index + 1] = if segment == "**" {
-                matched[index + 1] || next[index]
+                matched[index + 1] || (next[index] && matches(segment, value[index]))
             } else {
-                matched[index] && segment_matches(segment, value[index])
+                matched[index] && matches(segment, value[index])
             };
         }
         matched = next;
     }
-    matched[value.len()]
+    matched
 }
 
 fn segment_matches(pattern: &str, value: &str) -> bool {

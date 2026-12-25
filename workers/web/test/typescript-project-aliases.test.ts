@@ -111,6 +111,28 @@ test("projects that disagree about an alias leave candidates", async (context) =
   assert.deepEqual(resolver.typeScriptStaticConfig([{ sourceFile: path.join(root, "common/main.ts"), specifier: "@/x" }]).paths, {});
 });
 
+test("an alias is exact only when every project that contains the file has it", async (context) => {
+  const contents = (server: Record<string, unknown>): Contents => ({
+    "package.json": PACKAGE,
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { compilerOptions: aliasTo("./src"), include: ["src"] },
+    "tsconfig.server.json": { include: ["src"], ...server },
+    "src/x.ts": "export {};",
+    "src/main.ts": "export {};",
+  });
+  for (const [server, status, reason] of [
+    [{}, "candidates", "path_alias_differs_between_projects"],
+    // The package may set `paths`, unless the config sets its own.
+    [{ extends: "@example/tsconfig/server.json" }, "candidates", "path_alias_config_unresolved"],
+    [{ extends: "@example/tsconfig/server.json", compilerOptions: aliasTo("./src") }, "resolved", null],
+  ] as const) {
+    const { resolver, resolve, root, workspace } = await resolverFor(context, contents(server));
+    assert.deepEqual(await resolve("src/main.ts", "@/x"), [status, "src/x.ts"]);
+    const main = path.join(root, "src/main.ts");
+    assert.equal((await resolver.resolve(importOf("@/x"), main, workspace.packages[0]!)).reason, reason);
+  }
+});
+
 test("a config keeps its own aliases for files that no project contains", async (context) => {
   const { resolve } = await resolverFor(context, {
     "package.json": PACKAGE,

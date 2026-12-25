@@ -120,6 +120,12 @@ function includePattern(segments: readonly string[]): string[][] {
   return [last === undefined || !/[.*?]/u.test(last) ? [...segments, "**", "*"] : [...segments]];
 }
 
+/** The text that every match starts with: the segments before the first wildcard. */
+function literalStart(pattern: readonly string[]): string {
+  const wildcard = pattern.findIndex((segment) => /[*?]/u.test(segment));
+  return pattern.slice(0, wildcard < 0 ? pattern.length : wildcard).join("/");
+}
+
 /**
  * Whether the project of the config contains a file, by its `files`, `include`
  * and `exclude`. The file extension is not considered: `allowJs` and the
@@ -129,12 +135,15 @@ export function projectFileMatcher(chain: readonly ProjectConfig[]): (relativePa
   const files = inheritedPatterns(chain, "files");
   const listed = new Set(files?.map((segments) => segments.join("/")));
   const include = inheritedPatterns(chain, "include") ?? (files === undefined ? [repositorySegments(chain.at(-1)!.directory, "**/*")!] : []);
-  const included = include.flatMap(includePattern);
+  const included = include.flatMap(includePattern).map((pattern) => ({ pattern, start: literalStart(pattern) }));
   const excluded = inheritedPatterns(chain, "exclude") ?? [];
   return (relativePath) => {
     if (listed.has(relativePath)) return true;
+    // Most files are far from most of the projects that a config references.
+    const reachable = included.filter(({ start }) => relativePath.startsWith(start));
+    if (reachable.length === 0) return false;
     const segments = relativePath.split("/");
-    return included.some((pattern) => includesPath(pattern, segments))
+    return reachable.some(({ pattern }) => includesPath(pattern, segments))
       && !excluded.some((pattern) => excludesPath(pattern, segments));
   };
 }
