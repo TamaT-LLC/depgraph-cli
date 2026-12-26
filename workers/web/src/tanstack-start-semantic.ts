@@ -92,6 +92,12 @@ interface MiddlewareDeclaration extends FileName {
   node: GraphNode;
 }
 
+/** A route and the file that states it. */
+interface RouteRecord {
+  relativePath: string;
+  node: GraphNode;
+}
+
 /** An item of a list of middleware. */
 interface MiddlewareItem {
   relativePath: string;
@@ -132,9 +138,9 @@ function pathlessSegment(routeId: JsonValue | undefined, pattern: JsonValue | un
   return segment.replace(/_$/u, "") === lastSegment(pattern) ? "" : segment;
 }
 
-/** The pathless layout that a route leaves: `_auth` for the ID `/_auth_/public`. */
-function brokenOutLayout(treeRouteId: string | undefined): string | undefined {
-  return /\/(_[^/]+)_(?:\/|$)/u.exec(treeRouteId ?? "")?.[1];
+/** The pathless layouts that a route leaves: `_auth` for the ID `/_auth_/public`. */
+function brokenOutLayouts(treeRouteId: string | undefined): string[] {
+  return (treeRouteId ?? "").split("/").slice(1).filter((segment) => /^_.+_$/u.test(segment)).map((segment) => segment.slice(0, -1));
 }
 
 /** The place of the middleware that a route takes from one above it. */
@@ -879,20 +885,11 @@ export function collectTanStackStartSemanticDelta(
     return [...above];
   };
   /** The roots of the package, for a route whose parents do not lead to one. */
-  const likelyRoots = (record: { relativePath: string; node: GraphNode }): GraphNode[] => (rootRoutes.includes(record) ? [] : rootRoutes)
+  const likelyRoots = (record: RouteRecord): GraphNode[] => (rootRoutes.includes(record) ? [] : rootRoutes)
     .filter((root) => root.node.properties.package_locator === record.node.properties.package_locator)
     .filter((root) => root.relativePath !== record.relativePath || !isOtherTree(root.node, record.node))
     .map(({ node }) => node);
-  for (const record of routeRecords) {
-    const above = routesAbove(record.node);
-    const isBelowRoot = above.some(isRootRoute);
-    for (const ancestor of isBelowRoot ? above : [...above, ...likelyRoots(record)]) {
-      const place = routesWithPath.has(ancestor.id) ? INHERITED_LAYOUT_PLACE : inheritedPlace(ancestor, treeRouteIds.get(ancestor.id));
-      addMiddlewareUses(record.node, directMiddleware.get(ancestor.id) ?? [], place);
-    }
-    const sourceFile = input.sourceFiles.get(record.relativePath);
-    const breakout = brokenOutLayout(treeRouteIds.get(record.node.id));
-    if (!breakout || !sourceFile) continue;
+  const addBreakout = (record: RouteRecord, sourceFile: Node, breakout: string): void => {
     const boundary = addNode(breakoutMiddlewareNode(input.ownerForPath(record.relativePath), record.relativePath, breakout));
     addRelation(
       record.node,
@@ -901,10 +898,30 @@ export function collectTanStackStartSemanticDelta(
       breakout,
       record.relativePath,
       spanIn(record.relativePath, sourceFile),
-      condition("server", { "tanstack.start.middleware_inheritance": "break-out" }),
+      condition("server", { "tanstack.start.middleware_inheritance": "break-out", "tanstack.start.pathless_layout": breakout }),
       "server",
       "tanstack_start_middleware_breakout",
     );
+  };
+  /** The other files of a route: `posts.tsx` for `posts.lazy.tsx`. */
+  const otherHalves = ({ node }: RouteRecord): GraphNode[] => {
+    const treeRouteId = treeRouteIds.get(node.id);
+    if (!treeRouteId) return [];
+    return routeRecords.map((record) => record.node).filter((other) => (
+      other !== node && other.properties.package_locator === node.properties.package_locator && treeRouteIds.get(other.id) === treeRouteId
+    ));
+  };
+  for (const record of routeRecords) {
+    for (const half of otherHalves(record)) addMiddlewareUses(record.node, directMiddleware.get(half.id) ?? [], ROUTE_PLACE);
+    const above = routesAbove(record.node);
+    const isBelowRoot = above.some(isRootRoute);
+    for (const ancestor of isBelowRoot ? above : [...above, ...likelyRoots(record)]) {
+      const place = routesWithPath.has(ancestor.id) ? INHERITED_LAYOUT_PLACE : inheritedPlace(ancestor, treeRouteIds.get(ancestor.id));
+      addMiddlewareUses(record.node, directMiddleware.get(ancestor.id) ?? [], place);
+    }
+    const sourceFile = input.sourceFiles.get(record.relativePath);
+    if (!sourceFile) continue;
+    for (const breakout of brokenOutLayouts(treeRouteIds.get(record.node.id))) addBreakout(record, sourceFile, breakout);
   }
 
   // Start loads `startInstance` of `src/start.ts` and runs its middleware around every request of the package.

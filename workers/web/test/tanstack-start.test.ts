@@ -351,15 +351,20 @@ test("routes take the middleware of every route above them", async (context) => 
     "src/routes/_auth_.later.lazy.tsx": 'import { createLazyFileRoute } from "@tanstack/react-router"; export const Route = createLazyFileRoute("/_auth_/later")({});',
     "src/routes/_team/route.tsx": `import { createFileRoute } from "@tanstack/react-router"; import { log } from "../../fn/auth"; export const Route = createFileRoute("/_team")({ server: { middleware: [log] } });`,
     "src/routes/_team/team.tsx": nested("/_team/team"),
+    "src/routes/_app_/_both_.two.tsx": nested("/_app_/_both_/two"),
+    "src/routes/posts.lazy.tsx": 'import { createLazyFileRoute } from "@tanstack/react-router"; export const Route = createLazyFileRoute("/posts")({});',
     ...route("posts", middleware, "server: { middleware: [log] }"),
     "src/routes/posts.$id.tsx": nested("/posts/$id"),
     "src/routes/posts_.$id.edit.tsx": nested("/posts_/$id/edit"),
   });
   const [breakouts, scopes] = [true, false].map((isBreakout) => middlewareScopes(model).filter((relation) => relation.includes("breakout") === isBreakout));
-  assert.deepEqual(breakouts!.map((relation) => relation.split(" (")[0]), ["/apart", "/below", "/later", "/variable"].map((name) => `${name} -> middleware-breakout:_auth`));
+  assert.deepEqual(breakouts!.map((relation) => relation.split(" (")[0]), [
+    ...["/apart", "/below", "/later"].map((name) => `${name} -> middleware-breakout:_auth`),
+    "/two -> middleware-breakout:_app", "/two -> middleware-breakout:_both", "/variable -> middleware-breakout:_auth",
+  ]);
   assert.deepEqual(scopes, [
     "/ -> auth (route-direct)", "/ -> log (route-direct)", "/dir -> auth (route-inherited-pathless)", "/dir/deep -> auth (route-inherited-pathless)", "/flat -> auth (route-inherited-pathless)",
-    "/posts -> log (route-direct)", "/posts/$id -> log (route-inherited-layout)", "/team -> log (route-inherited-pathless)",
+    "/posts -> log (route-direct)", "/posts -> log (route-direct)", "/posts/$id -> log (route-inherited-layout)", "/team -> log (route-inherited-pathless)",
   ]);
 });
 
