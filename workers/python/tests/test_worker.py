@@ -229,7 +229,7 @@ class WorkerTest(unittest.TestCase):
         self.put("run.py", "import pkg")
         for directory in (".git", ".venv", "venv", ".tox", "__pycache__", "node_modules",
                           ".cache", ".depgraph", ".hg", ".next", ".output", ".svn",
-                          ".turbo", ".astro", "target", "dist", "build"):
+                          ".turbo", ".astro", ".yarn", "target", "dist", "build"):
             self.put(directory + "/bad.py", "invalid syntax")
         outside = self.root.parent / "secret.py"
         outside.write_text("import should_never_appear")

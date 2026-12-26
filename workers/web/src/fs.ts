@@ -8,12 +8,13 @@ const REPOSITORY_INVENTORY_CONTRACT_VERSION = "depgraph-repository-file-inventor
 const MAX_REPOSITORY_INVENTORY_BYTES = 64 * 1024 * 1024;
 const MAX_REPOSITORY_INVENTORY_FILES = 1_000_000;
 
-const IGNORED_DIRECTORIES = new Set([
+const IGNORED_ENTRY_NAMES = new Set([
   ".git",
   ".hg",
   ".svn",
   ".next",
   ".turbo",
+  ".yarn",
   ".cache",
   ".output",
   "coverage",
@@ -21,6 +22,8 @@ const IGNORED_DIRECTORIES = new Set([
   "build",
   "node_modules",
   "target",
+  // Yarn writes this loader beside `.pnp.cjs`.
+  ".pnp.loader.mjs",
 ]);
 
 const INVENTORY_FORBIDDEN_DIRECTORIES = new Set([
@@ -33,6 +36,7 @@ const INVENTORY_FORBIDDEN_DIRECTORIES = new Set([
   ".output",
   ".svn",
   ".turbo",
+  ".yarn",
   "node_modules",
   "target",
 ]);
@@ -391,7 +395,7 @@ export async function inventoryFiles(root: string): Promise<FileInventory> {
     return { files: [], issues: [] };
   }
   async function visitEntry(entry: Dirent, directory: string): Promise<DirectoryVisitResult> {
-    if (IGNORED_DIRECTORIES.has(entry.name)) return { files: [], issues: [] };
+    if (IGNORED_ENTRY_NAMES.has(entry.name)) return { files: [], issues: [] };
     const absolute = path.join(directory, entry.name);
     if (!entry.isSymbolicLink()) return visitNonSymlinkEntry(entry, absolute);
     const found = await inspectSymlink(absolute, entry.name);

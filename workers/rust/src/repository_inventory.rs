@@ -19,6 +19,7 @@ const GENERATED_DIRECTORIES: &[&str] = &[
     ".output",
     ".svn",
     ".turbo",
+    ".yarn",
     ".astro",
     "node_modules",
     "target",

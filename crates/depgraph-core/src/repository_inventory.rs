@@ -32,9 +32,13 @@ const GENERATED_DIRECTORIES: &[&str] = &[
     ".svn",
     ".turbo",
     ".astro",
+    ".yarn",
     "node_modules",
     "target",
 ];
+
+/// Yarn writes this loader beside `.pnp.cjs`, which is only read as configuration.
+const YARN_PNP_LOADER: &str = ".pnp.loader.mjs";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -435,6 +439,9 @@ fn excluded_relative_path(relative: &str) -> Result<bool> {
         })
     {
         bail!("repository inventory path is not a canonical relative path");
+    }
+    if path.ends_with(YARN_PNP_LOADER) {
+        return Ok(true);
     }
     Ok(path.components().any(|component| {
         let Component::Normal(name) = component else {
@@ -893,6 +900,39 @@ mod tests {
 
         let inventory = fallback_inventory(root.path())?;
         assert_eq!(inventory, vec!["src/app.ts"]);
+        Ok(())
+    }
+
+    #[test]
+    fn files_that_yarn_generates_are_excluded_even_when_committed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for path in [
+            ".pnp.cjs",
+            ".pnp.loader.mjs",
+            ".yarn/plugins/plugin.cjs",
+            ".yarn/releases/yarn-4.19.0.cjs",
+            ".yarn/sdks/prettier/package.json",
+            "packages/app/.yarn/sdks/prettier/index.cjs",
+            "packages/app/index.ts",
+        ] {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().context("file without a directory")?)?;
+            fs::write(path, "")?;
+        }
+        let expected = vec![".pnp.cjs", "packages/app/index.ts"];
+        assert_eq!(fallback_inventory(root.path())?, expected);
+
+        for args in [&["init", "--quiet"][..], &["add", "--all"]] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(root.path())
+                .args(args)
+                .status()?;
+            assert!(status.success());
+        }
+        let committed =
+            git_inventory(&root.path().canonicalize()?)?.context("not a Git repository")?;
+        assert_eq!(committed, expected);
         Ok(())
     }
 }
