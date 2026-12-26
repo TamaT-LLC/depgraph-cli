@@ -6,14 +6,14 @@ const STYLE_EXTENSIONS = new Set([".css", ".less", ".sass", ".scss"]);
 
 // A string without its closing quote ends with the line.
 const STRING = String.raw`"(?:\\[^]|[^"\\\r\n])*(?:"|(?=[\r\n])|$)|'(?:\\[^]|[^'\\\r\n])*(?:'|(?=[\r\n])|$)`;
-const URL_CALL = String.raw`\burl\(\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^)]*)`;
+const URL_CALL = String.raw`\burl\(\s*(?:"(?:\\[^]|[^"\\\r\n])*"|'(?:\\[^]|[^'\\\r\n])*'|[^)]*)`;
 // Strings and URLs come first, so that a comment does not start inside them.
 const COMMENT = new RegExp(String.raw`${STRING}|${URL_CALL}|(/\*[^]*?(?:\*/|$)|//[^\r\n]*)`, "giu");
-// A rule starts a statement, unlike a variable of Less such as `@config`. Its list can go on after a comma, as in `@import "a",\n  "b"`.
-const REFERENCE_RULE = String.raw`(?<=(?:^|[;{}\r\n])\s*)@(?:import|use|forward|reference|plugin|config)(?![\w-]|\s*:)\s*((?:${STRING}|${URL_CALL}|,\s*|[^;{}"',\r\n])*)`;
+// A rule starts a statement, unlike a variable of Less such as `@config`. Its list can go on over a line that ends or starts with a comma.
+const REFERENCE_RULE = String.raw`(?:^|[;{}\r\n])\s*(?:@(?:import|use|forward|reference|plugin|config)(?![\w-]|\s*:)\s*((?:${STRING}|${URL_CALL}|(?:[\r\n]\s*)?,\s*|[^;{}"',\r\n])*))?`;
 const STYLE_TOKEN = new RegExp(`${STRING}|${URL_CALL}|${REFERENCE_RULE}`, "giu");
 const SPECIFIER = /["']([^"']+)["']|\burl\(\s*([^"')\s]+)/giu;
-const OUTSIDE_REPOSITORY = /^(?:(?!pkg:)[a-z][a-z\d+.-]*:|\/\/)/iu;
+const OUTSIDE_REPOSITORY = /^(?:(?:https?|data|sass):|\/\/)/iu;
 
 export function isStyleFile(file: string): boolean {
   return STYLE_EXTENSIONS.has(path.extname(file).toLowerCase());
