@@ -47,7 +47,6 @@ import {
   isGeneratedParent,
   isTanStackEntry,
   isTanStackFileRoute,
-  isTanStackRootEntry,
   isTanStackRootFile,
   tanStackDependency,
   tanStackRouteUrl,
@@ -694,7 +693,8 @@ export function collectTanStackRouterSemanticDelta(
     const cached = baseByPackage.get(owner.locator);
     if (cached) return cached;
     const rootEntry = input.repositoryEntries.find((entry) => (
-      isTanStackRootEntry(entry)
+      isTanStackFileRoute(entry)
+      && isTanStackRootFile(entry.relativeFile)
       && input.ownerForPath(entry.relativeFile).locator === owner.locator
     ));
     const value = rootEntry?.pattern ?? basePath(input.sources, owner.relativePath);
@@ -1112,7 +1112,7 @@ export function collectTanStackRouterSemanticDelta(
     );
   };
   /** Adds one route of a virtual tree with the routes below it. */
-  const addVirtualRoute = (route: VirtualRoute, parent: SemanticRoute | null, source: VirtualRouteSource): void => {
+  const addVirtualRoute = (route: VirtualRoute, parent: { route: SemanticRoute; id: string } | null, source: VirtualRouteSource): void => {
     const { relativePath } = source;
     const semantic = virtualRoute(route, source);
     const span = spanFor(input.sources.get(relativePath)!, route.node);
@@ -1131,17 +1131,17 @@ export function collectTanStackRouterSemanticDelta(
     );
     if (parent) addRelation(
       semantic.node,
-      [parent.node],
+      [parent.route.node],
       "parent_route",
-      parent.pattern,
+      parent.route.pattern,
       relativePath,
       span,
-      condition("server", { "tanstack.parent_basis": "virtual-registration" }),
+      condition("server", { "tanstack.parent_basis": "virtual-registration", "tanstack.parent_route_id": parent.id }),
       "server",
       "tanstack_virtual_parent_registration",
     );
     if (route.file) addVirtualRouteFile(semantic.node, route.file, source);
-    route.children.forEach((child) => { addVirtualRoute(child, semantic, source); });
+    route.children.forEach((child) => { addVirtualRoute(child, { route: semantic, id: route.type === "root" ? "__root__" : route.routeId }, source); });
   };
   for (const source of input.virtualRouteSources) {
     const { relativePath } = source;

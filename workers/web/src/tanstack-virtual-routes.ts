@@ -2,7 +2,9 @@ import path from "node:path";
 import {
   isArrayLiteralExpression,
   isAsExpression,
+  isBinaryExpression,
   isCallExpression,
+  isElementAccessExpression,
   isExportAssignment,
   isExportDeclaration,
   isIdentifier,
@@ -11,17 +13,22 @@ import {
   isNamedImports,
   isNonNullExpression,
   isObjectLiteralExpression,
+  isParameterDeclaration,
   isPropertyAccessExpression,
   isSpreadAssignment,
   isSatisfiesExpression,
   isSpreadElement,
+  isVariableDeclaration,
   isVariableStatement,
   type ArrayLiteralExpression,
+  type BinaryExpression,
   type CallExpression,
+  type ElementAccessExpression,
   type Expression,
-  type NamedExportBindings,
   type Node,
+  type NonNullExpression,
   type ObjectLiteralExpression,
+  type PropertyAccessExpression,
   type SourceFile,
   type Statement,
   NodeFlags,
@@ -29,9 +36,15 @@ import {
 } from "typescript/unstable/ast";
 import { literal, namedImports, propertyExpression, unwrap, visit } from "./tanstack-ast";
 
+/** A segment such as `/(auth)`. */
+const ROUTE_GROUP = /(?:^|\/)\([^/]+\)(?=\/|$)/gu;
+/** A directory outside the routes directory, or one that starts with the prefix of ignored files. */
+const IGNORED_MOUNT = /^\.\.|(?:^|\/)-/u;
 const MAX_LIST_ELEMENTS = 20_000;
 const ARRAY_CHANGES = new Set(["push", "unshift", "splice", "pop", "shift"]);
 const BUILDER_MODULES = new Set(["@tanstack/virtual-file-routes"]);
+
+type AccessExpression = PropertyAccessExpression | ElementAccessExpression | NonNullExpression;
 
 /** A file that holds a tree of virtual routes. */
 export interface VirtualRouteSource {
@@ -51,7 +64,7 @@ export interface VirtualRouteFile {
 /** Where a route is in the tree, without the base path. */
 interface VirtualRoutePosition {
   routeId: string;
-  /** Only a layout is left out of the URL. An underscore or a parenthesis in a path is part of it. */
+  /** Leaves out layouts and groups such as `(auth)`. An underscore in a path is part of it. */
   url: string;
 }
 
@@ -94,30 +107,52 @@ interface VirtualRouteReader {
   problems: VirtualRouteProblem[];
 }
 
+const isAccess = (node: Node): node is AccessExpression => (
+  isPropertyAccessExpression(node) || isElementAccessExpression(node) || isNonNullExpression(node)
+);
+
 /** The variable at the start of `routes.children.push`. */
-function rootVariable(node: Node): string | null {
-  if (isIdentifier(node)) return node.text;
-  return isPropertyAccessExpression(node) || isNonNullExpression(node) ? rootVariable(node.expression) : null;
+function rootVariable(node: Node): string[] {
+  if (isAccess(node)) return rootVariable(node.expression);
+  return isIdentifier(node) ? [node.text] : [];
 }
 
-/** Variables that hold an array that a method such as `push` changes after their declaration. */
-function changedVariables(sourceFile: SourceFile): Set<string | null> {
-  const variables = new Set<string | null>();
+const isAssignment = (node: Node): node is BinaryExpression => (
+  isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.EqualsToken
+);
+
+/** The variable that `routes.push(a)` or `routes.children = [a]` changes. */
+function changedVariable(node: Node): string[] {
+  if (isAssignment(node)) return rootVariable(node.left);
+  return isPropertyAccessExpression(node) && ARRAY_CHANGES.has(node.name.text) ? rootVariable(node.expression) : [];
+}
+
+function declaredVariable(node: Node): string[] {
+  return (isVariableDeclaration(node) || isParameterDeclaration(node)) && isIdentifier(node.name) ? [node.name.text] : [];
+}
+
+/** Variables whose declaration does not tell their value: one is changed later, and another shares its name with a second one. */
+function ambiguousVariables(sourceFile: SourceFile): Set<string> {
+  const changed: string[] = [];
+  const declared: string[] = [];
   visit(sourceFile, (node) => {
-    if (isPropertyAccessExpression(node) && ARRAY_CHANGES.has(node.name.text)) variables.add(rootVariable(node.expression));
+    changed.push(...changedVariable(node));
+    declared.push(...declaredVariable(node));
   });
-  return variables;
+  const once = new Set<string>();
+  const repeated = declared.filter((name) => once.has(name) || !once.add(name));
+  return new Set([...changed, ...repeated]);
 }
 
 /** The top-level constants whose value is that of their initializer. */
 function topLevelConstants(sourceFile: SourceFile): Map<string, Expression> {
-  const changed = changedVariables(sourceFile);
+  const ambiguous = ambiguousVariables(sourceFile);
   return new Map(sourceFile.statements
     .filter(isVariableStatement)
     .filter(({ declarationList }) => (declarationList.flags & NodeFlags.Const) !== 0)
     .flatMap(({ declarationList }) => [...declarationList.declarations])
     .flatMap(({ name, initializer }) => (isIdentifier(name) && initializer ? [[name.text, initializer] as const] : []))
-    .filter(([name]) => !changed.has(name)));
+    .filter(([name]) => !ambiguous.has(name)));
 }
 
 /** `[exported name, local name]` of the constants that a statement exports. */
@@ -126,27 +161,20 @@ function exportedConstants(statement: Statement): Array<[string, string]> {
   return statement.declarationList.declarations.flatMap(({ name }) => (isIdentifier(name) ? [[name.text, name.text]] : []));
 }
 
-/** The clause of `export { a as b }`. A name that another module gives has no expression here. */
-function localExportClause(statement: Statement): NamedExportBindings | undefined {
-  return isExportDeclaration(statement) && !statement.moduleSpecifier ? statement.exportClause : undefined;
-}
-
+/** The same names for `export { a as b }`. */
 function listedExports(statement: Statement): Array<[string, string]> {
-  const clause = localExportClause(statement);
+  const clause = isExportDeclaration(statement) ? statement.exportClause : undefined;
   return clause && isNamedExports(clause)
     ? clause.elements.map(({ name, propertyName: local }) => [name.text, (local ?? name).text])
     : [];
 }
 
-/** The expressions that a file exports, by exported name. */
-function exportedExpressions({ statements }: SourceFile, { constants }: VirtualRouteReader): Map<string, Expression> {
+/** The expressions that a file exports, by exported name. It is undefined when the file does not state it. */
+function exportedExpressions({ statements }: SourceFile, { constants }: VirtualRouteReader): Map<string, Expression | undefined> {
   const defaults = statements.filter(isExportAssignment).map(({ expression }) => ["default", expression] as const);
   const named = statements
     .flatMap((statement) => [...exportedConstants(statement), ...listedExports(statement)])
-    .flatMap(([exportedName, localName]) => {
-      const expression = constants.get(localName);
-      return expression ? [[exportedName, expression] as const] : [];
-    });
+    .map(([exportedName, localName]) => [exportedName, constants.get(localName)] as const);
   return new Map([...defaults, ...named]);
 }
 
@@ -286,7 +314,7 @@ function childPosition(
   if (segment === null) return null;
   return {
     routeId: joinPath(parent.routeId, segment),
-    url: parts.type === "layout" ? parent.url : joinPath(parent.url, segment),
+    url: parts.type === "layout" ? parent.url : joinPath(parent.url, segment.replace(ROUTE_GROUP, "")),
   };
 }
 
@@ -318,8 +346,8 @@ function isExhausted(list: ArrayLiteralExpression, reader: VirtualRouteReader): 
 
 function checkMount({ directory }: RouteParts, reader: VirtualRouteReader): void {
   const mounted = readText(directory, "a directory", reader);
-  if (mounted !== null && path.posix.normalize(mounted).startsWith("..")) {
-    reader.problems.push({ node: directory!, message: "mounts a directory outside its routes directory" });
+  if (mounted !== null && IGNORED_MOUNT.test(path.posix.normalize(mounted))) {
+    reader.problems.push({ node: directory!, message: "mounts a directory whose files are not read as file routes" });
   }
 }
 
@@ -373,7 +401,9 @@ function readRoutes(expression: Expression, parent: VirtualRoutePosition, ancest
 function treeExpressions(sourceFile: SourceFile, exportNames: readonly string[], reader: VirtualRouteReader): Expression[] {
   if (exportNames.length === 0) return configuredExpressions(sourceFile);
   const exported = exportedExpressions(sourceFile, reader);
-  return exportNames.flatMap((name) => exported.get(name) ?? []).slice(0, 1);
+  const chosen = exportNames.find((name) => exported.has(name));
+  const expression = chosen === undefined ? undefined : exported.get(chosen);
+  return expression ? [expression] : [];
 }
 
 /**

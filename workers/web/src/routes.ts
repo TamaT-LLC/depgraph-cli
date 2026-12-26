@@ -99,7 +99,7 @@ export function isTanStackRootFile(relativeFile: string): boolean {
 }
 
 /** Whether the file defines the root of the file routes. A virtual route config can give it any name. */
-export function isTanStackRootEntry(entry: RouteEntry): boolean {
+function isTanStackRootEntry(entry: RouteEntry): boolean {
   return isTanStackFileRoute(entry) && entry.treeRouteId === TANSTACK_ROOT_ROUTE_ID;
 }
 
