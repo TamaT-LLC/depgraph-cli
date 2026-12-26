@@ -196,6 +196,15 @@ test("npm takes the nearest install of an importer, not every one that fits the 
   assert.deepEqual(await selectPublished(context, { lock: hoisted }), placed("npm:@fx/lib@1.5.0#node_modules/@fx/lib"));
 });
 
+test("npm does not take the root project for a dependency that is not installed", async (context) => {
+  const app = { peerDependencies: { "@fx/lib": ">=1" } };
+  const lock = npmLock({
+    "": { name: "root", version: "2.0.0" }, "node_modules/@fx/lib": undefined,
+    "node_modules/other/node_modules/@fx/lib": { version: "1.4.0" },
+  }, {}, app);
+  assert.deepEqual((await selectPublished(context, { lock, app })).externalInstances, ["npm:@fx/lib@1.4.0#node_modules/other/node_modules/@fx/lib"]);
+});
+
 test("npm takes the nearest alias of another package", async (context) => {
   const app = { dependencies: { "@fx/lib": "npm:@other/lib@^1.0.0" } };
   const lock = npmLock({ [NEAREST]: { name: "@other/lib", version: "1.2.0" } }, {}, app);
@@ -259,6 +268,7 @@ test("npm does not take an install from before a change of the manifests", async
   for (const change of [
     { app: { dependencies: { "@fx/lib": "^1.4.0" } } },
     { root: { overrides: { "@fx/lib": "1.6.0" } } },
+    { root: { overrides: { "@fx/lib@^1.0.0": "1.6.0" } } },
     { root: { overrides: { "@fx/app": { "@fx/lib": "1.6.0" } } } },
   ]) {
     const selection = await selectPublished(context, { lock, ...change });
@@ -315,6 +325,14 @@ test("Bun takes the install that bun.lock records for a catalog, an alias, and a
   assert.deepEqual(await selectBun(context, root, "@fx/lib", "is-number"), placed("bun:is-number@6.0.0"));
 });
 
+test("a published package with the name of the Bun root does not decide for the root", async (context) => {
+  const manifest = { name: "is-odd", dependencies: { "is-number": "*" } };
+  const lock = BUN_LOCK.replace('"":{"name":"root"}', `"":${JSON.stringify(manifest)}`);
+  const workspace = await discoverFixture(context, { lock: ["bun.lock", lock], root: manifest });
+  const owner = workspace.packages.find((record) => record.name === "is-odd")!;
+  assert.deepEqual(selectPackageInstallCandidates(workspace, owner, "is-number").externalInstances, [{ version: "7.0.0", locator: "bun:is-number@7.0.0" }]);
+});
+
 test("Bun does not take an install from before a change of the root manifest", async (context) => {
   const { workspaces, overrides } = BUN_ROOT;
   const changes = [
@@ -322,6 +340,7 @@ test("Bun does not take an install from before a change of the root manifest", a
     ["is-number", { overrides, workspaces: ["packages/*"] }],
     ["ms", { workspaces }],
     ["ms", { workspaces, overrides: { ms: "2.0.1" } }],
+    ["ms", { workspaces: { ...workspaces, catalog: { ...workspaces.catalog, ms: "2.0.1" } }, overrides: { ms: "catalog:" } }],
     // Bun does not read `resolutions` beside `overrides`.
     ["ms", { workspaces, overrides: {}, resolutions: { ms: "2.0.0" } }],
   ] as const;

@@ -409,7 +409,7 @@ function yarnInstallKeys({ owner, name, installRange }: InstallRequest): string[
 function lockedInstallKeys(request: InstallRequest): string[] {
   const { owner, name } = request;
   if (owner.manager === "npm") return npmInstallKeys(importerPath(owner), name);
-  if (owner.manager === "bun") return bunInstallKeys(owner.name, name);
+  if (owner.manager === "bun") return bunInstallKeys(importerPath(owner), owner.name, name);
   return owner.manager === "yarn" ? yarnInstallKeys(request) : [];
 }
 
@@ -1160,7 +1160,8 @@ function placedInstalls(importers: LockedImporters, catalogs: Record<string, unk
 
 function npmInstanceLookup(packages: ReadonlyMap<string, unknown>): PlacedInstanceLookup {
   return (directory, _, name) => {
-    const location = npmInstallKeys(directory, name).find((key) => packages.has(key)) ?? "";
+    const location = npmInstallKeys(directory, name).find((key) => packages.has(key));
+    if (location === undefined) return null;
     // A link to a workspace package has no version here.
     const version = npmInstallVersion(packages.get(location));
     return version === null ? null : { version, locator: npmLocator(name, version, location) };
@@ -1168,8 +1169,8 @@ function npmInstanceLookup(packages: ReadonlyMap<string, unknown>): PlacedInstan
 }
 
 function bunInstanceLookup(installs: ReadonlyMap<string, BunInstall>): PlacedInstanceLookup {
-  return (_, importer, name) => {
-    const key = bunInstallKeys(importer.name, name).find((candidate) => installs.has(candidate)) ?? "";
+  return (directory, importer, name) => {
+    const key = bunInstallKeys(directory, importer.name, name).find((candidate) => installs.has(candidate)) ?? "";
     return installs.get(key)?.instance ?? null;
   };
 }
@@ -1186,9 +1187,15 @@ function npmLocator(name: string, version: string, location: string): string {
   return `npm:${name}@${version}#${normalizeRelative(location)}`;
 }
 
-/** Reads `$name`, which stands for the range that the root manifest declares. */
-function dereferenced(range: string, manifest: Record<string, unknown>): string {
-  return range.startsWith("$") ? dependenciesOf(manifest).get(range.slice(1))?.installRange ?? range : range;
+/** Reads `$name`, which stands for the range that the root manifest declares, and `catalog:`. */
+function dereferenced(range: string, name: string, manifest: Record<string, unknown>): string {
+  const declared = range.startsWith("$") ? dependenciesOf(manifest).get(range.slice(1))?.installRange : undefined;
+  return catalogRangeOf(manifestCatalogs(manifest), name, declared ?? range);
+}
+
+/** Bun reads the catalogs in `workspaces` or beside it. */
+function manifestCatalogs(manifest: Record<string, unknown>): Record<string, unknown> {
+  return { ...manifest, ...Object.fromEntries(objectEntries(manifest.workspaces)) };
 }
 
 interface NpmOverride {
@@ -1196,8 +1203,14 @@ interface NpmOverride {
   readonly parent: string;
   readonly name: string;
   readonly range: string;
-  /** Whether it is only for some declared ranges, as in `name@^1`. */
-  readonly isSelective: boolean;
+  /** The declared ranges that it is for, as in `name@^1`, or `null` for every one. */
+  readonly declared: string | null;
+}
+
+// The names in `name@range`, `parent/name`, and `**/name`.
+function selectorNames(selector: string): string[] {
+  const names: string[] = selector.replace(/(?<=[^/])@.*$/u, "").match(/(?:@[^/]+\/)?[^/]+/gu) ?? [];
+  return names.filter((name) => name !== "**");
 }
 
 /** Reads the `name` and `parent: { name }` of npm. Deeper ones are not for the dependency of an importer. */
@@ -1213,12 +1226,10 @@ function npmOverrides(manifest: Record<string, unknown>, overrides: unknown): Np
 function npmOverride(keys: readonly string[], range: unknown, manifest: Record<string, unknown>): NpmOverride[] {
   // Bun also reads the `parent>name` of pnpm and the `parent/name` and `**/name` of Yarn.
   const selectors = keys.flatMap(splitPnpmOverrideKey).filter((selector) => selector !== null);
-  const names = selectors
-    .flatMap((selector) => selector.replace(/(?<=[^/])@.*$/u, "").match(/(?:@[^/]+\/)?[^/]+/gu) ?? [])
-    .filter((name) => name !== "**");
+  const names = selectors.flatMap(selectorNames);
   const name = names.pop();
   if (name === undefined || typeof range !== "string") return [];
-  return [{ parent: names.join(">"), name, range: dereferenced(range, manifest), isSelective: !selectors.at(-1)!.endsWith(name) }];
+  return [{ parent: names.join(">"), name, range: dereferenced(range, name, manifest), declared: selectors.at(-1)!.match(/(?<=[^/])@(.*)$/u)?.[1] ?? null }];
 }
 
 /**
@@ -1226,9 +1237,9 @@ function npmOverride(keys: readonly string[], range: unknown, manifest: Record<s
  * changed after the lockfile was written. A version outside the declared range
  * needs an override that admits it.
  */
-function isExplained({ importerName, instance, isOverridden }: PlacedInstall, overrides: readonly NpmOverride[]): boolean {
+function isExplained({ importerName, catalogRange, instance, isOverridden }: PlacedInstall, overrides: readonly NpmOverride[]): boolean {
   const reaching = overrides.filter(({ parent }) => parent === "" || parent === importerName);
-  const deciding = isOverridden ? reaching : reaching.filter(({ isSelective }) => !isSelective);
+  const deciding = isOverridden ? reaching : reaching.filter(({ declared }) => declared === null || rangesShareVersion(declared, catalogRange));
   return deciding.length === 0 ? !isOverridden : deciding.some(({ range }) => !isOutside(range, instance.version));
 }
 
@@ -1237,7 +1248,7 @@ function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string
   // Bun reads `resolutions` only without `overrides`.
   const fields = manager === "bun" ? root.overrides ?? root.resolutions : root.overrides;
   const overrides = Map.groupBy(npmOverrides(root, fields), ({ name }) => name);
-  const catalogs = { ...root, ...Object.fromEntries(objectEntries(root.workspaces)) };
+  const catalogs = manifestCatalogs(root);
   return new Map([...installs].filter(([, install]) => (
     catalogRangeOf(catalogs, install.name, install.range) === install.catalogRange && isExplained(install, overrides.get(install.name) ?? [])
   )));
@@ -1274,8 +1285,9 @@ interface BunInstall extends NamedInstall {
 }
 
 /** Bun names an install by its place, such as `owner/name`, with the name that the importer uses for an alias. */
-function bunInstallKeys(importerName: string | null, name: string): string[] {
-  return [`${importerName}/${name}`, name];
+function bunInstallKeys(importer: string, importerName: string | null, name: string): string[] {
+  // Below the name of the root is a published package with that name.
+  return importer === "." ? [name] : [`${importerName}/${name}`, name];
 }
 
 function bunResolution(entry: unknown): string {
