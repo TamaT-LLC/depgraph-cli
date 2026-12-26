@@ -186,8 +186,8 @@ fn hint(
     language: &str,
     path: Option<&str>,
     package: Option<&str>,
-    manifest_path: Option<&str>,
     workspace: Option<&str>,
+    cargo_manifests: &BTreeMap<&str, &str>,
 ) -> Option<TestRunHint> {
     let field = |key| node.and_then(|n| property(n, key));
     match language {
@@ -197,7 +197,8 @@ fn hint(
                 .or_else(|| path.and_then(integration_target));
             (target.is_some() || package.is_some()).then(|| TestRunHint::Cargo {
                 package: package.map(str::to_owned),
-                manifest_path: manifest_path.map(str::to_owned),
+                manifest_path: cargo_manifest(cargo_manifests, field("package_locator"), path)
+                    .map(str::to_owned),
                 integration_test: target.map(str::to_owned),
             })
         }
@@ -224,16 +225,20 @@ fn hint(
     }
 }
 
-/// ファイルに最も近い `Cargo.toml`。
-fn cargo_manifest_of<'a>(manifests: &BTreeSet<&'a str>, path: &str) -> Option<&'a str> {
-    let mut directory = path;
-    while let Some((parent, _)) = directory.rsplit_once('/') {
-        if let Some(manifest) = manifests.get(format!("{parent}/Cargo.toml").as_str()) {
-            return Some(manifest);
-        }
-        directory = parent;
-    }
-    manifests.get("Cargo.toml").copied()
+/// ノードのパッケージの `Cargo.toml`。ノードがパッケージを示さなければ、ファイルに最も近いもの。
+/// `manifests` は、パッケージの locator とディレクトリの両方から引ける。
+fn cargo_manifest<'a>(
+    manifests: &BTreeMap<&str, &'a str>,
+    package_locator: Option<&str>,
+    path: Option<&str>,
+) -> Option<&'a str> {
+    let directories = std::iter::successors(path, |path| {
+        (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+    });
+    package_locator
+        .into_iter()
+        .chain(directories)
+        .find_map(|key| manifests.get(key).copied())
 }
 
 struct Candidate<'a> {
@@ -372,13 +377,17 @@ pub fn select_affected_tests(
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
-    let mut cargo_manifests = BTreeSet::new();
+    let mut cargo_manifests = BTreeMap::new();
     for node in &snapshot.nodes {
         check_impact_cancellation(cancellation)?;
         if matches!(node.kind.as_str(), "package" | "package_instance") {
             packages.insert(node.id.as_str(), node);
-            if property(node, "ecosystem") == Some("cargo") {
-                cargo_manifests.extend(property(node, "manifest_path"));
+            if property(node, "ecosystem") == Some("cargo")
+                && let Some(manifest_path) = property(node, "manifest_path")
+            {
+                let directory = manifest_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                cargo_manifests.insert(directory, manifest_path);
+                cargo_manifests.insert(node.locator.as_str(), manifest_path);
             }
         }
         if !removed.is_empty()
@@ -448,8 +457,8 @@ pub fn select_affected_tests(
             &test.language,
             path,
             test.package_name.as_deref(),
-            path.and_then(|path| cargo_manifest_of(&cargo_manifests, path)),
             test.workspace.as_deref(),
+            &cargo_manifests,
         ));
         tests.insert((test.depth, id), test);
     }
@@ -472,8 +481,14 @@ pub fn select_affected_tests(
         if language != "unknown" {
             files.insert(path.to_owned());
             unmapped.insert(path.to_owned());
-            let manifest_path = cargo_manifest_of(&cargo_manifests, path);
-            hints.extend(hint(None, language, Some(path), None, manifest_path, None));
+            hints.extend(hint(
+                None,
+                language,
+                Some(path),
+                None,
+                None,
+                &cargo_manifests,
+            ));
         }
     }
     check_impact_cancellation(cancellation)?;
@@ -648,6 +663,25 @@ mod tests {
     }
 
     #[test]
+    fn a_cargo_hint_prefers_the_package_of_the_node_to_its_directory() {
+        let manifests = BTreeMap::from([
+            ("", "Cargo.toml"),
+            ("cargo:app@0.1.0#tools/app", "tools/app/Cargo.toml"),
+        ]);
+        let path = Some("shared/smoke.rs");
+        for (package_locator, expected) in [
+            (Some("cargo:app@0.1.0#tools/app"), "tools/app/Cargo.toml"),
+            (None, "Cargo.toml"),
+        ] {
+            assert_eq!(
+                cargo_manifest(&manifests, package_locator, path),
+                Some(expected)
+            );
+        }
+        assert_eq!(cargo_manifest(&BTreeMap::new(), None, path), None);
+    }
+
+    #[test]
     fn cargo_hints_tell_packages_with_the_same_name_apart() -> anyhow::Result<()> {
         let _guard = lock_impact_counters();
         let mut graph = fixture();
@@ -696,7 +730,7 @@ mod tests {
                 Some("src/tests/mod.rs"),
                 Some("a"),
                 None,
-                None
+                &BTreeMap::new()
             ),
             Some(TestRunHint::Cargo {
                 package: Some("a".into()),

@@ -57,9 +57,6 @@ pub(crate) struct CargoWorkspaces {
 struct ResolvedWorkspace {
     metadata_succeeded: bool,
     packages: Vec<Package>,
-    /// Local packages that replace a registry dependency, and what they depend
-    /// on.
-    patched_packages: Vec<Package>,
     documents: Vec<ManifestDocument>,
     lock: LockIndex,
 }
@@ -126,7 +123,7 @@ pub(crate) fn resolve_cargo_workspaces(
                     .map(|package| package.rel_dir.clone()),
             );
         }
-        add_dependency_packages(
+        let patched_packages = add_dependency_packages(
             &mut workspace,
             workspace_root,
             &build_settings,
@@ -140,10 +137,7 @@ pub(crate) fn resolve_cargo_workspaces(
             .packages
             .into_iter()
             .map(|package| (package, false));
-        let patched_packages = workspace
-            .patched_packages
-            .into_iter()
-            .map(|package| (package, true));
+        let patched_packages = patched_packages.into_iter().map(|package| (package, true));
         for (mut package, is_patched_in) in packages.chain(patched_packages) {
             // Cargo has a package in one workspace at most, its own first.
             let own_root = roots_by_manifest[package.manifest_path.as_str()];
@@ -368,7 +362,6 @@ fn resolve_with_cargo(
     Ok(ResolvedWorkspace {
         metadata_succeeded: true,
         packages,
-        patched_packages: Vec::new(),
         documents,
         lock,
     })
@@ -398,22 +391,21 @@ fn resolve_from_manifests(
     ResolvedWorkspace {
         metadata_succeeded: false,
         packages,
-        patched_packages: Vec::new(),
         documents: selected,
         lock,
     }
 }
 
-/// Adds the path dependencies outside the workspace, and the local packages that
-/// replace a registry dependency apart from them. Cargo builds them, but not as
-/// members.
+/// Adds the path dependencies outside the workspace, which Cargo builds, but not
+/// as members. Returns the local packages that only replace a registry
+/// dependency, and what they depend on.
 fn add_dependency_packages(
     workspace: &mut ResolvedWorkspace,
     workspace_root: &ManifestDocument,
     build_settings: &WorkspaceBuildSettings,
     documents: &[ManifestDocument],
     static_packages: &BTreeMap<PathBuf, Package>,
-) {
+) -> Vec<Package> {
     let dependency_dirs: Vec<_> = workspace
         .packages
         .iter()
@@ -433,10 +425,9 @@ fn add_dependency_packages(
         static_packages,
         build_settings,
     );
-    workspace.patched_packages = patched_packages;
     for package in workspace.packages[known_packages..]
         .iter()
-        .chain(&workspace.patched_packages)
+        .chain(&patched_packages)
     {
         workspace.documents.extend(
             documents
@@ -445,4 +436,5 @@ fn add_dependency_packages(
                 .cloned(),
         );
     }
+    patched_packages
 }

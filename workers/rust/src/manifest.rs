@@ -758,26 +758,29 @@ fn inherited_string(
     }
 }
 
+/// Whether Cargo looks for targets that the manifest does not list, for a flag
+/// such as `autobins`. In the 2015 edition a listed target turns this off, but
+/// not for the library.
+pub(crate) fn discovers_targets(manifest: &Value, is_edition_2015: bool, flag: &str) -> bool {
+    let explicit = manifest
+        .get("package")
+        .and_then(|package| package.get(flag))
+        .and_then(Value::as_bool);
+    explicit.unwrap_or_else(|| {
+        flag == "autolib"
+            || !is_edition_2015
+            || ["lib", "bin", "example", "test", "bench"]
+                .iter()
+                .all(|key| manifest.get(*key).is_none())
+    })
+}
+
 fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str) -> Vec<Target> {
     let mut targets = Vec::new();
-    let package = document.value.get("package").and_then(Value::as_table);
-    let has_manual_target = ["lib", "bin", "example", "test", "bench"]
-        .iter()
-        .any(|key| document.value.get(*key).is_some());
-    let auto_enabled = |flag: &str| {
-        package
-            .and_then(|package| package.get(flag))
-            .and_then(Value::as_bool)
-            .unwrap_or(!(edition == "2015" && has_manual_target))
-    };
+    let auto_enabled = |flag| discovers_targets(&document.value, edition == "2015", flag);
     let lib_table = document.value.get("lib").and_then(Value::as_table);
-    // Unlike the other kinds, a library is also found beside manual targets in
-    // the 2015 edition.
-    let finds_library = package
-        .and_then(|package| package.get("autolib"))
-        .and_then(Value::as_bool)
-        != Some(false);
-    if lib_table.is_some() || (finds_library && document.dir.join("src/lib.rs").is_file()) {
+    if lib_table.is_some() || (auto_enabled("autolib") && document.dir.join("src/lib.rs").is_file())
+    {
         let name = lib_table
             .and_then(|table| table.get("name"))
             .and_then(Value::as_str)
@@ -830,38 +833,21 @@ fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str)
             proc_macro,
         });
     }
-    parse_target_array(
-        document,
-        package_name,
-        edition,
-        "bin",
-        "src/bin",
-        &mut targets,
-    );
-    parse_target_array(
-        document,
-        package_name,
-        edition,
-        "example",
-        "examples",
-        &mut targets,
-    );
-    parse_target_array(
-        document,
-        package_name,
-        edition,
-        "test",
-        "tests",
-        &mut targets,
-    );
-    parse_target_array(
-        document,
-        package_name,
-        edition,
-        "bench",
-        "benches",
-        &mut targets,
-    );
+    for (key, default_dir) in [
+        ("bin", "src/bin"),
+        ("example", "examples"),
+        ("test", "tests"),
+        ("bench", "benches"),
+    ] {
+        parse_target_array(
+            document,
+            package_name,
+            edition,
+            key,
+            default_dir,
+            &mut targets,
+        );
+    }
 
     if auto_enabled("autobins") && document.dir.join("src/main.rs").is_file() {
         targets.push(Target {

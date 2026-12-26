@@ -995,14 +995,6 @@ impl State {
             if candidate.extension() != Some(OsStr::new("rs")) {
                 continue;
             }
-            let metadata = match fs::symlink_metadata(&candidate) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("inspect Rust source {}", candidate.display()));
-                }
-            };
             let closest_package = candidate
                 .ancestors()
                 .find_map(|directory| package_uses.get(directory));
@@ -1019,6 +1011,14 @@ impl State {
                 }
                 Some(PackageUse::Built(index)) => Some(*index),
                 Some(PackageUse::NoPackage) | None => None,
+            };
+            let metadata = match fs::symlink_metadata(&candidate) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspect Rust source {}", candidate.display()));
+                }
             };
             if metadata.file_type().is_symlink() {
                 let original = relative_path(&root, &candidate);
@@ -4816,12 +4816,13 @@ fn model_packages(
     let mut packages = Vec::new();
     let mut model_indices = BTreeMap::new();
     for (index, package) in cargo.packages.iter().enumerate() {
-        let is_in_model = |workspace: &usize| {
-            workspaces.contains(workspace) && package.user_workspaces.contains(workspace)
+        let mut users = package.user_workspaces.iter().copied();
+        let Some(user) = users.find(|workspace| workspaces.contains(workspace)) else {
+            continue;
         };
-        let model_package = if is_in_model(&package.workspace_index) {
+        let model_package = if workspaces.contains(&package.workspace_index) {
             package.clone()
-        } else if let Some(user) = package.user_workspaces.iter().copied().find(is_in_model) {
+        } else {
             // Without its own workspace it is only a path dependency, unless it
             // is shared and so has none.
             Package {
@@ -4830,8 +4831,6 @@ fn model_packages(
                 workspace_index: user,
                 ..package.built_with(&cargo.workspaces[user].build_settings)
             }
-        } else {
-            continue;
         };
         model_indices.insert(index, packages.len());
         packages.push(Package {

@@ -1,4 +1,6 @@
-use crate::manifest::{ManifestDocument, normalize_path, slash_path, workspace_root_of};
+use crate::manifest::{
+    ManifestDocument, discovers_targets, normalize_path, slash_path, workspace_root_of,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -1079,20 +1081,9 @@ fn collect_implicit_targets(
         return Ok(());
     };
     let edition_2015 = effective_edition(root, document, documents, index)? == "2015";
-    let has_manual_target = ["lib", "bin", "example", "test", "bench"]
-        .iter()
-        .any(|key| document.value.get(*key).is_some());
-    let auto_enabled = |flag: &str| {
-        package
-            .get(flag)
-            .and_then(Value::as_bool)
-            .unwrap_or(!(edition_2015 && has_manual_target))
-    };
+    let auto_enabled = |flag| discovers_targets(&document.value, edition_2015, flag);
     collect_inferred_manual_targets(root, document, package, placeholders, edition_2015)?;
-    // Unlike the other kinds, a library is also found beside manual targets in
-    // the 2015 edition.
-    let finds_library = package.get("autolib").and_then(Value::as_bool) != Some(false);
-    if finds_library || document.value.get("lib").is_some() {
+    if auto_enabled("autolib") || document.value.get("lib").is_some() {
         collect_optional_regular_file(
             root,
             &document.dir.join("src/lib.rs"),
