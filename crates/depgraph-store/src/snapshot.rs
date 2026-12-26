@@ -2256,7 +2256,7 @@ impl<'hash, 'hasher> IdentityArrayHash<'hash, 'hasher> {
         write: WriteRowIdentity<'_>,
     ) -> Result<()> {
         let records = |batch: &RowBatch| {
-            let mut json = Vec::with_capacity(batch.byte_len() + batch.byte_len() / 2);
+            let mut json = Vec::with_capacity(batch.value_bytes() + batch.value_bytes() / 2);
             let mut tape = JsonTape::default();
             for row in batch.rows() {
                 if !json.is_empty() {

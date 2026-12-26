@@ -23,9 +23,9 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use depgraph_store::{
-    CoverageRecord, GraphSnapshot, HealthInputIdentity, HealthLayer, HealthRange,
-    HealthRangeLimits, HealthRangePlan, HealthWorkBudget, HealthWorkError, ScanRecord, Store,
-    health_range_subject_ids, health_work_error, resplit_health_range,
+    CoverageRecord, GraphSnapshot, HealthInputIdentity, HealthLayer, HealthRange, HealthRangeInput,
+    HealthRangeLimits, HealthRangePlan, HealthRangeReader, HealthWorkBudget, HealthWorkError,
+    ScanRecord, Store, health_work_error,
 };
 use serde::{Deserialize, Serialize};
 
@@ -280,23 +280,18 @@ fn order_ranges(mut ranges: Vec<HealthRange>, order: RangeOrder) -> Vec<HealthRa
     ranges
 }
 
-struct RangeRun {
-    findings: Vec<HealthFinding>,
-    subjects_analyzed: u64,
-    work_used: u64,
-}
-
 enum RangeStep {
-    Completed(RangeRun),
-    Overrun,
+    Completed(HealthRangeCheckpointPayload),
+    /// The range needs more than its budget. Its records are kept unless
+    /// already loading them did.
+    Overrun(Option<HealthRangeInput>),
     Cancelled,
     Integrity,
 }
 
+/// Analyzes the records that `load` loads.
 fn run_range(
-    store: &Store,
-    plan: &HealthRangePlan,
-    range: &HealthRange,
+    load: impl FnOnce(&mut dyn HealthWorkBudget) -> anyhow::Result<HealthRangeInput>,
     global: &GlobalIndex<'_>,
     limits: &HealthRangeLimits,
     maximum_findings: usize,
@@ -308,12 +303,12 @@ fn run_range(
         ),
         is_cancelled,
     };
-    let input = match store.load_health_range(plan, range, &mut budget) {
+    let input = match load(&mut budget) {
         Ok(input) => input,
         Err(error) => {
             return match analysis_error(&error) {
                 Some(HealthAnalysisError::Cancelled) => Ok(RangeStep::Cancelled),
-                Some(_) => Ok(RangeStep::Overrun),
+                Some(_) => Ok(RangeStep::Overrun(None)),
                 None => Err(error),
             };
         }
@@ -347,7 +342,7 @@ fn run_range(
         )
     });
     Ok(match analysed {
-        Ok(findings) => RangeStep::Completed(RangeRun {
+        Ok(findings) => RangeStep::Completed(HealthRangeCheckpointPayload {
             findings,
             subjects_analyzed: input.subjects.len() as u64,
             work_used: inner.used() as u64,
@@ -355,7 +350,7 @@ fn run_range(
         Err(HealthAnalysisError::Cancelled) => RangeStep::Cancelled,
         // A range that overran its work or finding share is re-split.
         Err(HealthAnalysisError::ResourceExhausted | HealthAnalysisError::FindingLimit) => {
-            RangeStep::Overrun
+            RangeStep::Overrun(Some(input))
         }
         Err(HealthAnalysisError::Integrity) => RangeStep::Integrity,
     })
@@ -482,6 +477,20 @@ pub(crate) fn analyze_unused_ranged_to(
         .into_iter()
         .map(|range| (range, 0_u8))
         .collect::<VecDeque<_>>();
+    let mut reader = HealthRangeReader::new(store, &plan);
+    let key_of = |range: &HealthRange| {
+        HealthRangeCheckpointKey::new(
+            &plan.plan_digest,
+            &range.first_subject_id,
+            &range.last_subject_id,
+            &global_context_digest,
+        )
+    };
+    let has_overrun = |key: &HealthRangeCheckpointKey| {
+        checkpoints
+            .as_ref()
+            .is_some_and(|store| store.has_overrun(key, maximum_findings))
+    };
     let mut next_index = plan.ranges.len() as u32;
     let mut stop = None::<HealthAnalysisError>;
     while let Some((range, depth)) = queue.pop_front() {
@@ -496,15 +505,11 @@ pub(crate) fn analyze_unused_ranged_to(
             diagnostics.ranges.interrupted += 1;
             continue;
         }
-        let key = HealthRangeCheckpointKey::new(
-            &plan.plan_digest,
-            &range.first_subject_id,
-            &range.last_subject_id,
-            &global_context_digest,
-        );
+        let key = key_of(&range);
         if let Some(store) = &checkpoints
             && let Ok(Some(payload)) = store.read(&key)
         {
+            reader.skip(&range);
             diagnostics.ranges.completed += 1;
             diagnostics.ranges.reused += 1;
             diagnostics.checkpoints.reused += 1;
@@ -519,28 +524,33 @@ pub(crate) fn analyze_unused_ranged_to(
             sink(payload.findings).map_err(RangedHealthError::Store)?;
             continue;
         }
-        let step = run_range(
-            store,
-            &plan,
-            &range,
-            &global,
-            &limits,
-            maximum_findings,
-            &mut is_cancelled,
-        )
-        .map_err(RangedHealthError::Store)?;
+        let is_known_overrun = has_overrun(&key);
+        let step = if is_known_overrun {
+            RangeStep::Overrun(None)
+        } else {
+            let upcoming = queue.iter().map(|(range, _)| range).filter(|range| {
+                let key = key_of(range);
+                let has_result = checkpoints
+                    .as_ref()
+                    .is_some_and(|store| store.may_have(&key));
+                !has_result && !has_overrun(&key)
+            });
+            run_range(
+                |budget| reader.load(&range, upcoming, budget),
+                &global,
+                &limits,
+                maximum_findings,
+                &mut is_cancelled,
+            )
+            .map_err(RangedHealthError::Store)?
+        };
         match step {
             RangeStep::Completed(run) => {
                 diagnostics.work.ranges_total += run.work_used;
                 diagnostics.work.ranges_max = diagnostics.work.ranges_max.max(run.work_used);
                 diagnostics.ranges.completed += 1;
                 if let Some(store) = &checkpoints {
-                    let payload = HealthRangeCheckpointPayload {
-                        findings: run.findings.clone(),
-                        subjects_analyzed: run.subjects_analyzed,
-                        work_used: run.work_used,
-                    };
-                    match store.write(&key, &payload) {
+                    match store.write(&key, &run) {
                         Ok(true) => diagnostics.checkpoints.written += 1,
                         Ok(false) | Err(_) => diagnostics.checkpoints.write_failures += 1,
                     }
@@ -555,13 +565,13 @@ pub(crate) fn analyze_unused_ranged_to(
                 }
                 sink(run.findings).map_err(RangedHealthError::Store)?;
             }
-            RangeStep::Overrun => {
+            RangeStep::Overrun(input) => {
                 let halves = if depth < limits.max_resplit_depth
                     && diagnostics.ranges.total < limits.max_ranges
                 {
-                    let ids = health_range_subject_ids(store, &plan, &range)
-                        .map_err(RangedHealthError::Store)?;
-                    resplit_health_range(&range, &ids, next_index, depth + 1)
+                    reader
+                        .split(&range, input, next_index, depth + 1)
+                        .map_err(RangedHealthError::Store)?
                 } else {
                     None
                 };
@@ -569,6 +579,12 @@ pub(crate) fn analyze_unused_ranged_to(
                     Some((left, right)) => {
                         // The parent is replaced by its halves: it no longer
                         // counts as a planned range, the halves do.
+                        if let Some(store) = &checkpoints
+                            && !is_known_overrun
+                        {
+                            // Only the next request takes longer without it.
+                            let _ = store.write_overrun(&key, maximum_findings);
+                        }
                         diagnostics.ranges.resplit += 1;
                         diagnostics.ranges.total += 1;
                         next_index += 2;
@@ -708,4 +724,313 @@ pub fn ranges_by_split_reason(plan: &HealthRangePlan) -> BTreeMap<String, u32> {
         *counts.entry(key.to_owned()).or_insert(0) += 1;
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use depgraph_store::{CountingHealthWorkBudget, HealthInputSelector};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        health::{analyze_dependencies, analyze_unused_cancellable, dependency_projection},
+        property_testing::{Choices, check},
+        random_graph::random_graph,
+    };
+
+    const MAXIMUM_FINDINGS: usize = 10_000;
+
+    /// A random graph whose nodes, sites, and evidence say what health findings
+    /// depend on: languages, manifests, declarations, and dynamic imports.
+    fn random_health_graph(random: &mut Choices) -> Vec<Value> {
+        let mut events = random_graph(random);
+        for event in &mut events {
+            if let Some(node) = event.get_mut("node") {
+                if node["kind"] == "route" {
+                    node["kind"] = json!(random.pick(&["route", "module", "package"]));
+                }
+                let properties = &mut node["properties"];
+                for (key, values) in [
+                    ("language", ["", "go", "rust", "typescript"]),
+                    ("manifest_path", ["", "Cargo.toml", "go.mod", "sub/go.mod"]),
+                    ("path", ["", "", "go.mod", "sub/go.mod"]),
+                    ("content_hash", ["", "", "sha256:1", "sha256:2"]),
+                    ("import_path", ["", "", "example.com/a", "example.com/a/b"]),
+                    ("module_path", ["", "", "example.com/a", "example.com/c"]),
+                    ("name", ["", "", "example.com/a", "example.com/a/b"]),
+                ] {
+                    let value = *random.pick(&values);
+                    if !value.is_empty() {
+                        properties[key] = json!(value);
+                    }
+                }
+            } else if let Some(site) = event.get_mut("site") {
+                let status = &site["resolution_status"];
+                if random.chance(30) && (status == "resolved" || status == "candidates") {
+                    site["kind"] = json!(random.pick(&[
+                        "module_requirement",
+                        "cargo_dependency",
+                        "package_dependency"
+                    ]));
+                }
+                if random.chance(60) {
+                    site["specifier"] =
+                        json!(random.pick(&["example.com/a", "example.com/a/b", "name1", "name2"]));
+                }
+                if random.chance(20) {
+                    site["evidence"][0]["properties"] = json!({"occurrence_kind":"dynamic_import"});
+                }
+            }
+        }
+        events
+    }
+
+    struct RandomStore {
+        directory: tempfile::TempDir,
+        store: Store,
+        identity: HealthInputIdentity,
+        snapshot: GraphSnapshot,
+    }
+
+    fn random_store(random: &mut Choices) -> anyhow::Result<RandomStore> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("graph.db");
+        let mut store = Store::open(&path)?;
+        store.start_scan("scan", directory.path(), false)?;
+        store.ingest_events(&random_health_graph(random).iter().collect::<Vec<_>>())?;
+        store.finish_scan("scan", "completed", None, true)?;
+        drop(store);
+        let store = Store::open_read_only(&path)?;
+        let snapshot_id = store.current_snapshot_id()?.expect("a completed snapshot");
+        Ok(RandomStore {
+            identity: store
+                .resolve_health_input(HealthInputSelector::CompletedSnapshot(&snapshot_id))?,
+            snapshot: store.load_completed_snapshot(&snapshot_id)?,
+            directory,
+            store,
+        })
+    }
+
+    fn limits(per_range_work: u64) -> HealthRangeLimits {
+        HealthRangeLimits {
+            per_range_work,
+            max_ranges: 4_096,
+            planner_rows: 1_000_000,
+            max_resplit_depth: 8,
+        }
+    }
+
+    /// The records of `snapshot` that belong to `range`.
+    fn expected_input(snapshot: &GraphSnapshot, range: &HealthRange) -> HealthRangeInput {
+        let subjects = snapshot
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind.as_str(), "file" | "symbol" | "type"))
+            .filter(|node| (&range.first_subject_id..=&range.last_subject_id).contains(&&node.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let is_subject = |id: &String| subjects.iter().any(|subject| subject.id == *id);
+        let inbound_edges = snapshot
+            .edges
+            .iter()
+            .filter(|edge| is_subject(&edge.target))
+            .cloned()
+            .collect::<Vec<_>>();
+        let inbound_sites = snapshot
+            .sites
+            .iter()
+            .filter(|site| site.target_ids.iter().any(is_subject))
+            .cloned()
+            .collect::<Vec<_>>();
+        let dynamic_site_ids = snapshot
+            .evidence
+            .iter()
+            .filter(|evidence| {
+                evidence.owner_type == "site"
+                    && evidence.properties["occurrence_kind"] == "dynamic_import"
+                    && inbound_sites
+                        .iter()
+                        .any(|site| site.id == evidence.owner_id)
+            })
+            .map(|evidence| evidence.owner_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let rows =
+            subjects.len() + inbound_edges.len() + inbound_sites.len() + dynamic_site_ids.len();
+        HealthRangeInput {
+            range: range.clone(),
+            subjects,
+            inbound_edges,
+            inbound_sites,
+            dynamic_site_ids,
+            work_used: rows as u64,
+        }
+    }
+
+    #[test]
+    fn a_range_holds_everything_that_reaches_its_subjects() {
+        let (split, overrun) = (Cell::new(0), Cell::new(0));
+        check("health-range-input", 40, |random| {
+            let RandomStore {
+                store,
+                identity,
+                snapshot,
+                directory: _directory,
+            } = random_store(random)?;
+            let per_range_work = 6 + random.below(150) as u64;
+            let plan =
+                store.health_range_plan(&identity, &limits(per_range_work), &mut || false)?;
+            let mut ranges = plan.ranges.iter().collect::<Vec<_>>();
+            random.shuffle(&mut ranges);
+            // Reads the ranges together, and each alone.
+            for reads_together in [true, false] {
+                let reader = HealthRangeReader::new(&store, &plan);
+                let mut reader = match random.below(3) {
+                    0 => reader,
+                    most_kibibytes => reader.with_most_waiting_bytes(most_kibibytes * 1024),
+                };
+                for (at, &range) in ranges.iter().enumerate() {
+                    let upcoming = if reads_together {
+                        &ranges[at + 1..]
+                    } else {
+                        &[]
+                    };
+                    let expected = expected_input(&snapshot, range);
+                    let work = *random.pick(&[per_range_work, per_range_work / 4]);
+                    let mut budget = CountingHealthWorkBudget::new(work);
+                    let loaded = reader.load(range, upcoming.iter().copied(), &mut budget);
+                    if expected.work_used > work {
+                        let error = loaded.expect_err("more rows than the budget covers");
+                        assert_eq!(
+                            health_work_error(&error),
+                            Some(HealthWorkError::ResourceExhausted)
+                        );
+                        overrun.set(overrun.get() + 1);
+                        continue;
+                    }
+                    let loaded = loaded?;
+                    assert_eq!(loaded, expected);
+                    let halves = reader.split(range, Some(loaded), 9_000, 1)?;
+                    assert_eq!(reader.split(range, None, 9_000, 1)?, halves);
+                    if let Some((left, right)) = halves {
+                        for half in [&left, &right] {
+                            let mut budget = CountingHealthWorkBudget::new(work);
+                            assert_eq!(
+                                reader.load(half, std::iter::empty(), &mut budget)?,
+                                expected_input(&snapshot, half)
+                            );
+                        }
+                        split.set(split.get() + 1);
+                    }
+                }
+            }
+            Ok(())
+        });
+        assert!(
+            split.get() > 100 && overrun.get() > 10,
+            "{split:?} {overrun:?}"
+        );
+    }
+
+    #[test]
+    fn ranges_and_checkpoints_do_not_change_the_findings() {
+        let (compared, resplit) = (Cell::new(0), Cell::new(0));
+        check("ranged-unused-findings", 40, |random| {
+            let RandomStore {
+                store,
+                identity,
+                snapshot,
+                directory,
+            } = random_store(random)?;
+            let expected =
+                analyze_unused_cancellable(&snapshot, MAXIMUM_FINDINGS, usize::MAX, || false)?;
+            let limits = limits(400 + random.below(400) as u64);
+            // A range with more findings overruns too.
+            let maximum_findings = 1 + random.below(12);
+            let run = |checkpoints| {
+                let mut findings = Vec::new();
+                let options = RangedUnusedOptions {
+                    limits,
+                    maximum_findings,
+                    allow_partial: false,
+                    order: RangeOrder::Forward,
+                    checkpoints,
+                    progress: None,
+                };
+                let outcome = analyze_unused_ranged_to(
+                    &store,
+                    &identity,
+                    options,
+                    || false,
+                    |batch| {
+                        findings.extend(batch);
+                        Ok(())
+                    },
+                )?;
+                findings.sort_by(|left, right| left.id.cmp(&right.id));
+                Ok::<_, RangedHealthError>((findings, outcome.diagnostics))
+            };
+            let checkpoints = || {
+                HealthRangeCheckpointStore::open(&directory.path().join("graph.db"), 1 << 20)
+                    .map(Some)
+            };
+            let outcomes = [run(None), run(checkpoints()?), run(checkpoints()?)];
+            let [Ok(plain), Ok(first), Ok(second)] = outcomes else {
+                // The budget is too small for some subject or the whole context.
+                assert!(outcomes.iter().all(Result::is_err));
+                return Ok(());
+            };
+            for (findings, _) in [&plain, &first, &second] {
+                assert_eq!(*findings, expected);
+            }
+            let [plain, first, second] = [plain, first, second].map(|(_, diagnostics)| diagnostics);
+            assert_eq!(plain.work, first.work);
+            let ranges = plain.ranges;
+            assert_eq!(first.ranges, ranges);
+            assert_eq!(
+                second.ranges,
+                HealthRangeCounts {
+                    reused: ranges.completed,
+                    ..ranges
+                }
+            );
+            compared.set(compared.get() + usize::from(!expected.is_empty()));
+            resplit.set(resplit.get() + ranges.resplit);
+            Ok(())
+        });
+        assert!(
+            compared.get() > 10 && resplit.get() > 10,
+            "{compared:?} {resplit:?}"
+        );
+    }
+
+    #[test]
+    fn a_dependency_projection_gives_the_findings_of_the_whole_graph() {
+        let compared = Cell::new(0);
+        check("dependency-projection", 60, |random| {
+            let RandomStore {
+                store,
+                identity,
+                snapshot,
+                directory: _directory,
+            } = random_store(random)?;
+            let manifests = ["Cargo.toml", "go.mod", "sub/go.mod"].map(|path| ManifestIdentity {
+                path: path.to_owned(),
+                digest: "sha256:1".to_owned(),
+                declared: ["example.com/a".to_owned(), "name1".to_owned()].into(),
+                drifted: false,
+            });
+            let expected = analyze_dependencies(&snapshot, &manifests);
+            let projected = dependency_projection::load(
+                &store,
+                &identity,
+                &mut CountingHealthWorkBudget::new(1_000_000),
+            )?;
+            assert_eq!(analyze_dependencies(&projected, &manifests), expected);
+            compared.set(compared.get() + usize::from(!expected.is_empty()));
+            Ok(())
+        });
+        assert!(compared.get() > 20, "{compared:?}");
+    }
 }

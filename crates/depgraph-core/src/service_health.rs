@@ -770,9 +770,9 @@ impl DepgraphService {
                     },
                     cancellation,
                 );
-                // The projection is connection-scoped scratch space; a failure
-                // to drop it only costs memory until the connection closes.
-                let _ = store.release_health_range_projection();
+                // What planning and loading kept for this request; a failure to
+                // drop it only costs memory until the store closes.
+                let _ = store.release_health_facts();
                 Ok(Ok(collected))
             },
         );
@@ -1441,7 +1441,7 @@ fn load_manifests(
         || cancellation.is_cancelled(),
     )
     .map_err(map_health_analysis_error)?;
-    for default in ["Cargo.toml", "go.mod", "package.json"] {
+    for default in depgraph_store::DEFAULT_MANIFEST_PATHS {
         if fs::symlink_metadata(root.join(default)).is_ok() {
             paths.insert(default.to_owned());
         }

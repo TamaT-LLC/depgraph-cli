@@ -1,6 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
-use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, SiteRecord};
+use depgraph_store::{
+    EdgeRecord, GraphSnapshot, MANIFEST_SITE_KINDS, NodeRecord, SiteRecord, health_package_name,
+    is_health_go_node,
+};
 use serde_json::json;
 
 use super::{
@@ -8,14 +14,6 @@ use super::{
     Remediation, SourceLocation, finding_fingerprint, finish_finding,
 };
 use super::{HealthAnalysisError, budget::HealthAnalysisBudget};
-
-pub(super) const MANIFEST_SITE_KINDS: &[&str] = &[
-    "cargo_dependency",
-    "module_requirement",
-    "package_dependency",
-    "package_peer_dependency",
-    "package_optional_dependency",
-];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestIdentity {
@@ -700,15 +698,11 @@ pub(super) fn is_go_module_path(path: &str) -> bool {
 }
 
 pub(super) fn is_go_node(node: &NodeRecord) -> bool {
-    node.properties
-        .get("language")
-        .and_then(serde_json::Value::as_str)
-        == Some("go")
-        || node
-            .properties
-            .get("ecosystem")
-            .and_then(serde_json::Value::as_str)
-            == Some("go")
+    is_health_go_node(text_property(node))
+}
+
+fn text_property<'a>(node: &'a NodeRecord) -> impl Fn(&str) -> Option<Cow<'a, str>> {
+    |key| node.properties.get(key)?.as_str().map(Cow::Borrowed)
 }
 
 /// Return only package usage keys below a Go module path.
@@ -758,30 +752,7 @@ fn is_production_declaration(site: &SiteRecord) -> bool {
 }
 
 pub(super) fn package_name(node: &NodeRecord) -> Option<String> {
-    if is_go_node(node) {
-        // Go package declarations use a short package_name (for example
-        // "http"), while go.mod requirements and import usage are keyed by
-        // canonical module/import paths. Prefer those canonical identities so
-        // importing a package below a required module cannot be reported as an
-        // unused dependency.
-        for key in ["import_path", "package_path", "module_path"] {
-            if let Some(value) = node.properties.get(key).and_then(serde_json::Value::as_str) {
-                return Some(value.to_owned());
-            }
-        }
-    }
-    for key in [
-        "name",
-        "package",
-        "package_name",
-        "module_path",
-        "import_path",
-    ] {
-        if let Some(value) = node.properties.get(key).and_then(|value| value.as_str()) {
-            return Some(value.to_owned());
-        }
-    }
-    None
+    health_package_name(text_property(node)).map(Cow::into_owned)
 }
 
 fn manifest_path_for(node: &NodeRecord, site_kind: &str) -> String {

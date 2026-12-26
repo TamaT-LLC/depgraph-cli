@@ -49,6 +49,8 @@ pub mod profile_selection_web;
 #[cfg(test)]
 mod property_testing;
 pub mod query;
+#[cfg(test)]
+mod random_graph;
 mod release_compatibility;
 mod release_health;
 pub mod report;
