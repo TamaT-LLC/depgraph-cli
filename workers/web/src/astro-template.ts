@@ -30,8 +30,8 @@ interface Collector extends AstroTemplateSources {
 const UNPROCESSED_SCRIPT_ANCESTORS: ReadonlySet<string> = new Set(["svg", "noscript", "template"]);
 /** Astro bundles neither remote scripts nor files of `public/`. `/src/` is a path from the project root. */
 const UNBUNDLED_SCRIPT_SOURCE = /^(?:\/(?!src\/)|https?:|data:|$)/iu;
-/** Captures the slash of a closing tag, and the name. A quoted value can contain `>`. */
-const COMMENT_OR_TAG = /<!--.*?-->|<(\/?)([a-z][\w.:-]*)(?:"[^"]*"|'[^']*'|[^"'>])*>/gisu;
+/** Matches comments and elements whose content is text as a whole, and captures the parts of other tags. */
+const COMMENT_OR_TAG = /<!--.*?-->|<(?<raw>script|style|xmp|iframe)(?=[\s>])(?:"[^"]*"|'[^']*'|[^"'>])*(?<!\/)>.*?<\/\k<raw>(?=[\s\/>])|<(?<slash>\/?)(?<name>[a-z][\w.:-]*)(?:"[^"]*"|'[^']*'|[^"'>])*>/gisu;
 const MODULE_LOAD_KEYWORD = /\b(?:import|export|require)\b/u;
 /** The property of an attribute that holds its code. */
 const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], "name" | "value">> = {
@@ -149,8 +149,8 @@ function endsBefore({ source, sourceOffset }: Collector, element: ElementNode, s
   const start = source.lastIndexOf("<", sourceOffset(startByteOffset(element)));
   const markup = source.slice(start, sourceOffset(startByteOffset(script)));
   const tags = [...withoutExpressions(markup).matchAll(COMMENT_OR_TAG)]
-    .filter(([tag, , name]) => name?.toLowerCase() === element.name && !tag.endsWith("/>"));
-  const closing = tags.filter(([, slash]) => slash === "/");
+    .filter(({ 0: tag, groups }) => groups?.["name"]?.toLowerCase() === element.name && !tag.endsWith("/>"));
+  const closing = tags.filter(({ groups }) => groups?.["slash"] === "/");
   return closing.length === tags.length - closing.length;
 }
 
