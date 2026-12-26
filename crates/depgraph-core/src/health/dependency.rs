@@ -6,7 +6,8 @@ use std::{
 
 use depgraph_store::{
     EdgeRecord, GraphSnapshot, MANIFEST_SITE_KINDS, NodeRecord, RUST_MACRO_SITE_KINDS, SiteRecord,
-    WEB_IMPORT_SITE_KINDS, health_package_name, is_health_go_node,
+    WEB_IMPORT_SITE_KINDS, external_crate_name, health_package_name, is_health_go_node,
+    macro_crate_name,
 };
 use serde_json::json;
 
@@ -719,8 +720,8 @@ fn package_usage<'a>(
             .as_deref()
             .and_then(|id| sites.get(id))
             .copied();
-        if let Some(crate_name) = external_crate_name(target).or_else(|| macro_crate_name(site?)) {
-            usage.rust_crates.insert(rust_crate_name(crate_name));
+        if let Some(crate_name) = named_crate(target, site) {
+            usage.rust_crates.insert(crate_name);
         } else if is_cargo_node(target) {
             usage.cargo_nodes.insert(target.id.as_str());
         }
@@ -863,26 +864,12 @@ pub(super) fn is_cargo_node(node: &NodeRecord) -> bool {
     node.kind == "external_system" && string_property(node, "ecosystem") == Some("cargo")
 }
 
-/// The dependency name that Rust HIR gives a path into an external crate. For a call
-/// it cannot resolve, the worker compares the bare name with the dependencies too, so
-/// `response.bytes()` gets the name of the `bytes` crate. That is not a usage.
-fn external_crate_name(node: &NodeRecord) -> Option<&str> {
-    let is_bare_call = string_property(node, "target_kind") == Some("call")
-        && !string_property(node, "specifier").is_some_and(|path| path.contains("::"));
-    string_property(node, "external_name").filter(|_| !is_bare_call)
-}
-
-/// The crate that a qualified macro path starts with, such as `log::info!` or a
-/// derived `serde::Serialize`. The macro is not expanded, so its edge ends at an
-/// unknown target. An unqualified name does not say where it comes from: when it
-/// comes from a dependency, the `use` that brought it in is a usage of its own.
-fn macro_crate_name(site: &SiteRecord) -> Option<&str> {
-    if !RUST_MACRO_SITE_KINDS.contains(&site.kind.as_str()) {
-        return None;
-    }
-    let path = site.specifier.as_deref()?.trim_start_matches(':');
-    let (crate_name, _) = path.split_once("::")?;
-    Some(crate_name.strip_prefix("r#").unwrap_or(crate_name))
+/// The crate that a node of Rust HIR or the path of a macro names.
+fn named_crate(target: &NodeRecord, site: Option<&SiteRecord>) -> Option<String> {
+    external_crate_name(text_property(target)).or_else(|| {
+        let site = site.filter(|site| RUST_MACRO_SITE_KINDS.contains(&site.kind.as_str()))?;
+        macro_crate_name(site.specifier.as_deref()?).map(str::to_owned)
+    })
 }
 
 /// Cargo exposes a dependency to source code under its name with `-` as `_`.

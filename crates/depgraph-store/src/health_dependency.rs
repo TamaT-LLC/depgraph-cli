@@ -115,17 +115,21 @@ pub fn web_import_package_name(specifier: &str) -> &str {
         .map_or(specifier, |(end, _)| &specifier[..end])
 }
 
-/// The crate that the qualified path of a macro starts with.
-fn macro_crate_name(path: &str) -> Option<String> {
-    let path = path.trim_start_matches(':').replace("r#", "");
-    let (crate_name, _) = path.split_once("::")?;
-    Some(crate_name.to_owned())
+/// The crate that a qualified macro path starts with, such as `log::info!` or a
+/// derived `serde::Serialize`. The macro is not expanded, so its edge ends at an
+/// unknown target. An unqualified name does not say where it comes from: when it
+/// comes from a dependency, the `use` that brought it in is a usage of its own.
+#[must_use]
+pub fn macro_crate_name(path: &str) -> Option<&str> {
+    let (crate_name, _) = path.trim_start_matches(':').split_once("::")?;
+    Some(crate_name.strip_prefix("r#").unwrap_or(crate_name))
 }
 
-/// The crate, with `_` for `-`, that Rust HIR names on a node of its own. The
-/// name on the node of a call without a path is only a method name that equals
-/// a crate.
-fn external_crate_name<'a>(property: impl Fn(&str) -> Option<Cow<'a, str>>) -> Option<String> {
+/// The dependency name, with `_` for `-`, that Rust HIR gives a path into an
+/// external crate. For a call it cannot resolve, the worker compares the bare name
+/// with the dependencies too, so `response.bytes()` gets the name of the `bytes`
+/// crate. That is not a usage.
+pub fn external_crate_name<'a>(property: impl Fn(&str) -> Option<Cow<'a, str>>) -> Option<String> {
     let is_method_name = property("target_kind").as_deref() == Some("call")
         && !property("specifier").is_some_and(|specifier| specifier.contains("::"));
     let name = property("external_name").filter(|_| !is_method_name)?;
@@ -344,7 +348,7 @@ fn load_dependency_sites(
                         .add(rowid, web_import_package_name(specifier))?;
                 }
                 if is_macro && let Some(crate_name) = macro_crate_name(specifier) {
-                    sites.macros.add(rowid, &crate_name)?;
+                    sites.macros.add(rowid, crate_name)?;
                 }
             }
             Ok(())
