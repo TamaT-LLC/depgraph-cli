@@ -536,6 +536,7 @@ export function collectTanStackStartSemanticDelta(
     return factory && isExtensible(factory) ? factory : null;
   };
   const startFactory = ({ relativePath, root }: ChainDeclaration): string | undefined => startImports.get(relativePath)?.get(root);
+  const makesServerFunctions = ({ isFunction }: ChainDeclaration, { factory }: StartedChain): boolean => isFunction && factory === "createServerFn";
   const importedStart = (chain: ChainDeclaration): StartedChain | null => {
     const factory = startFactory(chain);
     return factory === "createServerFn" || factory === "createMiddleware" ? { factory, steps: [] } : null;
@@ -544,7 +545,7 @@ export function collectTanStackStartSemanticDelta(
   const startedChain = (chain: ChainDeclaration, visited: readonly ChainDeclaration[] = []): StartedChain | null => {
     const base = importedStart(chain) ?? inheritedChain(chain, visited);
     // The arguments of a function that makes server functions are not the options of one, so it is not read.
-    if (!base || (chain.isFunction && base.factory === "createServerFn")) return null;
+    if (!base || makesServerFunctions(chain, base)) return null;
     const steps = chain.steps.map((step) => ({ ...step, relativePath: chain.relativePath, isInherited: false }));
     return { factory: base.factory, steps: [...base.steps, ...steps] };
   };

@@ -24,6 +24,7 @@ import {
   type Node,
   type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
+  type ReturnStatement,
   type SourceFile,
   type SpreadAssignment,
   type Statement,
@@ -58,20 +59,21 @@ const isFunctionNode = (node: Node): node is FunctionNode => (
   isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node) || isMethodDeclaration(node)
 );
 
-function returnCount(node: Node): number {
-  let count = isReturnStatement(node) ? 1 : 0;
-  // The functions inside have returns of their own.
-  node.forEachChild((child) => { if (!isFunctionNode(child)) count += returnCount(child); });
-  return count;
+/** The `return` statements of a function body, without those of the functions inside it. */
+function returnsIn(node: Node): ReturnStatement[] {
+  const returns: ReturnStatement[] = isReturnStatement(node) ? [node] : [];
+  node.forEachChild((child) => { if (!isFunctionNode(child)) returns.push(...returnsIn(child)); });
+  return returns;
 }
 
-/** The value of the last statement. Another `return` can give another value. */
+/** The value of the only `return`. With another one, or below an `if`, the value depends on running the code. */
 function blockValue(block: Block): Expression | null {
-  const last = block.statements.at(-1);
-  return last && isReturnStatement(last) && last.expression && returnCount(block) === 1 ? withoutTypes(last.expression) : null;
+  const returns = returnsIn(block);
+  const value = returns.length === 1 && block.statements.includes(returns[0]!) ? returns[0]!.expression : undefined;
+  return value ? withoutTypes(value) : null;
 }
 
-/** The value that a function returns in its body or in its last statement. */
+/** The value that a function returns in its body or in its only `return`. */
 function returnedValue(node: Node): Expression | null {
   const body = isFunctionNode(node) ? node.body : undefined;
   if (!body) return null;
