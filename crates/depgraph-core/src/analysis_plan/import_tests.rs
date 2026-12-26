@@ -790,6 +790,53 @@ fn a_malformed_referenced_config_contains_no_source() -> Result<()> {
 }
 
 #[test]
+fn a_referenced_config_that_is_not_an_object_contains_no_source() -> Result<()> {
+    for broken in ["[]", "null", "1"] {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.broken.json"}]}"#,
+            ),
+            (
+                "apps/web/tsconfig.app.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+            ),
+            ("apps/web/tsconfig.broken.json", broken),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        assert_eq!(
+            only_web_import(&plan),
+            (Some(one), AnalysisDependencyResolution::Resolved),
+            "{broken}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn path_aliases_start_from_the_config_and_not_from_its_base_url() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#,
+        ),
+        // From `baseUrl` the alias would name `packages/two`, which the worker does not read.
+        (
+            "apps/web/tsconfig.app.json",
+            r#"{"compilerOptions":{"baseUrl":"../../packages/two/a/b","paths":{"@/*":["../../packages/one/*","../../*"]}}}"#,
+        ),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> {
     let plan = plan_with_web_configs(&[
         (
