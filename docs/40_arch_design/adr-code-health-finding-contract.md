@@ -140,7 +140,8 @@ meaningful fingerprint change. Changing hotspot weights changes the finding ID
 and collection digest as well as the fingerprint; this is intentional
 fail-closed provenance, rather than an in-place baseline change. Issue #440
 bumped the analyzer version to `1.0.2`. The subsequent non-unused confidence
-guard fix used `1.0.3`, and adapter-scoped dependency coverage uses `1.0.4`.
+guard fix used `1.0.3`, adapter-scoped dependency coverage used `1.0.4`, and the
+fixes to dependency and entry-point detection after v0.8.0 use `1.0.5`.
 Operators that want a clean baseline may regenerate fingerprints, while
 retaining old records is safe because matching
 continues by stable ID and no automatic rewrite is performed.
@@ -400,6 +401,13 @@ the same way as a mismatched or unavailable manifest. Drift adds
 `manifest-drift` and forces `indeterminate`. Reads use the repository's
 bounded, no-follow file primitive so symlink components and read-time swaps
 fail closed. The digest enters the collection digest and pagination cursor.
+
+`manifest-mismatch` compares both directions: a site whose name the manifest no
+longer declares, and a declaration without a site. Only the sections that workers
+record sites for are compared, so `devDependencies` of `package.json` and the
+inheritable `[workspace.dependencies]` of `Cargo.toml` are not. A dependency that
+moved to one of them after the scan is reported until the next scan, like one that
+was removed.
 
 ### Audit snapshot pair
 
