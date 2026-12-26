@@ -12,12 +12,13 @@ interface ViteHookContext {
 }
 
 /** The version of the Vite that calls a hook. Vite 6 does not tell it, so it comes from the package that the project installed. */
-export function viteVersionOf({ meta, environment }: ViteHookContext): unknown {
-  return meta?.viteVersion ?? installedViteVersion(environment?.config?.root ?? process.cwd());
+export function viteVersionOf(context: ViteHookContext): unknown {
+  return context.meta?.viteVersion ?? installedViteVersion(context);
 }
 
-function installedViteVersion(root: string): unknown {
+function installedViteVersion({ environment }: ViteHookContext): unknown {
   try {
+    const root = environment?.config?.root ?? process.cwd();
     return createRequire(path.join(root, "package.json"))("vite/package.json").version;
   } catch {
     return undefined;
@@ -46,6 +47,19 @@ export function observedOutputs<Output extends { file_name: string }>(
     .sort((left, right) => compareUtf8(left.file_name, right.file_name));
 }
 
+const MAX_STRING = 4_096;
+
+/** A string that is safe to record: not empty, not too long, and without control characters. */
+function boundedString(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > MAX_STRING) return null;
+  return /^[^\0-\x1f\x7f]+$/u.test(value) ? value : null;
+}
+
+/** The ID of a module, if it is safe. The leading `\0` of a virtual module is the only control character in it. */
+export function boundedModuleId(value: unknown): string | null {
+  return typeof value === "string" && boundedString(value.replace(/^\0/u, "")) !== null ? value : null;
+}
+
 /** Rollup and Vite mark the ID of a module that has no file with `\0`. */
 export const isVirtualModuleId = (id: string): boolean => id.startsWith("\0") || id.startsWith("virtual:");
 
@@ -68,9 +82,10 @@ export function buildModules(
   moduleInfo: (id: unknown) => unknown,
   bundle: UnknownRecord,
 ): Array<[id: unknown, info: unknown]> {
+  const known = new Set(ids);
   const added = Object.values(bundle)
     .flatMap((output) => Object.keys(((output as UnknownRecord | null)?.modules ?? {}) as UnknownRecord))
-    .filter(isVirtualModuleId);
+    .filter((id) => isVirtualModuleId(id) && !known.has(id));
   return [...ids.map((id): [unknown, unknown] => [id, moduleInfo(id)]), ...added.map((id): [unknown, unknown] => [id, {}])];
 }
 
@@ -88,9 +103,8 @@ function buildPlugins(plugins: readonly unknown[]): unknown[] {
 
 /** The names of plugins, or `null` when one has no usable name. */
 export function pluginNames(plugins: readonly unknown[]): string[] | null {
-  const names = plugins.map((plugin) => (plugin as UnknownRecord | null)?.name);
-  const isName = (name: unknown): name is string => typeof name === "string" && /^[^\0-\x1f\x7f]{1,4096}$/u.test(name);
-  return names.every(isName) ? names : null;
+  const names = plugins.map((plugin) => boundedString((plugin as UnknownRecord | null)?.name));
+  return names.every((name) => name !== null) ? names : null;
 }
 
 /** The names of the plugins that the project states next to the observer, or `null` when the list is not valid. */
@@ -101,12 +115,15 @@ export function statedPluginNames(plugins: readonly unknown[], observer: string,
 }
 
 /**
- * Whether every plugin that the project states comes before the observer. Vite
- * sorts the plugins by `enforce`, so the order among them can differ.
+ * The place of the observer among the plugins of a build, or `null` when it is not
+ * there once, after every plugin that the project states. Vite sorts the plugins
+ * by `enforce`, so the order among the stated ones can differ.
  */
-export function areBeforeObserver(stated: readonly string[], names: readonly string[], observerIndex: number): boolean {
-  const before = new Set(names.slice(0, observerIndex));
-  return stated.every((name) => before.has(name));
+export function observerIndexAfter(stated: readonly string[], names: readonly string[], observer: string): number | null {
+  const index = names.indexOf(observer);
+  if (index === -1 || index !== names.lastIndexOf(observer)) return null;
+  const before = new Set(names.slice(0, index));
+  return stated.every((name) => before.has(name)) ? index : null;
 }
 
 type Hook = (this: unknown, ...values: unknown[]) => unknown;

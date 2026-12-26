@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import { describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { type TanStackRouterBuildObservation, validateTanStackRouterBuildObservation } from "../src/tanstack-router-build-observer";
@@ -39,6 +39,7 @@ async function observeBuild<Observation>(adapter: "tanstack-router" | "tanstack-
   }
 }
 
+describe("a build with the real Vite 8", { concurrency: true }, () => {
 test("observes a build of TanStack Start with Vite 8", async () => {
   const observation = await observeBuild<TanStackStartBuildObservation>("tanstack-start", {
     "build.mjs": `
@@ -108,4 +109,5 @@ test("observes a build of TanStack Router with Vite 8, given the plugins as the 
   validateTanStackRouterBuildObservation(observation);
   assert.deepEqual(observation.routes.map((route) => route.full_path), ["/", "/"]);
   assert.ok(observation.builds.flatMap((build) => build.modules).some((module) => module.module_kind === "virtual"));
+});
 });

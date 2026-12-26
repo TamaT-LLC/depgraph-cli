@@ -18,11 +18,12 @@ import {
   type FrameworkBuildDescriptor,
 } from "./framework-build-contract";
 import {
-  areBeforeObserver,
+  boundedModuleId,
   buildModules,
   chunkImports,
   isVirtualModuleId,
   observedOutputs,
+  observerIndexAfter,
   pluginNames,
   portableVirtualModuleId,
   statedPluginNames,
@@ -248,12 +249,6 @@ function boundedString(value: unknown, max = MAX_SAFE_STRING): string | null {
   return value;
 }
 
-function boundedModuleString(value: unknown): string | null {
-  if (typeof value !== "string" || value.length === 0 || value.length > MAX_SAFE_STRING) return null;
-  const checked = value.startsWith("\0") ? value.slice(1) : value;
-  return boundedString(checked) === null ? null : value;
-}
-
 function stableVersion(value: unknown, allowedMajors: ReadonlySet<number>, code: string): string {
   const raw = boundedString(value);
   const match = raw === null ? null : /^(\d+)\.(\d+)\.(\d+)$/u.exec(raw);
@@ -320,7 +315,7 @@ function moduleRole(raw: string, viteEnvironment: string, providerEnvironment: s
 }
 
 function logicalModule(rawValue: unknown, repoRoot: string, viteEnvironment: string, providerEnvironment: string): LogicalModule {
-  const raw = boundedModuleString(rawValue);
+  const raw = boundedModuleId(rawValue);
   if (raw === null) fail("web.tanstack_start_build_module_id_unsafe");
   const role = moduleRole(raw, viteEnvironment, providerEnvironment);
   if (isVirtualModuleId(raw)) {
@@ -548,13 +543,9 @@ function validateFinalPluginChain(config: UnknownRecord, state: MutableState): T
   if (!Array.isArray(plugins) || plugins.length > MAX_PLUGINS) {
     fail("web.tanstack_start_build_plugin_chain_invalid");
   }
-  const names = pluginNames(plugins) ?? fail("web.tanstack_start_build_plugin_chain_invalid");
-  const ownIndexes = names.flatMap((name, index) => name === TANSTACK_START_BUILD_OBSERVER ? [index] : []);
-  if (ownIndexes.length !== 1) fail("web.tanstack_start_build_plugin_chain_invalid");
-  const observerIndex = ownIndexes[0]!;
-  if (!areBeforeObserver(state.expectedPluginNames, names, observerIndex)) {
-    fail("web.tanstack_start_build_plugin_chain_invalid");
-  }
+  const names = pluginNames(plugins) ?? [];
+  const observerIndex = observerIndexAfter(state.expectedPluginNames, names, TANSTACK_START_BUILD_OBSERVER)
+    ?? fail("web.tanstack_start_build_plugin_chain_invalid");
   const tanstackIndexes = names.flatMap((name, index) => name === "tanstack-start-core:config" ? [index] : []);
   if (tanstackIndexes.length !== 1 || tanstackIndexes[0]! >= observerIndex) {
     fail("web.tanstack_start_build_internal_contract_unavailable");
@@ -738,8 +729,7 @@ function requiredViteEnvironments(state: MutableState): Set<string> {
 function finalObservation(state: MutableState): TanStackStartBuildObservation {
   const required = requiredViteEnvironments(state);
   for (const environment of required) {
-    if (!state.completedViteEnvironments.has(environment) || state.failedViteEnvironments.has(environment)
-      || !state.builds.has(environment)) {
+    if (!state.builds.has(environment)) {
       fail("web.tanstack_start_build_environment_observation_incomplete");
     }
   }
@@ -1175,7 +1165,7 @@ export function createTanStackStartBuildObserverPlugin(options: TanStackStartObs
       return normalizedHook("web.tanstack_start_build_transform_hook_failed", () => {
         const environment = environmentName(this);
         if (!requiredViteEnvironments(state).has(environment)) return null;
-        if (typeof code !== "string" || code.length > 64 * 1024 * 1024 || boundedModuleString(id) === null) {
+        if (typeof code !== "string" || code.length > 64 * 1024 * 1024 || boundedModuleId(id) === null) {
           fail("web.tanstack_start_build_transform_contract_invalid");
         }
         const module = logicalModule(id, state.repoRoot, environment, capability.provider_environment_name);
