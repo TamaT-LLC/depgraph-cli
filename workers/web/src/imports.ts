@@ -319,9 +319,6 @@ function endsStatementHead(tokens: readonly Token[]): boolean {
   return keyword !== undefined && STATEMENT_HEAD_KEYWORDS.has(keyword.kind) && !followsPropertyAccess(before.at(-2));
 }
 
-function slashStartsRegularExpression(tokens: readonly Token[], previous: Token | undefined): boolean {
-  return previous === undefined || !EXPRESSION_END_TOKENS.has(previous.kind) || endsStatementHead(tokens);
-}
 
 function nextCodePointOffset(source: string, offset: number): number {
   const codePoint = source.codePointAt(offset);
@@ -354,6 +351,23 @@ function isContextualGenericCallee(kind: SyntaxKind): boolean {
 function isGenericCalleeToken(previous: Token | undefined, propertyName: boolean): boolean {
   if (previous === undefined) return false;
   return propertyName || GENERIC_TSX_CALL_PREDECESSORS.has(previous.kind) || isContextualGenericCallee(previous.kind);
+}
+
+/** Whether the token is a name, also one that is a keyword elsewhere, as in `from / to` or `a.default / 2`. */
+function isNameToken(token: Token, before: Token | undefined): boolean {
+  return isContextualGenericCallee(token.kind) || followsPropertyAccess(before);
+}
+
+function endsExpression(tokens: readonly Token[]): boolean {
+  const last = tokens.at(-1);
+  if (last === undefined) return false;
+  // After a value, `!` asserts that the value is not null.
+  if (last.kind === SyntaxKind.ExclamationToken) return endsExpression(tokens.slice(-3, -1));
+  return EXPRESSION_END_TOKENS.has(last.kind) || isNameToken(last, tokens.at(-2));
+}
+
+function slashStartsRegularExpression(tokens: readonly Token[]): boolean {
+  return !endsExpression(tokens) || endsStatementHead(tokens);
 }
 
 const GENERIC_ARROW_PARAMETER_DELIMITERS = new Set([SyntaxKind.CommaToken, SyntaxKind.EqualsToken]);
@@ -442,7 +456,7 @@ function scanTokens(
   source: string,
   languageVariant: LanguageVariant,
   skipTrivia = true,
-  codeTokensOut?: Token[],
+  codeTokens: Token[] = [],
 ): Token[] {
   const scanner = createScanner(skipTrivia, languageVariant, source);
   const tokens: Token[] = [];
@@ -463,7 +477,7 @@ function scanTokens(
     if (
       modeAtScan === "code"
       && (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken)
-      && slashStartsRegularExpression(tokens, previousSignificantToken)
+      && slashStartsRegularExpression(codeTokens)
     ) {
       kind = scanner.reScanSlashToken();
     }
@@ -492,7 +506,7 @@ function scanTokens(
         scannerError: `TypeScript scanner made no progress at offset ${recoveryStart}; skipped one code point`,
       };
       tokens.push(recoveryToken);
-      codeTokensOut?.push(recoveryToken);
+      codeTokens.push(recoveryToken);
       previousSignificantToken = recoveryToken;
       scanner.resetTokenState(recoveryEnd);
       consumedOffset = recoveryEnd;
@@ -510,7 +524,7 @@ function scanTokens(
     const previousTokenIsPropertyName = previousSignificantTokenIsPropertyName;
     tokens.push(token);
     if (isSignificantTokenInMode(modeAtScan, token)) {
-      codeTokensOut?.push(token);
+      codeTokens.push(token);
       previousSignificantTokenIsPropertyName = followsPropertyAccess(previousSignificantToken);
       previousSignificantToken = token;
     }

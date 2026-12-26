@@ -308,7 +308,8 @@ fn bundled_script_loads(script: &OpeningTag<'_>, body: &str) -> Result<Vec<Strin
     }
     match script.attributes.iter().find(|(name, _)| *name == "src") {
         None => extract(body),
-        Some((_, source)) if is_bundled_source(source) => Ok(vec![(*source).to_owned()]),
+        // Other entities stand for characters that paths do not contain.
+        Some((_, source)) if is_bundled_source(source) => Ok(vec![source.replace("&amp;", "&")]),
         Some(_) => Ok(Vec::new()),
     }
 }
@@ -659,6 +660,8 @@ fn regex_can_start(tokens: &[Token<'_>], elements: Elements) -> bool {
     match tokens.last() {
         None => true,
         Some(Token::Punct(b')')) => ends_statement_head(tokens),
+        // After a value, this asserts in TypeScript that the value is not null.
+        Some(Token::Punct(b'!')) => regex_can_start(&tokens[..tokens.len() - 1], elements),
         Some(Token::Punct(b'>')) => {
             elements != Elements::Nowhere || matches!(tokens, [.., Token::Punct(b'='), _])
         }
@@ -670,7 +673,6 @@ fn regex_can_start(tokens: &[Token<'_>], elements: Elements) -> bool {
                 | b','
                 | b':'
                 | b';'
-                | b'!'
                 | b'?'
                 | b'&'
                 | b'|'
@@ -926,6 +928,8 @@ mod tests {
 <script src=`./template.ts`></script>
 <script src=./unquoted.ts></script>
 <script src="./self-closing.ts" />
+<script src="./r&amp;d.ts"></script>
+{total! / count + (from / to)}{!/'/.test(a) && import("./after-assertion")}
 <script src=./unquoted-directory/>
 <script src="./after-directory.ts"></script>
 {`${/'/.test(a)}`}{a > /'/.exec(b)}{a % /'/.exec(b)}{import("./after-pattern")}
@@ -974,6 +978,7 @@ mod tests {
         assert_eq!(
             extract_astro(text)?,
             [
+                "./after-assertion",
                 "./after-await",
                 "./after-brace",
                 "./after-comment",
@@ -1001,6 +1006,7 @@ mod tests {
                 "./in-expression.ts",
                 "./label",
                 "./nested",
+                "./r&d.ts",
                 "./required.cjs",
                 "./self-closing.ts",
                 "./sibling.ts",
