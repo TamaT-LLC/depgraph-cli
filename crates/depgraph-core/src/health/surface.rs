@@ -142,9 +142,9 @@ fn is_project_metadata_path(path: &str) -> bool {
             | "yarn.lock"
             | "bun.lock"
             | "bun.lockb"
+            | "tsr.config.json"
             | "jsconfig.json"
             | "tsconfig.json"
-            | "tsr.config.json"
     ) || file_name.starts_with("tsconfig.") && file_name.ends_with(".json")
         || file_name.starts_with("jsconfig.") && file_name.ends_with(".json")
 }
@@ -308,10 +308,10 @@ mod tests {
         for path in [
             "Cargo.toml",
             "go.mod",
+            "tsr.config.json",
             "package.json",
             "pnpm-lock.yaml",
             "tsconfig.json",
-            "tsr.config.json",
             "configs/tsconfig.build.json",
         ] {
             let metadata = node("file", "data", json!({"path": path}));
