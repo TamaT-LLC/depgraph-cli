@@ -3675,6 +3675,11 @@ function withOrdinaryTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, r
   return mergedTargets(aliases, ofAlias, resolution);
 }
 
+/** Whether the resolution may lead to more than the targets that it lists. */
+function isOpen({ precision, mayHaveOtherTargets }: Resolution): boolean {
+  return precision === "heuristic" || mayHaveOtherTargets === true;
+}
+
 function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution): Resolution {
   const byTarget = Map.groupBy([ofAlias, resolution].flatMap(conditionedTargetsOf), ({ target }) => resolvedTargetKey(target));
   if (byTarget.size === 1 && isExactInEveryProject(aliases, resolution)) return resolution;
@@ -3683,7 +3688,7 @@ function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolut
   return {
     ...ofAlias,
     targets: entries.map(([entry]) => entry!.target),
-    mayHaveOtherTargets: entries.length === 1 || [ofAlias, resolution].some((outcome) => outcome.mayHaveOtherTargets),
+    mayHaveOtherTargets: entries.length === 1 || [ofAlias, resolution].some(isOpen),
     targetConditions,
     condition: aggregateConditions(targetConditions),
   };

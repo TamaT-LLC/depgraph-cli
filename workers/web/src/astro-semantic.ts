@@ -1051,10 +1051,10 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
           properties: { framework_semantic_issue: true },
         });
       }
-      if (rendered.status === "candidates" && isClient) {
+      if (rendered.status === "candidates" && (isClient || directive?.name === "server:defer")) {
         addDiagnostic({
           severity: "warning", code: "web.astro_hydration_candidates_unresolved",
-          message: `Astro hydration for component ${occurrence.name} retained render candidates but was not promoted to exact hydration edges`,
+          message: `Astro ${directive!.name} for component ${occurrence.name} retained render candidates but was not promoted to exact hydration or boundary edges`,
           path: relativePath, profile_id: PROFILE_ID,
           evidence: [evidence(relativePath, span, occurrenceKind, { tag_name: occurrence.name })[1]!],
           properties: { framework_semantic_issue: true },
