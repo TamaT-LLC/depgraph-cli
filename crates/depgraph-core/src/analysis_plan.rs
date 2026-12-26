@@ -3068,29 +3068,10 @@ fn is_existing_file(root: &Path, source_path: &str, relative: &str) -> bool {
 /// What the Web worker can take for the file that a relative path names: the file
 /// itself, or one that a bundler or TypeScript puts in its place. The plan names
 /// those that exist, so that the unit runs again when one appears or goes away.
-/// `sourceOf` and `fileBaseCandidates` in the Web worker try no other extensions.
 fn module_files(root: &Path, source_path: &str, named: &str) -> Vec<String> {
-    let name = named.rsplit('/').next().unwrap_or(named);
-    let (stem, compiled): (_, &[&str]) = match name.rsplit_once('.') {
-        Some((_, "js")) => (named.strip_suffix(".js"), &[".ts", ".tsx", ".d.ts", ".jsx"]),
-        Some((_, "jsx")) => (named.strip_suffix(".jsx"), &[".tsx", ".ts", ".d.ts", ".js"]),
-        Some((_, "mjs")) => (named.strip_suffix(".mjs"), &[".mts", ".d.mts"]),
-        Some((_, "cjs")) => (named.strip_suffix(".cjs"), &[".cts", ".d.cts"]),
-        _ => (None, &[]),
-    };
-    let from_compiled = compiled
-        .iter()
-        .filter_map(|extension| Some(format!("{}{extension}", stem?)));
-    let with_extension = [
-        ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".mjs", ".json", ".astro",
-    ]
-    .iter()
-    .map(|extension| format!("{named}{extension}"));
-    std::iter::once(named.to_owned())
-        .chain(from_compiled)
-        .chain(with_extension)
-        .filter(|candidate| is_existing_file(root, source_path, candidate))
-        .collect()
+    let mut files = web_resolution::file_candidates(named);
+    files.retain(|candidate| is_existing_file(root, source_path, candidate));
+    files
 }
 
 /// The specifiers of the imports, and those that a source names without loading them.
@@ -3133,8 +3114,9 @@ fn extract_web_imports(
         let is_directory =
             metadata_beside(root, path, without_query).is_some_and(|metadata| !metadata.is_file());
         // A `#` or `?` can also belong to the name.
-        let files = [module.as_str(), without_query]
-            .into_iter()
+        let has_query = without_query != module;
+        let files = std::iter::once(module.as_str())
+            .chain(has_query.then_some(without_query))
             .map(|named| module_files(root, path, named))
             .find(|files| !files.is_empty())
             .unwrap_or_default();

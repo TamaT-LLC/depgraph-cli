@@ -41,9 +41,13 @@ function afterTypeArguments(tokens: readonly GlobToken[], index: number): number
   return closeOffset > 0 ? index + closeOffset + 1 : index;
 }
 
+export function hasTextsAt(tokens: ReadonlyArray<{ readonly text: string }>, index: number, texts: readonly string[]): boolean {
+  return texts.every((text, offset) => tokens[index + offset]?.text === text);
+}
+
 /** Index of the `(` that opens the arguments of `import.meta.glob<Module>(...)` when the call starts at `index`. */
 export function globCallOpenIndex(tokens: ReadonlyArray<GlobToken & { readonly text: string }>, index: number): number | null {
-  if (!GLOB_CALLEE.every((text, offset) => tokens[index + offset]?.text === text)) return null;
+  if (!hasTextsAt(tokens, index, GLOB_CALLEE)) return null;
   const openIndex = afterTypeArguments(tokens, index + GLOB_CALLEE.length);
   return hasKindAt(tokens, openIndex, SyntaxKind.OpenParenToken) ? openIndex : null;
 }

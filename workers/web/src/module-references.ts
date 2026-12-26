@@ -1,5 +1,6 @@
 import path from "node:path";
 import { SyntaxKind } from "typescript/unstable/ast";
+import { hasTextsAt } from "./glob-imports";
 import {
   inAstroTemplate,
   isMemberName,
@@ -43,10 +44,6 @@ const MODULE_REFERENCE_FORMS: readonly ModuleReferenceForm[] = [
   { kind: "require_resolve", callee: ["require", ".", "resolve", "("], targetOf: (args) => args, canName: () => true },
 ];
 
-function hasTextsAt(tokens: readonly Token[], index: number, texts: readonly string[]): boolean {
-  return texts.every((text, offset) => tokens[index + offset]?.text === text);
-}
-
 /** `new URL(x)` with any base other than the module itself is no reference to a file beside it. */
 function moduleUrlTarget(args: readonly Token[]): readonly Token[] | null {
   const base = args.length - MODULE_LOCATION.length;
@@ -82,7 +79,7 @@ function leadsAway(url: string): boolean {
   return /^(?:[A-Za-z][A-Za-z0-9+.-]*:|[\\/])/u.test(url);
 }
 
-function withoutQuery(url: string): string {
+function pathOfUrl(url: string): string {
   return url.replace(/[?#].*$/su, "");
 }
 
@@ -92,13 +89,13 @@ function namesDirectory(pathname: string): boolean {
 }
 
 function canBeFileUrl(url: string): boolean {
-  return !leadsAway(url) && !namesDirectory(withoutQuery(url));
+  return !leadsAway(url) && !namesDirectory(pathOfUrl(url));
 }
 
 /** Node.js looks for an index file in a directory only for `require.resolve`. `pkg/assets/` still names the package. */
 function canBeModuleSpecifier(specifier: string): boolean {
   if (/^(?:https?|data|file|blob):/iu.test(specifier)) return false;
-  return /^[^./]/u.test(specifier) || !namesDirectory(withoutQuery(specifier));
+  return /^[^./]/u.test(specifier) || !namesDirectory(pathOfUrl(specifier));
 }
 
 /** The string that names the target, or `null` when only running the code gives it. */
@@ -157,6 +154,8 @@ export function extractModuleReferences(
   source: string,
   preScannedTokens?: readonly Token[],
 ): RawDependency[] {
+  // Few sources have a reference, and the scan below looks at every token.
+  if (!/resolve|URL/u.test(source)) return [];
   const { prepared, tokens } = tokenizeSource(absoluteFile, source, preScannedTokens);
   const referencesIn = (code: readonly Token[]): RawDependency[] => (
     code.flatMap((_, index) => moduleReferenceAt(code, index) ?? []).flatMap((reference) => {
@@ -232,7 +231,7 @@ function takesUrl({ kind, specifier }: RawDependency): boolean {
 
 function decodedSpecifier(reference: RawDependency): string {
   const { literal, specifier } = reference;
-  return literal && takesUrl(reference) ? decodedPath(withoutQuery(specifier)) : specifier;
+  return literal && takesUrl(reference) ? decodedPath(pathOfUrl(specifier)) : specifier;
 }
 
 function isLiteralPath({ literal, specifier }: RawDependency): boolean {

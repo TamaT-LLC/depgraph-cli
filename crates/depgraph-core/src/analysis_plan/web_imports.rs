@@ -251,8 +251,7 @@ const REQUIRE_RESOLVE: [&str; 4] = ["require", ".", "resolve", "("];
 
 fn collect_module_references(text: &str, references: &mut ModuleReferences) -> Result<()> {
     // Few sources need the second pass.
-    let requires = text.contains("require") && text.contains("resolve");
-    if !requires && !text.contains("import.meta") {
+    if !text.contains("resolve") && !(text.contains("URL") && text.contains("import")) {
         return Ok(());
     }
     let mut tokens = Vec::new();
