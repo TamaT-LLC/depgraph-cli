@@ -126,24 +126,15 @@ pub(crate) fn parse_packages_by_dir(documents: &[ManifestDocument]) -> BTreeMap<
 /// Selects the manifests that the workspace of a root manifest would own when
 /// Cargo cannot tell. `exclude` applies to members and to path dependencies.
 /// The root manifest itself is retained as evidence even when it is virtual.
-///
-/// The packages at `patched_dirs` and their path dependencies are selected too.
 pub(crate) fn select_static_documents(
     workspace_root: &ManifestDocument,
     documents: &[ManifestDocument],
-    patched_dirs: &BTreeSet<PathBuf>,
 ) -> Vec<ManifestDocument> {
     let base = Path::new(&workspace_root.rel_dir);
     let members: Vec<_> = workspace_patterns(workspace_root, "members")
         .map(|pattern| slash_path(&normalize_path(&base.join(normalize_pattern(pattern)))))
         .collect();
     let mut selected_paths = BTreeSet::from([workspace_root.rel_path.as_str()]);
-    selected_paths.extend(
-        documents
-            .iter()
-            .filter(|document| patched_dirs.contains(&normalize_path(&document.dir)))
-            .map(|document| document.rel_path.as_str()),
-    );
     for document in documents {
         if members
             .iter()
@@ -164,7 +155,7 @@ pub(crate) fn select_static_documents(
             .collect();
         for document in selected_documents {
             for (dependency_base, dependency_path) in
-                manifest_dependency_paths(document, workspace_root)
+                manifest_dependency_paths(document, workspace_root_of(document, documents))
             {
                 let dependency_dir = normalize_path(&dependency_base.join(dependency_path));
                 let Some(dependency_document) = documents
@@ -327,6 +318,13 @@ fn wildcard_match(pattern: &str, candidate: &str) -> bool {
                     && candidate[0] != b'/'
                     && matches(rest, &candidate[1..], cache)
             }
+            [b'[', rest @ ..] if character_class(rest).is_some() => {
+                let (class, rest) = character_class(rest).expect("checked by the guard");
+                candidate
+                    .first()
+                    .is_some_and(|byte| *byte != b'/' && matches_class(class, *byte))
+                    && matches(rest, &candidate[1..], cache)
+            }
             [literal, rest @ ..] => {
                 candidate.first() == Some(literal) && matches(rest, &candidate[1..], cache)
             }
@@ -339,6 +337,39 @@ fn wildcard_match(pattern: &str, candidate: &str) -> bool {
         candidate.as_bytes(),
         &mut BTreeMap::new(),
     )
+}
+
+/// Splits what follows a `[` into the class and the rest after its `]`. A `]`
+/// that comes first in the class stands for itself.
+fn character_class(pattern: &[u8]) -> Option<(&[u8], &[u8])> {
+    let first = usize::from(pattern.first() == Some(&b'!')) + 1;
+    let length = first
+        + pattern
+            .get(first..)?
+            .iter()
+            .position(|byte| *byte == b']')?;
+    Some((&pattern[..length], &pattern[length + 1..]))
+}
+
+fn matches_class(class: &[u8], byte: u8) -> bool {
+    let (is_negated, mut class) = match class {
+        [b'!', rest @ ..] => (true, rest),
+        _ => (false, class),
+    };
+    let mut is_in_class = false;
+    while let [start, rest @ ..] = class {
+        class = match rest {
+            [b'-', end, rest @ ..] => {
+                is_in_class |= (*start..=*end).contains(&byte);
+                rest
+            }
+            _ => {
+                is_in_class |= *start == byte;
+                rest
+            }
+        };
+    }
+    is_in_class != is_negated
 }
 
 fn parse_package(
@@ -1596,6 +1627,12 @@ mod tests {
         assert!(wildcard_match("crates/*", "crates/member"));
         assert!(!wildcard_match("crates/*", "crates/group/member"));
         assert!(wildcard_match("crates/**", "crates/group/member"));
+        assert!(wildcard_match("crates/[a-m]*", "crates/app"));
+        assert!(!wildcard_match("crates/[a-m]*", "crates/tool"));
+        assert!(wildcard_match("crates/[!a-m]*", "crates/tool"));
+        assert!(!wildcard_match("crates[!a]app", "crates/app"));
+        assert!(wildcard_match("crates/[]x]", "crates/]"));
+        assert!(wildcard_match("crates/[a", "crates/[a"));
     }
 
     #[test]

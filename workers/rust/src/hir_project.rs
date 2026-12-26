@@ -1744,17 +1744,9 @@ fn resolve_package_features(
         if feature.is_empty() {
             continue;
         }
-        let admitted = match feature.split_once('/') {
-            Some((owner, feature)) => packages.iter().enumerate().any(|(index, package)| {
-                selected_workspace_packages.contains(&index)
-                    && package.name == owner
-                    && declared_features(package).contains(feature)
-            }),
-            None => packages.iter().enumerate().any(|(index, package)| {
-                selected_workspace_packages.contains(&index)
-                    && declared_features(package).contains(feature)
-            }),
-        };
+        let admitted = selected_workspace_packages
+            .iter()
+            .any(|index| declares_requested_feature(&packages[*index], feature));
         if !admitted {
             return Err(ProjectModelError::unsupported(
                 None,
@@ -1899,6 +1891,16 @@ fn resolve_package_features(
         }
     }
     Ok((resolved, active_packages))
+}
+
+/// Whether a requested `feature` or `package/feature` is one of the package.
+pub(crate) fn declares_requested_feature(package: &Package, requested: &str) -> bool {
+    match requested.split_once('/') {
+        Some((name, feature)) => {
+            package.name == name && declared_features(package).contains(feature)
+        }
+        None => declared_features(package).contains(requested),
+    }
 }
 
 fn declared_features(package: &Package) -> BTreeSet<String> {

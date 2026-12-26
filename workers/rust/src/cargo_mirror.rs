@@ -458,9 +458,14 @@ fn add_reachable_manifest_paths(
     selected: &mut BTreeSet<usize>,
     cargo_root: bool,
 ) -> MirrorResult<()> {
-    // Cargo reads inherited values such as `version.workspace` from there.
-    let workspace = workspace_document_for_entry(root, document, documents, index)?;
-    selected.insert(document_position(index, workspace)?);
+    let names_workspace = document
+        .value
+        .get("package")
+        .is_some_and(|package| package.get("workspace").is_some());
+    if names_workspace || inherits_from_workspace(&document.value) {
+        let workspace = workspace_document_for_entry(root, document, documents, index)?;
+        selected.insert(document_position(index, workspace)?);
+    }
 
     for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
         add_dependency_paths(root, document, index, &document.value, key, selected)?;
@@ -493,6 +498,17 @@ fn add_reachable_manifest_paths(
         }
     }
     Ok(())
+}
+
+/// Whether a manifest takes a value such as `version.workspace = true` from the
+/// root of its workspace. The mirror removes lints, so they do not count.
+fn inherits_from_workspace(value: &Value) -> bool {
+    value.as_table().is_some_and(|table| {
+        table.get("workspace").and_then(Value::as_bool) == Some(true)
+            || table
+                .iter()
+                .any(|(key, value)| key != "lints" && inherits_from_workspace(value))
+    })
 }
 
 fn add_dependency_paths(

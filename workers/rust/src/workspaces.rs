@@ -44,6 +44,12 @@ pub(crate) struct CargoWorkspaces {
     /// Identifies the repository by its primary workspace alone, so that a
     /// workspace beside it does not change the IDs of the graph.
     pub repository_identity: String,
+    /// The packages of the primary workspace, whose features identify the
+    /// profile for the same reason.
+    pub profile_packages: Vec<usize>,
+    /// For each package, the name in the locators of its modules. Independent
+    /// workspaces can repeat a package name.
+    pub module_package_names: Vec<String>,
 }
 
 struct ResolvedWorkspace {
@@ -81,23 +87,42 @@ pub(crate) fn resolve_cargo_workspaces(
     let mut workspaces = Vec::new();
     let mut locks = Vec::new();
     let mut repository_identity = None;
+    let mut profile_package_dirs = BTreeSet::new();
     let mut used_documents = BTreeMap::new();
     let mut resolved_packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
     for (index, workspace_root) in workspace_roots(&roots_by_manifest, documents)
         .into_iter()
         .enumerate()
     {
-        let from_metadata = (!has_failed_ancestor(workspace_root))
+        let has_failed_ancestor = has_failed_ancestor(workspace_root);
+        let from_metadata = (!has_failed_ancestor)
             .then(|| {
                 resolve_with_cargo(root, workspace_root, documents, &static_packages, toolchain)
                     .ok()
             })
             .flatten();
-        let workspace = from_metadata.unwrap_or_else(|| {
-            resolve_from_manifests(root, workspace_root, documents, &static_packages)
+        let mut workspace = from_metadata.unwrap_or_else(|| {
+            let lock = if has_failed_ancestor {
+                // The manifest beside that lockfile may be the unreadable one.
+                LockIndex::read_nearest(root, &workspace_root.dir)
+            } else {
+                LockIndex::read(root, &workspace_root.dir)
+            };
+            resolve_from_manifests(workspace_root, documents, &static_packages, lock)
         });
-        repository_identity
-            .get_or_insert_with(|| workspace_identity(&workspace.packages, &workspace.documents));
+        if repository_identity.is_none() {
+            repository_identity = Some(workspace_identity(
+                &workspace.packages,
+                &workspace.documents,
+            ));
+            profile_package_dirs.extend(
+                workspace
+                    .packages
+                    .iter()
+                    .map(|package| package.rel_dir.clone()),
+            );
+        }
+        add_patched_packages(&mut workspace, workspace_root, documents, &static_packages);
         for document in workspace.documents {
             used_documents.insert(document.rel_path.clone(), document);
         }
@@ -129,6 +154,7 @@ pub(crate) fn resolve_cargo_workspaces(
 
     let mut packages = Vec::new();
     let mut package_lock_paths = Vec::new();
+    let mut profile_packages = Vec::new();
     for (index, ResolvedPackage { mut package, users }) in
         resolved_packages.into_values().enumerate()
     {
@@ -140,16 +166,21 @@ pub(crate) fn resolve_cargo_workspaces(
         let lock = std::iter::once(&package.workspace_index)
             .chain(&users)
             .map(|user| &locks[*user])
-            .find(|lock| lock.path.is_some());
+            .find(|lock| lock.is_present());
         if let Some(lock) = lock {
             apply_lock_versions(&mut package, lock);
         }
         package_lock_paths.push(lock.and_then(|lock| lock.path.clone()));
+        if profile_package_dirs.contains(&package.rel_dir) {
+            profile_packages.push(index);
+        }
         packages.push(package);
     }
     CargoWorkspaces {
+        module_package_names: module_package_names(&packages, &profile_packages),
         workspaces,
         packages,
+        profile_packages,
         package_lock_paths,
         unlisted_documents: documents
             .iter()
@@ -197,32 +228,84 @@ fn resolve_with_cargo(
 }
 
 fn resolve_from_manifests(
-    root: &Path,
     workspace_root: &ManifestDocument,
     documents: &[ManifestDocument],
     static_packages: &BTreeMap<PathBuf, Package>,
+    lock: LockIndex,
 ) -> ResolvedWorkspace {
-    let selected = select_static_documents(
-        workspace_root,
-        documents,
-        &patched_package_dirs(workspace_root),
-    );
-    let member_paths: BTreeSet<_> =
-        select_static_documents(workspace_root, documents, &BTreeSet::new())
-            .into_iter()
-            .map(|document| document.rel_path)
-            .collect();
+    let selected = select_static_documents(workspace_root, documents);
     ResolvedWorkspace {
         metadata_succeeded: false,
         packages: selected
             .iter()
             .filter_map(|document| static_packages.get(&normalize_path(&document.dir)))
-            .map(|package| Package {
-                workspace_member: member_paths.contains(&package.manifest_path),
-                ..package.clone()
-            })
+            .cloned()
             .collect(),
         documents: selected,
-        lock: LockIndex::read(root, &workspace_root.dir),
+        lock,
     }
+}
+
+/// Adds the local packages that replace a registry dependency, and their path
+/// dependencies. Cargo builds them, but not as members of the workspace.
+fn add_patched_packages(
+    workspace: &mut ResolvedWorkspace,
+    workspace_root: &ManifestDocument,
+    documents: &[ManifestDocument],
+    static_packages: &BTreeMap<PathBuf, Package>,
+) {
+    let mut pending: Vec<_> = patched_package_dirs(workspace_root).into_iter().collect();
+    if pending.is_empty() {
+        return;
+    }
+    let mut known_dirs: BTreeSet<_> = workspace
+        .packages
+        .iter()
+        .map(|package| normalize_path(&package.dir))
+        .collect();
+    while let Some(dir) = pending.pop() {
+        if !known_dirs.insert(dir.clone()) {
+            continue;
+        }
+        let Some(package) = static_packages.get(&dir) else {
+            continue;
+        };
+        pending.extend(
+            package
+                .dependencies
+                .iter()
+                .filter_map(|dependency| dependency.path.as_deref())
+                .map(normalize_path),
+        );
+        workspace.documents.extend(
+            documents
+                .iter()
+                .find(|document| document.rel_path == package.manifest_path)
+                .cloned(),
+        );
+        workspace.packages.push(Package {
+            workspace_member: false,
+            ..package.clone()
+        });
+    }
+}
+
+/// The first package with a name keeps it, those of the primary workspace
+/// before all others. The rest are told apart by their directory.
+fn module_package_names(packages: &[Package], primary: &[usize]) -> Vec<String> {
+    let mut owners = BTreeMap::new();
+    for index in primary.iter().copied().chain(0..packages.len()) {
+        owners.entry(packages[index].name.as_str()).or_insert(index);
+    }
+    packages
+        .iter()
+        .enumerate()
+        .map(|(index, package)| {
+            if owners[package.name.as_str()] == index {
+                package.name.clone()
+            } else {
+                format!("{}#{}", package.name, package.rel_dir)
+            }
+        })
+        .collect()
 }

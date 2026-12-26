@@ -2,8 +2,8 @@ use crate::{
     cargo_mirror::CargoInputMirror,
     manifest::{
         Dependency, DependencyKind, ManifestDocument, Package, Target, dependency_condition,
-        normalize_feature_map, normalize_path, package_feature_resolver, patched_package_dirs,
-        slash_path, workspace_cfg_profile_overrides, workspace_document_resolver,
+        normalize_feature_map, normalize_path, package_feature_resolver, slash_path,
+        workspace_cfg_profile_overrides, workspace_document_resolver,
     },
     toolchain::RustToolchainCommands,
 };
@@ -196,6 +196,21 @@ impl LockIndex {
         }
     }
 
+    /// Reads the closest lockfile at or above a directory of the scan root.
+    pub fn read_nearest(root: &Path, directory: &Path) -> Self {
+        directory
+            .ancestors()
+            .take_while(|directory| directory.starts_with(root))
+            .map(|directory| Self::read(root, directory))
+            .find(Self::is_present)
+            .unwrap_or_default()
+    }
+
+    /// Whether there is a lockfile, readable or not.
+    pub fn is_present(&self) -> bool {
+        self.path.is_some() || self.failure.is_some()
+    }
+
     pub fn resolve(&self, owner: &str, owner_version: &str, dependency: &str) -> Option<&str> {
         self.owner_dependencies
             .get(&(
@@ -366,9 +381,6 @@ impl CargoMetadata {
         let cfg_profile_overrides = workspace_document
             .map(workspace_cfg_profile_overrides)
             .unwrap_or_default();
-        let patched_dirs = workspace_document
-            .map(patched_package_dirs)
-            .unwrap_or_default();
         let mut active_documents: Vec<_> = workspace_document.into_iter().cloned().collect();
         let mut packages = Vec::new();
         for package in self
@@ -519,7 +531,6 @@ impl CargoMetadata {
                 .flat_map(|package| package.dependencies.iter())
                 .filter_map(|dependency| dependency.path.as_ref())
                 .map(|path| normalize_path(path))
-                .chain(patched_dirs.iter().cloned())
                 .filter(|path| !included_dirs.contains(path))
                 .collect();
             if required_paths.is_empty() {

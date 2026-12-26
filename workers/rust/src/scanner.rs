@@ -6,6 +6,7 @@ use crate::{
     hir_project::{
         HirProjectMode, HirProjectProfile, HirSyntaxFacts, InventorySource, ProjectModelError,
         ProjectModelErrorKind, SafeProjectModel, build_safe_project_model_with_sysroot_owned,
+        declares_requested_feature,
     },
     hir_semantic::{
         SemanticCrateContext, SemanticDelta, extract_semantic_delta, hir_evidence_property_defaults,
@@ -314,6 +315,7 @@ struct State {
     aggregated_diagnostics: BTreeMap<String, AggregatedDiagnostic>,
     files: BTreeMap<String, FileCoverage>,
     package_nodes: BTreeMap<usize, String>,
+    module_package_names: Vec<String>,
     file_nodes: BTreeMap<String, String>,
     module_nodes: BTreeMap<ModuleKey, BTreeSet<String>>,
     /// File nodes holding the items of each statically known module: the
@@ -448,7 +450,7 @@ fn scan_with_shared_site_evidence(
         });
     let packages = &cargo.packages;
     let profile = rust_profile(
-        packages,
+        &cargo,
         &toolchain_probe,
         hir_toolchain_status,
         declared_toolchain.channel(),
@@ -461,6 +463,9 @@ fn scan_with_shared_site_evidence(
         profile,
         inventory,
     );
+    state
+        .module_package_names
+        .clone_from(&cargo.module_package_names);
     let mut performance = vec![ScanPhaseMetric {
         phase: "rust_discovery_metadata".into(),
         duration_ms: elapsed_ms(discovery_started),
@@ -468,41 +473,7 @@ fn scan_with_shared_site_evidence(
         bytes: 0,
     }];
 
-    match &declared_toolchain {
-        RustToolchainDeclaration::Valid { path, channel } if channel != RUST_TOOLCHAIN_BASELINE => {
-            let consequence = if hir_toolchain_status == ToolchainProbeStatus::Compatible {
-                state
-                    .reasons
-                    .insert("rust-toolchain-differs-from-baseline".into());
-                "HIR, when it runs, uses the baseline, so language and standard-library differences are not reflected and the result is not semantic-complete"
-            } else {
-                "static analysis continues on a best-effort basis"
-            };
-            state.add_diagnostic(
-                DiagnosticSeverity::Info,
-                "RUST_TOOLCHAIN_BEST_EFFORT",
-                &format!(
-                    "repository declares Rust {channel} rather than the verified {RUST_TOOLCHAIN_BASELINE} baseline; {consequence}"
-                ),
-                Some(path),
-                None,
-                &format!("toolchain:{channel}"),
-            );
-        }
-        RustToolchainDeclaration::Invalid { path, reason } => {
-            state.add_diagnostic(
-                DiagnosticSeverity::Warning,
-                "RUST_TOOLCHAIN_INVALID",
-                &format!(
-                    "repository toolchain declaration is not safely usable: {reason}; static analysis continues without HIR"
-                ),
-                Some(path),
-                None,
-                "toolchain:invalid",
-            );
-        }
-        RustToolchainDeclaration::Absent | RustToolchainDeclaration::Valid { .. } => {}
-    }
+    state.record_toolchain_declaration(&declared_toolchain, hir_toolchain_status);
     match hir_toolchain_status {
         ToolchainProbeStatus::Compatible => state.add_diagnostic(
             DiagnosticSeverity::Info,
@@ -808,6 +779,7 @@ impl State {
             aggregated_diagnostics: BTreeMap::new(),
             files: BTreeMap::new(),
             package_nodes: BTreeMap::new(),
+            module_package_names: Vec::new(),
             file_nodes: BTreeMap::new(),
             module_nodes: BTreeMap::new(),
             module_body_files: BTreeMap::new(),
@@ -1208,6 +1180,80 @@ impl State {
         );
     }
 
+    fn record_toolchain_declaration(
+        &mut self,
+        declaration: &RustToolchainDeclaration,
+        hir_toolchain_status: ToolchainProbeStatus,
+    ) {
+        match declaration {
+            RustToolchainDeclaration::Valid { path, channel }
+                if channel != RUST_TOOLCHAIN_BASELINE =>
+            {
+                let consequence = if hir_toolchain_status == ToolchainProbeStatus::Compatible {
+                    self.reasons
+                        .insert("rust-toolchain-differs-from-baseline".into());
+                    "HIR, when it runs, uses the baseline, so language and standard-library differences are not reflected and the result is not semantic-complete"
+                } else {
+                    "static analysis continues on a best-effort basis"
+                };
+                self.add_diagnostic(
+                DiagnosticSeverity::Info,
+                "RUST_TOOLCHAIN_BEST_EFFORT",
+                &format!(
+                    "repository declares Rust {channel} rather than the verified {RUST_TOOLCHAIN_BASELINE} baseline; {consequence}"
+                ),
+                Some(path),
+                None,
+                &format!("toolchain:{channel}"),
+            );
+            }
+            RustToolchainDeclaration::Invalid { path, reason } => {
+                self.add_diagnostic(
+                DiagnosticSeverity::Warning,
+                "RUST_TOOLCHAIN_INVALID",
+                &format!(
+                    "repository toolchain declaration is not safely usable: {reason}; static analysis continues without HIR"
+                ),
+                Some(path),
+                None,
+                "toolchain:invalid",
+            );
+            }
+            RustToolchainDeclaration::Absent | RustToolchainDeclaration::Valid { .. } => {}
+        }
+    }
+
+    /// Returns the workspaces whose own toolchain declaration HIR cannot
+    /// represent. The declaration of the scan root applies to the whole scan
+    /// and is not looked at here.
+    fn workspaces_with_unsupported_toolchain(
+        &mut self,
+        cargo: &CargoWorkspaces,
+        hir_toolchain_status: ToolchainProbeStatus,
+    ) -> BTreeSet<usize> {
+        let mut unsupported = BTreeSet::new();
+        for (index, workspace) in cargo.workspaces.iter().enumerate() {
+            let declaration = nested_rust_toolchain(&self.root, &workspace.manifest_path);
+            self.record_toolchain_declaration(&declaration, hir_toolchain_status);
+            let Some(reason) = declaration.rejection_reason() else {
+                continue;
+            };
+            unsupported.insert(index);
+            self.reasons.insert("rust-hir-unsupported".into());
+            self.add_diagnostic(
+                DiagnosticSeverity::Warning,
+                "RUST_HIR_TOOLCHAIN_UNSUPPORTED",
+                &format!(
+                    "{reason}; HIR is disabled for the Cargo workspaces below it and syntax analysis continues"
+                ),
+                declaration.path(),
+                None,
+                "rust-hir-toolchain:workspace",
+            );
+        }
+        unsupported
+    }
+
     /// Applies the HIR enable gates (toolchain, edition, crate graph) and
     /// returns the workspaces that pass, by index. When none does, HIR is
     /// blocked and the stopping gate's state is recorded.
@@ -1220,6 +1266,8 @@ impl State {
             self.set_hir_gate("not-invoked", "toolchain-unsupported");
             return BTreeSet::new();
         }
+        let unsupported_toolchains =
+            self.workspaces_with_unsupported_toolchain(cargo, hir_toolchain_status);
         let unsupported_editions: BTreeMap<_, _> = cargo
             .packages
             .iter()
@@ -1230,8 +1278,9 @@ impl State {
             .workspaces
             .iter()
             .enumerate()
-            .filter(|(_, workspace)| {
+            .filter(|(index, workspace)| {
                 workspace.metadata_succeeded
+                    && !unsupported_toolchains.contains(index)
                     && !workspace
                         .packages
                         .iter()
@@ -1240,7 +1289,9 @@ impl State {
             .map(|(index, _)| index)
             .collect();
         if passing.is_empty() {
-            if unsupported_editions.is_empty() {
+            if !unsupported_toolchains.is_empty() {
+                self.set_hir_gate("not-invoked", "toolchain-unsupported");
+            } else if unsupported_editions.is_empty() {
                 self.set_hir_gate("unavailable", "crate-graph-unavailable");
             } else {
                 self.set_hir_gate("unsupported", "input-unsupported");
@@ -1354,8 +1405,7 @@ impl State {
         self.build_model_of_workspaces(cargo, &BTreeSet::from([first]), sources, sysroot)
     }
 
-    /// Checks whether a workspace has a model on its own. Features can be
-    /// requested for another workspace, so they are not checked here.
+    /// Checks whether a workspace has a model on its own.
     fn probe_workspace(
         &self,
         cargo: &CargoWorkspaces,
@@ -1378,7 +1428,7 @@ impl State {
             &packages,
             inventory,
             None,
-            &self.hir_project_profile(Vec::new()),
+            &self.hir_project_profile(cargo, &packages),
             Path::new(""),
         )
         .map(drop)
@@ -1417,6 +1467,27 @@ impl State {
         } else {
             sysroot.clone()
         };
+        build_safe_project_model_with_sysroot_owned(
+            &packages,
+            inventory,
+            sysroot,
+            &self.hir_project_profile(cargo, &packages),
+            Path::new(""),
+        )
+    }
+
+    fn hir_project_profile(
+        &self,
+        cargo: &CargoWorkspaces,
+        model_packages: &[Package],
+    ) -> HirProjectProfile {
+        let is_declared = |packages: &[Package], feature: &str| {
+            packages
+                .iter()
+                .any(|package| declares_requested_feature(package, feature))
+        };
+        // A feature of a workspace that is not in the model is no error of the
+        // others.
         let requested_features = self
             .profile
             .properties
@@ -1425,18 +1496,11 @@ impl State {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .filter(|feature| {
+                is_declared(model_packages, feature) || !is_declared(&cargo.packages, feature)
+            })
             .map(str::to_owned)
             .collect();
-        build_safe_project_model_with_sysroot_owned(
-            &packages,
-            inventory,
-            sysroot,
-            &self.hir_project_profile(requested_features),
-            Path::new(""),
-        )
-    }
-
-    fn hir_project_profile(&self, requested_features: Vec<String>) -> HirProjectProfile {
         let mode = match self.profile.command.as_deref() {
             Some("test") => HirProjectMode::Test,
             Some("build") => HirProjectMode::Build,
@@ -1999,7 +2063,10 @@ impl State {
                     self.insert_node(GraphNode {
                         id: module_id.clone(),
                         kind: "module".into(),
-                        locator: format!("rust-module:{}:{scope}::", package.name),
+                        locator: format!(
+                            "rust-module:{}:{scope}::",
+                            self.module_package_names[package_index]
+                        ),
                         display_name: Some(target.name.clone()),
                         properties: properties(json!({
                             "language": "rust",
@@ -2428,7 +2495,7 @@ impl State {
                         kind: "module".into(),
                         locator: format!(
                             "rust-module:{}:{}::{canonical_name}",
-                            package.name, context.scope
+                            self.module_package_names[package_index], context.scope
                         ),
                         display_name: Some(canonical_name.clone()),
                         properties: properties(json!({
@@ -4922,7 +4989,7 @@ fn rust_release_gate_from_env_value(value: Option<&OsStr>) -> &'static str {
 }
 
 fn rust_profile(
-    packages: &[Package],
+    cargo: &CargoWorkspaces,
     toolchain_probe: &RustToolchainSelection,
     hir_toolchain_status: ToolchainProbeStatus,
     declared_toolchain: Option<&str>,
@@ -4955,7 +5022,15 @@ fn rust_profile(
         _ => "check",
     }
     .into();
-    let features: Vec<_> = expanded_features(packages, &selection.rust_features)
+    let features: Vec<_> = expanded_features(&cargo.packages, &selection.rust_features)
+        .into_iter()
+        .collect();
+    let profile_packages = cargo
+        .profile_packages
+        .iter()
+        .map(|index| cargo.packages[*index].clone())
+        .collect::<Vec<_>>();
+    let identity_features: Vec<_> = expanded_features(&profile_packages, &selection.rust_features)
         .into_iter()
         .collect();
     let host_target = compiled_host_target();
@@ -4968,7 +5043,7 @@ fn rust_profile(
         &host_target,
         &selected_target,
         &selection.rust_features,
-        &features,
+        &identity_features,
         &selection.rust_targets,
         &selection.rust_mode,
     );
@@ -5649,7 +5724,7 @@ fn properties(value: Value) -> Properties {
     serde_json::from_value(value).expect("properties are always a JSON object")
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum RustToolchainDeclaration {
     Absent,
     Valid { path: String, channel: String },
@@ -5754,6 +5829,26 @@ fn is_beta_tag(tag: &str) -> bool {
 
 fn has_digits(text: &str, count: std::ops::RangeInclusive<usize>) -> bool {
     count.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The toolchain declaration closest to a manifest, below the scan root.
+fn nested_rust_toolchain(root: &Path, manifest_path: &str) -> RustToolchainDeclaration {
+    let manifest_path = root.join(manifest_path);
+    let nearest = manifest_path
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| *directory != root && directory.starts_with(root))
+        .map(|directory| (directory, declared_rust_toolchain(directory)))
+        .find(|(_, declaration)| *declaration != RustToolchainDeclaration::Absent);
+    let Some((directory, mut declaration)) = nearest else {
+        return RustToolchainDeclaration::Absent;
+    };
+    if let RustToolchainDeclaration::Valid { path, .. }
+    | RustToolchainDeclaration::Invalid { path, .. } = &mut declaration
+    {
+        *path = relative_path(root, &directory.join(&*path));
+    }
+    declaration
 }
 
 fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
