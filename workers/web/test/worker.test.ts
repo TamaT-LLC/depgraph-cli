@@ -1104,6 +1104,59 @@ test("Next JSX import correlation preserves CRLF offsets", async (context) => {
   assert.equal(rawSiteIdentity[3], pageSource.indexOf("SecondWidget"));
 });
 
+test("a Next render stays a candidate when only some projects have the alias of its import", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-next-projects-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const app = path.join(root, "app");
+  await mkdir(app);
+  const server = { include: ["app"], compilerOptions: { jsx: "preserve" } };
+  const contents = {
+    "package.json": { name: "next-projects", version: "1.0.0", type: "module", dependencies: { next: "16.2.10" } },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { ...server, compilerOptions: { ...server.compilerOptions, paths: { "@/*": ["./app/*"] } } },
+    "tsconfig.server.json": server,
+  };
+  await Promise.all([
+    ...Object.entries(contents).map(([name, content]) => writeFile(path.join(root, name), JSON.stringify(content))),
+    writeFile(path.join(app, "page.tsx"), 'import { Widget } from "@/Widget";\nimport { Known } from "./Known";\nexport default function Page(): unknown { return <><Widget /><Known /></>; }\n'),
+    writeFile(path.join(app, "Widget.tsx"), '"use client";\nexport function Widget(): unknown { return null; }\n'),
+    writeFile(path.join(app, "Known.tsx"), "export function Known(): unknown { return null; }\n"),
+  ]);
+  const { events } = await run("next-projects", root);
+  const renders = events
+    .filter(({ site }) => site?.kind === "renders" && ["@/Widget", "./Known"].includes(site.specifier))
+    .map(({ site }) => [site.specifier, site.resolution_status, site.reason])
+    .sort();
+  const boundaries = events.filter(({ site }) => site?.kind === "client_boundary").map(({ site }) => site.specifier);
+  assert.deepEqual(boundaries, ["@/Widget"]);
+  assert.deepEqual(renders, [["./Known", "resolved", null], ["@/Widget", "candidates", "path_alias_differs_between_projects"]]);
+});
+
+test("an Astro component chosen in frontmatter keeps the targets of uncertain imports", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-astro-projects-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const pages = path.join(root, "src", "pages");
+  await mkdir(pages, { recursive: true });
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "astro-projects", version: "1.0.0", type: "module", dependencies: { astro: "5.0.0" } })),
+    // The package that it extends may replace the aliases of the first config.
+    writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ extends: ["./tsconfig.paths.json", "astro/tsconfigs/strict"] })),
+    writeFile(path.join(root, "tsconfig.paths.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } })),
+    writeFile(path.join(root, "src", "A.astro"), "<p>a</p>\n"),
+    writeFile(path.join(root, "src", "B.astro"), "<p>b</p>\n"),
+    writeFile(path.join(pages, "index.astro"), '---\nimport A from "@/A.astro";\nimport B from "@/B.astro";\nconst Chosen = Astro.url.search ? A : B;\n---\n<Chosen />\n<A server:defer />\n<Chosen server:defer />\n'),
+  ]);
+  const { events } = await run("astro-projects", root);
+  const renders = events
+    .filter(({ site }) => site?.kind === "renders" && site.specifier === "Chosen")
+    .map(({ site }) => [site.resolution_status, site.reason, site.target_ids.length]);
+  assert.deepEqual(renders, Array(2).fill(["candidates", "path_alias_config_unresolved", 2]));
+  const boundaries = events.filter(({ site }) => site?.kind === "server_boundary").map(({ site }) => [site.specifier, site.target_ids.length]);
+  assert.deepEqual(boundaries, [["A", 1]]);
+  const omitted = events.filter(({ diagnostic }) => diagnostic?.code === "web.astro_hydration_candidates_unresolved").map(({ diagnostic }) => diagnostic.message);
+  assert.deepEqual(omitted.map((message) => message.includes("server:defer for component Chosen")), [true]);
+});
+
 test("stable IDs and events are independent of checkout directory", async (context) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-checkouts-"));
   context.after(async () => rm(temp, { recursive: true, force: true }));
