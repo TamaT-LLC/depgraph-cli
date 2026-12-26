@@ -1,6 +1,5 @@
 import { appendGroupedItem } from "./semantic-validation-utils";
 import { sourceSpan } from "./source-positions";
-import { transparentCallExpression } from "./typescript-dependency-contract";
 import {
   SyntaxKind,
   isArrowFunction,
@@ -32,13 +31,13 @@ import {
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
   frameworkNodeSpan,
-  hasModifier,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
 import { compareRouteSource, type RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
+import { hasModifier, transparentCallExpression } from "./typescript-dependency-contract";
 import {
   canonicalizeCondition,
   compareUtf8,
