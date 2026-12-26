@@ -688,6 +688,10 @@ test("worker emits deterministic protocol graph without executing project code",
 
   const startNodes = allFrameworkNodes.filter((node) => node.properties.canonical_identity?.framework === "tanstack-start");
   const startSites = allFrameworkSites.filter((site) => site.evidence[0]?.properties?.framework === "tanstack-start");
+  // The root of the Start app in the polyglot fixture is `index.tsx`.
+  const startParents = startSites.filter((site) => site.kind === "parent_route");
+  assert.equal(startParents.length, 4);
+  assert.ok(startParents.every((site) => site.resolution_status === "resolved"));
   const startEdges = allFrameworkEdges.filter((edge) => edge.evidence[0]?.properties?.framework === "tanstack-start");
   assert.deepEqual(
     [...new Set(startNodes.map((node) => node.kind))].sort(),

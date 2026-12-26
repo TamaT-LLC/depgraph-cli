@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readExportedTanStackRoute } from "../src/tanstack-route-source";
+
+const read = (source: string): readonly [string, string | null] | null | undefined => {
+  const route = readExportedTanStackRoute(source, true);
+  return route ? [route.factory, route.literal?.value ?? null] : route;
+};
+
+test("the exported route is read from its own declaration", () => {
+  const cases: ReadonlyArray<readonly [string, string, ReturnType<typeof read>]> = [
+    ["literal", 'export const Route = createFileRoute("/posts")({});', ["createFileRoute", "/posts"]],
+    ["template literal", "export const Route = createFileRoute(`/posts`)({});", ["createFileRoute", "/posts"]],
+    ["constant", "export const Route = createFileRoute(POSTS)({});", ["createFileRoute", null]],
+    ["class", 'export const Route = new FileRoute("/posts").createRoute({});', ["FileRoute", "/posts"]],
+    ["renamed export", "const posts$ = createFileRoute('/posts')({}); export { helper, posts$ as Route };", ["createFileRoute", "/posts"]],
+    ["export before the declaration", "export { Route }; const Route = createRootRoute();", ["createRootRoute", null]],
+    ["type annotation", "export const Route: Root<{ user: string; org: string }> = createRootRouteWithContext<{ a: string }>()({});", ["createRootRouteWithContext", null]],
+    ["server route", 'export const ServerRoute = createServerFileRoute("/api").methods({});', ["createServerFileRoute", "/api"]],
+    ["both halves", 'export const ServerRoute = createServerFileRoute("/a"); export const Route = createFileRoute("/b")({});', ["createFileRoute", "/b"]],
+    ["comments and strings", [
+      '// export const Route = createRoute({ path: "old" });',
+      "const text = 'export const Route = createRootRoute()';",
+      'export const Route = /* createRoute( */ createFileRoute("/new")({});',
+    ].join("\n"), ["createFileRoute", "/new"]],
+    ["inner variable", [
+      "function Preview() { const Route = createRoute({}); return <Page>{Route}</Page>; }",
+      'export const Route = createFileRoute("/new")({ component: Preview });',
+    ].join("\n"), ["createFileRoute", "/new"]],
+    ["later variable", 'export const size = 20, Route = createRootRoute();', ["createRootRoute", null]],
+    ["regular expression with a bracket", [
+      "function f(x) { if (x) /\\(/.test(x) }",
+      'export const Route = createFileRoute("/a")({});',
+    ].join("\n"), ["createFileRoute", "/a"]],
+  ];
+  for (const [name, source, expected] of cases) assert.deepEqual(read(source), expected, name);
+});
+
+test("a file without an exported route has none", () => {
+  const cases: Readonly<Record<string, string>> = {
+    empty: "",
+    "local variable": 'const Route = createFileRoute("/posts")({});',
+    "nested declaration": 'function build() { const Route = createFileRoute("/posts")({}); }',
+    "other export": "export const pageSize = 20; export default pageSize;",
+    "type argument": "export const cache: Map<string, Route> = new Map();",
+    type: "export type Route = string; export interface ServerRoute {}",
+    "type-only member": "type Route = string; export { type Route };",
+    "type-only list": "type Route = string; export type { Route };",
+    "re-export": 'export { Route } from "./posts"; export * from "./users";',
+    "property and parameter": "export const parts = { a, Route: Foo }, f = (a, Route = Foo) => a;",
+    comment: "// export const Route = createRootRoute();",
+    "unfinished export": "export const",
+  };
+  for (const [name, source] of Object.entries(cases)) assert.equal(read(source), null, name);
+});
+
+test("an exported route that its declaration does not create is unknown", () => {
+  const route = 'createFileRoute("/a")({})';
+  const cases: Readonly<Record<string, string>> = {
+    "other function": "export const Route = declare();",
+    "route of another variable": `const base = ${route}; export const Route = base;`,
+    "parent of another route": "const root = createRootRoute(); export const Route = declare({ parent: root });",
+    "next statement": "export const Route = base\nregister(createRootRoute())",
+    "wrapped route": `export const Route = withAuth(${route});`,
+    import: 'import { Route } from "./a"; export { Route };',
+    "variable of a function": `function build() { const Route = createRoute({}); } const Route = ${route}; export { Route };`,
+  };
+  for (const [name, source] of Object.entries(cases)) assert.equal(read(source), undefined, name);
+});
