@@ -11069,3 +11069,83 @@ fn a_semantic_run_with_a_file_system_error_is_not_stored() {
         second.report["analysis"]
     );
 }
+
+/// `(kind, reason)` of every dependency finding in the current snapshot.
+fn dependency_findings(store: &Path) -> std::collections::BTreeSet<(String, String)> {
+    let output = Command::cargo_bin("depgraph")
+        .unwrap()
+        .arg("--store")
+        .arg(store)
+        .args(["cleanup", "--json"])
+        .args(["--kind", "unused-dependency"])
+        .args(["--kind", "test-only-dependency"])
+        .args(["--kind", "manifest-mismatch"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let listed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    listed["items"]
+        .as_array()
+        .expect("health items")
+        .iter()
+        .map(|item| {
+            let text = |key: &str| item[key].as_str().unwrap().to_owned();
+            (text("kind"), text("reason"))
+        })
+        .collect()
+}
+
+/// The Web worker records no site for `devDependencies`, so their absence from
+/// the graph is not a finding.
+#[test]
+fn web_dev_dependencies_are_not_dependency_findings() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("package.json");
+    fs::write(
+        &manifest,
+        r#"{"name":"app","version":"1.0.0","dependencies":{"idle":"1.0.0"},"devDependencies":{"used-tool":"1.0.0","idle-tool":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(root.path().join("index.test.ts"), "import \"used-tool\";\n").unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    workers_scan(&worker, root.path(), &store, &[], 0);
+    let finding = |kind: &str, reason: &str| (kind.to_owned(), reason.to_owned());
+    let unused_idle = finding(
+        "unused-dependency",
+        "declared dependency has no graph usage edges: idle",
+    );
+    assert_eq!(
+        dependency_findings(&store),
+        [unused_idle.clone()].into_iter().collect()
+    );
+
+    // The snapshot still holds `idle` as a production dependency, and never held
+    // `added`.
+    fs::write(
+        &manifest,
+        r#"{"name":"app","version":"1.0.0","dependencies":{"added":"1.0.0"},"devDependencies":{"idle":"1.0.0"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        dependency_findings(&store),
+        [
+            unused_idle,
+            finding(
+                "manifest-mismatch",
+                "graph dependency site is absent from the request-fixed manifest: idle",
+            ),
+            finding(
+                "manifest-mismatch",
+                "manifest package.json declares added but the snapshot has no matching site",
+            ),
+        ]
+        .into_iter()
+        .collect()
+    );
+}

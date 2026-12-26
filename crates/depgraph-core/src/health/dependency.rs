@@ -21,6 +21,7 @@ pub(super) const MANIFEST_SITE_KINDS: &[&str] = &[
 pub struct ManifestIdentity {
     pub path: String,
     pub digest: String,
+    /// Names in the sections that the language worker records sites for.
     pub declared: BTreeSet<String>,
     pub drifted: bool,
 }

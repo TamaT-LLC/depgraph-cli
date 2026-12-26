@@ -401,6 +401,13 @@ the same way as a mismatched or unavailable manifest. Drift adds
 bounded, no-follow file primitive so symlink components and read-time swaps
 fail closed. The digest enters the collection digest and pagination cursor.
 
+`manifest-mismatch` compares both directions: a site whose name the manifest no
+longer declares, and a declaration without a site. Only the sections that workers
+record sites for are compared, so `devDependencies` of `package.json` and the
+inheritable `[workspace.dependencies]` of `Cargo.toml` are not. A dependency that
+moved to one of them after the scan is reported until the next scan, like one that
+was removed.
+
 ### Audit snapshot pair
 
 `health_audit` treats `--changed` as the comparison base, resolves it together
