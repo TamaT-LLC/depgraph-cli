@@ -29,6 +29,7 @@ import {
   type Node,
   type ObjectLiteralExpression,
   type SourceFile,
+  SyntaxKind,
 } from "typescript/unstable/ast";
 import {
   WEB_FRAMEWORK_SEMANTIC_CAPABILITY,
@@ -68,6 +69,8 @@ import {
 import type { PackageRecord } from "./workspace";
 
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
+/** Methods that return the route they are called on. */
+const ROUTE_CHAIN_METHODS = new Set(["addChildren", "lazy"]);
 const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
   ["createRootRoute", "root"],
   ["createRootRouteWithContext", "root"],
@@ -75,6 +78,14 @@ const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
   ["createFileRoute", "file"],
   ["createLazyFileRoute", "lazy-file"],
 ]);
+
+/** Node kinds of the routes in the file-based tree. A file can also export a route that `createRoute` made. */
+const FILE_ROUTE_KIND: Readonly<Record<RouteDeclaration["kind"], string>> = {
+  root: "tanstack-file-root-route",
+  file: "tanstack-file-route",
+  "lazy-file": "tanstack-lazy-file-route",
+  code: "tanstack-file-route",
+};
 
 type Span = {
   start_line: number;
@@ -90,20 +101,38 @@ interface RouteDeclaration {
   node: Node;
   call: CallExpression;
   kind: "root" | "code" | "file" | "lazy-file";
-  literalPath: string | null;
+  /** Where the route sits below its parent, or null when the source does not say so in literals. */
+  segment: RouteSegment | null;
+  /** The argument of `.lazy()`. */
+  lazyOptions: Expression | null;
   parentName: string | null;
   parentNode: Node | null;
   options: ObjectLiteralExpression | null;
 }
 
-interface Registration {
-  parentName: string;
+interface RouteSegment {
+  id: string;
+  /** Null for a pathless layout, which adds nothing to the URL. */
+  path: string | null;
+}
+
+/** The ID and the URL of a code route in its tree, both without the base path. */
+interface RoutePosition {
+  id: string;
+  url: string;
+}
+
+interface ChildRegistration {
   childName: string | null;
   childCandidates: string[];
-  relativePath: string;
   node: Node;
   status: "resolved" | "candidates" | "unresolved";
   reason: string | null;
+}
+
+interface Registration extends ChildRegistration {
+  parentName: string;
+  relativePath: string;
 }
 
 interface SemanticRoute {
@@ -130,6 +159,8 @@ export interface TanStackRouterSemanticInput {
   definitions: TypeScriptRawDefinitionDelta;
   definitionNode(key: string): GraphNode | null;
   fileNode(relativePath: string): GraphNode | null;
+  /** The repository file to which an import of a source leads, or null when there is not exactly one. */
+  importedFile(relativePath: string, specifier: string): string | null;
   ownerForPath(relativePath: string): PackageRecord;
   unknownTarget(): GraphNode;
 }
@@ -233,6 +264,21 @@ function joinUrl(parent: string, child: string): string {
   return normalizeUrl(`${parent}/${child}`);
 }
 
+const ROOT_POSITION: RoutePosition = { id: "/", url: "/" };
+
+function joinRoutePath(parent: string, child: string): string {
+  return `/${parent}/${child}`.replace(/\/{2,}/gu, "/");
+}
+
+/** Joins as `init` of a TanStack Router route does: an index route keeps its trailing slash. */
+function childPosition(parent: RoutePosition | null, segment: RouteSegment | null): RoutePosition | null {
+  if (parent === null || segment === null) return null;
+  return {
+    id: joinRoutePath(parent.id, segment.id),
+    url: segment.path === null ? parent.url : joinRoutePath(parent.url, segment.path),
+  };
+}
+
 function basePath(sources: ReadonlyMap<string, string>, packagePrefix: string): string {
   for (const [relativePath, source] of sources) {
     if (packagePrefix !== "." && relativePath !== packagePrefix && !relativePath.startsWith(`${packagePrefix}/`)) continue;
@@ -294,8 +340,87 @@ function entrySpan(entry: RouteEntry): Span {
   return { start_line, start_column, end_line, end_column };
 }
 
-function declaredPath(options: ObjectLiteralExpression | null): string | null {
-  return literal(propertyExpression(options, "path")) ?? literal(propertyExpression(options, "id"));
+function routeSegment(id: string | null, path: string | null): RouteSegment | null {
+  return id ? { id, path } : null;
+}
+
+/** The segment of a code route, in which a custom ID replaces the path in the route ID. */
+function declaredSegment(options: ObjectLiteralExpression | null): RouteSegment | null {
+  const path = literal(propertyExpression(options, "path"));
+  if (path === null && property(options, "path") !== null) return null;
+  return routeSegment(literal(propertyExpression(options, "id")) || path, path);
+}
+
+function routeChain(expression: Expression): { receiver: Expression; methods: CallExpression[] } {
+  const methods: CallExpression[] = [];
+  let receiver = unwrap(expression);
+  while (isCallExpression(receiver) && isPropertyAccessExpression(receiver.expression)
+    && ROUTE_CHAIN_METHODS.has(receiver.expression.name.text)) {
+    methods.push(receiver);
+    receiver = unwrap(receiver.expression.expression);
+  }
+  return { receiver, methods };
+}
+
+/** The variable of the route that an expression such as `postsRoute.addChildren([...])` returns. */
+function routeReference(expression: Expression): string | null {
+  const { receiver } = routeChain(expression);
+  return isIdentifier(receiver) ? receiver.text : null;
+}
+
+function calledMethod(call: CallExpression): string | null {
+  return isPropertyAccessExpression(call.expression) ? call.expression.name.text : null;
+}
+
+/** The specifier of the first `import()` with a literal argument in an expression. */
+function dynamicImport(expression: Expression): string | null {
+  let specifier: string | null = null;
+  visit(expression, (node) => {
+    if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) specifier ??= literal(node.arguments[0]);
+  });
+  return specifier;
+}
+
+function unresolvedChild(node: Node): ChildRegistration {
+  return { childName: null, childCandidates: [], node, status: "unresolved", reason: "tanstack_runtime_child_registration" };
+}
+
+function childRegistration(child: Expression): ChildRegistration {
+  const childName = routeReference(child);
+  if (childName !== null) return { childName, childCandidates: [], node: child, status: "resolved", reason: null };
+  if (!isConditionalExpression(child)) return unresolvedChild(child);
+  const candidates = [child.whenTrue, child.whenFalse].map(routeReference).filter((name) => name !== null);
+  if (candidates.length === 0) return unresolvedChild(child);
+  return {
+    childName: null,
+    childCandidates: [...new Set(candidates)].sort(compareUtf8),
+    node: child,
+    status: "candidates",
+    reason: "tanstack_conditional_child_registration",
+  };
+}
+
+function namedChildRegistration(item: Node): ChildRegistration {
+  if (isPropertyAssignment(item)) return childRegistration(item.initializer);
+  if (isShorthandPropertyAssignment(item) && isIdentifier(item.name)) return childRegistration(item.name);
+  return unresolvedChild(item);
+}
+
+/** The children in a call of `addChildren`, which takes them as an array or as an object. */
+function childRegistrations(call: CallExpression): ChildRegistration[] {
+  const children = call.arguments[0];
+  if (children && isArrayLiteralExpression(children)) return children.elements.map(childRegistration);
+  if (children && isObjectLiteralExpression(children)) return children.properties.map(namedChildRegistration);
+  return [unresolvedChild(children ?? call)];
+}
+
+/** The route that an initializer creates, with or without `.lazy()` behind it. */
+function declaredRoute(initializer: Expression, bindings: ReadonlyMap<string, string>) {
+  const { receiver, methods } = routeChain(initializer);
+  if (!isCallExpression(receiver)) return null;
+  const factory = routeFactory(receiver, bindings);
+  const lazyCall = methods.find((method) => calledMethod(method) === "lazy");
+  return factory && { ...factory, call: receiver, lazyOptions: lazyCall?.arguments[0] ?? null };
 }
 
 function declaredParent(options: ObjectLiteralExpression | null): Pick<RouteDeclaration, "parentName" | "parentNode"> {
@@ -309,13 +434,13 @@ function routeDeclarations(
   sourceFile: SourceFile,
   bindings: ReadonlyMap<string, string>,
 ): RouteDeclaration[] {
-  const declarationOf = (name: string, node: Node, call: CallExpression): RouteDeclaration[] => {
-    const identified = routeFactory(call, bindings);
+  const declarationOf = (name: string, node: Node, initializer: Expression): RouteDeclaration[] => {
+    const identified = declaredRoute(initializer, bindings);
     if (!identified) return [];
-    const { kind, options, routePath } = identified;
+    const { kind, options, routePath, call, lazyOptions } = identified;
     return [{
-      name, relativePath, sourceFile, node, call, kind, options,
-      literalPath: routePath ?? declaredPath(options),
+      name, relativePath, sourceFile, node, call, kind, options, lazyOptions,
+      segment: kind === "code" ? declaredSegment(options) : routeSegment(routePath, routePath),
       ...declaredParent(options),
     }];
   };
@@ -323,7 +448,7 @@ function routeDeclarations(
     .filter(isVariableStatement)
     .flatMap((statement) => [...statement.declarationList.declarations])
     .flatMap((node) => (
-      isIdentifier(node.name) && node.initializer && isCallExpression(node.initializer)
+      isIdentifier(node.name) && node.initializer
         ? declarationOf(node.name.text, node, node.initializer)
         : []
     ));
@@ -454,6 +579,17 @@ function componentNode(framework: TanStackFramework, symbol: GraphNode, componen
   };
 }
 
+function addRouteOnce(routes: Map<string, SemanticRoute[]>, key: string, route: SemanticRoute): void {
+  const current = routes.get(key) ?? [];
+  if (!current.some((candidate) => candidate.node.id === route.node.id)) current.push(route);
+  routes.set(key, current);
+}
+
+/** Nothing can navigate to such a layout, because its URL is that of its parent. */
+function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
+  return declaration?.segment?.path === null;
+}
+
 export function collectTanStackRouterSemanticDelta(
   input: TanStackRouterSemanticInput,
 ): TanStackRouterSemanticResult {
@@ -570,34 +706,8 @@ export function collectTanStackRouterSemanticDelta(
 
     visit(sourceFile, (node) => {
       if (!isCallExpression(node)) return;
-      if (isPropertyAccessExpression(node.expression) && node.expression.name.text === "addChildren"
-        && isIdentifier(node.expression.expression)) {
-        const parentName = node.expression.expression.text;
-        const children = node.arguments[0];
-        if (children && isArrayLiteralExpression(children)) {
-          for (const child of children.elements) {
-            if (isIdentifier(child)) {
-              registrations.push({ parentName, childName: child.text, childCandidates: [], relativePath, node: child, status: "resolved", reason: null });
-            } else if (isConditionalExpression(child)) {
-              const candidates = [child.whenTrue, child.whenFalse].filter(isIdentifier).map((item) => item.text);
-              if (candidates.length > 0) registrations.push({
-                parentName,
-                childName: null,
-                childCandidates: [...new Set(candidates)].sort(compareUtf8),
-                relativePath,
-                node: child,
-                status: "candidates",
-                reason: "tanstack_conditional_child_registration",
-              });
-              else registrations.push({ parentName, childName: null, childCandidates: [], relativePath, node: child, status: "unresolved", reason: "tanstack_runtime_child_registration" });
-            } else {
-              registrations.push({ parentName, childName: null, childCandidates: [], relativePath, node: child, status: "unresolved", reason: "tanstack_runtime_child_registration" });
-            }
-          }
-        } else {
-          registrations.push({ parentName, childName: null, childCandidates: [], relativePath, node: children ?? node, status: "unresolved", reason: "tanstack_runtime_child_registration" });
-        }
-      }
+      const parentName = calledMethod(node) === "addChildren" ? routeReference(node) : null;
+      if (parentName !== null) registrations.push(...childRegistrations(node).map((child) => ({ ...child, parentName, relativePath })));
       if (isIdentifier(node.expression) && bindings.get(node.expression.text) === "createRouteMask") {
         const options = node.arguments[0];
         if (options && isObjectLiteralExpression(options)) maskCalls.push({ relativePath, call: node, options });
@@ -640,28 +750,15 @@ export function collectTanStackRouterSemanticDelta(
     baseByPackage.set(owner.locator, value);
     return value;
   };
-  const patternMemo = new Map<string, string>();
-  const declarationPattern = (key: string, visiting = new Set<string>()): string | null => {
-    const cached = patternMemo.get(key);
-    if (cached) return cached;
-    const declaration = declarations.get(key);
-    if (!declaration || visiting.has(key)) return null;
-    visiting.add(key);
-    let pattern: string;
-    if (declaration.kind === "root") pattern = packageBaseFor(declaration.relativePath);
-    else if (declaration.kind === "file" || declaration.kind === "lazy-file") {
-      if (declaration.literalPath === null) return null;
-      pattern = withBase(packageBaseFor(declaration.relativePath), declaration.literalPath);
-    } else {
-      if (declaration.literalPath === null || declaration.parentName === null) return null;
-      const parentDeclaration = declarationNamed(declaration.relativePath, declaration.parentName);
-      if (!parentDeclaration) return null;
-      const parent = declarationPattern(declarationKey(parentDeclaration.relativePath, parentDeclaration.name), visiting);
-      if (parent === null) return null;
-      pattern = joinUrl(parent, declaration.literalPath);
-    }
-    patternMemo.set(key, pattern);
-    return pattern;
+  const parentPosition = (declaration: RouteDeclaration, visited: readonly RouteDeclaration[]): RoutePosition | null => {
+    if (declaration.kind !== "code") return ROOT_POSITION;
+    const parent = declaration.parentName === null ? undefined : declarationNamed(declaration.relativePath, declaration.parentName);
+    return parent ? declarationPosition(parent, visited) : null;
+  };
+  const declarationPosition = (declaration: RouteDeclaration, visited: readonly RouteDeclaration[]): RoutePosition | null => {
+    if (declaration.kind === "root") return ROOT_POSITION;
+    if (visited.includes(declaration)) return null;
+    return childPosition(parentPosition(declaration, [...visited, declaration]), declaration.segment);
   };
 
   const declarationRoutes = new Map<string, SemanticRoute>();
@@ -671,13 +768,8 @@ export function collectTanStackRouterSemanticDelta(
   const routesByPath = new Map<string, SemanticRoute[]>();
   const appendRoute = (route: SemanticRoute): void => {
     semanticRoutes.set(route.node.id, route);
-    const key = normalizeUrl(route.pattern);
-    const byPattern = routesByPattern.get(key) ?? [];
-    if (!byPattern.some((candidate) => candidate.node.id === route.node.id)) byPattern.push(route);
-    routesByPattern.set(key, byPattern);
-    const byPath = routesByPath.get(route.relativePath) ?? [];
-    if (!byPath.some((candidate) => candidate.node.id === route.node.id)) byPath.push(route);
-    routesByPath.set(route.relativePath, byPath);
+    if (!isPathlessCodeRoute(route)) addRouteOnce(routesByPattern, normalizeUrl(route.pattern), route);
+    addRouteOnce(routesByPath, route.relativePath, route);
   };
 
   // As for the parents in `discoverTanStack`, only the route files and the generated tree of one package corroborate
@@ -687,9 +779,7 @@ export function collectTanStackRouterSemanticDelta(
   const generatedPatterns = new Set(input.repositoryEntries.filter(({ generated }) => generated).map(packagePattern));
   const fileRouteNode = (entry: RouteEntry, declaration: RouteDeclaration | null): GraphNode => {
     const owner = input.ownerForPath(entry.relativeFile);
-    const routeKind = declaration?.kind === "lazy-file" ? "tanstack-lazy-file-route"
-      : declaration?.kind === "root" ? "tanstack-file-root-route"
-        : "tanstack-file-route";
+    const routeKind = FILE_ROUTE_KIND[declaration?.kind ?? "file"];
     return routeNode(
       framework,
       owner,
@@ -775,8 +865,8 @@ export function collectTanStackRouterSemanticDelta(
     const declaration = declarations.get(key);
     if (!declaration || declaration.kind === "file" || declaration.kind === "lazy-file") continue;
     if (routeForDeclaration.has(declaration)) continue;
-    const pattern = declarationPattern(key);
-    if (pattern === null) {
+    const position = declarationPosition(declaration, []);
+    if (position === null) {
       addDiagnostic({
         severity: "warning",
         code: "web.tanstack_route_pattern_unresolved",
@@ -788,6 +878,8 @@ export function collectTanStackRouterSemanticDelta(
       });
       continue;
     }
+    const base = packageBaseFor(declaration.relativePath);
+    const pattern = position.url === "/" ? base : joinRoutePath(base, position.url);
     const owner = input.ownerForPath(declaration.relativePath);
     const node = addNode(routeNode(
       framework,
@@ -796,7 +888,11 @@ export function collectTanStackRouterSemanticDelta(
       declaration.kind === "root" ? "tanstack-code-root-route" : "tanstack-code-route",
       `${framework}:${owner.locator}:code:${rootNameFor(declaration)}`,
       declaration.relativePath,
-      { registration_status: registered.get(key)! },
+      {
+        registration_status: registered.get(key)!,
+        // The URL does not name a pathless layout or tell the routes below it from others.
+        ...(position.id === position.url ? {} : { route_id: position.id }),
+      },
     ));
     const semantic = { node, relativePath: declaration.relativePath, declaration, entry: null, pattern };
     declarationRoutes.set(key, semantic);
@@ -946,12 +1042,45 @@ export function collectTanStackRouterSemanticDelta(
     emitFrameworkCodeLinks(codeLinks, added, symbol);
     return added;
   };
+  const isLazyRouteComponent = (relativePath: string, expression: Expression): boolean => {
+    const value = unwrap(expression);
+    const sourceFile = input.sourceFiles.get(relativePath);
+    return sourceFile !== undefined && isCallExpression(value) && isIdentifier(value.expression)
+      && importBindings(sourceFile).get(value.expression.text) === "lazyRouteComponent";
+  };
+  const importedFileNode = (relativePath: string, specifier: string | null): GraphNode | null => {
+    const imported = specifier === null ? null : input.importedFile(relativePath, specifier);
+    return imported === null ? null : input.fileNode(imported);
+  };
+  /** Links a route to the module from which it loads its component on demand. */
+  const addLazyModule = (route: SemanticRoute, relativePath: string, expression: Expression): void => {
+    const specifier = dynamicImport(expression);
+    const module = importedFileNode(relativePath, specifier);
+    const [target, status, reason] = module === null
+      ? [input.unknownTarget(), "unresolved", "tanstack_lazy_module_unresolved"] as const
+      : [module, "resolved", null] as const;
+    addRelation(
+      route.node,
+      [target],
+      "loads",
+      specifier ?? "<dynamic-import>",
+      relativePath,
+      spanFor(input.sources.get(relativePath)!, expression),
+      condition("browser", { "tanstack.component": "lazy" }),
+      "browser",
+      "tanstack_lazy_module",
+      status,
+      reason,
+    );
+  };
   for (const route of semanticRoutes.values()) {
     const declaration = route.declaration;
+    if (declaration?.lazyOptions) addLazyModule(route, declaration.relativePath, declaration.lazyOptions);
     if (!declaration?.options) continue;
     const source = input.sources.get(declaration.relativePath) ?? "";
     const component = propertyExpression(declaration.options, "component");
-    if (component) {
+    if (component && isLazyRouteComponent(declaration.relativePath, component)) addLazyModule(route, declaration.relativePath, component);
+    else if (component) {
       const target = componentFor(declaration.relativePath, component, declaration.kind === "lazy-file" ? "tanstack-lazy-route-component" : "tanstack-route-component");
       if (target) addRelation(
         route.node,
@@ -1064,8 +1193,11 @@ export function collectTanStackRouterSemanticDelta(
   const routeTargets = (value: string, relativePath: string): SemanticRoute[] => {
     const owner = input.ownerForPath(relativePath);
     const exact = routesByPattern.get(withBase(packageBaseFor(relativePath), value)) ?? routesByPattern.get(normalizeUrl(value));
-    return exact?.filter((candidate) => candidate.node.properties.package_locator === owner.locator)
+    const targets = exact?.filter((candidate) => candidate.node.properties.package_locator === owner.locator)
       .sort((left, right) => compareUtf8(left.node.id, right.node.id)) ?? [];
+    // `/posts` shows the index route `/posts/` inside its parent.
+    const indexes = targets.filter(({ pattern }) => pattern !== "/" && pattern.endsWith("/"));
+    return indexes.length > 0 ? indexes : targets;
   };
   const navigationSource = (relativePath: string, node: Node): GraphNode | null => {
     const definition = definitionFor(relativePath, node);

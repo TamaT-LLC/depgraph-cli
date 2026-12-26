@@ -3337,6 +3337,13 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
+  const importedFiles = new Map<string, string>();
+  const importKey = (relative: string, specifier: string): string => `${relative}\0${specifier}`;
+  const recordImportedFile = (relative: string, specifier: string, { status, targets }: Resolution): void => {
+    const target = status === "resolved" ? targets[0] : undefined;
+    if (target?.kind === "file") importedFiles.set(importKey(relative, specifier), normalizeRelative(path.relative(root, target.absolutePath)));
+  };
+  const importedFile = (relative: string, specifier: string): string | null => importedFiles.get(importKey(relative, specifier)) ?? null;
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
@@ -3441,6 +3448,7 @@ export async function scan(
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
+      recordImportedFile(relative, dependency.specifier, resolution);
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
@@ -3665,6 +3673,18 @@ export async function scan(
       });
     }
   }
+  const tanStackSemanticInput = {
+    repositoryEntries: routeDiscovery.entries,
+    routeTree,
+    contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
+    sources: compilerSources,
+    definitions: nativeTypeScript.definitionGraph,
+    definitionNode: (key: string) => graph.typeScriptDefinitionNode(key),
+    fileNode: (relativePath: string) => graph.fileNodeByRelativePath(relativePath),
+    importedFile,
+    ownerForPath,
+    unknownTarget: () => graph.unknownNode(),
+  };
   const tanstackRouterEntries = outputRouteEntries.filter((entry) => entry.framework === "tanstack-router");
   const tanstackRouterFiles = tanstackRouteFiles.get("tanstack-router");
   if (tanstackRouterFiles !== undefined) {
@@ -3672,19 +3692,11 @@ export async function scan(
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
         const result = collectTanStackRouterSemanticDelta({
+          ...tanStackSemanticInput,
           entries: tanstackRouterEntries,
-          repositoryEntries: routeDiscovery.entries,
-          routeTree,
-          contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
           framework: "tanstack-router",
           routeFiles: tanstackRouterFiles,
-          sources: compilerSources,
           sourceFiles: frameworkSourceFiles,
-          definitions: nativeTypeScript.definitionGraph,
-          definitionNode: (key) => graph.typeScriptDefinitionNode(key),
-          fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
-          ownerForPath,
-          unknownTarget: () => graph.unknownNode(),
         });
         mergeFrameworkResult("tanstack-router", result);
       } catch (error) {
@@ -3717,20 +3729,12 @@ export async function scan(
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
         const result = collectTanStackStartSemanticDelta({
+          ...tanStackSemanticInput,
           entries: tanstackStartEntries,
-          repositoryEntries: routeDiscovery.entries,
-          routeTree,
-          contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
           framework: "tanstack-start",
           routeFiles: tanstackStartFiles,
-          sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
-          definitions: nativeTypeScript.definitionGraph,
           dependencies: nativeTypeScript.dependencyGraph,
-          definitionNode: (key) => graph.typeScriptDefinitionNode(key),
-          fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
-          ownerForPath,
-          unknownTarget: () => graph.unknownNode(),
         });
         mergeFrameworkResult("tanstack-start", result);
       } catch (error) {
