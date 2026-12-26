@@ -245,11 +245,25 @@ const PARTS_BY_BUILDER = new Map<string, (args: ReadonlyArray<Expression | undef
 /** The index of the argument that `route(path, children)` and `layout(file, children)` leave out. */
 const OMITTED_ARGUMENT = new Map([["route", 1], ["layout", 0]]);
 
+const SCRIPT_FILE = /\.[cm]?[jt]sx?$/u;
+
+/** Whether the first argument of a layout is its ID. Without an ID it is the file. */
+function startsWithId(builder: string, first: Expression, reader: VirtualRouteReader): boolean {
+  return builder === "layout" && !SCRIPT_FILE.test(literal(resolvedValue(first, reader)) ?? "");
+}
+
+/** Whether two arguments are `route(path, children)` or `layout(file, children)`. */
+function endsWithChildren(builder: string, first: Expression, second: Expression, reader: VirtualRouteReader): boolean {
+  const value = resolvedValue(second, reader);
+  if (isArrayLiteralExpression(value)) return true;
+  return literal(value) === null && !startsWithId(builder, first, reader);
+}
+
 function builderArguments(call: CallExpression, builder: string, reader: VirtualRouteReader): Array<Expression | undefined> {
   const args: Array<Expression | undefined> = [...call.arguments];
   const omitted = OMITTED_ARGUMENT.get(builder);
-  const takesChildren = args.length === 2 && literal(resolvedValue(args[1]!, reader)) === null;
-  return takesChildren && omitted !== undefined ? args.toSpliced(omitted, 0, undefined) : args;
+  if (omitted === undefined || args.length !== 2) return args;
+  return endsWithChildren(builder, args[0]!, args[1]!, reader) ? args.toSpliced(omitted, 0, undefined) : args;
 }
 
 function partsOfCall(call: CallExpression, reader: VirtualRouteReader): RouteParts | null {

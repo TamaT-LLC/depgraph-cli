@@ -994,6 +994,7 @@ test("what only running a virtual route config can tell is reported beside the r
     path: { "vite.config.ts": inConfig("route(PATH, \"a.tsx\")", "declare const PATH: string;"), subjects: ["a path"] },
     file: { "vite.config.ts": inConfig("route(\"/a\", file(), [])", "declare const file: () => string;"), subjects: ["a file"], positions: ["/", "/a", "/kept"] },
     spread: { "vite.config.ts": inConfig("...more", 'import { more } from "./more";'), subjects: ["a list of routes"] },
+    "layout file": { "vite.config.ts": inConfig('layout("app.v2", shell)', 'import { shell } from "./files";'), subjects: ["a file"], positions: ["/", "/_app.v2 => /", "/kept"] },
     "layout children": { "vite.config.ts": inConfig("layout(\"app/shell.tsx\", names.map(index))", "const names: string[] = [];"), subjects: ["a list of routes"], positions: ["/", "/_shell => /", "/kept"] },
     "physical outside": { "vite.config.ts": inConfig("physical(\"/admin\", \"../admin\")"), subjects: ["mounts a directory whose files are not read as file routes"] },
     "wrapped import": {
@@ -1163,6 +1164,12 @@ test("the root file and __virtual.ts have the URLs that the generated tree has",
     "src/routes/app/dash.tsx /dash", "src/routes/app/shell.tsx /", "src/routes/mount/home.tsx /mount/", "src/routes/root.tsx /",
   ]);
   assert.deepEqual(tanstackDiagnostics(model), []);
+});
+
+test("the config of another bundler matters only to a package with TanStack", async (context) => {
+  const files = { "package.json": '{"name":"plain","private":true}', "src/index.ts": "export {};", "rspack.config.js": "export default { plugins: [] };" };
+  const model = await scanWhole(await project(context, files));
+  assert.deepEqual(model.diagnostics.filter(({ code }) => code.startsWith("web.static_config")), []);
 });
 
 test("a navigation to a virtual route has the file route as its only target", async (context) => {

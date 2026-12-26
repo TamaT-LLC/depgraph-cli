@@ -407,6 +407,10 @@ function safeConfiguredPath(
   return resolved;
 }
 
+const CONFIG_FILE = /^(?:next|astro|vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
+/** The configs of other bundlers matter only to the plugin of TanStack. */
+const TANSTACK_CONFIG_FILE = /^(?:next|astro|vite|tanstack|router|rsbuild|rspack)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
+
 async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileIndex, workspaceRoot: string): Promise<StaticRouteConfig> {
   const diagnostics: RouteConfigDiagnostic[] = [];
   let nextBasePath = "";
@@ -417,8 +421,8 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   let tanstackRouteRoots = [path.join(record.absolutePath, "src", "routes"), path.join(record.absolutePath, "app", "routes")];
   let tanstackGeneratedFiles: string[] = [];
   const virtualRouteConfigs: VirtualRouteConfig[] = [];
-  const configs = (fileIndex.byDir.get(record.absolutePath) ?? [])
-    .filter((file) => /^(?:next|astro|vite|tanstack|router|rsbuild|rspack)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)));
+  const configFile = tanStackDependency(record) ? TANSTACK_CONFIG_FILE : CONFIG_FILE;
+  const configs = (fileIndex.byDir.get(record.absolutePath) ?? []).filter((file) => configFile.test(path.basename(file)));
   for (const file of configs.sort()) {
     const rawSource = await readUtf8(workspaceRoot, file);
     const relativeFile = normalizeRelative(path.relative(workspaceRoot, file));
