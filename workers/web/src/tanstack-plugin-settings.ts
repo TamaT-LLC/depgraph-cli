@@ -16,7 +16,8 @@ const CLOSERS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.ClosePare
 /** A string before another token is a part of an expression. */
 const STRING_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
 /** `tanstackStart`, `tanstackRouter`, and names of earlier versions such as `TanStackRouterVite`. */
-const PLUGIN_NAME = /^tanstack(?:start|router)/iu;
+const PLUGIN_NAME = /^tanstack(?:start(?:vite)?(?:plugin)?|router(?:vite|rspack|webpack|esbuild|generator)?)$/iu;
+const isStartCall = ({ name }: PluginCall): boolean => /start/iu.test(name);
 
 /** The tokens between the parentheses of a call. */
 function argumentTokens(tokens: Tokens, openIndex: number): Tokens {
@@ -105,12 +106,12 @@ function stringsOf(tokens: Tokens, name: string): Array<string | null> {
  */
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
-  // The settings of one router belong together, so those of a second one are left out.
-  const calls = pluginCalls(tokens).slice(0, 1);
+  // The settings of one router belong together, so those of a second one are left out. Start brings its own router.
+  const calls = pluginCalls(tokens).sort((left, right) => Number(isStartCall(right)) - Number(isStartCall(left))).slice(0, 1);
   const options = calls.flatMap((call) => call.options);
   const others = calls.length > 0 && calls.every(isInPlace) ? [] : withoutImports(tokens);
   return {
-    isStart: calls.some(({ name }) => /start/iu.test(name)),
+    isStart: calls.some(isStartCall),
     has: (name) => hasProperty(options, name) || hasObject(others, name),
     stringOf: (name) => {
       const stated = stringsOf(options, name);

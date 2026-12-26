@@ -1084,12 +1084,12 @@ async function isFileRoute(root: string, file: string): Promise<boolean> {
 }
 
 /** Names a file route of a package whose routes directory has none. The directory is then likely another one. */
-async function misplacedFileRoute(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace, config: StaticRouteConfig): Promise<RouteConfigDiagnostic[]> {
+async function misplacedFileRoute(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace, config: StaticRouteConfig, routeRoots: readonly string[]): Promise<RouteConfigDiagnostic[]> {
   if (!tanStackDependency(record)) return [];
   const files = filesUnderDirectory(fileIndex, record.absolutePath)
     .filter((file) => TANSTACK_EXTENSIONS.has(path.extname(file)) && owningPackage(workspace, file) === record)
-    // A file there is no route on purpose, such as one with the prefix `-`.
-    .filter((file) => !config.tanstackRouteRoots.some((routeRoot) => isWithinRoot(routeRoot, file)));
+    // A file there is no route on purpose, such as one with the prefix `-`, or is a route of another package.
+    .filter((file) => !routeRoots.some((routeRoot) => isWithinRoot(routeRoot, file)));
   const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
   for (const file of files.sort(compareUtf8)) if (await isFileRoute(workspace.root, file)) return [{
     severity: "warning",
@@ -1111,9 +1111,9 @@ function isStatedFileRoute({ routeId, routeVariable }: RouteEntry): boolean {
 }
 
 /** The search reads all files of a package, so only the units of that package do it. */
-async function misplacedFileRoutes(packages: ReadonlyMap<PackageRecord, StaticRouteConfig>, fileIndex: RouteFileIndex, workspace: Workspace, unitRoot: string | null): Promise<RouteConfigDiagnostic[]> {
+async function misplacedFileRoutes(packages: ReadonlyMap<PackageRecord, StaticRouteConfig>, routeRoots: readonly string[], fileIndex: RouteFileIndex, workspace: Workspace, unitRoot: string | null): Promise<RouteConfigDiagnostic[]> {
   const searched = [...packages].filter(([record, config]) => (unitRoot === null || record.relativePath === unitRoot) && !hasVirtualRoutes(config));
-  const diagnostics = await Promise.all(searched.map(([record, config]) => misplacedFileRoute(record, fileIndex, workspace, config)));
+  const diagnostics = await Promise.all(searched.map(([record, config]) => misplacedFileRoute(record, fileIndex, workspace, config, routeRoots)));
   return diagnostics.flat();
 }
 
@@ -1126,11 +1126,13 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[], u
   const fileIndex = buildRouteFileIndex(allFiles);
   const virtualRouteSources: VirtualRouteSource[] = [];
   const unplacedPackages = new Map<PackageRecord, StaticRouteConfig>();
+  const routeRoots: string[] = [];
   for (const record of workspace.packages) {
     const config = await staticRouteConfig(record, fileIndex, workspace.root);
     configDiagnostics.push(...config.diagnostics);
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
+    routeRoots.push(...config.tanstackRouteRoots);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
     if (!tanstack.entries.some(isStatedFileRoute)) unplacedPackages.set(record, config);
     const virtual = discoverVirtualRoutes(record, fileIndex, workspace, config);
@@ -1142,7 +1144,7 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[], u
     entries.push(...next, ...astro, ...tanstack.entries);
     if (tanstack.drift && (tanstack.drift.missingFromGenerated.length > 0 || tanstack.drift.onlyGenerated.length > 0)) drifts.push(tanstack.drift);
   }
-  configDiagnostics.push(...await misplacedFileRoutes(unplacedPackages, fileIndex, workspace, unitRoot));
+  configDiagnostics.push(...await misplacedFileRoutes(unplacedPackages, routeRoots, fileIndex, workspace, unitRoot));
   entries.sort((left, right) => compareUtf8(
     `${left.framework}\0${left.pattern}\0${left.relativeFile}`,
     `${right.framework}\0${right.pattern}\0${right.relativeFile}`,

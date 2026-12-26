@@ -128,6 +128,17 @@ test("a setting that only running the config can tell is reported with the route
   assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...routes("src/pages"), "src/routes/helper.ts": "export {};" })), [hidden]);
 });
 
+test("no warning names a file that is a route of another package", async (context) => {
+  const model = await scanFiles(context, {
+    "package.json": '{"name":"all","private":true,"workspaces":["app","pages"]}',
+    "app/package.json": router["package.json"]!, "app/tsr.config.json": '{"routesDirectory":"../pages/src"}',
+    "pages/package.json": router["package.json"]!.replace(/"name":\s*"[^"]+"/u, '"name":"pages"'),
+    ...routes("pages/src"),
+  });
+  assert.deepEqual(routeFiles(model), ["pages/src/__root.tsx", "pages/src/page.tsx"]);
+  assert.deepEqual(configDiagnostics(model).filter((message) => message.includes("outside")), []);
+});
+
 test("no warning names a file that is no route on purpose, or that a virtual tree places", async (context) => {
   const page = routes("src/pages")["src/pages/page.tsx"]!;
   const tree = 'import { rootRoute, route } from "@tanstack/virtual-file-routes"; export const routes = rootRoute("../pages/root.tsx", [route("/about", "../pages/page.tsx")]);';
