@@ -101,11 +101,13 @@ test("a parent in a workspace package sets the aliases of the config that inheri
     [{}, "tsconfig.json", "@repo/config"],
     [{ tsconfig: "./app.json" }, "app.json", "@repo/config"],
     [{ exports: { "./app": "./configs/app.json" } }, "configs/app.json", "@repo/config/app"],
+    [{ exports: { "./decoy.json": "./configs/app.json" } }, "configs/app.json", "@repo/config/decoy.json"],
   ];
   for (const [manifest, file, parent] of cases) {
     const { resolver, resolve } = await resolverFor(context, {
       "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
       "packages/config/package.json": { name: "@repo/config", version: "1.0.0", ...manifest },
+      "packages/config/decoy.json": {},
       [`packages/config/${file}`]: { compilerOptions: aliasTo("${configDir}/src") },
       ...Object.fromEntries(["one", "two"].flatMap((app) => [
         [`apps/${app}/package.json`, { name: app, version: "1.0.0" }],
@@ -117,6 +119,16 @@ test("a parent in a workspace package sets the aliases of the config that inheri
     for (const app of ["one", "two"]) assert.deepEqual(await resolve(`apps/${app}/main.ts`, "@/x"), ["resolved", `apps/${app}/src/x.ts`], parent);
     assert.deepEqual([...resolver.configIssues()], [], parent);
   }
+});
+
+test("a pattern without a slash before the star starts from the directory of its target", async (context) => {
+  const { resolve } = await resolverFor(context, {
+    "package.json": PACKAGE,
+    "tsconfig.json": { compilerOptions: { paths: { "~*": ["./*"] } } },
+    "x.ts": "export {};",
+    "src/main.ts": "export {};",
+  });
+  assert.deepEqual(await resolve("src/main.ts", "~/x"), ["resolved", "x.ts"]);
 });
 
 test("a parent that no workspace package has is reported", async (context) => {

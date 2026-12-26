@@ -1106,6 +1106,11 @@ fn a_parent_in_a_workspace_package_sets_aliases_and_file_lists_of_the_inheriting
             "configs/app.json",
             "config/app",
         ),
+        (
+            r#"{"name":"config","exports":{"./decoy.json":"./configs/app.json"}}"#,
+            "configs/app.json",
+            "config/decoy.json",
+        ),
     ] {
         let plan = plan_with_web_configs(&[
             (
@@ -1117,6 +1122,7 @@ fn a_parent_in_a_workspace_package_sets_aliases_and_file_lists_of_the_inheriting
                 &format!(r#"{{"extends":"{parent}"}}"#),
             ),
             ("packages/config/package.json", manifest),
+            ("packages/config/decoy.json", "{}"),
             (&format!("packages/config/{file}"), shared),
             ("apps/web/src/main.ts", "import { value } from '@/value';"),
         ])?;
@@ -1134,6 +1140,29 @@ fn a_parent_in_a_workspace_package_sets_aliases_and_file_lists_of_the_inheriting
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_workspace_root_without_sources_can_extend_a_workspace_package() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        ("tsconfig.json", r#"{"extends":"config/base.json"}"#),
+        (
+            "apps/web/tsconfig.json",
+            r#"{"extends":"../../tsconfig.json"}"#,
+        ),
+        ("packages/config/package.json", r#"{"name":"config"}"#),
+        (
+            "packages/config/base.json",
+            r#"{"compilerOptions":{"paths":{"@/*":["../one/*"]}}}"#,
+        ),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
     Ok(())
 }
 

@@ -3093,7 +3093,7 @@ export class ModuleResolver {
     }
     if (selected === undefined) return null;
     const bases = selected.rule.replacements.map((replacement) => (
-      path.resolve(this.#root, replacement.replaceAll("*", () => selected.capture))
+      path.join(this.#root, replacement.replaceAll("*", () => selected.capture))
     ));
     for (const base of bases) {
       const resolved = this.#resolveFileBase(base, new Set(), 0, stripSpecifierSuffix, !stripSpecifierSuffix);

@@ -423,7 +423,8 @@ impl ProjectLoader<'_> {
             let named = join_relative(parent_directory(path), &parent.replace('\\', "/"));
             return ParentConfig {
                 manifest: None,
-                path: named.and_then(|named| self.first_file(&[&named, &format!("{named}.json")])),
+                path: named
+                    .and_then(|named| self.first_file([named.clone(), format!("{named}.json")])),
             };
         }
         let package = web_import_package_name(parent);
@@ -439,7 +440,12 @@ impl ProjectLoader<'_> {
 
     /// The package of the same workspace as the config at `path`.
     fn config_package(&self, path: &str, package: &str) -> Option<&AnalysisUnit> {
-        let owner = most_specific_executable(path, AnalysisAdapter::Web, self.units)?;
+        // A workspace root without sources of its own is not executable.
+        let owners = self.units.iter().filter(|unit| {
+            unit.adapter == AnalysisAdapter::Web && is_within(path, &unit.unit_root)
+        });
+        let owner =
+            owners.max_by_key(|unit| (unit.unit_root != REPOSITORY_ROOT, unit.unit_root.len()))?;
         let scope = self.web.scopes.get(&owner.id)?;
         let ids = self
             .web
@@ -451,24 +457,10 @@ impl ProjectLoader<'_> {
         self.units.iter().find(|unit| unit.id == *id)
     }
 
-    /// The file of a workspace package that `extends` names. A name that no file
-    /// has can still be a key of `exports`; conditions and patterns there are not
-    /// read. `packageConfigNames` in the worker applies the same rule.
+    /// The file of a workspace package that `extends` names. Conditions and
+    /// patterns of `exports` are not read. `packageConfigNames` in the worker
+    /// applies the same rule.
     fn packaged_config(&self, unit_root: &str, subpath: &str) -> Option<String> {
-        let find = |name: &str| {
-            let named = join_relative(unit_root, name)?;
-            let candidates = [
-                &named,
-                &format!("{named}.json"),
-                &format!("{named}/tsconfig.json"),
-            ];
-            self.first_file(&candidates.map(String::as_str))
-        };
-        if !subpath.is_empty()
-            && let Some(file) = find(subpath)
-        {
-            return Some(file);
-        }
         let manifest = join_relative(unit_root, "package.json")
             .and_then(|path| read_bounded(self.root, &path, MAX_MANIFEST_BYTES).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -476,21 +468,28 @@ impl ProjectLoader<'_> {
         let (key, name) = if subpath.is_empty() {
             let declared = manifest["tsconfig"].as_str();
             let name = declared.filter(|name| !name.is_empty());
-            (".".to_owned(), Some(name.unwrap_or("tsconfig.json")))
+            (".".to_owned(), name.unwrap_or("tsconfig.json"))
         } else {
-            (format!("./{subpath}"), None)
+            (format!("./{subpath}"), subpath)
         };
-        name.and_then(find).or_else(|| {
-            let exported = join_relative(unit_root, manifest["exports"][key].as_str()?)?;
-            self.first_file(&[&exported])
-        })
+        let names = [
+            name.to_owned(),
+            format!("{name}.json"),
+            format!("{name}/tsconfig.json"),
+        ];
+        let exported = manifest["exports"][key].as_str().map(str::to_owned);
+        self.first_file(
+            exported
+                .into_iter()
+                .chain(names)
+                .filter_map(|name| join_relative(unit_root, &name)),
+        )
     }
 
-    fn first_file(&self, paths: &[&str]) -> Option<String> {
+    fn first_file(&self, paths: impl IntoIterator<Item = String>) -> Option<String> {
         paths
-            .iter()
+            .into_iter()
             .find(|path| is_regular_file(self.root, self.files, path))
-            .map(|path| (*path).to_owned())
     }
 
     fn read_chain(&mut self, path: &str, visiting: &mut BTreeSet<String>) -> Result<ConfigChain> {

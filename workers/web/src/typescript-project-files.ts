@@ -194,10 +194,10 @@ export function referencedConfigs({ directory, config }: ProjectConfig): ConfigR
 
 /**
  * The files of a workspace package that an `extends` entry may name, relative to
- * the package. A name that no file has can still be a key of its `exports`, whose conditions and patterns are not read.
+ * the package. Conditions and patterns of its `exports` are not read.
  */
 export function packageConfigNames(manifest: Record<string, unknown>, subpath: string): string[] {
   const exported = (manifest.exports as Record<string, unknown> | null | undefined)?.[subpath === "" ? "." : `./${subpath}`];
   const name = [subpath, manifest.tsconfig, "tsconfig.json"].find((candidate) => typeof candidate === "string" && candidate !== "") as string;
-  return [name, `${name}.json`, `${name}/tsconfig.json`, ...(typeof exported === "string" ? [exported] : [])];
+  return [...(typeof exported === "string" ? [exported] : []), name, `${name}.json`, `${name}/tsconfig.json`];
 }
