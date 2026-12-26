@@ -480,8 +480,9 @@ function hasVirtualSubtree(paths: readonly string[][], fileNames: RouteFileNames
 /** The settings that say which files are routes. They do not count for the files that a virtual tree names, so a package with one has the defaults. */
 function routeFileNames(settings: TanStackPlaces["literals"], paths: readonly string[][], hasVirtualConfig: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
   if (hasVirtualConfig) return DEFAULT_FILE_NAMES;
-  const { value: prefix } = settings.get("routeFilePrefix") ?? { value: DEFAULT_FILE_NAMES.prefix };
-  const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: DEFAULT_FILE_NAMES.ignorePrefix };
+  const settingOr = (name: "routeFilePrefix" | "routeFileIgnorePrefix", unset: string): string => (settings.get(name) ?? { value: unset }).value;
+  const prefix = settingOr("routeFilePrefix", DEFAULT_FILE_NAMES.prefix);
+  const ignorePrefix = settingOr("routeFileIgnorePrefix", DEFAULT_FILE_NAMES.ignorePrefix);
   const fileNames = { prefix, ignorePrefix, ignored: ignoredNames(settings, [...new Set(paths.flat())], diagnostics) };
   return hasVirtualSubtree(paths, fileNames) ? DEFAULT_FILE_NAMES : fileNames;
 }
