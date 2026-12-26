@@ -198,13 +198,18 @@ fn single_quoted_end(text: &str) -> Option<usize> {
     None
 }
 
+/// Wide spaces are ordinary characters in YAML.
+fn is_yaml_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n')
+}
+
 /// Whether a plain scalar can start here. An alias, a tag, and other
 /// constructs start with an indicator.
 fn starts_plain(text: &str) -> bool {
     let mut chars = text.chars();
     match chars.next() {
-        Some('-' | '?' | ':') => chars.next().is_some_and(|next| !next.is_whitespace()),
-        Some(first) => !first.is_whitespace() && !"#&*!|>'\"%@`,[]{}".contains(first),
+        Some('-' | '?' | ':') => chars.next().is_some_and(|next| !is_yaml_space(next)),
+        Some(first) => !is_yaml_space(first) && !"#&*!|>'\"%@`,[]{}".contains(first),
         None => false,
     }
 }
@@ -220,15 +225,10 @@ fn plain_end(text: &str, is_flow: bool) -> Option<usize> {
         if ch == '\n' || (is_flow && is_flow_indicator(ch)) || (ch == '#' && end < index) {
             break;
         }
-        if ch == ':'
-            && text[index + 1..]
-                .chars()
-                .next()
-                .is_none_or(char::is_whitespace)
-        {
+        if ch == ':' && text[index + 1..].chars().next().is_none_or(is_yaml_space) {
             return None;
         }
-        if !ch.is_whitespace() {
+        if !is_yaml_space(ch) {
             end = index + ch.len_utf8();
         }
     }

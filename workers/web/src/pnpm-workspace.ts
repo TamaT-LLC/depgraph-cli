@@ -9,11 +9,11 @@ import { hasPnpmPatternBounds, parsePnpmPattern } from "./pnpm-scalar";
 const GAP = String.raw`\s*(?:(?<=^|\s)#[^\n]*(?:\n\s*|$))*`;
 const ANCHOR = String.raw`&[^\s,[\]{}]+`;
 const QUOTED = String.raw`"(?:\\.|[^"\\\n])*"|'(?:''|[^'\n])*'`;
-const PLAIN_START = String.raw`(?:[^\s\-?:,[\]{}#&*!|>'"%@\x60]|[-?:](?=\S))`;
+const PLAIN_START = String.raw`(?:[^ \t\n\-?:,[\]{}#&*!|>'"%@\x60]|[-?:](?=[^ \t\n]))`;
 
-/** Words after the first cannot start a comment, and none can end a key. */
+/** Only spaces and tabs separate words in YAML. Words after the first cannot start a comment, and none can end a key. */
 function plainScalar(excluded: string): string {
-  const character = String.raw`(?:[^\s:${excluded}]|:(?=\S))`;
+  const character = String.raw`(?:[^ \t\n:${excluded}]|:(?=[^ \t\n]))`;
   return String.raw`${PLAIN_START}${character}*(?:[ \t]+(?!#)${character}+)*`;
 }
 

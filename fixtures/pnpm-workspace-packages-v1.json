@@ -67,5 +67,7 @@
   {"source": "{\"packages\": null}", "packages": []},
   {"source": "  catalog:\n    react: 19\n", "packages": []},
   {"source": "{catalog: {react: 19}}\n", "packages": []},
-  {"source": "packages: nullable/*\n", "packages": null}
+  {"source": "packages: nullable/*\n", "packages": null},
+  {"source": "packages:\n  - a\u3000b/*\n", "packages": ["a\u3000b/*"]},
+  {"source": "packages: [a\u3000b/*, c]\n", "packages": ["a\u3000b/*", "c"]}
 ]
