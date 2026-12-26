@@ -401,7 +401,7 @@ test("observed stubs correlate to safe server functions, handlers, routes, middl
       id: "edge:global-middleware", source: route.id, target: globalMiddleware.id, kind: "uses_middleware", site_id: null,
       phase: "semantic", environment: "server", profile_id: provenance.profile_id, condition,
       resolution_status: "resolved", precision: "exact", generated: false,
-      evidence: [{ kind: "semantic", extractor: "test", extractor_version: "1", properties: { occurrence_kind: "tanstack_start_global_request_middleware" } }],
+      evidence: [{ kind: "semantic", extractor: "test", extractor_version: "1", path: null, start_line: null, start_column: null, end_line: null, end_column: null, properties: { occurrence_kind: "tanstack_start_global_request_middleware" } }],
     },
   ];
   const delta = buildTanStackStartObservedGraph({
