@@ -25,7 +25,7 @@
   {"source": "packages:\n  - 'packages/*'\n  - >-\n    tools/*\n", "packages": null},
   {"source": "packages:\n  - packages/*\n  -\n", "packages": null},
   {"source": "packages:\n", "packages": []},
-  {"source": "packages: null\n", "packages": null},
+  {"source": "packages: null\n", "packages": []},
   {"source": "packages: []\n", "packages": []},
   {"source": "foo: 1\n", "packages": []},
   {"source": "", "packages": []},
@@ -62,5 +62,10 @@
   {"source": "packages:\n  - 'apps/*' # don't change scope\n  - '- a'\n", "packages": ["apps/*", "- a"]},
   {"source": "  ", "packages": []},
   {"source": "# c\n  ", "packages": []},
-  {"source": "# c ", "packages": []}
+  {"source": "# c ", "packages": []},
+  {"source": "packages: ~ # c\ncatalog: {}\n", "packages": []},
+  {"source": "{\"packages\": null}", "packages": []},
+  {"source": "  catalog:\n    react: 19\n", "packages": []},
+  {"source": "{catalog: {react: 19}}\n", "packages": []},
+  {"source": "packages: nullable/*\n", "packages": null}
 ]

@@ -10,6 +10,10 @@ const MAX_PATTERN_LENGTH: usize = 4_096;
 /// The UTF-16 length that expanding the braces of one workspace may write.
 const MAX_EXPANDED_LENGTH: usize = 16_384;
 
+/// Stands for the patterns of a declaration that was not read. It is never
+/// applied, so any package below the workspace may be a member.
+pub(super) const UNREAD_WORKSPACE: &str = "\\";
+
 /// The patterns of one workspace, with their braces expanded into the segments
 /// of each path.
 pub(super) struct WorkspaceGlobs {

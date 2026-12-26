@@ -27,8 +27,10 @@ mod web_imports;
 mod web_resolution;
 mod workspace_globs;
 
-use pnpm_workspace::parse_pnpm_workspace_members;
-use workspace_globs::{workspace_globs, workspace_includes, workspace_may_include};
+use pnpm_workspace::pnpm_workspace_packages;
+use workspace_globs::{
+    UNREAD_WORKSPACE, workspace_globs, workspace_includes, workspace_may_include,
+};
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
 pub const ANALYSIS_UNIT_WORKER_CONTRACT_VERSION: &str = "depgraph-analysis-unit-v1";
@@ -1552,7 +1554,8 @@ fn parse_manifests(root: &Path, paths: &[String]) -> Result<Vec<ParsedManifest>>
                 locator: path.clone(),
                 dependencies: Vec::new(),
                 go_replacements: Vec::new(),
-                workspace_members: parse_pnpm_workspace_members(&text)?,
+                workspace_members: pnpm_workspace_packages(&text)
+                    .unwrap_or_else(|| vec![UNREAD_WORKSPACE.to_owned()]),
                 workspace: true,
             },
             _ => continue,
@@ -4047,6 +4050,7 @@ mod tests {
     #[test]
     fn an_ignored_workspace_pattern_keeps_the_declaration_as_an_input() -> Result<()> {
         for (pattern, reads_declaration) in [
+            ("a' *alias '", true),
             ("packages/@(a|b)", true),
             ("!packages/@(a|b)", false),
             ("apps/*", false),
@@ -4192,11 +4196,12 @@ mod tests {
 
     #[test]
     fn workspace_static_patterns_are_anchored_and_support_flow_lists() -> Result<()> {
-        let patterns = parse_pnpm_workspace_members(
+        let patterns = pnpm_workspace_packages(
             r#"packages: ["packages/*", "packages/with\"quote/*", 'packages/with,comma/*', "!packages/excluded"] # static [comment]
 catalog: {}
 "#,
-        )?;
+        )
+        .context("packages were not read")?;
         let globs = workspace_globs(&patterns);
         assert!(workspace_includes(&globs, "packages/shared"));
         assert!(workspace_includes(&globs, "packages/with\"quote/lib"));

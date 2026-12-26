@@ -2,18 +2,18 @@
 //! rules in `pnpm-workspace.ts`, and both are tested with
 //! `fixtures/pnpm-workspace-packages-v1.json`.
 
-use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::MAX_PLAN_PATH_CHARS;
 
-/// Read the patterns of `packages`. Aliases, tags, and scalars on several lines
-/// must not widen the workspace, so a file with them is an error.
-pub(super) fn parse_pnpm_workspace_members(source: &str) -> Result<Vec<String>> {
-    read_packages(source).context("pnpm packages must be a static list")
-}
-
-fn read_packages(source: &str) -> Option<Vec<String>> {
+/// The patterns of `packages`, or `None` when the file has a form that is not
+/// read. Aliases, tags, and scalars on several lines must not widen the
+/// workspace, so they are not read either.
+pub(super) fn pnpm_workspace_packages(source: &str) -> Option<Vec<String>> {
+    // Settings alone declare no packages, whatever their form is.
+    if !source.contains("packages") {
+        return Some(Vec::new());
+    }
     let text = source.replace("\r\n", "\n");
     // A comment needs a space before it, except at the start of the file.
     let text = format!("\n{}", text.strip_prefix('\u{feff}').unwrap_or(&text));
@@ -27,7 +27,7 @@ fn read_packages(source: &str) -> Option<Vec<String>> {
         return read_json(content);
     }
     let start = &text[..text.len() - content.len()];
-    if !content.is_empty() && start.ends_with([' ', '\t']) {
+    if start.ends_with([' ', '\t']) {
         return None;
     }
     read_block_mapping(content)
@@ -35,9 +35,10 @@ fn read_packages(source: &str) -> Option<Vec<String>> {
 
 fn read_json(content: &str) -> Option<Vec<String>> {
     let value = serde_json::from_str::<Value>(content).ok()?;
-    let Some(packages) = value.get("packages") else {
+    let packages = value.get("packages").unwrap_or(&Value::Null);
+    if packages.is_null() {
         return Some(Vec::new());
-    };
+    }
     packages
         .as_array()?
         .iter()
@@ -91,6 +92,13 @@ fn read_value(value: &str) -> Option<Vec<String>> {
     let mut list = skip_gap(value);
     if let Some(rest) = skip_anchor(list) {
         list = skip_gap(rest);
+    }
+    let is_null = ["null", "~"]
+        .iter()
+        .filter_map(|null| list.strip_prefix(null))
+        .any(|rest| skip_gap(rest).is_empty());
+    if is_null {
+        return Some(Vec::new());
     }
     match list.strip_prefix('[') {
         Some(items) => read_flow_list(skip_gap(items)),
@@ -231,7 +239,7 @@ fn plain_end(text: &str, is_flow: bool) -> Option<usize> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::parse_pnpm_workspace_members;
+    use super::pnpm_workspace_packages;
 
     #[test]
     fn workspace_files_read_as_the_shared_table() -> serde_json::Result<()> {
@@ -242,11 +250,7 @@ mod tests {
         for case in &table {
             let source = case["source"].as_str().unwrap_or_default();
             let expected = serde_json::from_value::<Option<Vec<String>>>(case["packages"].clone())?;
-            assert_eq!(
-                parse_pnpm_workspace_members(source).ok(),
-                expected,
-                "{source:?}"
-            );
+            assert_eq!(pnpm_workspace_packages(source), expected, "{source:?}");
         }
         Ok(())
     }

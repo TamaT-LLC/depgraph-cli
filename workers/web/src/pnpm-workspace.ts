@@ -33,6 +33,8 @@ const PACKAGES_KEY = /^(?:packages|"packages"|'packages')[ \t]*:(?=\s|$)/gmu;
 const NEXT_KEY = /(?<=\n)(?![\s#\]]|-(?:\s|$)|$)/u;
 const VALUE_START = new RegExp(String.raw`^${GAP}(?:${ANCHOR}(?=\s)${GAP})?`, "u");
 
+const NULL_VALUE = new RegExp(String.raw`^(?:null|~)${GAP}$`, "u");
+
 function readList(text: string, entry: RegExp, end: RegExp): string[] | null {
   // The entries are sticky, so this removes them from the start only.
   if (!end.test(text.replace(entry, ""))) return null;
@@ -41,7 +43,7 @@ function readList(text: string, entry: RegExp, end: RegExp): string[] | null {
 }
 
 function readValue(value: string): string[] | null {
-  const list = value.replace(VALUE_START, "");
+  const list = value.replace(VALUE_START, "").replace(NULL_VALUE, "");
   return list.startsWith("[")
     ? readList(list.replace(FLOW_START, ""), FLOW_ENTRY, FLOW_END)
     : readList(list, BLOCK_ENTRY, /^$/u);
@@ -53,8 +55,9 @@ function isPatternList(value: unknown): value is string[] {
 
 function readJson(source: string): string[] | null {
   try {
-    const { packages = [] } = JSON.parse(source) as { packages?: unknown };
-    return isPatternList(packages) ? packages : null;
+    const { packages } = JSON.parse(source) as { packages?: unknown };
+    const patterns = packages ?? [];
+    return isPatternList(patterns) ? patterns : null;
   } catch {
     return null;
   }
@@ -74,10 +77,11 @@ function readBlockMapping(content: string): string[] | null {
  * workspace, so they are not read either.
  */
 export function pnpmWorkspacePackages(source: string): string[] | null {
+  // Settings alone declare no packages, whatever their form is.
+  if (!source.includes("packages")) return [];
   const text = source.replaceAll("\r\n", "\n");
   const start = text.match(DOCUMENT_START)![0];
   const content = text.slice(start.length);
   if (content.startsWith("{")) return readJson(content);
-  const isIndented = content !== "" && /[ \t]$/u.test(start);
-  return isIndented ? null : readBlockMapping(content);
+  return /[ \t]$/u.test(start) ? null : readBlockMapping(content);
 }
