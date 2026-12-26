@@ -515,6 +515,7 @@ impl CargoMetadata {
                 cfg_profile_overrides: cfg_profile_overrides.clone(),
                 workspace_member: true,
                 workspace_index: 0,
+                is_shared: false,
                 module_package_name: package.name,
                 from_metadata: true,
             });

@@ -60,16 +60,22 @@ leaves the others on confined metadata. The packages of all workspaces with
 usable metadata go into one HIR project model.
 Each package keeps the features of its own workspace there: a dependent in
 another workspace does not turn features on or off. There are two exceptions:
-the primary workspace adds the features that it asks for, and when the workspace
-of a package is not in the model, the features come from its dependents.
+the primary workspace adds the features that it asks for, and a package that
+belongs to its dependents, or whose workspace is not in the model, takes the
+features from all its dependents.
 
 A package that is both a workspace of its own and a path dependency of another
 one is read through its own manifest. When a package has no `Cargo.lock` of its
 own, its dependency versions come from that of a workspace that depends on it.
+The packages that the primary workspace builds always use its lockfile, so that
+the lockfile of another workspace does not change the IDs of their dependencies.
 
 A `rust-toolchain` file below the scan root applies to the workspaces below it:
 another Rust release is reported and rules out `semantic-complete`, and a custom
-or invalid toolchain keeps those workspaces out of the HIR model.
+or invalid toolchain keeps those workspaces out of the HIR model. The file is
+looked up from the root of each workspace, as rustup does for the directory that
+Cargo runs in, so a path dependency is analyzed with the toolchain of its
+dependent even when it has a `rust-toolchain` file of its own.
 
 Independent workspaces can repeat a package name. The primary workspace keeps
 the plain name in the locators of its modules, and the others add the directory,

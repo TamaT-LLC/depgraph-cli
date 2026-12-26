@@ -94,8 +94,9 @@ pub(crate) fn resolve_cargo_workspaces(
     let mut profile_package_dirs = BTreeSet::new();
     let mut used_documents = BTreeMap::new();
     let mut resolved_packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
+    let shared_manifests = shared_manifests(&roots_by_manifest, &static_packages);
     let (roots, dependency_roots) =
-        workspace_roots(&roots_by_manifest, documents, &static_packages);
+        workspace_roots(&roots_by_manifest, documents, &shared_manifests);
     let root_paths: BTreeSet<_> = roots
         .iter()
         .map(|workspace_root| workspace_root.rel_path.as_str())
@@ -148,6 +149,7 @@ pub(crate) fn resolve_cargo_workspaces(
             package.workspace_member &= own_root.rel_path == workspace_root.rel_path
                 || !root_paths.contains(own_root.rel_path.as_str());
             package.workspace_index = index;
+            package.is_shared = shared_manifests.contains(package.manifest_path.as_str());
             let resolved = resolved_packages
                 .entry(package.rel_dir.clone())
                 .or_insert_with(|| ResolvedPackage {
@@ -178,17 +180,24 @@ pub(crate) fn resolve_cargo_workspaces(
         for user in &users {
             workspaces[*user].packages.insert(index);
         }
-        // A package without a lockfile of its own is built with that of the
-        // workspace that depends on it.
-        let lock = std::iter::once(&package.workspace_index)
-            .chain(&users)
-            .map(|user| &locks[*user])
-            .find(|lock| lock.is_present());
+        let is_in_profile = profile_package_dirs.contains(&package.rel_dir);
+        let lock = if is_in_profile {
+            // The lockfile of another workspace must not change the IDs of what
+            // the primary one depends on.
+            locks.first()
+        } else {
+            // A package without a lockfile of its own is built with that of the
+            // workspace that depends on it.
+            std::iter::once(&package.workspace_index)
+                .chain(&users)
+                .map(|user| &locks[*user])
+                .find(|lock| lock.is_present())
+        };
         if let Some(lock) = lock {
             apply_lock_versions(&mut package, lock);
         }
         package_lock_paths.push(lock.and_then(|lock| lock.path.clone()));
-        if profile_package_dirs.contains(&package.rel_dir) {
+        if is_in_profile {
             profile_packages.push(index);
         } else {
             package.module_package_name = format!("{}#{}", package.name, package.rel_dir);
@@ -212,17 +221,13 @@ pub(crate) fn resolve_cargo_workspaces(
     }
 }
 
-/// The root manifest of each workspace. The primary one, which is that of the
-/// root `Cargo.toml` or else of the first manifest, comes first.
-///
-/// Packages without a `[workspace]` that another package depends on by path come
-/// apart, because their dependents build them. A dependent below the package,
-/// such as `fuzz`, does not count.
-fn workspace_roots<'a>(
+/// The manifests of packages without a `[workspace]` that another package
+/// depends on by path. Their dependents build them. A dependent below the
+/// package, such as `fuzz`, does not count.
+fn shared_manifests<'a>(
     roots_by_manifest: &BTreeMap<&str, &'a ManifestDocument>,
-    documents: &[ManifestDocument],
     static_packages: &BTreeMap<PathBuf, Package>,
-) -> (Vec<&'a ManifestDocument>, Vec<&'a ManifestDocument>) {
+) -> BTreeSet<&'a str> {
     let mut dependency_dirs = BTreeSet::new();
     for (package_dir, package) in static_packages {
         dependency_dirs.extend(
@@ -231,18 +236,36 @@ fn workspace_roots<'a>(
                 .filter(|dependency_dir| !package_dir.starts_with(dependency_dir)),
         );
     }
+    roots_by_manifest
+        .values()
+        .filter(|workspace_root| {
+            workspace_root.value.get("workspace").is_none()
+                && dependency_dirs.contains(&normalize_path(&workspace_root.dir))
+        })
+        .map(|workspace_root| workspace_root.rel_path.as_str())
+        .collect()
+}
+
+/// The root manifest of each workspace, with those of shared packages apart.
+/// The primary one, which is that of the root `Cargo.toml` or else of the first
+/// manifest, comes first even when it is shared. Vendored copies are left out,
+/// unless the scan root is one itself.
+fn workspace_roots<'a>(
+    roots_by_manifest: &BTreeMap<&str, &'a ManifestDocument>,
+    documents: &[ManifestDocument],
+    shared_manifests: &BTreeSet<&str>,
+) -> (Vec<&'a ManifestDocument>, Vec<&'a ManifestDocument>) {
     let mut seen = BTreeSet::new();
     let mut roots = std::iter::once("Cargo.toml")
         .chain(documents.iter().map(|document| document.rel_path.as_str()))
         .filter_map(|manifest_path| roots_by_manifest.get(manifest_path).copied())
-        .filter(|workspace_root| seen.insert(workspace_root.rel_path.as_str()));
+        .filter(|workspace_root| seen.insert(workspace_root.rel_path.as_str()))
+        .filter(|workspace_root| {
+            workspace_root.rel_path == "Cargo.toml" || !is_vendored(workspace_root)
+        });
     let primary = roots.next();
     let (dependency_roots, mut other_roots): (Vec<_>, Vec<_>) = roots
-        .filter(|workspace_root| !is_vendored(workspace_root))
-        .partition(|workspace_root| {
-            workspace_root.value.get("workspace").is_none()
-                && dependency_dirs.contains(&normalize_path(&workspace_root.dir))
-        });
+        .partition(|workspace_root| shared_manifests.contains(workspace_root.rel_path.as_str()));
     other_roots.splice(0..0, primary);
     (other_roots, dependency_roots)
 }

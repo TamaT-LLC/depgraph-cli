@@ -34,6 +34,9 @@ pub(crate) struct Package {
     /// The workspace that has the package as a member, or else the first one
     /// that uses it. Set once all workspaces are known.
     pub workspace_index: usize,
+    /// No workspace has the package for itself; the packages that depend on it
+    /// build it. Set with `workspace_index`.
+    pub is_shared: bool,
     /// The package name in the locators of its modules. Set with
     /// `workspace_index`, because independent workspaces can repeat a name.
     pub module_package_name: String,
@@ -537,6 +540,7 @@ fn parse_package(
         cfg_profile_overrides: cfg_profile_overrides.clone(),
         workspace_member: true,
         workspace_index: 0,
+        is_shared: false,
         module_package_name: name,
         from_metadata: false,
     })

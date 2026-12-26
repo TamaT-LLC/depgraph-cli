@@ -4654,6 +4654,51 @@ fn issue_795_the_primary_workspace_can_turn_on_features_of_another() {
 }
 
 #[test]
+fn issue_795_the_first_package_takes_the_features_of_its_dependents() {
+    let temp = tempfile::tempdir().unwrap();
+    let common = temp.path().join("common");
+    write_independent_package(&common, "common", "[features]\nserver = []\n");
+    fs::write(
+        common.join("src/lib.rs"),
+        "#[cfg(feature = \"server\")]\npub fn serve() {}\n",
+    )
+    .unwrap();
+    let server = temp.path().join("server");
+    write_independent_package(
+        &server,
+        "server",
+        "[dependencies]\ncommon = { path = \"../common\", features = [\"server\"] }\n",
+    );
+    fs::write(
+        server.join("src/lib.rs"),
+        "pub fn run() { common::serve(); }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["server/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_vendored_package_is_not_the_primary_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let vendored = temp.path().join("3rdparty/vendored");
+    write_independent_package(&vendored, "vendored", "");
+    fs::write(vendored.join(".cargo-checksum.json"), "{}").unwrap();
+    write_independent_package(&temp.path().join("app"), "app", "");
+    assert_eq!(
+        package_locators(&scan(temp.path()).unwrap()),
+        ["cargo:app@0.1.0#app"]
+    );
+    // A vendored copy that is itself the scan root is still analyzed.
+    assert_eq!(
+        package_locators(&scan(&vendored).unwrap()),
+        ["cargo:vendored@0.1.0#."]
+    );
+}
+
+#[test]
 fn issue_795_a_dependency_below_a_package_keeps_all_its_targets() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(
@@ -4961,6 +5006,24 @@ fn issue_795_a_broken_lockfile_is_not_replaced_by_that_of_a_dependent() {
     let externals = external_locators(&result);
     assert_eq!(externals.len(), 1, "{externals:?}");
     assert!(!externals.contains("cargo:registry-dep@1.2.3"));
+}
+
+#[test]
+fn issue_795_the_primary_workspace_does_not_use_the_lockfile_of_a_dependent() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(temp.path(), "app", "[dependencies]\nregistry-dep = \"1\"\n");
+    let before = scan(temp.path()).unwrap();
+    let fuzz = temp.path().join("fuzz");
+    write_independent_package(
+        &fuzz,
+        "fuzz",
+        "[dependencies]\napp = { path = \"..\" }\n[workspace]\n",
+    );
+    fs::write(fuzz.join("Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    let after = scan(temp.path()).unwrap();
+    assert_eq!(package_locators(&after).len(), 2);
+    assert_eq!(external_locators(&before).len(), 1);
+    assert_eq!(external_locators(&before), external_locators(&after));
 }
 
 #[test]
