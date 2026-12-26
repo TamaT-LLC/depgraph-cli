@@ -599,9 +599,10 @@ fn sanitize_manifest(
     }
 
     // Cargo searches parent directories for a workspace when a package does
-    // not declare one. Seal a standalone Cargo root as its own workspace so
-    // that lookup cannot escape the worker-owned project subtree.
-    if cargo_root && value.get("workspace").is_none() {
+    // not declare one. Seal a standalone Cargo root and the manifest at the top
+    // as workspaces of their own so that lookup cannot escape the worker-owned
+    // project subtree.
+    if (cargo_root || ledger == "Cargo.toml") && value.get("workspace").is_none() {
         value
             .as_table_mut()
             .ok_or_else(|| failure(ledger, "manifest root is not a TOML table"))?
@@ -1791,6 +1792,32 @@ mod tests {
         assert!(mirror.project_root().join("app/Cargo.toml").is_file());
         assert!(mirror.project_root().join("app/src/lib.rs").is_file());
         assert!(!mirror.project_root().join("testdata/bad").exists());
+    }
+
+    #[test]
+    fn top_manifest_is_sealed_when_a_nested_workspace_depends_on_it() {
+        let temp = tempfile::tempdir().expect("temporary workspace");
+        let root = temp.path().canonicalize().expect("canonical root");
+        let app = document(
+            &root,
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n",
+        );
+        let fuzz = document(
+            &root,
+            "fuzz/Cargo.toml",
+            "[package]\nname='fuzz'\nversion='1.0.0'\nedition='2024'\n[dependencies]\napp = { path = '..' }\n[workspace]\n",
+        );
+        write(&root.join("src/lib.rs"), b"");
+        write(&root.join("fuzz/src/lib.rs"), b"");
+        let mirror = materialize(&root, &root.join("fuzz/Cargo.toml"), &[app, fuzz], None)
+            .expect("nested workspace mirror");
+        let sanitized: Value = toml::from_str(
+            &std::fs::read_to_string(mirror.project_root().join("Cargo.toml"))
+                .expect("sanitized top manifest"),
+        )
+        .expect("sanitized TOML");
+        assert!(sanitized.get("workspace").is_some_and(Value::is_table));
     }
 
     #[test]

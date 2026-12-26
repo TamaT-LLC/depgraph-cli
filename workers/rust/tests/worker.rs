@@ -4596,7 +4596,11 @@ fn issue_795_a_path_dependency_is_analyzed_the_same_whatever_its_name() {
                 "[dependencies]\n{name} = {{ path = \"../{name}\", features = [\"server\"] }}\n"
             ),
         );
-        fs::write(temp.path().join("tool/Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+        fs::write(
+            temp.path().join("tool/Cargo.lock"),
+            lock_of_registry_dependent(name),
+        )
+        .unwrap();
         let dependency = temp.path().join(name);
         write_independent_package(
             &dependency,
@@ -4776,6 +4780,101 @@ fn issue_795_a_broken_lockfile_of_a_shared_package_is_reported() {
 }
 
 #[test]
+fn issue_795_a_shared_package_keeps_its_targets_when_one_user_is_unusable() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    // The glob keeps `bbb`, the first user, out of the project model.
+    for (name, tail) in [
+        ("bbb", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("ccc", ""),
+    ] {
+        write_independent_package(
+            &temp.path().join(name),
+            name,
+            &format!("[dependencies]\nshared = {{ path = \"../shared\" }}\n{tail}"),
+        );
+    }
+    let shared = temp.path().join("shared");
+    // Cargo ignores the profiles of a dependency.
+    write_independent_package(&shared, "shared", "[profile.dev]\npanic = \"abort\"\n");
+    fs::write(
+        shared.join("src/main.rs"),
+        "fn run() {}\nfn main() { run(); }\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    let files = files_with_resolved_calls(&result);
+    for file in ["ccc/src/lib.rs", "shared/src/lib.rs", "shared/src/main.rs"] {
+        assert!(files.contains(file), "{file}: {files:?}");
+    }
+}
+
+#[test]
+fn issue_795_a_borrowed_lockfile_only_gives_the_versions_it_lists_for_the_package() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    let app = temp.path().join("app");
+    write_independent_package(
+        &app,
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    // `app` has the crate through another dependency, not through `shared`.
+    fs::write(app.join("Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    write_independent_package(
+        &temp.path().join("shared"),
+        "shared",
+        "[dev-dependencies]\nregistry-dep = \"0.7\"\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    let externals = external_locators(&result);
+    assert_eq!(externals.len(), 1, "{externals:?}");
+    assert!(!externals.contains("cargo:registry-dep@1.2.3"));
+}
+
+#[test]
+fn issue_795_the_lockfile_of_a_member_is_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    let tools = temp.path().join("tools");
+    write_independent_package(
+        &tools.join("member"),
+        "member",
+        "[dependencies]\nregistry-dep = \"1\"\n",
+    );
+    fs::write(
+        tools.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"member\"]\n",
+    )
+    .unwrap();
+    fs::write(tools.join("member/Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    let result = scan(temp.path()).unwrap();
+    let externals = external_locators(&result);
+    assert_eq!(externals.len(), 1, "{externals:?}");
+    assert!(!externals.contains("cargo:registry-dep@1.2.3"));
+}
+
+#[test]
+fn issue_795_the_primary_workspace_keeps_the_ids_of_the_dependencies_it_builds() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nshared = { path = \"shared\" }\n[workspace]\nexclude = [\"shared\"]\n",
+    );
+    write_independent_package(
+        &temp.path().join("shared"),
+        "shared",
+        "[dependencies]\nregistry-dep = \"1\"\n[workspace]\n",
+    );
+    // `cargo metadata` would write the requirement as `^1`.
+    assert_eq!(
+        external_locators(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["cargo:registry-dep@1"])
+    );
+}
+
+#[test]
 fn issue_795_a_shared_package_turns_on_features_for_each_workspace_that_uses_it() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(&temp.path().join("aaa"), "aaa", "");
@@ -4943,7 +5042,11 @@ fn issue_795_an_excluded_dependency_uses_the_lockfile_of_a_static_workspace() {
             format!("[workspace]\nmembers = [\"{member}\"]\nexclude = [\"shared\"]\n"),
         )
         .unwrap();
-        fs::write(temp.path().join("Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+        fs::write(
+            temp.path().join("Cargo.lock"),
+            lock_of_registry_dependent("shared"),
+        )
+        .unwrap();
         write_independent_package(
             &temp.path().join("app"),
             "app",
@@ -5174,6 +5277,13 @@ fn issue_795_several_unusable_workspaces_do_not_stop_the_hir_of_the_others() {
 }
 
 const REGISTRY_DEP_LOCK: &str = "version = 4\n\n[[package]]\nname = \"registry-dep\"\nversion = \"1.2.3\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+
+/// A lockfile in which a package depends on `registry-dep`.
+fn lock_of_registry_dependent(name: &str) -> String {
+    format!(
+        "{REGISTRY_DEP_LOCK}\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\ndependencies = [\"registry-dep\"]\n"
+    )
+}
 
 fn external_locators(result: &ScanResult) -> BTreeSet<&str> {
     result

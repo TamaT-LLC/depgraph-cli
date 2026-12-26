@@ -4823,10 +4823,11 @@ fn model_packages(
             .iter()
             .find(|user| workspaces.contains(user))
         {
-            // Without its own workspace it is only a path dependency.
+            // Without its own workspace it is only a path dependency, unless it
+            // is shared and so has none.
             model_indices.insert(index, packages.len());
             packages.push(Package {
-                is_analysis_root: false,
+                is_analysis_root: package.is_analysis_root && package.is_shared,
                 workspace_index: *user,
                 ..package.clone()
             });

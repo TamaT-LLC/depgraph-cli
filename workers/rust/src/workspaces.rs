@@ -8,8 +8,8 @@ use crate::{
     cargo_mirror::DocumentIndex,
     manifest::{
         ManifestDocument, Package, non_member_packages, normalize_path, parse_packages_by_dir,
-        patched_package_dirs, select_static_documents, workspace_document_resolver,
-        workspace_identity, workspace_root_of,
+        patched_package_dirs, select_static_documents, workspace_cfg_profile_overrides,
+        workspace_document_resolver, workspace_identity, workspace_root_of,
     },
     metadata::{LockFailure, LockIndex, apply_lock_versions, run_cargo_metadata},
     toolchain::RustToolchainCommands,
@@ -133,6 +133,11 @@ pub(crate) fn resolve_cargo_workspaces(
             let mut user_workspaces = std::mem::take(&mut resolved.user_workspaces);
             user_workspaces.push(index);
             if package.workspace_member && !resolved.workspace_member {
+                if primary_package_dirs.contains(&package.rel_dir) {
+                    // `cargo metadata` writes requirements in another form, which
+                    // would change the IDs of what the primary workspace uses.
+                    package.dependencies = std::mem::take(&mut resolved.dependencies);
+                }
                 *resolved = package;
             }
             resolved.user_workspaces = user_workspaces;
@@ -155,19 +160,18 @@ pub(crate) fn resolve_cargo_workspaces(
         // primary workspace stay dependencies, as they have always been read.
         package.is_analysis_root =
             package.workspace_member || (package.is_shared && !package.is_in_primary_workspace);
-        let own_lock;
-        let lock = match lock_of_users(&package, &locks) {
-            None if !package.is_in_primary_workspace => {
-                own_lock = LockIndex::read(root, &package.dir);
-                record_lockfile(&mut lockfiles, &own_lock);
-                Some(&own_lock)
-            }
-            lock => lock,
+        let lock_path = if let Some((lock, is_borrowed)) = lock_of_users(&package, &locks) {
+            apply_lock_versions(&mut package, lock, is_borrowed);
+            lock.path.clone()
+        } else if package.is_shared {
+            let lock = LockIndex::read(root, &package.dir);
+            record_lockfile(&mut lockfiles, &lock);
+            apply_lock_versions(&mut package, &lock, false);
+            lock.path
+        } else {
+            None
         };
-        if let Some(lock) = lock {
-            apply_lock_versions(&mut package, lock);
-        }
-        package_lock_paths.push(lock.and_then(|lock| lock.path.clone()));
+        package_lock_paths.push(lock_path);
         packages.push(package);
     }
     let (vendored_documents, unlisted_documents) = documents
@@ -195,17 +199,21 @@ fn record_lockfile(lockfiles: &mut BTreeMap<String, Option<LockFailure>>, lock: 
     }
 }
 
-/// The lockfile of the workspaces that build a package.
-fn lock_of_users<'a>(package: &Package, locks: &'a [LockIndex]) -> Option<&'a LockIndex> {
+/// The lockfile of the workspaces that build a package, and whether it is that
+/// of a dependent.
+fn lock_of_users<'a>(package: &Package, locks: &'a [LockIndex]) -> Option<(&'a LockIndex, bool)> {
     if package.is_in_primary_workspace {
-        return locks.first();
+        return locks.first().map(|lock| (lock, false));
     }
     // A package without a lockfile of its own is built with that of the
     // workspace that depends on it.
     std::iter::once(&package.workspace_index)
         .chain(&package.user_workspaces)
-        .map(|user| &locks[*user])
-        .find(|lock| lock.is_present())
+        .map(|user| {
+            let is_borrowed = package.is_shared || *user != package.workspace_index;
+            (&locks[*user], is_borrowed)
+        })
+        .find(|(lock, _)| lock.is_present())
 }
 
 /// The manifests of packages without a `[workspace]` that another package
@@ -329,13 +337,28 @@ fn resolve_from_manifests(
     lock: LockIndex,
 ) -> ResolvedWorkspace {
     let selected = select_static_documents(workspace_root, documents);
+    let (members, dependencies): (Vec<_>, Vec<_>) = selected.iter().partition(|document| {
+        workspace_root_of(document, documents).rel_path == workspace_root.rel_path
+    });
+    let mut packages: Vec<_> = members
+        .into_iter()
+        .filter_map(|document| static_packages.get(&normalize_path(&document.dir)))
+        .cloned()
+        .collect();
+    let (non_members, _) = non_member_packages(
+        &packages,
+        dependencies
+            .into_iter()
+            .map(|document| normalize_path(&document.dir)),
+        static_packages,
+        workspace_document_resolver(workspace_root),
+        &workspace_cfg_profile_overrides(workspace_root),
+    );
+    packages.extend(non_members);
+    packages.sort_by(|left, right| left.manifest_path.cmp(&right.manifest_path));
     ResolvedWorkspace {
         metadata_succeeded: false,
-        packages: selected
-            .iter()
-            .filter_map(|document| static_packages.get(&normalize_path(&document.dir)))
-            .cloned()
-            .collect(),
+        packages,
         documents: selected,
         lock,
     }
@@ -359,6 +382,7 @@ fn add_dependency_packages(
         dirs,
         static_packages,
         workspace_document_resolver(workspace_root),
+        &workspace_cfg_profile_overrides(workspace_root),
     );
     for package in &non_members {
         workspace.documents.extend(

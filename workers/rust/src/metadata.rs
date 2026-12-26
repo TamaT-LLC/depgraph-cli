@@ -211,7 +211,21 @@ impl LockIndex {
         self.path.is_some() || self.failure.is_some()
     }
 
+    /// The version that the lockfile gives to a dependency of one of its own
+    /// packages, or else the only version it has of that name.
     pub fn resolve(&self, owner: &str, owner_version: &str, dependency: &str) -> Option<&str> {
+        self.resolve_listed(owner, owner_version, dependency)
+            .or_else(|| {
+                self.versions_by_name
+                    .get(dependency)
+                    .filter(|versions| versions.len() == 1)
+                    .and_then(|versions| versions.first().map(String::as_str))
+            })
+    }
+
+    /// Like `resolve`, but only when the lockfile lists the dependency for the
+    /// owner.
+    fn resolve_listed(&self, owner: &str, owner_version: &str, dependency: &str) -> Option<&str> {
         self.owner_dependencies
             .get(&(
                 owner.to_owned(),
@@ -219,12 +233,6 @@ impl LockIndex {
                 dependency.to_owned(),
             ))
             .map(String::as_str)
-            .or_else(|| {
-                self.versions_by_name
-                    .get(dependency)
-                    .filter(|versions| versions.len() == 1)
-                    .and_then(|versions| versions.first().map(String::as_str))
-            })
     }
 
     pub(crate) fn source(&self) -> Option<&[u8]> {
@@ -530,6 +538,7 @@ impl CargoMetadata {
             packages.iter().flat_map(Package::path_dependency_dirs),
             static_packages,
             workspace_resolver,
+            &cfg_profile_overrides,
         );
         if !missing.is_empty() {
             bail!("admitted path dependency has no readable confined package manifest");
@@ -787,9 +796,16 @@ fn resolve_safe_tool_on_path(name: &str, root: &Path, path: &OsStr) -> Result<Pa
     bail!("{name} is unavailable on the sanitized PATH")
 }
 
-pub(crate) fn apply_lock_versions(package: &mut Package, lock: &LockIndex) {
+/// Takes the dependency versions from a lockfile. One that is borrowed from a
+/// dependent has no versions for the development dependencies of the package.
+pub(crate) fn apply_lock_versions(package: &mut Package, lock: &LockIndex, is_borrowed: bool) {
+    let resolve = if is_borrowed {
+        LockIndex::resolve_listed
+    } else {
+        LockIndex::resolve
+    };
     for dependency in &mut package.dependencies {
-        if let Some(version) = lock.resolve(&package.name, &package.version, &dependency.package) {
+        if let Some(version) = resolve(lock, &package.name, &package.version, &dependency.package) {
             dependency.version = Some(version.into());
             dependency.locked = true;
         }

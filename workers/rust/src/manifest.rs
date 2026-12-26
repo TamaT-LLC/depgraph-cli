@@ -152,12 +152,13 @@ pub(crate) fn parse_packages(documents: &[ManifestDocument]) -> Vec<Package> {
 
 /// The packages in `dirs` and all their path dependencies, apart from
 /// `packages`. A workspace builds them, but not as members, with its own
-/// resolver. The second value has the directories without a usable manifest.
+/// resolver and profiles. The second value has the directories without a usable manifest.
 pub(crate) fn non_member_packages(
     packages: &[Package],
     dirs: impl IntoIterator<Item = PathBuf>,
     static_packages: &BTreeMap<PathBuf, Package>,
     workspace_resolver: Option<u8>,
+    cfg_profile_overrides: &BTreeSet<String>,
 ) -> (Vec<Package>, Vec<PathBuf>) {
     let mut known_dirs: BTreeSet<_> = packages
         .iter()
@@ -175,6 +176,7 @@ pub(crate) fn non_member_packages(
             non_members.push(Package {
                 workspace_member: false,
                 feature_resolver: workspace_resolver.unwrap_or(package.feature_resolver),
+                cfg_profile_overrides: cfg_profile_overrides.clone(),
                 ..package.clone()
             });
         } else {
@@ -373,7 +375,10 @@ fn wildcard_match(pattern: &str, candidate: &str) -> bool {
         let result = match pattern {
             [] => candidate.is_empty(),
             [b'*', b'*', rest @ ..] => {
-                matches(rest, candidate, cache)
+                // `**/` also stands for no directory at all.
+                rest.strip_prefix(b"/")
+                    .is_some_and(|rest| matches(rest, candidate, cache))
+                    || matches(rest, candidate, cache)
                     || (!candidate.is_empty() && matches(pattern, &candidate[1..], cache))
             }
             [b'*', rest @ ..] => {
@@ -1708,6 +1713,9 @@ mod tests {
         assert!(wildcard_match("crates/*", "crates/member"));
         assert!(!wildcard_match("crates/*", "crates/group/member"));
         assert!(wildcard_match("crates/**", "crates/group/member"));
+        assert!(wildcard_match("crates/**/*", "crates/member"));
+        assert!(wildcard_match("crates/**/*", "crates/group/member"));
+        assert!(!wildcard_match("crates/**/member", "crates/other"));
         assert!(wildcard_match("crates/[a-m]*", "crates/app"));
         assert!(!wildcard_match("crates/[a-m]*", "crates/tool"));
         assert!(wildcard_match("crates/[!a-m]*", "crates/tool"));
