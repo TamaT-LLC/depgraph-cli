@@ -937,7 +937,7 @@ function stableYarnIdentity(value: string, root: string): string {
   // macOS), while a lockfile may retain the lexical checkout path. Normalize
   // absolute file-like references through the repository directory name too.
   if (/(?:portal|link|file):/u.test(repositoryRelative)) {
-    const basename = path.basename(canonicalRoot).replace(/[|\\{}()[\]^$+*?.-]/gu, "\\$&");
+    const basename = path.basename(canonicalRoot).replace(/[|\\{}()[\]^$+*?.]/gu, "\\$&");
     repositoryRelative = repositoryRelative.replace(
       new RegExp(`(?:[A-Za-z]:)?[/\\\\](?:[^/\\\\]+[/\\\\])*${basename}(?=[/\\\\]|$)`, "gu"),
       ".",
