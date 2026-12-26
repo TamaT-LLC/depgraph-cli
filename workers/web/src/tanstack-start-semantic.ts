@@ -25,6 +25,7 @@ import { stableId } from "./ids";
 import { appendGroupedItem } from "./semantic-validation-utils";
 import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
+import { START_PACKAGES, startVersion, type PackageVersions } from "./tanstack-start-version";
 import { declarationFinder, declaredValue, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import { asObject, chainDeclarations, isLocalName, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
@@ -53,7 +54,7 @@ const STARTED_CHAINS: ReadonlyMap<string | undefined, StartedChain> = new Map<st
   ["createMiddleware", { factory: "createMiddleware", defaultType: "function", steps: [] }],
   ["createCsrfMiddleware", { factory: "createMiddleware", defaultType: "request", steps: [] }],
 ]);
-const START_MODULES = new Set(["@tanstack/react-start", "@tanstack/start"]);
+const START_MODULES = new Set(START_PACKAGES);
 
 type Span = {
   start_line: number;
@@ -91,6 +92,22 @@ interface MiddlewareDeclaration extends FileName {
   steps: readonly StartStep[];
   node: GraphNode;
 }
+
+const FILE_START: Span = { start_line: 1, start_column: 1, end_line: 1, end_column: 1 };
+
+/** The reports of a package for which v1 of Start is not certain. */
+const VERSION_REPORTS = {
+  unsupported: (declared: string, versions: readonly string[]) => ({
+    severity: "warning" as const,
+    code: "web.tanstack_start_version_unsupported",
+    message: `TanStack Start server-function semantics are unsupported for declared version ${declared}${versions.length > 0 ? ` (locked: ${versions.join(", ")})` : ""}`,
+  }),
+  assumed: (declared: string, versions: readonly string[]) => ({
+    severity: "info" as const,
+    code: "web.tanstack_start_version_unresolved",
+    message: `TanStack Start version ${declared} ${versions.length > 0 ? `has several locked versions (${versions.join(", ")})` : "has no locked version"}, so the code was read as v1`,
+  }),
+};
 
 /** A route and the file that states it. */
 interface RouteRecord {
@@ -157,6 +174,7 @@ function inheritedPlace(route: GraphNode, treeRouteId: string | undefined): Midd
 
 export interface TanStackStartSemanticInput extends TanStackRouterSemanticInput {
   moduleFile: ModuleFile;
+  packageVersions: PackageVersions;
 }
 
 export interface TanStackStartSemanticResult {
@@ -390,53 +408,6 @@ function breakoutMiddlewareNode(owner: PackageRecord, relativePath: string, layo
   };
 }
 
-interface VersionBound {
-  operator: string | null;
-  version: string;
-}
-
-function isVersionOne({ version }: VersionBound): boolean {
-  return /^v?0*1(?!\d)/iu.test(version);
-}
-
-function isBelowVersionTwo({ operator, version }: VersionBound): boolean {
-  return operator === "<" && /^v?2(?:\.0){0,2}$/iu.test(version);
-}
-
-function targetsSupportedMajor(range: string): boolean {
-  const versionPattern = "v?\\d+(?:\\.(?:\\d+|x|\\*)){0,2}(?:-[0-9A-Za-z.-]+)?";
-  const parseAlternative = (value: string): VersionBound[] | null => {
-    const normalized = value
-      .replace(/^([~^=])\s+/u, "$1")
-      .replace(/(>=|<=|>|<)\s+/gu, "$1")
-      .trim();
-    const simple = normalized.match(new RegExp(`^([~^=])?(${versionPattern})$`, "iu"));
-    if (simple?.[2]) return [{ operator: simple[1] ?? null, version: simple[2] }];
-    const hyphen = normalized.match(new RegExp(`^(${versionPattern})\\s+-\\s+(${versionPattern})$`, "iu"));
-    if (hyphen?.[1] && hyphen[2]) return [
-      { operator: null, version: hyphen[1] },
-      { operator: null, version: hyphen[2] },
-    ];
-    const comparators = normalized.split(/[\s,]+/u).filter(Boolean).map((part) => (
-      part.match(new RegExp(`^(>=|<=|>|<)(${versionPattern})$`, "iu"))
-    ));
-    if (comparators.length === 0 || comparators.some((token) => !token?.[1] || !token[2])) return null;
-    return comparators.map((token) => ({ operator: token![1]!, version: token![2]! }));
-  };
-  const alternatives = range.trim().split("||").map((value) => value.trim()).filter(Boolean);
-  if (alternatives.length === 0) return false;
-  return alternatives.every((alternative) => {
-    const tokens = parseAlternative(alternative) ?? [];
-    return tokens.some(isVersionOne) && tokens.every((token) => isVersionOne(token) || isBelowVersionTwo(token));
-  });
-}
-
-function supportedVersion(owner: PackageRecord): boolean {
-  const range = owner.dependencies.get("@tanstack/react-start")?.range
-    ?? owner.dependencies.get("@tanstack/start")?.range;
-  return typeof range === "string" && targetsSupportedMajor(range);
-}
-
 export function collectTanStackStartSemanticDelta(
   input: TanStackStartSemanticInput,
 ): TanStackStartSemanticResult {
@@ -520,22 +491,26 @@ export function collectTanStackStartSemanticDelta(
     return definition ? input.definitionNode(definition.key) : null;
   };
 
-  const owners = new Map([...input.routeFiles].map((relativePath) => {
-    const owner = input.ownerForPath(relativePath);
-    return [owner.locator, owner];
-  }));
-  for (const owner of owners.values()) {
-    if (supportedVersion(owner)) continue;
+  /** The packages with routes, each with its first route file. */
+  const owners = new Map<string, { owner: PackageRecord; routeFile: string }>();
+  for (const routeFile of input.routeFiles) {
+    const owner = input.ownerForPath(routeFile);
+    if (!owners.has(owner.locator)) owners.set(owner.locator, { owner, routeFile });
+  }
+  const supportedOwners = new Set<string>();
+  for (const [locator, { owner, routeFile }] of owners) {
+    const { declared, versions, support } = startVersion(owner, input.packageVersions);
+    if (support !== "unsupported") supportedOwners.add(locator);
+    if (support === "supported") continue;
+    // The route file keeps the report in the analysis unit that has it. No unit has the manifest and the routes.
     addDiagnostic({
-      severity: "warning",
-      code: "web.tanstack_start_version_unsupported",
-      message: `TanStack Start server-function semantics are unsupported for declared version ${owner.dependencies.get("@tanstack/react-start")?.range ?? owner.dependencies.get("@tanstack/start")?.range ?? "unknown"}`,
+      ...VERSION_REPORTS[support](declared, versions),
       path: owner.manifestPath,
       profile_id: PROFILE_ID,
+      evidence: evidence(routeFile, FILE_START, "tanstack_start_version"),
       properties: { framework_semantic_issue: true },
     });
   }
-  const supportedOwners = new Set([...owners.values()].filter(supportedVersion).map((owner) => owner.locator));
 
   const serverFunctions = new Map<string, ServerFunctionDeclaration>();
   const middleware = new Map<string, MiddlewareDeclaration>();

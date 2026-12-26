@@ -37,6 +37,7 @@ import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic"
 import { collectNextSemanticDelta } from "./next-semantic";
 import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
+import { installedVersions } from "./tanstack-start-version";
 import {
   analyzeTypeScriptProject,
   TYPESCRIPT_COMPILER_VERSION,
@@ -3758,6 +3759,7 @@ export async function scan(
             const file = startModuleFiles.get(`${relativePath}\0${specifier}`);
             return file ? implementationFile(file, compilerSources) : viteOnlyFile(relativePath, specifier, compilerSources);
           },
+          packageVersions: (owner, name) => installedVersions(workspace, owner, name),
           sourceFiles: nativeTypeScript.semanticSourceFiles,
         });
         mergeFrameworkResult("tanstack-start", result);

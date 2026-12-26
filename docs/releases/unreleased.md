@@ -57,3 +57,10 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 親のルートの `server.middleware` を、ルートの親子をたどって受け継ぎます。これまでは、ファイル名が `_auth.` で始まる同じディレクトリのルートだけでした。`_auth/dir.tsx` と、`posts.tsx` の下の `posts.$id.tsx` にも出ます。普通のレイアウトから受け継いだものは `route-inherited-layout` です。親子は `createFileRoute("/_auth/dir")` のルート ID で決めるので、生成器が書き直す前の古い ID のままのファイルは、その ID の親から受け継ぎます。`_auth_/apart.tsx` のように、ディレクトリの形で `_auth` を抜けたルートにも、`_auth_.apart.tsx` と同じく抜けたことを示す `uses_middleware` を出します。
 - ハンドラーが別のファイルから import した関数のときも、その関数への `handled_by` を出します。
 - 別の解析単位にある親のルート、ミドルウェア、`src/start.ts` は読みません。
+
+## TanStack Start の版を lockfile で判定する
+
+- `@tanstack/react-start` を `latest`、`*`、`catalog:` で指定したパッケージでも、サーバー関数とミドルウェアの関係を出します。これまでは `package.json` の文字列だけを見て、メジャー 1 と読めなければ、そのパッケージのサーバー関数をすべて出しませんでした。
+- `package.json` の範囲だけで 1 系かどうかが決まらないときは、lockfile に入っている版で判定します。`>=1.0.0` や `^1.0.0 || ^2.0.0` のように 1 系より広い範囲も、入っている版が 1 系なら読みます。`npm:@tanstack/react-start@^1.170.0` と `workspace:^1.170.0` の範囲も読みます。
+- `package.json` からも lockfile からも版が決まらないときは、1 系として読み、`web.tanstack_start_version_unresolved` で報告します。lockfile がなく、版が `pnpm-workspace.yaml` の `catalog` にだけ書いてあるときも同じです。
+- 対象外の版を報告する `web.tanstack_start_version_unsupported` が、`scan` の結果に出るようになりました。
