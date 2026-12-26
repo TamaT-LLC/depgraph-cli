@@ -700,8 +700,6 @@ fn regex_can_start(tokens: &[Token<'_>], before: &str, elements: Elements) -> bo
                 | "delete"
                 | "do"
                 | "else"
-                | "in"
-                | "instanceof"
                 | "return"
                 | "throw"
                 | "typeof"
@@ -936,10 +934,15 @@ mod tests {
 
     #[test]
     fn a_quote_without_an_end_hides_one_line() -> Result<()> {
-        let text = "<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
+        let text = "<Fade in />; import(\"./after-property\");\n<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
         assert_eq!(
             extract(text)?,
-            ["./after-slash", "./after-text", "./after-value"]
+            [
+                "./after-property",
+                "./after-slash",
+                "./after-text",
+                "./after-value"
+            ]
         );
         Ok(())
     }
