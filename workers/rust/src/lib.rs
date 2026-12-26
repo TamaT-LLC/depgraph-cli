@@ -20,7 +20,8 @@ mod toolchain;
 mod workspaces;
 
 pub use emit::{
-    EvidenceEncoding, build_events, emit_events, write_events, write_events_with_encoding,
+    EvidenceEncoding, build_events, emit_events, write_compact_ndjson, write_events,
+    write_events_with_encoding, write_ndjson,
 };
 pub use scanner::{
     FileCoverage, HirMode, ScanPhaseMetric, ScanResult, scan, scan_with_inventory_file,

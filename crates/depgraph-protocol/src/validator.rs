@@ -1097,16 +1097,17 @@ impl<T: fmt::Display> fmt::Display for SuffixedOwner<T> {
 
 /// The 1-based source range that a semantic ID is made of.
 #[derive(Clone, Copy, Debug)]
-struct SourceSpan {
-    start_line: u32,
-    start_column: u32,
-    end_line: u32,
-    end_column: u32,
+pub struct SourceSpan {
+    pub start_line: u32,
+    pub start_column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
 }
 
 impl SourceSpan {
     /// The range of `evidence`, if all of it is known.
-    fn of_evidence(evidence: &Evidence) -> Option<Self> {
+    #[must_use]
+    pub fn of_evidence(evidence: &Evidence) -> Option<Self> {
         Some(Self {
             start_line: evidence.start_line?,
             start_column: evidence.start_column?,
@@ -3011,6 +3012,49 @@ fn validate_identity_span(span: &Value, node_id: &str) -> Result<(), ProtocolErr
         ));
     }
     Ok(())
+}
+
+/// The ID that the semantic contract requires of an edge of a dependency site.
+#[must_use]
+pub fn semantic_edge_id(kind: &str, site_id: &str, target: &str) -> String {
+    format_stable_id("edge", &semantic_edge_id_digest(kind, site_id, target))
+}
+
+/// The ID that the semantic contract requires of a definition relation.
+#[must_use]
+pub fn semantic_definition_relation_id(
+    condition: &Condition,
+    kind: &str,
+    path: &str,
+    logical_profile_id: &str,
+    source: &str,
+    span: SourceSpan,
+    target: &str,
+) -> String {
+    let digest = semantic_definition_relation_id_digest(
+        condition,
+        kind,
+        path,
+        logical_profile_id,
+        source,
+        span,
+        target,
+    );
+    format_stable_id("edge", &digest)
+}
+
+/// The ID that the semantic contract requires of a dependency site.
+#[must_use]
+pub fn semantic_site_id(
+    condition: &Condition,
+    kind: &str,
+    path: &str,
+    logical_profile_id: &str,
+    source: &str,
+    span: SourceSpan,
+) -> String {
+    let digest = semantic_site_id_digest(condition, kind, path, logical_profile_id, source, span);
+    format_stable_id("site", &digest)
 }
 
 fn semantic_edge_id_digest(kind: &str, site_id: &str, target: &str) -> [u8; 32] {
