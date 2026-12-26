@@ -439,7 +439,7 @@ test("worker emits deterministic protocol graph without executing project code",
   const productComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "Product");
   const clientComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "ClientPanel");
   const lazyComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "LazyPanel");
-  const getComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "GET");
+  const pingHandler = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "ping");
   const sharedHandlerRoute = frameworkNodes.find((node) => (
     node.kind === "route"
     && node.properties.canonical_identity?.route_pattern === "/shop/api/shared"
@@ -452,7 +452,7 @@ test("worker emits deterministic protocol graph without executing project code",
   assert.equal(productComponent?.properties.runtime, "edge");
   assert.equal(clientComponent?.properties.environment, "browser");
   assert.deepEqual(clientComponent?.properties.directives, ["use client"]);
-  assert.deepEqual(getComponent?.properties.directives, ["use server"]);
+  assert.deepEqual(pingHandler?.properties.directives, ["use server"]);
   assert.deepEqual(
     sharedHandlerComponents.map((node) => node.properties.component_kind).sort(),
     ["next-app-route-handler-get", "next-app-route-handler-post"],
@@ -463,7 +463,7 @@ test("worker emits deterministic protocol graph without executing project code",
     edge.kind === kind && edge.source === sourceId && edge.target === targetId
   ));
   const clientBoundary = frameworkEdge("client_boundary", productComponent?.id, clientComponent?.id);
-  const serverBoundary = frameworkEdge("server_boundary", getComponent?.id, getComponent?.id);
+  const serverBoundary = frameworkEdge("server_boundary", pingHandler?.id, pingHandler?.id);
   const literalDynamicRender = frameworkEdge("renders", productComponent?.id, lazyComponent?.id);
   const sharedHandlerIds = new Set(sharedHandlerComponents.map((node) => node.id));
   const sharedHandlerRenders = frameworkEdges.filter((edge) => (
@@ -3513,6 +3513,114 @@ test("Next compound pageExtensions remove the full suffix in App and Pages route
   assert.equal(result.events.at(-1)?.coverage.unsupported_syntax, 0);
   assert.deepEqual(result.events.at(-1)?.coverage.completeness, []);
   assert.ok(!result.events.some((event) => event.site?.kind === "unsupported_route_source"));
+});
+
+test("Next Pages Router API routes resolve their default export handler", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-api-route-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "next-api", dependencies: { next: "16.5.3" } }),
+    "pages/api/hello.js": "export default function handler(req, res) { res.status(200).json({ ok: true }); }\n",
+    "pages/api/named.js": "export function GET() {}\nexport default function named(req, res) { res.end(); }\n",
+    "pages/api/renamed.js": "function renamed(req, res) { res.end(); }\nexport { renamed as default };\n",
+    "pages/api/service.js": "class Service { service() {} }\nconst service = () => new Service().service();\nexport default service;\n",
+    "pages/api/job.js": "export default function job() { class Job { run() {} } new Job().run(); }\n",
+    "pages/api/anonymous.js": "export default async () => { class Task { start() {} } new Task().start(); };\n",
+    "pages/api/class.js": "export default class Service { handle() {} }\n",
+    "pages/api/typed.ts": "function typed() {}\nexport default (typed as Function) satisfies Function;\n",
+    "pages/api/shared.js": "export { default } from \"../../server/shared\";\n",
+    "server/shared.js": "\n\n\nexport default function shared(req, res) { res.end(); }\n",
+    "app/api/alias/route.js": "function handle() {}\nexport { handle as PUT };\n",
+    "app/api/ok/route.js": "export async function GET() { return Response.json({ ok: true }); }\nexport default function ignored() {}\n",
+  };
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+
+  const { events } = await run("next-api-route", root);
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  const edges = events
+    .filter((event) => event.edge?.phase === "semantic" && ["renders", "route_entry"].includes(event.edge.kind))
+    .map((event) => event.edge);
+  assert.deepEqual(edges.map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(), [
+    "renders next:app:route:/api/alias -> handle",
+    "renders next:app:route:/api/ok -> GET",
+    "renders next:pages:api-route:/api/hello -> handler",
+    "renders next:pages:api-route:/api/job -> job",
+    "renders next:pages:api-route:/api/named -> named",
+    "renders next:pages:api-route:/api/renamed -> renamed",
+    "renders next:pages:api-route:/api/service -> service",
+    "renders next:pages:api-route:/api/shared -> shared",
+    "renders next:pages:api-route:/api/typed -> typed",
+    "route_entry GET -> next:app:route:/api/ok",
+    "route_entry handle -> next:app:route:/api/alias",
+    "route_entry handler -> next:pages:api-route:/api/hello",
+    "route_entry job -> next:pages:api-route:/api/job",
+    "route_entry named -> next:pages:api-route:/api/named",
+    "route_entry pages/api/anonymous.js -> next:pages:api-route:/api/anonymous",
+    "route_entry pages/api/class.js -> next:pages:api-route:/api/class",
+    "route_entry renamed -> next:pages:api-route:/api/renamed",
+    "route_entry service -> next:pages:api-route:/api/service",
+    "route_entry shared -> next:pages:api-route:/api/shared",
+    "route_entry typed -> next:pages:api-route:/api/typed",
+  ]);
+  // The evidence of a re-exported handler stays inside the file that it names.
+  const reexported = edges.filter((edge) => edge.evidence[0].path === "pages/api/shared.js");
+  assert.deepEqual(reexported.map((edge) => edge.evidence[0].start_line), [1, 1]);
+  // An anonymous function has no name to link, and the class in its body is not the handler.
+  assert.deepEqual(
+    events.filter((event) => event.diagnostic?.code === "web.next_component_export_unresolved").map((event) => event.diagnostic.path),
+    ["pages/api/class.js", "pages/api/anonymous.js"],
+  );
+  // Next also loads the files whose handler has no edge, or comes from another file.
+  assert.deepEqual(
+    events.filter((event) => event.edge?.kind === "loads" && event.edge.phase === "semantic").map((event) => names.get(event.edge.target)).sort(),
+    ["pages/api/anonymous.js", "pages/api/class.js", "pages/api/shared.js"],
+  );
+  // A Pages Router handler branches on the method at run time, so no edge claims one.
+  const methodRenders = edges.filter((edge) => edge.kind === "renders" && JSON.stringify(edge.condition).includes('"next.method"'));
+  assert.deepEqual(methodRenders.map((edge) => names.get(edge.target)).sort(), ["GET", "handle"]);
+});
+
+test("Next keeps its graph when an API route renders a class component", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-api-class-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "next-api-class", dependencies: { next: "16.5.3" } }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "preserve", moduleResolution: "bundler", paths: { "@/*": ["./*"] } } }),
+    "emails/mail.tsx": "export class Mail { render() { return null; } }\n",
+    "pages/api/mail.tsx": 'import { Mail } from "../../emails/mail";\nexport default function mail() { return <Mail />; }\n',
+    "pages/api/alias.tsx": 'import { Mail } from "@/emails/mail";\nexport default function alias() { return <Mail />; }\n',
+  };
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+
+  const { events } = await run("next-api-class", root);
+  assert.deepEqual(
+    events.filter((event) => event.diagnostic?.code.startsWith("web.next_")).map((event) => [event.diagnostic.code, event.diagnostic.path]).sort(),
+    [
+      ["web.next_component_import_unresolved", "pages/api/alias.tsx"],
+      ["web.next_component_import_unresolved", "pages/api/mail.tsx"],
+    ],
+  );
+});
+
+test("Next resolves a renamed default export of a page without an API route in the project", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-renamed-page-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, "pages"));
+  await writeFile(path.join(root, "package.json"), JSON.stringify({ name: "next-renamed-page", dependencies: { next: "16.5.3" } }));
+  await writeFile(path.join(root, "pages/index.jsx"), "function Home() { return null; }\nexport { Home as default };\n");
+
+  const { events } = await run("next-renamed-page", root);
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  assert.deepEqual(
+    events.filter((event) => event.edge?.kind === "renders").map((event) => names.get(event.edge.target)),
+    ["Home"],
+  );
 });
 
 test("Astro Markdown and MDX routes report unsupported dependency inventory without parsing their bodies", async (context) => {

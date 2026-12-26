@@ -34,7 +34,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic";
-import { collectNextSemanticDelta } from "./next-semantic";
+import { collectNextSemanticDelta, nextEntryExportNames } from "./next-semantic";
 import { collectTanStackRouterSemanticDelta } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
 import {
@@ -2507,10 +2507,13 @@ function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: Ana
   }));
 }
 
-function astroEndpointExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
-  return entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint")
-    ? ASTRO_HTTP_METHODS.map((method) => [method])
-    : [];
+/** Exports that the framework calls, so no import in the project has to name them. */
+function routeExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
+  const hasAstroEndpoint = entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint");
+  const nextExportNames = entries
+    .filter((entry) => entry.framework === "next")
+    .flatMap(nextEntryExportNames);
+  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames])].map((name) => [name]);
 }
 
 function projectAnalysisUnitModel(
@@ -3260,7 +3263,7 @@ export async function scan(
     progress,
     {
       externalDeclarations: externalDeclarations.files,
-      moduleExportPaths: astroEndpointExportPaths(outputRouteEntries),
+      moduleExportPaths: routeExportPaths(outputRouteEntries),
       frameworkConfigPaths,
       deferDependencyValidation: true,
       ...(analysisUnit === null ? {} : {

@@ -692,3 +692,60 @@ test("Next source batches keep the wrappers and shared routes that other batches
     "next:pages:page:/report -> next:pages:_app:/_next/special/_app",
   ]);
 });
+
+test("a Next API route that re-exports a handler of another batch keeps the results of its batch", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-next-api-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents: Record<string, string> = {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "preserve", moduleResolution: "bundler", paths: { "@/*": ["./*"] } } }),
+    "package.json": JSON.stringify({ name: "next-api-batch", dependencies: { next: "16.5.3" } }),
+    "pages/api/own.ts": "export default function own() {}\n",
+    "pages/api/shared.ts": 'export { default } from "../../server/shared";\n',
+    "app/api/mixed/route.ts": 'export { GET } from "../../../server/shared";\nexport function POST() {}\n',
+    "pages/api/mail.tsx": 'import Welcome from "@/server/welcome";\nexport default function mail() { return <Welcome />; }\n',
+    // This page uses the component of the other batch, but does not render it.
+    "pages/member.tsx": 'import ui from "@/server/welcome";\nexport default function Member() { return <ui.Card />; }\n',
+    "pages/label.tsx": 'import Welcome, { label, type Text } from "@/server/welcome";\nexport default function Label() { const text: Text = label(); return <label>{Welcome.name}{text}<svg:rect /></label>; }\n',
+    "server/shared.ts": "export default function shared() {}\nexport function GET() {}\n",
+    "server/welcome.tsx": "export default function Welcome() { return null; }\nWelcome.Card = Welcome;\nexport interface Text {}\nexport function label() { return 1; }\n",
+  };
+  for (const [relative, content] of Object.entries(contents)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-api-batch", adapter: "web",
+    unit_root: ".", source_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "pages/label.tsx", "pages/member.tsx"],
+    context_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "pages/label.tsx", "pages/member.tsx", "server/shared.ts", "server/welcome.tsx"], auxiliary_paths: ["package.json", "tsconfig.json"],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
+    context_fingerprint: "d".repeat(64),
+  }));
+  const names = new Map(model.nodes.map((node) => [node.id, node.display_name]));
+  // The directives of the other file are unknown here, so the batch reports these routes as incomplete.
+  assert.deepEqual(
+    model.diagnostics.filter((diagnostic) => diagnostic.code.startsWith("web.next_")).map((diagnostic) => [diagnostic.code, diagnostic.path]).sort(),
+    [
+      ["web.next_component_export_unresolved", "app/api/mixed/route.ts"],
+      ["web.next_component_export_unresolved", "pages/api/shared.ts"],
+      ["web.next_component_import_unresolved", "pages/api/mail.tsx"],
+      ["web.next_component_import_unresolved", "pages/member.tsx"],
+    ],
+  );
+  assert.deepEqual(
+    model.edges.filter((edge) => edge.phase === "semantic" && ["renders", "route_entry"].includes(edge.kind))
+      .map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(),
+    [
+      "renders next:app:route:/api/mixed -> POST",
+      "renders next:pages:api-route:/api/mail -> mail",
+      "renders next:pages:api-route:/api/own -> own",
+      "renders next:pages:page:/label -> Label",
+      "renders next:pages:page:/member -> Member",
+      "route_entry Label -> next:pages:page:/label",
+      "route_entry Member -> next:pages:page:/member",
+      "route_entry POST -> next:app:route:/api/mixed",
+      "route_entry mail -> next:pages:api-route:/api/mail",
+      "route_entry own -> next:pages:api-route:/api/own",
+      "route_entry pages/api/shared.ts -> next:pages:api-route:/api/shared",
+    ],
+  );
+});

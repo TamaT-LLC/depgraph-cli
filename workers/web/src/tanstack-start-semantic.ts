@@ -30,6 +30,7 @@ import {
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
   type FrameworkSemanticDelta,
+  hasModifier,
 } from "./framework-semantic";
 import { stableId } from "./ids";
 import type { RouteEntry } from "./routes";
@@ -234,11 +235,6 @@ function identifierText(expression: Expression | null): string | null {
   if (!expression) return null;
   const value = unwrap(expression);
   return isIdentifier(value) ? value.text : null;
-}
-
-function hasModifier(node: Node, kind: SyntaxKind): boolean {
-  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
-  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
 }
 
 
