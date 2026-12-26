@@ -723,13 +723,8 @@ export function collectTanStackRouterSemanticDelta(
 
   // As for the parents in `discoverTanStack`, only the route files and the generated tree of one package corroborate
   // each other. The tree of the package around it also lists the routes of a nested package.
-  const patternKey = (relativePath: string, pattern: string): string => `${input.ownerForPath(relativePath).id}\0${pattern}`;
-  const packagePattern = (entry: RouteEntry): string => patternKey(entry.relativeFile, entry.pattern);
+  const packagePattern = (entry: RouteEntry): string => `${input.ownerForPath(entry.relativeFile).id}\0${entry.pattern}`;
   const sourcePatterns = new Set(input.repositoryEntries.filter(isTanStackFileRoute).map(packagePattern));
-  /** A layout has the URL of its parent. A virtual route and the file route of its file are one route, and the file defines it. */
-  const isNavigable = ({ type }: VirtualRoute, { pattern, relativePath }: SemanticRoute): boolean => (
-    type !== "layout" && !sourcePatterns.has(patternKey(relativePath, pattern))
-  );
   const generatedPatterns = new Set(input.repositoryEntries.filter(({ generated }) => generated).map(packagePattern));
   const fileRouteNode = (entry: RouteEntry, declaration: RouteDeclaration | null): GraphNode => {
     const owner = input.ownerForPath(entry.relativeFile);
@@ -1088,22 +1083,25 @@ export function collectTanStackRouterSemanticDelta(
     ));
     return { node, relativePath, declaration: null, entry: null, pattern };
   };
-  const addVirtualRouteFile = (route: GraphNode, { path: file, node }: VirtualRouteFile, source: VirtualRouteSource): void => {
+  const virtualRouteFile = ({ file }: VirtualRoute, source: VirtualRouteSource): GraphNode | null => {
+    if (!file) return null;
     // The unit of this package does not rerun when a file of another package changes.
     const owner = input.ownerForPath(source.relativePath);
-    const target = source.routesDirectories
-      .map((directory) => path.posix.join(directory, file))
+    return source.routesDirectories
+      .map((directory) => path.posix.join(directory, file.path))
       .filter((candidate) => input.ownerForPath(candidate) === owner)
       .map((candidate) => input.repositoryFileNode(candidate))
-      .find((candidate) => candidate !== null);
+      .find((candidate) => candidate !== null) ?? null;
+  };
+  const addVirtualRouteFile = (route: GraphNode, { path: file, node }: VirtualRouteFile, target: GraphNode | null, relativePath: string): void => {
     const [status, reason] = target ? ["resolved", null] as const : ["unresolved", "tanstack_virtual_route_file_not_in_package"] as const;
     addRelation(
       route,
       [target ?? input.unknownTarget()],
       "loads",
       file || "<virtual-file>",
-      source.relativePath,
-      spanFor(input.sources.get(source.relativePath)!, node),
+      relativePath,
+      spanFor(input.sources.get(relativePath)!, node),
       condition("server", { "tanstack.hook": "virtual-file" }),
       "server",
       "tanstack_virtual_route_file",
@@ -1111,12 +1109,33 @@ export function collectTanStackRouterSemanticDelta(
       reason,
     );
   };
+  const fileRoutePatterns = new Set(input.repositoryEntries.filter(isTanStackFileRoute).map(({ relativeFile, pattern }) => `${relativeFile}\0${pattern}`));
+  /** A layout has the URL of its parent. A virtual route and the file route of its file are one route, and the file defines it. */
+  const isNavigable = ({ type }: VirtualRoute, { pattern }: SemanticRoute, file: GraphNode | null): boolean => (
+    type !== "layout" && !fileRoutePatterns.has(`${String(file?.properties.path)}\0${pattern}`)
+  );
+  const addVirtualParent = ({ node, relativePath }: SemanticRoute, parent: { route: SemanticRoute; id: string }, span: Span): void => {
+    // The index of `route("/")` has the ID and the URL of that route.
+    if (parent.route.node.id === node.id) return;
+    addRelation(
+      node,
+      [parent.route.node],
+      "parent_route",
+      parent.route.pattern,
+      relativePath,
+      span,
+      condition("server", { "tanstack.parent_basis": "virtual-registration", "tanstack.parent_route_id": parent.id }),
+      "server",
+      "tanstack_virtual_parent_registration",
+    );
+  };
   /** Adds one route of a virtual tree with the routes below it. */
   const addVirtualRoute = (route: VirtualRoute, parent: { route: SemanticRoute; id: string } | null, source: VirtualRouteSource): void => {
     const { relativePath } = source;
     const semantic = virtualRoute(route, source);
     const span = spanFor(input.sources.get(relativePath)!, route.node);
-    if (isNavigable(route, semantic)) appendRoute(semantic);
+    const file = virtualRouteFile(route, source);
+    if (isNavigable(route, semantic, file)) appendRoute(semantic);
     addRelation(
       input.repositoryFileNode(relativePath)!,
       [semantic.node],
@@ -1129,18 +1148,8 @@ export function collectTanStackRouterSemanticDelta(
       "server",
       "tanstack_virtual_route_entry",
     );
-    if (parent) addRelation(
-      semantic.node,
-      [parent.route.node],
-      "parent_route",
-      parent.route.pattern,
-      relativePath,
-      span,
-      condition("server", { "tanstack.parent_basis": "virtual-registration", "tanstack.parent_route_id": parent.id }),
-      "server",
-      "tanstack_virtual_parent_registration",
-    );
-    if (route.file) addVirtualRouteFile(semantic.node, route.file, source);
+    if (parent) addVirtualParent(semantic, parent, span);
+    if (route.file) addVirtualRouteFile(semantic.node, route.file, file, relativePath);
     route.children.forEach((child) => { addVirtualRoute(child, { route: semantic, id: route.type === "root" ? "__root__" : route.routeId }, source); });
   };
   for (const source of input.virtualRouteSources) {

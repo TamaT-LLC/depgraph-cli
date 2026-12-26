@@ -3,6 +3,7 @@ import {
   isArrayLiteralExpression,
   isAsExpression,
   isBinaryExpression,
+  isBindingElement,
   isCallExpression,
   isElementAccessExpression,
   isExportAssignment,
@@ -22,15 +23,18 @@ import {
   isVariableStatement,
   type ArrayLiteralExpression,
   type BinaryExpression,
+  type BindingElement,
   type CallExpression,
   type ElementAccessExpression,
   type Expression,
   type Node,
   type NonNullExpression,
   type ObjectLiteralExpression,
+  type ParameterDeclaration,
   type PropertyAccessExpression,
   type SourceFile,
   type Statement,
+  type VariableDeclaration,
   NodeFlags,
   SyntaxKind,
 } from "typescript/unstable/ast";
@@ -127,8 +131,12 @@ function changedVariable(node: Node): string[] {
   return isPropertyAccessExpression(node) && ARRAY_CHANGES.has(node.name.text) ? rootVariable(node.expression) : [];
 }
 
+const isDeclaration = (node: Node): node is VariableDeclaration | ParameterDeclaration | BindingElement => (
+  isVariableDeclaration(node) || isParameterDeclaration(node) || isBindingElement(node)
+);
+
 function declaredVariable(node: Node): string[] {
-  return (isVariableDeclaration(node) || isParameterDeclaration(node)) && isIdentifier(node.name) ? [node.name.text] : [];
+  return isDeclaration(node) && node.name && isIdentifier(node.name) ? [node.name.text] : [];
 }
 
 /** Variables whose declaration does not tell their value: one is changed later, and another shares its name with a second one. */
@@ -304,6 +312,10 @@ function rootPosition({ type }: RouteParts): VirtualRoutePosition | null {
   return type === "root" ? { routeId: "/", url: "/" } : null;
 }
 
+function isPathless({ type }: RouteParts, segment: string): boolean {
+  return type === "layout" || (segment !== "" && segment.replace(ROUTE_GROUP, "") === "");
+}
+
 function childPosition(
   parts: RouteParts,
   parent: VirtualRoutePosition,
@@ -314,7 +326,7 @@ function childPosition(
   if (segment === null) return null;
   return {
     routeId: joinPath(parent.routeId, segment),
-    url: parts.type === "layout" ? parent.url : joinPath(parent.url, segment.replace(ROUTE_GROUP, "")),
+    url: isPathless(parts, segment) ? parent.url : joinPath(parent.url, segment.replace(ROUTE_GROUP, "")),
   };
 }
 

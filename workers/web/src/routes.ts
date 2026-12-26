@@ -847,7 +847,9 @@ function isVirtualSubtreeFile(file: string): boolean {
 }
 
 function repositoryModule(fileIndex: RouteFileIndex, target: string): string | null {
-  return fileBaseCandidates(target).find((file) => fileIndex.byDir.get(path.dirname(file))?.includes(file)) ?? null;
+  // A declaration file states no value.
+  const candidates = fileBaseCandidates(target).filter((file) => !/\.d\.[cm]?ts$/u.test(file));
+  return candidates.find((file) => fileIndex.byDir.get(path.dirname(file))?.includes(file)) ?? null;
 }
 
 /** The file that holds the tree of a config, with the exports that can hold it. */
