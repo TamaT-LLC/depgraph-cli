@@ -27,7 +27,7 @@ export interface RouteEntry {
 
 const TANSTACK_ROOT_ROUTE_ID = "__root__";
 
-function isTanStackEntry(entry: RouteEntry): boolean {
+export function isTanStackEntry(entry: RouteEntry): boolean {
   return entry.framework.startsWith("tanstack-");
 }
 
@@ -87,7 +87,7 @@ function isTanStackRoutePieceFile(relativeFile: string): boolean {
   return TANSTACK_ROUTE_PIECE_SEGMENT.test(`${dir}/${name}`);
 }
 
-function isTanStackRootFile(relativeFile: string): boolean {
+export function isTanStackRootFile(relativeFile: string): boolean {
   return path.posix.parse(relativeFile).name === "__root";
 }
 
@@ -450,7 +450,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
         }
       } else if (hasProperty(source, "srcDir")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "Astro srcDir is not a static string literal", path: relativeFile });
     }
-    if (/^(?:vite|tanstack|router)\.config\./u.test(name)) {
+    if (isTanStackConfigFile(name)) {
       const configuredBase = literalProperty(source, "basepath") ?? literalProperty(source, "basePath");
       if (configuredBase !== null) {
         tanstackBasePath = canonicalBasePath(configuredBase, "basepath", relativeFile, diagnostics);
@@ -814,11 +814,23 @@ function generatedParentIds(source: string): Map<string, string> {
   }));
 }
 
+/** Whether the file name is one of the configs that can set up TanStack routes. */
+export function isTanStackConfigFile(file: string): boolean {
+  return /^(?:vite|tanstack|router)\.config\./u.test(path.posix.basename(file));
+}
+
+export type TanStackFramework = "tanstack-router" | "tanstack-start";
+
+/** The TanStack framework that a package declares as a dependency. Start contains Router, so it wins. */
+export function tanStackDependency(record: PackageRecord): TanStackFramework | null {
+  if (hasDependency(record, ["@tanstack/start", "@tanstack/react-start"])) return "tanstack-start";
+  return hasDependency(record, ["@tanstack/react-router", "@tanstack/router-core"]) ? "tanstack-router" : null;
+}
+
 async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace, config: StaticRouteConfig): Promise<{ entries: RouteEntry[]; drift: RouteDrift | null }> {
   const { root } = workspace;
-  const isStart = hasDependency(record, ["@tanstack/start", "@tanstack/react-start"]);
-  if (!isStart && !hasDependency(record, ["@tanstack/react-router", "@tanstack/router-core"])) return { entries: [], drift: null };
-  const framework: RouteEntry["framework"] = isStart ? "tanstack-start" : "tanstack-router";
+  const framework = tanStackDependency(record);
+  if (framework === null) return { entries: [], drift: null };
   const entries: RouteEntry[] = [];
   const staticPatterns = new Set<string>();
   const generatedPatterns = new Set<string>();

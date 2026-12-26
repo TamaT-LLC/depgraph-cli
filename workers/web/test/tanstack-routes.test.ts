@@ -40,13 +40,16 @@ type Stage = "syntax" | "semantic";
 /** Scans one package as units of at most `unitSources` sources, as the core does when it splits a large package. */
 async function scanUnits(root: string, stage: Stage, unitSources: number): Promise<ScanModel[]> {
   const files = await walkFiles(root);
-  const sources = files.map((file) => path.relative(root, file)).filter((file) => /\.tsx?$/u.test(file)).sort();
+  const scripts = files.map((file) => path.relative(root, file)).filter((file) => /\.tsx?$/u.test(file)).sort();
+  const isConfig = (file: string): boolean => file === "vite.config.ts";
+  const sources = scripts.filter((file) => !isConfig(file));
   const chunkCount = Math.ceil(sources.length / unitSources);
   const models: ScanModel[] = [];
   for (let index = 0; index < chunkCount; index += 1) {
     models.push(await scan(root, files, [], undefined, parseAnalysisUnitRequest({
       contract_version: "depgraph-analysis-unit-v2", unit_id: "web:split", adapter: "web", unit_root: ".",
-      source_paths: sources.slice(index * unitSources, (index + 1) * unitSources), context_paths: sources, auxiliary_paths: [],
+      source_paths: sources.slice(index * unitSources, (index + 1) * unitSources), context_paths: sources,
+      auxiliary_paths: index === 0 && stage === "semantic" ? scripts.filter(isConfig) : [],
       stage, chunk_id: `chunk-${index}`, chunk_index: index, chunk_count: chunkCount, context_fingerprint: "a".repeat(64),
     })));
   }
@@ -514,4 +517,165 @@ test("a generated route tree corroborates only the parent that it registers", as
     "src/routes/_auth/moved.tsx": false,
     "src/routes/_auth/new.tsx": false,
   });
+});
+
+const codeRoutes = [
+  'import { createRootRoute, createRoute, createRouter } from "@tanstack/react-router";',
+  "const rootRoute = createRootRoute();",
+  'const aboutRoute = createRoute({ getParentRoute: () => rootRoute, path: "about" });',
+  "export const router = createRouter({ routeTree: rootRoute.addChildren([aboutRoute]) });",
+].join("\n");
+const startDependencies = { "@tanstack/react-router": "1.172.1", "@tanstack/react-start": "1.170.3" };
+
+/** Pattern and kind of the routes that a framework collector emits, once the detection, the ledger and the collectors agree. */
+function detectedRoutes(model: ScanModel, frameworks: readonly string[], label: string): string[] {
+  assert.deepEqual(model.detectedFrameworks, frameworks, label);
+  assert.deepEqual(model.frameworkSemantic.completionLedger.map((entry) => entry.framework), frameworks, label);
+  assert.deepEqual(model.frameworkSemantic.emittedFrameworks, frameworks, label);
+  assert.deepEqual(model.frameworkSemantic.pendingFrameworks, [], label);
+  if (frameworks.length === 0) assert.equal(model.frameworkSemantic.sites, 0, label);
+  return model.nodes.filter((node) => node.kind === "route" && node.properties.route_kind !== undefined)
+    .map((node) => `${node.properties.framework} ${node.properties.route_kind} ${node.properties.route_pattern}`)
+    .sort();
+}
+
+test("routes written only in code are detected with and without a config or a file route", async (context) => {
+  const about = (framework: string): string[] => [`${framework} tanstack-code-root-route /`, `${framework} tanstack-code-route /about`];
+  const cases: Array<{ label: string; files: Files; frameworks: string[]; routes: string[] }> = [
+    { label: "no config", files: {}, frameworks: ["tanstack-router"], routes: about("tanstack-router") },
+    { label: "config", files: { "vite.config.ts": "export default {};" }, frameworks: ["tanstack-router"], routes: about("tanstack-router") },
+    {
+      label: "file route",
+      files: { "vite.config.ts": "export default {};", "src/routes/zz.tsx": fileRoute("/zz") },
+      frameworks: ["tanstack-router"],
+      routes: [...about("tanstack-router"), "tanstack-router tanstack-file-route /zz"],
+    },
+    {
+      label: "Start",
+      files: { "package.json": manifest("code", startDependencies), "vite.config.ts": "export default {};" },
+      frameworks: ["tanstack-start"],
+      routes: about("tanstack-start"),
+    },
+  ];
+  for (const { label, files, frameworks, routes } of cases) {
+    const root = await project(context, { "package.json": manifest("code"), "src/main.tsx": codeRoutes, ...files });
+    assert.deepEqual(detectedRoutes(await scanWhole(root), frameworks, label), routes, label);
+    const [unit] = await scanUnits(root, "semantic", 1_000);
+    assert.ok(unit, label);
+    assert.deepEqual(detectedRoutes(unit, frameworks, label), routes, label);
+  }
+});
+
+test("a code route that no file registers is reported by a whole scan and by a unit", async (context) => {
+  const root = await project(context, {
+    "package.json": manifest("unregistered"),
+    "src/about.ts": 'import { createRoute } from "@tanstack/react-router"; export const aboutRoute = createRoute({ path: "about" });',
+  });
+  const models = [await scanWhole(root), ...await scanUnits(root, "semantic", 1_000)];
+  assert.equal(models.length, 2);
+  for (const model of models) {
+    assert.deepEqual(detectedRoutes(model, ["tanstack-router"], "unregistered"), []);
+    assert.deepEqual(model.diagnostics.map(({ code }) => code).filter((code) => code.startsWith("web.tanstack")), ["web.tanstack_route_declaration_unregistered"]);
+  }
+});
+
+test("a Start package with only code routes keeps its server functions", async (context) => {
+  const root = await project(context, {
+    "package.json": manifest("start", startDependencies),
+    "src/main.tsx": codeRoutes,
+    "src/server.ts": 'import { createServerFn } from "@tanstack/react-start"; export const save = createServerFn().handler(async () => 1);',
+  });
+  const model = await scanWhole(root);
+  assert.deepEqual(model.nodes.filter(({ kind }) => kind === "server_function").map(({ properties }) => properties.source_path), ["src/server.ts"]);
+});
+
+test("a package of a monorepo with code routes leaves the others undetected", async (context) => {
+  const root = await project(context, {
+    "package.json": JSON.stringify({ name: "repo", private: true, workspaces: ["apps/*", "packages/*"] }),
+    "apps/web/package.json": manifest("web"),
+    "apps/web/vite.config.ts": "export default {};",
+    "apps/web/src/main.tsx": codeRoutes,
+    "apps/site/package.json": manifest("site", startDependencies),
+    "apps/site/src/routes/__root.tsx": rootRoute,
+    "packages/api/package.json": manifest("api", { "@example/openapi": "1.0.0" }),
+    "packages/api/src/api.ts": 'import { createRoute } from "@example/openapi"; export const rootRoute = createRoute({ path: "/api" });',
+  });
+  assert.deepEqual(detectedRoutes(await scanWhole(root), ["tanstack-router", "tanstack-start"], "monorepo"), [
+    "tanstack-router tanstack-code-root-route /",
+    "tanstack-router tanstack-code-route /about",
+    "tanstack-start tanstack-file-root-route /",
+  ]);
+});
+
+test("a package that declares no route is not detected as a TanStack Router project", async (context) => {
+  const cases: Files = {
+    "file route outside the route directory": fileRoute("/about"),
+    "only links": 'import { Link } from "@tanstack/react-router"; export const Nav = () => <Link to="/about" />;',
+    "createRoute of another package": [
+      'import { Link } from "@tanstack/react-router";',
+      'import { createRoute } from "@example/openapi";',
+      'export const rootRoute = createRoute({ path: "/api" });',
+      'export const Nav = () => <Link to="/api" />;',
+    ].join("\n"),
+  };
+  for (const [label, source] of Object.entries(cases)) {
+    const root = await project(context, {
+      "package.json": manifest("links"), "vite.config.ts": "export default {};", "src/nav.tsx": source,
+      // The root of file routes in a directory that only the settings of the router name.
+      "src/pages/__root.tsx": rootRoute,
+    });
+    assert.deepEqual(detectedRoutes(await scanWhole(root), [], label), [], label);
+    const [unit] = await scanUnits(root, "semantic", 1_000);
+    assert.ok(unit, label);
+    assert.deepEqual(detectedRoutes(unit, [], label), [], label);
+  }
+});
+
+test("only a config of a Router package can declare virtual routes", async (context) => {
+  const config = 'export default { virtualRouteConfig: { type: "root", children: [{ type: "route", path: "/v" }] } };';
+  const cases: Record<string, Files> = {
+    "no router": { "package.json": manifest("virtual", {}), "vite.config.ts": config },
+    Start: { "package.json": manifest("virtual", startDependencies), "vite.config.ts": config },
+    "other source": { "package.json": manifest("virtual"), "src/fixture.ts": config },
+  };
+  for (const [label, files] of Object.entries(cases)) {
+    assert.deepEqual(detectedRoutes(await scanWhole(await project(context, files)), [], label), [], label);
+  }
+});
+
+test("a virtual route tree outside a config adds no route to a package with file routes", async (context) => {
+  const tree = '{ virtualRouteConfig: { type: "root", file: "x.tsx", children: [{ type: "route", path: "/ghost", file: "ghost.tsx" }] } }';
+  const files = {
+    "package.json": manifest("virtual"),
+    "src/routes/__root.tsx": rootRoute,
+    "src/routes/a.tsx": fileRoute("/a"),
+  };
+  const expected = detectedRoutes(await scanWhole(await project(context, files)), ["tanstack-router"], "without the tree");
+  assert.ok(expected.length > 0);
+  const root = await project(context, { ...files, "src/docs.ts": `declare function describe(options: object): void; describe(${tree});` });
+  assert.deepEqual(detectedRoutes(await scanWhole(root), ["tanstack-router"], "with the tree"), expected);
+
+  // The router has plugins for other bundlers too.
+  for (const config of ["rsbuild.config.ts", "vite.config.prod.ts"]) {
+    const configured = await project(context, { ...files, [config]: `export default ${tree};` });
+    assert.deepEqual(detectedRoutes(await scanWhole(configured), ["tanstack-router"], config), [
+      ...expected, "tanstack-router tanstack-virtual-root-route /", "tanstack-router tanstack-virtual-route /ghost",
+    ].sort());
+  }
+});
+
+test("virtual routes of a config are detected in the unit that emits the config", async (context) => {
+  const root = await project(context, {
+    "package.json": manifest("virtual"),
+    "vite.config.ts": 'export default { virtualRouteConfig: { type: "root", children: [{ type: "route", path: "/v" }] } };',
+    "src/a.ts": "export const a = 1;",
+    "src/b.ts": "export const b = 1;",
+  });
+  const routes = ["tanstack-router tanstack-virtual-root-route /", "tanstack-router tanstack-virtual-route /v"];
+  assert.deepEqual(detectedRoutes(await scanWhole(root), ["tanstack-router"], "whole"), routes);
+  const units = await scanUnits(root, "semantic", 1);
+  assert.equal(units.length, 2);
+  assert.deepEqual(detectedRoutes(units[0]!, ["tanstack-router"], "first"), routes);
+  assert.deepEqual(detectedRoutes(units[1]!, [], "second"), []);
+  assert.deepEqual(units.map((unit) => unit.files.map((file) => file.path)), [["src/a.ts", "vite.config.ts"], ["src/b.ts"]]);
 });

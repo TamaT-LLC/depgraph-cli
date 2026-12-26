@@ -505,8 +505,8 @@ export function collectTanStackStartSemanticDelta(
     return definition ? input.definitionNode(definition.key) : null;
   };
 
-  const owners = new Map(input.entries.map((entry) => {
-    const owner = input.ownerForPath(entry.relativeFile);
+  const owners = new Map([...input.routeFiles].map((relativePath) => {
+    const owner = input.ownerForPath(relativePath);
     return [owner.locator, owner];
   }));
   for (const owner of owners.values()) {

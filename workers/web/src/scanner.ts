@@ -25,7 +25,7 @@ import {
   sourceSpanFromLineStarts as sourceSpan,
 } from "./source-positions";
 import { NOOP_PROGRESS, type ProgressReporter } from "./progress";
-import { buildRouteTree, compareRouteSource, discoverRoutes, isTanStackFileRoute, type RouteEntry } from "./routes";
+import { buildRouteTree, compareRouteSource, discoverRoutes, isTanStackFileRoute, tanStackDependency, type RouteEntry } from "./routes";
 import { mergeTypeScriptDefinitionDelta, type TypeScriptDefinitionDelta } from "./semantic-delta";
 import {
   buildFrameworkCompleteness,
@@ -35,7 +35,7 @@ import {
 } from "./framework-semantic";
 import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic";
 import { collectNextSemanticDelta } from "./next-semantic";
-import { collectTanStackRouterSemanticDelta } from "./tanstack-router-semantic";
+import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
 import {
   analyzeTypeScriptProject,
@@ -2500,10 +2500,7 @@ function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: Ana
   if (unit?.stage !== "semantic") return new Set();
   return new Set(unit.auxiliary_paths.filter((relative) => {
     if (!/(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(relative)) return false;
-    const dependencies = owningPackage(workspace, path.resolve(root, relative)).dependencies;
-    const router = ["@tanstack/react-router", "@tanstack/router-core"].some((name) => dependencies.has(name));
-    const start = ["@tanstack/start", "@tanstack/react-start"].some((name) => dependencies.has(name));
-    return router && !start;
+    return tanStackDependency(owningPackage(workspace, path.resolve(root, relative))) === "tanstack-router";
   }));
 }
 
@@ -3553,7 +3550,16 @@ export async function scan(
     semantic_graph_emitted: semanticGraphEmitted,
   });
 
-  progress.start("framework_semantic", { frameworks: routeDiscovery.frameworks.length });
+  const ownerForPath = (relativePath: string): PackageRecord => owningPackage(workspace, path.resolve(root, relativePath));
+  const frameworkSourceFiles = new Map([
+    ...nativeTypeScript.semanticSourceFiles,
+    ...[...nativeTypeScript.frameworkContextSourceFiles].filter(([relativePath]) => frameworkConfigPaths.has(relativePath)),
+  ]);
+  const tanstackRouteFiles = tanStackRouteFiles(outputRouteEntries, frameworkSourceFiles, ownerForPath);
+  // What this scan or unit emits, and what the repository as a whole uses.
+  const outputFrameworks = new Set([...outputRouteEntries.map((entry) => entry.framework), ...tanstackRouteFiles.keys()]);
+  const detectedFrameworks = [...new Set([...routeDiscovery.frameworks, ...outputFrameworks])].sort(compareUtf8);
+  progress.start("framework_semantic", { frameworks: detectedFrameworks.length });
   const frameworkCounts = { nodes: 0, sites: 0, edges: 0 };
   const emittedFrameworks = new Set<string>();
   const frameworkIssues = new Map<string, Set<string>>();
@@ -3660,7 +3666,8 @@ export async function scan(
     }
   }
   const tanstackRouterEntries = outputRouteEntries.filter((entry) => entry.framework === "tanstack-router");
-  if (tanstackRouterEntries.length > 0 || frameworkConfigPaths.size > 0) {
+  const tanstackRouterFiles = tanstackRouteFiles.get("tanstack-router");
+  if (tanstackRouterFiles !== undefined) {
     frameworkAttempted = true;
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
@@ -3669,16 +3676,14 @@ export async function scan(
           repositoryEntries: routeDiscovery.entries,
           routeTree,
           contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
-          configurationPaths: frameworkConfigPaths,
+          framework: "tanstack-router",
+          routeFiles: tanstackRouterFiles,
           sources: compilerSources,
-          sourceFiles: new Map([
-            ...nativeTypeScript.semanticSourceFiles,
-            ...[...nativeTypeScript.frameworkContextSourceFiles].filter(([relativePath]) => frameworkConfigPaths.has(relativePath)),
-          ]),
+          sourceFiles: frameworkSourceFiles,
           definitions: nativeTypeScript.definitionGraph,
           definitionNode: (key) => graph.typeScriptDefinitionNode(key),
           fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
-          ownerForPath: (relativePath) => owningPackage(workspace, path.resolve(root, relativePath)),
+          ownerForPath,
           unknownTarget: () => graph.unknownNode(),
         });
         mergeFrameworkResult("tanstack-router", result);
@@ -3706,7 +3711,8 @@ export async function scan(
     }
   }
   const tanstackStartEntries = outputRouteEntries.filter((entry) => entry.framework === "tanstack-start");
-  if (tanstackStartEntries.length > 0) {
+  const tanstackStartFiles = tanstackRouteFiles.get("tanstack-start");
+  if (tanstackStartFiles !== undefined) {
     frameworkAttempted = true;
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
@@ -3715,13 +3721,15 @@ export async function scan(
           repositoryEntries: routeDiscovery.entries,
           routeTree,
           contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
+          framework: "tanstack-start",
+          routeFiles: tanstackStartFiles,
           sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
           definitions: nativeTypeScript.definitionGraph,
           dependencies: nativeTypeScript.dependencyGraph,
           definitionNode: (key) => graph.typeScriptDefinitionNode(key),
           fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
-          ownerForPath: (relativePath) => owningPackage(workspace, path.resolve(root, relativePath)),
+          ownerForPath,
           unknownTarget: () => graph.unknownNode(),
         });
         mergeFrameworkResult("tanstack-start", result);
@@ -3758,9 +3766,9 @@ export async function scan(
     status: emitted.length > 0 ? "emitted" : frameworkAttempted ? "discarded" : "not-emitted",
     ...frameworkCounts,
     emittedFrameworks: emitted,
-    pendingFrameworks: routeDiscovery.frameworks.filter((framework) => !emittedFrameworks.has(framework)),
+    pendingFrameworks: detectedFrameworks.filter((framework) => !emittedFrameworks.has(framework)),
     ...buildFrameworkCompleteness(
-      routeDiscovery.frameworks,
+      detectedFrameworks,
       emittedFrameworks,
       frameworkIssues,
       typeScriptPrerequisiteReady,
@@ -3768,7 +3776,7 @@ export async function scan(
   };
   progress.complete("framework_semantic", {
     emitted_frameworks: frameworkSemantic.emittedFrameworks.length,
-    frameworks: routeDiscovery.frameworks.length,
+    frameworks: detectedFrameworks.length,
   });
   progress.start("graph_finalize");
 
@@ -3964,21 +3972,14 @@ export async function scan(
     repositoryIdentity: workspace.repositoryIdentity,
     packageManager: workspace.manager,
     lockfile: workspace.lockfile,
-    detectedFrameworks: routeDiscovery.frameworks,
+    detectedFrameworks,
     typeScriptProject: nativeTypeScript.project,
     frameworkSemantic,
   };
-  const ownedFrameworks = analysisUnit === null
-    ? new Set<string>()
-    : new Set(
-      outputRouteEntries
-        .filter((entry) => analysisUnit.source_paths.includes(entry.relativeFile))
-        .map((entry) => entry.framework),
-    );
   const projectedModel = analysisUnit === null
     ? model
     : {
-      ...reflectUnresolvedMetadata(projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks), workspace, resolver, analysisUnit),
+      ...reflectUnresolvedMetadata(projectAnalysisUnitModel(model, analysisUnit, outputFrameworks), workspace, resolver, analysisUnit),
       ...(analysisUnit.witness_line_bytes === undefined
         ? {}
         : { readWitness: readWitnessProperties(workspace, analysisUnit) }),
