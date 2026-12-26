@@ -42,12 +42,13 @@ function quotedValues(text: string, pattern: RegExp): string[] {
 
 /**
  * Whether a change of the configuration analyzes the entry again. Without that, a cached unit would describe the file in the old way.
- * The core runs every unit again for a configuration of Wrangler at the root, and otherwise the units of the package that contains it.
+ * `cloudflare.config.ts` is a source of its own package. The core gives the other files to every package inside and around their directory.
  */
 function reachesEntry(workspace: Workspace, config: string, entry: string): boolean {
-  if (path.dirname(config) === workspace.root && path.basename(config).startsWith("wrangler.")) return true;
-  const owner = owningPackage(workspace, config);
-  return isWithinRoot(owner.absolutePath, config) && owningPackage(workspace, entry).id === owner.id;
+  const packageRoot = owningPackage(workspace, entry).absolutePath;
+  const inPackage = isWithinRoot(packageRoot, config);
+  if (path.basename(config) === "cloudflare.config.ts") return inPackage && owningPackage(workspace, config).absolutePath === packageRoot;
+  return inPackage || isWithinRoot(path.dirname(config), packageRoot);
 }
 
 /** The files that a Cloudflare configuration starts a Worker with. No source imports them. */

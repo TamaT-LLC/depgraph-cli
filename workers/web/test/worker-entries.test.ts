@@ -75,7 +75,7 @@ test("a literal entrypoint of cloudflare.config.ts is an entry point", async (co
   assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": computed }), []);
 });
 
-test("a configuration marks the files of its own package, and one of Wrangler at the root marks any file", async (context) => {
+test("a configuration of Wrangler marks the files of its own package and of the packages below its directory", async (context) => {
   const packages = {
     "package.json": '{"name":"root","private":true,"workspaces":["apps/*"]}',
     "cloudflare.config.ts": 'export default { worker: { entrypoint: "./apps/a/src/other.ts" } };',
@@ -89,4 +89,6 @@ test("a configuration marks the files of its own package, and one of Wrangler at
   assert.deepEqual(await entryPoints(context, packages), ["apps/a/src/worker.ts"]);
   const root = { "wrangler.toml": 'main = "apps/a/src/other.ts"' };
   assert.deepEqual(await entryPoints(context, { ...packages, ...root }), ["apps/a/src/other.ts", "apps/a/src/worker.ts"]);
+  const nested = { "apps/a/src/package.json": '{"type":"module"}' };
+  assert.deepEqual(await entryPoints(context, { ...packages, ...nested }), ["apps/a/src/worker.ts"]);
 });

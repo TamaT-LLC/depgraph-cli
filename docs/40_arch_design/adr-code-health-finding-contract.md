@@ -236,10 +236,10 @@ Hard blockers: `public-surface`, `entry-point`, `dynamic-loading`,
 `project.scripts`, `project.gui-scripts`, `project.entry-points`,
 `tool.poetry.scripts`, or `tool.poetry.plugins`, which the worker marks with
 `file.properties.entry_point`. The Web worker sets the same property on the
-Worker entry of a Cloudflare configuration in the same package, or of a
-Wrangler configuration at the repository root: `main` and
-`env.<name>.main` in `wrangler.json`, `wrangler.jsonc`, and `wrangler.toml`,
-and a literal `entrypoint` in `cloudflare.config.ts`. Test code, meaning `file.properties.test` or a
+JavaScript and TypeScript Worker entries that a Cloudflare configuration names:
+`main` and `env.<name>.main` in a `wrangler.json`, `wrangler.jsonc`, or
+`wrangler.toml` inside the package of the entry or in a directory above it, and
+a literal `entrypoint` in a `cloudflare.config.ts` of the same package. Test code, meaning `file.properties.test` or a
 `conftest.py`, carries the same blocker, but it is not a public surface for
 `health_audit`.
 
