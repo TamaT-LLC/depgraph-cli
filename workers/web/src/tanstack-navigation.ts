@@ -28,7 +28,7 @@ import {
   type PropertyAccessExpression,
   type SourceFile,
 } from "typescript/unstable/ast";
-import { literal, propertyName, visit, withoutTypes } from "./tanstack-ast";
+import { propertyName, typedLiteral, visit, withoutTypes } from "./tanstack-ast";
 import { boundNames, declaredValue, fileNameKey, type FileName } from "./tanstack-module-names";
 import { asObject, bindingScope, isLocalName, localValue } from "./tanstack-start-syntax";
 
@@ -177,9 +177,10 @@ interface PassingElement {
 /** The elements to which a component passes its own properties. */
 function elementsWithPassedProperties(component: Node): PassingElement[] {
   const names = passedNames(component);
-  const isPassed = (spread: Expression): boolean => (
-    isIdentifier(spread) && names.includes(spread.text) && bindingScope(spread, spread.text) === component
-  );
+  const isPassed = (spread: Expression): boolean => {
+    const value = withoutTypes(spread);
+    return isIdentifier(value) && names.includes(value.text) && bindingScope(value, value.text) === component;
+  };
   const elements: PassingElement[] = [];
   if (names.length > 0) visit(component, (node) => {
     if (!isJsxOpening(node)) return;
@@ -272,7 +273,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   function toolOf({ relativePath, expression }: Located): Tool | null {
     const value = withoutTypes(expression);
     if (isIdentifier(value)) return readOnce(value, () => namedTool(relativePath, value));
-    if (isPropertyAccessExpression(value)) return memberTool(relativePath, value);
+    if (isPropertyAccessExpression(value)) return readOnce(value, () => memberTool(relativePath, value));
     return readOnce(value, () => (isCallExpression(value) ? madeTool(relativePath, value) : componentTool(relativePath, value)));
   }
 
@@ -281,7 +282,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const apiRoute = ({ relativePath, expression }: Located): NavigationOrigin | null => {
     const call = withoutTypes(expression);
     if (!isCallExpression(call) || !hasRole(relativePath, call, "route-api")) return null;
-    const routeId = literal(call.arguments[0]);
+    const routeId = typedLiteral(call.arguments[0]);
     return routeId === null ? { kind: "unknown" } : { kind: "route-id", routeId };
   };
   const declaredRoute = (route: FileName | null): NavigationOrigin | null => (route && input.isRoute(route) ? { kind: "route", route } : null);
@@ -301,7 +302,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     return isPropertyAccessExpression(value) && ROUTE_PLACES.has(value.name.text) ? routeOf({ relativePath, expression: value.expression }) : null;
   };
   const placeOf = ({ relativePath, expression }: NonNullable<StatedOption>): NavigationOrigin | null => {
-    const path = literal(expression);
+    const path = typedLiteral(expression);
     if (path !== null) return { kind: "path", path };
     return expression && memberRoute({ relativePath, expression });
   };

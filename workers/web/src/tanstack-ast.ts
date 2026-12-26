@@ -36,8 +36,13 @@ export function withoutTypes(expression: Expression): Expression {
 
 export function literal(expression: Expression | null | undefined): string | null {
   if (!expression) return null;
-  const value = withoutTypes(expression);
+  const value = unwrap(expression);
   return isStringLiteral(value) || isNoSubstitutionTemplateLiteral(value) ? value.text : null;
+}
+
+/** Reads `"/posts" as const` too. */
+export function typedLiteral(expression: Expression | null | undefined): string | null {
+  return expression ? literal(withoutTypes(expression)) : null;
 }
 
 export function propertyName(node: Node): string | null {

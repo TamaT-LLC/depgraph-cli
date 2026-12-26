@@ -35,7 +35,7 @@ import {
 import { stableId } from "./ids";
 import { declarationFinder, fileNameKey, type ModuleFile } from "./tanstack-module-names";
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
-import { literal, namedImports, property, propertyExpression, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
   isGeneratedParent,
@@ -548,7 +548,7 @@ function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
 function literalTargets(expression: Expression): string[] {
   const value = withoutTypes(expression);
   const branches = isConditionalExpression(value) ? [value.whenTrue, value.whenFalse] : [value];
-  return branches.map(literal).filter((candidate) => candidate !== null);
+  return branches.map(typedLiteral).filter((candidate) => candidate !== null);
 }
 
 /** Two trees of one package can use the same route ID for different URLs. Such an ID gets null. */

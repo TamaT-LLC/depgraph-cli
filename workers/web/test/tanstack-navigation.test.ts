@@ -186,7 +186,7 @@ test("follows a link that createLink makes, also through a component and another
     "src/ui/link.tsx": `
       import { createLink, type LinkComponent } from ${ROUTER};
       const Created = createLink("a");
-      export const AppLink: LinkComponent<"a"> = (props) => <Created preload="intent" {...props} />;
+      export const AppLink: LinkComponent<"a"> = (props) => <Created preload="intent" {...(props as any)} />;
       export const RestLink = ({ size, ...rest }: any) => { return <Created {...rest} />; };
       export const Other = (props: any) => <a {...props} />;
       export const Tile = ({ to, linkProps }: any) => <div title={to}><Created {...linkProps} /></div>;
@@ -285,7 +285,7 @@ test("a name that leads back to itself ends", async (context) => {
   const model = await scanApp(context, {
     "src/a.tsx": `import { Link } from ${ROUTER}; import { b } from "./b"; export const a = { ...b }; export function A() { return <Link {...a} />; }`,
     "src/b.tsx": `import { Link, linkOptions } from ${ROUTER}; import { a } from "./a"; export const b = { ...a };
-      export function B() { const Loop = Loop.Link; const c = d; const d = c; const e = linkOptions(c); const Round = () => <Link {...e} />; const again = again(again); again({ to: "/login" }); return <Loop to="/login" />; }`,
+      export function B() { const Loop = Loop.Link; const c = d; const d = c; const e = linkOptions(c); const Round = () => <Link {...e} />; const again = again(again); const r = r.redirect({ to: "/login" }); again({ to: "/login" }); return <Loop to="/login" />; }`,
   });
   assert.deepEqual(navigations(model), ["anonymous function -> ?"]);
   assert.deepEqual(model.diagnostics.filter(({ code }) => code.includes("discarded")), []);
