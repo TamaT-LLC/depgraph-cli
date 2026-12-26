@@ -194,18 +194,31 @@ test("npm takes the nearest alias of another package", async (context) => {
 test("npm takes a version outside the range only when an override explains it", async (context) => {
   const lock = npmLock({ "node_modules/@fx/lib": { version: "2.0.0" } });
   const overridden = placed("npm:@fx/lib@2.0.0#node_modules/@fx/lib", OVERRIDDEN);
-  const explained = [
-    { "@fx/lib": "2.0.0" }, { "@fx/lib": "^2" }, { "@fx/lib": "$@fx/lib" }, { "@fx/lib": { ".": "2.0.0" } },
-    { "@fx/lib@^1.0.0": "2.0.0" }, { "@fx/app": { "@fx/lib": "2.0.0" } },
+  const dependencies = { "@fx/lib": "2.0.0" };
+  const explained: Manifest[] = [
+    { overrides: { "@fx/lib": "2.0.0" } }, { overrides: { "@fx/lib": "^2" } }, { overrides: { "@fx/lib": { ".": "2.0.0" } } },
+    { overrides: { "@fx/lib": "$@fx/lib" }, dependencies },
+    { overrides: { "@fx/lib@^1.0.0": "2.0.0" } }, { overrides: { "@fx/app": { "@fx/lib": "2.0.0" } } },
   ];
-  for (const overrides of explained) {
-    assert.deepEqual(await selectLib(context, { lock, root: { overrides } }), overridden, JSON.stringify(overrides));
-  }
+  for (const root of explained) assert.deepEqual(await selectLib(context, { lock, root }), overridden, JSON.stringify(root));
   // The lockfile is older than these manifests.
-  for (const overrides of [undefined, { other: "2.0.0" }, { "@fx/lib": "3.0.0" }, { "@fx/lib": { ".": "3.0.0" } }]) {
-    const selection = await selectLib(context, { lock, root: { overrides } });
-    assert.notEqual(selection.precision, "exact", JSON.stringify(overrides));
+  const unexplained: Manifest[] = [
+    {}, { overrides: { other: "2.0.0" } }, { overrides: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": { ".": "3.0.0" } } },
+    { overrides: { "@fx/lib": "$@fx/lib" }, dependencies: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": "$missing" } },
+    // These two do not reach the dependency of the importer.
+    { overrides: { other: { "@fx/lib": "2.0.0" } } }, { overrides: { "@fx/lib": { other: "2.0.0" } } },
+  ];
+  for (const root of unexplained) {
+    const selection = await selectLib(context, { lock, root });
+    assert.notEqual(selection.precision, "exact", JSON.stringify(root));
   }
+});
+
+test("npm takes a prerelease outside the range only when an override explains it", async (context) => {
+  const lock = npmLock({ "node_modules/@fx/lib": { version: "2.0.0-rc.1" } });
+  const root = { overrides: { "@fx/lib": "2.0.0-rc.1" } };
+  assert.deepEqual(await selectLib(context, { lock, root }), placed("npm:@fx/lib@2.0.0-rc.1#node_modules/@fx/lib", OVERRIDDEN));
+  assert.notEqual((await selectLib(context, { lock })).precision, "exact");
 });
 
 test("npm does not take an install from before a change of the manifests", async (context) => {
@@ -213,6 +226,8 @@ test("npm does not take an install from before a change of the manifests", async
   for (const change of [
     { app: { dependencies: { "@fx/lib": "^1.4.0" } } },
     { root: { overrides: { "@fx/lib": "1.6.0" } } },
+    { root: { overrides: { "@fx/lib@^1.0.0": "1.6.0" } } },
+    { root: { overrides: { "@fx/app": { "@fx/lib": "1.6.0" } } } },
   ]) {
     const selection = await selectLib(context, { lock, ...change });
     assert.notEqual(selection.precision, "exact", JSON.stringify(change));
