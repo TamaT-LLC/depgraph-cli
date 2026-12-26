@@ -273,6 +273,7 @@ function span(
   };
 }
 
+/** Without the closing brace: code does not divide an object literal, so the brace ends a block. */
 const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
   SyntaxKind.NumericLiteral,
   SyntaxKind.BigIntLiteral,
@@ -284,7 +285,6 @@ const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
   SyntaxKind.PrivateIdentifier,
   SyntaxKind.CloseParenToken,
   SyntaxKind.CloseBracketToken,
-  SyntaxKind.CloseBraceToken,
   SyntaxKind.PlusPlusToken,
   SyntaxKind.MinusMinusToken,
   SyntaxKind.FalseKeyword,
@@ -371,8 +371,7 @@ function isLineBreakBetween(source: string, left: Token, right: Token): boolean 
 /** Whether a `!` belongs to the value before it, as in `total! / count`, and does not negate what follows. */
 function assertsNotNull(source: string, tokens: readonly Token[], mark: Token): boolean {
   const value = tokens.at(-1);
-  if (value === undefined || value.kind === SyntaxKind.CloseBraceToken) return false;
-  return !isLineBreakBetween(source, value, mark) && endsValue(tokens);
+  return value !== undefined && !isLineBreakBetween(source, value, mark) && endsValue(tokens);
 }
 
 function slashStartsRegularExpression(source: string, tokens: readonly Token[]): boolean {
@@ -835,7 +834,8 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
         const candidate = tokens[cursor]!;
         if (candidate.kind === SyntaxKind.FromKeyword) {
           fromIndex = cursor;
-          break;
+          // The name of a binding, as in `import { from } from "rxjs"`, comes before the keyword.
+          if (isStringToken(tokens[cursor + 1])) break;
         }
         if (
           candidate.kind === SyntaxKind.SemicolonToken

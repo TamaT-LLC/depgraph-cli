@@ -671,6 +671,8 @@ fn regex_can_start(tokens: &[Token<'_>], before: &str, elements: Elements) -> bo
         None => true,
         Some(Token::Word(_)) if matches!(tokens, [.., Token::Punct(b'.'), _]) => false,
         Some(Token::Punct(b')')) => ends_statement_head(tokens),
+        // A block ended, unless this is JSX text such as `{a}/{b}`.
+        Some(Token::Punct(b'}')) => before.trim_end_matches([' ', '\t']).ends_with('\n'),
         Some(Token::Punct(b'!')) => !asserts_not_null(tokens, before, elements),
         Some(Token::Punct(b'>')) => {
             elements != Elements::Nowhere
@@ -959,6 +961,8 @@ mod tests {
 <script src="./r&amp;d.ts"></script>
 <script>
 if (ready) { start() }!/'/.test(a) && import("./after-block");
+if (ready) { start() }
+/'/.test(a) && import("./after-block-line");
 start()
 !/'/.test(a) && import("./after-line");
 if (ready) !/'/.test(a) && import("./after-negation");
@@ -1018,6 +1022,7 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
                 "./after-assertion",
                 "./after-await",
                 "./after-block",
+                "./after-block-line",
                 "./after-brace",
                 "./after-comment",
                 "./after-condition",
