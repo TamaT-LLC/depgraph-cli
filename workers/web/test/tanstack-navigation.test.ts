@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { walkFiles } from "../src/fs";
+import { scan } from "../src/scanner";
+import { resolveNavigationPath } from "../src/tanstack-navigation";
+import type { ScanModel } from "../src/types";
+
+type Files = Readonly<Record<string, string>>;
+
+const ROUTER = '"@tanstack/react-router"';
+
+function fileRoute(id: string, options = "", rest = ""): string {
+  return `import { createFileRoute, redirect } from ${ROUTER}; export const Route = createFileRoute("${id}")({ ${options} }); ${rest}`;
+}
+
+const appFiles: Files = {
+  "package.json": JSON.stringify({ name: "app", private: true, dependencies: { "@tanstack/react-router": "1.172.1", react: "19.3.1" } }),
+  "src/routes/__root.tsx": `import { createRootRoute } from ${ROUTER}; export const Route = createRootRoute();`,
+  "src/routes/login.tsx": fileRoute("/login"),
+  "src/routes/posts.tsx": fileRoute("/posts"),
+  "src/routes/posts/$id.tsx": fileRoute("/posts/$id"),
+  "src/routes/_auth.tsx": fileRoute("/_auth"),
+  "src/routes/_auth/team.tsx": fileRoute("/_auth/team"),
+  "src/routes/_auth/team/edit.tsx": fileRoute("/_auth/team/edit"),
+};
+
+async function scanApp(context: TestContext, files: Files): Promise<ScanModel> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-tanstack-navigation-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  for (const [relative, source] of Object.entries({ ...appFiles, ...files })) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+  return scan(root, await walkFiles(root));
+}
+
+/** `source -> URL` of the navigations, with `?` for a target that is not known. */
+function navigations(model: ScanModel, kind = "navigates_to"): string[] {
+  const nodes = new Map(model.nodes.map((node) => [node.id, node]));
+  return model.edges.filter((edge) => edge.kind === kind).map(({ source, target }) => (
+    `${nodes.get(source)?.display_name} -> ${nodes.get(target)?.properties.route_pattern ?? "?"}`
+  )).sort();
+}
+
+const occurrences = (model: ScanModel): unknown[] => model.sites
+  .filter(({ kind }) => kind === "navigates_to")
+  .map(({ evidence }) => evidence[0]?.properties?.occurrence_kind).sort();
+
+test("reads redirects, and the navigation of routes and route APIs", async (context) => {
+  const model = await scanApp(context, {
+    "src/nav.tsx": `
+      import { getRouteApi, redirect, useNavigate } from ${ROUTER};
+      import { Route } from "./routes/posts/$id";
+      const api = getRouteApi("/posts/$id");
+      export function plain() { throw redirect({ to: "/login" }); }
+      export function ofRoute() { return Route.redirect({ to: "/login" }); }
+      export function ofApi() { const local = getRouteApi("/login"); throw local.redirect({ to: "/posts" }); }
+      export function routeHook() { const go = Route.useNavigate(); go({ to: "/login" }); }
+      export function apiHook() { const go = api.useNavigate(); go({ to: "/login" }); }
+      export function RouteLink() { return <Route.Link to="/login">x</Route.Link>; }
+      export function ApiLink() { return <api.Link to="/login" />; }
+    `,
+    "src/routes/posts/$id.tsx": fileRoute("/posts/$id", 'beforeLoad: function guard() { throw redirect({ to: "/login" }); }'),
+  });
+  assert.deepEqual(navigations(model), [
+    "ApiLink -> /login", "RouteLink -> /login", "apiHook -> /login", "guard -> /login", "ofApi -> /posts",
+    "ofRoute -> /login", "plain -> /login", "routeHook -> /login",
+  ]);
+  assert.deepEqual(occurrences(model).filter((kind) => kind === "tanstack_redirect").length, 4);
+});
+
+test("a relative target starts from the route or the path that the code states", async (context) => {
+  const model = await scanApp(context, {
+    "src/nav.tsx": `
+      import { getRouteApi, Link, useNavigate } from ${ROUTER};
+      import { Route } from "./routes/posts/$id";
+      const team = getRouteApi("/_auth/team/edit");
+      export function LinkFrom() { return <Link from="/posts/$id" to="..">x</Link>; }
+      export function LinkFromRoute() { return <Link from={Route.fullPath} to="..">x</Link>; }
+      export function hookFrom() { const go = useNavigate({ from: "/posts" }); go({ to: "./$id" }); go({ from: "/team/edit", to: ".." }); }
+      export function routeOrigin() { Route.useNavigate()({ to: "." }); }
+      export function pathless() { throw team.redirect({ to: ".." }); }
+      export function unknown() { const go = useNavigate(); go({ to: ".." }); }
+    `,
+  });
+  assert.deepEqual(navigations(model), [
+    "LinkFrom -> /posts", "LinkFromRoute -> /posts", "hookFrom -> /posts/$id", "hookFrom -> /team", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
+  ]);
+});
+
+test("a route API with the custom ID of a code route starts from the URL of that route", async (context) => {
+  const model = await scanApp(context, {
+    "src/main.tsx": `
+      import { createRootRoute, createRoute, getRouteApi } from ${ROUTER};
+      const rootRoute = createRootRoute();
+      const layoutRoute = createRoute({ getParentRoute: () => rootRoute, id: "layout" });
+      const listRoute = createRoute({ getParentRoute: () => layoutRoute, path: "/list" });
+      const itemRoute = createRoute({ getParentRoute: () => listRoute, path: "$itemId" });
+      rootRoute.addChildren([layoutRoute.addChildren([listRoute.addChildren([itemRoute])])]);
+      export function up() { throw getRouteApi("/layout/list/$itemId").redirect({ to: ".." }); }
+    `,
+  });
+  assert.deepEqual(navigations(model), ["up -> /list"]);
+});
+
+test("resolves a relative target as the router does", () => {
+  for (const [origin, target, expected] of [
+    ["/posts/$id", "..", "/posts"], ["/posts/$id", ".", "/posts/$id"], ["/posts/", "./new", "/posts/new"], ["/posts", "new", "/posts/new"],
+    ["/posts", "../../..", "/"], ["/", "..", "/"], ["/posts", "/login", "/login"], ["/posts/$id", "../", "/posts"],
+  ] as const) assert.equal(resolveNavigationPath(origin, target), expected, `${origin} ${target}`);
+});
+
+test("follows a link that createLink makes, also through a component and another file", async (context) => {
+  const model = await scanApp(context, {
+    "src/ui/link.tsx": `
+      import { createLink, type LinkComponent } from ${ROUTER};
+      const Created = createLink("a");
+      export const AppLink: LinkComponent<"a"> = (props) => <Created preload="intent" {...props} />;
+      export const RestLink = ({ size, ...rest }: any) => { return <Created {...rest} />; };
+      export const Other = (props: any) => <a {...props} />;
+      export default createLink("b");
+    `,
+    "src/ui/index.ts": 'export * from "./link";',
+    "src/nav.tsx": `
+      import { AppLink, Other, RestLink } from "./ui";
+      export function App() { return <AppLink to="/login" />; }
+      export function Rest() { return <RestLink to="/posts">x</RestLink>; }
+      export function Plain() { return <Other to="/login" />; }
+    `,
+  });
+  assert.deepEqual(navigations(model), ["App -> /login", "Rest -> /posts"]);
+});
+
+test("reads linkOptions where they are used", async (context) => {
+  const model = await scanApp(context, {
+    "src/options.ts": `import { linkOptions } from ${ROUTER}; export const shared = linkOptions({ to: "/posts", mask: { to: "/login" } });`,
+    "src/nav.tsx": `
+      import { Link, linkOptions, redirect, useNavigate } from ${ROUTER};
+      import { shared } from "./options";
+      const opts = linkOptions({ to: "/login" });
+      const dynamic = linkOptions(makeOptions());
+      declare function makeOptions(): any;
+      export function Spread() { return <Link {...opts}>x</Link>; }
+      export function Imported() { return <Link {...shared}>x</Link>; }
+      export function call() { const go = useNavigate(); go(opts); }
+      export function thrown() { throw redirect({ ...opts, replace: true }); }
+      export function Later() { return <Link {...opts} to="/posts">x</Link>; }
+      export function Earlier() { return <Link to="/posts" {...opts}>x</Link>; }
+      export function Hidden() { return <Link {...dynamic}>x</Link>; }
+      export function Passed(props: any) { return <Link {...props}>x</Link>; }
+      export function PassedLast(props: any) { return <Link to="/login" {...props}>x</Link>; }
+      export function SamePage() { return <Link search={{ page: 2 }}>x</Link>; }
+    `,
+  });
+  assert.deepEqual(navigations(model), [
+    "Earlier -> /login", "Hidden -> ?", "Imported -> /posts", "Later -> /posts", "PassedLast -> /login", "Spread -> /login", "call -> /login", "thrown -> /login",
+  ]);
+  assert.deepEqual(navigations(model, "masks_to"), ["Imported -> /login"]);
+});
+
+test("a variable navigates only in the function that has it", async (context) => {
+  const model = await scanApp(context, {
+    "src/nav.tsx": `
+      import { useNavigate } from ${ROUTER};
+      export function first() { const go = useNavigate(); return () => go({ to: "/login" }); }
+      export function second(go: (options: { to: string }) => void) { go({ to: "/posts" }); }
+      export function third() { const go = (options: { to: string }) => options; return go({ to: "/posts" }); }
+    `,
+    "src/other.ts": 'export function other(page: any) { page.navigate({ to: "/login" }); }',
+  });
+  assert.deepEqual(navigations(model), ["anonymous function -> /login"]);
+});
+
+test("a name that leads back to itself ends", async (context) => {
+  const model = await scanApp(context, {
+    "src/a.tsx": `import { Link } from ${ROUTER}; import { b } from "./b"; export const a = { ...b }; export function A() { return <Link {...a} />; }`,
+    "src/b.tsx": `import { a } from "./a"; export const b = { ...a };
+      export function B() { const Loop = Loop.Link; const again = again(again); again({ to: "/login" }); return <Loop to="/login" />; }`,
+  });
+  assert.deepEqual(navigations(model), []);
+  assert.deepEqual(model.diagnostics.filter(({ code }) => code.includes("discarded")), []);
+});

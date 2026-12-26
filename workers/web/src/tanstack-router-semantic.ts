@@ -7,11 +7,6 @@ import {
   isConditionalExpression,
   isFunctionExpression,
   isIdentifier,
-  isJsxAttribute,
-  isJsxElement,
-  isJsxExpression,
-  isJsxOpeningElement,
-  isJsxSelfClosingElement,
   isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAccessExpression,
@@ -40,6 +35,8 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
+import { declarationFinder, fileNameKey, type ModuleFile } from "./tanstack-module-names";
+import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
 import { literal, namedImports, property, propertyExpression, unwrap, visit } from "./tanstack-ast";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
@@ -163,6 +160,7 @@ export interface TanStackRouterSemanticInput {
   fileNode(relativePath: string): GraphNode | null;
   /** The node of any file in the repository, also of one that another unit owns. */
   repositoryFileNode(relativePath: string): GraphNode | null;
+  moduleFile: ModuleFile;
   ownerForPath(relativePath: string): PackageRecord;
   unknownTarget(): GraphNode;
 }
@@ -548,6 +546,13 @@ function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
   return declaration?.segment?.path === null;
 }
 
+/** The strings that a target can be: one, or the literals of a condition. */
+function literalTargets(expression: Expression): string[] {
+  const value = unwrap(expression);
+  const branches = isConditionalExpression(value) ? [value.whenTrue, value.whenFalse] : [value];
+  return branches.map(literal).filter((candidate) => candidate !== null);
+}
+
 interface VirtualParent {
   semantic: SemanticRoute;
   route: VirtualRoute;
@@ -653,7 +658,6 @@ export function collectTanStackRouterSemanticDelta(
   const registrations: Registration[] = [];
   const lazyCalls: Array<{ routeName: string; relativePath: string; call: CallExpression }> = [];
   const maskCalls: Array<{ relativePath: string; call: CallExpression; options: ObjectLiteralExpression }> = [];
-  const navigationCalls: Array<{ relativePath: string; node: Node; options: ObjectLiteralExpression; occurrence: string }> = [];
 
   for (const [relativePath, sourceFile] of input.sourceFiles) {
     if (!inPackageScope(relativePath)) continue;
@@ -663,13 +667,6 @@ export function collectTanStackRouterSemanticDelta(
     for (const declaration of localDeclarations) declarations.set(declarationKey(relativePath, declaration.name), declaration);
     declarationsByPath.set(relativePath, localDeclarations);
     bindingsByPath.set(relativePath, bindings);
-    const navigateBindings = new Set<string>();
-    visit(sourceFile, (node) => {
-      if (!isVariableDeclaration(node) || !isIdentifier(node.name) || !node.initializer
-        || !isCallExpression(node.initializer) || !isIdentifier(node.initializer.expression)) return;
-      if (bindings.get(node.initializer.expression.text) === "useNavigate") navigateBindings.add(node.name.text);
-    });
-
     visit(sourceFile, (node) => {
       if (!isCallExpression(node)) return;
       const method = calledMethod(node);
@@ -681,12 +678,6 @@ export function collectTanStackRouterSemanticDelta(
       if (isIdentifier(node.expression) && bindings.get(node.expression.text) === "createRouteMask") {
         const options = node.arguments[0];
         if (options && isObjectLiteralExpression(options)) maskCalls.push({ relativePath, call: node, options });
-      }
-      const isNavigate = isIdentifier(node.expression) && navigateBindings.has(node.expression.text);
-      const isRouterNavigate = isPropertyAccessExpression(node.expression) && node.expression.name.text === "navigate";
-      if (isNavigate || isRouterNavigate) {
-        const options = node.arguments[0];
-        if (options && isObjectLiteralExpression(options)) navigationCalls.push({ relativePath, node, options, occurrence: "tanstack_navigation_call" });
       }
     });
   }
@@ -1208,21 +1199,14 @@ export function collectTanStackRouterSemanticDelta(
     const definition = definitionFor(relativePath, node);
     return definition ?? routesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.node.id, right.node.id))[0]?.node ?? null;
   };
-  const addNavigation = (
-    relativePath: string,
-    sourceNode: Node,
-    expression: Expression,
-    kind: "navigates_to" | "masks_to",
-    occurrence: string,
-  ): void => {
-    const source = navigationSource(relativePath, sourceNode);
+  /** The origin is the URL on which a relative target is based. */
+  const addNavigation = ({ relativePath, node, place, target, kind, occurrence }: Omit<Navigation, "origin">, origin: string | null): void => {
+    const source = navigationSource(relativePath, node);
     if (!source) return;
     const sourceText = input.sources.get(relativePath) ?? "";
-    const value = unwrap(expression);
-    const values = isConditionalExpression(value)
-      ? [literal(value.whenTrue), literal(value.whenFalse)].filter((candidate): candidate is string => candidate !== null)
-      : literal(value) === null ? [] : [literal(value)!];
-    const targets = [...new Map([...new Set(values)]
+    const values = target ? literalTargets(target) : [];
+    const paths = values.map((value) => (origin === null ? value : resolveNavigationPath(origin, value)));
+    const targets = [...new Map([...new Set(paths)]
       .flatMap((value) => routeTargets(value, relativePath))
       .map((target) => [target.node.id, target.node])).values()];
     if (targets.length === 0) addRelation(
@@ -1231,7 +1215,7 @@ export function collectTanStackRouterSemanticDelta(
       kind,
       values[0] ?? "<dynamic-route>",
       relativePath,
-      spanFor(sourceText, expression),
+      spanFor(sourceText, place),
       condition("browser", { "tanstack.navigation": kind }),
       "browser",
       occurrence,
@@ -1244,7 +1228,7 @@ export function collectTanStackRouterSemanticDelta(
       kind,
       values.join(" | "),
       relativePath,
-      spanFor(sourceText, expression),
+      spanFor(sourceText, place),
       condition("browser", { "tanstack.navigation": kind }),
       "browser",
       occurrence,
@@ -1253,15 +1237,6 @@ export function collectTanStackRouterSemanticDelta(
       targets.length > 1 ? "finite-literal-route-set-v1" : null,
     );
   };
-  for (const navigation of navigationCalls) {
-    const to = propertyExpression(navigation.options, "to");
-    if (to) addNavigation(navigation.relativePath, navigation.node, to, "navigates_to", navigation.occurrence);
-    const mask = propertyExpression(navigation.options, "mask");
-    if (mask && isObjectLiteralExpression(mask)) {
-      const maskTo = propertyExpression(mask, "to");
-      if (maskTo) addNavigation(navigation.relativePath, navigation.node, maskTo, "masks_to", "tanstack_navigation_mask");
-    }
-  }
   /** The one route that a mask names. `/posts` is not its index route `/posts/`. */
   const maskSource = (from: string, relativePath: string): SemanticRoute | null => {
     const routes = routeTargets(from, relativePath);
@@ -1272,30 +1247,36 @@ export function collectTanStackRouterSemanticDelta(
     const from = literal(propertyExpression(mask.options, "from"));
     const to = propertyExpression(mask.options, "to");
     const source = from ? maskSource(from, mask.relativePath) : null;
-    if (source && to) addNavigation(mask.relativePath, source.declaration?.node ?? mask.call, to, "masks_to", "tanstack_route_mask");
+    if (source && to) addNavigation({
+      relativePath: mask.relativePath, node: source.declaration?.node ?? mask.call, place: to, target: to, kind: "masks_to", occurrence: "tanstack_route_mask",
+    }, null);
   }
-  for (const [relativePath, sourceFile] of input.sourceFiles) {
+  /** A custom ID of a code route says nothing about its URL. */
+  const routeIdUrl = (routeId: string, relativePath: string): string => {
+    const owner = input.ownerForPath(relativePath);
+    const positions = [...declarations.values()]
+      .filter((route) => route.kind === "code" && input.ownerForPath(route.relativePath) === owner)
+      .map((route) => declarationPosition(route, []));
+    return positions.find((position) => position?.id === routeId)?.url ?? tanStackRouteUrl(routeId);
+  };
+  const declaredUrl = (route: RouteDeclaration | undefined): string | null => (route && declarationPosition(route, [])?.url) ?? null;
+  /** The URL of the route on which a relative target is based, without the base path. */
+  const originUrl = (origin: NavigationOrigin, relativePath: string): string | null => {
+    if (origin.kind === "path") return origin.path;
+    return origin.kind === "route-id" ? routeIdUrl(origin.routeId, relativePath) : declaredUrl(declarations.get(fileNameKey(origin.route)));
+  };
+  const navigationsIn = navigationReader({
+    sourceFiles: input.sourceFiles,
+    routerImports: bindingsByPath,
+    declarationOf: declarationFinder(input.sourceFiles, input.moduleFile),
+    isRoute: (name) => declarations.has(fileNameKey(name)),
+  });
+  for (const relativePath of input.sourceFiles.keys()) {
     if (!inPackageScope(relativePath)) continue;
-    const bindings = importBindings(sourceFile);
-    const linkNames = new Set([...bindings].filter(([, imported]) => imported === "Link" || imported === "Navigate").map(([local]) => local));
-    if (linkNames.size === 0) continue;
-    visit(sourceFile, (node) => {
-      const opening = isJsxSelfClosingElement(node) ? node : isJsxOpeningElement(node) ? node : isJsxElement(node) ? node.openingElement : null;
-      if (!opening || !isIdentifier(opening.tagName) || !linkNames.has(opening.tagName.text)) return;
-      for (const attribute of opening.attributes.properties) {
-        if (!isJsxAttribute(attribute) || !isIdentifier(attribute.name)) continue;
-        const kind = attribute.name.text === "to" ? "navigates_to" : attribute.name.text === "mask" ? "masks_to" : null;
-        if (!kind || !attribute.initializer) continue;
-        if (isStringLiteral(attribute.initializer)) addNavigation(relativePath, opening, attribute.initializer, kind, "tanstack_jsx_navigation");
-        else if (isJsxExpression(attribute.initializer) && attribute.initializer.expression) {
-          const expression = attribute.initializer.expression;
-          if (kind === "masks_to" && isObjectLiteralExpression(expression)) {
-            const to = propertyExpression(expression, "to");
-            if (to) addNavigation(relativePath, opening, to, kind, "tanstack_jsx_mask");
-          } else addNavigation(relativePath, opening, expression, kind, "tanstack_jsx_navigation");
-        }
-      }
-    });
+    for (const navigation of navigationsIn(relativePath)) {
+      const origin = navigation.origin && originUrl(navigation.origin, relativePath);
+      addNavigation(navigation, origin);
+    }
   }
 
   // `createRoute` can make the exported route of a file, which no tree has to register.

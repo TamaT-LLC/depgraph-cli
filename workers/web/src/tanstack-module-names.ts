@@ -94,14 +94,14 @@ export function declaredNames(statement: Statement): string[] {
   return isNamedDeclaration(statement) && statement.name ? [statement.name.text] : [];
 }
 
-/** The top-level statement that declares a name of a file. */
-export function declaringStatement({ statements }: SourceFile, name: string): Statement | undefined {
+/** The statement of a file or a block that declares a name. */
+export function declaringStatement({ statements }: Pick<SourceFile, "statements">, name: string): Statement | undefined {
   return statements.find((statement) => declaredNames(statement).includes(name));
 }
 
-/** The value that a top-level variable of a file starts with. */
-export function declaredValue(sourceFile: SourceFile, name: string): Expression | undefined {
-  const statement = declaringStatement(sourceFile, name);
+/** The value that a variable of a file or a block starts with. */
+export function declaredValue(scope: Pick<SourceFile, "statements">, name: string): Expression | undefined {
+  const statement = declaringStatement(scope, name);
   const declarations = statement && isVariableStatement(statement) ? [...statement.declarationList.declarations] : [];
   return declarations.find((declaration) => isIdentifier(declaration.name) && declaration.name.text === name)?.initializer;
 }

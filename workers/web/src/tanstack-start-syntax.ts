@@ -33,7 +33,7 @@ import {
 } from "typescript/unstable/ast";
 import { propertyExpression, propertyName, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
-import { boundNames, declaredNames, type FileName } from "./tanstack-module-names";
+import { boundNames, declaredNames, declaredValue, type FileName } from "./tanstack-module-names";
 
 /** A variable whose value is a chain of calls, or a function that returns one. */
 export interface ChainDeclaration extends FileName, CallChain {
@@ -126,10 +126,23 @@ function localNames(scope: Node): string[] {
   return isBlock(scope) ? scope.statements.flatMap(declaredNames) : [];
 }
 
+/** The function or the block around a node that binds the name. */
+function bindingScope(node: Node, name: string): Node | undefined {
+  let scope: Node | undefined = node.parent;
+  while (scope && !localNames(scope).includes(name)) scope = scope.parent;
+  return scope;
+}
+
+/** The value of a name that a function around the node binds: null when the function does not state it, and undefined for another name. */
+export function localValue(node: Node, name: string): Expression | null | undefined {
+  const scope = bindingScope(node, name);
+  if (!scope) return undefined;
+  return isBlock(scope) ? declaredValue(scope, name) ?? null : null;
+}
+
 /** Whether a function around a node binds the name. */
 export function isLocalName(node: Node, name: string): boolean {
-  for (let scope = node.parent; scope; scope = scope.parent) if (localNames(scope).includes(name)) return true;
-  return false;
+  return bindingScope(node, name) !== undefined;
 }
 
 /** The top-level names of a file that stand for a chain of calls. */
