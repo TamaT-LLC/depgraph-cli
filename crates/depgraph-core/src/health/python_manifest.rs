@@ -84,7 +84,8 @@ fn pyproject_requirements(text: &str) -> Option<Vec<String>> {
 /// it: the value on its own line and every line that continues it by being indented
 /// deeper than the option.
 fn setup_cfg_requirements(text: &str) -> Vec<String> {
-    let mut requirements_by_section = BTreeMap::<&str, Option<Vec<String>>>::new();
+    // Empty while a section does not set the option, which has at least one line.
+    let mut requirements = BTreeMap::<&str, Vec<String>>::new();
     let mut section = "";
     let mut in_value = false;
     let mut option_indent = None;
@@ -93,34 +94,29 @@ fn setup_cfg_requirements(text: &str) -> Vec<String> {
         if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
             continue;
         }
-        let requirements = requirements_by_section.entry(section).or_default();
         let indent = line.len() - line.trim_start().len();
-        if option_indent.is_some_and(|option| indent > option) {
-            if in_value {
-                requirements
-                    .get_or_insert_default()
-                    .push(trimmed.to_owned());
-            }
-            continue;
-        }
-        if let Some(header) = trimmed.strip_prefix('[') {
+        let requirement = if option_indent.is_some_and(|option| indent > option) {
+            trimmed
+        } else if let Some(header) = trimmed.strip_prefix('[') {
             section = header.split(']').next().unwrap_or(header);
-            requirements_by_section.entry(section).or_default();
+            requirements.entry(section).or_default();
             option_indent = None;
             continue;
-        }
-        option_indent = Some(indent);
-        let (key, value) = trimmed.split_once(['=', ':']).unwrap_or((trimmed, ""));
-        in_value = key.trim().eq_ignore_ascii_case("install_requires");
+        } else {
+            option_indent = Some(indent);
+            let (key, value) = trimmed.split_once(['=', ':']).unwrap_or((trimmed, ""));
+            in_value = key.trim().eq_ignore_ascii_case("install_requires");
+            value
+        };
         if in_value {
-            requirements.get_or_insert_default().push(value.to_owned());
+            let lines = requirements.entry(section).or_default();
+            lines.push(requirement.to_owned());
         }
     }
-    let Some(own) = requirements_by_section.remove("options") else {
-        return Vec::new();
-    };
-    own.or_else(|| requirements_by_section.remove("DEFAULT").flatten())
-        .unwrap_or_default()
+    match requirements.remove("options") {
+        Some(own) if own.is_empty() => requirements.remove("DEFAULT").unwrap_or_default(),
+        own => own.unwrap_or_default(),
+    }
 }
 
 /// The name at the start of a requirement, or `None` for comments, options,
