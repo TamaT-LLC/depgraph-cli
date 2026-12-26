@@ -1051,7 +1051,7 @@ fn workspace_document_for_entry<'a>(
 
 // The key of the Rust checkpoint counts these files also when Git ignores them:
 // `files_that_cargo_finds` in crates/depgraph-core/src/rust_unit_inputs.rs has to
-// know every place that is looked at here.
+// know every place that is looked at here and by the manifest reader.
 fn collect_implicit_targets(
     root: &Path,
     document: &ManifestDocument,

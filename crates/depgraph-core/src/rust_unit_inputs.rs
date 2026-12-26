@@ -138,7 +138,7 @@ fn files_that_cargo_finds(
         .map(PathBuf::from)
         .chain(READ_BY_WORKER.map(PathBuf::from))
         .chain(TARGET_DIRECTORIES.map(PathBuf::from))
-        .chain([PathBuf::from("build.rs")])
+        .chain(["build.rs", ".cargo-checksum.json"].map(PathBuf::from))
         .chain(in_directories.into_iter().flatten())
         .map(|text| normalized(&package.join(text)))
         .filter_map(|path| Some(path.strip_prefix(canonical_root).ok()?.to_path_buf()))
@@ -379,6 +379,7 @@ mod tests {
         let initial = digest();
         for ignored in [
             "Cargo.lock",
+            ".cargo-checksum.json",
             "build.rs",
             "gen/made.rs",
             "src/bin/tool/main.rs",
