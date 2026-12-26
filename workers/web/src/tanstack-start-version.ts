@@ -27,8 +27,8 @@ const isAtMajor = (rest: string): boolean => !/[1-9]/u.test(rest);
 /** By operator, the majors that a comparator takes. `rest` is the version after its major. */
 const COMPARED_MAJORS: Readonly<Record<string, (major: number, rest: string) => Majors>> = {
   ">=": (major) => [major, ANY_MAJOR[1]],
-  // `>1` starts at v2, and `>1.0.0` in v1.
-  ">": (major, rest) => [rest === "" ? major + 1 : major, ANY_MAJOR[1]],
+  // `>1` and `>1.x` start at v2, and `>1.0.0` in v1.
+  ">": (major, rest) => [/\d/u.test(rest) ? major : major + 1, ANY_MAJOR[1]],
   "<=": (major) => [0, major],
   // `<2.0.0` ends in v1, and `<2.1.0` in v2.
   "<": (major, rest) => [0, isAtMajor(rest) ? major - 1 : major],

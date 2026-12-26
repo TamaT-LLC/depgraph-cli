@@ -85,7 +85,7 @@ test("the range decides, and the locked versions where it is open", () => {
     ["^0.9.0", [], "unsupported"], ["^2", ["1.170.3", "2.0.0"], "unsupported"], ["^1", ["1.170.3", "2.0.0"], "supported"], ["^2.0.0 <2.5.0", [], "unsupported"],
     ["npm:@tanstack/react-start@^2.0.0", [], "unsupported"], ["npm:@tanstack/react-start@^1.0.0", [], "supported"], ["npm:^2.0.0", [], "unsupported"], ["workspace:@tanstack/react-start@^2.0.0", [], "unsupported"], ["workspace:~1.2.0", [], "supported"], ["1.170.3+build.2", [], "supported"], ["~ 1.2", [], "supported"], ["workspace:*", ["1.170.3"], "supported"],
     ["^1.0.0 || ^2.0.0", [], "assumed"], [">=2", [], "unsupported"], [">=1.0.0", [], "assumed"], [">=1.0.0", ["2.1.0"], "unsupported"], [">=1.0.0 <3.0.0", ["1.170.3"], "supported"], ["1.0.0 - 2.5.0", [], "assumed"], ["10.0.0", [], "unsupported"],
-    ["<2.0.0", [], "assumed"], ["<2", ["0.9.1"], "unsupported"], [">=0.5.0 <1.0.0", [], "unsupported"], ["<1", [], "unsupported"], [">1", [], "unsupported"], [">1.2.0 <2", [], "supported"], [">=0.5.0", ["1.170.3"], "supported"], ["<=1.5", [], "assumed"], [">=1.2 <2.1", [], "assumed"],
+    ["<2.0.0", [], "assumed"], ["<2", ["0.9.1"], "unsupported"], [">=0.5.0 <1.0.0", [], "unsupported"], ["<1", [], "unsupported"], [">1", [], "unsupported"], [">1.x <3", [], "unsupported"], [">1.2.0 <2", [], "supported"], [">=0.5.0", ["1.170.3"], "supported"], ["<=1.5", [], "assumed"], [">=1.2 <2.1", [], "assumed"],
     ["", [], "assumed"], ["^1.0.0 || *", [], "assumed"], ["beta", [], "assumed"], ["https://example.com/start.tgz", ["https://example.com/start.tgz"], "assumed"],
     ["^1.0.0 || ^2.0.0", ["1.170.3"], "supported"], ["^1.0.0 || ^2.0.0", ["2.1.0"], "unsupported"], ["latest", ["1.170.3", "2.1.0"], "assumed"],
   ];
