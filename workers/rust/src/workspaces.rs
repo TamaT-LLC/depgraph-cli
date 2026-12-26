@@ -97,7 +97,10 @@ pub(crate) fn resolve_cargo_workspaces(
     // a cycle of dependencies.
     for workspace_root in roots.into_iter().chain(dependency_roots) {
         let root_path = workspace_root.rel_path.as_str();
-        if shared_manifests.contains(root_path) && used_documents.contains_key(root_path) {
+        let has_user = resolved_packages
+            .get(&workspace_root.rel_dir)
+            .is_some_and(|package| !package.user_workspaces.is_empty());
+        if shared_manifests.contains(root_path) && has_user {
             continue;
         }
         let index = workspaces.len();

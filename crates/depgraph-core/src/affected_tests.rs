@@ -190,7 +190,7 @@ fn hint(
     path: Option<&str>,
     package: Option<&str>,
     workspace: Option<&str>,
-    cargo_manifest: Option<&str>,
+    cargo_package: Option<CargoPackage>,
 ) -> Option<TestRunHint> {
     let field = |key| node.and_then(|n| property(n, key));
     match language {
@@ -199,8 +199,11 @@ fn hint(
                 .filter(|_| field("target_kind") == Some("test"))
                 .or_else(|| path.and_then(integration_target));
             (target.is_some() || package.is_some()).then(|| TestRunHint::Cargo {
-                package: package.map(str::to_owned),
-                manifest_path: cargo_manifest.map(str::to_owned),
+                package: cargo_package
+                    .and_then(|package| package.name)
+                    .or(package)
+                    .map(str::to_owned),
+                manifest_path: cargo_package.map(|package| package.manifest_path.to_owned()),
                 integration_test: target.map(str::to_owned),
             })
         }
@@ -227,13 +230,24 @@ fn hint(
     }
 }
 
-/// ファイルに最も近い `Cargo.toml`。`manifests` はパッケージのディレクトリから引ける。
-fn closest_cargo_manifest<'a>(manifests: &BTreeMap<&str, &'a str>, path: &str) -> Option<&'a str> {
+#[derive(Clone, Copy)]
+struct CargoPackage<'a> {
+    name: Option<&'a str>,
+    manifest_path: &'a str,
+}
+
+/// ファイルに最も近いパッケージ。`packages` はディレクトリから引ける。値が `None` の
+/// ディレクトリには、スキャンが読み飛ばした `Cargo.toml` がある。
+fn closest_cargo_package<'a>(
+    packages: &BTreeMap<&str, Option<CargoPackage<'a>>>,
+    path: &str,
+) -> Option<CargoPackage<'a>> {
     std::iter::successors(Some(path), |path| {
         (*path != REPOSITORY_ROOT).then(|| parent_directory(path))
     })
     .skip(1)
-    .find_map(|directory| manifests.get(directory).copied())
+    .find_map(|directory| packages.get(directory).copied())
+    .flatten()
 }
 
 struct Candidate<'a> {
@@ -372,7 +386,12 @@ pub fn select_affected_tests(
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
-    let mut cargo_manifests = BTreeMap::new();
+    let mut cargo_packages: BTreeMap<_, _> = snapshot
+        .file_coverage
+        .iter()
+        .filter(|file| file.skipped && file.path.rsplit('/').next() == Some("Cargo.toml"))
+        .map(|file| (parent_directory(&file.path), None))
+        .collect();
     for node in &snapshot.nodes {
         check_impact_cancellation(cancellation)?;
         if matches!(node.kind.as_str(), "package" | "package_instance") {
@@ -382,7 +401,11 @@ pub fn select_affected_tests(
             {
                 // ノードの ID、locator、ディレクトリのどれからも引けるようにする。
                 for key in [&node.id, &node.locator, parent_directory(manifest_path)] {
-                    cargo_manifests.insert(key, manifest_path);
+                    let package = CargoPackage {
+                        name: property(node, "name"),
+                        manifest_path,
+                    };
+                    cargo_packages.insert(key, Some(package));
                 }
             }
         }
@@ -404,7 +427,7 @@ pub fn select_affected_tests(
         }
         if edge.kind == "contains"
             && (candidates.contains_key(edge.target.as_str())
-                || cargo_manifests.contains_key(edge.source.as_str()))
+                || cargo_packages.contains_key(edge.source.as_str()))
         {
             containers.insert(edge.target.as_str(), edge.source.as_str());
         }
@@ -456,23 +479,20 @@ pub fn select_affected_tests(
         };
         files.extend(test.file_path.clone());
         // ターゲットの `path` はパッケージの外を指せるので、含む側のノードをディレクトリより先に見る。
-        // パッケージは build_unit を、build_unit はそのモジュールを含む。
-        let cargo_manifest = property(node, "package_locator")
-            .into_iter()
-            .chain(
-                std::iter::successors(containers.get(id), |id| containers.get(*id))
-                    .take(2)
-                    .copied(),
-            )
-            .find_map(|key| cargo_manifests.get(key).copied())
-            .or_else(|| closest_cargo_manifest(&cargo_manifests, path?));
+        // パッケージは build_unit を、build_unit はそのファイルとモジュールを含む。
+        let cargo_package = std::iter::successors(containers.get(id), |id| containers.get(*id))
+            .take(2)
+            .copied()
+            .chain(property(node, "package_locator"))
+            .find_map(|key| cargo_packages.get(key).copied().flatten())
+            .or_else(|| closest_cargo_package(&cargo_packages, path?));
         hints.extend(hint(
             Some(node),
             &test.language,
             path,
             test.package_name.as_deref(),
             test.workspace.as_deref(),
-            cargo_manifest,
+            cargo_package,
         ));
         tests.insert((test.depth, id), test);
     }
@@ -495,8 +515,8 @@ pub fn select_affected_tests(
         if language != "unknown" {
             files.insert(path.to_owned());
             unmapped.insert(path.to_owned());
-            let cargo_manifest = closest_cargo_manifest(&cargo_manifests, path);
-            hints.extend(hint(None, language, Some(path), None, None, cargo_manifest));
+            let cargo_package = closest_cargo_package(&cargo_packages, path);
+            hints.extend(hint(None, language, Some(path), None, None, cargo_package));
         }
     }
     check_impact_cancellation(cancellation)?;
@@ -681,17 +701,29 @@ mod tests {
             }))?;
             graph.nodes.push(package);
         }
-        for (id, kind) in [("smoke-unit", "build_unit"), ("smoke-root", "module")] {
+        let path = "shared/tests/smoke.rs";
+        for (id, kind) in [
+            ("smoke-unit", "build_unit"),
+            ("smoke-root", "module"),
+            ("smoke-file", "file"),
+        ] {
             let mut target = node(id, kind, None);
             target.properties = serde_json::from_value(json!({
                 "language": "rust", "target_kind": "test", "target_name": "smoke",
-                "source_path": "shared/smoke.rs"
+                "source_path": path
             }))?;
+            if kind == "file" {
+                target.properties = serde_json::from_value(json!({
+                    "language": "rust", "path": path, "package": "root",
+                    "package_locator": "Cargo.toml"
+                }))?;
+            }
             graph.nodes.push(target);
         }
         for (id, source, target) in [
             ("package-unit", "tools/app/Cargo.toml", "smoke-unit"),
             ("unit-root", "smoke-unit", "smoke-root"),
+            ("unit-file", "smoke-unit", "smoke-file"),
         ] {
             let mut contains = edge(id, source, target, "prod");
             contains.kind = "contains".into();
@@ -699,7 +731,7 @@ mod tests {
         }
         let result = impact_paths_set(
             &graph,
-            ["shared/smoke.rs"],
+            [path],
             ImpactFilters::new(None, vec![], vec![], 20, 20)?,
         )?;
         let selection = select_affected_tests(
@@ -712,16 +744,33 @@ mod tests {
             .iter()
             .map(|test| test.node_id.as_str())
             .collect();
-        assert!(tests.is_superset(&BTreeSet::from(["smoke-unit", "smoke-root"])));
+        assert!(tests.is_superset(&BTreeSet::from(["smoke-unit", "smoke-root", "smoke-file"])));
         assert_eq!(
             selection.run_hints,
             [TestRunHint::Cargo {
-                package: None,
+                package: Some("app".into()),
                 manifest_path: Some("tools/app/Cargo.toml".into()),
                 integration_test: Some("smoke".into()),
             }]
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_test_of_a_skipped_package_has_no_manifest_of_the_package_above() {
+        let root = CargoPackage {
+            name: Some("root"),
+            manifest_path: "Cargo.toml",
+        };
+        let packages = BTreeMap::from([(REPOSITORY_ROOT, Some(root)), ("tools/app", None)]);
+        for (path, expected) in [
+            ("tests/smoke.rs", Some("Cargo.toml")),
+            ("tools/other/tests/smoke.rs", Some("Cargo.toml")),
+            ("tools/app/tests/smoke.rs", None),
+        ] {
+            let package = closest_cargo_package(&packages, path);
+            assert_eq!(package.map(|package| package.manifest_path), expected);
+        }
     }
 
     #[test]

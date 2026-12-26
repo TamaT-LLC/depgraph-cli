@@ -1,5 +1,6 @@
 use crate::manifest::{
-    ManifestDocument, discovers_targets, normalize_path, slash_path, workspace_root_of,
+    ManifestDocument, TARGET_KINDS, finds_library, finds_unlisted_targets, normalize_path,
+    slash_path, workspace_root_of,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1081,9 +1082,8 @@ fn collect_implicit_targets(
         return Ok(());
     };
     let edition_2015 = effective_edition(root, document, documents, index)? == "2015";
-    let auto_enabled = |flag| discovers_targets(&document.value, edition_2015, flag);
     collect_inferred_manual_targets(root, document, package, placeholders, edition_2015)?;
-    if auto_enabled("autolib") || document.value.get("lib").is_some() {
+    if finds_library(&document.value) {
         collect_optional_regular_file(
             root,
             &document.dir.join("src/lib.rs"),
@@ -1091,14 +1091,19 @@ fn collect_implicit_targets(
             placeholders,
         )?;
     }
-    if auto_enabled("autobins") {
-        collect_optional_regular_file(
-            root,
-            &document.dir.join("src/main.rs"),
-            document,
-            placeholders,
-        )?;
-        collect_rust_tree(root, &document.dir.join("src/bin"), document, placeholders)?;
+    for (kind, flag, directory) in TARGET_KINDS {
+        if !finds_unlisted_targets(&document.value, edition_2015, kind, flag) {
+            continue;
+        }
+        if kind == "bin" {
+            collect_optional_regular_file(
+                root,
+                &document.dir.join("src/main.rs"),
+                document,
+                placeholders,
+            )?;
+        }
+        collect_rust_tree(root, &document.dir.join(directory), document, placeholders)?;
     }
     if package.get("build").is_none() {
         collect_optional_regular_file(
@@ -1107,15 +1112,6 @@ fn collect_implicit_targets(
             document,
             placeholders,
         )?;
-    }
-    for (flag, relative) in [
-        ("autoexamples", "examples"),
-        ("autotests", "tests"),
-        ("autobenches", "benches"),
-    ] {
-        if auto_enabled(flag) {
-            collect_rust_tree(root, &document.dir.join(relative), document, placeholders)?;
-        }
     }
     Ok(())
 }
@@ -1128,12 +1124,7 @@ fn collect_inferred_manual_targets(
     edition_2015: bool,
 ) -> MirrorResult<()> {
     let package_name = package.get("name").and_then(Value::as_str).unwrap_or("");
-    for (key, directory) in [
-        ("bin", "src/bin"),
-        ("example", "examples"),
-        ("test", "tests"),
-        ("bench", "benches"),
-    ] {
+    for (key, _, directory) in TARGET_KINDS {
         let Some(targets) = document.value.get(key).and_then(Value::as_array) else {
             continue;
         };

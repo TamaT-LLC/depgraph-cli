@@ -758,28 +758,45 @@ fn inherited_string(
     }
 }
 
-/// Whether Cargo looks for targets that the manifest does not list, for a flag
-/// such as `autobins`. In the 2015 edition a listed target turns this off, but
-/// not for the library.
-pub(crate) fn discovers_targets(manifest: &Value, is_edition_2015: bool, flag: &str) -> bool {
-    let explicit = manifest
+/// Each kind of target that a package can have more than one of, with the flag
+/// that lets Cargo look for unlisted ones, and the directory where it does.
+pub(crate) const TARGET_KINDS: [(&str, &str, &str); 4] = [
+    ("bin", "autobins", "src/bin"),
+    ("example", "autoexamples", "examples"),
+    ("test", "autotests", "tests"),
+    ("bench", "autobenches", "benches"),
+];
+
+/// Whether Cargo looks for targets of a kind that the manifest does not list.
+/// In the 2015 edition a listed target of the kind turns this off.
+pub(crate) fn finds_unlisted_targets(
+    manifest: &Value,
+    is_edition_2015: bool,
+    kind: &str,
+    flag: &str,
+) -> bool {
+    manifest
         .get("package")
         .and_then(|package| package.get(flag))
-        .and_then(Value::as_bool);
-    explicit.unwrap_or_else(|| {
-        flag == "autolib"
-            || !is_edition_2015
-            || ["lib", "bin", "example", "test", "bench"]
-                .iter()
-                .all(|key| manifest.get(*key).is_none())
-    })
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| !is_edition_2015 || manifest.get(kind).is_none())
+}
+
+/// Whether the package has a library when `src/lib.rs` exists.
+pub(crate) fn finds_library(manifest: &Value) -> bool {
+    manifest.get("lib").is_some()
+        || manifest
+            .get("package")
+            .and_then(|package| package.get("autolib"))
+            .and_then(Value::as_bool)
+            != Some(false)
 }
 
 fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str) -> Vec<Target> {
     let mut targets = Vec::new();
-    let auto_enabled = |flag| discovers_targets(&document.value, edition == "2015", flag);
     let lib_table = document.value.get("lib").and_then(Value::as_table);
-    if lib_table.is_some() || (auto_enabled("autolib") && document.dir.join("src/lib.rs").is_file())
+    if lib_table.is_some()
+        || (finds_library(&document.value) && document.dir.join("src/lib.rs").is_file())
     {
         let name = lib_table
             .and_then(|table| table.get("name"))
@@ -833,106 +850,92 @@ fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str)
             proc_macro,
         });
     }
-    for (key, default_dir) in [
-        ("bin", "src/bin"),
-        ("example", "examples"),
-        ("test", "tests"),
-        ("bench", "benches"),
-    ] {
-        parse_target_array(
-            document,
-            package_name,
-            edition,
-            key,
-            default_dir,
-            &mut targets,
-        );
-    }
-
-    if auto_enabled("autobins") && document.dir.join("src/main.rs").is_file() {
-        targets.push(Target {
-            name: package_name.into(),
-            kind: "bin".into(),
-            src_path: relative_to_root(document, "src/main.rs"),
-            edition: String::new(),
-            required_features: Vec::new(),
-            test: true,
-            proc_macro: false,
-        });
-    }
-    if auto_enabled("autobins") {
-        discover_implicit_targets(document, "bin", "src/bin", &mut targets);
-    }
-    if auto_enabled("autoexamples") {
-        discover_implicit_targets(document, "example", "examples", &mut targets);
-    }
-    if auto_enabled("autotests") {
-        discover_implicit_targets(document, "test", "tests", &mut targets);
-    }
-    if auto_enabled("autobenches") {
-        discover_implicit_targets(document, "bench", "benches", &mut targets);
+    for (kind, flag, default_dir) in TARGET_KINDS {
+        let mut found = targets_in_directory(document, default_dir);
+        if kind == "bin" && document.dir.join("src/main.rs").is_file() {
+            found.push((package_name.to_owned(), "src/main.rs".to_owned()));
+        }
+        let mut of_kind =
+            listed_targets(document, package_name, edition, kind, default_dir, &found);
+        if finds_unlisted_targets(&document.value, edition == "2015", kind, flag) {
+            for (name, path) in found {
+                let src_path = relative_to_root(document, &path);
+                // A listed target takes the place of the one that is found.
+                if !of_kind
+                    .iter()
+                    .any(|target| target.name == name || target.src_path == src_path)
+                {
+                    of_kind.push(Target {
+                        name,
+                        kind: kind.into(),
+                        src_path,
+                        edition: String::new(),
+                        required_features: Vec::new(),
+                        test: matches!(kind, "bin" | "test"),
+                        proc_macro: false,
+                    });
+                }
+            }
+        }
+        targets.extend(of_kind);
     }
     targets
 }
 
-fn parse_target_array(
+/// The targets of a kind that the manifest lists. `found` has the name and path
+/// of those on disk, where Cargo looks for the source of one without a path.
+fn listed_targets(
     document: &ManifestDocument,
     package_name: &str,
     edition: &str,
-    key: &str,
-    default_dir: &str,
-    targets: &mut Vec<Target>,
-) {
-    let Some(entries) = document.value.get(key).and_then(Value::as_array) else {
-        return;
-    };
-    for entry in entries.iter().filter_map(Value::as_table) {
-        let name = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(package_name);
-        let default_path =
-            default_target_path(document, package_name, edition, name, key, default_dir);
-        let path = entry
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or(&default_path);
-        targets.push(Target {
-            name: name.into(),
-            kind: key.into(),
-            src_path: relative_to_root(document, path),
-            edition: entry
-                .get("edition")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            required_features: target_required_features(Some(entry)),
-            test: entry
-                .get("test")
-                .and_then(Value::as_bool)
-                .unwrap_or(matches!(key, "bin" | "test")),
-            proc_macro: false,
-        });
-    }
-}
-
-/// The source of a target that names none, where Cargo looks for it.
-fn default_target_path(
-    document: &ManifestDocument,
-    package_name: &str,
-    edition: &str,
-    name: &str,
     kind: &str,
     default_dir: &str,
-) -> String {
-    let file = format!("{default_dir}/{name}.rs");
-    // In the 2015 edition the name can be any.
-    let is_main = kind == "bin" && (edition == "2015" || name == package_name);
-    [format!("{default_dir}/{name}/main.rs")]
-        .into_iter()
-        .chain(is_main.then(|| "src/main.rs".to_owned()))
-        .find(|path| !document.dir.join(&file).is_file() && document.dir.join(path).is_file())
-        .unwrap_or(file)
+    found: &[(String, String)],
+) -> Vec<Target> {
+    let entries = document.value.get(kind).and_then(Value::as_array);
+    let entries = entries.into_iter().flatten().filter_map(Value::as_table);
+    entries
+        .map(|entry| {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(package_name);
+            let default_path = || {
+                let mut same_name = found.iter().filter(|(found_name, _)| found_name == name);
+                match (same_name.next(), same_name.next()) {
+                    (Some((_, path)), None) => path.clone(),
+                    // The 2015 edition falls back to `src/main.rs` for any name.
+                    _ if kind == "bin"
+                        && edition == "2015"
+                        && document.dir.join("src/main.rs").is_file() =>
+                    {
+                        "src/main.rs".to_owned()
+                    }
+                    _ => format!("{default_dir}/{name}.rs"),
+                }
+            };
+            let path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .map_or_else(default_path, str::to_owned);
+            Target {
+                name: name.into(),
+                kind: kind.into(),
+                src_path: relative_to_root(document, &path),
+                edition: entry
+                    .get("edition")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                required_features: target_required_features(Some(entry)),
+                test: entry
+                    .get("test")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(matches!(kind, "bin" | "test")),
+                proc_macro: false,
+            }
+        })
+        .collect()
 }
 
 fn target_required_features(table: Option<&toml::map::Map<String, Value>>) -> Vec<String> {
@@ -953,37 +956,29 @@ fn target_required_features(table: Option<&toml::map::Map<String, Value>>) -> Ve
     features
 }
 
-fn discover_implicit_targets(
-    document: &ManifestDocument,
-    kind: &str,
-    relative_dir: &str,
-    targets: &mut Vec<Target>,
-) {
-    let dir = document.dir.join(relative_dir);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let (Some(extension), Some(stem)) = (path.extension(), path.file_stem()) else {
-            continue;
-        };
-        if extension != "rs" {
-            continue;
-        }
-        targets.push(Target {
-            name: stem.to_string_lossy().into_owned(),
-            kind: kind.into(),
-            src_path: relative_to_root(
-                document,
-                &format!("{relative_dir}/{}", entry.file_name().to_string_lossy()),
-            ),
-            edition: String::new(),
-            required_features: Vec::new(),
-            test: matches!(kind, "bin" | "test"),
-            proc_macro: false,
-        });
-    }
+/// The name and path of each `<name>.rs` and `<name>/main.rs` in a directory of
+/// the package.
+fn targets_in_directory(document: &ManifestDocument, relative_dir: &str) -> Vec<(String, String)> {
+    std::fs::read_dir(document.dir.join(relative_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name().into_string().ok()?;
+            if file_name.starts_with('.') {
+                return None;
+            }
+            let path = format!("{relative_dir}/{file_name}");
+            if let Some(name) = file_name.strip_suffix(".rs") {
+                return Some((name.to_owned(), path));
+            }
+            entry
+                .path()
+                .join("main.rs")
+                .is_file()
+                .then(|| (file_name, format!("{path}/main.rs")))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1723,11 +1718,19 @@ mod tests {
         let rlib = parse_packages(&[make_document(
             "[package]\nname='rlib'\nversion='1.0.0'\n\n[lib]\npath='src/lib.rs'\ncrate-type=['rlib']\n",
         )]);
-        assert_eq!(rlib[0].targets[0].kind, "lib");
+        // The kind of the library, beside the binaries that Cargo also finds.
+        let library_kind = |package: &Package| {
+            let library = package
+                .targets
+                .iter()
+                .find(|target| target.src_path == "src/lib.rs");
+            library.unwrap().kind.clone()
+        };
+        assert_eq!(library_kind(&rlib[0]), "lib");
         let cdylib = parse_packages(&[make_document(
             "[package]\nname='cdylib'\nversion='1.0.0'\n\n[lib]\npath='src/lib.rs'\ncrate-type=['cdylib']\n",
         )]);
-        assert_eq!(cdylib[0].targets[0].kind, "cdylib");
+        assert_eq!(library_kind(&cdylib[0]), "cdylib");
     }
 
     #[test]

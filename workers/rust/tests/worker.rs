@@ -5106,6 +5106,72 @@ fn issue_795_a_workspace_that_patches_a_package_in_does_not_set_how_others_build
 }
 
 #[test]
+fn issue_795_patched_packages_that_depend_on_each_other_are_analyzed() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[patch.crates-io]\nx = { path = \"../x\" }\ny = { path = \"../y\" }\n[workspace]\n",
+    );
+    write_independent_package(
+        &temp.path().join("x"),
+        "x",
+        "[dependencies]\ny = { path = \"../y\" }\n",
+    );
+    write_independent_package(
+        &temp.path().join("y"),
+        "y",
+        "[dev-dependencies]\nx = { path = \"../x\" }\n",
+    );
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["app/src/lib.rs", "x/src/lib.rs", "y/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_shared_package_has_the_targets_that_cargo_finds() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(
+        &shared,
+        "shared",
+        "[[bin]]\nname = \"sh\"\npath = \"src/main.rs\"\n",
+    );
+    for path in [
+        "src/main.rs",
+        "src/bin/cli/main.rs",
+        "tests/it/main.rs",
+        "tests/common/mod.rs",
+        "examples/demo.rs",
+    ] {
+        let path = shared.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "fn main() {}\n").unwrap();
+    }
+    let result = scan(temp.path()).unwrap();
+    let targets: BTreeSet<_> = result
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            node.locator
+                .strip_prefix("cargo-target:shared@0.1.0#shared:")
+        })
+        .collect();
+    // `src/main.rs` is the listed `sh`, not also a binary named `shared`.
+    assert_eq!(
+        targets,
+        BTreeSet::from(["bin:cli", "bin:sh", "example:demo", "lib:shared", "test:it"])
+    );
+}
+
+#[test]
 fn issue_795_a_directory_of_vendored_packages_is_still_analyzed() {
     let temp = tempfile::tempdir().unwrap();
     for name in ["a", "b"] {
