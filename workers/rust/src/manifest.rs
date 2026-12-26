@@ -31,6 +31,8 @@ pub(crate) struct Package {
     pub proc_macro: bool,
     pub cfg_profile_overrides: BTreeSet<String>,
     pub workspace_member: bool,
+    /// Tells the workspaces of one project model apart.
+    pub workspace_index: usize,
     pub from_metadata: bool,
 }
 
@@ -132,6 +134,13 @@ pub(crate) fn select_static_documents(
         .map(|pattern| slash_path(&normalize_path(&base.join(normalize_pattern(pattern)))))
         .collect();
     let mut selected_paths = BTreeSet::from([workspace_root.rel_path.as_str()]);
+    let patched_dirs = patched_package_dirs(workspace_root);
+    selected_paths.extend(
+        documents
+            .iter()
+            .filter(|document| patched_dirs.contains(&normalize_path(&document.dir)))
+            .map(|document| document.rel_path.as_str()),
+    );
     for document in documents {
         if members
             .iter()
@@ -182,8 +191,8 @@ pub(crate) fn select_static_documents(
 }
 
 /// Whether `[workspace] exclude` keeps a package out of the workspace. As in
-/// Cargo, an entry also excludes everything below its directory, unless
-/// `members` names the package itself.
+/// Cargo, an entry is a literal path, not a glob, and also excludes everything
+/// below its directory, unless `members` names the package itself.
 fn is_excluded_from_workspace(
     workspace_document: &ManifestDocument,
     document: &ManifestDocument,
@@ -193,11 +202,8 @@ fn is_excluded_from_workspace(
             .dir
             .starts_with(normalize_path(&workspace_document.dir.join(pattern)))
     };
-    let base = Path::new(&workspace_document.rel_dir);
-    workspace_patterns(workspace_document, "exclude").any(|pattern| {
-        let absolute_pattern = slash_path(&normalize_path(&base.join(normalize_pattern(pattern))));
-        names_directory(pattern) || wildcard_match(&absolute_pattern, &document.rel_dir)
-    }) && !workspace_patterns(workspace_document, "members").any(names_directory)
+    workspace_patterns(workspace_document, "exclude").any(names_directory)
+        && !workspace_patterns(workspace_document, "members").any(names_directory)
 }
 
 fn workspace_patterns<'a>(
@@ -267,6 +273,21 @@ fn collect_dependency_paths<'a>(
             }
         }
     }
+}
+
+/// The directories of the local packages that replace a registry dependency
+/// through `[patch]` or `[replace]` of a workspace root.
+pub(crate) fn patched_package_dirs(workspace_root: &ManifestDocument) -> BTreeSet<PathBuf> {
+    let table = |key| workspace_root.value.get(key).and_then(Value::as_table);
+    table("patch")
+        .into_iter()
+        .flat_map(|sources| sources.values())
+        .filter_map(Value::as_table)
+        .chain(table("replace"))
+        .flat_map(|dependencies| dependencies.values())
+        .filter_map(|dependency| dependency.get("path").and_then(Value::as_str))
+        .map(|path| normalize_path(&workspace_root.dir.join(path)))
+        .collect()
 }
 
 fn normalize_pattern(pattern: &str) -> String {
@@ -465,6 +486,7 @@ fn parse_package(
         proc_macro,
         cfg_profile_overrides: cfg_profile_overrides.clone(),
         workspace_member: true,
+        workspace_index: 0,
         from_metadata: false,
     })
 }

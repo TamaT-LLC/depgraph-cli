@@ -54,14 +54,16 @@ first manifest; repository identity comes from it alone. `cargo metadata` runs
 once per workspace, so a workspace that falls back to its static manifests
 leaves the others on confined metadata. The packages of all workspaces with
 usable metadata go into one HIR project model.
+Each package keeps the features of its own workspace there: a dependent in
+another workspace does not turn features on or off.
 
 A package that is both a workspace of its own and a path dependency of another
 one is read through its own manifest. When it has no `Cargo.lock`, its
 dependency versions come from the lockfile of a workspace that depends on it.
 
 Cargo refuses to build a package below a workspace that neither lists nor
-excludes it. The worker does not analyze such a package unless another
-workspace uses it as a path dependency. It reports the manifest as
+excludes it. The worker does not analyze such a package unless a workspace uses
+it as a path dependency or through `[patch]` or `[replace]`. It reports the manifest as
 `CARGO_PACKAGE_NOT_IN_WORKSPACE` and counts the manifest and the Rust files
 below it as skipped, which `scan --strict` treats as a violation. Add the
 package to `members` or `exclude`, or exclude its directory from the scan.

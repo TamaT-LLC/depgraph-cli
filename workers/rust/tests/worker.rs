@@ -4619,6 +4619,144 @@ fn issue_795_a_path_dependency_is_analyzed_the_same_whatever_its_name() {
 }
 
 #[test]
+fn issue_795_another_workspace_does_not_change_the_features_of_a_package() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[features]\nfuzzing = []\n[workspace]\nexclude = [\"fuzz\"]\n",
+    );
+    fs::write(
+        temp.path().join("src/lib.rs"),
+        "mod dep;\n#[cfg(not(feature = \"fuzzing\"))]\npub fn u() { dep::f(); }\n",
+    )
+    .unwrap();
+    write_independent_package(
+        &temp.path().join("fuzz"),
+        "fuzz",
+        "[dependencies]\napp = { path = \"..\", features = [\"fuzzing\"] }\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["fuzz/src/lib.rs", "src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_package_can_depend_on_a_member_of_another_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    // The mirror does not admit globs, so this workspace is parsed statically.
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"tool\"]\n[workspace.package]\nversion = \"3.0.0\"\n",
+    );
+    let member = temp.path().join("crates/member");
+    write_independent_package(&member, "member", "");
+    let manifest = fs::read_to_string(member.join("Cargo.toml")).unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        manifest.replace("version = \"0.1.0\"", "version.workspace = true"),
+    )
+    .unwrap();
+    write_independent_package(
+        &temp.path().join("tool"),
+        "tool",
+        "[dependencies]\napp = { path = \"..\" }\nmember = { path = \"../crates/member\" }\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        [
+            "cargo:app@0.1.0#.",
+            "cargo:member@3.0.0#crates/member",
+            "cargo:tool@0.1.0#tool"
+        ]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["tool/Cargo.toml"]
+    );
+    assert!(files_with_resolved_calls(&result).contains("tool/src/lib.rs"));
+}
+
+#[test]
+fn issue_795_a_patched_package_is_analyzed() {
+    for members in ["app", "ap*"] {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("Cargo.toml"),
+            format!(
+                "[workspace]\nresolver = \"2\"\nmembers = [\"{members}\"]\n[patch.crates-io]\nvendored = {{ path = \"vendor/vendored\" }}\n"
+            ),
+        )
+        .unwrap();
+        write_independent_package(
+            &temp.path().join("app"),
+            "app",
+            "[dependencies]\nvendored = \"0.1\"\n",
+        );
+        write_independent_package(&temp.path().join("vendor/vendored"), "vendored", "");
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            package_locators(&result),
+            [
+                "cargo:app@0.1.0#app",
+                "cargo:vendored@0.1.0#vendor/vendored"
+            ],
+            "{members}"
+        );
+        assert_eq!(result.coverage.files_skipped, 0, "{members}");
+    }
+}
+
+#[test]
+fn issue_795_an_excluded_directory_is_a_literal_path() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/*-old\"]\n",
+    )
+    .unwrap();
+    write_independent_package(&temp.path().join("crates/app-old"), "app-old", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        ["cargo:app-old@0.1.0#crates/app-old"]
+    );
+    assert!(diagnostic_paths(&result, "CARGO_METADATA_FROZEN").is_empty());
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FALLBACK"),
+        ["Cargo.toml"]
+    );
+}
+
+#[test]
+fn issue_795_several_unusable_workspaces_do_not_stop_the_hir_of_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("a"), "a", "");
+    // The source belongs to `a`, so the crate of `b` has no root of its own.
+    write_independent_package(
+        &temp.path().join("b"),
+        "b",
+        "[lib]\npath = \"../a/src/lib.rs\"\n",
+    );
+    write_independent_package(
+        &temp.path().join("c"),
+        "c",
+        "[profile.dev]\ndebug-assertions = false\n",
+    );
+    write_independent_package(&temp.path().join("d"), "d", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["a/src/lib.rs", "d/src/lib.rs"])
+    );
+    assert_eq!(result.profile.properties["rust_hir_project_model"], "ready");
+}
+
+#[test]
 fn issue_795_a_path_dependency_that_is_a_workspace_root_keeps_all_its_members() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(

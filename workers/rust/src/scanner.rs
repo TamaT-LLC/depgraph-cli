@@ -10,7 +10,7 @@ use crate::{
     hir_semantic::{
         SemanticCrateContext, SemanticDelta, extract_semantic_delta, hir_evidence_property_defaults,
     },
-    hir_sysroot::{RUST_SYSROOT_ROOT_ENV, load_attested_sysroot},
+    hir_sysroot::{AttestedSysroot, RUST_SYSROOT_ROOT_ENV, load_attested_sysroot},
     manifest::{
         Dependency, ManifestDocument, Package, expanded_features, normalize_path, slash_path,
     },
@@ -1288,10 +1288,15 @@ impl State {
             self.skip_hir_for_memory_budget(workspaces.is_empty());
             return None;
         }
+        if workspaces.is_empty() {
+            return None;
+        }
+        let sysroot = self.load_sysroot();
         // One workspace that the model cannot represent must not take HIR away
         // from the others.
-        while !workspaces.is_empty() {
-            match self.build_model_of_workspaces(cargo, &workspaces, sources) {
+        loop {
+            let error = match self.build_model_of_workspaces(cargo, &workspaces, sources, &sysroot)
+            {
                 Ok(model) => {
                     for source in sources {
                         source.text = None;
@@ -1299,39 +1304,75 @@ impl State {
                     self.record_hir_project_model(&model);
                     return Some(model);
                 }
-                Err(error) => {
-                    workspaces = workspaces_to_retry(
-                        cargo,
-                        &workspaces,
-                        package_of_path(cargo, sources, error.path.as_deref()),
-                    );
-                    self.record_hir_project_error(&error, workspaces.is_empty());
-                }
+                Err(error) => error,
+            };
+            if workspaces.len() == 1 {
+                self.record_hir_project_error(&error, true);
+                return None;
             }
+            let (usable, errors) = self.probe_workspaces(cargo, &workspaces, sources, &sysroot);
+            for error in &errors {
+                self.record_hir_project_error(error, usable.is_empty());
+            }
+            if usable.is_empty() {
+                return None;
+            }
+            workspaces = if errors.is_empty() {
+                // They fail only in combination, so the first one is kept.
+                self.record_hir_project_error(&error, false);
+                usable.into_iter().take(1).collect()
+            } else {
+                usable
+            };
         }
-        None
     }
 
-    fn build_model_of_workspaces(
-        &mut self,
+    /// Builds the model of each workspace alone. Returns the workspaces that
+    /// have one and the errors of the others.
+    fn probe_workspaces(
+        &self,
         cargo: &CargoWorkspaces,
         workspaces: &BTreeSet<usize>,
         sources: &mut [SourceUnit],
+        sysroot: &Option<AttestedSysroot>,
+    ) -> (BTreeSet<usize>, Vec<ProjectModelError>) {
+        let mut usable = BTreeSet::new();
+        let mut errors = Vec::new();
+        for workspace in workspaces {
+            let alone = BTreeSet::from([*workspace]);
+            match self.build_model_of_workspaces(cargo, &alone, sources, sysroot) {
+                Ok(_) => {
+                    usable.insert(*workspace);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        (usable, errors)
+    }
+
+    fn build_model_of_workspaces(
+        &self,
+        cargo: &CargoWorkspaces,
+        workspaces: &BTreeSet<usize>,
+        sources: &mut [SourceUnit],
+        sysroot: &Option<AttestedSysroot>,
     ) -> std::result::Result<SafeProjectModel, ProjectModelError> {
-        // The sources are only needed again when another attempt can follow.
-        let is_last_attempt = workspaces.len() == 1;
         let mut packages = Vec::new();
         let mut model_package_indices = BTreeMap::new();
         for (index, package) in cargo.packages.iter().enumerate() {
-            if workspaces
-                .iter()
-                .any(|workspace| cargo.workspaces[*workspace].packages.contains(&index))
-            {
+            let owner = cargo.package_owners[index].filter(|owner| workspaces.contains(owner));
+            let workspace_index = owner.or_else(|| {
+                workspaces
+                    .iter()
+                    .copied()
+                    .find(|workspace| cargo.workspaces[*workspace].packages.contains(&index))
+            });
+            if let Some(workspace_index) = workspace_index {
                 model_package_indices.insert(index, packages.len());
                 packages.push(Package {
                     // Without its own workspace it is only a path dependency.
-                    workspace_member: cargo.package_owners[index]
-                        .is_some_and(|owner| workspaces.contains(&owner)),
+                    workspace_member: owner.is_some(),
+                    workspace_index,
                     ..package.clone()
                 });
             }
@@ -1339,7 +1380,9 @@ impl State {
         let inventory: Vec<_> = sources
             .iter_mut()
             .filter_map(|source| {
-                let (text, syntax_facts) = if is_last_attempt {
+                // Nothing reads the sources again when this is the only
+                // workspace, so they need not be in memory twice.
+                let (text, syntax_facts) = if cargo.workspaces.len() == 1 {
                     (source.text.take(), source.hir_syntax_facts.take())
                 } else {
                     (source.text.clone(), source.hir_syntax_facts.clone())
@@ -1374,7 +1417,17 @@ impl State {
             mode,
             requested_features,
         };
-        let sysroot = match load_attested_sysroot(
+        build_safe_project_model_with_sysroot_owned(
+            &packages,
+            inventory,
+            sysroot.clone(),
+            &project_profile,
+            Path::new(""),
+        )
+    }
+
+    fn load_sysroot(&mut self) -> Option<AttestedSysroot> {
+        match load_attested_sysroot(
             self.rust_release_gate == RELEASE_GATE_VERIFIED,
             std::env::var_os(RUST_SYSROOT_ROOT_ENV).as_deref(),
         ) {
@@ -1407,14 +1460,7 @@ impl State {
                 );
                 None
             }
-        };
-        build_safe_project_model_with_sysroot_owned(
-            &packages,
-            inventory,
-            sysroot,
-            &project_profile,
-            Path::new(""),
-        )
+        }
     }
 
     fn record_hir_project_model(&mut self, model: &SafeProjectModel) {
@@ -4660,54 +4706,6 @@ fn unsupported_edition(package: &Package) -> Option<(&str, &str)> {
         .map(|target| (target.src_path.as_str(), target.edition.as_str()))
         .chain([(package.manifest_path.as_str(), package.edition.as_str())])
         .find(|(_, edition)| !supported_rust_edition(edition))
-}
-
-/// The package of a manifest or source file.
-fn package_of_path(
-    cargo: &CargoWorkspaces,
-    sources: &[SourceUnit],
-    path: Option<&str>,
-) -> Option<usize> {
-    let path = path?;
-    cargo
-        .packages
-        .iter()
-        .position(|package| {
-            package.manifest_path == path
-                || package.targets.iter().any(|target| target.src_path == path)
-        })
-        .or_else(|| {
-            sources
-                .iter()
-                .find(|source| source.rel_path == path)
-                .and_then(|source| source.package_index)
-        })
-}
-
-/// The workspaces to build the next model of when a package made the model of
-/// `tried` fail: without the workspace that owns the package, or else without
-/// all that depend on it.
-fn workspaces_to_retry(
-    cargo: &CargoWorkspaces,
-    tried: &BTreeSet<usize>,
-    failed_package: Option<usize>,
-) -> BTreeSet<usize> {
-    let mut remaining = tried.clone();
-    if let Some(package) = failed_package {
-        let removed_owner =
-            cargo.package_owners[package].is_some_and(|owner| remaining.remove(&owner));
-        if !removed_owner {
-            remaining.retain(|workspace| !cargo.workspaces[*workspace].packages.contains(&package));
-        }
-    }
-    if remaining.len() == tried.len() {
-        // The error does not tell the workspace, so only the first is retried.
-        remaining = tried.iter().copied().take(1).collect();
-        if remaining.len() == tried.len() {
-            remaining.clear();
-        }
-    }
-    remaining
 }
 
 fn supported_rust_edition(edition: &str) -> bool {

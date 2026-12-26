@@ -2,8 +2,8 @@ use crate::{
     cargo_mirror::CargoInputMirror,
     manifest::{
         Dependency, DependencyKind, ManifestDocument, Package, Target, dependency_condition,
-        normalize_feature_map, normalize_path, package_feature_resolver, slash_path,
-        workspace_cfg_profile_overrides_at, workspace_feature_resolver_at,
+        normalize_feature_map, normalize_path, package_feature_resolver, patched_package_dirs,
+        slash_path, workspace_cfg_profile_overrides_at, workspace_feature_resolver_at,
     },
     toolchain::RustToolchainCommands,
 };
@@ -364,10 +364,12 @@ impl CargoMetadata {
             .map(|document| (normalize_path(&document.abs_path), document))
             .collect();
         let mut active_documents = Vec::new();
+        let mut patched_dirs = BTreeSet::new();
         if let Some(workspace_document) =
             documents_by_path.get(&normalize_path(&self.workspace_root.join("Cargo.toml")))
         {
             active_documents.push((*workspace_document).clone());
+            patched_dirs = patched_package_dirs(workspace_document);
         }
         let mut packages = Vec::new();
         for package in self
@@ -503,6 +505,7 @@ impl CargoMetadata {
                 proc_macro,
                 cfg_profile_overrides: cfg_profile_overrides.clone(),
                 workspace_member: true,
+                workspace_index: 0,
                 from_metadata: true,
             });
         }
@@ -519,6 +522,7 @@ impl CargoMetadata {
                 .flat_map(|package| package.dependencies.iter())
                 .filter_map(|dependency| dependency.path.as_ref())
                 .map(|path| normalize_path(path))
+                .chain(patched_dirs.iter().cloned())
                 .filter(|path| !included_dirs.contains(path))
                 .collect();
             if required_paths.is_empty() {

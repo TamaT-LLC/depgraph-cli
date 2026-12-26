@@ -1844,6 +1844,14 @@ fn resolve_package_features(
                 if !active_packages.contains(&dependency_index) {
                     continue;
                 }
+                // The package is analyzed as its own workspace builds it. A
+                // dependent in another workspace must not change its cfg.
+                let dependency_package = &packages[dependency_index];
+                if dependency_package.workspace_member
+                    && dependency_package.workspace_index != package.workspace_index
+                {
+                    continue;
+                }
                 let feature_edge = match dependency.kind {
                     DependencyKind::Build => package.feature_resolver == 1,
                     DependencyKind::Development if !package.workspace_member => false,
@@ -2405,6 +2413,7 @@ mod tests {
             proc_macro: false,
             cfg_profile_overrides: BTreeSet::new(),
             workspace_member: true,
+            workspace_index: 0,
             from_metadata: true,
         }
     }

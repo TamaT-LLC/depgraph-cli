@@ -460,17 +460,9 @@ fn add_reachable_manifest_paths(
     selected: &mut BTreeSet<usize>,
     cargo_root: bool,
 ) -> MirrorResult<()> {
-    if let Some(raw) = document
-        .value
-        .get("package")
-        .and_then(Value::as_table)
-        .and_then(|package| package.get("workspace"))
-        .and_then(Value::as_str)
-    {
-        let directory = resolve_relative(root, &document.dir, raw, &document.rel_path, false)?;
-        let workspace = manifest_at_directory(root, &directory, documents, index, document)?;
-        selected.insert(document_position(index, workspace)?);
-    }
+    // Cargo reads inherited values such as `version.workspace` from there.
+    let workspace = workspace_document_for_entry(root, document, documents, index)?;
+    selected.insert(document_position(index, workspace)?);
 
     for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
         add_dependency_paths(root, document, index, &document.value, key, selected)?;
@@ -619,7 +611,15 @@ fn sanitize_manifest(
                 package.remove(key);
             }
         }
-        rewrite_workspace_paths(root, document, documents, index, workspace)?;
+        if cargo_root {
+            rewrite_workspace_paths(root, document, documents, index, workspace)?;
+        } else {
+            // Only inherited values are read from the workspace of a
+            // dependency, so its members need not be admitted.
+            for key in ["members", "default-members", "exclude"] {
+                workspace.remove(key);
+            }
+        }
         rewrite_dependency_key(root, document, index, workspace, "dependencies")?;
     }
 
