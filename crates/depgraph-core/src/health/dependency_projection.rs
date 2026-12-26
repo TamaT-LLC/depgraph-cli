@@ -8,12 +8,14 @@ use depgraph_store::{
 };
 
 use super::dependency::{
-    MANIFEST_SITE_KINDS, canonical_manifest_scope, is_go_module_path, is_go_node, package_name,
+    MANIFEST_SITE_KINDS, canonical_manifest_scope, is_cargo_node, is_go_module_path, is_go_node,
+    package_name, rust_crate_name,
 };
 
-/// Keep the same usage keys as the full analyzer, including Go subpackages and
-/// requested module paths from replacement targets. Structural traversal stops
-/// only at a valid direct manifest scope, exactly as the analyzer does.
+/// Keep the same usage keys as the full analyzer, including Go subpackages,
+/// requested module paths from replacement targets, and the crates that Rust code
+/// names. Structural traversal stops only at a valid direct manifest scope,
+/// exactly as the analyzer does.
 pub(super) fn load(
     store: &Store,
     identity: &HealthInputIdentity,
@@ -23,6 +25,7 @@ pub(super) fn load(
     let mut exact = BTreeSet::new();
     let mut modules = BTreeSet::new();
     let mut requested_targets = BTreeSet::new();
+    let mut crate_names = BTreeSet::new();
     let mut retained = BTreeSet::new();
     for site in &snapshot.sites {
         budget.step()?;
@@ -41,6 +44,9 @@ pub(super) fn load(
             exact.insert(specifier.clone());
             if site.kind == "module_requirement" {
                 modules.insert(specifier.clone());
+            }
+            if site.kind == "cargo_dependency" {
+                crate_names.insert(rust_crate_name(specifier));
             }
         }
     }
@@ -69,9 +75,13 @@ pub(super) fn load(
                 .any(|(index, _)| modules.contains(&package[..index]))
     };
     let mut nodes = BTreeMap::new();
+    let mut cargo_nodes = BTreeSet::new();
     for node in std::mem::take(&mut snapshot.nodes) {
         budget.step()?;
         retained.insert(node.id.clone());
+        if is_cargo_node(&node) {
+            cargo_nodes.insert(node.id.clone());
+        }
         nodes.insert(node.id.clone(), node);
     }
     let mut targets = Vec::new();
@@ -124,6 +134,19 @@ pub(super) fn load(
                 edges.insert(edge.id.clone(), edge);
             }
         }
+    }
+    // The analyzer ignores who uses an external crate, so the owners of these edges
+    // are not loaded.
+    let (cargo_edges, macro_sites) =
+        store.load_health_dependency_cargo_usage(identity, &cargo_nodes, &crate_names, budget)?;
+    load_edge_nodes(store, identity, &cargo_edges, &mut nodes, budget)?;
+    usage_sites.extend(macro_sites.iter().map(|site| site.id.clone()));
+    snapshot.sites.extend(macro_sites);
+    for edge in cargo_edges {
+        budget.step()?;
+        retained.insert(edge.source.clone());
+        retained.insert(edge.target.clone());
+        edges.insert(edge.id.clone(), edge);
     }
     let mut visited = BTreeSet::new();
     while !frontier.is_empty() {

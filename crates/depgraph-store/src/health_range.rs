@@ -816,6 +816,13 @@ const SITE_COLUMNS: &str = "id, source, kind, specifier, profile_id, resolution_
 const DEPENDENCY_SITE_KINDS_SQL: &str = "('cargo_dependency', 'module_requirement',
     'package_dependency', 'package_peer_dependency', 'package_optional_dependency')";
 
+/// Edges other than a declaration or a structural relation.
+const USAGE_EDGE_SQL: &str =
+    "kind NOT IN ('depends_on', 'build_depends_on', 'contains', 'declares')";
+
+/// Sites of Rust macros and derives, which the worker does not expand.
+pub const RUST_MACRO_SITE_KINDS: &[&str] = &["macro_expansion", "proc_macro_expansion"];
+
 fn dependency_string_property(key: &str) -> String {
     format!(
         "CASE WHEN json_type(properties_json, '$.{key}')='text'
@@ -1869,7 +1876,7 @@ impl Store {
         let kinds = if structural {
             "kind IN ('contains', 'declares')"
         } else {
-            "kind NOT IN ('depends_on', 'build_depends_on', 'contains', 'declares')"
+            USAGE_EDGE_SQL
         };
         let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
         parameters.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
@@ -1886,6 +1893,98 @@ impl Store {
             &mut edges,
         )?;
         Ok(edges)
+    }
+
+    /// One usage edge for each external Cargo crate, because a crate can have very
+    /// many and only their presence counts. `targets` holds the IDs of the nodes that
+    /// declarations resolve to. `crate_names` holds the crates, with `_` for `-`,
+    /// that Rust HIR can name on a node of its own and that the qualified path of an
+    /// unexpanded macro can start with. The name on the node of a call without a path
+    /// is only a method name that equals a crate.
+    pub fn load_health_dependency_cargo_usage(
+        &self,
+        identity: &HealthInputIdentity,
+        targets: &BTreeSet<String>,
+        crate_names: &BTreeSet<String>,
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<(Vec<EdgeRecord>, Vec<SiteRecord>)> {
+        if !identity.is_plain() {
+            bail!("health dependency Cargo usage requires a plain scan input");
+        }
+        let mut edges = Vec::new();
+        let mut sites = Vec::new();
+        if targets.is_empty() {
+            return Ok((edges, sites));
+        }
+        let targets_json = serde_json::to_string(targets)?;
+        let crate_names_json = serde_json::to_string(crate_names)?;
+        let macro_kinds_json = serde_json::to_string(RUST_MACRO_SITE_KINDS)?;
+        // An unfinished scan can hold a site before its edge and an edge before its
+        // nodes. The analyzer ignores both, so they must not stand for a crate.
+        let has_node = |column: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM nodes WHERE nodes.scan_id=?1 AND nodes.id=edges.{column})"
+            )
+        };
+        let has_source = has_node("source");
+        let has_target = has_node("target");
+        let usage_of = |node: &str| {
+            format!(
+                "SELECT id FROM edges INDEXED BY edges_scan_target
+                  WHERE scan_id=?1 AND target={node} AND {USAGE_EDGE_SQL} AND {has_source} LIMIT 1"
+            )
+        };
+        query_edges_charged(
+            &self.connection,
+            &format!(
+                "WITH named(id, crate_name) AS (
+                     SELECT id, replace({}, '-', '_') FROM nodes
+                      WHERE scan_id=?1
+                        AND NOT ({} IS 'call' AND instr(COALESCE({}, ''), '::')=0)
+                 ), used(id) AS (
+                     SELECT ({}) FROM json_each(?2) AS declared
+                     UNION SELECT MIN(({})) FROM named
+                       WHERE crate_name IN (SELECT value FROM json_each(?3)) GROUP BY crate_name
+                 )
+                 SELECT {EDGE_COLUMNS} FROM edges WHERE scan_id=?1 AND id IN (SELECT id FROM used)
+                  ORDER BY id",
+                dependency_string_property("external_name"),
+                dependency_string_property("target_kind"),
+                dependency_string_property("specifier"),
+                usage_of("declared.value"),
+                usage_of("named.id"),
+            ),
+            &[&identity.base_scan_id, &targets_json, &crate_names_json],
+            budget,
+            &mut edges,
+        )?;
+        query_sites_charged(
+            &self.connection,
+            &format!(
+                "WITH macros(id, path) AS (
+                     SELECT id, replace(ltrim(specifier, ':'), 'r#', '') FROM sites
+                      WHERE scan_id=?1 AND kind IN (SELECT value FROM json_each(?2))
+                 ), named(id, crate_name) AS (
+                     SELECT id, substr(path, 1, instr(path, '::') - 1) FROM macros
+                 )
+                 SELECT {SITE_COLUMNS} FROM sites WHERE scan_id=?1 AND id IN (
+                     SELECT MIN(id) FROM named
+                      WHERE crate_name IN (SELECT value FROM json_each(?3))
+                        AND EXISTS (SELECT 1 FROM edges INDEXED BY edges_scan_site
+                                     WHERE scan_id=?1 AND site_id=named.id AND {USAGE_EDGE_SQL}
+                                       AND {has_source} AND {has_target})
+                      GROUP BY crate_name
+                 ) ORDER BY id"
+            ),
+            &[&identity.base_scan_id, &macro_kinds_json, &crate_names_json],
+            budget,
+            &mut sites,
+        )?;
+        let site_ids: Vec<_> = sites.iter().map(|site| site.id.clone()).collect();
+        for batch in site_ids.chunks(SQL_BATCH_SIZE) {
+            edges.extend(self.load_health_dependency_edges(identity, batch, true, false, budget)?);
+        }
+        Ok((edges, sites))
     }
 
     /// Drop the temporary site-target projection created by range planning.
