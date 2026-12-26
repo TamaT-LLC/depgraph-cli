@@ -95,6 +95,7 @@ import {
   type PackageRecord,
   type Workspace,
 } from "./workspace";
+import { workerEntryFiles } from "./worker-entries";
 import {
   analysisUnitLogicalProfileId,
   analysisUnitProfileId,
@@ -3879,6 +3880,11 @@ export async function scan(
 
   if (analysisUnit?.stage === "syntax") {
     await readAnalysisFileWitnesses(root, graph.nodes.values(), compilerSources);
+  }
+  // Every unit that reaches a file must describe it in the same way.
+  const entryFiles = await workerEntryFiles(workspace, allFiles);
+  for (const node of graph.nodes.values()) {
+    if (node.kind === "file" && entryFiles.has(path.resolve(root, node.display_name))) node.properties.entry_point = true;
   }
   if (analysisUnit !== null) hydrateAnalysisFileWitnesses(graph.nodes.values(), compilerSources, analysisHashByPath);
   const files = [...graph.files.values()].sort((left, right) => compareUtf8(left.path, right.path));

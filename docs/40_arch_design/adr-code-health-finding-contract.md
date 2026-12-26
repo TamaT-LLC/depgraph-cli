@@ -235,7 +235,10 @@ Hard blockers: `public-surface`, `entry-point`, `dynamic-loading`,
 `__init__.pyi`, `__main__.py`, and `setup.py`; and the files that a manifest declares in
 `project.scripts`, `project.gui-scripts`, `project.entry-points`,
 `tool.poetry.scripts`, or `tool.poetry.plugins`, which the worker marks with
-`file.properties.entry_point`. Test code, meaning `file.properties.test` or a
+`file.properties.entry_point`. The Web worker sets the same property on the
+Worker entry of a Cloudflare configuration in the same package: `main` and
+`env.<name>.main` in `wrangler.json`, `wrangler.jsonc`, and `wrangler.toml`,
+and a literal `entrypoint` in `cloudflare.config.ts`. Test code, meaning `file.properties.test` or a
 `conftest.py`, carries the same blocker, but it is not a public surface for
 `health_audit`.
 
