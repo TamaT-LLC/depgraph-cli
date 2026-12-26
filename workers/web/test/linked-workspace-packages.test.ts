@@ -412,6 +412,11 @@ test("Yarn takes the entry of yarn.lock that the range leads to", async (context
     ["@luca/flag", placed("yarn:@luca/flag@1.0.1#resolution:@luca/flag@jsr:1.0.1")],
   ] as const;
   for (const [name, selection] of expected) assert.deepEqual(await selectYarn(context, name), selection, name);
+  const settings = "catalog:\n  is-number: ^7.0.0\ncatalogs:\n  default:\n    is-number: ^6.0.0\n";
+  for (const [range, version] of [["catalog:", "7.0.0"], ["catalog:default", "6.0.0"]]) {
+    const selection = await selectYarn(context, "is-number", { settings, app: { dependencies: { "is-number": range } } });
+    assert.deepEqual(selection, placed(`yarn:is-number@${version}#resolution:is-number@npm:${version}`), range);
+  }
   const spelled = await selectYarn(context, "is-odd", { app: { dependencies: { "is-odd": "npm:^3.0.1" } } });
   assert.deepEqual(spelled, placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN));
   const old = await selectYarn(context, "is-number", { app: { dependencies: { "is-number": "catalog:old" } } });
@@ -430,6 +435,8 @@ test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lac
     ["is-odd", { root: { resolutions: { "is-odd": "3.1.0" } } }],
     // Yarn matches the pattern before it reads the catalog, and that range has no entry here.
     ["is-odd", { app: { dependencies: { "is-odd": "catalog:" } }, settings: "catalog:\n  is-odd: ^3.0.1\n", root: { resolutions: { "is-odd@npm:^3.0.1": "3.0.0" } } }],
+    // Before Yarn 4, only the same text matches.
+    ["is-odd", { root: { resolutions: { "is-odd@npm:^3.0.1": "3.0.0" } }, lock: YARN_4_LOCK.replace("version: 10", "version: 6") }],
     // Only for the dependency of another package, or for another range.
     ["is-odd", { root: { resolutions: { "other/is-odd": "3.0.0" } } }],
     ["is-odd", { root: { resolutions: { "is-odd@npm:^2.0.0": "3.0.0" } } }],
@@ -477,6 +484,9 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
     ["typescript@npm:5.4.5", "typescript"],
     ["typescript@patch:typescript@npm%3A5.4.5#./p.patch::locator=root%40workspace%3A.", "p.patch"],
     ["typescript@patch:typescript@patch%3Atypescript@npm%253A5.4.5%23./p.patch#optional!builtin<compat/typescript>", "patched p.patch"],
+    // Yarn 4.19.0, with the patch in `resolutions`
+    ["resolve@patch:resolve@npm%3A1.22.14#./r.patch::locator=root%40workspace%3A.", "r.patch"],
+    ["resolve@patch:resolve@patch%3Aresolve@npm%253A1.22.14%23./r.patch%3A%3Alocator=root%2540workspace%253A.#optional!builtin<compat/resolve>", "patched r.patch"],
     // Yarn 4.19.0, with a file of the same name in two packages
     ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=a%40workspace%3Aa", "a"],
     ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=b%40workspace%3Ab", "b"],
@@ -485,6 +495,7 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
   assert.equal(installs.get("resolve@npm:^1.22.0"), "patched resolve");
   assert.equal(installs.get("typescript@npm:5.4.5"), "typescript");
   assert.equal(installs.get("typescript@patch:typescript@npm%3A5.4.5#./p.patch"), "patched p.patch");
+  assert.equal(installs.get("resolve@patch:resolve@npm%3A1.22.14#./r.patch"), "patched r.patch");
   assert.equal(installs.get("ms@patch:ms@npm%3A2.1.3#./ms.patch"), undefined);
 });
 

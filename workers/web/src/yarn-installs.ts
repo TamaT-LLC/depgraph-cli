@@ -56,24 +56,32 @@ export function yarnDescriptors(name: string, range: string): string[] {
 /** Without the longer forms, such as `parent@workspace:directory/name`. */
 const RESOLUTION_PATTERN = /^(?:(?<parent>(?:@[^/@]+\/)?[^/@*]+)\/)?(?<name>(?:@[^/@]+\/)?[^/@*]+)(?:@(?<range>[^/]+))?$/u;
 
-/** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read. */
-export function resolvedYarnRange(
-  resolutions: readonly (readonly [pattern: string, range: unknown])[],
-  owner: string | null,
-  name: string,
-  declared: string,
-): string | null {
-  // Yarn ignores a pattern with a glob, such as `**/name`.
-  const related = resolutions.filter(([pattern]) => pattern.includes(name) && !/(?:^|\/)\*+\//u.test(pattern));
-  if (related.some(([pattern, range]) => !RESOLUTION_PATTERN.test(pattern) || typeof range !== "string")) return null;
-  // Yarn applies the first one that matches.
-  const applied = related.find(([pattern]) => resolutionApplies(pattern, owner, name, declared));
-  return applied === undefined ? declared : String(applied[1]);
+export interface YarnResolutions {
+  readonly entries: readonly (readonly [pattern: string, range: unknown])[];
+  /** Before Yarn 4, `lib@npm:^1.0.0` does not match a declared `^1.0.0`. */
+  readonly isRangeVerbatim: boolean;
 }
 
-function resolutionApplies(pattern: string, owner: string | null, name: string, declared: string): boolean {
+interface YarnDependency {
+  readonly owner: string | null;
+  readonly name: string;
+  readonly declared: string;
+}
+
+/** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read. */
+export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions, dependency: YarnDependency): string | null {
+  // Yarn ignores a pattern with a glob, such as `**/name`.
+  const related = entries.filter(([pattern]) => pattern.includes(dependency.name) && !/(?:^|\/)\*+\//u.test(pattern));
+  if (related.some(([pattern, range]) => !RESOLUTION_PATTERN.test(pattern) || typeof range !== "string")) return null;
+  const spelled = isRangeVerbatim ? (range: string) => range : withProtocol;
+  // Yarn applies the first one that matches.
+  const applied = related.find(([pattern]) => resolutionApplies(pattern, dependency, spelled));
+  return applied === undefined ? dependency.declared : String(applied[1]);
+}
+
+function resolutionApplies(pattern: string, { owner, name, declared }: YarnDependency, spelled: (range: string) => string): boolean {
   const { name: target, parent = owner, range = declared } = pattern.match(RESOLUTION_PATTERN)!.groups!;
-  return target === name && parent === owner && withProtocol(range) === withProtocol(declared);
+  return target === name && parent === owner && spelled(range) === spelled(declared);
 }
 
 /** What Yarn 2, 3 and 4 write for a patch that they apply by themselves. */
@@ -84,15 +92,21 @@ const BUILTIN_PATCH = /^(?:@[^/]+\/)?[^@/]+@patch:(?<source>[^#]+)#(?:~|optional
  * Yarn patches some packages by itself, and then installs the patched one for
  * the descriptor that the key of the patch quotes.
  */
-export function yarnInstallsOf<Install>(entries: readonly (readonly [descriptor: string, install: Install])[]): Map<string, Install> {
-  // The locator names the package that a relative path starts from. The manifest does not spell it.
-  const byDescriptor = Map.groupBy(entries, ([descriptor]) => descriptor.replace(/::locator=.*$/u, ""));
-  const plain = [...byDescriptor].flatMap(([descriptor, group]) => (group.length === 1 ? [[descriptor, group[0]![1]] as const] : []));
+export function yarnInstallsOf<Install>(entries: readonly (readonly [descriptor: string, install: Install])[]): Map<string, Install | undefined> {
   const patched = entries.flatMap(([descriptor, install]) => {
     const source = descriptor.match(BUILTIN_PATCH)?.groups?.source;
     return source === undefined ? [] : [[patchedDescriptor(source), install] as const];
   });
-  return new Map([...plain, ...patched]);
+  return new Map([...unboundInstalls(entries), ...unboundInstalls(patched)]);
+}
+
+/**
+ * The locator names the package that a relative path starts from. The manifest
+ * does not spell it, so two packages with the same path are left out.
+ */
+function unboundInstalls<Install>(entries: readonly (readonly [string, Install])[]): (readonly [string, Install | undefined])[] {
+  return [...Map.groupBy(entries, ([descriptor]) => descriptor.replace(/::locator=.*$/u, ""))]
+    .map(([descriptor, group]) => [descriptor, group.length === 1 ? group[0]![1] : undefined]);
 }
 
 /** Yarn 2 and 3 quote the range without `npm:`. */

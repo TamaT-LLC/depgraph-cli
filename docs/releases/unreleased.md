@@ -42,7 +42,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `yarn.lock` の見出しにある `is-number@npm:^7.0.0` のような記述子を引き、宣言した範囲に当たる項目だけを `exact` にします（#730）。これまでは名前と版だけで選んでいたので、範囲に合う版が複数あるとすべて候補になりました。Yarn 1 の `yarn.lock` も同じです。
 - `catalog:` と `catalog:名前` は `.yarnrc.yml` の `catalog` と `catalogs` から範囲を読みます。そこにない名前と、`{ … }` のように 1 行に並べた書き方は読まず、これまでどおり候補を残します。
-- ルートの `resolutions` を当てます。範囲の外の版に固定した依存も lockfile の版に結び付け、理由は `package_instance_from_lockfile_override` です。Yarn 2 以降の鍵は `名前`、`名前@範囲`、`親/名前`、`親/名前@範囲` を読み、Yarn が無視する `**/名前` は当てません。Yarn 1 の `yarn.lock` は、置き換えた範囲も見出しに書くので、範囲の外の版を許す `resolutions` があるかだけを確かめます。
+- ルートの `resolutions` を当てます。範囲の外の版に固定した依存も lockfile の版に結び付け、理由は `package_instance_from_lockfile_override` です。Yarn 2 以降の鍵は `名前`、`名前@範囲`、`親/名前`、`親/名前@範囲` を読み、Yarn が無視する `**/名前` は当てません。Yarn 2 と 3 では、`名前@範囲` の範囲が宣言と同じ文字のときだけ当てます。Yarn 1 の `yarn.lock` は、置き換えた範囲も見出しに書くので、範囲の外の版を許す `resolutions` があるかだけを確かめます。
 - `yarn patch` で当てたパッチや、Yarn が `typescript` や `resolve` に自動で当てるパッチがあるときは、パッチ済みの項目だけを指します。
 - `.pnp.data.json` がルートにあるときは、その内容を一覧に使うので、これまでどおり候補から選びます。
 - `dependencies` と `devDependencies` の両方に違う範囲で書いた依存は、Yarn 2 以降と同じく `devDependencies` の範囲で引きます。
