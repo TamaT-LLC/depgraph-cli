@@ -1,4 +1,4 @@
-import type { AttributeNode, ElementNode, FrontmatterNode, Node as AstroNode, RootNode } from "@astrojs/compiler/types";
+import type { AttributeNode, ElementNode, FrontmatterNode, Node as AstroNode, RootNode, TagLikeNode } from "@astrojs/compiler/types";
 
 interface SourceRange {
   start: number;
@@ -30,8 +30,7 @@ interface Collector extends AstroTemplateSources {
 const UNPROCESSED_SCRIPT_ANCESTORS: ReadonlySet<string> = new Set(["svg", "noscript", "template"]);
 /** Astro bundles neither remote scripts nor files of `public/`. `/src/` is a path from the project root. */
 const UNBUNDLED_SCRIPT_SOURCE = /^(?:\/(?!src\/)|https?:|data:|$)/iu;
-/** Matches comments and elements whose content is text as a whole, and captures the parts of other tags. */
-const COMMENT_OR_TAG = /<!--.*?-->|<(?<raw>script|style|xmp|iframe)(?=[\s>])(?:"[^"]*"|'[^']*'|[^"'>])*(?<!\/)>.*?<\/\k<raw>(?=[\s\/>])|<(?<slash>\/?)(?<name>[a-z][\w.:-]*)(?:"[^"]*"|'[^']*'|[^"'>])*>/gisu;
+const HOIST_KINDS: ReadonlySet<AttributeNode["kind"]> = new Set(["empty", "quoted", "expression"]);
 const MODULE_LOAD_KEYWORD = /\b(?:import|export|require)\b/u;
 /** The property of an attribute that holds its code. */
 const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], "name" | "value">> = {
@@ -112,7 +111,7 @@ function addScriptSource(collector: Collector, attribute: AttributeNode): void {
 
 /** Older versions required `hoist` to process a script. The compiler accepts these values. */
 function isHoist({ name, kind, value }: AttributeNode): boolean {
-  return name === "hoist" && kind !== "template-literal" && (value === "" || value === "true");
+  return name === "hoist" && HOIST_KINDS.has(kind) && (value === "" || value === "true");
 }
 
 /** Any attribute except one `src` implies `is:inline`, which leaves the script as it is, unless `hoist` is there. */
@@ -134,24 +133,43 @@ function unprocessedAncestors(node: AstroNode, ancestors: readonly ElementNode[]
   return node.type === "element" && UNPROCESSED_SCRIPT_ANCESTORS.has(node.name) ? [...ancestors, node] : ancestors;
 }
 
-/** Leaves out expressions from the innermost, because their code can contain tags as text. */
-function withoutExpressions(markup: string): string {
-  const outer = markup.replace(/\{[^{}]*\}/gu, "");
-  return outer === markup ? markup : withoutExpressions(outer);
+/** The tags below `node` that start before `limit`. An expression closes the tags that it opens. */
+function tagsBefore(node: AstroNode, limit: number): readonly TagLikeNode[] {
+  return childrenOf(node)
+    .filter((child) => child.type !== "expression" && startByteOffset(child) < limit)
+    .flatMap((child) => ["children" in child && "name" in child ? [child] : [], tagsBefore(child, limit)].flat());
 }
 
 /**
- * Whether the element ends before the script. When a child has no closing tag,
- * the compiler puts what follows the element below that child.
+ * Where the closing tag that ends the node starts. When a child has no closing
+ * tag, the compiler ends it at the closing tag of its parent, and counts the end
+ * as if that tag had the name of the child.
  */
-function endsBefore({ source, sourceOffset }: Collector, element: ElementNode, script: ElementNode): boolean {
-  // The compiler gives the first element of a file the offset after its `<`.
-  const start = source.lastIndexOf("<", sourceOffset(startByteOffset(element)));
-  const markup = source.slice(start, sourceOffset(startByteOffset(script)));
-  const tags = [...withoutExpressions(markup).matchAll(COMMENT_OR_TAG)]
-    .filter(({ 0: tag, groups }) => groups?.["name"]?.toLowerCase() === element.name && !tag.endsWith("/>"));
-  const closing = tags.filter(({ groups }) => groups?.["slash"] === "/");
-  return closing.length === tags.length - closing.length;
+function closingTagByteOffset({ name, position }: TagLikeNode): number {
+  return (position?.end?.offset ?? Number.POSITIVE_INFINITY) - `</${name}>`.length;
+}
+
+/** The name in the closing tag that ends the node before `limit`. */
+function closedBy({ source, sourceOffset }: Collector, tag: TagLikeNode, limit: number): string | undefined {
+  const byteOffset = closingTagByteOffset(tag);
+  if (byteOffset >= limit) return undefined;
+  const closingTag = /^<\/([^\s/>]*)/u.exec(source.slice(sourceOffset(byteOffset)));
+  // A tag such as `<path />` ends itself.
+  return closingTag === null ? tag.name : closingTag[1];
+}
+
+/**
+ * Whether the element ends before the script. After a child without a closing
+ * tag, the compiler puts what follows the element below the element.
+ */
+function endsBefore(collector: Collector, element: ElementNode, script: ElementNode): boolean {
+  const limit = startByteOffset(script);
+  const unmatched = tagsBefore(element, limit)
+    .map((tag) => ({ opened: tag.name, closed: closedBy(collector, tag, limit) }))
+    .filter(({ opened, closed }) => opened !== closed);
+  const opening = unmatched.filter(({ opened }) => opened === element.name);
+  const closing = unmatched.filter(({ closed }) => closed?.toLowerCase() === element.name);
+  return closing.length > opening.length;
 }
 
 /** The compiler cuts the end of `raw` by what decoding HTML entities removes, so the source gives the end. */

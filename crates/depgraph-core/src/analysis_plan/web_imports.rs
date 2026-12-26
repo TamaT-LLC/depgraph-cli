@@ -112,6 +112,8 @@ fn markup(
                 let start = *at;
                 if element.has_raw_text() {
                     skip_to_closing_tag(text, at, element.name);
+                } else if element.has_content() && matches!(element.name, "textarea" | "title") {
+                    text_and_expressions(text, at, element.name, depth, imports)?;
                 }
                 if leaves_scripts_unprocessed(&element) {
                     unprocessed_ancestors.push(element.name);
@@ -131,6 +133,26 @@ fn markup(
         }
     }
     Ok(())
+}
+
+/// Reads up to the closing tag of an element in which other tags are text.
+fn text_and_expressions(
+    text: &str,
+    at: &mut usize,
+    name: &str,
+    depth: usize,
+    imports: &mut Vec<String>,
+) -> Result<()> {
+    loop {
+        let mut end = *at;
+        skip_to_closing_tag(text, &mut end, name);
+        take_until(&text[..end], at, |character| character == '{');
+        if *at == end {
+            return Ok(());
+        }
+        *at += 1;
+        expression(text, at, Elements::Anywhere, depth, imports)?;
+    }
 }
 
 /// Reads the code of an expression up to its closing brace.
@@ -190,8 +212,10 @@ fn is_void(name: &str) -> bool {
             | "hr"
             | "img"
             | "input"
+            | "keygen"
             | "link"
             | "meta"
+            | "param"
             | "source"
             | "track"
             | "wbr"
@@ -552,9 +576,17 @@ fn code_tokens<'a>(
                 *at = (end + 2).min(bytes.len());
             }
             b'\'' | b'"' => {
-                let is_jsx_value = matches!(tokens.last(), Some(Token::Punct(b'=')));
-                if let Some(value) = literal(text, at, byte, is_jsx_value) {
+                // The value of a JSX attribute, or text in double quotes such as `<p>"a`.
+                let is_multiline = match tokens.last() {
+                    Some(Token::Punct(b'=')) => true,
+                    Some(Token::Punct(b'>')) => byte == b'"',
+                    _ => false,
+                };
+                if let Some(value) = literal(text, at, byte, is_multiline) {
                     tokens.push(Token::Literal(value));
+                } else {
+                    // Not a string, so what follows is code.
+                    *at = start + 1;
                 }
             }
             b'`' => template_literal(text, at, context, tokens, imports)?,
@@ -758,10 +790,10 @@ fn ends_statement_head(tokens: &[Token<'_>]) -> bool {
         && !matches!(before, [.., Token::Punct(b'.'), _])
 }
 
-/// The value of a string whose opening quote is before `at`. A line break ends a
-/// string without a closing quote, such as an apostrophe in a pattern or in JSX
-/// text, unless the string is the value of a JSX attribute.
-fn literal(text: &str, at: &mut usize, quote: u8, is_jsx_value: bool) -> Option<String> {
+/// The value of a string whose opening quote is before `at`, or `None` when its
+/// line has no closing quote, as after an apostrophe in a pattern or in JSX text.
+/// It can go on over a line break when `is_multiline`.
+fn literal(text: &str, at: &mut usize, quote: u8, is_multiline: bool) -> Option<String> {
     let mut value = String::new();
     while *at < text.len() {
         let ch = text[*at..].chars().next()?;
@@ -769,7 +801,7 @@ fn literal(text: &str, at: &mut usize, quote: u8, is_jsx_value: bool) -> Option<
         if ch as u32 == quote as u32 {
             return Some(value);
         }
-        if ch == '\n' && !is_jsx_value {
+        if ch == '\n' && !is_multiline {
             return None;
         }
         if ch == '\\' {
@@ -963,15 +995,17 @@ mod tests {
     }
 
     #[test]
-    fn a_quote_without_an_end_hides_one_line() -> Result<()> {
-        let text = "<Fade a={b}\n// last\n/>; <Fade in />; import(\"./after-property\");\n<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
+    fn a_quote_without_an_end_hides_no_import() -> Result<()> {
+        let text = "<Fade a={b}\n// last\n/>; <Fade in />; import(\"./after-property\");\n<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n<p>\"a\n b\" {load(() => import(\"./after-quotation\"))}</p>;\n<p>Don't {load(() => import(\"./on-the-same-line\"))}</p>;\n";
         assert_eq!(
             extract(text)?,
             [
                 "./after-property",
+                "./after-quotation",
                 "./after-slash",
                 "./after-text",
-                "./after-value"
+                "./after-value",
+                "./on-the-same-line"
             ]
         );
         Ok(())
@@ -1010,6 +1044,8 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
 <svg><path d="M0"></SVG><script src="./after-unclosed.ts"></script>
 <noscript>{ok && <script src="./in-expression.ts"></script>}</noscript><svg /><script src="./after-template.ts"></script>
 {fn(`a ${<b>Don't</b>} b`, import("./after-interpolation"))}
+<title>The <template> element {import("./in-title")}</title><textarea><svg></textarea><script src="./after-title.ts"></script>
+{fn(<object><param name="a"></object>, import("./after-param"))}
 {names.map((name) => /'s$/.test(name) ? name : import("./after-regex"))}
 <script hoist src="./hoisted.ts"></script>
 <script hoist="" src="./hoisted-empty.ts"></script>
@@ -1070,12 +1106,14 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
                 "./after-member",
                 "./after-negation",
                 "./after-operator",
+                "./after-param",
                 "./after-parameter",
                 "./after-pattern",
                 "./after-regex",
                 "./after-space",
                 "./after-tag",
                 "./after-template.ts",
+                "./after-title.ts",
                 "./after-type",
                 "./after-unclosed.ts",
                 "./after-void",
@@ -1090,6 +1128,7 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
                 "./hoisted.ts",
                 "./important",
                 "./in-expression.ts",
+                "./in-title",
                 "./label",
                 "./nested",
                 "./r&d.ts",
