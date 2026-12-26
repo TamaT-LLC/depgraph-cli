@@ -182,15 +182,17 @@ test("an imported name leads to the JavaScript that Vite loads", async (context)
   const root = await project(context, {
     "src/hero.js": "export function Hero() { return null; }",
     "src/hero.d.ts": "export declare function Hero(): null;",
-    "src/api.mjs": "export function load() { return 1; }",
-    "src/routes/about.tsx": route('import { Hero } from "../hero"; import { load } from "../api";', "component: Hero, loader: load"),
+    "src/api.mjs": "export function load() { return 1; }\nexport function check() {}",
+    "src/index.ts": 'export { check } from "./api";',
+    "src/routes/about.tsx": route('import { Hero } from "../hero"; import { load } from "../api"; import { check } from "../index";', "component: Hero, loader: load, beforeLoad: check"),
   });
   const model = await scanWhole(root);
   const files = new Map(model.nodes.map(({ id, properties }) => [id, properties.source_path]));
   const targets = model.sites.filter(isOption).flatMap(({ target_ids: ids }) => ids.map((id) => files.get(id)));
-  assert.deepEqual(targets.sort(), ["src/api.mjs", "src/hero.js"]);
+  assert.deepEqual(targets.sort(), ["src/api.mjs", "src/api.mjs", "src/hero.js"]);
   // Another unit has the JavaScript, and the declaration file is not taken in its place.
   assert.deepEqual(optionRelations(...await scanSplit(root)), [
+    "before_load before_load -> tanstack_route_hook_definition_unresolved",
     "loader loads -> tanstack_route_hook_definition_unresolved", "route_component renders -> tanstack_route_component_definition_unresolved",
   ]);
 });
