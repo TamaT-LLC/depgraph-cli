@@ -76,3 +76,10 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `"extends": "@repo/tsconfig/app.json"` のように、同じ workspace のパッケージにある設定を読みます（#741）。サブパスを省いたときは、パッケージの `package.json` の `tsconfig`、なければ `tsconfig.json` を読みます。`exports` があるときは、文字列で書いた行き先だけを読みます。条件やパターンで書いたものは読まず、`web.static_config_unresolved` を出します。
 - `paths` の値の先頭にある `${configDir}` を、継承した側の設定のディレクトリに置き換えます。これまでは文字どおりのディレクトリ名として扱い、共有の設定に置いた alias の import が外部パッケージになっていました。
 - `node_modules` にだけある設定のパッケージは、これまでどおり読まず、`web.static_config_unresolved` を出します。
+
+## `baseUrl` がないと届かない import を、npm のパッケージとして数えない
+
+- `baseUrl: "./src"` のプロジェクトで `import "lib/x"` が `src/lib/x.ts` を指すとき、理由 `tsconfig_base_url_not_applied` を付けて未解決にします（#744）。これまでは `npm:lib@unknown` という実在しないパッケージへの辺でした。`baseUrl` を起点に書いた `paths` でファイルに届く import も同じです。
+- 対象は、`baseUrl` を適用すればファイルに届き、`package.json` の依存にも lockfile にも `node_modules` にも workspace にもない名前だけです。同じ名前のパッケージが workspace にあるときは、これまでどおりそのパッケージを候補にします。
+- `baseUrl` は TypeScript 7 で廃止されたので、これまでどおり適用しません。適用しなかったことを、設定ファイルごとに info の診断 `web.static_config_runtime_ignored` で知らせます。`paths` を設定ファイルからの相対で書くと、import がファイルにつながります。
+- 未解決が増えるので、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。

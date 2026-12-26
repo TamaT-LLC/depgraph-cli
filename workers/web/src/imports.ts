@@ -172,6 +172,8 @@ interface TypeScriptProject {
   knowsRules: boolean;
   /** The conditions of `exports` and `imports` that hold for types, besides those of TypeScript. More than one set when an unread parent may replace them. */
   customConditionSets: readonly ReadonlySet<string>[];
+  /** What TypeScript 6 tried in turn for a project with `baseUrl`, which TypeScript 7 removed. It only explains why an import leads nowhere. */
+  baseUrlLookups: ReadonlyArray<readonly AliasRule[]>;
   containsFile: (relativePath: string) => boolean;
   /** Some option of the config was not applied. */
   hasIssue: boolean;
@@ -180,7 +182,7 @@ interface TypeScriptProject {
 const NO_ALIAS_RULES: readonly AliasRule[] = [];
 const NO_CUSTOM_CONDITIONS: ReadonlySet<string> = new Set();
 /** Stands for the config of a file that has none, so that no path mapping is taken for one that all files share. */
-const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, customConditionSets: [NO_CUSTOM_CONDITIONS], containsFile: () => true, hasIssue: false };
+const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, customConditionSets: [NO_CUSTOM_CONDITIONS], baseUrlLookups: [], containsFile: () => true, hasIssue: false };
 
 interface LoadedProject {
   project: TypeScriptProject;
@@ -197,6 +199,8 @@ interface ProjectGroup {
 }
 
 interface LoadedConfig extends ProjectConfig {
+  /** Repository-relative. */
+  configPath: string;
   reportPath: string;
   /** Stands for a parent that was not read, whose options are not known. */
   isUnread: boolean;
@@ -1330,6 +1334,9 @@ export function extractDependencies(
 }
 
 /** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
+/** For an import that leads to a file only with `baseUrl`. */
+export const BASE_URL_REASON = "tsconfig_base_url_not_applied";
+const BASE_URL_MESSAGE = "compilerOptions.baseUrl is not applied, because TypeScript 7 removed it; use paths relative to the config";
 const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
 
 /** Whether a manifest, a lockfile or an installation shows the package that the import leads to. */
@@ -1342,6 +1349,17 @@ function unresolvedReasons(missedAlias: ProjectAliasLookup | null, reasons: Read
   const aliasReason = missedAlias === null ? [] : ["path_alias_target_not_found"];
   const known = reasons.filter((reason): reason is string => typeof reason === "string" && reason !== "");
   return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
+}
+
+/** For an import that leads to `unlocated` only with `baseUrl`. */
+function unresolvedWithoutBaseUrl(missedAlias: ProjectAliasLookup | null, unlocated: UnlocatedTargets): Resolution {
+  return {
+    status: "unresolved",
+    precision: "heuristic",
+    targets: [],
+    reason: unresolvedReasons(missedAlias, [BASE_URL_REASON]),
+    unlocated,
+  };
 }
 
 /** Whether the alias says where an import leads. */
@@ -2530,6 +2548,11 @@ function optionDeclaration(chain: readonly LoadedConfig[], option: string): { de
   return { declaration: chain[index], isKnown: chain.slice(index + 1).every(({ isUnread }) => !isUnread) };
 }
 
+/** Names the config when the reason is reported against the one that extends it. */
+function reasonOf({ configPath, reportPath }: Pick<LoadedConfig, "configPath" | "reportPath">, reason: string): string {
+  return reportPath === configPath ? reason : `${configPath}: ${reason}`;
+}
+
 function customConditionSetsIn(chain: readonly LoadedConfig[]): ReadonlySet<string>[] {
   const { declaration, isKnown } = optionDeclaration(chain, "customConditions");
   if (declaration === undefined) return [NO_CUSTOM_CONDITIONS];
@@ -2541,6 +2564,17 @@ function customConditionSetsIn(chain: readonly LoadedConfig[]): ReadonlySet<stri
 /** Identifies a set of conditions, whatever their order. */
 function conditionsKey(conditions: ReadonlySet<string>): string {
   return JSON.stringify([...conditions].sort(compareUtf8));
+}
+
+/** `paths` started from `baseUrl` too, and came before `baseUrl` itself. */
+function baseUrlLookupsIn(chain: readonly LoadedConfig[], declaration: LoadedConfig, baseUrl: string): Array<readonly AliasRule[]> {
+  const directory = declaredPath(chain, declaration, baseUrl);
+  if (directory === null) return [];
+  const paths = optionDeclaration(chain, "paths").declaration;
+  return [
+    ...(paths === undefined ? [] : [aliasRulesIn(chain, { ...paths, directory }).rules]),
+    [{ pattern: "*", replacements: [`${directory}/*`] }],
+  ];
 }
 
 const UNKNOWN_CONFIG_REASON = "path_alias_config_unresolved";
@@ -2592,6 +2626,8 @@ export class ModuleResolver {
   readonly #declarationIssues = new Map<string, ResolverIssue>();
   readonly #directoryPackageEntries = new Map<string, string[]>();
   readonly #configIssues = new Map<string, ResolverIssue>();
+  /** Keyed by the config that sets `baseUrl`, which is not applied. */
+  readonly #baseUrlIssues = new Map<string, ResolverIssue>();
   readonly #unresolvedConfigReaders = new Set<PackageRecord>();
 
   private constructor(workspace: Workspace, allFiles: string[]) {
@@ -2881,6 +2917,7 @@ export class ModuleResolver {
         rules,
         knowsRules: isReadable && optionDeclaration(chain, "paths").isKnown,
         customConditionSets: customConditionSetsIn(chain),
+        baseUrlLookups: this.#baseUrlLookupsOf(chain),
         containsFile: isReadable ? projectFileMatcher(chain) : () => false,
         hasIssue,
       },
@@ -2925,6 +2962,15 @@ export class ModuleResolver {
     const shared = this.#aliasRules.get(key) ?? rules;
     this.#aliasRules.set(key, shared);
     return shared;
+  }
+
+  #baseUrlLookupsOf(chain: readonly LoadedConfig[]): Array<readonly AliasRule[]> {
+    const { declaration } = optionDeclaration(chain, "baseUrl");
+    if (declaration === undefined) return [];
+    const { baseUrl } = compilerOptionsOf(declaration);
+    if (typeof baseUrl !== "string") return [];
+    this.#baseUrlIssues.set(`${declaration.reportPath}\0${declaration.configPath}`, { path: declaration.reportPath, reason: reasonOf(declaration, BASE_URL_MESSAGE) });
+    return baseUrlLookupsIn(chain, declaration, baseUrl);
   }
 
   /** The file that an `extends` entry of a config names, or why it is not read. */
@@ -2973,7 +3019,7 @@ export class ModuleResolver {
     // with another name is reported against the config that extends it.
     const reportPath = extendedBy === undefined || isTypeScriptConfigPath(relative) ? relative : extendedBy;
     const report = (reason: string): void => {
-      reportIssue(reportPath, reportPath === relative ? reason : `${relative}: ${reason}`);
+      reportIssue(reportPath, reasonOf({ configPath: relative, reportPath }, reason));
     };
     if (seen.has(absolute)) {
       report("cyclic tsconfig/jsconfig extends chain");
@@ -2992,7 +3038,7 @@ export class ModuleResolver {
     this.#staticConfigFiles.add(relative);
     const directory = repositoryPath(this.#root, path.dirname(absolute));
     const parents: LoadedConfig[] = [];
-    const unread: LoadedConfig = { directory, config: {}, reportPath, isUnread: true };
+    const unread: LoadedConfig = { directory, configPath: relative, config: {}, reportPath, isUnread: true };
     const extended = typeof config.extends === "string"
       ? [config.extends]
       : Array.isArray(config.extends) ? config.extends.filter((item): item is string => typeof item === "string") : [];
@@ -3004,7 +3050,12 @@ export class ModuleResolver {
         : await this.#loadConfigChain(reportIssue, parentPath.file, new Set([...seen, absolute]), reportPath);
       parents.push(...(parentChain.length === 0 ? [unread] : parentChain));
     }
-    return [...parents, { directory, config, reportPath, isUnread: false }];
+    return [...parents, { directory, configPath: relative, config, reportPath, isUnread: false }];
+  }
+
+  /** Unlike `configIssues`, these leave no import with an unknown target. */
+  baseUrlIssues(): Iterable<ResolverIssue> {
+    return this.#baseUrlIssues.values();
   }
 
   configIssues(): Iterable<ResolverIssue> {
@@ -3248,6 +3299,25 @@ export class ModuleResolver {
     if (!canBeInstalled(packageName)) return false;
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
+  }
+
+  /** The files that an import would lead to if `baseUrl` were applied, also ones that TypeScript does not load. */
+  #targetsFromBaseUrl(specifier: string, sourceFile: string, typeOnly: boolean): UnlocatedTargets {
+    const projects = this.#projectsOf(path.resolve(sourceFile));
+    const files = projects.flatMap(({ baseUrlLookups }) => (
+      [!typeOnly, true].map((isRuntime) => this.#filesOfFirstMatch(specifier, baseUrlLookups, isRuntime)).find(({ length }) => length > 0) ?? []
+    ));
+    return {
+      ...NO_UNLOCATED_TARGETS,
+      files: [...new Set(files.map((file) => repositoryPath(this.#root, file)))].sort(compareUtf8),
+      // An option that was not read may lead elsewhere.
+      complete: !projects.some(({ hasIssue }) => hasIssue),
+    };
+  }
+
+  /** A pattern that matches ends the search, whether or not it leads to a file. */
+  #filesOfFirstMatch(specifier: string, lookups: ReadonlyArray<readonly AliasRule[]>, isRuntime: boolean): readonly string[] {
+    return lookups.map((rules) => this.#resolveAliasRules(specifier, rules, isRuntime)).find((lookup) => lookup !== null)?.files ?? [];
   }
 
   async #resolveWorkspacePackages(
@@ -4034,6 +4104,8 @@ export class ModuleResolver {
     // An installation shows that the package exists, although nothing lists it.
     const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
     const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
+    const fromBaseUrl = isUnlisted ? this.#targetsFromBaseUrl(specifier, sourceFile, useTypesCondition) : NO_UNLOCATED_TARGETS;
+    if (fromBaseUrl.files.length > 0) return unresolvedWithoutBaseUrl(missedAlias, fromBaseUrl);
     if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
       return {
         status: "unresolved",
