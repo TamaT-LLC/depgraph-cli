@@ -3298,9 +3298,10 @@ export async function scan(
       analysis_stage: analysisUnit.stage,
     });
   }
+  const moduleRequests = analysisUnit?.stage === "syntax" ? [] : externalDeclarationRequests(root, compilerSources, precompilerExtractions);
   const externalDeclarations = analysisUnit?.stage === "syntax"
     ? { files: new Map(), paths: {}, issues: [], bytes: 0 }
-    : await loadExternalDeclarations(root, resolver, externalDeclarationRequests(root, compilerSources, precompilerExtractions));
+    : await loadExternalDeclarations(root, resolver, moduleRequests);
   for (const issue of externalDeclarations.issues) {
     graph.addDiagnostic({
       severity: "info", code: "web.external_declaration_incomplete",
@@ -3315,7 +3316,7 @@ export async function scan(
       },
     });
   }
-  const staticCompilerConfig = await resolver.compilerConfigFor(typeScriptPathRequests);
+  const staticCompilerConfig = await resolver.compilerConfigFor(typeScriptPathRequests, moduleRequests);
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
     { ...staticCompilerConfig, paths: { ...externalDeclarations.paths, ...staticCompilerConfig.paths } },

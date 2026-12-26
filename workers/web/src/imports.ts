@@ -1544,7 +1544,7 @@ function selectorState(
   options: ConditionalSearchOptions,
 ): { state: boolean | "unknown" | "unsupported"; guard?: Condition } {
   if (key === "default") return { state: true };
-  if (key === "import" || key === "require") return { state: key === options.moduleKind };
+  if (key === "import" || key === "require") return { state: key === options.moduleKind || options.customConditions.has(key) };
   if (key === "types") return { state: options.typeOnly };
   if (key.startsWith("types@")) {
     if (!options.typeOnly) return { state: false };
@@ -2600,12 +2600,13 @@ export class ModuleResolver {
   /**
    * The static config with an entry for each requested workspace module that
    * custom conditions lead elsewhere. The importers share one table, so where
-   * they disagree the entry without custom conditions stays.
+   * they disagree the entry without custom conditions stays. `requests` also
+   * has strings that only look like a specifier, and `imports` has none.
    */
-  async compilerConfigFor(requests: readonly TypeScriptPathRequest[]): Promise<TypeScriptStaticConfig> {
+  async compilerConfigFor(requests: readonly TypeScriptPathRequest[], imports: readonly TypeScriptPathRequest[]): Promise<TypeScriptStaticConfig> {
     const config = this.typeScriptStaticConfig(requests);
     if (![...this.#sourceProjects].some(({ customConditionSets }) => customConditionSets.some((set) => set.size > 0))) return config;
-    const entries = await Promise.all([...Map.groupBy(requests, ({ specifier }) => specifier)].map(async ([specifier, importers]) => {
+    const entries = await Promise.all([...Map.groupBy(imports, ({ specifier }) => specifier)].map(async ([specifier, importers]) => {
       const file = await this.#customConditionTarget(specifier, [...new Set(importers.map(({ sourceFile }) => sourceFile))]);
       return file === null ? [] : [[specifier, [repositoryPath(this.#root, file)]] as const];
     }));
@@ -3916,17 +3917,24 @@ function sharedExactFile(resolutions: readonly Resolution[]): string | null {
   return files.size === 1 ? [...files][0]! : null;
 }
 
+function withUnlocated(resolution: Resolution, unlocated: readonly UnlocatedTargets[]): Resolution {
+  return unlocated.length === 0 ? resolution : { ...resolution, unlocated: mergeUnlocatedTargets(unlocated) };
+}
+
 /** Combines what a reference means under each set of custom conditions that may apply. */
 function mergeConditionSets(outcomes: readonly Resolution[]): Resolution {
   const keys = outcomes.map(({ targets }) => JSON.stringify(targets.map(resolvedTargetKey)));
   const unlocated = outcomes.flatMap((outcome) => outcome.unlocated ?? []);
-  if (new Set(keys).size === 1) return { ...outcomes[0]!, ...(unlocated.length === 0 ? {} : { unlocated: mergeUnlocatedTargets(unlocated) }) };
+  if (new Set(keys).size === 1) return withUnlocated(outcomes[0]!, unlocated);
+  const found = outcomes.filter(({ targets }) => targets.length > 0);
+  const reasons = found.flatMap(({ precision, reason }) => precision === "exact" ? [] : reason ?? []);
+  const guessesFile = found.some(({ precision, targets }) => precision === "heuristic" && targets.some(({ kind }) => kind === "file"));
   return {
-    ...unionOfTargets(outcomes),
+    ...unionOfTargets(found),
     status: "candidates",
-    precision: "overapprox",
-    reason: "custom_conditions_uncertain",
-    mayHaveOtherTargets: outcomes.some(({ targets, mayHaveOtherTargets }) => targets.length === 0 || mayHaveOtherTargets === true),
+    precision: guessesFile ? "heuristic" : "overapprox",
+    reason: [...new Set(["custom_conditions_uncertain", ...reasons])].sort(compareUtf8).join(","),
+    mayHaveOtherTargets: found.length < outcomes.length || found.some(isOpen),
     unlocated: mergeUnlocatedTargets(unlocated),
   };
 }
