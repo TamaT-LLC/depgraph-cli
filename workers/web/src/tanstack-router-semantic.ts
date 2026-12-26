@@ -168,7 +168,8 @@ export interface TanStackRouterSemanticInput {
 }
 
 export interface DeclaredRoute {
-  node: GraphNode;
+  /** Null for a route that is not registered, or whose place in the tree is not known. */
+  node: GraphNode | null;
   relativePath: string;
   declaration: Node;
   options: ObjectLiteralExpression | null;
@@ -1295,6 +1296,8 @@ export function collectTanStackRouterSemanticDelta(
     });
   }
 
-  const declaredRoutes = [...routeForDeclaration].map(([{ relativePath, node: declaration, options }, { node }]) => ({ node, relativePath, declaration, options }));
+  const declaredRoutes = [...declarations.values()].map((route) => ({
+    node: routeForDeclaration.get(route)?.node ?? null, relativePath: route.relativePath, declaration: route.node, options: route.options,
+  }));
   return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes };
 }

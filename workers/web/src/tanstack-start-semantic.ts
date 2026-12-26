@@ -5,6 +5,7 @@ import {
   isCallExpression,
   isIdentifier,
   isObjectLiteralExpression,
+  isPropertyAssignment,
   isSpreadAssignment,
   isVariableStatement,
   NodeFlags,
@@ -26,7 +27,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { literal, namedImports, propertyExpression, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, callChain, type CallChain, type ChainStep } from "./tanstack-call-chain";
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
@@ -153,16 +154,17 @@ function optionsOf(step: ChainStep | undefined): ObjectLiteralExpression | null 
   return options && isObjectLiteralExpression(options) ? options : null;
 }
 
-function methodProperty(options: ObjectLiteralExpression): string | null | undefined {
-  const method = propertyExpression(options, "method");
-  return method ? literal(withoutTypes(method)) : undefined;
+/** The method of an object: undefined without one, null where only running the code tells it. */
+function methodOf({ properties }: ObjectLiteralExpression): string | null | undefined {
+  // A spread can replace a method before it.
+  const method = properties.findLast((item) => isSpreadAssignment(item) || propertyName(item.name) === "method");
+  return method && (isPropertyAssignment(method) ? literal(withoutTypes(method.initializer)) : null);
 }
 
-/** The method that one step states: undefined without one, null where only running the code tells it. */
 function statedMethod({ call: { arguments: [options] } }: ChainStep): string | null | undefined {
   if (!options) return undefined;
   const value = withoutTypes(options);
-  return isObjectLiteralExpression(value) && !value.properties.some(isSpreadAssignment) ? methodProperty(value) : null;
+  return isObjectLiteralExpression(value) ? methodOf(value) : null;
 }
 
 /** The last options with a method win: `authedFn({ method: "POST" })` changes the method of its factory. */
@@ -631,7 +633,7 @@ export function collectTanStackStartSemanticDelta(
   const routeAt = (relativePath: string, node: Node): GraphNode | undefined => {
     const routes = declaredRoutes.filter((route) => route.relativePath === relativePath);
     const containing = routes.find(({ declaration }) => declaration.pos <= node.pos && declaration.end >= node.end);
-    if (containing) return containing.node;
+    if (containing) return containing.node ?? undefined;
     // Code beside several routes belongs to none of them.
     return routes.length > 1 ? undefined : routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0];
   };
@@ -667,8 +669,10 @@ export function collectTanStackStartSemanticDelta(
     });
   }
 
+  /** The middleware that the options of a route state, by node ID of the route. */
+  const directMiddleware = new Map<string, Array<{ declaration: MiddlewareDeclaration; relativePath: string; span: Span }>>();
   for (const { node: route, relativePath, options } of declaredRoutes) {
-    if (!supportedSourceFiles.has(relativePath)) continue;
+    if (!route || !supportedSourceFiles.has(relativePath)) continue;
     for (const value of routeHooks(options)) addRpcCall(relativePath, value, value);
     const server = propertyExpression(options, "server");
     const serverOptions = server && isObjectLiteralExpression(server) ? server : null;
@@ -701,34 +705,13 @@ export function collectTanStackStartSemanticDelta(
         "server",
         "tanstack_start_route_middleware",
       );
+      const values = directMiddleware.get(route.id) ?? [];
+      values.push({ declaration: target, relativePath, span });
+      directMiddleware.set(route.id, values);
     }
   }
 
   const routeRecords = [...routeNodesByPath].flatMap(([relativePath, routeNodes]) => routeNodes.map((node) => ({ relativePath, node })));
-  const directMiddlewareByPath = new Map<string, Array<{
-    declaration: MiddlewareDeclaration;
-    span: Span;
-  }>>();
-  for (const site of sites.values()) {
-    if (site.kind !== "uses_middleware" || site.evidence[0]?.properties?.framework !== FRAMEWORK
-      || site.evidence[0]?.properties?.occurrence_kind !== "tanstack_start_route_middleware") continue;
-    const target = nodes.get(site.target_ids[0] ?? "");
-    if (!target) continue;
-    const declaration = [...middleware.values()].find((item) => item.node.id === target.id);
-    if (!declaration) continue;
-    const primary = site.evidence[0]!;
-    const values = directMiddlewareByPath.get(site.evidence[0]!.path) ?? [];
-    values.push({
-      declaration,
-      span: {
-        start_line: primary.start_line!,
-        start_column: primary.start_column!,
-        end_line: primary.end_line!,
-        end_column: primary.end_column!,
-      },
-    });
-    directMiddlewareByPath.set(site.evidence[0]!.path, values);
-  }
   const rootRoutes = routeRecords.filter((record) => (
     ["tanstack-file-root-route", "tanstack-code-root-route"].includes(String(record.node.properties.route_kind))
   ));
@@ -740,13 +723,13 @@ export function collectTanStackStartSemanticDelta(
     const recordOwner = input.ownerForPath(record.relativePath).locator;
     const recordDirectory = path.posix.dirname(record.relativePath);
     for (const root of rootRoutes) {
-      if (root.relativePath === record.relativePath || root.node.properties.package_locator !== record.node.properties.package_locator) continue;
-      for (const inherited of directMiddlewareByPath.get(root.relativePath) ?? []) addRelation(
+      if (rootRoutes.includes(record) || root.node.properties.package_locator !== record.node.properties.package_locator) continue;
+      for (const inherited of directMiddleware.get(root.node.id) ?? []) addRelation(
         record.node,
         [inherited.declaration.node],
         "uses_middleware",
         inherited.declaration.name,
-        root.relativePath,
+        inherited.relativePath,
         inherited.span,
         condition("server", { "tanstack.start.middleware_scope": "route-inherited-root" }),
         "server",
@@ -772,7 +755,8 @@ export function collectTanStackStartSemanticDelta(
       );
       continue;
     }
-    for (const [layoutPath, inheritedMiddleware] of directMiddlewareByPath) {
+    for (const inheritedMiddleware of directMiddleware.values()) {
+      const layoutPath = inheritedMiddleware[0]!.relativePath;
       if (input.ownerForPath(layoutPath).locator !== recordOwner
         || path.posix.dirname(layoutPath) !== recordDirectory) continue;
       const layoutStem = path.posix.basename(layoutPath).replace(/\.[^.]+$/u, "");

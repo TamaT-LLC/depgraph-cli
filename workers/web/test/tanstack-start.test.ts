@@ -73,14 +73,17 @@ test("a server function is found however a route takes it", async (context) => {
 test("each route of a file has its own server functions", async (context) => {
   const model = await scanApp(context, {
     "src/fn/two.ts": 'import { createServerFn } from "@tanstack/react-start"; export const getA = createServerFn().handler(async () => 1); export const getB = createServerFn().handler(async () => 2); export const getC = createServerFn().handler(async () => 3);',
-    "src/router.ts": `import { createRootRoute, createRoute } from "@tanstack/react-router"; import { getA, getB, getC } from "./fn/two";
-      const rootRoute = createRootRoute();
+    "src/router.ts": `import { createRootRoute, createRoute } from "@tanstack/react-router"; import { getA, getB, getC } from "./fn/two"; import { auth, log } from "./fn/auth";
+      const rootRoute = createRootRoute({ server: { middleware: [log] } });
       const aRoute = createRoute({ getParentRoute: () => rootRoute, path: "/a", loader: getA });
-      const bRoute = createRoute({ getParentRoute: () => rootRoute, path: "/b", loader: getB, beforeLoad: () => getA() });
+      const bRoute = createRoute({ getParentRoute: () => rootRoute, path: "/b", loader: getB, beforeLoad: () => getA(), server: { middleware: [auth] } });
+      const path = "/c";
+      const cRoute = createRoute({ getParentRoute: () => rootRoute, path, loader: () => getC() });
       export function refresh() { return getC(); }
       rootRoute.addChildren([aRoute, bRoute]);`,
   });
-  assert.deepEqual(relations(model, "rpc_call").map((relation) => relation.replace(/^.*route:/u, "")).sort(), ["/a -> getA", "/b -> getA", "/b -> getB", "refresh -> getC"]);
+  assert.deepEqual(relations(model, "rpc_call").map((relation) => relation.replace(/^.*route:/u, "")).sort(), ["/a -> getA", "/b -> getA", "/b -> getB", "anonymous function -> getC", "refresh -> getC"]);
+  assert.deepEqual(relations(model, "uses_middleware").map((relation) => relation.replace(/^.*route:/u, "")).sort(), ["/ -> log", "/a -> log", "/b -> auth", "/b -> log"]);
 });
 
 test("a server function is found through the files that export it again", async (context) => {
@@ -106,6 +109,15 @@ test("a server function is found through the files that export it again", async 
   assert.deepEqual(startWarnings(model), []);
 });
 
+test("a declaration file beside a JavaScript file does not hide its server functions", async (context) => {
+  const model = await scanApp(context, {
+    "src/fn/typed.js": 'import { createServerFn } from "@tanstack/react-start"; export const getTyped = createServerFn().handler(async () => 1);',
+    "src/fn/typed.d.ts": "export declare const getTyped: () => Promise<number>;",
+    ...route("typed", 'import { getTyped } from "../fn/typed";', "loader: () => getTyped()"),
+  });
+  assert.deepEqual(relations(model, "rpc_call"), ["/typed -> getTyped"]);
+});
+
 test("many files that export each other are searched once", async (context) => {
   const names = Array.from({ length: 14 }, (_, index) => `all${index}`);
   const model = await scanApp(context, {
@@ -123,9 +135,10 @@ test("a method that only running the code tells is not taken from the factory", 
       export const strict = post({ strict: false }).handler(async () => 1);
       export const constant = post({ method }).handler(async () => 1);
       export const spread = post({ ...options }).handler(async () => 1);
+      export const after = post({ ...options, method: "PUT" }).handler(async () => 1);
       export const variable = post(options).handler(async () => 1);`,
   });
-  assert.deepEqual(serverFunctions(model), [["constant", null], ["getPosts", "GET"], ["spread", null], ["strict", "POST"], ["typed", "GET"], ["variable", null]]);
+  assert.deepEqual(serverFunctions(model), [["after", "PUT"], ["constant", null], ["getPosts", "GET"], ["spread", null], ["strict", "POST"], ["typed", "GET"], ["variable", null]]);
 });
 
 test("a server function takes the method, the validator and the middleware of its factory", async (context) => {

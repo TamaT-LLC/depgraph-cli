@@ -2501,6 +2501,12 @@ function onlyFile(root: string, { targets: [target, ...others] }: Resolution): s
   return target?.kind === "file" && others.length === 0 ? normalizeRelative(path.relative(root, target.absolutePath)) : null;
 }
 
+/** The JavaScript file that a declaration file beside it describes, or the file itself. */
+function implementationFile(file: string, sources: ReadonlyMap<string, string>): string {
+  const script = file.replace(/\.d\.([cm]?)ts$/u, ".$1js");
+  return [script, `${script}x`].find((candidate) => sources.has(candidate)) ?? file;
+}
+
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
   return new Set(unit.auxiliary_paths.filter((relative) => {
@@ -3741,7 +3747,10 @@ export async function scan(
           entries: tanstackStartEntries,
           framework: "tanstack-start",
           routeFiles: tanstackStartFiles,
-          moduleFile: (relativePath, specifier) => startModuleFiles.get(`${relativePath}\0${specifier}`) ?? null,
+          moduleFile: (relativePath, specifier) => {
+            const file = startModuleFiles.get(`${relativePath}\0${specifier}`);
+            return file ? implementationFile(file, compilerSources) : null;
+          },
           sourceFiles: nativeTypeScript.semanticSourceFiles,
         });
         mergeFrameworkResult("tanstack-start", result);
