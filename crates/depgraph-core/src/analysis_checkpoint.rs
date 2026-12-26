@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use depgraph_protocol::plain_length;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -93,87 +94,32 @@ struct EventKindOnly<'a> {
 
 /// Verified events read from a checkpoint file.
 pub(crate) enum RawCheckpointEvents {
-    /// Compact JSON byte buffer whose `events_range` slice is the verified
-    /// `[event0,event1,...]` array matching `payload_digest`.
-    RawArray {
-        bytes: Vec<u8>,
-        events_range: Range<usize>,
-    },
+    /// Compact JSON byte buffer whose array of events matches
+    /// `payload_digest`.
+    RawArray { bytes: Vec<u8>, events: JsonArray },
     /// Fallback materialized events (e.g. non-compact formatted JSON).
     Values(Vec<Value>),
 }
 
 impl RawCheckpointEvents {
-    pub(crate) fn raw_elements(&self) -> Option<JsonArrayElementIter<'_>> {
+    #[cfg(test)]
+    fn raw_elements(&self) -> Option<impl Iterator<Item = Result<&[u8]>>> {
         match self {
-            Self::RawArray {
-                bytes,
-                events_range,
-            } => JsonArrayElementIter::new(&bytes[events_range.clone()]),
+            Self::RawArray { bytes, events } => Some(
+                events
+                    .elements
+                    .iter()
+                    .map(|element| Ok(&bytes[element.clone()])),
+            ),
             Self::Values(_) => None,
         }
     }
 }
 
-pub(crate) struct JsonArrayElementIter<'a> {
-    inner: &'a [u8],
-    pos: usize,
-    done: bool,
-}
-
-impl<'a> JsonArrayElementIter<'a> {
-    fn new(array_bytes: &'a [u8]) -> Option<Self> {
-        if array_bytes.len() < 2
-            || array_bytes.first() != Some(&b'[')
-            || array_bytes.last() != Some(&b']')
-        {
-            return None;
-        }
-        Some(Self {
-            inner: &array_bytes[1..array_bytes.len() - 1],
-            pos: 0,
-            done: false,
-        })
-    }
-}
-
-impl<'a> Iterator for JsonArrayElementIter<'a> {
-    type Item = Result<&'a [u8]>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let start = skip_ws(self.inner, self.pos);
-        if start >= self.inner.len() {
-            self.done = true;
-            return None;
-        }
-        let Some(end) = skip_json_value(self.inner, start) else {
-            self.done = true;
-            return Some(Err(anyhow::anyhow!("malformed checkpoint JSON element")));
-        };
-        let after = skip_ws(self.inner, end);
-        if after >= self.inner.len() {
-            self.pos = self.inner.len();
-            self.done = true;
-        } else if self.inner[after] == b',' {
-            let next_start = skip_ws(self.inner, after + 1);
-            if next_start >= self.inner.len() {
-                self.done = true;
-                return Some(Err(anyhow::anyhow!(
-                    "trailing comma in checkpoint JSON events array"
-                )));
-            }
-            self.pos = next_start;
-        } else {
-            self.done = true;
-            return Some(Err(anyhow::anyhow!(
-                "unexpected token in checkpoint JSON events array"
-            )));
-        }
-        Some(Ok(&self.inner[start..end]))
-    }
+/// Where a JSON array and its elements stand in a text.
+pub(crate) struct JsonArray {
+    range: Range<usize>,
+    pub(crate) elements: Vec<Range<usize>>,
 }
 
 pub(crate) struct UnitCheckpointStore {
@@ -281,10 +227,9 @@ impl UnitCheckpointStore {
         match self.read_raw(key)? {
             None => Ok(None),
             Some(RawCheckpointEvents::Values(events)) => Ok(Some(events)),
-            Some(RawCheckpointEvents::RawArray {
-                bytes,
-                events_range,
-            }) => Ok(serde_json::from_slice(&bytes[events_range]).ok()),
+            Some(RawCheckpointEvents::RawArray { bytes, events }) => {
+                Ok(serde_json::from_slice(&bytes[events.range]).ok())
+            }
         }
     }
 
@@ -310,24 +255,21 @@ impl UnitCheckpointStore {
         if bytes.len() > self.max_bytes {
             return Ok(None);
         }
-        if let Some(events_range) = find_top_level_events_range(&bytes) {
-            let mut header_bytes = Vec::with_capacity(bytes.len() - events_range.len() + 2);
-            header_bytes.extend_from_slice(&bytes[..events_range.start]);
+        if let Some(events) = find_top_level_events(&bytes) {
+            let mut header_bytes = Vec::with_capacity(bytes.len() - events.range.len() + 2);
+            header_bytes.extend_from_slice(&bytes[..events.range.start]);
             header_bytes.extend_from_slice(b"[]");
-            header_bytes.extend_from_slice(&bytes[events_range.end..]);
+            header_bytes.extend_from_slice(&bytes[events.range.end..]);
             if let Ok(header) = serde_json::from_slice::<CheckpointHeader>(&header_bytes) {
                 if header.contract != CONTRACT || header.key != *key {
                     return Ok(None);
                 }
-                let raw_digest = format!("{:x}", Sha256::digest(&bytes[events_range.clone()]));
+                let raw_digest = format!("{:x}", Sha256::digest(&bytes[events.range.clone()]));
                 if raw_digest == header.payload_digest {
-                    if !complete_raw_stream(&bytes[events_range.clone()]) {
+                    if !complete_raw_stream(&bytes, &events.elements) {
                         return Ok(None);
                     }
-                    return Ok(Some(RawCheckpointEvents::RawArray {
-                        bytes,
-                        events_range,
-                    }));
+                    return Ok(Some(RawCheckpointEvents::RawArray { bytes, events }));
                 }
             }
         }
@@ -909,29 +851,14 @@ fn complete_stream_encoded(events: &[EncodedEvent]) -> bool {
         && events.last().and_then(EncodedEvent::name) == Some("scan_completed")
 }
 
-fn complete_raw_stream(array_bytes: &[u8]) -> bool {
-    let Some(iter) = JsonArrayElementIter::new(array_bytes) else {
-        return false;
+fn complete_raw_stream(bytes: &[u8], elements: &[Range<usize>]) -> bool {
+    let is_event = |element: Option<&Range<usize>>, name: &str| {
+        element.is_some_and(|element| {
+            serde_json::from_slice::<EventKindOnly<'_>>(&bytes[element.clone()])
+                .is_ok_and(|value| value.event.as_deref() == Some(name))
+        })
     };
-    let mut first = None;
-    let mut last = None;
-    for item in iter {
-        let Ok(elem) = item else {
-            return false;
-        };
-        if first.is_none() {
-            first = Some(elem);
-        }
-        last = Some(elem);
-    }
-    let (Some(first), Some(last)) = (first, last) else {
-        return false;
-    };
-    let first_ok = serde_json::from_slice::<EventKindOnly<'_>>(first)
-        .is_ok_and(|value| value.event.as_deref() == Some("scan_started"));
-    let last_ok = serde_json::from_slice::<EventKindOnly<'_>>(last)
-        .is_ok_and(|value| value.event.as_deref() == Some("scan_completed"));
-    first_ok && last_ok
+    is_event(elements.first(), "scan_started") && is_event(elements.last(), "scan_completed")
 }
 
 fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -946,19 +873,40 @@ fn skip_json_string(bytes: &[u8], pos: usize) -> Option<usize> {
         return None;
     }
     let mut index = pos + 1;
-    while index < bytes.len() {
-        match bytes[index] {
+    loop {
+        index += plain_length(bytes.get(index..)?);
+        index += match bytes.get(index)? {
             b'"' => return Some(index + 1),
-            b'\\' => {
-                index += 2;
-                if index > bytes.len() {
-                    return None;
-                }
+            b'\\' => 2,
+            _ => 1,
+        };
+    }
+}
+
+/// The JSON array that starts at `start`, with nothing of its elements checked
+/// but where they end.
+fn json_array(bytes: &[u8], start: usize) -> Option<JsonArray> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut elements = Vec::new();
+    let mut pos = skip_ws(bytes, start + 1);
+    if bytes.get(pos) != Some(&b']') {
+        loop {
+            let end = skip_json_value(bytes, pos)?;
+            elements.push(pos..end);
+            pos = skip_ws(bytes, end);
+            match bytes.get(pos)? {
+                b',' => pos = skip_ws(bytes, pos + 1),
+                b']' => break,
+                _ => return None,
             }
-            _ => index += 1,
         }
     }
-    None
+    Some(JsonArray {
+        range: start..pos + 1,
+        elements,
+    })
 }
 
 fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
@@ -1002,13 +950,13 @@ fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
-fn find_top_level_events_range(bytes: &[u8]) -> Option<Range<usize>> {
+fn find_top_level_events(bytes: &[u8]) -> Option<JsonArray> {
     let mut pos = skip_ws(bytes, 0);
     if bytes.get(pos) != Some(&b'{') {
         return None;
     }
     pos += 1;
-    let mut events_range = None;
+    let mut events = None;
     loop {
         pos = skip_ws(bytes, pos);
         if bytes.get(pos) == Some(&b'}') {
@@ -1022,13 +970,14 @@ fn find_top_level_events_range(bytes: &[u8]) -> Option<Range<usize>> {
             return None;
         }
         let value_start = skip_ws(bytes, pos + 1);
-        let value_end = skip_json_value(bytes, value_start)?;
-        if &bytes[key_start..key_end] == br#""events""# {
-            if events_range.is_some() || bytes.get(value_start) != Some(&b'[') {
+        let value_end = if &bytes[key_start..key_end] == br#""events""# {
+            if events.is_some() {
                 return None;
             }
-            events_range = Some(value_start..value_end);
-        }
+            events.insert(json_array(bytes, value_start)?).range.end
+        } else {
+            skip_json_value(bytes, value_start)?
+        };
         pos = skip_ws(bytes, value_end);
         match bytes.get(pos) {
             Some(&b',') => pos += 1,
@@ -1042,7 +991,7 @@ fn find_top_level_events_range(bytes: &[u8]) -> Option<Range<usize>> {
     if skip_ws(bytes, pos) != bytes.len() {
         return None;
     }
-    events_range
+    events
 }
 
 #[cfg(test)]

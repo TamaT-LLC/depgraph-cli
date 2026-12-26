@@ -1274,6 +1274,7 @@ impl Store {
         ensure_scan_staging(&tx, target_scan_id)?;
         Self::clone_scan_rows(&tx, source, target_scan_id)?;
         tx.commit()?;
+        self.request_background_checkpoint();
         Ok(())
     }
 

@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result, bail};
@@ -74,11 +74,12 @@ tokio::task_local! {
     pub(crate) static SCAN_FILTER: InventoryFilter;
 }
 
+#[derive(Clone)]
 pub(crate) struct InventoryFilter {
     exclude: Gitignore,
     languages: BTreeSet<String>,
-    pub(crate) go_source_digest: OnceLock<Result<String, ()>>,
-    go_embeds: go_embed::GoEmbedMemo,
+    pub(crate) go_source_digest: Arc<OnceLock<Result<String, ()>>>,
+    go_embeds: Arc<go_embed::GoEmbedMemo>,
     // スキャン中に書き換わる Store を埋め込んでいるときは、Go のキャッシュを使わない。
     pub(crate) store_path: Option<PathBuf>,
 }
@@ -96,8 +97,8 @@ impl InventoryFilter {
         Ok(Self {
             exclude: compile_excludes(&config.scan.exclude)?,
             languages: config.selected_languages.clone(),
-            go_source_digest: OnceLock::new(),
-            go_embeds: go_embed::GoEmbedMemo::default(),
+            go_source_digest: Arc::default(),
+            go_embeds: Arc::default(),
             store_path: None,
         })
     }

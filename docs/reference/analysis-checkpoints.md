@@ -126,16 +126,27 @@ stored as a **partial** checkpoint only when all of the following hold:
 - The stream is a Web `depgraph-analysis-unit-v2` stream whose TypeScript
   project model and definition graph are `ready`, and the type checker
   emitted the definition, import, type and call graph.
-- Every profile and scan completion is `syntax-complete` and reports
-  `project_code_executed: false`.
+- Every profile and scan completion reports `project_code_executed: false`.
+- Every profile and scan completion is `syntax-complete`, or each gap in the
+  syntax follows from the sources: a construct that the parser rejects, or a
+  file skipped with the reason `unsupported_file_kind`, such as a README. A
+  file skipped for another reason, such as a lockfile that the worker cannot
+  interpret, prevents reuse.
 - Every incompleteness reason is one of
+  `framework_semantic_incomplete`,
+  `skipped_sites`,
   `typescript_definition_graph_incomplete`,
   `typescript_emitted_semantic_diagnostics_present`,
-  `typescript_semantic_diagnostics_present` and
-  `unresolved_dependency_sites`. These reasons depend only on the inputs the
+  `typescript_semantic_diagnostics_present`,
+  `unresolved_dependency_sites`,
+  `unsupported_file_kind` and
+  `unsupported_syntax`. These reasons depend only on the inputs the
   key binds.
+- With `framework_semantic_incomplete`, the profile's
+  `web_framework_completeness_ledger` lists the reasons for each framework,
+  and none of them mentions an outcome that the next item excludes.
 - No diagnostic's code or `reason` property mentions a failure (such as
-  `web.file_read_failed`), a limit, a budget, a timeout, truncation (other
+  `web.file_read_failed`), a discarded graph, a limit, a budget, a timeout, truncation (other
   than the sorted TypeScript diagnostic emission cap) or an unreadable file. The worker keeps at most 128 external declaration issues
   per list and reports `external_declaration_issues_truncated` when it drops
   one, so a dropped issue also prevents reuse.
@@ -150,6 +161,28 @@ A replayed partial result keeps its diagnostics and its incomplete coverage.
 It never counts as `semantic-complete`, so `semantic_complete_units`,
 `--strict` and the exit code are the same as with `--no-cache`. Any other
 incomplete result is not stored, and the unit runs on every scan.
+
+## Rust results
+
+The Rust worker analyzes the repository as one unit. Its key binds the paths
+of all files in the root, and the bytes of each file, except for these:
+
+- `.depgraph.toml`, whose settings the execution digest binds.
+- Go, Python, JavaScript, TypeScript, Astro, Vue, Svelte, Markdown and HTML
+  files. The Rust worker does not open them. It asks at most whether one
+  exists, for example for `include_str!`.
+
+An edit to such a file therefore keeps the Rust result, and adding, removing
+or renaming a file runs the unit again. A file that Git ignores counts only
+where the worker looks for it. The key binds the Cargo targets of each
+package, and the bytes of `Cargo.lock` and of a toolchain file. The target of
+an `include!`, `include_str!` or `include_bytes!` is looked up again before a
+result is reused: the unit runs again when a target that the result found is
+gone, or one that it missed exists. When the root contains a symbolic
+link, or a Cargo target may be behind one or in an unreadable directory, the key binds the inputs of the
+whole repository instead, as for a worker without unit support, and any edit
+runs the unit again. On Windows, a manifest that contains an absolute path or
+a `\` has the same effect.
 
 ## Lockfile updates
 
