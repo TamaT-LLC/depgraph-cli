@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import {
+  inventoryFiles,
   inventoryFilesFromManifest,
   nodeModulesProbes,
   nodeModulesReads,
@@ -125,4 +126,15 @@ test("core repository inventory confines Web source enumeration", async (context
     ["package.json", "src/app.ts"],
   );
   assert.deepEqual(inventory.issues, []);
+});
+
+test("a scan without a core inventory skips the files that Yarn generates", async (context) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "depgraph-web-yarn-")));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, ".yarn", "releases"), { recursive: true });
+  await writeFile(path.join(root, ".yarn", "releases", "yarn-4.19.0.cjs"), "");
+  await writeFile(path.join(root, ".pnp.loader.mjs"), "");
+  await writeFile(path.join(root, "app.ts"), "");
+  const inventory = await inventoryFiles(root);
+  assert.deepEqual(inventory.files.map((file) => path.relative(root, file)), ["app.ts"]);
 });

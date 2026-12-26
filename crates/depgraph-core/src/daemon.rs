@@ -66,6 +66,7 @@ const DEFAULT_IGNORED_COMPONENTS: &[&str] = &[
     ".astro",
     ".turbo",
     ".cache",
+    ".yarn",
 ];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

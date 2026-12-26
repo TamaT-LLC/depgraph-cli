@@ -19,7 +19,7 @@ VERSION = "0.1.0"
 SOURCE = (".py", ".pyi")
 # repository_inventory::GENERATED_DIRECTORIES と Python 固有の生成物・仮想環境。
 EXCLUDED = {".cache", ".depgraph", ".git", ".hg", ".next", ".output", ".svn",
-            ".turbo", ".astro", "node_modules", "target", "dist", "build",
+            ".turbo", ".astro", ".yarn", "node_modules", "target", "dist", "build",
             ".venv", "venv", ".tox", "__pycache__"}
 INVENTORY_VERSION = "depgraph-repository-file-inventory-v1"
 MAX_ENTRIES = 50_000
