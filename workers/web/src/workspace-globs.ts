@@ -16,9 +16,10 @@ interface ExpansionBudget {
 
 /**
  * Package managers, or their versions, disagree on extglobs and other groups,
- * ranges such as `{1..3}`, `[!a]`, `[[:alpha:]]`, escapes, and a leading slash.
+ * ranges such as `{1..3}`, `[!a]`, `[[:alpha:]]`, escapes, a second
+ * `!`, and a leading slash.
  */
-const AMBIGUOUS = /^\/|[\\(|]|\[(?:!|\[[:.=])/u;
+const AMBIGUOUS = /^[!/]|[\\(|]|\[(?:!|\[[:.=])/u;
 
 /** Whether braces hold a range such as `1..3`. One expression for both checks would backtrack. */
 function hasRange(pattern: string): boolean {
@@ -133,7 +134,9 @@ function matchesInOrder<Value>(steps: readonly Step<Value>[], values: readonly V
 
 function segmentMatcher(segment: string): (name: string) => boolean {
   const steps = (segment.match(TOKEN) ?? []).map(characterStep);
-  return (name) => (!name.startsWith(".") || segment.startsWith(".")) && matchesInOrder(steps, [...name]);
+  // pnpm also selects a directory whose own name is `[a]`.
+  return (name) => name === segment
+    || ((!name.startsWith(".") || segment.startsWith(".")) && matchesInOrder(steps, [...name]));
 }
 
 function pathMatcher(segments: readonly string[]): (path: string) => boolean {

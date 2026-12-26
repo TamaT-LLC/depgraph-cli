@@ -84,7 +84,8 @@ fn expanded_paths(pattern: &str, budget: &mut usize) -> Vec<Option<Vec<String>>>
 }
 
 /// Package managers, or their versions, disagree on extglobs and other groups,
-/// ranges such as `{1..3}`, `[!a]`, `[[:alpha:]]`, escapes, and a leading slash.
+/// ranges such as `{1..3}`, `[!a]`, `[[:alpha:]]`, escapes, a
+/// second `!`, and a leading slash.
 fn is_unsupported(pattern: &str) -> bool {
     let has_range = pattern.split('{').skip(1).any(|rest| {
         rest.split_once('}')
@@ -92,7 +93,7 @@ fn is_unsupported(pattern: &str) -> bool {
     });
     pattern.encode_utf16().count() > MAX_PATTERN_LENGTH
         || pattern.matches(['{', '[']).count() > MAX_BRACKETS
-        || pattern.starts_with('/')
+        || pattern.starts_with(['!', '/'])
         || has_range
         || ["\\", "(", "|", "[!", "[[:", "[[.", "[[="]
             .iter()
@@ -256,13 +257,15 @@ fn matches_in_order<S, V: Copy>(
 
 fn segment_matches(segment: &str, name: &str) -> bool {
     let name_characters = name.chars().collect::<Vec<_>>();
-    (!name.starts_with('.') || segment.starts_with('.'))
-        && matches_in_order(
-            &tokenize(segment),
-            &name_characters,
-            |token| matches!(token, Token::Run),
-            Token::accepts,
-        )
+    // pnpm also selects a directory whose own name is `[a]`.
+    name == segment
+        || (!name.starts_with('.') || segment.starts_with('.'))
+            && matches_in_order(
+                &tokenize(segment),
+                &name_characters,
+                |token| matches!(token, Token::Run),
+                Token::accepts,
+            )
 }
 
 fn segments_match(segments: &[String], path: &[&str]) -> bool {

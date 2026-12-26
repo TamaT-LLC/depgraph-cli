@@ -1,5 +1,5 @@
 {
-  "directories": [".dot/d", "apps/a", "apps/a-b", "apps/web", "apps/{w}", "comp/foo", "comp/x/foo", "ext-a", "ext-b", "ext-c", "lib/x1", "lib/x2", "libs/x1", "libs/y1", "libs/z1", "packages", "packages/.hid", "packages/.hid/x", "packages/a", "packages/a/test", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c", "test/y"],
+  "directories": ["[a]/x", ".dot/d", "apps/a", "apps/a-b", "apps/web", "apps/{w}", "comp/foo", "comp/x/foo", "ext-a", "ext-b", "ext-c", "lib/x1", "lib/x2", "libs/x1", "libs/y1", "libs/z1", "packages", "packages/.hid", "packages/.hid/x", "packages/a", "packages/a/test", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c", "test/y"],
   "cases": [
     {"patterns": ["packages/*"], "members": ["packages/a", "packages/b", "packages/b1"]},
     {"patterns": ["./packages/*"], "members": ["packages/a", "packages/b", "packages/b1"]},
@@ -11,8 +11,8 @@
     {"patterns": ["packages/**/*"], "members": ["packages/a", "packages/a/test", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c"]},
     {"patterns": ["packages/**/a"], "members": ["packages/a", "packages/deep/a"]},
     {"patterns": ["comp/**/foo"], "members": ["comp/foo", "comp/x/foo"]},
-    {"patterns": ["**"], "members": ["apps/a", "apps/a-b", "apps/web", "apps/{w}", "comp/foo", "comp/x/foo", "ext-a", "ext-b", "ext-c", "lib/x1", "lib/x2", "libs/x1", "libs/y1", "libs/z1", "packages", "packages/a", "packages/a/test", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c", "test/y"]},
-    {"patterns": ["**", "!**/test/**"], "members": ["apps/a", "apps/a-b", "apps/web", "apps/{w}", "comp/foo", "comp/x/foo", "ext-a", "ext-b", "ext-c", "lib/x1", "lib/x2", "libs/x1", "libs/y1", "libs/z1", "packages", "packages/a", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c"]},
+    {"patterns": ["**"], "members": ["[a]/x", "apps/a", "apps/a-b", "apps/web", "apps/{w}", "comp/foo", "comp/x/foo", "ext-a", "ext-b", "ext-c", "lib/x1", "lib/x2", "libs/x1", "libs/y1", "libs/z1", "packages", "packages/a", "packages/a/test", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c", "test/y"]},
+    {"patterns": ["**", "!**/test/**"], "members": ["[a]/x", "apps/a", "apps/a-b", "apps/web", "apps/{w}", "comp/foo", "comp/x/foo", "ext-a", "ext-b", "ext-c", "lib/x1", "lib/x2", "libs/x1", "libs/y1", "libs/z1", "packages", "packages/a", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c"]},
     {"patterns": ["packages/**", "!./packages/a/**"], "members": ["packages", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c"]},
     {"patterns": ["packages/**", "!packages/a"], "members": ["packages", "packages/a/test", "packages/b", "packages/b1", "packages/deep/a", "packages/deep/c"]},
     {"patterns": ["!packages/a", "packages/*"], "members": ["packages/b", "packages/b1"]},
@@ -57,6 +57,8 @@
     {"patterns": ["../packages/*"], "members": [], "unsupported": ["../packages/*"]},
     {"patterns": ["{packages,../shared}/*"], "members": ["packages/a", "packages/b", "packages/b1"], "unsupported": ["{packages,../shared}/*"]},
     {"patterns": ["packages/(a|b)"], "members": [], "unsupported": ["packages/(a|b)"]},
-    {"patterns": ["/packages/*"], "members": [], "unsupported": ["/packages/*"]}
+    {"patterns": ["/packages/*"], "members": [], "unsupported": ["/packages/*"]},
+    {"patterns": ["[a]/*"], "members": ["[a]/x"]},
+    {"patterns": ["packages/a", "!!packages/*"], "members": ["packages/a"], "unsupported": ["!!packages/*"]}
   ]
 }
