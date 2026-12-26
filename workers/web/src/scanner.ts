@@ -1475,14 +1475,14 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
-/** Whether something else than the import proves the target, as for a method of the standard library. */
-function isProvenExternal(target: TypeScriptRawDependencyTarget, moduleSpecifier: string | null): boolean {
-  return target.kind === "external" && target.locator !== moduleSpecifier && canonicalExternalLocator(target.locator);
+/** Whether the target is one that the compiler proved, such as a method of the standard library. */
+function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
+  return target.kind === "external" && canonicalExternalLocator(target.locator);
 }
 
 /** Whether the call has an external target only because of an import whose specifier can name no package. */
 function isCallToImpossiblePackage({ status, moduleSpecifier, targets }: TypeScriptRawCallSite): boolean {
-  if (status !== "external" || targets.some((target) => isProvenExternal(target, moduleSpecifier))) return false;
+  if (status !== "external" || targets.some(isProvenExternal)) return false;
   return moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
 }
 

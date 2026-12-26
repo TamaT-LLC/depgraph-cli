@@ -511,37 +511,33 @@ fn every_cloudflare_runtime_module_is_external() -> Result<()> {
 }
 
 #[test]
-fn a_framework_module_is_external_only_where_the_framework_is_declared() -> Result<()> {
+fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(
         temp.path(),
         "package.json",
-        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        r#"{"name":"site","version":"1.0.0"}"#,
     )?;
-    for (package, dependencies) in [("site", r#"{"astro":"^7.0.0"}"#), ("tool", "{}")] {
-        write(
-            temp.path(),
-            &format!("packages/{package}/package.json"),
-            &format!(r#"{{"name":"{package}","version":"1.0.0","dependencies":{dependencies}}}"#),
-        )?;
-        write(
-            temp.path(),
-            &format!("packages/{package}/index.ts"),
-            "import \"astro:content\";\nimport \"bun:sqlite\";\nimport \"virtual:pages\";\n",
-        )?;
-    }
+    write(
+        temp.path(),
+        "index.ts",
+        "import \"astro:content\";\nimport \"bun:sqlite\";\nimport \"virtual:pages\";\nimport \"astro:missing\";\n",
+    )?;
     let plan = plan(temp.path())?;
-    let resolutions = |package: &str| {
-        let unit = executable(&plan, &format!("packages/{package}"));
-        ["astro:content", "bun:sqlite", "virtual:pages"].map(|specifier| {
-            let references = references(unit, specifier);
-            assert_eq!(references.len(), 1, "{specifier}: {references:?}");
-            references[0].resolution
-        })
-    };
+    let unit = executable(&plan, ".");
+    let specifiers = [
+        "astro:content",
+        "bun:sqlite",
+        "virtual:pages",
+        "astro:missing",
+    ];
+    let resolutions = specifiers.map(|specifier| {
+        let references = references(unit, specifier);
+        assert_eq!(references.len(), 1, "{specifier}: {references:?}");
+        references[0].resolution
+    });
     use AnalysisDependencyResolution::{External, Unknown};
-    assert_eq!(resolutions("site"), [External, External, Unknown]);
-    assert_eq!(resolutions("tool"), [Unknown, External, Unknown]);
+    assert_eq!(resolutions, [External, External, Unknown, Unknown]);
     Ok(())
 }
 

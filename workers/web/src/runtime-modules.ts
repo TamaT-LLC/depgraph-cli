@@ -47,19 +47,14 @@ export function isRuntimeProvidedModule(specifier: string): boolean {
   return (RUNTIME_PROVIDED_MODULES as readonly string[]).includes(specifier);
 }
 
-/** What supplies the module: `astro` is a package that the importer declares, and the others are the runtime itself. */
-export function packageSupplyingModule(specifier: string): string | null {
-  return specifier.startsWith("astro:") ? "astro" : null;
-}
-
 export function hasScheme(specifier: string): boolean {
   return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
 }
 
-/** Only Deno and browsers read these, and depgraph does not judge them. */
-const ADDRESS_SCHEME = /^(?:blob|data|file|https?|jsr|npm):/iu;
+/** `https://host/x` and `npm:x` name what a host or Deno loads, and depgraph does not judge them. */
+const ADDRESS = /^(?:(?:blob|data|file|jsr|npm):|[^:]+:\/\/)/iu;
 
 /** `virtual:x` names a module that a bundler plugin, a framework or a runtime makes. npm accepts no `:` in a name. */
 export function hasModuleScheme(specifier: string): boolean {
-  return hasScheme(specifier) && !ADDRESS_SCHEME.test(specifier);
+  return hasScheme(specifier) && !ADDRESS.test(specifier);
 }

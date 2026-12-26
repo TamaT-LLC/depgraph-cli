@@ -5,7 +5,7 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
-import { hasModuleScheme, hasScheme, isRuntimeProvidedModule, packageSupplyingModule } from "./runtime-modules";
+import { hasModuleScheme, hasScheme, isRuntimeProvidedModule } from "./runtime-modules";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -1188,12 +1188,6 @@ function hasMissedBases(alias: AliasLookup | null): boolean {
 /** Whether the name is a directory of `node_modules`. `@scope` holds packages, and `@/..` leads out of its scope. */
 function canBeInstalled(name: string): boolean {
   return /^(?:@[^/]*\/[^/]+|[^@/][^/]*)$/u.test(name) && !/(?:^|\/)\.{1,2}$/u.test(name);
-}
-
-/** Whether the runtime, or a framework that the package declares, supplies the module. */
-function isSuppliedTo(owner: PackageRecord, specifier: string): boolean {
-  const supplier = packageSupplyingModule(specifier);
-  return isRuntimeProvidedModule(specifier) && (supplier === null || owner.dependencies.has(supplier));
 }
 
 /**
@@ -3466,7 +3460,7 @@ export class ModuleResolver {
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
-    if (isSuppliedTo(owner, specifier) && (aliases === null
+    if (isRuntimeProvidedModule(specifier) && (aliases === null
       || (!useTypesCondition && aliases.files.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
       return builtinResolution(specifier);
     }

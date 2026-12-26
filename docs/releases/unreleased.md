@@ -24,6 +24,6 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## `astro:`、`bun:`、`virtual:` のモジュールを npm のパッケージとして数えない
 
-- `astro` を宣言したパッケージの `astro:content` などと、`bun:sqlite` などの import を、`package://astro:content` のような `external`、`exact` の辺にします（#839）。対象は astro 7.5.3 と bun-types 1.5.0 の型定義にあるモジュールで、完全一致だけで判定します。これまでは `npm:astro:content@unknown` という実在しないパッケージへの辺でした。
-- `virtual:pwa-register` のように、プラグインが作るモジュールは、理由 `virtual_module_unresolved` を付けて未解決にします。一覧にない `astro:`、`bun:`、`cloudflare:` のモジュールと、`astro` を宣言していないパッケージの `astro:` も同じです。未解決が増えるので、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。
-- `npm:`、`jsr:`、`https:`、`http:`、`data:`、`file:`、`blob:` で始まる指定子と、`bun` だけの指定子の扱いは変わりません。
+- `astro:content` や `bun:sqlite` などの import を、`package://astro:content` のような `external`、`exact` の辺にします（#839）。対象は astro 7.5.3 と bun-types 1.5.0 の型定義にあるモジュールで、完全一致だけで判定します。これまでは `npm:astro:content@unknown` という実在しないパッケージへの辺でした。
+- `virtual:pwa-register` のように、プラグインが作るモジュールは、理由 `virtual_module_unresolved` を付けて未解決にします。一覧にない `astro:`、`bun:`、`cloudflare:` のモジュールも同じです。未解決が増えるので、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。
+- `https://` のように `://` が続く指定子、`npm:`、`jsr:`、`data:`、`file:`、`blob:` で始まる指定子と、`bun` だけの指定子の扱いは変わりません。

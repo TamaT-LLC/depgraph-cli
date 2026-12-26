@@ -339,11 +339,6 @@ pub(super) fn runtime_provided_module(specifier: &str) -> bool {
     RUNTIME_PROVIDED_MODULES.contains(&specifier)
 }
 
-/// The package that must be declared for its modules, as `astro` for `astro:content`.
-pub(super) fn package_supplying_module(specifier: &str) -> Option<&'static str> {
-    specifier.starts_with("astro:").then_some("astro")
-}
-
 /// Builtins that Node resolves without the `node:` prefix, in Node 24 or 26.
 /// The Web worker keeps the same list in `UNPREFIXED_NODE_BUILTINS`.
 const UNPREFIXED_NODE_BUILTINS: [&str; 68] = [
