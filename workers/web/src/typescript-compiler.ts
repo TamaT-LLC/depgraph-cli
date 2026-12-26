@@ -825,7 +825,7 @@ const MANIFEST_RESOLUTION_FIELDS = ["exports", "imports", "main", "module", "typ
 /** An imported `package.json` gives types only, as the compiler does not see the ones that no source imports. */
 function jsonModuleText(relative: string, text: string): string {
   if (path.posix.basename(relative) !== "package.json") return text;
-  const manifest: unknown = JSON.parse(text.replace(/^\uFEFF/u, ""));
+  const manifest: unknown = JSON.parse(text);
   if (typeof manifest !== "object" || manifest === null) return text;
   return JSON.stringify(Object.fromEntries(Object.entries(manifest).filter(([field]) => !MANIFEST_RESOLUTION_FIELDS.includes(field))));
 }

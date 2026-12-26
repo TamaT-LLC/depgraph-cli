@@ -114,9 +114,8 @@ export function isWithoutDefinitions(file: string): boolean {
   return !/\.[cm]?[jt]sx?$/iu.test(file);
 }
 
-export const UNTYPED_ASSET_REASON = "asset_type_declaration_unavailable";
 /** The file is there, but TypeScript does not load it without a declaration, as for an image or a style sheet. */
-export const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: UNTYPED_ASSET_REASON };
+export const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
 const MISSING_FILE: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 

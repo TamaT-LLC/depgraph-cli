@@ -225,10 +225,11 @@ export async function resolveWithinRoot(root: string, candidate: string): Promis
   }
 }
 
-export async function readUtf8(root: string, file: string): Promise<string | null> {
+export async function readUtf8(root: string, file: string, maxBytes = Infinity): Promise<string | null> {
   const resolved = await resolveWithinRoot(root, file);
   if (resolved === null) return null;
   try {
+    if (maxBytes !== Infinity && (await stat(resolved)).size > maxBytes) return null;
     const bytes = await readFile(resolved);
     recordRead(resolved, bytes);
     return bytes.toString("utf8");

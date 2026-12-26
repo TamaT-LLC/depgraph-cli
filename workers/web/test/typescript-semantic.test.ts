@@ -4294,6 +4294,7 @@ test("an import of JSON leads to the file, with the types of its contents", asyn
     "data.json": '{"name":"a","list":[1]}',
     "bom.json": '\uFEFF{"name":"a"}',
     "broken.json": "{broken",
+    "hidden.json": `{"a":${"[".repeat(5000)}${"]".repeat(5000)},"a":1}`,
     "deep.json": `${"[".repeat(5000)}${"]".repeat(5000)}`,
     "UPPER.JSON": '{"name":"a"}',
     "index.ts": [
@@ -4310,7 +4311,8 @@ test("an import of JSON leads to the file, with the types of its contents", asyn
       'import deep from "./deep.json";',
       'import upper from "./UPPER.JSON";',
       'import config from "./tsconfig.json";',
-      "export const others = [deep, upper, config];",
+      'import hidden from "./hidden.json";',
+      "export const others = [deep, upper, config, hidden];",
     ].join("\n"),
   });
   assert.deepEqual(outcomes, [
@@ -4322,6 +4324,7 @@ test("an import of JSON leads to the file, with the types of its contents", asyn
     "web_import ./data.json 1 -> data.json",
     "web_import ./data.json 2 -> data.json",
     "web_import ./deep.json 11 -> asset_type_declaration_unavailable",
+    "web_import ./hidden.json 14 -> hidden.json",
     "web_import ./missing.json 5 -> relative_target_not_found",
     "web_import ./tsconfig.json 13 -> asset_type_declaration_unavailable",
     "web_reexport ./data.json 6 -> data.json",
@@ -4369,10 +4372,12 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
   const { outcomes, calls } = await semanticImportOutcomes(context, {
     ...PACKAGE_WITH_BUNDLER,
     "tsconfig.json": '{"compilerOptions":{"module":"preserve","target":"esnext","paths":{"@/*":["./*"],"@notes/*":["./*.md"]}}}',
+    "package.json": '{"name":"files-fixture","version":"1.0.0","type":"module","imports":{"#note":"./note.md"}}',
     "env.d.ts": [
       'declare module "*.txt" { const text: string; export default text; }',
       'declare module "*.wasm" { export function go(): void; }',
       'declare module "/*" { const text: string; export default text; }',
+      'declare module "#note" { const text: string; export default text; }',
       'declare module "@notes/*" { const text: string; export default text; }',
       'declare module "@/note.md" { const text: string; export default text; }',
       'declare module "*?raw" { const text: string; export default text; }',
@@ -4393,13 +4398,15 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
       'import rooted from "/note.md";',
       'import exact from "@/note.md";',
       'import hidden from "@notes/note";',
-      "export const values = [note, markdown, raw, source, gone, rooted, exact, hidden];",
+      'import mapped from "#note";',
+      "export const values = [note, markdown, raw, source, gone, rooted, exact, hidden, mapped];",
       "go();",
     ].join("\n"),
   });
   assert.deepEqual(outcomes, [
     "type_use default 8 -> note.txt",
     "type_use default 8 -> note.txt",
+    "web_import #note 12 -> note.md",
     "web_import ./code.wasm 2 -> code.wasm",
     "web_import ./gone.txt 6 -> relative_target_not_found",
     "web_import ./note.md 3 -> asset_type_declaration_unavailable",
@@ -4411,5 +4418,5 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
     "web_import @/note.md 10 -> note.md",
     "web_import @notes/note 11 -> note.md",
   ]);
-  assert.deepEqual(calls, ["call go 13 -> symbol"]);
+  assert.deepEqual(calls, ["call go 14 -> symbol"]);
 });

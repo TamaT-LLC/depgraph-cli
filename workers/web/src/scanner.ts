@@ -21,7 +21,6 @@ import {
   type TypeScriptSyntaxToken,
   type UnlocatedTargets,
   UNTYPED_ASSET,
-  UNTYPED_ASSET_REASON,
 } from "./imports";
 import { nodeBuiltinCliFlag } from "./node-builtins";
 import { analysisContentHash } from "./source-fingerprint";
@@ -1585,15 +1584,16 @@ async function resolveTypedModule(
   const hasUntypedJson = resolution.targets.some((target) => (
     isJsonFile(target) && !jsonModules.has(normalizeRelative(path.relative(root, target.absolutePath)))
   ));
-  if (!hasUntypedJson && resolution.reason !== UNTYPED_ASSET_REASON) return resolution;
-  return ambientSpecifiers.has(request.specifier) ? await resolveDeclaredAsset(resolver, request, source, owner) : UNTYPED_ASSET;
+  if (!hasUntypedJson && resolution.targets.length > 0) return resolution;
+  const declared = ambientSpecifiers.has(request.specifier) ? await resolveDeclaredAsset(resolver, request, source, owner) : null;
+  return declared ?? (hasUntypedJson ? UNTYPED_ASSET : resolution);
 }
 
 /** Where an import that matches `declare module "*.txt"` leads. The declaration for `./a.ts?raw` does not describe the exports of `a.ts`. */
-async function resolveDeclaredAsset(resolver: ModuleResolver, request: ResolutionRequest, source: string, owner: PackageRecord): Promise<Resolution> {
+async function resolveDeclaredAsset(resolver: ModuleResolver, request: ResolutionRequest, source: string, owner: PackageRecord): Promise<Resolution | null> {
   const resolution = await resolver.resolve({ ...request, typeOnly: false, useTypesCondition: false }, source, owner);
   const isAsset = resolution.targets.every((target) => target.kind === "file" && isWithoutDefinitions(target.absolutePath));
-  return isAsset ? resolution : UNTYPED_ASSET;
+  return isAsset && resolution.targets.length > 0 ? resolution : null;
 }
 
 async function refineTypeScriptDependencyDelta(
@@ -4172,8 +4172,9 @@ async function readJsonModules(root: string, files: readonly string[]): Promise<
   let remainingBytes = MAX_JSON_MODULES_BYTES;
   // The configuration of the worker takes the place of the root `tsconfig.json`.
   for (const file of files.filter((candidate) => candidate !== path.join(root, "tsconfig.json"))) {
-    const text = await readUtf8(root, file);
-    if (text === null || !isJsonWithin(text, Math.min(MAX_JSON_MODULE_BYTES, remainingBytes))) continue;
+    const source = await readUtf8(root, file, Math.min(MAX_JSON_MODULE_BYTES, remainingBytes));
+    const text = source === null ? null : normalizedJson(source);
+    if (text === null) continue;
     remainingBytes -= Buffer.byteLength(text, "utf8");
     modules.set(normalizeRelative(path.relative(root, file)), text);
   }
@@ -4185,12 +4186,13 @@ function isNestedWithin(value: unknown, depth: number): boolean {
   return depth > 0 && Object.values(value).every((item) => isNestedWithin(item, depth - 1));
 }
 
-function isJsonWithin(text: string, maxBytes: number): boolean {
-  if (Buffer.byteLength(text, "utf8") > maxBytes) return false;
+/** Writes the value again, so that the depth also holds for the text, such as with a key that occurs twice. */
+function normalizedJson(text: string): string | null {
   try {
-    return isNestedWithin(JSON.parse(text.replace(/^\uFEFF/u, "")), MAX_JSON_MODULE_DEPTH);
+    const value: unknown = JSON.parse(text.replace(/^\uFEFF/u, ""));
+    return isNestedWithin(value, MAX_JSON_MODULE_DEPTH) ? JSON.stringify(value) : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
