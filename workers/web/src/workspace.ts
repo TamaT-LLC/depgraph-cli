@@ -1168,9 +1168,18 @@ function isYamlDocumentStart(line: string): boolean {
   return /^---(?:\s|$)/u.test(line);
 }
 
-/** The lines below `importers:`, without blank lines and comments. */
+/** A mapping key and its `:`. Inside quotes, `: ` and ` #` belong to the key. */
+const YAML_KEY = /^\s*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*:|[^\s"'{].*?:(?!\S))/u;
+
+/** Whether a line is a key with no value on it, or with `{}`. A comment can follow. */
+function hasEmptyYamlValue(line: string): boolean {
+  const key = line.match(YAML_KEY)?.[0];
+  return key !== undefined && /^(?:\s*\{\})?(?:\s*$|\s+#)/u.test(line.slice(key.length));
+}
+
+/** The lines below `importers:`, without blank lines and comment lines. */
 function pnpmImporterLines(lines: readonly string[]): readonly string[] {
-  const importers = lines.findIndex((line) => /^importers:\s*$/u.test(line));
+  const importers = lines.findIndex((line) => line.startsWith("importers:") && hasEmptyYamlValue(line));
   if (importers < 0) return [];
   const next = lines.findIndex((line, index) => index > importers && /^[^\s#]/u.test(line));
   return lines.slice(importers + 1, next < 0 ? undefined : next).filter((line) => !pnpmIgnorableLine(line));
@@ -1194,8 +1203,8 @@ function pnpmImporterBlocks(lines: readonly string[]): readonly (readonly string
  */
 function hasNoApplicationSection([importer = "", ...below]: readonly string[]): boolean {
   const sectionIndent = indentOf(below[0] ?? "");
-  return /^[^{]*:(?:\s*\{\})?\s*$/u.test(importer) && !below.some((line) => indentOf(line) === sectionIndent
-    && /^\s+(?:\{|(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:)/u.test(line));
+  return hasEmptyYamlValue(importer) && !below.some((line) => indentOf(line) === sectionIndent
+    && /^\s+(?:\{|(["']?)(?:dependencies|devDependencies|optionalDependencies)\1\s*:)/u.test(line));
 }
 
 /** A lockfile document whose importers declare no application dependencies. */
