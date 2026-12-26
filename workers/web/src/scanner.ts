@@ -3337,13 +3337,6 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
-  const importedFiles = new Map<string, string>();
-  const importKey = (relative: string, specifier: string): string => `${relative}\0${specifier}`;
-  const recordImportedFile = (relative: string, specifier: string, { status, targets }: Resolution): void => {
-    const target = status === "resolved" ? targets[0] : undefined;
-    if (target?.kind === "file") importedFiles.set(importKey(relative, specifier), normalizeRelative(path.relative(root, target.absolutePath)));
-  };
-  const importedFile = (relative: string, specifier: string): string | null => importedFiles.get(importKey(relative, specifier)) ?? null;
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
@@ -3448,7 +3441,6 @@ export async function scan(
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
-      recordImportedFile(relative, dependency.specifier, resolution);
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
@@ -3681,7 +3673,7 @@ export async function scan(
     definitions: nativeTypeScript.definitionGraph,
     definitionNode: (key: string) => graph.typeScriptDefinitionNode(key),
     fileNode: (relativePath: string) => graph.fileNodeByRelativePath(relativePath),
-    importedFile,
+    dependencies: nativeTypeScript.dependencyGraph,
     ownerForPath,
     unknownTarget: () => graph.unknownNode(),
   };
@@ -3734,7 +3726,6 @@ export async function scan(
           framework: "tanstack-start",
           routeFiles: tanstackStartFiles,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
-          dependencies: nativeTypeScript.dependencyGraph,
         });
         mergeFrameworkResult("tanstack-start", result);
       } catch (error) {
