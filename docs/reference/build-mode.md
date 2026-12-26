@@ -88,7 +88,8 @@ await build({
 });
 ```
 
-`existingVitePlugins` takes the plugins as a Vite configuration lists them, and
+`existingVitePlugins` takes the plugins as a Vite configuration lists them, but
+a plugin given as a promise must be awaited first, and
 only their names, which must be unique, are read. Each listed plugin must come before the observer in
 the resolved Vite configuration. Plugins that `apply` limits to the development
 server, or that decide with an `apply` function, are not checked. The order in

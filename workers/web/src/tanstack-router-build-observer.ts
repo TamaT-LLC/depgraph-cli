@@ -27,6 +27,7 @@ import {
   pluginNames,
   portableVirtualModuleId,
   statedPluginNames,
+  viteVersionOf,
   withFirstFailure,
 } from "./vite-build-hooks";
 import {
@@ -1121,7 +1122,7 @@ export function createTanStackRouterBuildObserverPlugin(
       normalizedHook("web.tanstack_router_build_start_hook_failed", () => {
         if (environmentName(this) !== "client") return;
         state.viteVersion = stableVersion(
-          record(this.meta)?.viteVersion,
+          viteVersionOf(this),
           VITE_MAJORS,
           "web.tanstack_router_build_vite_version_unsupported",
         );

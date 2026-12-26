@@ -1,8 +1,28 @@
 /** What the hooks of Vite 6 to 8 leave to the observers of TanStack Router and TanStack Start. */
 
+import { createRequire } from "node:module";
+import path from "node:path";
 import { compareUtf8 } from "./types";
 
 type UnknownRecord = Record<string, unknown>;
+
+interface ViteHookContext {
+  meta?: { viteVersion?: unknown };
+  environment?: { config?: { root?: string } };
+}
+
+/** The version of the Vite that calls a hook. Vite 6 does not tell it, so it comes from the package that the project installed. */
+export function viteVersionOf({ meta, environment }: ViteHookContext): unknown {
+  return meta?.viteVersion ?? installedViteVersion(environment?.config?.root ?? process.cwd());
+}
+
+function installedViteVersion(root: string): unknown {
+  try {
+    return createRequire(path.join(root, "package.json"))("vite/package.json").version;
+  } catch {
+    return undefined;
+  }
+}
 
 /** The files and the external modules that a chunk imports, as the bundler names them. */
 export function chunkImports({ imports, dynamicImports }: UnknownRecord): unknown[] {
@@ -34,7 +54,8 @@ export const isVirtualModuleId = (id: string): boolean => id.startsWith("\0") ||
  * build. The CommonJS plugin of Rollup makes `\0/repo/node_modules/react/index.js?commonjs-module`.
  */
 export function portableVirtualModuleId(id: string, repoRoot: string): string {
-  return id.replaceAll(repoRoot, "<repo>");
+  // Vite writes `/` in an ID on Windows too.
+  return id.replaceAll(repoRoot, "<repo>").replaceAll(repoRoot.replaceAll("\\", "/"), "<repo>");
 }
 
 /**

@@ -352,6 +352,10 @@ test("tampering, unsupported Vite, failed builds, raw crashes, and sink timeouts
       sink: { write() {} },
     });
     await plugin.configResolved({ root, mode: "production", base: "/", plugins: [plugin] });
+    // Vite 6 leaves its version out of the hooks.
+    await mkdir(path.join(root, "node_modules/vite"), { recursive: true });
+    await writeFile(path.join(root, "node_modules/vite/package.json"), '{"version":"6.4.1"}');
+    plugin.buildStart.call({ environment: { name: "client", config: { root } }, meta: {} });
     assert.equal(
       errorCode(() => plugin.buildStart.call({
         environment: { name: "client" },
