@@ -1138,14 +1138,16 @@ function leadsToListedPackage({ targets, reason }: Resolution): boolean {
 }
 
 /** Every distinct reason, with one for a path alias that leads to no file. */
-function unresolvedReasons(missedAlias: AliasLookup | null, reasons: ReadonlyArray<string | null | undefined>): string {
+function unresolvedReasons(missedAlias: ProjectAliasLookup | null, reasons: ReadonlyArray<string | null | undefined>): string {
   const aliasReason = missedAlias === null ? [] : ["path_alias_target_not_found"];
   const known = reasons.filter((reason): reason is string => typeof reason === "string" && reason !== "");
   return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
 }
 
-function hasMissedBases(alias: AliasLookup | null): boolean {
-  return alias !== null && alias.missedBases.length > 0;
+/** Whether an alias says where the import leads, and the scan has read the aliases of every project. */
+function namesTarget(alias: ProjectAliasLookup | null): boolean {
+  if (alias === null || alias.uncertainty === UNKNOWN_CONFIG_REASON) return false;
+  return alias.files.length > 0 || alias.missedBases.length > 0;
 }
 
 /** Whether the name is a directory of `node_modules`. `@scope` holds packages, and `@/..` leads out of its scope. */
@@ -3349,8 +3351,8 @@ export class ModuleResolver {
     moduleKind: ModuleResolutionKind,
     seen: ReadonlySet<string>,
     depth: number,
-    /** The path alias that matches the specifier and leads to no file. */
-    missedAlias: AliasLookup | null,
+    /** The path alias that matches the specifier and leads to no file in some project. */
+    missedAlias: ProjectAliasLookup | null,
   ): Promise<Resolution> {
     const effectiveTypes = dependency.typeOnly || dependency.useTypesCondition === true;
     const prefixReasons = (...reasons: Array<string | null | undefined>): string => (
@@ -3486,8 +3488,8 @@ export class ModuleResolver {
     owner: PackageRecord,
     seen: ReadonlySet<string>,
     depth: number,
-    /** The path alias that matches the specifier and leads to no file. */
-    missedAlias: AliasLookup | null,
+    /** The path alias that matches the specifier and leads to no file in some project. */
+    missedAlias: ProjectAliasLookup | null,
     bareLookupDirectory: string,
   ): Promise<Resolution> {
     if (!dependency.literal) {
@@ -3630,7 +3632,7 @@ export class ModuleResolver {
         targets: [],
         reason: unresolvedReason(INVALID_PACKAGE_NAME_REASON),
         // Unless an alias of the repository names its target, one that the scan did not read may.
-        unlocated: hasMissedBases(missedAlias) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+        unlocated: namesTarget(missedAlias) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
       };
     }
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {

@@ -1501,19 +1501,24 @@ function isCallToImpossiblePackage({ status, moduleSpecifier, targets }: TypeScr
   return moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
 }
 
-/** When no import of such a specifier is resolved, a call through its binding leads to no package either. */
+/** Whether the import leads to no target that is certain, and to no package. */
+function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencySite): boolean {
+  return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
+}
+
+/** When no import of such a specifier is certain, a call through its binding leads to no package either. */
 function withoutCallsToImpossiblePackages(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
   const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
   const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
-  // Only the modules that no import resolves, with the reason of the first one.
-  const unresolved = new Map([...imports]
-    .filter(([, ofModule]) => ofModule.every(({ status }) => status === "unresolved"))
+  // Only the modules that no import settles, with the reason of the first one.
+  const uncertain = new Map([...imports]
+    .filter(([, ofModule]) => ofModule.every(isUncertainWithoutPackage))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const reason = isCallToImpossiblePackage(call) ? unresolved.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
+    const reason = isCallToImpossiblePackage(call) ? uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
     if (reason === undefined) return call;
     return {
       ...call,
