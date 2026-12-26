@@ -29,7 +29,7 @@ function parsePnpmSingleQuotedPattern(text: string): string | null {
 }
 
 function parsePnpmPlainPattern(text: string): string | null {
-  const value = text.split(/\s#/u, 1)[0]!.trim();
+  const value = text.split(" #", 1)[0]!.trim();
   return value.length > 0 ? value : null;
 }
 

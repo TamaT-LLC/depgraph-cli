@@ -69,5 +69,7 @@
   {"source": "{catalog: {react: 19}}\n", "packages": []},
   {"source": "packages: nullable/*\n", "packages": null},
   {"source": "packages:\n  - a\u3000b/*\n", "packages": ["a\u3000b/*"]},
-  {"source": "packages: [a\u3000b/*, c]\n", "packages": ["a\u3000b/*", "c"]}
+  {"source": "packages: [a\u3000b/*, c]\n", "packages": ["a\u3000b/*", "c"]},
+  {"source": "packages:\n  - a/*\u3000\n", "packages": ["a/*\u3000"]},
+  {"source": "packages:\n  - a\u3000#b\n", "packages": ["a\u3000#b"]}
 ]

@@ -35,10 +35,15 @@ const VALUE_START = new RegExp(String.raw`^${GAP}(?:${ANCHOR}(?=\s)${GAP})?`, "u
 
 const NULL_VALUE = new RegExp(String.raw`^(?:null|~)${GAP}$`, "u");
 
+function decodeScalar(scalar: string): string | null {
+  if (/^['"]/u.test(scalar)) return parsePnpmPattern(scalar);
+  return hasPnpmPatternBounds(scalar) ? scalar : null;
+}
+
 function readList(text: string, entry: RegExp, end: RegExp): string[] | null {
   // The entries are sticky, so this removes them from the start only.
   if (!end.test(text.replace(entry, ""))) return null;
-  const patterns = [...text.matchAll(entry)].map(({ groups }) => parsePnpmPattern(groups!.scalar!));
+  const patterns = [...text.matchAll(entry)].map(({ groups }) => decodeScalar(groups!.scalar!));
   return patterns.every((pattern) => pattern !== null) ? patterns : null;
 }
 
