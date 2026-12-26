@@ -4,9 +4,10 @@ use crate::{
     RUST_SYSROOT_COMPONENT_VERSION, RUST_SYSROOT_CONTRACT_VERSION, RUST_SYSROOT_SOURCE_LAYOUT,
     RUST_TOOLCHAIN_BASELINE, RUSTC_BASELINE_COMMIT,
     hir_project::{
-        HirProjectMode, HirProjectProfile, HirSyntaxFacts, InventorySource, ProjectModelErrorKind,
-        ProjectModelIssue, SafeProjectModel, TARGET_KIND_UNSUPPORTED,
-        build_safe_project_model_with_sysroot_owned,
+        COMPILER_CFG_ASSUMED, CUSTOM_CFG_UNSET, CfgPredicate, HirProjectMode, HirProjectProfile,
+        HirSyntaxFacts, InventorySource, PACKAGE_CFG_UNDETERMINED, ProjectModelErrorKind,
+        ProjectModelIssue, ReferencedFile, SafeProjectModel, TARGET_KIND_UNSUPPORTED,
+        build_safe_project_model_with_sysroot_owned, package_index_of_crate,
     },
     hir_semantic::{
         SemanticCrateContext, SemanticDelta, extract_semantic_delta, hir_evidence_property_defaults,
@@ -359,6 +360,8 @@ struct State {
     semantic_call_occurrences: BTreeSet<CallOccurrenceKey>,
     unsupported_syntax: u64,
     reasons: BTreeSet<String>,
+    /// Set when the scan runs without the HIR backend on request.
+    hir_skip: Option<&'static HirSkipRecord>,
     rust_release_gate: &'static str,
     inventory: Option<RepositoryInventory>,
 }
@@ -373,7 +376,47 @@ struct State {
 pub enum HirMode {
     #[default]
     Full,
+    /// The full analysis exceeded the worker memory budget.
     SyntaxOnly,
+    /// The full analysis ended the worker process, for example by a
+    /// rust-analyzer panic.
+    SyntaxOnlyAfterExit,
+}
+
+/// How a scan without the HIR backend records its cause.
+#[derive(Clone, Copy, Debug)]
+struct HirSkipRecord {
+    enable_gate: &'static str,
+    reason: &'static str,
+    diagnostic_code: &'static str,
+    cause: &'static str,
+    remediation: &'static str,
+}
+
+const MEMORY_BUDGET_SKIP: HirSkipRecord = HirSkipRecord {
+    enable_gate: "memory-budget-syntax-only",
+    reason: "rust-hir-memory-budget",
+    diagnostic_code: "RUST_HIR_MEMORY_BUDGET_SYNTAX_ONLY",
+    cause: "a full analysis exceeded the worker memory budget",
+    remediation: MEMORY_BUDGET_REMEDIATION,
+};
+
+const WORKER_EXIT_SKIP: HirSkipRecord = HirSkipRecord {
+    enable_gate: "worker-exit-syntax-only",
+    reason: "rust-hir-worker-exit",
+    diagnostic_code: "RUST_HIR_WORKER_EXIT_SYNTAX_ONLY",
+    cause: "a full analysis ended the worker abnormally",
+    remediation: "report the crash to depgraph with the Rust code that it analyzes",
+};
+
+impl HirMode {
+    fn skip_record(self) -> Option<&'static HirSkipRecord> {
+        match self {
+            Self::Full => None,
+            Self::SyntaxOnly => Some(&MEMORY_BUDGET_SKIP),
+            Self::SyntaxOnlyAfterExit => Some(&WORKER_EXIT_SKIP),
+        }
+    }
 }
 
 pub fn scan(root: &Path) -> Result<ScanResult> {
@@ -878,6 +921,7 @@ impl State {
             semantic_call_occurrences: BTreeSet::new(),
             unsupported_syntax: 0,
             reasons: BTreeSet::new(),
+            hir_skip: None,
             rust_release_gate: configured_rust_release_gate(),
             inventory,
         }
@@ -887,7 +931,7 @@ impl State {
         self.flush_aggregated_diagnostics();
         let fallback_summary = syntax_fallback_summary(
             self.sites.values(),
-            &hir_required_remediation(&self.profile.properties),
+            &hir_required_remediation(self.hir_skip, &self.profile.properties),
         );
         let summary_count = |class: &str| {
             fallback_summary
@@ -1240,35 +1284,37 @@ impl State {
     /// Records why HIR was skipped so the degradation stays machine readable
     /// in the profile, the coverage reasons, and a warning diagnostic.
     ///
-    /// The syntax-only marks are recorded whenever the worker runs in
-    /// `SyntaxOnly` mode, even when an earlier HIR enable gate already
+    /// The syntax-only marks are recorded whenever the worker runs without
+    /// HIR, even when an earlier HIR enable gate already
     /// stopped the project model. `preserve_gate_state` keeps that gate's
     /// own `rust_hir_project_model` and `rust_hir_enable_gate` values so the
     /// more specific reason is not overwritten.
-    fn skip_hir_for_memory_budget(&mut self, preserve_gate_state: bool) {
+    fn skip_hir(&mut self, skip: &'static HirSkipRecord, preserve_gate_state: bool) {
+        self.hir_skip = Some(skip);
         self.profile
             .properties
             .insert("rust_hir_mode".into(), Value::String("syntax-only".into()));
         if !preserve_gate_state {
             for (property, value) in [
                 ("rust_hir_project_model", "not-invoked"),
-                ("rust_hir_enable_gate", "memory-budget-syntax-only"),
+                ("rust_hir_enable_gate", skip.enable_gate),
             ] {
                 self.profile
                     .properties
                     .insert(property.into(), Value::String(value.into()));
             }
         }
-        self.reasons.insert("rust-hir-memory-budget".into());
+        self.reasons.insert(skip.reason.into());
         self.add_diagnostic(
             DiagnosticSeverity::Warning,
-            "RUST_HIR_MEMORY_BUDGET_SYNTAX_ONLY",
+            skip.diagnostic_code,
             &format!(
-                "rust-analyzer HIR semantic analysis was skipped because a full analysis exceeded the worker memory budget; syntax analysis continues without HIR imports, types, or calls; {MEMORY_BUDGET_REMEDIATION}"
+                "rust-analyzer HIR semantic analysis was skipped because {}; syntax analysis continues without HIR imports, types, or calls; {}",
+                skip.cause, skip.remediation
             ),
             None,
             None,
-            "rust-hir-memory-budget",
+            skip.reason,
         );
     }
 
@@ -1358,8 +1404,8 @@ impl State {
 
         let gate_blocked =
             self.apply_hir_enable_gates(packages, metadata_succeeded, hir_toolchain_status);
-        if hir_mode == HirMode::SyntaxOnly {
-            self.skip_hir_for_memory_budget(gate_blocked);
+        if let Some(skip) = hir_mode.skip_record() {
+            self.skip_hir(skip, gate_blocked);
             return None;
         }
         if gate_blocked {
@@ -1372,6 +1418,7 @@ impl State {
                 source.text.take().map(|text| InventorySource {
                     rel_path: source.rel_path.clone(),
                     package_index: source.package_index,
+                    referenced_files: self.referenced_files(source),
                     text,
                     syntax_facts: source.hir_syntax_facts.take(),
                 })
@@ -1544,9 +1591,23 @@ impl State {
     ) {
         let extracted = (|| -> Result<(SemanticDelta, BTreeMap<String, SemanticCrateContext>)> {
             let contexts = self.semantic_crate_contexts(packages, &model)?;
+            // A file of a package that the model left out is loaded only for the
+            // packages that include it. Its occurrences keep their syntax sites,
+            // which also stand for the package that owns the file.
+            let loaded_packages: BTreeSet<usize> = model
+                .snapshot()
+                .crates
+                .iter()
+                .filter_map(|krate| package_index_of_crate(packages, &krate.key))
+                .collect();
             let occurrences_by_path = sources
                 .iter()
-                .filter(|source| source.parsed)
+                .filter(|source| {
+                    source.parsed
+                        && source
+                            .package_index
+                            .is_some_and(|package_index| loaded_packages.contains(&package_index))
+                })
                 .map(|source| (source.rel_path.as_str(), source.occurrences.as_slice()))
                 .collect();
             let delta =
@@ -1694,16 +1755,9 @@ impl State {
     ) -> Result<BTreeMap<String, SemanticCrateContext>> {
         let mut contexts = BTreeMap::new();
         for krate in &model.snapshot().crates {
-            let (package_index, package) = packages
-                .iter()
-                .enumerate()
-                .find(|(_, package)| {
-                    krate
-                        .key
-                        .strip_prefix(&package.manifest_path)
-                        .is_some_and(|suffix| suffix.starts_with('#'))
-                })
+            let package_index = package_index_of_crate(packages, &krate.key)
                 .with_context(|| format!("map semantic crate {} to Cargo package", krate.key))?;
+            let package = &packages[package_index];
             let scope = format!("{}:{}", krate.target_kind, krate.target_name);
             let mut module_nodes = BTreeMap::new();
             let mut ambiguous_module_paths = BTreeSet::new();
@@ -1878,17 +1932,24 @@ impl State {
         }
     }
 
-    /// Reports the targets that the ready project model left out. The other
+    /// Reports what the ready project model left out or assumed. The other
     /// issues of the model already have a diagnostic of their own.
     fn record_project_model_issues(&mut self, issues: &[ProjectModelIssue]) {
-        for issue in issues
-            .iter()
-            .filter(|issue| issue.code == TARGET_KIND_UNSUPPORTED)
-        {
-            self.reasons
-                .insert("rust-hir-project-model-incomplete".into());
+        for issue in issues {
+            let severity = match issue.code.as_str() {
+                PACKAGE_CFG_UNDETERMINED | TARGET_KIND_UNSUPPORTED => {
+                    self.reasons
+                        .insert("rust-hir-project-model-incomplete".into());
+                    DiagnosticSeverity::Warning
+                }
+                CUSTOM_CFG_UNSET | COMPILER_CFG_ASSUMED => {
+                    self.reasons.insert("rust-hir-cfg-assumed".into());
+                    DiagnosticSeverity::Info
+                }
+                _ => continue,
+            };
             self.add_diagnostic(
-                DiagnosticSeverity::Warning,
+                severity,
                 &issue.code,
                 &issue.reason,
                 issue.path.as_deref(),
@@ -1934,7 +1995,7 @@ impl State {
                     Some(&package_locator(package)),
                     Some(&target.src_path),
                     Some(&self.profile.id),
-                    &format!("{}:{}", target.kind, target.name),
+                    &target_scope(target),
                 );
                 self.insert_node(GraphNode {
                     id: target_id.clone(),
@@ -2036,7 +2097,7 @@ impl State {
                         &format!("Cargo target source {} was not found", target.src_path),
                         Some(&package.manifest_path),
                         None,
-                        &format!("{}:{}", target.kind, target.name),
+                        &target_scope(target),
                     );
                 }
             }
@@ -2271,6 +2332,45 @@ impl State {
             }
         }
         self.propagate_module_contexts(sources);
+    }
+
+    /// The inventory files that the literal `include!` calls and `#[path]`
+    /// attributes of a source file name. rust-analyzer lists the files of all
+    /// other modules, but those of function bodies only on demand. There a
+    /// module needs a `#[path]`, which is relative to the directory of the file
+    /// unless an inline module surrounds it. That case, and modules that such a
+    /// file declares in turn, are not listed.
+    fn referenced_files(&self, source: &SourceUnit) -> Vec<ReferencedFile> {
+        let directory = Path::new(&source.rel_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        source
+            .occurrences
+            .iter()
+            .filter_map(|occurrence| {
+                let (path, condition) = match occurrence {
+                    Occurrence::Module {
+                        inline: false,
+                        inline_ancestors,
+                        path_override: Some(path),
+                        condition,
+                        ..
+                    } if inline_ancestors.is_empty() => (path, condition),
+                    Occurrence::Include {
+                        macro_name,
+                        argument: Some(path),
+                        condition,
+                        ..
+                    } if macro_name == "include" => (path, condition),
+                    _ => return None,
+                };
+                let path = slash_path(&normalize_path(&directory.join(path)));
+                self.file_nodes.contains_key(&path).then(|| ReferencedFile {
+                    path,
+                    condition: CfgPredicate::from_condition(condition),
+                })
+            })
+            .collect()
     }
 
     /// Returns whether this way of loading the file was not known yet.
@@ -5541,29 +5641,26 @@ fn rust_prelude_type(name: &str, edition: &str, policy: RustPreludePolicy) -> bo
 
 /// Chooses the `hir_required` remediation from the recorded HIR state.
 ///
-/// A syntax-only run needs the memory budget raised before HIR can return;
-/// when the toolchain is also incompatible, both causes must be fixed, so
-/// both remediations are reported with the memory budget first. The
-/// toolchain part reuses the declaration-specific
-/// `rust_hir_toolchain_remediation` recorded in the profile.
-fn hir_required_remediation(properties: &Properties) -> String {
-    let syntax_only =
-        properties.get("rust_hir_mode").and_then(Value::as_str) == Some("syntax-only");
-    if !syntax_only {
+/// The cause of a syntax-only run must be fixed before HIR can return; when
+/// the toolchain is also incompatible, both remediations are reported with
+/// the one for the syntax-only run first. The toolchain part reuses the
+/// declaration-specific `rust_hir_toolchain_remediation` in the profile.
+fn hir_required_remediation(hir_skip: Option<&HirSkipRecord>, properties: &Properties) -> String {
+    let Some(HirSkipRecord { remediation, .. }) = hir_skip.copied() else {
         return TOOLCHAIN_REMEDIATION.to_owned();
-    }
+    };
     let toolchain_compatible = properties
         .get("rust_hir_toolchain_status")
         .and_then(Value::as_str)
         == Some("compatible");
     if toolchain_compatible {
-        return MEMORY_BUDGET_REMEDIATION.to_owned();
+        return remediation.to_owned();
     }
     let toolchain_remediation = properties
         .get("rust_hir_toolchain_remediation")
         .and_then(Value::as_str)
         .unwrap_or(TOOLCHAIN_REMEDIATION);
-    format!("{MEMORY_BUDGET_REMEDIATION}; also {toolchain_remediation}")
+    format!("{remediation}; also {toolchain_remediation}")
 }
 
 fn syntax_fallback_summary<'a>(
@@ -7262,6 +7359,46 @@ pub fn consume(_: Local) {}
                     |remediation| remediation.starts_with("declare a Rust release channel")
                 )
         );
+    }
+
+    #[test]
+    fn issue_797_syntax_only_mode_after_a_worker_exit_names_its_own_cause() {
+        let temp = tempfile::tempdir().unwrap();
+        write_complete_semantic_fixture(temp.path());
+
+        let result = scan_with_inventory_and_semantic_extractor(
+            temp.path(),
+            None,
+            semantic_extractor_must_not_run,
+            HirMode::SyntaxOnlyAfterExit,
+        )
+        .unwrap();
+
+        let properties = &result.profile.properties;
+        assert_eq!(properties["rust_hir_mode"], "syntax-only");
+        assert_eq!(properties["rust_hir_status"], "not-invoked");
+        let reasons = &result.coverage.reasons;
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "rust-hir-worker-exit")
+        );
+        assert!(
+            reasons
+                .iter()
+                .all(|reason| reason != "rust-hir-memory-budget")
+        );
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "RUST_HIR_WORKER_EXIT_SYNTAX_ONLY")
+            .expect("syntax-only diagnostic");
+        assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
+        for text in [&diagnostic.message, &hir_required_remediation(&result)] {
+            assert!(text.contains("report the crash"), "{text}");
+            assert!(!text.contains("max_worker_memory_bytes"), "{text}");
+        }
+        assert!(result.nodes.iter().any(|node| node.kind == "module"));
     }
 
     #[test]

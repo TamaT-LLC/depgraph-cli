@@ -1833,7 +1833,7 @@ fn is_builtin_attribute(path: &syn::Path) -> bool {
         )
 }
 
-fn item_attributes(item: &syn::Item) -> &[Attribute] {
+pub(crate) fn item_attributes(item: &syn::Item) -> &[Attribute] {
     match item {
         syn::Item::Const(item) => &item.attrs,
         syn::Item::Enum(item) => &item.attrs,
@@ -1854,7 +1854,7 @@ fn item_attributes(item: &syn::Item) -> &[Attribute] {
     }
 }
 
-fn trait_item_attributes(item: &syn::TraitItem) -> &[Attribute] {
+pub(crate) fn trait_item_attributes(item: &syn::TraitItem) -> &[Attribute] {
     match item {
         syn::TraitItem::Const(item) => &item.attrs,
         syn::TraitItem::Fn(item) => &item.attrs,
@@ -1864,7 +1864,7 @@ fn trait_item_attributes(item: &syn::TraitItem) -> &[Attribute] {
     }
 }
 
-fn impl_item_attributes(item: &syn::ImplItem) -> &[Attribute] {
+pub(crate) fn impl_item_attributes(item: &syn::ImplItem) -> &[Attribute] {
     match item {
         syn::ImplItem::Const(item) => &item.attrs,
         syn::ImplItem::Fn(item) => &item.attrs,
@@ -1874,7 +1874,7 @@ fn impl_item_attributes(item: &syn::ImplItem) -> &[Attribute] {
     }
 }
 
-fn foreign_item_attributes(item: &syn::ForeignItem) -> &[Attribute] {
+pub(crate) fn foreign_item_attributes(item: &syn::ForeignItem) -> &[Attribute] {
     match item {
         syn::ForeignItem::Fn(item) => &item.attrs,
         syn::ForeignItem::Macro(item) => &item.attrs,
@@ -1888,7 +1888,7 @@ fn type_reference_span(path: &syn::Path) -> SourceSpan {
     SourceSpan::from_span(path.span())
 }
 
-fn expr_attributes(expression: &Expr) -> &[Attribute] {
+pub(crate) fn expr_attributes(expression: &Expr) -> &[Attribute] {
     match expression {
         Expr::Array(expression) => &expression.attrs,
         Expr::Assign(expression) => &expression.attrs,
@@ -1933,7 +1933,7 @@ fn expr_attributes(expression: &Expr) -> &[Attribute] {
     }
 }
 
-fn pat_attributes(pattern: &syn::Pat) -> &[Attribute] {
+pub(crate) fn pat_attributes(pattern: &syn::Pat) -> &[Attribute] {
     match pattern {
         syn::Pat::Const(pattern) => &pattern.attrs,
         syn::Pat::Ident(pattern) => &pattern.attrs,
@@ -2044,7 +2044,7 @@ fn conditional_path_overrides(attributes: &[Attribute]) -> Vec<(Condition, Strin
     overrides
 }
 
-fn cfg_conditions(attributes: &[Attribute]) -> Vec<Condition> {
+pub(crate) fn cfg_conditions(attributes: &[Attribute]) -> Vec<Condition> {
     let mut conditions = Vec::new();
     for attribute in attributes {
         if let Ok(attribute_conditions) = cfg_conditions_from_meta(&attribute.meta) {
@@ -2192,6 +2192,14 @@ fn cfg_key(key: &str) -> String {
         "rust.feature".into()
     } else {
         format!("rust.cfg.{key}")
+    }
+}
+
+/// Reads back the cfg name that `cfg_key` encoded.
+pub(crate) fn cfg_name(key: &str) -> Option<&str> {
+    match key {
+        "rust.feature" => Some("feature"),
+        _ => key.strip_prefix("rust.cfg."),
     }
 }
 

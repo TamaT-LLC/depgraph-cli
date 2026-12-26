@@ -1,5 +1,5 @@
-//! A Rust worker that exceeds its memory budget is retried once in
-//! syntax-only mode (issue #538).
+//! A Rust worker that exceeds its memory budget (issue #538) or ends
+//! abnormally (issue #797) is retried once in syntax-only mode.
 //!
 //! The fake worker is selected through `DEPGRAPH_RUST_WORKER`, so this file
 //! owns its process environment: every test installs the same worker through
@@ -26,6 +26,7 @@ use depgraph_store::Store;
 const MEMORY_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 const FAIL_SYNTAX_ONLY_MARKER: &str = "fail-syntax-only";
 const FULL_MODE_PREFIX_MARKER: &str = "emit-full-mode-prefix";
+const EXIT_FULL_MODE_MARKER: &str = "exit-full-mode";
 const FULL_MODE_PROFILE_ID: &str = "rust:full-mode-prefix";
 const INVOCATION_LOG: &str = "DEPGRAPH_TEST_RUST_INVOCATION_LOG";
 
@@ -54,7 +55,8 @@ fn rust_event(event: &str, seq: u64, payload: &str, extra_arguments: &str) -> St
 }
 
 /// Full mode holds far more resident memory than the budget until the core
-/// stops it, optionally after emitting a valid protocol prefix; syntax-only
+/// stops it, or exits like a panic, optionally after emitting a valid protocol
+/// prefix; syntax-only
 /// mode emits a small valid graph unless the scan root asks it to exceed the
 /// budget again.
 fn worker_script(log: &Path) -> String {
@@ -77,7 +79,7 @@ while [ "$#" -gt 0 ]; do
 done"#
             .to_owned(),
         format!(
-            "if [ \"$mode\" != syntax-only ] && [ -e \"$root/{FULL_MODE_PREFIX_MARKER}\" ]; then\n{}\n{}\nfi",
+            "if [ \"$mode\" = full ] && [ -e \"$root/{FULL_MODE_PREFIX_MARKER}\" ]; then\n{}\n{}\nfi",
             rust_event(
                 "scan_started",
                 1,
@@ -94,7 +96,10 @@ done"#
             ),
         ),
         format!(
-            "if [ \"$mode\" != syntax-only ] || [ -e \"$root/{FAIL_SYNTAX_ONLY_MARKER}\" ]; then {exceed_budget}; fi"
+            "if [ \"$mode\" = full ] && [ -e \"$root/{EXIT_FULL_MODE_MARKER}\" ]; then printf 'thread main panicked at a.rs:1:2:\\nbad type\\n' >&2; exit 101; fi"
+        ),
+        format!(
+            "if [ \"$mode\" = full ] || [ -e \"$root/{FAIL_SYNTAX_ONLY_MARKER}\" ]; then {exceed_budget}; fi"
         ),
         rust_event(
             "scan_started",
@@ -257,6 +262,79 @@ async fn rust_memory_limit_retries_once_in_syntax_only_mode_and_completes() -> R
             .get("rust_hir_mode_reason")
             .map(String::as_str),
         Some("memory-limit")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue_797_an_abnormal_rust_worker_exit_retries_once_in_syntax_only_mode() -> Result<()> {
+    let log = install_worker();
+    let root = rust_root_with(false, true);
+    fs::write(root.path().join(EXIT_FULL_MODE_MARKER), "")?;
+    let store_dir = tempfile::tempdir()?;
+    let mut store = Store::open(store_dir.path().join("graph.db"))?;
+    let config = Config::load(root.path())?;
+
+    let outcome = run_scan_with_cache_mode(
+        &mut store,
+        root.path().to_path_buf(),
+        &config,
+        false,
+        ScanCacheMode::Disabled,
+    )
+    .await?;
+
+    assert_eq!(outcome.status, "completed", "{outcome:#?}");
+    assert_eq!(outcome.exit_code, 0);
+    let invocations = invocations_for(log, root.path());
+    assert_eq!(invocations.len(), 2, "{invocations:#?}");
+    assert!(invocations[1].contains("--hir-mode syntax-only-after-exit"));
+    let fallback = outcome
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "rust-hir-syntax-only-fallback")
+        .expect("syntax-only fallback diagnostic");
+    assert_eq!(fallback.severity, "warning");
+    assert!(fallback.message.contains("ended abnormally"));
+    // The published diagnostic never holds raw worker output.
+    assert!(!fallback.message.contains("panicked"));
+    assert!(!fallback.message.contains("max_worker_memory_bytes"));
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != "worker-failure")
+    );
+    // The log of the crash outlives the successful retry.
+    let snapshot = store.load_snapshot(&outcome.scan_id)?;
+    let rust_log = snapshot
+        .adapter_logs
+        .iter()
+        .find(|log| log.adapter == "rust")
+        .expect("rust adapter log");
+    assert!(
+        rust_log
+            .stderr
+            .contains("thread main panicked at a.rs:1:2:")
+    );
+    // The retry replaces the prefix of the full-mode attempt.
+    assert!(
+        store
+            .load_scan_profile_declaration(&outcome.scan_id, FULL_MODE_PROFILE_ID)?
+            .is_none()
+    );
+    let analysis = outcome.analysis.expect("analysis progress");
+    let rust_unit = analysis
+        .units
+        .iter()
+        .find(|unit| unit.adapter == "rust")
+        .expect("rust analysis unit");
+    assert_eq!(
+        rust_unit
+            .loader
+            .get("rust_hir_mode_reason")
+            .map(String::as_str),
+        Some("nonzero-exit")
     );
     Ok(())
 }
