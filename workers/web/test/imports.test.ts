@@ -1690,6 +1690,25 @@ test("a malformed module clause still leads to its module", () => {
   }
 });
 
+test("a repeated `from` is reported, but a binding can have that name", () => {
+  for (const [clause, isRepeated] of [
+    ["import { a } from", true],
+    ["import { from as origin } from", true],
+    ["import a from", true],
+    ["import as from", true],
+    ["import * as a from", true],
+    ["import from", false],
+    ["import type from", false],
+    ["import * as from", false],
+    ["import { from }", false],
+  ] as const) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/repeated.ts", "repeated.ts", `${clause} from "./module"\n`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./module"], clause);
+    // The error is at the second `from`, after the clause and a space.
+    assert.deepEqual(parseErrors.map(({ evidence }) => evidence.start_column), isRepeated ? [clause.length + 2] : [], clause);
+  }
+});
+
 test("a template literal names no module", () => {
   for (const clause of ["import foo", "import { a }", "export *", "export type * as a", "export { a }", "export type { a as b }"]) {
     const { dependencies, parseErrors } = extractDependencies("/repo/template.ts", "template.ts", `${clause} from \`./module\`\n`);
