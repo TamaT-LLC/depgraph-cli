@@ -60,6 +60,7 @@ import type {
   TypeScriptRawDependencyTarget,
 } from "./typescript-dependencies";
 import {
+  canonicalExternalLocator,
   TYPESCRIPT_CLOSED_LOCAL_CALL_FLOW_ALGORITHM,
   TYPESCRIPT_CLOSED_LOCAL_FRESH_INSTANCE_FLOW_ALGORITHM,
   validateTypeScriptRawDependencyDelta,
@@ -1474,9 +1475,15 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
+/** Whether the target is one that the compiler proved, such as a method of the standard library. */
+function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
+  return target.kind === "external" && canonicalExternalLocator(target.locator);
+}
+
 /** Whether the call has an external target only because of an import whose specifier can name no package. */
-function isCallToImpossiblePackage({ status, moduleSpecifier }: TypeScriptRawCallSite): boolean {
-  return status === "external" && moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
+function isCallToImpossiblePackage({ status, moduleSpecifier, targets }: TypeScriptRawCallSite): boolean {
+  if (status !== "external" || targets.some(isProvenExternal)) return false;
+  return moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
 }
 
 /** When no import of such a specifier is resolved, a call through its binding leads to no package either. */
