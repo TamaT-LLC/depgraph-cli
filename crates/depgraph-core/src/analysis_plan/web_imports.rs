@@ -29,62 +29,96 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
 }
 
 /// What an Astro file may load. An apostrophe in the text of the page hides what
-/// follows from a scan of the whole file, so the scripts and the literal loader
-/// calls are also read on their own. This does not parse the page, so it can also
-/// find what Astro does not load, such as an import in a comment. That only makes
-/// the plan analyze the file again.
+/// follows from a scan of the whole file, so the scripts and the loader calls of
+/// the template are also read on their own.
 pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
     let mut imports = Vec::new();
     collect_code(text, &mut imports)?;
-    let scripts = text
-        .split("</script")
-        .flat_map(|part| part.split("<script").skip(1))
-        .filter_map(|script| script.split_once('>'));
-    for (attributes, body) in scripts {
-        imports.extend(bundled_script_source(attributes));
-        collect_code(body, &mut imports)?;
+    for part in template_of(text).split("</script") {
+        let mut scripts = part.split("<script");
+        for call in scripts.next().into_iter().flat_map(loader_calls) {
+            collect_code(call, &mut imports)?;
+        }
+        for (tag, body) in scripts.filter_map(|script| script.split_once('>')) {
+            imports.extend(bundled_script_source(&attributes(tag)));
+            collect_code(body, &mut imports)?;
+        }
     }
-    imports.extend(literal_loader_calls(text));
     finish(imports)
+}
+
+/// The text after the frontmatter.
+fn template_of(text: &str) -> &str {
+    text.trim_start()
+        .strip_prefix("---")
+        .and_then(|rest| rest.split_once("\n---"))
+        .map_or(text, |(_, template)| template)
+}
+
+/// The code from each call such as `import("./a")` up to the next one.
+fn loader_calls(template: &str) -> impl Iterator<Item = &str> {
+    ["import", "require"].into_iter().flat_map(move |loader| {
+        let starts: Vec<_> = template
+            .match_indices(loader)
+            .map(|(start, _)| start)
+            .chain([template.len()])
+            .collect();
+        let calls: Vec<_> = starts
+            .windows(2)
+            .map(|range| &template[range[0]..range[1]])
+            .filter(|call| call[loader.len()..].trim_start().starts_with('('))
+            .collect();
+        calls
+    })
+}
+
+/// The names and the values, without quotes, of the attributes in a tag.
+fn attributes(tag: &str) -> Vec<(&str, &str)> {
+    let mut attributes = Vec::new();
+    let mut rest = tag.trim_end_matches('/').trim();
+    while !rest.is_empty() {
+        let end = rest
+            .find(|character: char| character == '=' || character.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        let (value, after) = match after.trim_start().strip_prefix('=') {
+            Some(value) => attribute_value(value.trim_start()),
+            None => ("", after),
+        };
+        attributes.push((name, value));
+        rest = after.trim_start();
+    }
+    attributes
+}
+
+/// Splits a value, without its quotes, from what follows it.
+fn attribute_value(text: &str) -> (&str, &str) {
+    let quote = text.starts_with(['"', '\'']).then(|| &text[..1]);
+    quote
+        .and_then(|quote| text[1..].split_once(quote))
+        .or_else(|| text.split_once(|character: char| character.is_ascii_whitespace()))
+        .unwrap_or((text, ""))
 }
 
 /// The file that Astro bundles for a script. Another attribute makes it leave the
 /// script alone, unless `hoist` is there. It bundles neither remote scripts, files
 /// of `public/` nor computed sources.
-fn bundled_script_source(attributes: &str) -> Option<String> {
-    let attributes: Vec<_> = attributes
-        .trim_end_matches('/')
-        .split_ascii_whitespace()
-        .collect();
-    let is_hoisted = attributes.iter().any(|name| name.starts_with("hoist"));
-    if attributes.contains(&"is:inline") || (attributes.len() > 1 && !is_hoisted) {
-        return None;
-    }
-    let value = attributes
+fn bundled_script_source(attributes: &[(&str, &str)]) -> Option<String> {
+    let has = |attribute: &str| attributes.iter().any(|(name, _)| *name == attribute);
+    let is_processed = match attributes {
+        [_] => true,
+        _ => has("hoist") && !has("is:inline"),
+    };
+    let (_, source) = attributes.iter().find(|(name, _)| *name == "src")?;
+    let source = source.trim_matches('`');
+    let is_remote = ["http:", "https:", "data:"]
         .iter()
-        .find_map(|attribute| attribute.strip_prefix("src="))?;
-    let source = value
-        .trim_start_matches(['"', '\'', '`'])
-        .split(['"', '\'', '`'])
-        .next()?;
-    let is_path = source.starts_with("/src/") || !source.starts_with(['/', '{']);
-    let is_bundled = is_path && !source.is_empty() && !source.contains([':', '$']);
+        .any(|scheme| source.starts_with(scheme));
+    let is_public = source.starts_with('/') && !source.starts_with("/src/");
+    let is_computed = source.starts_with('{') || source.contains("${");
+    let is_bundled = is_processed && !(source.is_empty() || is_remote || is_public || is_computed);
     // Other entities stand for characters that paths do not contain.
     is_bundled.then(|| source.replace("&amp;", "&"))
-}
-
-/// The specifiers of calls such as `import("./a")`, wherever they are.
-fn literal_loader_calls(text: &str) -> impl Iterator<Item = String> {
-    ["import", "require"].into_iter().flat_map(move |loader| {
-        text.split(loader).skip(1).filter_map(|rest| {
-            let argument = rest.trim_start().strip_prefix('(')?.trim_start();
-            let quote = argument.bytes().next()?;
-            let line = argument.lines().next()?;
-            matches!(quote, b'"' | b'\'' | b'`')
-                .then(|| literal(line, &mut 1, quote))?
-                .filter(|specifier| !specifier.contains("${"))
-        })
-    })
 }
 
 fn collect_code(text: &str, imports: &mut Vec<String>) -> Result<()> {
@@ -517,14 +551,16 @@ mod tests {
         let imports = extract_astro(
             r#"---
 import Card from "./Card.astro";
+// Don't use import("./in-comment").
 ---
 <p>it's</p>
-{ready && import("./lazy")}{i<n && import( './compared' )}
+{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}
 <script>import { track } from "./track"; import "./effect";</script>
 <script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>
 <script src="/src/root.ts?a=1&amp;b=2"></script>
 <script>const text = "don't"; import(`./template`); import(`./${name}`);</script>
 <script is:inline src="./inline.js"></script><script defer src="./deferred.js"></script>
+<script src = "$ui/my client.ts"></script>
 <script src="/public.js"></script><script src="https://example.com/remote.js"></script>
 <script src={computed}></script><script src=`./${name}.ts`></script>
 "#,
@@ -532,7 +568,9 @@ import Card from "./Card.astro";
         assert_eq!(
             imports,
             [
+                "$ui/my client.ts",
                 "./Card.astro",
+                "./after-comment",
                 "./compared",
                 "./double.ts",
                 "./effect",
