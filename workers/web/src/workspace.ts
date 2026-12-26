@@ -434,25 +434,36 @@ function importedInstances(
 
 /**
  * The directory in an importer's `link:../lib`, or in `file:packages/lib(peer@1.0.0)`,
- * which starts at the lockfile. pnpm writes a hash for a long list of peers.
+ * which starts at the lockfile. pnpm writes a hash for a long list of peers, and
+ * `patch_hash=` for a patch.
  */
 function linkedDirectory(root: string, { owner, name }: InstallRequest, imported: PnpmImporterResolution): string | undefined {
   const [, protocol, reference] = lockedPackage(name, imported.version).version
-    .match(/^(link|file):(.+?)(?:\((?:[^/]*@.*|[0-9a-z]{26,})\))?$/u) ?? [];
+    .match(/^(link|file):(.+?)(?:\((?:[^/]*[@=].*|[0-9a-z]{26,})\))?$/u) ?? [];
   if (reference === undefined) return undefined;
   return path.resolve(protocol === "link" ? owner.absolutePath : path.resolve(root, owner.workspaceRoot), reference);
 }
 
-/** The linked package, while it is still the one that the entry was written for. */
+/**
+ * The linked package, unless its version contradicts the specifier. The analysis
+ * plan finds packages by name in one workspace, so it would miss changes in a
+ * package with another name or from another workspace.
+ */
 function linkedPackageSelection(
   linked: PackageRecord,
-  request: InstallRequest,
+  { owner, name }: InstallRequest,
   { specifier }: PnpmImporterResolution,
   reason: string,
+  installed: PackageInstallSelection | null,
 ): PackageInstallSelection | null {
-  return linked.name === request.name && !contradictsRange(linked.version, rangeOfSpecifier(specifier))
-    ? { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason }
-    : null;
+  if (linked.name !== name || linked.workspaceRoot !== owner.workspaceRoot) return installed;
+  if (contradictsRange(linked.version, rangeOfSpecifier(specifier))) return null;
+  return { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason };
+}
+
+/** Whether a package can publish a directory. Any path is inside the root and, often, inside the owner. */
+function canPublish(record: PackageRecord, { owner, name }: InstallRequest): boolean {
+  return record.name === name || (record !== owner && record.relativePath !== record.workspaceRoot);
 }
 
 /**
@@ -461,13 +472,11 @@ function linkedPackageSelection(
  */
 function missingLinkSelection(
   packages: readonly PackageRecord[],
-  { owner }: InstallRequest,
+  request: InstallRequest,
   version: string,
   directory: string,
 ): PackageInstallSelection | null {
-  const isPublishedDirectory = packages.some((record) => (
-    record !== owner && record.relativePath !== record.workspaceRoot && isWithinRoot(record.absolutePath, directory)
-  ));
+  const isPublishedDirectory = packages.some((record) => canPublish(record, request) && isWithinRoot(record.absolutePath, directory));
   if (!version.startsWith("link:") || isPublishedDirectory) return null;
   return {
     workspacePackages: [],
@@ -505,7 +514,7 @@ function lockedSelection(
   const linked = packageAt(workspace, directory);
   return linked === undefined
     ? installed ?? missingLinkSelection(workspace.packages, request, imported.version, directory)
-    : linkedPackageSelection(linked, request, imported, reason);
+    : linkedPackageSelection(linked, request, imported, reason, installed);
 }
 
 /**
