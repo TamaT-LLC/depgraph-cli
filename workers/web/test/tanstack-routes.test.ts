@@ -745,11 +745,12 @@ test("a code route without a literal position is reported", async (context) => {
     'const dynamicRoute = createRoute({ getParentRoute: () => rootRoute, id: "dynamic", path: segment });',
     "const emptyRoute = createRoute({ getParentRoute: () => rootRoute });",
     'const spreadRoute = createRoute({ ...common, getParentRoute: () => rootRoute, id: "spread" });',
+    'const overriddenRoute = createRoute({ getParentRoute: () => rootRoute, path: "posts", ...common });',
     'const loopRoute = createRoute({ getParentRoute: () => loopRoute, path: "loop" });',
-    "rootRoute.addChildren([dynamicRoute, emptyRoute, spreadRoute, loopRoute]);",
+    "rootRoute.addChildren([dynamicRoute, emptyRoute, spreadRoute, overriddenRoute, loopRoute]);",
   )));
   assert.deepEqual(codeRoutePositions(model), []);
-  assert.deepEqual(tanstackDiagnostics(model), Array(4).fill("web.tanstack_route_pattern_unresolved"));
+  assert.deepEqual(tanstackDiagnostics(model), Array(5).fill("web.tanstack_route_pattern_unresolved"));
 });
 
 test("a route is linked to the module that it loads lazily", async (context) => {
@@ -758,8 +759,10 @@ test("a route is linked to the module that it loads lazily", async (context) => 
       'const lazyRoute = createRoute({ getParentRoute: () => rootRoute, path: "lazy" }).lazy(() => import("./lazy").then((d) => d.Route));',
       'const dashRoute = createRoute({ getParentRoute: () => rootRoute, path: "dash", component: lazyRouteComponent(() => import("~/dash"), "Dash") });',
       'const goneRoute = createRoute({ getParentRoute: () => rootRoute, path: "gone" }).lazy(() => import("./gone"));',
+      'const blankRoute = createRoute({ getParentRoute: () => rootRoute, path: "blank" }).lazy(() => import(""));',
+      'const eitherRoute = createRoute({ getParentRoute: () => rootRoute, path: "either" }).lazy(() => flag ? import("./lazy") : import("./dash"));',
       'const laterRoute = createRoute({ getParentRoute: () => rootRoute, path: "later" });',
-      'rootRoute.addChildren([lazyRoute, dashRoute, goneRoute, laterRoute.lazy(() => import("./lazy"))]);',
+      'rootRoute.addChildren([lazyRoute, dashRoute, goneRoute, blankRoute, eitherRoute, laterRoute.lazy(() => import("./lazy"))]);',
     ),
     "tsconfig.json": '{ "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }',
     "src/lazy.tsx": 'import { createLazyRoute } from "@tanstack/react-router"; export const Route = createLazyRoute("/lazy")({ component: () => null });',
@@ -767,8 +770,11 @@ test("a route is linked to the module that it loads lazily", async (context) => 
   });
   const [unit] = await scanUnits(root, "semantic", 1_000);
   for (const model of [await scanWhole(root), unit!]) {
-    assert.deepEqual(codeRoutePositions(model), ["/dash", "/gone", "/later", "/lazy"]);
-    assert.deepEqual(relations(model, "loads"), ["/dash -> src/dash.tsx", "/gone -> Unresolved web dependency", "/later -> src/lazy.tsx", "/lazy -> src/lazy.tsx"]);
+    assert.deepEqual(codeRoutePositions(model), ["/blank", "/dash", "/either", "/gone", "/later", "/lazy"]);
+    assert.deepEqual(relations(model, "loads"), [
+      "/blank -> Unresolved web dependency", "/dash -> src/dash.tsx", "/either -> src/dash.tsx", "/either -> src/lazy.tsx",
+      "/gone -> Unresolved web dependency", "/later -> src/lazy.tsx", "/lazy -> src/lazy.tsx",
+    ]);
     assert.deepEqual(relations(model, "renders"), []);
   }
 });

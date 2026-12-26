@@ -340,17 +340,20 @@ function entrySpan(entry: RouteEntry): Span {
   return { start_line, start_column, end_line, end_column };
 }
 
-function hasSpread(options: ObjectLiteralExpression | null): boolean {
-  return options?.properties.some(isSpreadAssignment) ?? false;
+/** Whether a spread can set the value of a member: one behind the member, or any when the member is missing. */
+function isSpreadOver(options: ObjectLiteralExpression, member: Node | null): boolean {
+  const members = [...options.properties];
+  return members.slice(members.findIndex((candidate) => candidate === member) + 1).some(isSpreadAssignment);
 }
 
-/** Whether the options have a path whose value cannot be read. */
-function hidesPath(options: ObjectLiteralExpression | null, path: string | null): boolean {
-  return path === null && (property(options, "path") !== null || hasSpread(options));
+/** Whether the options have a path that cannot be read. */
+function hidesPath(options: ObjectLiteralExpression, path: string | null): boolean {
+  const member = property(options, "path");
+  return isSpreadOver(options, member) || (member !== null && path === null);
 }
 
-/** The segment of a code route, in which a custom ID replaces the path in the route ID. */
-function declaredSegment(options: ObjectLiteralExpression | null): RouteSegment | null {
+/** The segment of a code route. A custom ID replaces the path in the route ID; one that cannot be read leaves the path there. */
+function declaredSegment(options: ObjectLiteralExpression): RouteSegment | null {
   const path = literal(propertyExpression(options, "path"));
   if (hidesPath(options, path)) return null;
   const id = literal(propertyExpression(options, "id")) || path;
@@ -358,7 +361,7 @@ function declaredSegment(options: ObjectLiteralExpression | null): RouteSegment 
 }
 
 function factorySegment({ kind, options, routePath }: NonNullable<ReturnType<typeof routeFactory>>): RouteSegment | null {
-  if (kind === "code") return declaredSegment(options);
+  if (kind === "code") return options && declaredSegment(options);
   return routePath === null ? null : { id: routePath, path: tanStackRouteUrl(routePath) };
 }
 
@@ -382,13 +385,13 @@ function calledMethod(call: CallExpression): string | null {
   return isPropertyAccessExpression(call.expression) ? call.expression.name.text : null;
 }
 
-/** The specifier of the first `import()` with a literal argument in an expression. */
-function dynamicImport(expression: Expression): string | null {
-  let specifier: string | null = null;
+/** The specifiers of every `import()` in an expression, or null for one that is not a literal. */
+function dynamicImports(expression: Expression): Array<string | null> {
+  const specifiers: Array<string | null> = [];
   visit(expression, (node) => {
-    if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) specifier ??= literal(node.arguments[0]);
+    if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) specifiers.push(literal(node.arguments[0]));
   });
-  return specifier;
+  return specifiers;
 }
 
 function unresolvedChild(node: Node): ChildRegistration {
@@ -1071,18 +1074,20 @@ export function collectTanStackRouterSemanticDelta(
     const imported = specifier === null ? null : input.importedFile(relativePath, specifier);
     return imported === null ? null : input.fileNode(imported);
   };
+  const lazyModuleResolution = (modules: ReadonlyArray<GraphNode | null>): [GraphNode[], ResolutionStatus, string | null] => {
+    const files = modules.filter((module) => module !== null);
+    if (files.length === 0 || files.length < modules.length) return [[input.unknownTarget()], "unresolved", "tanstack_lazy_module_unresolved"];
+    return files.length === 1 ? [files, "resolved", null] : [files, "candidates", "tanstack_conditional_lazy_module"];
+  };
   /** Links a route to the module from which it loads its component on demand. */
   const addLazyModule = (route: SemanticRoute, relativePath: string, expression: Expression): void => {
-    const specifier = dynamicImport(expression);
-    const module = importedFileNode(relativePath, specifier);
-    const [target, status, reason] = module === null
-      ? [input.unknownTarget(), "unresolved", "tanstack_lazy_module_unresolved"] as const
-      : [module, "resolved", null] as const;
+    const specifiers = dynamicImports(expression);
+    const [targets, status, reason] = lazyModuleResolution(specifiers.map((specifier) => importedFileNode(relativePath, specifier)));
     addRelation(
       route.node,
-      [target],
+      targets,
       "loads",
-      specifier ?? "<dynamic-import>",
+      specifiers.filter(Boolean).join(" | ") || "<dynamic-import>",
       relativePath,
       spanFor(input.sources.get(relativePath)!, expression),
       condition("browser", { "tanstack.component": "lazy" }),
@@ -1090,6 +1095,7 @@ export function collectTanStackRouterSemanticDelta(
       "tanstack_lazy_module",
       status,
       reason,
+      status === "candidates" ? "finite-literal-module-set-v1" : null,
     );
   };
   for (const { routeName, relativePath, call } of lazyCalls) {
