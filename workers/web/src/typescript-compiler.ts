@@ -7,6 +7,9 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { API, type Diagnostic as CompilerDiagnostic } from "typescript/unstable/async";
 import {
+  isJSDocImportTag,
+  isStringLiteral,
+  ScriptKind,
   SyntaxKind,
   type ExportDeclaration,
   type ImportDeclaration,
@@ -142,6 +145,14 @@ export interface TypeOnlyDependencyRange {
   syntax: "declaration" | "import_type";
 }
 
+/** A type-only dependency that is written in a comment: `@import` in JSDoc, or `/// <reference path>`. */
+export interface CommentDependency {
+  startOffset: number;
+  endOffset: number;
+  specifier: string;
+  syntax: "jsdoc_import" | "reference_path";
+}
+
 /**
  * TypeScript codes that report a module or type-declaration file the isolated
  * program could not find. They are counted separately because a missing
@@ -158,6 +169,7 @@ export class TypeScriptProjectAnalysis extends Map<string, TypeScriptSyntaxDiagn
   readonly semanticSourceFiles = new Map<string, SourceFile>();
   readonly frameworkConfigSourceFiles = new Map<string, SourceFile>();
   readonly typeOnlyDependencyRanges = new Map<string, TypeOnlyDependencyRange[]>();
+  readonly commentDependencies = new Map<string, CommentDependency[]>();
   readonly importTypeModuleSpans = new Map<string, Array<{ startOffset: number; endOffset: number }>>();
   readonly moduleCallSpans = new Map<string, TypeScriptModuleCallValidationSpan[]>();
   readonly nonLiteralModuleSpans = new Map<string, TypeScriptNonLiteralModuleValidationSpan[]>();
@@ -487,8 +499,26 @@ function isEntirelyTypeOnlyExport(node: ExportDeclaration): boolean {
     && node.exportClause.elements.every((element) => element.isTypeOnly);
 }
 
-function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRange[] {
+function jsDocImportDependency(node: Node): CommentDependency[] {
+  if (!isJSDocImportTag(node) || !isStringLiteral(node.moduleSpecifier)) return [];
+  const { end, text } = node.moduleSpecifier;
+  return [{ startOffset: node.pos, endOffset: end, specifier: text, syntax: "jsdoc_import" }];
+}
+
+/** In TypeScript files the tag is only prose. A comment that declares a type can appear in the tree twice. */
+function effectiveJSDocImports({ scriptKind }: SourceFile, found: readonly CommentDependency[]): CommentDependency[] {
+  if (scriptKind !== ScriptKind.JS && scriptKind !== ScriptKind.JSX) return [];
+  return [...new Map(found.map((dependency) => [dependency.startOffset, dependency])).values()];
+}
+
+interface SyntaxTypeDependencies {
+  ranges: TypeOnlyDependencyRange[];
+  jsDocImports: CommentDependency[];
+}
+
+function collectTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies {
   const ranges: TypeOnlyDependencyRange[] = [];
+  const jsDocImports: CommentDependency[] = [];
   const visited = new WeakSet<object>();
   const add = (node: Node, syntax: TypeOnlyDependencyRange["syntax"]): void => {
     ranges.push({
@@ -500,6 +530,7 @@ function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRan
   const visit = (node: Node): void => {
     if (visited.has(node)) return;
     visited.add(node);
+    jsDocImports.push(...jsDocImportDependency(node));
     if (node.kind === SyntaxKind.ImportType) {
       add(node, "import_type");
     } else if (node.kind === SyntaxKind.ImportDeclaration && isEntirelyTypeOnlyImport(node as ImportDeclaration)) {
@@ -519,7 +550,22 @@ function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRan
     });
   };
   visit(sourceFile);
-  return deduplicateTypeOnlyRanges(ranges);
+  return { ranges: deduplicateTypeOnlyRanges(ranges), jsDocImports: effectiveJSDocImports(sourceFile, jsDocImports) };
+}
+
+/** A referenced path is relative to its file also when it does not start with a dot. */
+function referencedPathSpecifier(fileName: string): string {
+  const portable = fileName.replaceAll("\\", "/");
+  return /^[./]/u.test(portable) ? portable : `./${portable}`;
+}
+
+function referencedPathDependencies(sourceFile: SourceFile): CommentDependency[] {
+  return sourceFile.referencedFiles.filter(({ fileName }) => fileName !== "").map(({ pos, end, fileName }) => ({
+    startOffset: pos,
+    endOffset: end,
+    specifier: referencedPathSpecifier(fileName),
+    syntax: "reference_path",
+  }));
 }
 
 function compareTypeOnlyRanges(left: TypeOnlyDependencyRange, right: TypeOnlyDependencyRange): number {
@@ -962,11 +1008,15 @@ async function analyzeTypeScriptProjectInner(
           result.moduleCallSpans.set(relativePath, []);
           result.typeUseSpans.set(relativePath, []);
           result.callSpans.set(relativePath, []);
+          const commentDependencies = referencedPathDependencies(sourceFile);
+          result.commentDependencies.set(relativePath, commentDependencies);
           // The definition slice needs every inventory AST. Import-type ranges
           // remain an independent lexical refinement and can avoid traversing a
           // second time when the source has no possible import token.
           if ((sources.get(relativePath) ?? "").includes("import")) {
-            result.typeOnlyDependencyRanges.set(relativePath, typeOnlyDependencyRanges(sourceFile));
+            const { ranges, jsDocImports } = collectTypeDependencies(sourceFile);
+            result.typeOnlyDependencyRanges.set(relativePath, ranges);
+            commentDependencies.push(...jsDocImports);
           }
         }
       }

@@ -14,6 +14,7 @@ import {
   type RawDependency,
 } from "../src/imports";
 import { parseStaticJsonc } from "../src/static-jsonc";
+import { MAX_GLOB_MATCHES } from "../src/glob-imports";
 import { analyzeTypeScriptProject } from "../src/typescript-compiler";
 import { canonicalizeCondition, WEB_CONDITION } from "../src/types";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
@@ -879,6 +880,86 @@ test("absent or falsy exports disable semantic package self-name resolution", as
     );
     assert.ok(semantic.targets.every((target) => target.kind !== "file"), label);
     assert.ok(!semantic.targets.some((target) => target.kind === "workspace_package"), label);
+  }
+});
+
+test("the custom conditions of a tsconfig select the exports for types", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-custom-conditions-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
+    "tsconfig.base.json": JSON.stringify({ compilerOptions: { customConditions: ["@w/source"] } }),
+    "packages/lib/package.json": JSON.stringify({
+      name: "@w/lib",
+      version: "1.0.0",
+      exports: {
+        ".": { "@w/source": "./src/index.ts", types: "./dist/index.d.ts", default: "./dist/index.js" },
+        "./source-only": { "@w/source": "./src/index.ts" },
+        "./*": { "@w/source": "./src/*.ts", types: "./dist/*.d.ts" },
+        "./mode": { require: "./src/index.ts", types: "./dist/index.d.ts" },
+        "./missing": { "@w/source": "./src/missing.ts", default: "./dist/missing.js" },
+      },
+    }),
+    "packages/lib/src/index.ts": "export const v = 1;\n",
+  };
+  const configs = { inherits: { extends: "../../tsconfig.base.json" }, resets: { extends: "../../tsconfig.base.json", compilerOptions: { customConditions: [] } }, lacks: {}, partly: { files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }] }, mode: { compilerOptions: { customConditions: ["require"] } }, unread: { extends: ["../../tsconfig.base.json", "@company/tsconfig"] } };
+  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", files: ["main.ts"] });
+  for (const [name, config] of Object.entries(configs)) {
+    contents[`packages/${name}/package.json`] = JSON.stringify({ name, version: "1.0.0", dependencies: { "@w/lib": "workspace:*", published: "1.0.0" }, imports: { "#lib": { "@w/source": "@w/lib" }, "#published": { "@w/source": "./main.ts", default: "published" } } });
+    contents[`packages/${name}/tsconfig.json`] = JSON.stringify(config);
+    contents[`packages/${name}/main.ts`] = "export {};\n";
+  }
+  const write = async (relatives: string[]): Promise<void> => {
+    for (const relative of relatives) {
+      await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+      await writeFile(path.join(root, relative), contents[relative] ?? "export {};\n");
+    }
+  };
+  const load = async (relatives: string[]) => {
+    await write(relatives);
+    const files = relatives.map((relative) => path.join(root, relative));
+    const workspace = await discoverWorkspace(root, files);
+    const resolver = await ModuleResolver.create(workspace, files);
+    const main = (name: string): string => path.join(root, `packages/${name}/main.ts`);
+    const outcomeOf = async (name: string, specifier: string, useTypesCondition: boolean): Promise<string> => {
+      const owner = workspace.packages.find((record) => record.name === name)!;
+      const { status, precision, targets } = await resolver.resolve(rawDependency(specifier, { useTypesCondition }), main(name), owner);
+      const found = targets.map((target) => target.kind === "file" ? path.relative(root, target.absolutePath) : target.kind);
+      return [status, precision, ...found].join(" ");
+    };
+    const mappingFor = async (specifier: string, ...names: string[]): Promise<readonly string[] | undefined> => (
+      (await resolver.compilerConfigFor([], names.map((name) => ({ specifier, sourceFile: main(name) })))).paths[specifier]
+    );
+    return { outcomeOf, mappingFor };
+  };
+
+  const unbuilt = await load(Object.keys(contents));
+  const source = "packages/lib/src/index.ts";
+  assert.equal(await unbuilt.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
+  assert.equal(await unbuilt.outcomeOf("inherits", "#lib", true), `resolved exact ${source}`);
+  for (const name of ["resets", "lacks"]) assert.equal(await unbuilt.outcomeOf(name, "@w/lib", true), "unresolved heuristic", name);
+  for (const name of ["inherits", "lacks"]) {
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/source-only", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/missing", false), "unresolved heuristic", name);
+  }
+  assert.deepEqual(await unbuilt.mappingFor("@w/lib", "inherits"), [source]);
+  assert.equal(await unbuilt.mappingFor("@w/lib", "inherits", "lacks"), undefined, "one table cannot serve both");
+
+  const declaration = "packages/lib/dist/index.d.ts";
+  const built = await load([...Object.keys(contents), declaration, "packages/lib/dist/generated.d.ts", "packages/lib/dist/index.js"]);
+  assert.equal(await built.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
+  assert.equal(await built.outcomeOf("lacks", "@w/lib", true), `resolved exact ${declaration}`);
+  assert.deepEqual(await built.mappingFor("@w/lib", "inherits"), [source]);
+  for (const importers of [["lacks", "resets"], ["inherits", "lacks"]]) assert.deepEqual(await built.mappingFor("@w/lib", ...importers), [declaration]);
+  assert.deepEqual(await built.mappingFor("@w/lib/generated", "inherits"), ["packages/lib/dist/generated.d.ts"], "without a source, the next branch applies");
+  assert.equal(await built.outcomeOf("lacks", "@w/lib/mode", true), `resolved exact ${declaration}`);
+  assert.equal(await built.outcomeOf("mode", "@w/lib/mode", true), `resolved exact ${source}`);
+  for (const name of ["partly", "unread"]) {
+    assert.equal(await built.outcomeOf(name, "@w/lib", true), `candidates overapprox ${declaration} ${source}`, name);
+    assert.equal(await built.outcomeOf(name, "#lib", true), `candidates overapprox ${source}`, name);
+    assert.deepEqual(await built.mappingFor("@w/lib", name), [declaration], name);
+    assert.equal(await built.outcomeOf(name, "#published", true), `candidates overapprox external_package packages/${name}/main.ts`, name);
   }
 });
 
@@ -1774,6 +1855,27 @@ const computed = import(name, { with: { type: "json" } });
   assert.equal(result.parseErrors.length, 0);
 });
 
+test("JavaScript files are read with the JSX lexical rules", () => {
+  const jsx = 'import { c } from "./c.js";\nexport const App = () => <p>Don\'t {c} it`s</p>; export const later = () => import("./d.js");\n';
+  const read = (file: string, source: string) => {
+    const { dependencies, parseErrors } = extractDependencies(`/repo/${file}`, file, source);
+    return { specifiers: dependencies.map((dependency) => dependency.specifier), errors: parseErrors.map((error) => error.message) };
+  };
+  for (const file of ["App.js", "App.mjs", "App.cjs", "App.jsx", "App.JS"]) {
+    assert.deepEqual(read(file, jsx), { specifiers: ["./c.js", "./d.js"], errors: [] }, file);
+    assert.ok(extractPotentialTypeScriptModuleSpecifiers(`/repo/${file}`, jsx).includes("./d.js"), file);
+  }
+  // `.ts` has no JSX: there `<T>value` is a type assertion.
+  assert.deepEqual(read("assertion.ts", 'const value = <T>"it`s"; import("./d.js"); "</T>";\n').specifiers, ["./d.js"]);
+
+  // A comparison is not an element, even when text later looks like its closing tag.
+  for (const comparison of ["a <n", "a[0] <n", "f() <n", "0 <n", "10n <n", "'a' <n", "`a` <n", "i++ <n", "i-- <n", "null <n", "/a/ <n"]) {
+    const source = `const smaller = ${comparison} && 2 >1; const text = "it's </n>"; import("./d.js");\n`;
+    assert.deepEqual(read("compare.js", source), { specifiers: ["./d.js"], errors: [] }, comparison);
+  }
+  assert.deepEqual(read("statement.js", 'import "./c.js"\n<p>it\'s</p>; import("./d.js")\n'), { specifiers: ["./c.js", "./d.js"], errors: [] });
+});
+
 test("import.meta expressions are not dependency declarations", async () => {
   const source = `
 const metadata = (import.meta, { from: "ghost" });
@@ -1783,6 +1885,34 @@ const resolved = import.meta.resolve("also-not-a-static-import");
   assert.deepEqual(analysis.get("meta.ts"), []);
   const result = extractDependencies("/repo/meta.ts", "meta.ts", source, analysis.typeOnlyDependencyRanges.get("meta.ts"));
   assert.deepEqual(result.dependencies, []);
+  assert.deepEqual(result.parseErrors, []);
+});
+
+test("import.defer and import.source load a module like import()", () => {
+  const source = `
+const deferred = () => import.defer("./deferred");
+const source = () => import.source("./module.wasm", { with: {} });
+const computed = () => import.defer(name);
+const missing = () => import . defer();
+import.defer("./before-block")
+{ const block = 1; }
+const member = loader.import.defer("./member")
+const required = require("./required")
+const meta = import.meta("./meta");
+import defer * as namespace from "./static";
+`;
+  const result = extractDependencies("/repo/phases.ts", "phases.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, edgeKind, specifier, literal, evidence }) => (
+    { kind, edgeKind, specifier, literal, start: evidence.start_column, end: evidence.end_column }
+  )), [
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./deferred", literal: true, start: 24, end: 50 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./module.wasm", literal: true, start: 22, end: 66 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "name", literal: false, start: 24, end: 42 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "", literal: false, start: 23, end: 39 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./before-block", literal: true, start: 1, end: 31 },
+    { kind: "require", edgeKind: "imports", specifier: "./required", literal: true, start: 18, end: 39 },
+    { kind: "import", edgeKind: "imports", specifier: "./static", literal: true, start: 1, end: 44 },
+  ]);
   assert.deepEqual(result.parseErrors, []);
 });
 
@@ -1864,6 +1994,192 @@ function returnedFromJsDoc() {}
     { kind: "type_import", edgeKind: "imports", specifier: "./jsdoc-return", typeOnly: true },
   ]);
   assert.equal(jsResult.parseErrors.length, 0);
+});
+
+test("comments that name a file are type-only imports", async () => {
+  const sources = new Map([
+    ["src/main.ts", `/// <reference path="./globals.d.ts" />
+/// <reference path='sub\\sibling.d.ts' />
+/// <reference types="node" />
+/// <reference lib="dom" />
+export const value = 1;
+/// <reference path="./late.d.ts" />
+`],
+    ["src/tag.js", `/** @import { T } from "./a.js" */
+/** @type {T} */ export const value = 1;
+/**
+ * @import D, * as N from './b.js'
+ * @import {
+ *   U
+ * } from "./c.js"
+ * Prose such as import { X } from "./prose.js" is no tag.
+ */
+export const other = import("./runtime.js");
+/** @import E from "./end.js" */
+`],
+    ["src/typedef.js", `/**
+ * @import { T } from "./a.js"
+ * @typedef {T} Alias
+ */
+`],
+    ["src/prose.ts", `/** @import { T } from "./a.js" */
+export const value = 1;
+`],
+  ]);
+  const analysis = await analyzeTypeScriptProject(sources);
+  const extracted = [...sources].map(([file, source]) => {
+    const { dependencies, parseErrors } = extractDependencies(
+      `/repo/${file}`, file, source, analysis.typeOnlyDependencyRanges.get(file), undefined, analysis.commentDependencies.get(file),
+    );
+    assert.deepEqual(parseErrors, []);
+    return dependencies.map(({ kind, edgeKind, specifier, typeOnly, evidence }) => (
+      `${evidence.start_line}:${evidence.start_column}-${evidence.end_line}:${evidence.end_column} ${kind} ${edgeKind} ${specifier} ${typeOnly}`
+    ));
+  });
+  assert.deepEqual(extracted, [
+    [
+      "1:22-1:36 type_import imports ./globals.d.ts true",
+      "2:22-2:38 type_import imports ./sub/sibling.d.ts true",
+    ],
+    [
+      "1:5-1:32 type_import imports ./a.js true",
+      "4:4-4:35 type_import imports ./b.js true",
+      "5:4-7:19 type_import imports ./c.js true",
+      "10:22-10:44 dynamic_import lazy_imports ./runtime.js false",
+      "11:5-11:30 type_import imports ./end.js true",
+    ],
+    ["2:4-2:31 type_import imports ./a.js true"],
+    [],
+  ]);
+});
+
+test("import.meta.glob reads the literal patterns and whether they are eager", () => {
+  const globOf = (call: string): string => {
+    const { dependencies, parseErrors } = extractDependencies("/repo/main.ts", "main.ts", `export const pages = ${call};`);
+    assert.deepEqual(parseErrors, []);
+    assert.equal(dependencies.length, 1, call);
+    const { kind, edgeKind, literal, globPatterns } = dependencies[0]!;
+    assert.equal(literal, false);
+    return `${kind} ${edgeKind} ${globPatterns?.join(" ") ?? "computed"}`;
+  };
+  assert.equal(globOf('import.meta.glob("./a/*.ts")'), "dynamic_import lazy_imports ./a/*.ts");
+  assert.equal(globOf("import.meta.glob(`./a/*.ts`,)"), "dynamic_import lazy_imports ./a/*.ts");
+  assert.equal(globOf('import.meta.glob<{ load: (<T>(value: T) => () => Set<Set<T>>) }>(["./a/*.ts", "!./a/b.ts",], { eager: true })'), "import imports ./a/*.ts !./a/b.ts");
+  assert.equal(globOf('import.meta.glob("./a/*.md", { eager: false, query: "?raw" })'), "dynamic_import lazy_imports ./a/*.md");
+  for (const call of [
+    "import.meta.glob()",
+    "import.meta.glob([])",
+    "import.meta.glob(pattern)",
+    "import.meta.glob(`./${name}/*.ts`)",
+    'import.meta.glob("./a" + "/*.ts")',
+    'import.meta.glob(["./a/*.ts", pattern])',
+    'import.meta.glob("./*.ts", options)',
+    'import.meta.glob("./*.ts", { ...options })',
+    'import.meta.glob("./*.ts", { base: "./a" })',
+    'import.meta.glob("./*.ts", { exhaustive: true })',
+    'import.meta.glob("./*.ts", { caseSensitive: false })',
+    'import.meta.glob("./*.ts", { ["base"]: "./a" })',
+    'import.meta.glob("./*.ts", { eager })',
+  ]) assert.equal(globOf(call), "dynamic_import lazy_imports computed", call);
+  assert.equal(globOf('import.meta.glob("./*.ts", { import: "base", query: { eager: true } })'), "dynamic_import lazy_imports ./*.ts");
+  assert.equal(globOf('import.meta.glob("./*.ts", { import: "eager", "eager": true })'), "import imports ./*.ts");
+  assert.equal(globOf('import.meta.glob<<T>() => T>("./*.ts")'), "dynamic_import lazy_imports ./*.ts");
+  const typed = extractDependencies("/repo/main.ts", "main.ts", 'import.meta.glob<typeof import("./types")>("./a/*.ts", { import: "default" }); import("./next");');
+  assert.deepEqual(typed.dependencies.map(({ specifier, globPatterns }) => globPatterns?.join() ?? specifier), ["./a/*.ts", "./types", "./next"]);
+  const other = extractDependencies("/repo/main.ts", "main.ts", "import.meta.glob; import.meta.globs('./*.ts'); vite.import.meta.glob('./*.ts');");
+  assert.deepEqual(other.dependencies, []);
+});
+
+test("import.meta.glob makes a site for each matching file", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-glob-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const main = "app/src/[id]/main.ts";
+  const relatives = [
+    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts", "app/src/x,y.ts", "app/src/@core/ui/Page.ts", "app/.config/pages/a.ts", "app/.config/pages/a.test.ts",
+    "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "app/src/docs/LICENSE", "src/pages/outside.ts",
+    "shared/one.ts", "shared/one.test.ts",
+  ];
+  const files = relatives.map((relative) => path.join(root, relative));
+  await Promise.all(files.map(async (file) => {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, file.endsWith("package.json") ? `{"name":"${path.basename(path.dirname(file)).toLowerCase()}"}` : "");
+  }));
+  const workspace = await discoverWorkspace(root, files);
+  const owner = workspace.packages.find(({ relativePath }) => relativePath === "app")!;
+  const resolver = await ModuleResolver.create(workspace, files);
+  const sitesOf = async (...patterns: string[]): Promise<string[]> => {
+    const sites = await resolver.resolveSites({ ...rawDependency("", { kind: "dynamic_import" }), literal: false, globPatterns: patterns }, path.join(root, main), owner);
+    return sites.map(({ dependency, resolution }) => {
+      const target = resolution.targets[0];
+      if (target?.kind !== "file") return `${resolution.status} ${resolution.reason}`;
+      assert.equal(path.resolve(root, path.dirname(main), dependency.specifier), target.absolutePath);
+      return `${resolution.status} ${dependency.specifier}`;
+    });
+  };
+  assert.deepEqual(await sitesOf("./*.ts"), ["resolved ./a.ts"]);
+  assert.deepEqual(await sitesOf("./**/*.ts"), ["resolved ./a.ts", "resolved ./deep/b.ts"]);
+  assert.deepEqual(await sitesOf("../pages/*.{ts,md}", "!../pages/two.ts"), ["resolved ../pages/one.ts", "resolved ../pages/post.md"]);
+  assert.deepEqual(await sitesOf("/src/pages/*.ts", "!**/one.ts"), ["resolved ../pages/two.ts"]);
+  assert.deepEqual(await sitesOf("/src//docs/../pages/two.ts"), ["resolved ../pages/two.ts"]);
+  assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
+  assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
+  assert.deepEqual(await sitesOf("../\\[id\\]/*.ts"), ["resolved ./a.ts"]);
+  for (const pattern of ["../[id]/*.ts", "../[!a]*/*.ts", "./*.(ts|js)", "./{1..99999}.ts", "./{deep,../pages}/*.ts", `./${"{a,b,c}".repeat(6)}.ts`, "../\\!a/*.ts"]) {
+    assert.deepEqual(await sitesOf(pattern), ["unresolved glob_pattern_unsupported"], pattern);
+  }
+  assert.deepEqual(await sitesOf("../../../shared/*.ts", "!**/*.test.ts"), ["resolved ../../../shared/one.ts"]);
+  assert.deepEqual(await sitesOf("/shared/one.ts"), [], "a glob from the root of the package does not reach the repository root");
+  assert.deepEqual(await sitesOf("../../.config/pages/*.ts", "!**/*.test.ts"), ["resolved ../../.config/pages/a.ts"]);
+  assert.deepEqual(await sitesOf("../*.ts", "!../x,y.ts"), []);
+  assert.deepEqual(await sitesOf("../@core/ui/*.ts", "!**/ui/**"), ["resolved ../@core/ui/Page.ts"]);
+  assert.deepEqual(await sitesOf("../@core/ui/?age.ts", "../@core/ui/*page.ts"), ["resolved ../@core/ui/Page.ts"]);
+  assert.deepEqual(await sitesOf(`${"../".repeat(30)}outside/*.ts`, "./*.ts"), ["resolved ./a.ts"]);
+  for (const exclusion of ["!./deep", "!./deep/", "!**/deep"]) {
+    assert.deepEqual(await sitesOf("./**/*.ts", exclusion), ["resolved ./a.ts"], exclusion);
+  }
+  assert.deepEqual(await sitesOf("./deep/**/*.ts", "!./*"), ["resolved ./deep/b.ts"], "Vite starts inside the excluded directory");
+  assert.deepEqual(await sitesOf("!./a.ts"), []);
+  assert.deepEqual(await sitesOf("./missing/*.ts"), []);
+  assert.deepEqual(await sitesOf("./*.ts", "@/pages/*.ts"), ["unresolved glob_alias_unsupported"]);
+});
+
+test("import.meta.glob with too many matches stays one unresolved site", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-glob-limit-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const manifest = path.join(root, "package.json");
+  await writeFile(manifest, '{"name":"demo"}');
+  const pages = Array.from({ length: MAX_GLOB_MATCHES + 1 }, (_, index) => path.join(root, "pages", `${index}.ts`));
+  const workspace = await discoverWorkspace(root, [manifest]);
+  const sitesWith = async (files: string[]) => {
+    const resolver = await ModuleResolver.create(workspace, [manifest, ...files]);
+    const dependency = { ...rawDependency("", { kind: "dynamic_import" }), literal: false, globPatterns: ["./pages/*.ts"] };
+    return await resolver.resolveSites(dependency, path.join(root, "main.ts"), workspace.packages[0]!);
+  };
+  assert.equal((await sitesWith(pages.slice(1))).length, MAX_GLOB_MATCHES);
+  assert.deepEqual((await sitesWith(pages)).map(({ resolution }) => resolution.reason), ["glob_match_limit_exceeded"]);
+});
+
+test("a referenced path names one file, without the lookup of a module", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-reference-path-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "main.ts", "legacy.js", "legacy.d.ts", "script.js", "only.ts", "globals.d.ts", "types/index.d.ts"]
+    .map((relative) => path.join(root, relative));
+  await mkdir(path.join(root, "types"));
+  await Promise.all(files.map((file, index) => writeFile(file, index === 0 ? '{"name":"demo"}' : "export {};\n")));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const targetOf = async (specifier: string): Promise<string> => {
+    const dependency: RawDependency = { ...rawDependency(specifier, { kind: "type_import", typeOnly: true }), isFilePath: true };
+    const { targets, reason } = await resolver.resolve(dependency, files[1]!, workspace.packages[0]!);
+    const target = targets[0];
+    return target?.kind === "file" ? path.relative(root, target.absolutePath) : String(reason);
+  };
+  assert.equal(await targetOf("./legacy.js"), "legacy.js");
+  assert.equal(await targetOf("./globals"), "globals.d.ts");
+  assert.equal(await targetOf("./legacy"), "legacy.d.ts");
+  assert.equal(await targetOf("./script"), "script.js");
+  assert.equal(await targetOf("./only.js"), "relative_target_not_found");
+  assert.equal(await targetOf("./types"), "relative_target_not_found");
 });
 
 test("const assertions are not parser diagnostics or named type dependencies", async () => {

@@ -5,7 +5,7 @@ import {
   type SyntaxKind as SyntaxKindValue,
 } from "typescript/unstable/ast";
 import { contentHash } from "./ids";
-import { scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
+import { canContainJsx, scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
 import { sourceLineStarts } from "./source-positions";
 
 const SIGNIFICANT_COMMENT = /(?:^\/\/\/|@[a-z][\w-]*|["'])/iu;
@@ -58,13 +58,9 @@ export function analysisContentHash(
   filePath: string,
   preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
 ): string {
-  const extension = path.extname(filePath).toLowerCase();
   // Text in Astro markup can look like a comment, such as a URL, and hide code.
-  if (extension === ".astro") return contentHash(source);
-  const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(
-    source,
-    extension === ".tsx" || extension === ".jsx",
-  );
+  if (path.extname(filePath).toLowerCase() === ".astro") return contentHash(source);
+  const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(source, canContainJsx(filePath));
   const hash = createHash("sha256");
   const lineStarts = sourceLineStarts(source);
   let lineIndex = 0;

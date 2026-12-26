@@ -5,6 +5,8 @@ import ts from "typescript";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
+  BASE_URL_REASON,
+  canContainJsx,
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
@@ -1500,10 +1502,15 @@ function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
   return target.kind === "external" && canonicalExternalLocator(target.locator);
 }
 
-/** Whether the call has an external target only because of an import whose specifier can name no package. */
-function isCallToImpossiblePackage({ status, moduleSpecifier, targets }: TypeScriptRawCallSite): boolean {
-  if (status !== "external" || targets.some(isProvenExternal)) return false;
-  return moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
+/** Whether the call has an external target only because of the specifier of an import. */
+function isCallToAssumedPackage({ status, targets }: TypeScriptRawCallSite): boolean {
+  return status === "external" && !targets.some(isProvenExternal);
+}
+
+/** Whether an import that is not certain is known to lead to no package. */
+function namesNoPackage({ moduleSpecifier, reason }: TypeScriptRawDependencySite): boolean {
+  if (moduleSpecifier === null) return false;
+  return !canNamePackage(packageNameOf(moduleSpecifier)) || (reason ?? "").split(",").includes(BASE_URL_REASON);
 }
 
 /** Whether the import leads to no target that is certain, and to no package. */
@@ -1511,7 +1518,7 @@ function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencyS
   return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
 }
 
-/** When no import of such a specifier is certain, a call through its binding leads to no package either. */
+/** When no import of a specifier is certain and none can lead to a package, a call through its binding leads to no package either. */
 function withoutCallsToImpossiblePackages(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
@@ -1520,10 +1527,10 @@ function withoutCallsToImpossiblePackages(
   const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
   // Only the modules that no import settles, with the reason of the first one.
   const uncertain = new Map([...imports]
-    .filter(([, ofModule]) => ofModule.every(isUncertainWithoutPackage))
+    .filter(([, ofModule]) => ofModule.every((site) => isUncertainWithoutPackage(site) && namesNoPackage(site)))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const reason = isCallToImpossiblePackage(call) ? uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
+    const reason = isCallToAssumedPackage(call) ? uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
     if (reason === undefined) return call;
     return {
       ...call,
@@ -2840,11 +2847,11 @@ async function enqueueTypeScriptAstDependencies(
   const owner = owningPackage(workspace, absolutePath);
   const extraction = typeScriptAstExtraction(root, relativePath, compilerSources, extractionCache);
   const resolutions = await Promise.all(extraction.dependencies.map(async (dependency) => ({
-    resolution: await resolver.resolve(dependency, absolutePath, owner),
+    targets: await resolver.compilerTargetsOf(dependency, absolutePath, owner),
     expandDependencies: dependency.kind !== "side_effect_import",
   })));
-  for (const { resolution, expandDependencies } of resolutions) {
-    for (const target of resolution.targets) {
+  for (const { targets, expandDependencies } of resolutions) {
+    for (const target of targets) {
       enqueueTypeScriptResolutionTarget(root, pathsByPackage, compilerSources, target, state, expandDependencies);
     }
   }
@@ -3175,8 +3182,7 @@ export async function scan(
   const scannedCodeTokensByPath = new Map<string, readonly TypeScriptSyntaxToken[]>();
   const typeScriptPathRequests: TypeScriptPathRequest[] = [];
   const preextractCompilerSource = (absolute: string, relative: string, source: string): ReturnType<typeof extractDependencies> => {
-    const ext = path.extname(relative).toLowerCase();
-    const scanned = scanTypeScriptFileOnce(source, ext === ".tsx" || ext === ".jsx");
+    const scanned = scanTypeScriptFileOnce(source, canContainJsx(relative));
     const extraction = extractDependencies(absolute, relative, source, [], scanned.codeTokens);
     precompilerExtractions.set(relative, extraction);
     scannedCodeTokensByPath.set(relative, scanned.codeTokens);
@@ -3230,8 +3236,7 @@ export async function scan(
         extractedFiles += 1;
         if (analysisUnit.stage === "syntax") continue;
         for (const dependency of extraction.dependencies) {
-          const resolution = await resolver.resolve(dependency, absolute, owningPackage(workspace, file));
-          for (const target of resolution.targets) {
+          for (const target of await resolver.compilerTargetsOf(dependency, absolute, owningPackage(workspace, file))) {
             if (target.kind !== "file") continue;
             const targetRelative = normalizeRelative(path.relative(root, target.absolutePath));
             if (!availableCompilerPaths.has(targetRelative) || admitted.has(targetRelative)) continue;
@@ -3304,9 +3309,10 @@ export async function scan(
       analysis_stage: analysisUnit.stage,
     });
   }
+  const moduleRequests = analysisUnit?.stage === "syntax" ? [] : externalDeclarationRequests(root, compilerSources, precompilerExtractions);
   const externalDeclarations = analysisUnit?.stage === "syntax"
     ? { files: new Map(), paths: {}, issues: [], bytes: 0 }
-    : await loadExternalDeclarations(root, resolver, externalDeclarationRequests(root, compilerSources, precompilerExtractions));
+    : await loadExternalDeclarations(root, resolver, moduleRequests);
   for (const issue of externalDeclarations.issues) {
     graph.addDiagnostic({
       severity: "info", code: "web.external_declaration_incomplete",
@@ -3321,7 +3327,7 @@ export async function scan(
       },
     });
   }
-  const staticCompilerConfig = resolver.typeScriptStaticConfig(typeScriptPathRequests);
+  const staticCompilerConfig = await resolver.compilerConfigFor(typeScriptPathRequests, moduleRequests);
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
     { ...staticCompilerConfig, paths: { ...externalDeclarations.paths, ...staticCompilerConfig.paths } },
@@ -3378,6 +3384,15 @@ export async function scan(
     graph.addDiagnostic({
       severity: "warning",
       code: "web.static_config_unresolved",
+      message: issue.reason,
+      path: issue.path,
+      profile_id: PROFILE_ID,
+    });
+  }
+  for (const issue of resolver.baseUrlIssues()) {
+    graph.addDiagnostic({
+      severity: "info",
+      code: "web.static_config_runtime_ignored",
       message: issue.reason,
       path: issue.path,
       profile_id: PROFILE_ID,
@@ -3446,9 +3461,10 @@ export async function scan(
     node.properties.analysis_hash = analysisHashByPath.get(relative) ?? analysisContentHash(source, relative);
     if (extension === ".astro") astroSources.set(relative, source);
     const typeOnlyRanges = nativeTypeScript.typeOnlyDependencyRanges.get(relative) ?? [];
-    const extraction = typeOnlyRanges.length === 0
-      ? precompilerExtractions.get(relative) ?? extractDependencies(file, relative, source, [], scannedCodeTokensByPath.get(relative))
-      : extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative));
+    const commentDependencies = nativeTypeScript.commentDependencies.get(relative) ?? [];
+    const cachedExtraction = typeOnlyRanges.length + commentDependencies.length === 0 ? precompilerExtractions.get(relative) : undefined;
+    const extraction = cachedExtraction
+      ?? extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative), commentDependencies);
     if (extraction.fallbackReason) {
       graph.addDiagnostic({
         severity: "warning",
@@ -3481,12 +3497,15 @@ export async function scan(
         evidence: [syntaxEvidence(source, relative, diagnostic.startOffset, diagnostic.endOffset)],
       });
     }
-    const references = new Set(extractModuleReferences(file, relative, source, scannedCodeTokensByPath.get(relative)));
-    for (const dependency of [...extraction.dependencies, ...references]) {
-      const resolved = references.has(dependency)
-        ? await resolveReference(dependency, file, (specifier) => resolver.resolve({ ...dependency, specifier }, file, owner))
-        : await resolver.resolve(dependency, file, owner);
-      if (resolved === null) continue;
+    const references = extractModuleReferences(file, relative, source, scannedCodeTokensByPath.get(relative));
+    const sites = await Promise.all([
+      ...extraction.dependencies.map((dependency) => resolver.resolveSites(dependency, file, owner)),
+      ...references.map(async (dependency) => {
+        const resolution = await resolveReference(dependency, file, (specifier) => resolver.resolve({ ...dependency, specifier }, file, owner));
+        return resolution === null ? [] : [{ dependency, resolution }];
+      }),
+    ]);
+    for (const { dependency, resolution: resolved } of sites.flat()) {
       const resolution = dependency.precisionHint && resolved.precision === "exact"
         ? { ...resolved, precision: "heuristic" as const, reason: resolved.reason ?? "astro_compiler_tokenizer_fallback" }
         : resolved;

@@ -42,6 +42,48 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - frontmatter の前に全角文字を含むコメントがあるファイルも、frontmatter とテンプレートの両方を Astro のコンパイラの結果から読みます。
 - `<script>` の本文の構文に誤りがあるときは、`web.unsupported_syntax` の診断を出します。
 
+## `import.defer()` と `import.source()` をモジュールの読み込みとして扱う
+
+- `import.defer("./x")` と `import.source("./x")` を、`import("./x")` と同じ `lazy_imports` の辺にします（#739）。リテラルでない引数は、`import()` と同じく未解決として残します。
+- これまでは `import.defer()` が 1 か所あるだけで、同梱の TypeScript が異常終了し、すべてのファイルの意味解析の辺を失っていました。今後は残ります。
+
+## `.js` に書いた JSX を JSX として読む
+
+- `.js`、`.mjs`、`.cjs` も、TypeScript と同じく JSX を含みうるファイルとして読みます（#746）。これまでは JSX の文中の `'` や `` ` `` を文字列の始まりとみなし、`Unterminated StringLiteral` と診断したり、後ろの `import()` を落としたりしていました。
+
+## コメントに書いた型の依存 (#753)
+
+- JavaScript のファイルの JSDoc に書いた `@import` (`/** @import { T } from "./a.js" */`) と、ファイルの先頭の `/// <reference path="./globals.d.ts" />` を、型だけの依存 (`type_only`) としてファイル間の辺に出します。これまではどちらの辺も出ず、参照先が `dependents` に出ませんでした。
+- 参照先が見つからない `/// <reference path>` は、未解決 (`relative_target_not_found`) に数えます。`./` で始まらない path も、書いたファイルからの相対で探し、指定子には `./` を付けて記録します。path は1つのファイルの名前なので、import のように `.js` を `.ts` へ読み替えたり、フォルダーの `index` を探したりしません。
+- `/// <reference types>` と `/// <reference lib>` は、これまでどおり依存に出しません。
+
+## `import.meta.glob()` で読み込むファイルを使用中と数える
+
+- Vite の `import.meta.glob("./pages/*.ts")` に一致するリポジトリのファイルへ、それぞれ辺を出します（#749）。既定は `import()` と同じ `lazy_imports`、`{ eager: true }` のときは `imports` です。これまでは辺がなく、対象のファイルを `unused-file` に数えていました。
+- 読むのは、文字列か文字列の配列で書いた、`./`、`../`、`/`、`**` で始まるパターンです。先頭の `!` は除外です。`/` と `**` は、元のファイルに近いほうの Astro の設定かパッケージのディレクトリからの指定として扱い、`!**` はどのディレクトリのファイルも除きます。ディレクトリを除くと、その中のファイルもすべて除きます。`.` で始まる名前のファイルは、`*` には一致しません。
+- 引数がリテラルでないとき、`base`、`exhaustive`、`caseSensitive`、スプレッドがあるとき、`@/` のような alias で始まるパターンか、`\[id\]` のようにエスケープしていない `[` や `(`、波かっこの中の `..`、32 通りを超える波かっこを含むパターンがあるとき、5,000 件を超えて一致するときは、辺を出さずに 1 件の未解決として残します。一致するファイルがないときは、Vite と同じくエラーにせず、何も出しません。
+- 未解決が増えるので、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。
+
+## tsconfig の `customConditions` で `exports` を読む
+
+- 型の解決と意味解析で、ファイルに適用する設定（`extends` を含む）の `customConditions` にある条件を、`exports` と `imports` の中で成り立つものとして扱います（#743）。`{"@w/source": "./src/index.ts", "types": "./dist/index.d.ts"}` のような workspace のパッケージが、ビルドの前でも後でもソースにつながります。1 つのファイルに適用する設定どうしで条件が違うときや、読んでいない設定が、読めた条件を置き換える可能性があるときは、それぞれの行き先を候補に残し、理由に `custom_conditions_uncertain` を記録します。`node_modules` の公開パッケージの `exports` には、これまでどおり使いません。
+- 実行時の import では、`@w/source` のような条件が成り立つかどうかは `--conditions` 次第なので、これまでどおり両方の行き先を候補にします。片方のファイルがないときは、サイト全体を未解決にせず、見つかったファイルを候補（`heuristic`）に残し、理由に `package_export_target_partially_unavailable` を記録します。`package.json` の `imports`（`#lib` など）が同じ形で分かれるときは、これまでどおり未解決です。
+- `browser` や `node` のような条件だけで分かれる `exports` で行き先が欠けているときは、これまでどおり未解決です。
+- 条件の違うファイルが同じパッケージを import するときや、`import` と `require` で行き先が違うときの呼び出しの型は、`customConditions` を使わない行き先（`dist/index.d.ts` など）から読みます。import の行き先は、ファイルごとの条件で決まります。
+
+## tsconfig の `extends` で、workspace のパッケージと `${configDir}` を読む
+
+- `"extends": "@repo/tsconfig/app.json"` のように、同じ workspace のパッケージにある設定を読みます（#741）。サブパスを省いたときは、パッケージの `package.json` の `tsconfig`、なければ `tsconfig.json` を読みます。`exports` があるときは、文字列で書いた行き先だけを読みます。条件やパターンで書いたものは読まず、`web.static_config_unresolved` を出します。
+- `paths` の値の先頭にある `${configDir}` を、継承した側の設定のディレクトリに置き換えます。これまでは文字どおりのディレクトリ名として扱い、共有の設定に置いた alias の import が外部パッケージになっていました。
+- `node_modules` にだけある設定のパッケージは、これまでどおり読まず、`web.static_config_unresolved` を出します。
+
+## `baseUrl` がないと届かない import を、npm のパッケージとして数えない
+
+- `baseUrl: "./src"` のプロジェクトで `import "lib/x"` が `src/lib/x.ts` を指すとき、理由 `tsconfig_base_url_not_applied` を付けて未解決にします（#744）。これまでは `npm:lib@unknown` という実在しないパッケージへの辺でした。`baseUrl` を起点に書いた `paths` でファイルに届く import も同じです。
+- 対象は、`baseUrl` を適用すればファイルに届き、`package.json` の依存にも lockfile にも `node_modules` にも workspace にもない名前だけです。同じ名前のパッケージが workspace にあるときは、これまでどおりそのパッケージを候補にします。
+- `baseUrl` は TypeScript 7 で廃止されたので、これまでどおり適用しません。適用しなかったことを、設定ファイルごとに info の診断 `web.static_config_runtime_ignored` で知らせます。`paths` を設定ファイルからの相対で書くと、import がファイルにつながります。
+- 未解決が増えるので、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。
+
 ## `new URL(…, import.meta.url)`、`import.meta.resolve`、`require.resolve` の参照先を使用中と数える
 
 - `new Worker(new URL("./worker.ts", import.meta.url))` のように、読み込まずにファイルを指す式から、参照先のファイルやパッケージへ `lazy_imports` の辺を出します（#748）。これまでは辺がなく、Worker のファイルなどを `unused-file` と報告していました。影響分析でも、参照先の変更が参照元に届くようになります。

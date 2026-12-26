@@ -94,6 +94,144 @@ test("a config below the package root applies to the files around it", async (co
   assert.deepEqual(await resolve("tools/main.ts", "@/x"), ["resolved", "shared/x.ts"]);
 });
 
+test("a parent in a workspace package sets the aliases of the config that inherits it", async (context) => {
+  const cases: Array<[Record<string, unknown>, string, string]> = [
+    [{}, "app.json", "@repo/config/app.json"],
+    [{}, "tsconfig.app.json", "@repo/config/tsconfig.app"],
+    [{}, "tsconfig.json", "@repo/config"],
+    [{ tsconfig: "./app.json" }, "app.json", "@repo/config"],
+    [{ exports: { "./app": "./configs/app.json" } }, "configs/app.json", "@repo/config/app"],
+    [{ exports: { "./decoy.json": "./configs/app.json" } }, "configs/app.json", "@repo/config/decoy.json"],
+    [{ exports: "./app.json" }, "app.json", "@repo/config"],
+    [{}, "app.json", "@repo\\config\\app.json"],
+  ];
+  for (const [manifest, file, parent] of cases) {
+    const { resolver, resolve } = await resolverFor(context, {
+      "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+      "packages/config/package.json": { name: "@repo/config", version: "1.0.0", ...manifest },
+      "packages/config/decoy.json": {},
+      [`packages/config/${file}`]: { compilerOptions: aliasTo("${configDir}/src") },
+      ...Object.fromEntries(["one", "two"].flatMap((app) => [
+        [`apps/${app}/package.json`, { name: app, version: "1.0.0" }],
+        [`apps/${app}/tsconfig.json`, { extends: parent }],
+        [`apps/${app}/src/x.ts`, "export {};"],
+        [`apps/${app}/main.ts`, "export {};"],
+      ])),
+    });
+    for (const app of ["one", "two"]) assert.deepEqual(await resolve(`apps/${app}/main.ts`, "@/x"), ["resolved", `apps/${app}/src/x.ts`], parent);
+    assert.deepEqual([...resolver.configIssues()], [], parent);
+  }
+});
+
+test("an alias target is normalized after the star is replaced", async (context) => {
+  const { resolve } = await resolverFor(context, {
+    "package.json": PACKAGE,
+    "tsconfig.json": { compilerOptions: { paths: { "~*": ["./*"], "up/*": ["./*/../x"] } } },
+    "x.ts": "export {};",
+    "a/x.ts": "export {};",
+    "src/main.ts": "export {};",
+  });
+  assert.deepEqual(await resolve("src/main.ts", "~/x"), ["resolved", "x.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "up/a/b"), ["resolved", "a/x.ts"]);
+});
+
+test("an import that needs baseUrl is unresolved, not a published package", async (context) => {
+  const { resolver, workspace, resolve, root } = await resolverFor(context, {
+    "package.json": { ...PACKAGE, dependencies: { listed: "1.0.0" } },
+    "tsconfig.base.json": { compilerOptions: { baseUrl: "./src" } },
+    "tsconfig.json": { extends: "./tsconfig.base.json", compilerOptions: { paths: { "app/*": ["*"], "near/*": ["./src/lib/*"], "listed/*": ["none/*"], "taken/*": ["none/*"] } } },
+    "plain/tsconfig.json": {},
+    "src/lib/x.ts": "export {};",
+    "src/listed/x.ts": "export {};",
+    "src/data/x.json": "{}",
+    "src/taken/x.ts": "export {};",
+    "partial/tsconfig.json": { extends: ["../tsconfig.base.json", "./missing.json"] },
+    "partial/main.ts": "export {};",
+    "named/tsconfig.json": { extends: "./shared.json" },
+    "named/shared.json": { compilerOptions: { baseUrl: "." } },
+    "named/main.ts": "export {};",
+    "src/main.ts": "export {};",
+    "plain/main.ts": "export {};",
+  });
+  const outcomeOf = async (source: string, specifier: string) => {
+    const file = path.join(root, source);
+    const { status, reason, unlocated } = await resolver.resolve(importOf(specifier), file, owningPackage(workspace, file));
+    return { status, reason, files: unlocated?.files, complete: unlocated?.complete };
+  };
+  assert.deepEqual(await outcomeOf("src/main.ts", "lib/x"), { status: "unresolved", reason: "tsconfig_base_url_not_applied", files: ["src/lib/x.ts"], complete: true });
+  assert.deepEqual(await outcomeOf("src/main.ts", "app/lib/x"), { status: "unresolved", reason: "path_alias_target_not_found,tsconfig_base_url_not_applied", files: ["src/lib/x.ts"], complete: true });
+  // `baseUrl` would not help here.
+  assert.deepEqual(await resolve("src/main.ts", "app/missing"), ["external"]);
+  assert.deepEqual(await resolve("src/main.ts", "taken/x"), ["external"]);
+  // The parent that was not read may set `baseUrl` or `paths` too.
+  assert.deepEqual(await outcomeOf("partial/main.ts", "lib/x"), { status: "unresolved", reason: "tsconfig_base_url_not_applied", files: ["src/lib/x.ts"], complete: false });
+  const main = path.join(root, "src/main.ts");
+  const forTypes = await resolver.resolve({ ...importOf("data/x.json"), useTypesCondition: true }, main, owningPackage(workspace, main));
+  assert.deepEqual([forTypes.status, forTypes.reason], ["unresolved", "tsconfig_base_url_not_applied"]);
+  // `paths` starts from the config, as in TypeScript 7.
+  assert.deepEqual(await resolve("src/main.ts", "near/x"), ["resolved", "src/lib/x.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "unlisted/x"), ["external"]);
+  assert.deepEqual(await resolve("src/main.ts", "listed/x"), ["external"]);
+  assert.deepEqual(await resolve("plain/main.ts", "lib/x"), ["external"]);
+  assert.deepEqual([...resolver.baseUrlIssues()].map((issue) => [issue.path, issue.reason.split(" ")[0]]), [
+    ["tsconfig.base.json", "compilerOptions.baseUrl"],
+    ["named/tsconfig.json", "named/shared.json:"],
+  ]);
+  assert.deepEqual([...resolver.configIssues()].map((issue) => issue.path), ["partial/tsconfig.json"]);
+});
+
+test("a parent that no workspace package has is reported", async (context) => {
+  const reasonFor = async (parent: string): Promise<string[]> => {
+    const { resolver } = await resolverFor(context, {
+      "package.json": { name: "root", private: true, workspaces: ["packages/*"] },
+      "tsconfig.json": { extends: parent },
+      "packages/config/package.json": { name: "@repo/config", version: "1.0.0", exports: { "./out": "../../../outside.json", "./none.json": "./none.json", "./by-condition.json": { default: "./tsconfig.json" } } },
+      "packages/config/tsconfig.json": {},
+      "packages/config/by-condition.json": {},
+      "main.ts": "export {};",
+    });
+    return [...resolver.configIssues()].map(({ path: file, reason }) => `${file}: ${reason}`);
+  };
+  assert.deepEqual(await reasonFor("@repo/config/none.json"), ["tsconfig.json: extended config is missing or a symlink: @repo/config/none.json"]);
+  assert.deepEqual(await reasonFor("@repo/config/out"), ["tsconfig.json: extended config is missing or a symlink: @repo/config/out"]);
+  for (const parent of ["@repo/config", "@repo/config/by-condition.json"]) {
+    assert.deepEqual(await reasonFor(parent), [`tsconfig.json: extended config is not a static path in the package exports: ${parent}`]);
+  }
+  assert.deepEqual(await reasonFor("root/tsconfig.json"), ["tsconfig.json: package-based config extends was not loaded in safe mode: root/tsconfig.json"]);
+  assert.deepEqual(await reasonFor("@tsconfig/node24/tsconfig.json"), ["tsconfig.json: package-based config extends was not loaded in safe mode: @tsconfig/node24/tsconfig.json"]);
+});
+
+for (const range of ["1.0.0", "npm:@acme/config@2.0.0"]) test(`a published version of a workspace package is not read: ${range}`, async (context) => {
+  const { resolver } = await resolverFor(context, {
+    "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+    "packages/config/package.json": { name: "@repo/config", version: "2.0.0" },
+    "packages/config/app.json": { compilerOptions: aliasTo("${configDir}/src") },
+    "apps/legacy/package.json": { name: "legacy", version: "1.0.0", devDependencies: { "@repo/config": range } },
+    "apps/legacy/tsconfig.json": { extends: "@repo/config/app.json" },
+    "apps/legacy/main.ts": "export {};",
+  });
+  assert.deepEqual([...resolver.configIssues()].map(({ reason }) => reason), ["package-based config extends was not loaded in safe mode: @repo/config/app.json"]);
+});
+
+test("a shared config takes ${configDir} from the config that inherits it", async (context) => {
+  const { resolve } = await resolverFor(context, {
+    "package.json": PACKAGE,
+    "config/tsconfig.shared.json": { compilerOptions: { paths: { "@/*": ["${configDir}/src/*"], "~/*": ["${configDir}src/*"], "#shared/*": ["./shared/*"] } } },
+    "app/tsconfig.json": { extends: "../config/tsconfig.shared" },
+    "tool/tsconfig.json": { extends: "../config/tsconfig.shared.json" },
+    "app/src/x.ts": "export {};",
+    "tool/src/x.ts": "export {};",
+    "config/shared/x.ts": "export {};",
+    "app/main.ts": "export {};",
+    "tool/main.ts": "export {};",
+  });
+  for (const directory of ["app", "tool"]) {
+    assert.deepEqual(await resolve(`${directory}/main.ts`, "@/x"), ["resolved", `${directory}/src/x.ts`]);
+    assert.deepEqual(await resolve(`${directory}/main.ts`, "~/x"), ["resolved", `${directory}/src/x.ts`]);
+    assert.deepEqual(await resolve(`${directory}/main.ts`, "#shared/x"), ["resolved", "config/shared/x.ts"]);
+  }
+});
+
 test("projects that disagree about an alias leave candidates", async (context) => {
   const { resolver, resolve, root } = await resolverFor(context, {
     "package.json": PACKAGE,

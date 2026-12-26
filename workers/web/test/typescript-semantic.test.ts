@@ -4163,12 +4163,14 @@ test("a call through an import that names no package leads to no external packag
     "package.json": '{"name":"calls-fixture","version":"1.0.0","type":"module"}',
     "local.ts": "const config = { list: [1] };\nexport const { list } = config;\n",
     "package-lock.json": '{"lockfileVersion":3,"packages":{"":{"name":"calls-fixture"},"node_modules/a/node_modules/two-versions":{"version":"2.0.0"},"node_modules/b/node_modules/two-versions":{"version":"2.1.0"}}}',
-    "tsconfig.json": '{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","target":"esnext"}}',
-    "index.ts": 'import { load } from "@/load";\nimport { fetch } from "not-installed";\nimport { missing } from "#missing";\nimport { twice } from "two-versions";\ntwice();\nexport const absent = missing();\nlet timer: NodeJS.Timeout;\nimport { list } from "./local";\nlist.map(String);\nconsole.log(1);\nexport const loaded = load();\nexport const fetched = fetch();\n',
+    "tsconfig.json": '{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","target":"esnext","baseUrl":"./src"}}',
+    "src/lib/x.ts": "export function based(): number { return 1; }\n",
+    "index.ts": 'import { load } from "@/load";\nimport { based } from "lib/x";\nbased();\nimport { fetch } from "not-installed";\nimport { missing } from "#missing";\nimport { twice } from "two-versions";\ntwice();\nexport const absent = missing();\nlet timer: NodeJS.Timeout;\nimport { list } from "./local";\nlist.map(String);\nconsole.log(1);\nexport const loaded = load();\nexport const fetched = fetch();\n',
   };
   const files = [];
   for (const [relativePath, text] of Object.entries(sources)) {
     const file = path.join(root, relativePath);
+    await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, text);
     files.push(file);
   }
@@ -4178,6 +4180,7 @@ test("a call through an import that names no package leads to no external packag
     return calls.map(({ resolution_status, reason }) => [resolution_status, reason]);
   };
   assert.deepEqual(callOf("load"), [["unresolved", "package_name_invalid"]], JSON.stringify(model.diagnostics));
+  assert.deepEqual(callOf("based"), [["unresolved", "tsconfig_base_url_not_applied"]]);
   // The library declares these, whatever the types and imports of the file lead to.
   assert.deepEqual(callOf("console.log").map(([status]) => status), ["external"]);
   assert.deepEqual(callOf("list.map").map(([status]) => status), ["external"]);

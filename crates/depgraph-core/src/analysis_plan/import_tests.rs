@@ -1018,6 +1018,53 @@ fn a_malformed_referenced_config_contains_no_source() -> Result<()> {
 }
 
 #[test]
+fn a_referenced_config_that_is_not_an_object_contains_no_source() -> Result<()> {
+    for broken in ["[]", "null", "1"] {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.broken.json"}]}"#,
+            ),
+            (
+                "apps/web/tsconfig.app.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+            ),
+            ("apps/web/tsconfig.broken.json", broken),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        assert_eq!(
+            only_web_import(&plan),
+            (Some(one), AnalysisDependencyResolution::Resolved),
+            "{broken}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn path_aliases_start_from_the_config_and_not_from_its_base_url() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#,
+        ),
+        // From `baseUrl` the alias would name `packages/two`, which the worker does not read.
+        (
+            "apps/web/tsconfig.app.json",
+            r#"{"compilerOptions":{"baseUrl":"../../packages/two/a/b","paths":{"@/*":["../../packages/one/*","../../*"]}}}"#,
+        ),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> {
     let plan = plan_with_web_configs(&[
         (
@@ -1033,6 +1080,94 @@ fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> 
     assert_eq!(
         only_web_import(&plan),
         (None, AnalysisDependencyResolution::Unknown)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_parent_in_a_workspace_package_sets_aliases_and_file_lists_of_the_inheriting_config()
+-> Result<()> {
+    let shared = r#"{"include":["${configDir}/src"],"compilerOptions":{"paths":{"@/*":["${configDir}/../../packages/one/*"]}}}"#;
+    for (manifest, file, parent) in [
+        (r#"{"name":"config"}"#, "app.json", "config/app.json"),
+        (
+            r#"{"name":"config"}"#,
+            "tsconfig.app.json",
+            "config/tsconfig.app",
+        ),
+        (r#"{"name":"config"}"#, "tsconfig.json", "config"),
+        (
+            r#"{"name":"config","tsconfig":"./app.json"}"#,
+            "app.json",
+            "config",
+        ),
+        (
+            r#"{"name":"config","exports":{"./app":"./configs/app.json"}}"#,
+            "configs/app.json",
+            "config/app",
+        ),
+        (
+            r#"{"name":"config","exports":{"./decoy.json":"./configs/app.json"}}"#,
+            "configs/app.json",
+            "config/decoy.json",
+        ),
+        (
+            r#"{"name":"config","exports":"./app.json"}"#,
+            "app.json",
+            "config",
+        ),
+        (r#"{"name":"config"}"#, "app.json", r"config\\app.json"),
+    ] {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}],"compilerOptions":{"paths":{"@/*":["../../packages/two/*"]}}}"#,
+            ),
+            (
+                "apps/web/tsconfig.app.json",
+                &format!(r#"{{"extends":"{parent}"}}"#),
+            ),
+            ("packages/config/package.json", manifest),
+            ("packages/config/decoy.json", "{}"),
+            (&format!("packages/config/{file}"), shared),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        assert_eq!(
+            only_web_import(&plan),
+            (Some(one), AnalysisDependencyResolution::Resolved),
+            "{parent}"
+        );
+        for path in ["package.json", file] {
+            let read = format!("packages/config/{path}");
+            assert!(
+                executable(&plan, "apps/web").config_paths.contains(&read),
+                "{parent}: {read}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_workspace_root_without_sources_can_extend_a_workspace_package() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        ("tsconfig.json", r#"{"extends":"config/base.json"}"#),
+        (
+            "apps/web/tsconfig.json",
+            r#"{"extends":"../../tsconfig.json"}"#,
+        ),
+        ("packages/config/package.json", r#"{"name":"config"}"#),
+        (
+            "packages/config/base.json",
+            r#"{"compilerOptions":{"paths":{"@/*":["../one/*"]}}}"#,
+        ),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
     );
     Ok(())
 }
@@ -1138,6 +1273,77 @@ fn only_a_parent_after_the_one_with_the_aliases_can_replace_them() -> Result<()>
 }
 
 #[test]
+fn a_glob_depends_on_every_package_that_can_hold_its_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )?;
+    for package in ["app", "a", "b"] {
+        write(
+            temp.path(),
+            &format!("packages/{package}/package.json"),
+            &format!(r#"{{"name":"{package}","version":"1.0.0"}}"#),
+        )?;
+        write(
+            temp.path(),
+            &format!("packages/{package}/index.ts"),
+            "export {};\n",
+        )?;
+    }
+    write(
+        temp.path(),
+        "packages/app/main.ts",
+        r#"
+        import.meta.glob("../*/index.ts");
+        import.meta.glob("../a/pages/*.ts");
+        import.meta.glob("/pages/*.ts");
+        "#,
+    )?;
+    // This manifest makes a unit of its own, but the project root stays above it.
+    write(
+        temp.path(),
+        "packages/app/esm/package.json",
+        r#"{"type":"module"}"#,
+    )?;
+    write(
+        temp.path(),
+        "packages/app/esm/main.ts",
+        r#"import.meta.glob("/pages/*.ts");"#,
+    )?;
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, "packages/app");
+    let targets = |unit, specifier: &str| -> Vec<&str> {
+        let mut roots: Vec<_> = references(unit, specifier)
+            .into_iter()
+            .map(|reference| {
+                let target = reference.target_unit_id.as_deref().unwrap();
+                plan.unit(target).unwrap().unit_root.as_str()
+            })
+            .collect();
+        roots.sort_unstable();
+        roots
+    };
+    let every = targets(app, "../*");
+    assert!(
+        ["packages/a", "packages/app", "packages/b"]
+            .iter()
+            .all(|root| every.contains(root)),
+        "{every:?}"
+    );
+    assert_eq!(targets(app, "../a/pages/*"), ["packages/a"]);
+    assert_eq!(targets(app, "/pages/*"), ["packages/app"]);
+    let esm = executable(&plan, "packages/app/esm");
+    assert_eq!(
+        targets(esm, "/pages/*"),
+        ["packages/app", "packages/app/esm"]
+    );
+    assert!(!app.unknown_dependencies);
+    Ok(())
+}
+
+#[test]
 fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(
@@ -1211,6 +1417,11 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
     )?;
     write(
         temp.path(),
+        "web/packages/app/src/view.js",
+        r#"export const View = () => <p>Don't `wait` ` {require.resolve("lib/after-js-text")}</p>;"#,
+    )?;
+    write(
+        temp.path(),
         "web/packages/app/src/page.astro",
         r#"<p>Don't `wait` ` {require.resolve("lib/astro-template")}</p>"#,
     )?;
@@ -1238,6 +1449,7 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
             ("../../my lib/src/worker.ts", Some(&my_lib.id)),
             ("./beside.ts", Some(&app.id)),
             ("lib/after-attribute", Some(&lib.id)),
+            ("lib/after-js-text", Some(&lib.id)),
             ("lib/after-line", Some(&lib.id)),
             ("lib/after-text", Some(&lib.id)),
             ("lib/assets/", Some(&lib.id)),
