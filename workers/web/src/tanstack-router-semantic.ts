@@ -40,7 +40,17 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { isGeneratedParent, isTanStackFileRoute, type RouteEntry, type RouteTree } from "./routes";
+import {
+  isGeneratedParent,
+  isTanStackConfigFile,
+  isTanStackEntry,
+  isTanStackFileRoute,
+  isTanStackRootFile,
+  tanStackDependency,
+  type RouteEntry,
+  type RouteTree,
+  type TanStackFramework,
+} from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import {
   compareUtf8,
@@ -57,7 +67,6 @@ import {
 } from "./types";
 import type { PackageRecord } from "./workspace";
 
-type TanStackRouteFramework = "tanstack-router" | "tanstack-start";
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
 const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
   ["createRootRoute", "root"],
@@ -106,8 +115,9 @@ interface SemanticRoute {
 }
 
 export interface TanStackRouterSemanticInput {
-  /** Assigned configuration can own virtual routes without an owned file route. */
-  configurationPaths?: ReadonlySet<string>;
+  framework: TanStackFramework;
+  /** The answer of `tanStackRouteFiles` for this framework. Only the packages of these files are read. */
+  routeFiles: ReadonlySet<string>;
   /** Route entries that the scan emits. */
   entries: readonly RouteEntry[];
   /** Route entries of every unit, so that an answer does not depend on how units are split. */
@@ -130,7 +140,7 @@ export interface TanStackRouterSemanticResult {
 }
 
 function evidence(
-  framework: TanStackRouteFramework,
+  framework: TanStackFramework,
   relativePath: string,
   span: Span,
   occurrenceKind: string,
@@ -325,8 +335,57 @@ function fileRouteDeclaration(entry: RouteEntry, declarations: readonly RouteDec
   return declarations.find(({ kind, name }) => kind !== "code" && (routeVariable === undefined || name === routeVariable)) ?? null;
 }
 
+function virtualRouteConfigs(sourceFile: SourceFile): ObjectLiteralExpression[] {
+  const configs: ObjectLiteralExpression[] = [];
+  visit(sourceFile, (node) => {
+    if (!isPropertyAssignment(node) || propertyName(node.name) !== "virtualRouteConfig") return;
+    if (isObjectLiteralExpression(node.initializer)) configs.push(node.initializer);
+  });
+  return configs;
+}
+
+function declaresCodeRoutes(relativePath: string, sourceFile: SourceFile): boolean {
+  // `__root` belongs to file routes. Alone it would pass for a whole app when their directory is not known.
+  if (isTanStackRootFile(relativePath)) return false;
+  return routeDeclarations(relativePath, sourceFile, importBindings(sourceFile)).some(({ kind }) => kind === "root" || kind === "code");
+}
+
+function declaresVirtualRoutes(relativePath: string, sourceFile: SourceFile): boolean {
+  return isTanStackConfigFile(relativePath) && virtualRouteConfigs(sourceFile).length > 0;
+}
+
+/** Whether a source declares routes outside the file-based tree. Only Router reads virtual routes from its config. */
+function declaresRoutes(framework: TanStackFramework | null, relativePath: string, sourceFile: SourceFile): framework is TanStackFramework {
+  if (framework === null) return false;
+  return declaresCodeRoutes(relativePath, sourceFile)
+    || (framework === "tanstack-router" && declaresVirtualRoutes(relativePath, sourceFile));
+}
+
+/**
+ * The files that define routes, by framework: file routes, and sources that
+ * declare routes in code or in a virtual route config. Detection, the
+ * completeness ledger and the collectors all follow this answer, because the
+ * core rejects a scan in which they differ.
+ */
+export function tanStackRouteFiles(
+  entries: readonly RouteEntry[],
+  sourceFiles: ReadonlyMap<string, SourceFile>,
+  ownerForPath: (relativePath: string) => PackageRecord,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const files = new Map<string, Set<string>>();
+  const add = (framework: string, relativePath: string): void => {
+    files.set(framework, (files.get(framework) ?? new Set<string>()).add(relativePath));
+  };
+  for (const { framework, relativeFile } of entries.filter(isTanStackEntry)) add(framework, relativeFile);
+  for (const [relativePath, sourceFile] of sourceFiles) {
+    const framework = tanStackDependency(ownerForPath(relativePath));
+    if (declaresRoutes(framework, relativePath, sourceFile)) add(framework, relativePath);
+  }
+  return files;
+}
+
 function routeNode(
-  framework: TanStackRouteFramework,
+  framework: TanStackFramework,
   owner: PackageRecord,
   pattern: string,
   routeKind: string,
@@ -361,7 +420,7 @@ function routeNode(
   };
 }
 
-function componentNode(framework: TanStackRouteFramework, symbol: GraphNode, componentKind: string): GraphNode | null {
+function componentNode(framework: TanStackFramework, symbol: GraphNode, componentKind: string): GraphNode | null {
   const resolverIdentity = symbol.properties.resolver_identity;
   const packageLocator = symbol.properties.package_locator;
   const sourcePath = symbol.properties.source_path;
@@ -402,13 +461,8 @@ export function collectTanStackRouterSemanticDelta(
   const sites = new Map<string, DependencySite>();
   const edges = new Map<string, GraphEdge>();
   const diagnostics: Array<Omit<Diagnostic, "id">> = [];
-  const framework: TanStackRouteFramework = input.entries.some((entry) => entry.framework === "tanstack-start")
-    ? "tanstack-start"
-    : "tanstack-router";
-  const packageScope = new Set([
-    ...input.entries.map((entry) => entry.relativeFile),
-    ...input.configurationPaths ?? [],
-  ].map((relativePath) => input.ownerForPath(relativePath).locator));
+  const { framework } = input;
+  const packageScope = new Set([...input.routeFiles].map((relativePath) => input.ownerForPath(relativePath).locator));
   const inPackageScope = (relativePath: string): boolean => packageScope.has(input.ownerForPath(relativePath).locator);
   const semanticEvidence = (
     relativePath: string,
@@ -1001,11 +1055,10 @@ export function collectTanStackRouterSemanticDelta(
   };
   for (const [relativePath, sourceFile] of input.sourceFiles) {
     if (!inPackageScope(relativePath)) continue;
-    visit(sourceFile, (node) => {
-      if (!isPropertyAssignment(node) || propertyName(node.name) !== "virtualRouteConfig" || !isObjectLiteralExpression(node.initializer)) return;
-      const owner = input.ownerForPath(relativePath);
-      addVirtualChildren(relativePath, node.initializer, null, `${framework}:${owner.locator}:virtual`);
-    });
+    const owner = input.ownerForPath(relativePath);
+    for (const config of virtualRouteConfigs(sourceFile)) {
+      addVirtualChildren(relativePath, config, null, `${framework}:${owner.locator}:virtual`);
+    }
   }
 
   const routeTargets = (value: string, relativePath: string): SemanticRoute[] => {
