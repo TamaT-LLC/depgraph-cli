@@ -5,7 +5,7 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
-import { isRuntimeProvidedModule } from "./runtime-modules";
+import { hasScheme, isAddress, isRuntimeProvidedModule } from "./runtime-modules";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -1169,6 +1169,9 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
 /** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
 const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
 
+/** A bundler plugin or an unlisted runtime makes a module such as `virtual:x`, which may load files of the repository. */
+const VIRTUAL_MODULE_REASON = "virtual_module_unresolved";
+
 /** Whether a manifest, a lockfile or an installation shows the package that the import leads to. */
 function leadsToListedPackage({ targets, reason }: Resolution): boolean {
   return targets.length > 0 && !(reason ?? "").split(",").includes(UNLISTED_PACKAGE_REASON);
@@ -1188,11 +1191,6 @@ function hasMissedBases(alias: AliasLookup | null): boolean {
 /** Whether the name is a directory of `node_modules`. `@scope` holds packages, and `@/..` leads out of its scope. */
 function canBeInstalled(name: string): boolean {
   return /^(?:@[^/]*\/[^/]+|[^@/][^/]*)$/u.test(name) && !/(?:^|\/)\.{1,2}$/u.test(name);
-}
-
-/** `virtual:x` and `https://host/x` belong to a loader or a host, which the scan does not judge. */
-function hasScheme(specifier: string): boolean {
-  return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
 }
 
 /**
@@ -3520,12 +3518,12 @@ export class ModuleResolver {
     // An installation shows that the package exists, although nothing lists it.
     const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
     const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
-    if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
+    if (isUnlisted && !canNamePackage(packageName) && !isAddress(specifier)) {
       return {
         status: "unresolved",
         precision: "heuristic",
         targets: [],
-        reason: unresolvedReason(INVALID_PACKAGE_NAME_REASON),
+        reason: unresolvedReason(hasScheme(specifier) ? VIRTUAL_MODULE_REASON : INVALID_PACKAGE_NAME_REASON),
         // Unless an alias of the repository names its target, one that the scan did not read may.
         unlocated: hasMissedBases(missedAlias) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
       };

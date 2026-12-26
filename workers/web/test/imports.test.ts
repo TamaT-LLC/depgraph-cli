@@ -1136,12 +1136,12 @@ test("only a specifier that can name an npm package, or that the repository list
     const { status, reason } = await resolver.resolve(rawDependency(specifier), path.join(root, "src", "main.ts"), workspace.packages[0]!);
     return [status, reason];
   };
-  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "raw-loader?esModule=false!./x", "node_modules/x", "@/../package.json", "@installed", "@/x?raw", "node_modules?raw"]) {
+  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "raw-loader?esModule=false!./x", "node_modules/x", "@/../package.json", "@installed", "@/x?raw", "$lib/x.svg?base=https://example.com/", "node_modules?raw"]) {
     assert.deepEqual([specifier, ...await resolved(specifier)], [specifier, "unresolved", "package_name_invalid"]);
   }
   // The scan read the alias, so the reason also names the missing target.
   assert.deepEqual(await resolved("~/missing"), ["unresolved", "package_name_invalid,path_alias_target_not_found"]);
-  for (const specifier of ["not-declared", "@scope/not-declared", "JSONStream", "virtual:generated", "not-declared?raw", "@scope/not-declared#hash"]) {
+  for (const specifier of ["not-declared", "@scope/not-declared", "JSONStream", "npm:not-declared", "not-declared?raw", "@scope/not-declared#hash"]) {
     assert.deepEqual(await resolved(specifier), ["external", "package_not_declared_or_locked,external_package_files_unavailable"], specifier);
   }
   // What `node_modules` has is not reported as missing from the manifests, also without a version or a file.
@@ -2673,6 +2673,29 @@ test("every module that the Cloudflare runtime supplies is an exact external", a
     precision: "exact",
     targets: [{ kind: "external_package", name: locator, version: "builtin", locator }],
   })));
+});
+
+test("a module that Astro, Bun or a plugin supplies is not a package of npm", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-virtual-modules-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "index.ts"].map((relative) => path.join(root, relative));
+  await writeFile(files[0]!, JSON.stringify({ name: "site", version: "1.0.0" }));
+  await writeFile(files[1]!, "export {};\n");
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const outcomeOf = async (specifier: string): Promise<unknown> => {
+    const { status, precision, reason, targets, unlocated } = await resolver.resolve(rawDependency(specifier), files[1]!, workspace.packages[0]!);
+    return [status, precision, reason, targets, unlocated?.complete];
+  };
+  for (const locator of ["astro:content", "astro:db", "astro:env/server", "bun:sqlite"]) {
+    assert.deepEqual(await outcomeOf(locator), ["external", "exact", null, [{ kind: "external_package", name: locator, version: "builtin", locator }], undefined]);
+  }
+  for (const specifier of ["virtual:pwa-register", "astro:missing", "bun:missing", "cloudflare:worker"]) {
+    assert.deepEqual(await outcomeOf(specifier), ["unresolved", "heuristic", "virtual_module_unresolved", [], false], specifier);
+  }
+  for (const address of ["npm:chalk", "https://example.com/x.js", "gi://Gtk"]) {
+    assert.equal(((await outcomeOf(address)) as unknown[])[0], "external", address);
+  }
 });
 
 test("only the exact cloudflare:workers specifier resolves to the runtime, keeping path-alias declarations", async (context) => {

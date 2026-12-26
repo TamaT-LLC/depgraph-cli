@@ -511,6 +511,37 @@ fn every_cloudflare_runtime_module_is_external() -> Result<()> {
 }
 
 #[test]
+fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"site","version":"1.0.0"}"#,
+    )?;
+    write(
+        temp.path(),
+        "index.ts",
+        "import \"astro:content\";\nimport \"bun:sqlite\";\nimport \"virtual:pages\";\nimport \"astro:missing\";\n",
+    )?;
+    let plan = plan(temp.path())?;
+    let unit = executable(&plan, ".");
+    let specifiers = [
+        "astro:content",
+        "bun:sqlite",
+        "virtual:pages",
+        "astro:missing",
+    ];
+    let resolutions = specifiers.map(|specifier| {
+        let references = references(unit, specifier);
+        assert_eq!(references.len(), 1, "{specifier}: {references:?}");
+        references[0].resolution
+    });
+    use AnalysisDependencyResolution::{External, Unknown};
+    assert_eq!(resolutions, [External, External, Unknown, Unknown]);
+    Ok(())
+}
+
+#[test]
 fn cloudflare_workers_path_alias_keeps_its_declaration_resolution() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(
