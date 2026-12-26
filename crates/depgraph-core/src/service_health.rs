@@ -33,7 +33,7 @@ use crate::{
         contract::collection_digest_with_policy,
         finding_fingerprint,
         hotspot::score_hotspots_filtered_cancellable,
-        is_hotspot_subject_kind,
+        is_hotspot_subject_kind, python_manifest,
         range_checkpoint::HealthRangeCheckpointStore,
         ranged::{
             HealthRangeDiagnostics, RangeOrder, RangedHealthError, RangedUnusedOptions,
@@ -1266,8 +1266,8 @@ fn collect_ranged(
     .map_err(map_ranged_error)?;
     let mut diagnostics = unused.diagnostics;
 
-    // Dependency findings read the trimmed projection (no evidence or
-    // diagnostics) under two more budgets: one for loading, one for matching.
+    // Dependency findings read the trimmed projection (no diagnostics, and only
+    // the evidence that names a manifest) under two more budgets: one for loading, one for matching.
     let projection = load_dependency_projection(store, identity, &limits, &diagnostics, || {
         cancellation.is_cancelled()
     })
@@ -1571,12 +1571,18 @@ fn read_confined_manifest(
     ))
 }
 
+/// Names in the sections that the language workers record sites for. The other
+/// sections have nothing in the graph to compare with: `devDependencies`, and
+/// `[workspace.dependencies]`, which only a member that inherits from it declares.
 fn parse_declared_dependencies(path: &str, bytes: &[u8]) -> Option<BTreeSet<String>> {
     let text = std::str::from_utf8(bytes).ok()?;
     match Path::new(path).file_name().and_then(|name| name.to_str()) {
         Some("Cargo.toml") => parse_cargo_dependencies(text),
         Some("go.mod") => parse_go_mod(text),
         Some("package.json") => parse_package_json(text),
+        _ if python_manifest::is_python_manifest(path) => {
+            python_manifest::parse_declared_dependencies(path, text)
+        }
         _ if text.trim_start().starts_with('{') => parse_package_json(text),
         _ if text.lines().any(|line| {
             let line = line.trim();
@@ -1594,9 +1600,6 @@ fn parse_cargo_dependencies(text: &str) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
         extend_cargo_dependency_table(&mut names, value.get(table));
-    }
-    if let Some(workspace) = value.get("workspace") {
-        extend_cargo_dependency_table(&mut names, workspace.get("dependencies"));
     }
     if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
         for target in targets.values() {
@@ -1655,12 +1658,7 @@ fn parse_package_json(text: &str) -> Option<BTreeSet<String>> {
     let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     value.as_object()?;
     let mut names = BTreeSet::new();
-    for key in [
-        "dependencies",
-        "devDependencies",
-        "optionalDependencies",
-        "peerDependencies",
-    ] {
+    for key in ["dependencies", "optionalDependencies", "peerDependencies"] {
         if let Some(section) = value.get(key) {
             let deps = section.as_object()?;
             names.extend(deps.keys().cloned());
@@ -2130,7 +2128,9 @@ exclude example.test/excluded v1.2.3
 [workspace]
 members = []
 [workspace.dependencies]
-serde = "1"
+inheritable = "1"
+[dependencies]
+serde.workspace = true
 [target."cfg(unix)".dependencies]
 libc = "1"
 "#,
@@ -2142,11 +2142,13 @@ libc = "1"
         );
 
         let package =
-            parse_package_json(r#"{"dependencies":{"prod":"1"},"devDependencies":{"test":"1"}}"#)
-                .expect("valid package.json");
+            parse_package_json(
+                r#"{"dependencies":{"prod":"1"},"peerDependencies":{"host":"1"},"devDependencies":{"host":"1","test":"1"}}"#,
+            )
+            .expect("valid package.json");
         assert_eq!(
             package,
-            BTreeSet::from(["prod".to_owned(), "test".to_owned()])
+            BTreeSet::from(["host".to_owned(), "prod".to_owned()])
         );
 
         assert!(parse_cargo_dependencies("[dependencies\nserde = 1").is_none());

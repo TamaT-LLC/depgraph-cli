@@ -23,9 +23,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    CoverageRecord, EdgeRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord, ProfileRecord,
-    ScanRecord, SiteRecord, Store, incremental, profile_matrix::refresh_profile_matrix,
-    read::load_profiles, snapshot::load_completed_snapshot_record,
+    CoverageRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord,
+    ProfileRecord, ScanRecord, SiteRecord, Store, incremental,
+    profile_matrix::refresh_profile_matrix,
+    read::{EVIDENCE_COLUMNS, evidence_from_row, load_profiles},
+    snapshot::load_completed_snapshot_record,
 };
 
 /// Contract version of [`HealthRangePlan`] and of the digests derived from it.
@@ -816,6 +818,32 @@ const SITE_COLUMNS: &str = "id, source, kind, specifier, profile_id, resolution_
 const DEPENDENCY_SITE_KINDS_SQL: &str = "('cargo_dependency', 'module_requirement',
     'package_dependency', 'package_peer_dependency', 'package_optional_dependency')";
 
+/// Edges other than a declaration or a structural relation.
+const USAGE_EDGE_SQL: &str =
+    "kind NOT IN ('depends_on', 'build_depends_on', 'contains', 'declares')";
+
+/// Sites of Rust macros and derives, which the worker does not expand.
+pub const RUST_MACRO_SITE_KINDS: &[&str] = &["macro_expansion", "proc_macro_expansion"];
+
+/// Import sites of the Web worker. The specifier is the module string, or the source
+/// text of a computed one.
+pub const WEB_IMPORT_SITE_KINDS: &[&str] = &[
+    "import",
+    "side_effect_import",
+    "type_import",
+    "type_import_equals",
+    "dynamic_import",
+    "require",
+    "reexport",
+    "type_reexport",
+];
+
+/// The npm package that a specifier names: `name` or `@scope/name` without a subpath.
+const NPM_PACKAGE_NAME_SQL: &str = "CASE WHEN specifier LIKE '@%'
+    THEN substr(specifier, 1, instr(specifier, '/')
+                + instr(substr(specifier, instr(specifier, '/') + 1) || '/', '/') - 1)
+    ELSE substr(specifier, 1, instr(specifier || '/', '/') - 1) END";
+
 fn dependency_string_property(key: &str) -> String {
     format!(
         "CASE WHEN json_type(properties_json, '$.{key}')='text'
@@ -846,7 +874,8 @@ fn dependency_package_name_sql() -> String {
 }
 
 /// Manifest discovery observes every manifest_path; drift only consults
-/// hashes attached to those paths or the three default manifest names.
+/// hashes attached to those paths, the manifests that made a declaration, or
+/// the three default manifest names.
 /// Keep real representatives of distinct relevant observations, plus every
 /// declaration source/target, without materializing unrelated graph nodes.
 fn dependency_metadata_nodes_sql() -> String {
@@ -864,6 +893,10 @@ fn dependency_metadata_nodes_sql() -> String {
          ), manifest_paths(path) AS (
              SELECT manifest_path FROM observations WHERE manifest_path IS NOT NULL
              UNION SELECT 'Cargo.toml' UNION SELECT 'go.mod' UNION SELECT 'package.json'
+             UNION SELECT evidence.path FROM sites JOIN evidence
+                       ON evidence.scan_id=sites.scan_id AND evidence.owner_type='site'
+                      AND evidence.owner_id=sites.id
+               WHERE sites.scan_id=?1 AND sites.kind IN {DEPENDENCY_SITE_KINDS_SQL}
          ), relevant AS NOT MATERIALIZED (
              SELECT id, manifest_path, content_hash,
                     CASE WHEN content_hash IS NOT NULL AND path IN (SELECT path FROM manifest_paths)
@@ -1645,9 +1678,10 @@ impl Store {
         })
     }
 
-    /// Load the projection the dependency analyzer needs: every node, edge,
-    /// and site (manifest scopes are resolved over the structural forest), but
-    /// no evidence, diagnostics, file coverage, or adapter logs.
+    /// Load every node, edge, and site for the dependency analyzer (manifest scopes
+    /// are resolved over the structural forest), but no evidence, diagnostics, file
+    /// coverage, or adapter logs. The evidence of a declaration that names its
+    /// manifest is loaded by [`Self::load_health_dependency_site_evidence`].
     pub fn load_health_dependency_input(
         &self,
         identity: &HealthInputIdentity,
@@ -1806,6 +1840,35 @@ impl Store {
         Ok(nodes)
     }
 
+    /// Load only the known sites of one batch of usage edges.
+    pub fn load_health_dependency_sites(
+        &self,
+        identity: &HealthInputIdentity,
+        ids: &[String],
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<SiteRecord>> {
+        if !identity.is_plain() || ids.len() > SQL_BATCH_SIZE {
+            bail!("invalid health dependency site batch");
+        }
+        let mut sites = Vec::new();
+        if ids.is_empty() {
+            return Ok(sites);
+        }
+        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
+        parameters.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        query_sites_charged(
+            &self.connection,
+            &format!(
+                "SELECT {SITE_COLUMNS} FROM sites WHERE scan_id=? AND id IN ({}) ORDER BY id",
+                placeholders(ids.len())
+            ),
+            &parameters,
+            budget,
+            &mut sites,
+        )?;
+        Ok(sites)
+    }
+
     /// Import sites whose specifiers can contribute requested Go module usage.
     /// Exact keys include non-Go declarations because a Go usage may still
     /// satisfy an unscoped dependency declaration in a mixed-language graph.
@@ -1843,7 +1906,69 @@ impl Store {
         Ok(sites)
     }
 
-    /// Read a bounded batch of usage edges by target (or Go alias site), or
+    /// Sites of the kinds that Web imports have whose specifier names one of `packages`.
+    pub fn load_health_dependency_web_imports(
+        &self,
+        identity: &HealthInputIdentity,
+        packages: &BTreeSet<String>,
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<SiteRecord>> {
+        if !identity.is_plain() {
+            bail!("health dependency Web imports require a plain scan input");
+        }
+        let mut sites = Vec::new();
+        if packages.is_empty() {
+            return Ok(sites);
+        }
+        let kinds_json = serde_json::to_string(WEB_IMPORT_SITE_KINDS)?;
+        let packages_json = serde_json::to_string(packages)?;
+        query_sites_charged(
+            &self.connection,
+            &format!(
+                "SELECT {SITE_COLUMNS} FROM sites
+                  WHERE scan_id=?1 AND kind IN (SELECT value FROM json_each(?2))
+                    AND {NPM_PACKAGE_NAME_SQL} IN (SELECT value FROM json_each(?3))
+                  ORDER BY id"
+            ),
+            &[&identity.base_scan_id, &kinds_json, &packages_json],
+            budget,
+            &mut sites,
+        )?;
+        Ok(sites)
+    }
+
+    /// Evidence of a batch of declarations, which names the manifest that made
+    /// each one.
+    pub fn load_health_dependency_site_evidence(
+        &self,
+        identity: &HealthInputIdentity,
+        site_ids: &[String],
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<EvidenceRecord>> {
+        if !identity.is_plain() || site_ids.len() > SQL_BATCH_SIZE {
+            bail!("invalid health dependency evidence batch");
+        }
+        let mut evidence = Vec::new();
+        if site_ids.is_empty() {
+            return Ok(evidence);
+        }
+        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
+        parameters.extend(site_ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {EVIDENCE_COLUMNS} FROM evidence
+              WHERE scan_id=? AND owner_type='site' AND owner_id IN ({})
+              ORDER BY owner_id, ordinal",
+            placeholders(site_ids.len())
+        ))?;
+        let mut rows = statement.query(parameters.as_slice())?;
+        while let Some(row) = rows.next()? {
+            charge(budget)?;
+            evidence.push(evidence_from_row(row)?);
+        }
+        Ok(evidence)
+    }
+
+    /// Read a bounded batch of usage edges by target (or by import site), or
     /// structural parents by child. Callers maintain the traversal frontier;
     /// the indexed queries never load unrelated edge records.
     pub fn load_health_dependency_edges(
@@ -1869,7 +1994,7 @@ impl Store {
         let kinds = if structural {
             "kind IN ('contains', 'declares')"
         } else {
-            "kind NOT IN ('depends_on', 'build_depends_on', 'contains', 'declares')"
+            USAGE_EDGE_SQL
         };
         let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
         parameters.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
@@ -1886,6 +2011,98 @@ impl Store {
             &mut edges,
         )?;
         Ok(edges)
+    }
+
+    /// One usage edge for each external Cargo crate, because a crate can have very
+    /// many and only their presence counts. `targets` holds the IDs of the nodes that
+    /// declarations resolve to. `crate_names` holds the crates, with `_` for `-`,
+    /// that Rust HIR can name on a node of its own and that the qualified path of an
+    /// unexpanded macro can start with. The name on the node of a call without a path
+    /// is only a method name that equals a crate.
+    pub fn load_health_dependency_cargo_usage(
+        &self,
+        identity: &HealthInputIdentity,
+        targets: &BTreeSet<String>,
+        crate_names: &BTreeSet<String>,
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<(Vec<EdgeRecord>, Vec<SiteRecord>)> {
+        if !identity.is_plain() {
+            bail!("health dependency Cargo usage requires a plain scan input");
+        }
+        let mut edges = Vec::new();
+        let mut sites = Vec::new();
+        if targets.is_empty() {
+            return Ok((edges, sites));
+        }
+        let targets_json = serde_json::to_string(targets)?;
+        let crate_names_json = serde_json::to_string(crate_names)?;
+        let macro_kinds_json = serde_json::to_string(RUST_MACRO_SITE_KINDS)?;
+        // An unfinished scan can hold a site before its edge and an edge before its
+        // nodes. The analyzer ignores both, so they must not stand for a crate.
+        let has_node = |column: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM nodes WHERE nodes.scan_id=?1 AND nodes.id=edges.{column})"
+            )
+        };
+        let has_source = has_node("source");
+        let has_target = has_node("target");
+        let usage_of = |node: &str| {
+            format!(
+                "SELECT id FROM edges INDEXED BY edges_scan_target
+                  WHERE scan_id=?1 AND target={node} AND {USAGE_EDGE_SQL} AND {has_source} LIMIT 1"
+            )
+        };
+        query_edges_charged(
+            &self.connection,
+            &format!(
+                "WITH named(id, crate_name) AS (
+                     SELECT id, replace({}, '-', '_') FROM nodes
+                      WHERE scan_id=?1
+                        AND NOT ({} IS 'call' AND instr(COALESCE({}, ''), '::')=0)
+                 ), used(id) AS (
+                     SELECT ({}) FROM json_each(?2) AS declared
+                     UNION SELECT MIN(({})) FROM named
+                       WHERE crate_name IN (SELECT value FROM json_each(?3)) GROUP BY crate_name
+                 )
+                 SELECT {EDGE_COLUMNS} FROM edges WHERE scan_id=?1 AND id IN (SELECT id FROM used)
+                  ORDER BY id",
+                dependency_string_property("external_name"),
+                dependency_string_property("target_kind"),
+                dependency_string_property("specifier"),
+                usage_of("declared.value"),
+                usage_of("named.id"),
+            ),
+            &[&identity.base_scan_id, &targets_json, &crate_names_json],
+            budget,
+            &mut edges,
+        )?;
+        query_sites_charged(
+            &self.connection,
+            &format!(
+                "WITH macros(id, path) AS (
+                     SELECT id, replace(ltrim(specifier, ':'), 'r#', '') FROM sites
+                      WHERE scan_id=?1 AND kind IN (SELECT value FROM json_each(?2))
+                 ), named(id, crate_name) AS (
+                     SELECT id, substr(path, 1, instr(path, '::') - 1) FROM macros
+                 )
+                 SELECT {SITE_COLUMNS} FROM sites WHERE scan_id=?1 AND id IN (
+                     SELECT MIN(id) FROM named
+                      WHERE crate_name IN (SELECT value FROM json_each(?3))
+                        AND EXISTS (SELECT 1 FROM edges INDEXED BY edges_scan_site
+                                     WHERE scan_id=?1 AND site_id=named.id AND {USAGE_EDGE_SQL}
+                                       AND {has_source} AND {has_target})
+                      GROUP BY crate_name
+                 ) ORDER BY id"
+            ),
+            &[&identity.base_scan_id, &macro_kinds_json, &crate_names_json],
+            budget,
+            &mut sites,
+        )?;
+        let site_ids: Vec<_> = sites.iter().map(|site| site.id.clone()).collect();
+        for batch in site_ids.chunks(SQL_BATCH_SIZE) {
+            edges.extend(self.load_health_dependency_edges(identity, batch, true, false, budget)?);
+        }
+        Ok((edges, sites))
     }
 
     /// Drop the temporary site-target projection created by range planning.

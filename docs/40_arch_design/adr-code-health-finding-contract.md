@@ -277,6 +277,39 @@ Dependency loading selects the references that can match a declaration before
 materializing edges. It reads node metadata and manifest sites, resolves the
 requested Go module paths, and loads usage edges by matching target or import
 site. Matching uses exact package names and slash-delimited Go module prefixes.
+An external Cargo node carries no package name, so a dependency on one is matched
+by the node it resolves to, which covers `package = "…"` renames, and by the crate
+that Rust HIR names on an external path or that a qualified macro, derive, or
+attribute path starts with (`log::info!`, `serde::Serialize`). The expansion of a
+macro stays unresolved. Cargo usage is matched across the whole graph: a dependency
+that one crate uses is not reported for another crate that declares it under the
+same name or resolves it to the same node.
+
+The Rust worker does not record every path into an external crate. A path without a
+`use`, such as `hex::encode(…)`, is a usage only when HIR resolves it, which it does
+not do for build scripts, and a crate whose library name differs from its package
+name is not matched. So a used Cargo dependency can still be reported as unused, and
+an external one is never reported as `test-only-dependency`.
+
+An external Python node carries no package name either, so a Python dependency is
+matched only by the node it resolves to: the distribution whose normalized name an
+import has. The analyzer knows neither the modules nor the commands that a
+distribution provides, so `unused-dependency` and `test-only-dependency` of Python
+always carry `incomplete-coverage`. Projects share the node of a distribution, so one
+that a project uses is not reported for another that declares it. An entry of
+`requirements*.txt` is never reported as `test-only-dependency`, because the file does
+not say what is only for development.
+
+A Web import of a workspace package ends at a file of the package, or at an unknown
+target before the package is built, and not at the package. It is a usage of the
+declared package that its specifier names, such as `@scope/name` in
+`@scope/name/button`, when its target is unknown or below the directory of that
+package. A computed specifier and a path alias or a `#` subpath that does not name the
+package are not usages, and neither is a relative path into the package, because it
+does not need the declaration. An import from inside that directory is one only when
+the importing package declares the dependency; otherwise the package imports itself.
+Usage is matched across the whole graph here too.
+
 An iterative traversal retains every structural ancestor needed to determine
 the usage owner's manifest scope, including ambiguous parents and cycles.
 Distinct manifest paths and content hashes remain available for discovery and
@@ -400,6 +433,19 @@ the same way as a mismatched or unavailable manifest. Drift adds
 `manifest-drift` and forces `indeterminate`. Reads use the repository's
 bounded, no-follow file primitive so symlink components and read-time swaps
 fail closed. The digest enters the collection digest and pagination cursor.
+
+The manifest of a declaration is the `manifest_path` of its package node. A
+Python directory can hold `pyproject.toml`, `setup.cfg`, and several
+`requirements*.txt` files, so its package node has none and the evidence path of
+the site names the manifest. A Python manifest that declared nothing at scan time has
+no such site, so a dependency added to it is not compared until the next scan.
+
+`manifest-mismatch` compares both directions: a site whose name the manifest no
+longer declares, and a declaration without a site. Only the sections that workers
+record sites for are compared, so `devDependencies` of `package.json` and the
+inheritable `[workspace.dependencies]` of `Cargo.toml` are not. A dependency that
+moved to one of them after the scan is reported until the next scan, like one that
+was removed.
 
 ### Audit snapshot pair
 

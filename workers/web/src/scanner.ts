@@ -1782,7 +1782,7 @@ function packageDependencyResolution(workspace: Workspace, owner: PackageRecord,
     ...selection.workspacePackages.map((record) => ({ kind: "workspace_package" as const, package: record })),
     ...selection.externalInstances.map((instance) => ({
       kind: "external_package" as const,
-      name,
+      name: instance.name ?? name,
       version: instance.version,
       locator: instance.locator,
     })),
