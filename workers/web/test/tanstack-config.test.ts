@@ -78,8 +78,9 @@ test("the paths of Start are relative to its source directory", async (context) 
     ['{ tsr: { srcDirectory: "web" } }', "web/routes"],
     ['{ "tsr": { routesDirectory: "web/pages" } }', "web/pages"],
     ['{ tsr: { srcDirectory: "web", routesDirectory: "app/pages" } }', "app/pages"],
+    ["{ tsr }", "web/pages"],
   ] as const) {
-    const model = await scanFiles(context, { ...start, ...routes(directory), "vite.config.ts": `const alias = { tsr: "./tsr" }; ${startPlugin(options)}`, "tsr.config.json": '{"routesDirectory":"ignored"}' });
+    const model = await scanFiles(context, { ...start, ...routes(directory), "vite.config.ts": `const alias = { tsr: "./tsr" }; ${options === "{ tsr }" ? 'const tsr = { routesDirectory: "web/pages" };' : ""} ${startPlugin(options)}`, "tsr.config.json": '{"routesDirectory":"ignored"}' });
     assert.deepEqual(routeFiles(model), inDirectory(directory), options);
   }
 });

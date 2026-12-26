@@ -146,7 +146,7 @@ interface ImportClause {
 }
 
 /** The clauses of `import a, { b as c } from "d"`. Other uses of the keyword bind no name. */
-export function importClauses(tokens: Tokens): ImportClause[] {
+function importClauses(tokens: Tokens): ImportClause[] {
   return tokens.flatMap(({ kind }, index) => (
     kind === SyntaxKind.ImportKeyword && !NO_IMPORT_CLAUSE.has(kindAt(tokens, index + 1))
       ? [{ start: index + 1, end: indexAfter(tokens, index, SyntaxKind.FromKeyword) }]
