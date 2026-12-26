@@ -118,10 +118,12 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
 }
 
 /**
- * The comments of a file. One without an end is left out, because the scanner
- * can take a regular expression such as `/\/*$/` for its start.
+ * The comments of a file, except those that can be the scanner's misreading of
+ * a regular expression such as `/\/*$/`: they have no end, or follow a
+ * character that belongs to the expression.
  */
-export function scanClosedComments(source: string, jsx: boolean): TypeScriptSyntaxToken[] {
-  return scanTypeScriptSyntaxTokensWithTrivia(source, jsx)
-    .filter(({ kind, unterminated }) => COMMENT_KINDS.has(kind) && !unterminated);
+export function scanCertainComments(source: string, jsx: boolean): TypeScriptSyntaxToken[] {
+  return scanTypeScriptSyntaxTokensWithTrivia(source, jsx).filter(({ kind, start, unterminated }) => (
+    COMMENT_KINDS.has(kind) && !unterminated && /^[\s(){},;]?$/u.test(source.charAt(start - 1))
+  ));
 }

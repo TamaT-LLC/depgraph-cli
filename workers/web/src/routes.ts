@@ -1,7 +1,7 @@
 import path from "node:path";
 import { isWithinRoot, normalizeRelative, readUtf8 } from "./fs";
 import { sourceSpan } from "./source-positions";
-import { readExportedTanStackRoute, scanClosedComments, type ExportedTanStackRoute } from "./tanstack-route-source";
+import { readExportedTanStackRoute, scanCertainComments, type ExportedTanStackRoute } from "./tanstack-route-source";
 import { compareUtf8, type Evidence } from "./types";
 import { owningPackage, type PackageRecord, type Workspace } from "./workspace";
 
@@ -782,7 +782,7 @@ function literalGeneratedRoutes(source: string, relativeFile: string): LiteralRo
 function literalSourceRoutes(source: string, relativeFile: string, route: ExportedTanStackRoute | null | undefined): LiteralRoute[] {
   const stated = literalGeneratedRoutes(source, relativeFile).filter((item) => item.evidence.detail === "source_route_literal");
   if (route) return stated.filter(({ startOffset }) => startOffset === route.literal?.startOffset);
-  const comments = stated.length === 0 ? [] : scanClosedComments(source, path.extname(relativeFile) !== ".ts");
+  const comments = stated.length === 0 ? [] : scanCertainComments(source, path.extname(relativeFile) !== ".ts");
   return stated.filter(({ startOffset }) => !comments.some(({ start, end }) => start < startOffset && startOffset < end));
 }
 

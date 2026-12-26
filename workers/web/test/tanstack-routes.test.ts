@@ -206,8 +206,8 @@ test("a file whose exported route cannot be read is still a route", async (conte
   };
   const parents = ["src/routes/posts.$id.tsx -> src/routes/screens/list.tsx", "src/routes/screens/list.tsx -> src/routes/__root.tsx"];
   // The scanner takes these expressions for a division and the start of a template or a comment, so it sees no export.
-  for (const expression of ["/`/", "/\\/*$/"]) {
-    const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}`;
+  for (const [expression, rest] of [["/`/", ""], ["/\\/*$/", ""], ["/\\/*$/", "\n/** The page. */"]] as const) {
+    const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}${rest}`;
     assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": misread }))], false), parents);
   }
 
