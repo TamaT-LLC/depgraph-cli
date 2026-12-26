@@ -1978,9 +1978,9 @@ test("import.meta.glob reads the literal patterns and whether they are eager", (
     const { dependencies, parseErrors } = extractDependencies("/repo/main.ts", "main.ts", `export const pages = ${call};`);
     assert.deepEqual(parseErrors, []);
     assert.equal(dependencies.length, 1, call);
-    const { kind, edgeKind, literal, glob } = dependencies[0]!;
+    const { kind, edgeKind, literal, globPatterns } = dependencies[0]!;
     assert.equal(literal, false);
-    return `${kind} ${edgeKind} ${glob === undefined ? "computed" : glob.patterns.join(" ")}`;
+    return `${kind} ${edgeKind} ${globPatterns?.join(" ") ?? "computed"}`;
   };
   assert.equal(globOf('import.meta.glob("./a/*.ts")'), "dynamic_import lazy_imports ./a/*.ts");
   assert.equal(globOf("import.meta.glob(`./a/*.ts`,)"), "dynamic_import lazy_imports ./a/*.ts");
@@ -2008,7 +2008,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   const main = "app/src/[id]/main.ts";
   const relatives = [
     "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts",
-    "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "src/pages/outside.ts",
+    "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "app/src/docs/LICENSE", "src/pages/outside.ts",
   ];
   const files = relatives.map((relative) => path.join(root, relative));
   await Promise.all(files.map(async (file) => {
@@ -2019,7 +2019,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   const owner = workspace.packages.find(({ relativePath }) => relativePath === "app")!;
   const resolver = await ModuleResolver.create(workspace, files);
   const sitesOf = async (...patterns: string[]): Promise<string[]> => {
-    const sites = await resolver.resolveSites({ ...rawDependency("", { kind: "dynamic_import" }), literal: false, glob: { patterns, isEager: false } }, path.join(root, main), owner);
+    const sites = await resolver.resolveSites({ ...rawDependency("", { kind: "dynamic_import" }), literal: false, globPatterns: patterns }, path.join(root, main), owner);
     return sites.map(({ dependency, resolution }) => {
       const target = resolution.targets[0];
       if (target?.kind !== "file") return `${resolution.status} ${resolution.reason}`;
@@ -2032,6 +2032,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   assert.deepEqual(await sitesOf("../pages/*.{ts,md}", "!../pages/two.ts"), ["resolved ../pages/one.ts", "resolved ../pages/post.md"]);
   assert.deepEqual(await sitesOf("/src/pages/*.ts", "!**/one.ts"), ["resolved ../pages/two.ts"]);
   assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
+  assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
   assert.deepEqual(await sitesOf("./missing/*.ts"), []);
   assert.deepEqual(await sitesOf("./*.ts", "@/pages/*.ts"), ["unresolved glob_alias_unsupported"]);
 });
@@ -2045,7 +2046,7 @@ test("import.meta.glob with too many matches stays one unresolved site", async (
   const workspace = await discoverWorkspace(root, [manifest]);
   const sitesWith = async (files: string[]) => {
     const resolver = await ModuleResolver.create(workspace, [manifest, ...files]);
-    const dependency = { ...rawDependency("", { kind: "dynamic_import" }), literal: false, glob: { patterns: ["./pages/*.ts"], isEager: false } };
+    const dependency = { ...rawDependency("", { kind: "dynamic_import" }), literal: false, globPatterns: ["./pages/*.ts"] };
     return await resolver.resolveSites(dependency, path.join(root, "main.ts"), workspace.packages[0]!);
   };
   assert.equal((await sitesWith(pages.slice(1))).length, MAX_GLOB_MATCHES);

@@ -15,7 +15,7 @@ export const MAX_GLOB_MATCHES = 5_000;
 type GlobToken = Readonly<{ kind: SyntaxKind; value: string }>;
 
 const GLOB_CALLEE = ["import", ".", "meta", ".", "glob"];
-const STRING_KINDS: ReadonlySet<SyntaxKind | undefined> = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
+const STRING_KINDS: ReadonlySet<SyntaxKind> = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
 function kindAt(tokens: readonly GlobToken[], index: number): SyntaxKind | undefined {
   return tokens[index]?.kind;
@@ -84,7 +84,7 @@ export function readGlobImport(args: readonly GlobToken[]): GlobImport | null {
   return patterns === null || isEager === null ? null : { patterns, isEager };
 }
 
-interface LocatedPattern {
+export interface LocatedPattern {
   readonly isNegated: boolean;
   readonly directory: string;
   /** Relative to the directory, which can have special characters in its name, as `[id]` does. */
@@ -118,12 +118,22 @@ function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: st
   return relative.startsWith(prefix) && path.posix.matchesGlob(relative, pattern);
 }
 
-/** The files that the patterns name, or `null` when a pattern starts with an alias. */
-export function globbedFiles(files: Iterable<string>, patterns: readonly string[], directories: GlobDirectories): string[] | null {
+/** The places that the patterns name, or `null` when a pattern starts with an alias. */
+export function locatePatterns(patterns: readonly string[], directories: GlobDirectories): LocatedPattern[] | null {
   const located = patterns.map((pattern) => locatePattern(pattern, directories));
-  if (located.includes(null)) return null;
-  const [negated, positive] = [true, false].map((isNegated) => (located as LocatedPattern[]).filter((item) => item.isNegated === isNegated));
-  return [...files].filter((file) => (
-    positive!.some((item) => matchesPattern(item, file)) && !negated!.some((item) => matchesPattern(item, file))
-  ));
+  return located.every((item) => item !== null) ? located : null;
+}
+
+/** The matching files, or `null` when there are more than `MAX_GLOB_MATCHES`. */
+export function globbedFiles(files: Iterable<string>, patterns: readonly LocatedPattern[]): string[] | null {
+  const matches = (file: string, isNegated: boolean): boolean => (
+    patterns.some((item) => item.isNegated === isNegated && matchesPattern(item, file))
+  );
+  const matched: string[] = [];
+  for (const file of files) {
+    if (!matches(file, false) || matches(file, true)) continue;
+    if (matched.length === MAX_GLOB_MATCHES) return null;
+    matched.push(file);
+  }
+  return matched;
 }
