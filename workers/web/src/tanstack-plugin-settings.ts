@@ -105,7 +105,8 @@ function stringsOf(tokens: Tokens, name: string): Array<string | null> {
  */
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
-  const calls = pluginCalls(tokens);
+  // The settings of one router belong together, so those of a second one are left out.
+  const calls = pluginCalls(tokens).slice(0, 1);
   const options = calls.flatMap((call) => call.options);
   const others = calls.length > 0 && calls.every(isInPlace) ? [] : withoutImports(tokens);
   return {

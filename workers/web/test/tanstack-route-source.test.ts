@@ -80,6 +80,7 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`const router = { dir: "a" }; ${plugin("{ router }")}`, "a"], [`const options = { dir: "a" }; ${plugin("{ router: options }")}`, "a"],
     [`const shared = { dir: "b" }; ${plugin('{ ...shared, dir: "a" }')}`, "a"], [`const shared = { dir: "b" }; ${plugin("{ ...shared, dir: dir() }")}`, null],
     [`const options = { dir: "a" }; ${plugin("options")}; Array.from([])`, "a"],
+    [`tanstackRouter({ dir: "a" }); tanstackRouter({ dir: "b" });`, "a"], [`tanstackRouter({ other: "a" }); tanstackRouter({ dir: "b" });`, undefined],
     [`const options = { dir }; ${plugin("options")}`, null], [`import { shared, dir } from "./paths"; ${plugin("shared")}`, undefined], ["import { tanstackStart as", undefined], [`const options = {}; ${plugin("options")}`, undefined],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
   ] as const) assert.equal(readPluginSettings(source).stringOf("dir"), expected, source);
