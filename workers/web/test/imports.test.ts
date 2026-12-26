@@ -625,10 +625,8 @@ test("TypeScript paths use the nearest whole-option declaration and its config d
   assert.equal(child.status, "resolved");
   assert.equal(child.targets[0]?.kind, "file");
   assert.equal(child.targets[0]?.kind === "file" ? child.targets[0].absolutePath : null, files[4]);
-  assert.equal(parent.status, "external");
-  assert.equal(parent.precision, "heuristic");
-  assert.equal(parent.targets[0]?.kind, "external_package");
-  assert.equal(parent.targets[0]?.kind === "external_package" ? parent.targets[0].name : null, "@parent");
+  assert.equal(parent.status, "unresolved");
+  assert.equal(parent.reason, "package_name_invalid");
   assert.deepEqual(Object.keys(resolver.typeScriptStaticConfig().paths).filter((key) => key.startsWith("@")), ["@child"]);
 });
 
@@ -1112,6 +1110,151 @@ test("alias misses fall through and package self-reference wins before external 
   assert.doesNotMatch(external.reason ?? "", /path_alias_target_not_found/u);
 });
 
+test("only a specifier that can name an npm package, or that the repository lists, is external", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-package-names-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents = new Map([
+    ["package.json", JSON.stringify({ name: "names", version: "1.0.0", dependencies: { "~declared": "1.0.0" } })],
+    ["package-lock.json", JSON.stringify({
+      lockfileVersion: 3,
+      packages: { "": { name: "names" }, "node_modules/~locked": { version: "1.0.0" } },
+    })],
+    ["tsconfig.json", JSON.stringify({ compilerOptions: { paths: { "#/*": ["./src/*"], "~/*": ["./src/*"] } } })],
+    ["node_modules/~installed/package.json", JSON.stringify({ name: "~installed", version: "1.0.0", main: "index.js" })],
+    ["node_modules/~installed/index.js", "export {};\n"],
+    ["node_modules/unversioned/package.json", JSON.stringify({ name: "unversioned", main: "index.js" })],
+    ["node_modules/unversioned/index.js", "export {};\n"],
+    ["src/main.ts", "export {};\n"],
+  ]);
+  for (const [relative, content] of contents) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const files = [...contents.keys()].map((relative) => path.join(root, relative));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const resolved = async (specifier: string) => {
+    const { status, reason } = await resolver.resolve(rawDependency(specifier), path.join(root, "src", "main.ts"), workspace.packages[0]!);
+    return [status, reason];
+  };
+  for (const specifier of ["@/x", "@", "@scope", "$lib/x", "_components/x", "!!raw-loader!./x", "raw-loader?esModule=false!./x", "node_modules/x", "@/../package.json", "@installed", "@/x?raw", "node_modules?raw"]) {
+    assert.deepEqual([specifier, ...await resolved(specifier)], [specifier, "unresolved", "package_name_invalid"]);
+  }
+  // The scan read the alias, so the reason also names the missing target.
+  assert.deepEqual(await resolved("~/missing"), ["unresolved", "package_name_invalid,path_alias_target_not_found"]);
+  for (const specifier of ["not-declared", "@scope/not-declared", "JSONStream", "virtual:generated", "not-declared?raw", "@scope/not-declared#hash"]) {
+    assert.deepEqual(await resolved(specifier), ["external", "package_not_declared_or_locked,external_package_files_unavailable"], specifier);
+  }
+  // What `node_modules` has is not reported as missing from the manifests, also without a version or a file.
+  assert.deepEqual(await resolved("unversioned"), ["external", "external_package_version_unproven"]);
+  assert.doesNotMatch((await resolved("unversioned/missing"))[1] ?? "", /package_not_declared_or_locked/u);
+  // A bundler query or a fragment does not change which package is meant.
+  for (const suffix of ["", "?raw", "#fragment"]) {
+    assert.deepEqual(await resolved(`~declared${suffix}`), ["external", "external_package_files_unavailable"], suffix);
+    assert.deepEqual(await resolved(`~locked${suffix}`), ["external", "external_package_files_unavailable"], suffix);
+    assert.deepEqual(await resolved(`~installed${suffix}`), ["external", "package_exports_conditions=main"], suffix);
+    // TypeScript keeps the suffix, but the package stays the target.
+    assert.equal((await resolver.resolve(rawDependency(`~installed${suffix}`, { useTypesCondition: true }), path.join(root, "src", "main.ts"), workspace.packages[0]!)).status, "external", suffix);
+  }
+});
+
+test("an alias to a file that TypeScript does not load has the outcome of an asset", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-alias-asset-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "tsconfig.json", "src/logo.svg", "src/main.ts", "src/data.json", "src/locked.json", "package-lock.json"].map((relative) => path.join(root, relative));
+  await mkdir(path.join(root, "src"));
+  await writeFile(files[0]!, JSON.stringify({ name: "assets", dependencies: { data: "^1.0.0" } }));
+  await writeFile(files[1]!, JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"], "*": ["./src/*"] } } }));
+  await writeFile(files[2]!, "<svg/>");
+  await writeFile(files[4]!, "{}");
+  await writeFile(files[5]!, "{}");
+  await writeFile(files[6]!, JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "assets" }, "node_modules/locked": { version: "1.0.0" } } }));
+  await writeFile(files[3]!, "export {};\n");
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  for (const specifier of ["./logo.svg", "@/logo.svg", "@/logo.svg?raw", "@/data.json", "logo.svg"]) {
+    const outcomes = await Promise.all([false, true].map((useTypesCondition) => (
+      resolver.resolve(rawDependency(specifier, { useTypesCondition }), files[3]!, workspace.packages[0]!)
+    )));
+    assert.deepEqual(outcomes.map(({ status, reason }) => [status, reason]), [["resolved", null], ["unresolved", "asset_type_declaration_unavailable"]], specifier);
+  }
+  for (const name of ["data", "locked"]) {
+    assert.equal((await resolver.resolve(rawDependency(name, { useTypesCondition: true }), files[3]!, workspace.packages[0]!)).status, "external", name);
+  }
+});
+
+test("a workspace directory whose name cannot be published gets no published candidate", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-unpublishable-name-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents = new Map([
+    ["package.json", JSON.stringify({ name: "root", workspaces: ["packages/*"] })],
+    ["packages/_components/package.json", JSON.stringify({ name: "_components", main: "index.js" })],
+    ["packages/_components/index.js", "export {};\n"],
+    ["packages/_unnamed/package.json", JSON.stringify({ type: "module", main: "index.js" })],
+    ["packages/_unnamed/index.js", "export {};\n"],
+    ["main.ts", "export {};\n"],
+  ]);
+  const files = [...contents.keys()].map((relative) => path.join(root, relative));
+  for (const [index, content] of [...contents.values()].entries()) {
+    await mkdir(path.dirname(files[index]!), { recursive: true });
+    await writeFile(files[index]!, content);
+  }
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const { status, precision, reason, targets } = await resolver.resolve(rawDependency("_components"), path.join(root, "main.ts"), workspace.packages.find(({ name }) => name === "root")!);
+  assert.deepEqual(targets.map((target) => target.kind === "file" ? target.absolutePath : target.kind), [files[2]]);
+  assert.deepEqual([status, precision, reason], ["resolved", "heuristic", "package_exports_conditions=main"]);
+  const unnamed = await resolver.resolve(rawDependency("_unnamed"), path.join(root, "main.ts"), workspace.packages.find(({ name }) => name === "root")!);
+  assert.deepEqual([unnamed.status, unnamed.reason], ["unresolved", "package_name_invalid"]);
+});
+
+test("a query on a package subpath leads to the file only outside TypeScript", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-package-query-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents = new Map([
+    ["package.json", JSON.stringify({ name: "root", workspaces: ["packages/*"] })],
+    ["packages/app/package.json", JSON.stringify({ name: "app", dependencies: { "@fx/ui": "workspace:*" } })],
+    ["packages/app/main.ts", "export {};\n"],
+    ["packages/ui/package.json", JSON.stringify({ name: "@fx/ui", version: "1.0.0" })],
+    ["packages/ui/component.ts", "export {};\n"],
+    ["packages/ui/types.ts", "export {};\n"],
+  ]);
+  for (const [relative, content] of contents) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const files = [...contents.keys()].map((relative) => path.join(root, relative));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const app = workspace.packages.find((record) => record.name === "app")!;
+  const targetsOf = async (useTypesCondition: boolean, specifier = "@fx/ui/component?raw") => {
+    const dependency = rawDependency(specifier, { useTypesCondition });
+    const { targets } = await resolver.resolve(dependency, path.join(root, "packages/app/main.ts"), app);
+    return targets.map((target) => target.kind === "file" ? path.relative(root, target.absolutePath) : target.kind);
+  };
+  assert.deepEqual(await targetsOf(false), ["packages/ui/component.ts"]);
+  assert.deepEqual(await targetsOf(true), []);
+  // The query is not the path of a file in the package.
+  assert.deepEqual(await targetsOf(true, "@fx/ui?types"), []);
+});
+
+test("a catch-all alias does not settle a name that no package can have", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-catch-all-alias-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const searchFor = async (pattern: string) => {
+    await writeFile(path.join(root, "package.json"), JSON.stringify({ name: "catch-all" }));
+    await writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { [pattern]: ["./types/*"] } } }));
+    await writeFile(path.join(root, "main.ts"), "export {};\n");
+    const files = ["package.json", "tsconfig.json", "main.ts"].map((name) => path.join(root, name));
+    const workspace = await discoverWorkspace(root, files);
+    const resolver = await ModuleResolver.create(workspace, files);
+    const { status, unlocated } = await resolver.resolve(rawDependency("@/x"), files[2]!, workspace.packages[0]!);
+    return [status, unlocated?.complete];
+  };
+  assert.deepEqual(await searchFor("*"), ["unresolved", false]);
+  assert.deepEqual(await searchFor("@/*"), ["unresolved", true]);
+});
+
 test("mixed package export-map and condition keys fail closed", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-mixed-exports-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
@@ -1484,6 +1627,115 @@ test("extracts ESM, CJS, re-export, type-only, literal and computed imports", ()
   ]);
   assert.equal(result.parseErrors.length, 0);
   assert.ok(result.dependencies.every((dependency) => dependency.evidence.start_line > 0 && dependency.evidence.start_column > 0));
+});
+
+test("Flow type imports with a name list keep their dependency", () => {
+  for (const clause of ["import typeof { Foo }", "import type { Foo }"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/source.js", "source.js", `${clause} from "./foo";`);
+    assert.deepEqual([dependencies.map(({ specifier }) => specifier), parseErrors], [["./foo"], []], clause);
+  }
+});
+
+test("module clauses of any length keep their file dependency", () => {
+  const names = Array.from({ length: 2_000 }, (_, index) => `n${index}`);
+  const clause = (count: number, name: (value: string) => string): string => (
+    `{\n${names.slice(0, count).map((value) => `  ${name(value)},\n`).join("")}}`
+  );
+  const source = [
+    ...[62, 63, 64, 2_000].flatMap((count) => [
+      `import ${clause(count, (value) => value)} from "./import-${count}"`,
+      `export ${clause(count, (value) => value)} from "./export-${count}"`,
+    ]),
+    `import ${clause(100, (value) => `${value} as local_${value}`)} from "./renamed"`,
+    `import ${clause(100, (value) => `type ${value}`)} from "./types"`,
+    `import fallback, ${clause(100, (value) => value)} from "./default-and-named"`,
+    "",
+  ].join("\n");
+  const result = extractDependencies("/repo/long.ts", "long.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, specifier }) => [kind, specifier]), [
+    ...[62, 63, 64, 2_000].flatMap((count) => [["import", `./import-${count}`], ["reexport", `./export-${count}`]]),
+    ["import", "./renamed"],
+    ["type_import", "./types"],
+    ["import", "./default-and-named"],
+  ]);
+  assert.deepEqual(result.parseErrors, []);
+});
+
+test("module clauses accept keywords and strings as names", () => {
+  const source = [
+    'import { from as origin, import as load, "a-b" as dashed } from "./names"',
+    'export { default as import, load as export } from "./keywords"',
+    'export * as "every thing" from "./namespace"',
+    "",
+  ].join("\n");
+  const result = extractDependencies("/repo/names.ts", "names.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, specifier, evidence }) => [kind, specifier, evidence.start_column]), [
+    ["import", "./names", 1],
+    ["reexport", "./keywords", 1],
+    ["reexport", "./namespace", 1],
+  ]);
+  assert.deepEqual(result.parseErrors, []);
+});
+
+test("a malformed module clause still leads to its module", () => {
+  const clauses = ["import foo-bar", "import foo.bar", "import [a]", "import a: b", "export [a]", "import { a: b }"];
+  for (const clause of clauses) {
+    const { dependencies } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./module"], clause);
+  }
+  // Where the clause cannot go on, the file is not reported as fully analyzed. The compiler reports an `export`.
+  for (const clause of ["import foo()", "import a = b", "import foo { a }"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
+    assert.deepEqual(dependencies, [], clause);
+    assert.match(parseErrors[0]?.message ?? "", /expected/u, clause);
+  }
+});
+
+test("a template literal names no module", () => {
+  for (const clause of ["import foo", "import { a }", "export *", "export type * as a", "export { a }", "export type { a as b }"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/template.ts", "template.ts", `${clause} from \`./module\`\n`);
+    assert.deepEqual(dependencies, [], clause);
+    assert.deepEqual(parseErrors.map(({ message }) => /module string literal expected/u.test(message)), clause.startsWith("import") ? [true] : [], clause);
+  }
+  const tagged = extractDependencies("/repo/tagged.ts", "tagged.ts", "export default from`./module`\n");
+  assert.deepEqual([tagged.dependencies, tagged.parseErrors], [[], []]);
+  // `export` is also the name of a member, a field or an attribute.
+  for (const source of ["const total = rates.export * quantity;", "class Rates { export\n* names() {} }", 'const link = <Link export {...props} from="a" />;']) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/member.tsx", "member.tsx", `${source}\nexport {};\n`);
+    assert.deepEqual([dependencies, parseErrors], [[], []], source);
+  }
+});
+
+test("the body of an exported declaration is not a list of names", () => {
+  const source = [
+    "export class C {",
+    "  label = from`not-a-module`",
+    '  loaded = require("./loaded")',
+    '  render() { return <p>from "./text"</p> }',
+    "}",
+    "",
+  ].join("\n");
+  const { dependencies } = extractDependencies("/repo/body.tsx", "body.tsx", source);
+  assert.deepEqual(dependencies.map(({ kind, specifier }) => [kind, specifier]), [["require", "./loaded"]]);
+});
+
+test("a module clause does not reach a later statement", () => {
+  const source = [
+    "import Alias = Outer.Inner",
+    'const loaded = require("./loaded")',
+    "export const list = [1]",
+    'label: from "./not-a-module"',
+    'import { malformed: name } from "./malformed"',
+    "import { unfinished",
+    'import { next } from "./next"',
+    "",
+  ].join("\n");
+  const result = extractDependencies("/repo/statements.ts", "statements.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, specifier, evidence }) => [kind, specifier, evidence.start_line]), [
+    ["require", "./loaded", 2],
+    ["import", "./malformed", 5],
+    ["import", "./next", 7],
+  ]);
 });
 
 test("dynamic import options do not change whether the first argument is literal", () => {

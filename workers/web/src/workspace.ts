@@ -90,6 +90,9 @@ export const LOCKFILE_IMPORTER_REASONS: ReadonlySet<string | null> = new Set([
   "package_instance_from_lockfile_override",
 ]);
 
+/** The importer does not declare the package, the lockfile does not list it, and no workspace package has its name. */
+export const UNLISTED_PACKAGE_REASON = "package_not_declared_or_locked";
+
 export interface LockInstance {
   readonly version: string;
   /** A manager-native, repository-relative identity for this exact install instance. */
@@ -283,6 +286,17 @@ function importerPath(owner: PackageRecord): string {
   return normalizeRelative(path.relative(owner.workspaceRoot, owner.relativePath));
 }
 
+/**
+ * Whether a package on npm can have the name, including old names with
+ * capitals. `@/x`, `~/x` and `$lib/x` have the shape of a path alias. A few old
+ * packages break the rule, so what a manifest, a lockfile or an installation
+ * shows wins.
+ */
+export function canNamePackage(name: string): boolean {
+  return name !== "node_modules"
+    && /^(?:@[A-Za-z0-9._-]+\/(?!\.)[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)$/u.test(name);
+}
+
 export function selectPackageInstallCandidates(
   workspace: Workspace,
   owner: PackageRecord,
@@ -292,7 +306,9 @@ export function selectPackageInstallCandidates(
 ): PackageInstallSelection {
   const scopedPackages = workspace.packageByScopeName.get(owner.workspaceRoot);
   const local = (scopedPackages === undefined ? workspace.packageByName.get(name) ?? [] : scopedPackages.get(name) ?? [])
-    .filter((record) => !excludedWorkspacePackageIds.has(record.id));
+    .filter((record) => !excludedWorkspacePackageIds.has(record.id))
+    // The name of a directory such as `_components` is not the name of a package.
+    .filter((record) => hasPackageName(record) || canNamePackage(name));
   if (declared !== null) {
     const explicit = explicitLocalPackages(owner, declared, local, workspace.packages);
     if (explicit !== null) {
@@ -326,12 +342,14 @@ export function selectPackageInstallCandidates(
   const lockedMatches = declared === null
     ? locked
     : locked.filter((instance) => semverSatisfies(instance.version, declared) !== false);
-  const externalInstances = lockedMatches.length > 0
-    ? lockedMatches
-    : [{
-      version: declared ?? "unknown",
-      locator: `${owner.manager}:${name}@${declared ?? "unknown"}`,
-    }];
+  // Beside a workspace package, a name that npm rejects names no published one.
+  const isWorkspaceOnly = declared === null && localMatches.length > 0 && !canNamePackage(name);
+  const assumed = isWorkspaceOnly ? [] : [{
+    version: declared ?? "unknown",
+    locator: `${owner.manager}:${name}@${declared ?? "unknown"}`,
+  }];
+  const externalInstances = lockedMatches.length > 0 ? lockedMatches : assumed;
+  const isAssumed = lockedMatches.length === 0 && assumed.length > 0;
   const candidateCount = localMatches.length + externalInstances.length;
   const mixed = localMatches.length > 0 && externalInstances.length > 0;
   const uncertain = declared === null || (declared !== null && [
@@ -347,8 +365,8 @@ export function selectPackageInstallCandidates(
       ? "workspace_and_external_package_candidates"
       : localMatches.length > 1 ? "multiple_workspace_package_instances"
       : externalInstances.length > 1 ? "multiple_locked_package_instances"
-      : declared === null ? "package_declaration_not_found"
-      : lockedMatches.length === 0 && externalInstances.length > 0 ? "version_from_manifest_range"
+      : declared === null ? (isAssumed ? UNLISTED_PACKAGE_REASON : "package_declaration_not_found")
+      : isAssumed ? "version_from_manifest_range"
       : uncertain && localMatches.length > 0 ? "workspace_package_resolution_not_proven"
       : candidateCount === 0 ? "package_target_not_found"
       : null,
