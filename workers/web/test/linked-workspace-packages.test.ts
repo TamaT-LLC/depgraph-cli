@@ -158,14 +158,10 @@ test("a nearer external install, or a range the link does not cover, keeps both 
 
 test("a nearer alias of another package hides the link", async (context) => {
   const app = { dependencies: { "@fx/lib": "npm:@other/lib@^1.0.0" } };
-  const locks = [
-    bunLock('    "@fx/app/@fx/lib": ["@other/lib@1.2.0", "", {}, "sha512-fixture"],\n', app),
-  ];
-  for (const lock of locks) {
-    const selection = await selectLib(context, { lock, app });
-    assert.equal(selection.externalInstances.length, 1, lock[1]);
-    assert.notEqual(selection.precision, "exact", lock[1]);
-  }
+  const lock = bunLock('    "@fx/app/@fx/lib": ["@other/lib@1.2.0", "", {}, "sha512-fixture"],\n', app);
+  const selection = await selectLib(context, { lock, app });
+  assert.equal(selection.externalInstances.length, 1);
+  assert.notEqual(selection.precision, "exact");
 });
 
 /** The one instance that npm's layout gives, chosen by the lockfile alone or because of an override. */

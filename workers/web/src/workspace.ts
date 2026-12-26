@@ -50,8 +50,7 @@ interface PlacedInstall {
   readonly name: string;
   /** The range that the lockfile was written for. */
   readonly range: string;
-  readonly version: string;
-  readonly locator: string;
+  readonly instance: LockInstance;
   /** Whether the version is outside the range, which takes an override. */
   readonly isOverridden: boolean;
 }
@@ -348,7 +347,7 @@ export function selectPackageInstallCandidates(
     const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importerPath(owner), name));
     const imported = importerSelection(locked, request, lockedImport, scoped?.overrides);
     if (imported !== null) return imported;
-    const placed = placedSelection(locked, request, scoped?.placedInstalls);
+    const placed = placedSelection(locked, request, scoped);
     if (placed !== null) return placed;
     const linkedPackage = linkedWorkspacePackage(scoped, request, localMatches);
     if (linkedPackage !== undefined) {
@@ -425,17 +424,23 @@ function lockedWorkspacePath(linked: LinkedPackage | undefined, request: Install
 }
 
 /** The instance that the lockfile puts where the owner finds it, while the manifest still declares the same range. */
+function placedInstall(scope: WorkspaceScope | undefined, { owner, name, installRange }: InstallRequest): PlacedInstall | undefined {
+  // Every lookup binds the semantic checkpoint to a lockfile fact, so look only where there can be an answer.
+  if (owner.manager !== "npm") return undefined;
+  const placed = scope?.placedInstalls.get(pnpmImporterKey(importerPath(owner), name));
+  return placed?.range === installRange ? placed : undefined;
+}
+
 function placedSelection(
   locked: readonly LockInstance[],
-  { owner, name, installRange }: InstallRequest,
-  placedInstalls: PlacedInstalls | undefined,
+  request: InstallRequest,
+  scope: WorkspaceScope | undefined,
 ): PackageInstallSelection | null {
-  // A name without an instance needs no lookup, which would bind the semantic checkpoint to one more fact.
-  const placed = locked.length === 0 ? undefined : placedInstalls?.get(pnpmImporterKey(importerPath(owner), name));
-  if (placed?.range !== installRange) return null;
+  const placed = locked.length === 0 ? undefined : placedInstall(scope, request);
+  if (placed === undefined) return null;
   return {
     workspacePackages: [],
-    externalInstances: locked.filter(({ locator }) => locator === placed.locator),
+    externalInstances: [placed.instance],
     declaredLocal: false,
     precision: "exact",
     reason: placedReason(placed),
@@ -1130,9 +1135,9 @@ function npmPlacedInstall(
   // A link to a workspace package has no version here.
   const version = npmInstallVersion(packages.get(location ?? ""));
   if (location === undefined || version === null) return [];
-  const locator = npmLocator(name, version, location);
+  const instance = { version, locator: npmLocator(name, version, location) };
   const isOverridden = !mayAccept(installRange, version);
-  return [[pnpmImporterKey(importer, name), { name, range: installRange, version, locator, isOverridden }]];
+  return [[pnpmImporterKey(importer, name), { name, range: installRange, instance, isOverridden }]];
 }
 
 function npmPlacedInstalls(entries: readonly [string, unknown][], importers: LockedImporters): PlacedInstalls {
@@ -1146,12 +1151,10 @@ function npmLocator(name: string, version: string, location: string): string {
   return `npm:${name}@${version}#${normalizeRelative(location)}`;
 }
 
-/** The range that an override gives a package everywhere, or `*` when it has none. */
-function globalOverride(manifest: Record<string, unknown> | null, name: string): string {
-  const overrides = new Map(objectEntries(manifest?.overrides));
-  const override = overrides.get(name);
+/** Whether an override gives the package another version everywhere. */
+function contradictsOverride(override: unknown, version: string): boolean {
   const range = isJsonObject(override) ? override["."] : override;
-  return typeof range === "string" ? range : "*";
+  return typeof range === "string" && !mayAccept(range, version);
 }
 
 /**
@@ -1160,9 +1163,10 @@ function globalOverride(manifest: Record<string, unknown> | null, name: string):
  * importer declares needs an override of the package.
  */
 function explainedInstalls(installs: PlacedInstalls = new Map(), manifest: Record<string, unknown> | null): PlacedInstalls {
-  const overridden = new Set(nestedKeys(manifest?.overrides).map((pattern) => pattern.replace(/(?!^)@.*$/u, "")));
-  return new Map([...installs].filter(([, { name, version, isOverridden }]) => (
-    (!isOverridden || overridden.has(name)) && mayAccept(globalOverride(manifest, name), version)
+  const overrides = new Map(objectEntries(manifest?.overrides));
+  const overridden = new Set(nestedKeys(manifest?.overrides).map((selector) => parsePnpmOverrideSelector(selector).name));
+  return new Map([...installs].filter(([, { name, instance, isOverridden }]) => (
+    (!isOverridden || overridden.has(name)) && !contradictsOverride(overrides.get(name), instance.version)
   )));
 }
 
