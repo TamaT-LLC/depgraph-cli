@@ -661,7 +661,7 @@ fn add_pytest_files(
     files.retain(|file| {
         path_of(file).is_some_and(|path| {
             path.ends_with(".py") && (paths.contains(path) || is_below_any(path, &directories))
-        })
+        }) && test_match_reason(file, false).is_some()
     });
     // 名前でテストと決まらないファイルだけ、宣言と、読んだかどうかを調べる。
     let undecided = files
