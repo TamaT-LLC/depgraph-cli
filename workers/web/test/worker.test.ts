@@ -3573,6 +3573,31 @@ test("Next Pages Router API routes resolve their default export handler", async 
   assert.deepEqual(methodRenders.map((edge) => names.get(edge.target)).sort(), ["GET", "handle"]);
 });
 
+test("Next keeps its graph when an API route renders a class component", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-api-class-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "next-api-class", dependencies: { next: "16.5.3" } }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "preserve", moduleResolution: "bundler", paths: { "@/*": ["./*"] } } }),
+    "emails/mail.tsx": "export class Mail { render() { return null; } }\n",
+    "pages/api/mail.tsx": 'import { Mail } from "../../emails/mail";\nexport default function mail() { return <Mail />; }\n',
+    "pages/api/alias.tsx": 'import { Mail } from "@/emails/mail";\nexport default function alias() { return <Mail />; }\n',
+  };
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+
+  const { events } = await run("next-api-class", root);
+  assert.deepEqual(
+    events.filter((event) => event.diagnostic?.code.startsWith("web.next_")).map((event) => [event.diagnostic.code, event.diagnostic.path]).sort(),
+    [
+      ["web.next_component_import_unresolved", "pages/api/alias.tsx"],
+      ["web.next_component_import_unresolved", "pages/api/mail.tsx"],
+    ],
+  );
+});
+
 test("Next resolves a renamed default export of a page without an API route in the project", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-renamed-page-"));
   context.after(async () => rm(root, { recursive: true, force: true }));

@@ -776,21 +776,25 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   }
 
   const routeContextByPath = new Map(contexts.map((context) => [context.entry.relativeFile, context]));
-  const leadsToOtherUnit = ({ targets }: TypeScriptRawDependencyDelta["sites"][number]): boolean => targets.some((target) => (
-    target.kind === "definition" && definitions.has(target.key) && !isDefinedInUnit(target.key)
+  // Only a symbol can implement a component, and a class is a type.
+  const canBeComponent = (key: string): boolean => (
+    isDefinedInUnit(key) && definitions.get(key)?.graphKind === "symbol"
+  );
+  const leadsToUnlinkedDefinition = ({ targets }: TypeScriptRawDependencyDelta["sites"][number]): boolean => targets.some((target) => (
+    target.kind === "definition" && definitions.has(target.key) && !canBeComponent(target.key)
   ));
   // The loop below reports a relative import without a target, but no import by alias or package name.
   for (const site of input.dependencies.sites) {
     const context = routeContextByPath.get(site.evidence.relativePath);
     if (context?.components.length !== 1 || !context.metadata) continue;
-    if (site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToOtherUnit(site)) continue;
+    if (site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToUnlinkedDefinition(site)) continue;
     const { relativePath, startOffset, endOffset } = site.evidence;
     const source = input.sources.get(relativePath) ?? "";
     if (!jsxTagRoots(context.metadata.sourceFile).has(source.slice(startOffset, endOffset))) continue;
     addDiagnostic({
       severity: "warning",
       code: "web.next_component_import_unresolved",
-      message: `JSX component import ${site.moduleSpecifier} in ${relativePath} leads to a file of another analysis unit`,
+      message: `JSX component import ${site.moduleSpecifier} in ${relativePath} leads to a class or a file of another analysis unit, which the graph cannot link`,
       path: relativePath,
       profile_id: PROFILE_ID,
       evidence: [evidence(relativePath, spanFor(source, startOffset, endOffset), "next_component_import_unresolved")[1]!],
@@ -799,7 +803,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   }
   const componentForImportedDefinition = (key: string, sourceKind: RouteContext["routerKind"]): GraphNode | null => {
     const definition = definitions.get(key);
-    if (!definition || !isDefinedInUnit(key)) return null;
+    if (!definition || !canBeComponent(key)) return null;
     const routeContext = routeContextByPath.get(definition.relativePath);
     const entryKind = routeContext
       ? componentEntryKind(routeContext.entry, routeContext.routerKind)
