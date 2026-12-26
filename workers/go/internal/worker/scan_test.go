@@ -1517,3 +1517,71 @@ func sortedStrings(values map[string]bool) []string {
 	sort.Strings(result)
 	return result
 }
+
+// Issue #810: the protocol rejects a stream that reuses a diagnostic ID for
+// different content, so findings that share a message need one ID per line.
+func TestScanGivesRepeatedDiagnosticsDistinctIDs(t *testing.T) {
+	const goMod = "module example.com/app\n\ngo 1.26\n"
+	tests := map[string]struct {
+		goMod, goWork, source, code string
+		lines                       []int
+	}{
+		"go:generate lines": {
+			source: "//go:generate tool -type=A\n//go:generate tool -type=B\n",
+			code:   "go_generate_not_executed", lines: []int{3, 4},
+		},
+		"identical go:generate lines": {
+			source: "//go:generate tool\n//go:generate tool\n",
+			code:   "go_generate_not_executed", lines: []int{3, 4},
+		},
+		"go.mod tool block": {
+			goMod: "\ntool (\n\texample.com/app/a\n\texample.com/app/b\n)\n",
+			code:  "go_mod_unsupported_directive", lines: []int{6, 7},
+		},
+		"go.mod retract lines": {
+			goMod: "\nretract v1.0.0\nretract v1.0.1\n",
+			code:  "go_mod_unsupported_directive", lines: []int{5, 6},
+		},
+		"go.mod unmatched parentheses": {
+			goMod: "\n)\n)\n",
+			code:  "go_mod_section", lines: []int{5, 6},
+		},
+		"go.mod malformed requirements": {
+			goMod: "\nrequire (\n\texample.com/x\n\texample.com/y\n)\n",
+			code:  "go_mod_require", lines: []int{6, 7},
+		},
+		"go.work godebug block": {
+			goWork: "go 1.26\n\nuse .\n\ngodebug (\n\tpanicnil=1\n\tasynctimerchan=0\n)\n",
+			code:   "go_work_unsupported_directive", lines: []int{6, 7},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, filepath.Join(root, "go.mod"), goMod+test.goMod)
+			writeTestFile(t, filepath.Join(root, "app.go"), "package app\n\n"+test.source)
+			if test.goWork != "" {
+				writeTestFile(t, filepath.Join(root, "go.work"), test.goWork)
+			}
+			result, err := Scan(root)
+			if err != nil {
+				t.Fatalf("Scan() error = %v", err)
+			}
+			byID := map[string]Diagnostic{}
+			var lines []int
+			for _, diagnostic := range result.Diagnostics {
+				if previous, repeated := byID[diagnostic.ID]; repeated && !reflect.DeepEqual(previous, diagnostic) {
+					t.Fatalf("diagnostics share an ID: %+v and %+v", previous, diagnostic)
+				}
+				byID[diagnostic.ID] = diagnostic
+				if diagnostic.Code == test.code {
+					lines = append(lines, diagnostic.Evidence[0].StartLine)
+				}
+			}
+			sort.Ints(lines)
+			if !reflect.DeepEqual(lines, test.lines) {
+				t.Fatalf("%s lines = %v, want %v", test.code, lines, test.lines)
+			}
+		})
+	}
+}

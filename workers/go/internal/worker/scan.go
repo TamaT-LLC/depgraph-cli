@@ -2409,11 +2409,22 @@ func (s *scannerState) result(discoveredFiles int) Result {
 	for index := range result.Diagnostics {
 		if result.Diagnostics[index].ID == "" {
 			diagnostic := &result.Diagnostics[index]
-			diagnostic.ID = s.scopedID("diagnostic", diagnostic.Code, diagnostic.Path, diagnostic.Message)
+			diagnostic.ID = s.diagnosticID(*diagnostic)
 		}
 	}
 	sortResult(&result)
 	return result
+}
+
+// diagnosticID includes the evidence positions because one message can apply to
+// many lines of a file, and the protocol rejects a whole stream that reuses an
+// ID for different content.
+func (s *scannerState) diagnosticID(diagnostic Diagnostic) string {
+	parts := []string{diagnostic.Code, diagnostic.Path, diagnostic.Message}
+	for _, evidence := range diagnostic.Evidence {
+		parts = append(parts, strconv.Itoa(evidence.StartLine), strconv.Itoa(evidence.StartColumn))
+	}
+	return s.scopedID("diagnostic", parts...)
 }
 
 func (s *scannerState) recordCallGraphBoundaryProfile() {
