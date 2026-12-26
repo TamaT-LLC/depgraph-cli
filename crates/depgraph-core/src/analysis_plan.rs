@@ -1106,6 +1106,8 @@ struct RawDependency {
     version: Option<String>,
     kind: AnalysisDependencyKind,
     local_path: Option<String>,
+    /// The Web workspace package that an alias such as `workspace:lib@*` names.
+    workspace_name: Option<String>,
     evidence_path: String,
     external_hint: bool,
 }
@@ -1606,6 +1608,7 @@ fn parse_cargo_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .map(|_| AnalysisDependencyKind::LocalPath)
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
                     local_path,
+                    workspace_name: None,
                     evidence_path: path.to_owned(),
                     external_hint,
                 });
@@ -1665,6 +1668,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         version: fields.get(1).map(|value| (*value).to_owned()),
                         kind: AnalysisDependencyKind::ManifestDependency,
                         local_path: None,
+                        workspace_name: None,
                         evidence_path: path.to_owned(),
                         external_hint: true,
                     });
@@ -1681,6 +1685,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                 version: fields.get(2).map(|value| (*value).to_owned()),
                 kind: AnalysisDependencyKind::ManifestDependency,
                 local_path: None,
+                workspace_name: None,
                 evidence_path: path.to_owned(),
                 external_hint: true,
             }),
@@ -2099,12 +2104,27 @@ fn is_package_archive(path: &str) -> bool {
 /// read `../lib` as `file:../lib`, while a bare `./lib.tgz` stays external.
 /// `declaredLocalPath` in the Web worker applies the same rule.
 fn web_local_path(specifier: &str) -> Option<&str> {
+    if let Some(path) = specifier.strip_prefix("workspace:") {
+        return (path == ".." || path.starts_with("./") || path.starts_with("../")).then_some(path);
+    }
     if matches!(specifier.split('/').next(), Some("." | "..")) {
         return (!is_package_archive(specifier)).then_some(specifier);
     }
     ["file:", "link:", "portal:"]
         .iter()
         .find_map(|protocol| specifier.strip_prefix(protocol))
+}
+
+/// `lib` in the declaration `"alias": "workspace:lib@*"`.
+/// `workspacePackageName` in the Web worker applies the same rule.
+fn web_workspace_alias(specifier: &str) -> Option<&str> {
+    let (name, _) = specifier.strip_prefix("workspace:")?.rsplit_once('@')?;
+    let base = match name.strip_prefix('@') {
+        Some(scoped) => scoped.split_once('/')?.1,
+        None => name,
+    };
+    (!base.is_empty() && !base.starts_with(['.', '_']) && !base.contains(['/', '@']))
+        .then_some(name)
 }
 
 fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
@@ -2157,6 +2177,7 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
                     external_hint: local_path.is_none() && !specifier.starts_with("workspace:"),
                     local_path,
+                    workspace_name: web_workspace_alias(specifier).map(str::to_owned),
                     evidence_path: path.to_owned(),
                 });
             }
@@ -2402,10 +2423,8 @@ fn resolve_manifest_dependency(
         let scope = find_manifest_owner(manifest, units)
             .and_then(|id| web_resolution.scopes.get(&id).cloned())
             .unwrap_or_else(|| parent_directory(&manifest.path).to_owned());
-        if let Some(ids) = web_resolution
-            .name_index
-            .get(&(scope, raw.specifier.clone()))
-        {
+        let name = raw.workspace_name.as_ref().unwrap_or(&raw.specifier);
+        if let Some(ids) = web_resolution.name_index.get(&(scope, name.clone())) {
             if ids.len() == 1 {
                 target = ids.first().cloned();
                 resolution = AnalysisDependencyResolution::Resolved;

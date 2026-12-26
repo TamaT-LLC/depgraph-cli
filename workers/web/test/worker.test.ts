@@ -1542,6 +1542,56 @@ test("a relative directory without file: names the package of the repository", a
   });
 });
 
+test("workspace: names a package through an alias or a relative path", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-workspace-alias-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const dependencies = {
+    lib: "workspace:*",
+    libalias: "workspace:lib@*",
+    libpath: "workspace:../lib",
+    utilalias: "workspace:@x/util@^1.0.0",
+    "@x/util": "workspace:packages/@x/util",
+    root: "workspace:.",
+    absent: "workspace:gone@*",
+    outside: "workspace:../../../outside",
+  };
+  const directories = ["app", "lib", "@x/util"].map((directory) => path.join(root, "packages", directory));
+  const [app, lib, util] = directories as [string, string, string];
+  await Promise.all(directories.map((directory) => mkdir(directory, { recursive: true })));
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "root", version: "1.0.0", packageManager: "pnpm@12.29.0" })),
+    writeFile(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/**\n"),
+    writeFile(path.join(app, "package.json"), JSON.stringify({ name: "app", dependencies })),
+    writeFile(path.join(app, "index.ts"), Object.keys(dependencies).map((name) => `import "${name}";\n`).join("")),
+    writeFile(path.join(lib, "package.json"), JSON.stringify({ name: "lib", version: "1.0.0", main: "index.ts" })),
+    writeFile(path.join(lib, "index.ts"), "export {};\n"),
+    writeFile(path.join(util, "package.json"), JSON.stringify({ name: "@x/util", version: "1.0.0", main: "index.ts" })),
+    writeFile(path.join(util, "index.ts"), "export {};\n"),
+  ]);
+  const result = await run("workspace-alias", root);
+  const locators = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node.locator]));
+  const targetsOf = (kind: string) => Object.fromEntries(result.events
+    .filter((event) => event.site?.kind === kind)
+    .map(({ site }) => [site.specifier, site.resolution_status === "resolved" ? site.target_ids.map((id: string) => locators.get(id)) : site.reason]));
+  const libPackage = ["package://pnpm:workspace:lib@1.0.0#packages/lib"];
+  const utilPackage = ["package://pnpm:workspace:@x/util@1.0.0#packages/@x/util"];
+  const missing = "explicit_local_package_target_not_found";
+  assert.deepEqual(targetsOf("package_dependency"), {
+    lib: libPackage,
+    libalias: libPackage,
+    libpath: libPackage,
+    utilalias: utilPackage,
+    "@x/util": utilPackage,
+    root: ["package://pnpm:workspace:root@1.0.0#."],
+    absent: missing,
+    outside: missing,
+  });
+  const imports = targetsOf("side_effect_import");
+  assert.deepEqual([imports.libalias, imports.libpath], [imports.lib, imports.lib]);
+  assert.match(imports.lib[0], /packages\/lib\/index\.ts/u);
+  assert.deepEqual([imports.absent, imports.outside], [missing, missing]);
+});
+
 test("Yarn manager-native resolution identity preserves same-version install instances", async (context) => {
   const parent = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-yarn-instance-identity-"));
   context.after(async () => rm(parent, { recursive: true, force: true }));
@@ -2323,7 +2373,7 @@ test("references to a workspace package without a located file name the package 
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
   // Each of these searches meets a limit, a `#` target that it does not follow,
   // or a local dependency on an unknown package.
-  const incompleteSearches = new Set(["@demo/lib/many", "aliased", "unbuilt", "#a0", "#a39", "#c0", "#deep"]);
+  const incompleteSearches = new Set(["@demo/lib/many", "unbuilt", "#a0", "#a39", "#c0", "#deep"]);
   // One missing condition drops the edge to the file of another one as well.
   const filesWithoutEdge: Record<string, string[]> = {
     "#partial": ["packages/source/index.ts"],
@@ -2375,8 +2425,7 @@ test("references to a workspace package without a located file name the package 
     unnamed: [target("unnamed", "packages/unnamed/index.*", "packages/unnamed/index/index.*")],
     // The dependency has another name than the package at its path.
     "renamed/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
-    // The worker does not look up the package behind an alias.
-    aliased: [],
+    aliased: [lib],
     // No package is at the path yet.
     unbuilt: [],
     packed: undefined,

@@ -315,7 +315,7 @@ fn cyclic_configs_and_local_lock_entries_do_not_certify_external_imports() -> Re
 
 #[test]
 fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
-    for protocol in ["file:", "link:", "portal:", ""] {
+    for protocol in ["file:", "link:", "portal:", "workspace:", ""] {
         let temp = tempfile::tempdir()?;
         let app = json!({"name": "app", "dependencies": {"ext": format!("{protocol}../../ext")}});
         write(
@@ -347,6 +347,57 @@ fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
         assert!(app.unknown_dependencies, "{protocol}");
         // A change in the package has to reach the units that depend on it.
         assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let declared = [
+        ("alias", "workspace:lib@*", Some("packages/lib")),
+        ("scoped", "workspace:@x/util@^1.0.0", Some("packages/util")),
+        ("lib", "workspace:packages/lib", Some("packages/lib")),
+        ("missing", "workspace:absent@*", None),
+        ("@x/util", "workspace:absent@*", None),
+    ];
+    let dependencies = declared
+        .map(|(name, specifier, _)| (name, specifier))
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    let app = json!({"name": "app", "dependencies": dependencies});
+    let root = r#"{"name":"root","workspaces":["packages/*"]}"#;
+    write(temp.path(), "package.json", root)?;
+    for (directory, manifest) in [
+        ("app", app.to_string()),
+        ("lib", r#"{"name":"lib"}"#.to_owned()),
+        ("util", r#"{"name":"@x/util"}"#.to_owned()),
+    ] {
+        write(
+            temp.path(),
+            &format!("packages/{directory}/package.json"),
+            &manifest,
+        )?;
+        write(
+            temp.path(),
+            &format!("packages/{directory}/index.ts"),
+            "export {};\n",
+        )?;
+    }
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, "packages/app");
+    for (name, specifier, expected) in declared {
+        let [reference] = references(app, name)[..] else {
+            panic!("{specifier} has not exactly one reference");
+        };
+        let target = reference
+            .target_unit_id
+            .as_deref()
+            .and_then(|id| plan.unit(id))
+            .map(|unit| unit.unit_root.as_str());
+        assert_eq!(target, expected, "{name}: {specifier}");
+        let unknown = reference.resolution == AnalysisDependencyResolution::Unknown;
+        assert_eq!(unknown, expected.is_none(), "{name}: {specifier}");
     }
     Ok(())
 }
