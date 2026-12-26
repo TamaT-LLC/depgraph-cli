@@ -83,6 +83,19 @@ test("an unreadable TypeScript config chain is reported and leaves the unit inco
   }
 });
 
+test("a pnpm workspace file that is not read is reported and leaves the scan incomplete", async (context) => {
+  const { root, files } = await writeProject(context, {
+    "package.json": MANIFEST,
+    "pnpm-workspace.yaml": "packages:\n  - *shared\n",
+    "packages/a/package.json": JSON.stringify({ name: "a" }),
+    "packages/a/main.ts": "export const x = 1;\n",
+  });
+  const model = await scan(root, files);
+  const reported = model.diagnostics.filter((diagnostic) => diagnostic.code === "web.pnpm_workspace_unsupported");
+  assert.deepEqual(reported.map((diagnostic) => [diagnostic.severity, diagnostic.path]), [["error", "pnpm-workspace.yaml"]]);
+  assert.equal(model.coverage.completeness.includes("syntax-complete"), false);
+});
+
 test("a package that an ignored workspace pattern may select is incomplete", async (context) => {
   const project = await writeProject(context, {
     "pnpm-workspace.yaml": "packages:\n  - 'packages/@(a|b)'\n",
