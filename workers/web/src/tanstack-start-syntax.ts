@@ -16,6 +16,7 @@ import {
   isVariableStatement,
   NodeFlags,
   type ArrowFunction,
+  type Block,
   type Expression,
   type FunctionDeclaration,
   type FunctionExpression,
@@ -30,7 +31,7 @@ import {
 } from "typescript/unstable/ast";
 import { propertyExpression, propertyName, unwrap, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
-import type { FileName } from "./tanstack-module-names";
+import { boundNames, declaredNames, type FileName } from "./tanstack-module-names";
 
 /** A variable whose value is a chain of calls, or a function that returns one. */
 export interface ChainDeclaration extends FileName, CallChain {
@@ -47,6 +48,8 @@ export interface RouteHandler {
   handler: Node | null;
   middleware: Expression | null;
   node: Node;
+  /** The spreads beside the handler. They can add middleware. */
+  spreads: Node[];
 }
 
 type FunctionNode = ArrowFunction | FunctionExpression | FunctionDeclaration | MethodDeclaration;
@@ -55,15 +58,24 @@ const isFunctionNode = (node: Node): node is FunctionNode => (
   isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node) || isMethodDeclaration(node)
 );
 
-function lastReturned(statement: Statement | undefined): Expression | null {
-  return statement && isReturnStatement(statement) && statement.expression ? withoutTypes(statement.expression) : null;
+function returnCount(node: Node): number {
+  let count = isReturnStatement(node) ? 1 : 0;
+  // The functions inside have returns of their own.
+  node.forEachChild((child) => { if (!isFunctionNode(child)) count += returnCount(child); });
+  return count;
+}
+
+/** The value of the last statement. Another `return` can give another value. */
+function blockValue(block: Block): Expression | null {
+  const last = block.statements.at(-1);
+  return last && isReturnStatement(last) && last.expression && returnCount(block) === 1 ? withoutTypes(last.expression) : null;
 }
 
 /** The value that a function returns in its body or in its last statement. */
 function returnedValue(node: Node): Expression | null {
   const body = isFunctionNode(node) ? node.body : undefined;
   if (!body) return null;
-  return isBlock(body) ? lastReturned(body.statements.at(-1)) : withoutTypes(body);
+  return isBlock(body) ? blockValue(body) : withoutTypes(body);
 }
 
 export function asObject(value: Node | null | undefined): ObjectLiteralExpression | null {
@@ -100,6 +112,17 @@ function functionChains(relativePath: string, statement: Statement): ChainDeclar
   return chain ? [{ ...chain, relativePath, name: statement.name.text, declaration: statement, isConstant: true }] : [];
 }
 
+function localNames(scope: Node): string[] {
+  if (isFunctionNode(scope)) return scope.parameters.flatMap(({ name }) => boundNames(name));
+  return isBlock(scope) ? scope.statements.flatMap(declaredNames) : [];
+}
+
+/** Whether a function around a node binds the name. */
+export function isLocalName(node: Node, name: string): boolean {
+  for (let scope = node.parent; scope; scope = scope.parent) if (localNames(scope).includes(name)) return true;
+  return false;
+}
+
 /** The top-level names of a file that stand for a chain of calls. */
 export function chainDeclarations(relativePath: string, { statements }: SourceFile): ChainDeclaration[] {
   return statements.flatMap((statement) => [...variableChains(relativePath, statement), ...functionChains(relativePath, statement)]);
@@ -119,13 +142,13 @@ function member(object: ObjectLiteralExpression, name: string): Node | null {
   return object.properties.find((item) => isMethodDeclaration(item) && propertyName(item.name) === name) ?? null;
 }
 
-function statedHandler(item: Exclude<ObjectLiteralElementLike, SpreadAssignment>): Pick<RouteHandler, "handler" | "middleware"> {
-  if (isShorthandPropertyAssignment(item)) return { handler: item.name, middleware: null };
-  if (!isPropertyAssignment(item)) return { handler: item, middleware: null };
+function statedHandler(item: Exclude<ObjectLiteralElementLike, SpreadAssignment>): Omit<RouteHandler, "method" | "node"> {
+  if (isShorthandPropertyAssignment(item)) return { handler: item.name, middleware: null, spreads: [] };
+  if (!isPropertyAssignment(item)) return { handler: item, middleware: null, spreads: [] };
   const value = withoutTypes(item.initializer);
   return isObjectLiteralExpression(value)
-    ? { handler: member(value, "handler"), middleware: propertyExpression(value, "middleware") }
-    : { handler: value, middleware: null };
+    ? { handler: member(value, "handler"), middleware: propertyExpression(value, "middleware"), spreads: value.properties.filter(isSpreadAssignment) }
+    : { handler: value, middleware: null, spreads: [] };
 }
 
 function routeHandler(item: ObjectLiteralElementLike): RouteHandler | null {
@@ -157,7 +180,7 @@ function handlersIn(value: Node): RouteHandlers {
   if (!object) return { handlers: [], unread: [value] };
   return {
     handlers: object.properties.flatMap((item) => routeHandler(item) ?? []),
-    unread: object.properties.filter((item) => !routeHandler(item)),
+    unread: object.properties.flatMap((item) => routeHandler(item)?.spreads ?? [item]),
   };
 }
 

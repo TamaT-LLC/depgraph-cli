@@ -399,16 +399,17 @@ test("observed stubs correlate to safe server functions, handlers, routes, middl
     },
     {
       id: "edge:global-middleware", source: route.id, target: globalMiddleware.id, kind: "uses_middleware", site_id: null,
-      phase: "semantic", environment: "server", profile_id: provenance.profile_id, condition,
-      resolution_status: "resolved", precision: "exact", generated: false,
-      evidence: [{ kind: "semantic", extractor: "test", extractor_version: "1", path: "src/start.ts", start_line: 1, start_column: 1, end_line: 1, end_column: 2, properties: { occurrence_kind: "tanstack_start_global_request_middleware" } }],
+      phase: "semantic", environment: "server", profile_id: provenance.profile_id,
+      condition: { op: "all", conditions: [{ op: "eq", key: "tanstack.start.middleware_scope", value: "global-request" }] },
+      resolution_status: "resolved", precision: "exact", generated: false, evidence: [],
     },
   ];
   const delta = buildTanStackStartObservedGraph({
     observation,
     provenance,
     baseNodes: [definition, serverFunction, handler, route, middleware, sameName, globalMiddleware],
-    baseEdges,
+    // The store keeps the evidence apart from the edges.
+    baseEdges: baseEdges.map(({ evidence: _evidence, ...edge }) => edge as GraphEdge),
   });
   const observed = delta.nodes.find((node) => node.kind === "server_function" && node.properties.production_rpc_id === "rpc");
   assert.ok(observed);

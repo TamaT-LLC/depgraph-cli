@@ -79,7 +79,7 @@ function listedNames({ exportClause, moduleSpecifier }: ExportDeclaration): Arra
   });
 }
 
-function boundNames(name: BindingName): string[] {
+export function boundNames(name: BindingName): string[] {
   if (isIdentifier(name)) return [name.text];
   return name.elements.flatMap((element) => (isBindingElement(element) && element.name ? boundNames(element.name) : []));
 }
@@ -89,7 +89,7 @@ const isNamedDeclaration = (statement: Statement): statement is FunctionDeclarat
 );
 
 /** The names that a declaration adds to its file. */
-function declaredNames(statement: Statement): string[] {
+export function declaredNames(statement: Statement): string[] {
   if (isVariableStatement(statement)) return statement.declarationList.declarations.flatMap(({ name }) => boundNames(name));
   return isNamedDeclaration(statement) && statement.name ? [statement.name.text] : [];
 }

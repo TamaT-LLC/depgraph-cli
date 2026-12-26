@@ -1340,9 +1340,15 @@ function observedCondition(environment: TanStackBuildEnvironment, properties: Re
   return frameworkBuildCondition(environment, properties);
 }
 
+/** Whether a condition states one of the values. */
+function statesValue(condition: Condition, key: string, values: readonly string[]): boolean {
+  if (condition.op === "all") return condition.conditions.some((item) => statesValue(item, key, values));
+  return condition.op === "eq" && condition.key === key && values.includes(String(condition.value));
+}
+
 /** Whether only the start file loads the middleware. No output tells the routes and the functions that it runs for. */
-function isGlobalMiddleware({ evidence }: GraphEdge): boolean {
-  return String(evidence[0]?.properties?.occurrence_kind).startsWith("tanstack_start_global_");
+function isGlobalMiddleware({ condition }: GraphEdge): boolean {
+  return statesValue(condition, "tanstack.start.middleware_scope", ["global-request", "global-function"]);
 }
 
 function addObservedRelation(
