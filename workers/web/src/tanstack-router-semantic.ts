@@ -551,6 +551,11 @@ function literalTargets(expression: Expression): string[] {
   return branches.map(typedLiteral).filter((candidate) => candidate !== null);
 }
 
+/** An empty target stays on its origin, as `.` does. A site cannot have an empty specifier. */
+function navigationSpecifier(targets: readonly string[]): string {
+  return targets.length === 0 ? "<dynamic-route>" : targets.map((target) => target || ".").join(" | ");
+}
+
 /** Two trees of one package can use the same route ID for different URLs. Such an ID gets null. */
 function withoutConflicts(urls: ReadonlyArray<readonly [string, string]>): ReadonlyMap<string, string | null> {
   const known = new Map<string, string | null>();
@@ -1228,7 +1233,7 @@ export function collectTanStackRouterSemanticDelta(
       source,
       [input.unknownTarget()],
       kind,
-      values.join(" | ") || "<dynamic-route>",
+      navigationSpecifier(values),
       relativePath,
       spanFor(sourceText, place),
       condition(environment, { "tanstack.navigation": kind }),
@@ -1241,7 +1246,7 @@ export function collectTanStackRouterSemanticDelta(
       source,
       targets,
       kind,
-      values.join(" | "),
+      navigationSpecifier(values),
       relativePath,
       spanFor(sourceText, place),
       condition(environment, { "tanstack.navigation": kind }),

@@ -86,6 +86,7 @@ test("a relative target starts from the route or the path that the code states",
       export function LinkFromRoute() { return <Link from={Route.fullPath} to="..">x</Link>; }
       export function hookFrom() { const go = useNavigate({ from: "/posts" }); go({ to: "./$id" }); go({ from: "/team/edit", to: ".." }); }
       export function routeOrigin() { Route.useNavigate()({ to: "." }); }
+      export function empty() { Route.useNavigate()({ to: "" }); }
       export function pathless() { team.useNavigate()({ to: ".." }); }
       export function LinkFromId() { return <Link from={Route.id} to="..">x</Link>; }
       export function byId() { throw team.redirect({ to: ".." }); }
@@ -99,7 +100,7 @@ test("a relative target starts from the route or the path that the code states",
     `,
   });
   assert.deepEqual(navigations(model), [
-    "Browser -> ?", "LinkFrom -> /posts", "LinkFromId -> ?", "LinkFromRoute -> /posts", "Masked -> /posts/$id", "byId -> ?", "hiddenFrom -> ?", "hookFrom -> /posts/$id", "hookFrom -> /team", "named -> /login", "named -> ?", "otherRoute -> ?", "partlyKnown -> ?", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
+    "Browser -> ?", "LinkFrom -> /posts", "LinkFromId -> ?", "LinkFromRoute -> /posts", "Masked -> /posts/$id", "byId -> ?", "empty -> /posts/$id", "hiddenFrom -> ?", "hookFrom -> /posts/$id", "hookFrom -> /team", "named -> /login", "named -> ?", "otherRoute -> ?", "partlyKnown -> ?", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
   ]);
   assert.deepEqual(navigations(model, "masks_to"), ["Masked -> /team"]);
 });
