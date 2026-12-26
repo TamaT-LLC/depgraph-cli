@@ -1058,7 +1058,7 @@ fn is_web_framework_config_path(path: &str) -> bool {
     matches!(
         web_config_stem(path),
         Some("next" | "astro" | "vite" | "tanstack" | "router")
-    )
+    ) || path.rsplit('/').next() == Some("tsr.config.json")
 }
 
 /// Configs that can also declare virtual routes, which are semantic output.
@@ -1069,7 +1069,11 @@ fn is_web_route_config_path(path: &str) -> bool {
 fn web_config_stem(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let (stem, extension) = name.rsplit_once(".config.")?;
-    matches!(extension, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs").then_some(stem)
+    matches!(
+        extension,
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts"
+    )
+    .then_some(stem)
 }
 
 fn source_batch_auxiliary_paths(
@@ -1786,6 +1790,8 @@ mod tests {
                 r#"{"extends":"../../tsconfig.base.json"}"#,
             ),
             ("packages/b/astro.config.ts", "export default {};\n"),
+            ("packages/b/vite.config.mts", "export default {};\n"),
+            ("packages/b/tsr.config.json", "{}"),
             ("packages/b/src/index.ts", "export const b = 1;\n"),
         ] {
             let path = root.join(path);
@@ -1819,6 +1825,8 @@ mod tests {
             ("packages/a/next.config.mjs", "packages/a"),
             ("packages/a/tsconfig.json", "packages/a"),
             ("packages/b/astro.config.ts", "packages/b"),
+            ("packages/b/vite.config.mts", "packages/b"),
+            ("packages/b/tsr.config.json", "packages/b"),
             ("packages/b/tsconfig.json", "packages/b"),
         ] {
             assert_eq!(owner_of(path), [owner], "{path}");
@@ -1830,7 +1838,13 @@ mod tests {
         ] {
             assert_eq!(owner_of(path).len(), 1, "{path}: {syntax:?}");
         }
-        assert_eq!(assigned("semantic")?, []);
+        assert_eq!(
+            assigned("semantic")?,
+            [(
+                "packages/b/vite.config.mts".to_owned(),
+                "packages/b".to_owned()
+            )]
+        );
         Ok(())
     }
 

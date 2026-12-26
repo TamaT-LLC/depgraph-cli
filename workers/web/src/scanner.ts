@@ -2,6 +2,7 @@ import { externalDeclarationRequests, loadExternalDeclarations } from "./externa
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
+import { isConfigOf, isMetadataConfig } from "./config-files";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
@@ -1830,7 +1831,7 @@ function metadataFiles(allFiles: string[], root: string): string[] {
       return name === "package.json"
         || /^(?:pnpm-workspace\.(?:yaml|yml)|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json|\.pnp\.cjs)$/u.test(name)
         || isTypeScriptConfigPath(name)
-        || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(name);
+        || isMetadataConfig(name);
     })
     .map((file) => normalizeRelative(path.relative(root, file)))
     .sort();
@@ -1838,7 +1839,7 @@ function metadataFiles(allFiles: string[], root: string): string[] {
 
 function configFiles(allFiles: string[], root: string): string[] {
   return allFiles
-    .filter((file) => /^(?:next|astro|vite|tanstack|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)) || path.basename(file) === ".pnp.cjs")
+    .filter((file) => isConfigOf(file, ["next", "astro", "vite", "tanstack", "webpack", "rollup"]) || path.basename(file) === ".pnp.cjs")
     .map((file) => normalizeRelative(path.relative(root, file)))
     .sort();
 }
@@ -2518,7 +2519,7 @@ function viteOnlyFile(relativePath: string, specifier: string, sources: Readonly
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
   return new Set(unit.auxiliary_paths.filter((relative) => {
-    if (!/(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(relative)) return false;
+    if (!isConfigOf(relative, ["vite", "tanstack", "router"])) return false;
     return tanStackDependency(owningPackage(workspace, path.resolve(root, relative))) === "tanstack-router";
   }));
 }
