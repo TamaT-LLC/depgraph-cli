@@ -120,6 +120,8 @@ interface LocatedPattern {
 export interface LocatedGlob {
   readonly included: readonly LocatedPattern[];
   readonly excluded: readonly LocatedPattern[];
+  /** The deepest directory that holds every match. Vite starts from it. */
+  readonly base: string;
 }
 
 interface GlobDirectories {
@@ -167,12 +169,6 @@ function locatePattern(text: string, { source, project }: GlobDirectories, anywh
   return pattern.startsWith("**") ? locatedPattern(anywhere, pattern) : null;
 }
 
-/** The pattern, and one for the contents: an excluded directory excludes everything in it. */
-function exclusionsOf({ directory, pattern, prefix }: LocatedPattern): LocatedPattern[] {
-  const itself = pattern.replace(/\/$/u, "");
-  return [itself, `${itself}/**`].map((excluded) => ({ directory, pattern: excluded, prefix: prefix.replace(/\/$/u, "") }));
-}
-
 function commonDirectory(left: string, right: string): string {
   return isWithinRoot(left, right) ? left : commonDirectory(path.dirname(left), right);
 }
@@ -183,7 +179,6 @@ function fixedDirectory({ directory, prefix }: LocatedPattern): string {
   return path.basename(fixed).includes(".") ? path.dirname(fixed) : fixed;
 }
 
-/** The deepest directory that holds every match. Vite starts from it. */
 function baseOf(included: readonly LocatedPattern[], project: string): string {
   return included.length === 0 ? project : included.map(fixedDirectory).reduce(commonDirectory);
 }
@@ -199,8 +194,9 @@ export function locateGlob(patterns: readonly string[], directories: GlobDirecto
   const exclusions = patterns.filter((pattern) => pattern.startsWith("!"));
   const included = locatePatterns(patterns.filter((pattern) => !exclusions.includes(pattern)), directories, directories.project);
   if (included === null) return "glob_alias_unsupported";
-  const excluded = locatePatterns(exclusions.map((pattern) => pattern.slice(1)), directories, baseOf(included, directories.project));
-  return excluded === null ? "glob_alias_unsupported" : { included, excluded: excluded.flatMap(exclusionsOf) };
+  const base = baseOf(included, directories.project);
+  const excluded = locatePatterns(exclusions.map((pattern) => pattern.replace(/^!(.*?)\/?$/u, "$1")), directories, base);
+  return excluded === null ? "glob_alias_unsupported" : { included, excluded, base };
 }
 
 /** `matchesGlob` ignores case on macOS and Windows, and Vite does not. So capital letters become characters without case. */
@@ -214,9 +210,15 @@ function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: st
   return relative.startsWith(prefix) && path.posix.matchesGlob(withoutCase(relative), withoutCase(pattern));
 }
 
-function isGlobbed(file: string, { included, excluded }: LocatedGlob): boolean {
-  const matches = (pattern: LocatedPattern): boolean => matchesPattern(pattern, file);
-  return included.some(matches) && !excluded.some(matches);
+/** The path and the directories around it, up to the base. */
+function pathsBelow(base: string, below: string): string[] {
+  return below === base || !isWithinRoot(base, below) ? [] : [below, ...pathsBelow(base, path.dirname(below))];
+}
+
+/** An excluded directory excludes everything in it. */
+function isGlobbed(file: string, { included, excluded, base }: LocatedGlob): boolean {
+  return included.some((pattern) => matchesPattern(pattern, file))
+    && !pathsBelow(base, file).some((below) => excluded.some((pattern) => matchesPattern(pattern, below)));
 }
 
 /** The matching files, or `null` when there are more than `MAX_GLOB_MATCHES`. */

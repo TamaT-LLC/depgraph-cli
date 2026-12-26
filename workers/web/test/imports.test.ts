@@ -2057,6 +2057,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   for (const exclusion of ["!./deep", "!./deep/", "!**/deep"]) {
     assert.deepEqual(await sitesOf("./**/*.ts", exclusion), ["resolved ./a.ts"], exclusion);
   }
+  assert.deepEqual(await sitesOf("./deep/**/*.ts", "!./*"), ["resolved ./deep/b.ts"], "Vite starts inside the excluded directory");
   assert.deepEqual(await sitesOf("!./a.ts"), []);
   assert.deepEqual(await sitesOf("./missing/*.ts"), []);
   assert.deepEqual(await sitesOf("./*.ts", "@/pages/*.ts"), ["unresolved glob_alias_unsupported"]);
