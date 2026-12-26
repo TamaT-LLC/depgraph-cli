@@ -1576,7 +1576,7 @@ test("Yarn fallback locators are independent of descriptor order and checkout pa
 test("Yarn local targets are read below a checkout with punctuation in its name", async (context) => {
   const parent = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-yarn-checkout-name-"));
   context.after(async () => rm(parent, { recursive: true, force: true }));
-  for (const name of ["my-app", "my.app (1)"]) {
+  await Promise.all(["my-app", "my.app (1)"].map(async (name) => {
     const root = path.join(parent, name);
     await mkdir(root);
     await Promise.all([
@@ -1588,7 +1588,7 @@ test("Yarn local targets are read below a checkout with punctuation in its name"
     const twin = result.events.find((event) => event.node?.kind === "external_system" && event.node.display_name === "twin")?.node;
     assert.match(twin?.properties.locator, /\.\/packages\/twin$/u, name);
     assert.doesNotMatch(twin.properties.locator, /elsewhere/u, name);
-  }
+  }));
 });
 
 test("pnpm peer contexts remain separate lock instances and graph nodes", async () => {
