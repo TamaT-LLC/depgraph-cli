@@ -6,9 +6,8 @@ below. Copy one privileged profile only when its effects are required; do not
 register several profiles for the same repository as an accidental privilege
 fallback.
 
-The examples target the `v0.8.0` release candidate, which uses Store schema `20`
-and retains the v0.6.0 code-health contract/API. Until its official Release
-and matching post-publish evidence exist, `v0.7.8` is the published stable.
+The examples target the published `v0.8.0` Release, which uses Store schema `20`
+and retains the v0.6.0 code-health contract/API.
 The published `v0.5.4` package is an immutable historical schema-17 baseline.
 Keep binaries, workers, and compiler packs from the same release; a schema-20
 Store must never be opened by the v0.5.4 or v0.6.x–v0.7.6 binaries.
