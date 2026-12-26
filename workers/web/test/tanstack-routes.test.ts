@@ -363,6 +363,22 @@ test("a comment does not make a file the parent", async (context) => {
   assert.deepEqual(parentFiles([model], true), ["src/routes/posts.$id.tsx -> src/routes/posts.tsx"]);
 });
 
+test("a comment in a helper does not state a parent route", async (context) => {
+  for (const comment of [
+    '// createFileRoute("/posts")',
+    '/*\nexport const Route = createFileRoute("/posts")({});\n*/',
+    '/** Links to `createFileRoute("/posts")`. */',
+  ]) {
+    const root = await project(context, {
+      "package.json": manifest("comment"),
+      "src/routes/__root.tsx": rootRoute,
+      "src/routes/links.ts": `${comment}\nexport const pageSize = 20;`,
+      "src/routes/posts.$id.tsx": fileRoute("/posts/$id"),
+    });
+    assert.deepEqual(parentFiles([await scanWhole(root)], false), ["src/routes/posts.$id.tsx -> src/routes/__root.tsx"], comment);
+  }
+});
+
 test("a package below the routes does not take a parent from the package around it", async (context) => {
   const root = await project(context, {
     "package.json": manifest("outer"),

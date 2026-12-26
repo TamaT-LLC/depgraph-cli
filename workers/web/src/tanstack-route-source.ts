@@ -1,5 +1,5 @@
 import { SyntaxKind } from "typescript/unstable/ast";
-import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
+import { scanTypeScriptSyntaxTokens, scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
 
 type Tokens = readonly TypeScriptSyntaxToken[];
 type Kinds = ReadonlySet<SyntaxKind | undefined>;
@@ -29,6 +29,7 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
   "FileRoute", "RootRoute", "rootRouteWithContext",
 ]);
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
+const COMMENT_KINDS: Kinds = new Set([SyntaxKind.SingleLineCommentTrivia, SyntaxKind.MultiLineCommentTrivia]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
 function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
@@ -114,4 +115,13 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
   const exported = exportedRouteVariable(tokens);
   if (!exported) return laterDeclaredRoute(tokens) ?? null;
   return exported.declarationIndex === null ? undefined : declaredRoute(tokens, exported.declarationIndex);
+}
+
+/**
+ * The comments of a file. One without an end is left out, because the scanner
+ * can take a regular expression such as `/\/*$/` for its start.
+ */
+export function scanClosedComments(source: string, jsx: boolean): TypeScriptSyntaxToken[] {
+  return scanTypeScriptSyntaxTokensWithTrivia(source, jsx)
+    .filter(({ kind, unterminated }) => COMMENT_KINDS.has(kind) && !unterminated);
 }
