@@ -247,7 +247,7 @@ export interface TypeScriptSyntaxToken {
 
 type Token = TypeScriptSyntaxToken;
 
-function span(
+export function span(
   source: string,
   startOffset: number,
   endOffset: number,
@@ -631,11 +631,11 @@ export function extractPotentialTypeScriptModuleSpecifiers(
   return [...specifiers].sort(compareUtf8);
 }
 
-function isStringToken(token: Token | undefined): token is Token {
+export function isStringToken(token: Token | undefined): token is Token {
   return token?.kind === SyntaxKind.StringLiteral || token?.kind === SyntaxKind.NoSubstitutionTemplateLiteral;
 }
 
-function matchingParen(tokens: readonly Token[], openIndex: number): number | null {
+export function matchingParen(tokens: readonly Token[], openIndex: number): number | null {
   let depth = 0;
   for (let index = openIndex; index < tokens.length; index += 1) {
     if (tokens[index]!.kind === SyntaxKind.OpenParenToken) depth += 1;
@@ -647,7 +647,7 @@ function matchingParen(tokens: readonly Token[], openIndex: number): number | nu
   return null;
 }
 
-function isMemberName(tokens: readonly Token[], index: number): boolean {
+export function isMemberName(tokens: readonly Token[], index: number): boolean {
   const previous = tokens[index - 1]?.kind;
   return previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken;
 }
@@ -813,6 +813,31 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   )) === index);
 }
 
+interface TokenizedSource {
+  readonly prepared: PreparedSource;
+  readonly tokens: readonly Token[];
+}
+
+/**
+ * Astro input is a masked script frontmatter even when the component body
+ * contains JSX-like markup. Native TSX/JSX files must use the JSX lexical
+ * variant so closing tags and JSX tokens are not reinterpreted as JS.
+ */
+function languageVariantOf(extension: string): LanguageVariant {
+  return extension === ".tsx" || extension === ".jsx" ? LanguageVariant.JSX : LanguageVariant.Standard;
+}
+
+export function tokenizeSource(
+  absoluteFile: string,
+  source: string,
+  preScannedTokens?: readonly TypeScriptSyntaxToken[],
+): TokenizedSource {
+  const prepared = prepareSource(absoluteFile, source);
+  const extension = path.extname(absoluteFile).toLowerCase();
+  const scanned = extension === ".astro" ? undefined : preScannedTokens;
+  return { prepared, tokens: scanned ?? scanTokens(prepared.input, languageVariantOf(extension)) };
+}
+
 export function extractDependencies(
   absoluteFile: string,
   relativePath: string,
@@ -824,16 +849,7 @@ export function extractDependencies(
   parseErrors: Array<{ message: string; evidence: Evidence }>;
   fallbackReason?: string;
 } {
-  const prepared = prepareSource(absoluteFile, source);
-  const input = prepared.input;
-  const extension = path.extname(absoluteFile).toLowerCase();
-  // Astro input is a masked script frontmatter even when the component body
-  // contains JSX-like markup. Native TSX/JSX files must use the JSX lexical
-  // variant so closing tags and JSX tokens are not reinterpreted as JS.
-  const languageVariant = extension === ".tsx" || extension === ".jsx" ? LanguageVariant.JSX : LanguageVariant.Standard;
-  const tokens = preScannedTokens !== undefined && extension !== ".astro"
-    ? preScannedTokens
-    : scanTokens(input, languageVariant);
+  const { prepared, tokens } = tokenizeSource(absoluteFile, source, preScannedTokens);
   const dependencies: RawDependency[] = [];
   const matchedTypeOnlyRanges = new Set<number>();
   function add(
@@ -1116,7 +1132,7 @@ interface PackageEntrySelection {
 type ModuleResolutionKind = "import" | "require";
 
 function moduleResolutionKind(dependencyKind: string): ModuleResolutionKind {
-  return ["require", "require_call", "import_equals", "type_import_equals"].includes(dependencyKind)
+  return ["require", "require_call", "require_resolve", "import_equals", "type_import_equals"].includes(dependencyKind)
     ? "require"
     : "import";
 }

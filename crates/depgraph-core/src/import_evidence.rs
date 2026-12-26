@@ -223,7 +223,8 @@ fn project_site_only(properties: &Value, site: ImportSiteHint<'_>) -> Option<Imp
     // string qualify. Semantic site kinds always carry evidence properties, and
     // e.g. `rust_use` specifiers embed the alias rather than the target path.
     let (binding_kind, type_only) = match site.kind {
-        "import" => (None, false),
+        // The last three name a module without binding or loading it.
+        "import" | "module_url" | "import_meta_resolve" | "require_resolve" => (None, false),
         "side_effect_import" => (Some(ImportBindingKind::SideEffect), false),
         "dynamic_import" => (Some(ImportBindingKind::Dynamic), false),
         "require" => (Some(ImportBindingKind::Require), false),

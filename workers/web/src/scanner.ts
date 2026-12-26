@@ -16,6 +16,7 @@ import {
   type TypeScriptSyntaxToken,
   type UnlocatedTargets,
 } from "./imports";
+import { createModuleReferenceResolver, extractModuleReferences } from "./module-references";
 import { nodeBuiltinCliFlag } from "./node-builtins";
 import { analysisContentHash } from "./source-fingerprint";
 import {
@@ -3315,6 +3316,7 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
+  const resolveReference = createModuleReferenceResolver(allFiles);
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
@@ -3412,8 +3414,12 @@ export async function scan(
         evidence: [syntaxEvidence(source, relative, diagnostic.startOffset, diagnostic.endOffset)],
       });
     }
-    for (const dependency of extraction.dependencies) {
-      const resolved = await resolver.resolve(dependency, file, owner);
+    const references = new Set(extractModuleReferences(file, relative, source, scannedCodeTokensByPath.get(relative)));
+    for (const dependency of [...extraction.dependencies, ...references]) {
+      const resolved = references.has(dependency)
+        ? await resolveReference(dependency, file, (specifier) => resolver.resolve({ ...dependency, specifier }, file, owner))
+        : await resolver.resolve(dependency, file, owner);
+      if (resolved === null) continue;
       const resolution = dependency.precisionHint && resolved.precision === "exact"
         ? { ...resolved, precision: "heuristic" as const, reason: resolved.reason ?? "astro_compiler_tokenizer_fallback" }
         : resolved;

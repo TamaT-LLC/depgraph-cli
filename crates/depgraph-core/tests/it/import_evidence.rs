@@ -225,6 +225,9 @@ fn site_specifier_only_fallback_covers_syntax_and_go_import_sites() {
         ),
         ("dynamic_import", Some(ImportBindingKind::Dynamic), false),
         ("require", Some(ImportBindingKind::Require), false),
+        ("module_url", None, false),
+        ("import_meta_resolve", None, false),
+        ("require_resolve", None, false),
         ("type_import", None, true),
         (
             "type_import_equals",

@@ -935,6 +935,7 @@ safe scan は、ADR-006 に従い、depgraph に同梱された checksum 検証�
 Issue #47ではこのcall sliceを`definition-import-type-call-graph-v2`へ更新した。immutable local `const`のdirect callable、alias、完全なconditional branchを漏れなくcanonical definitionへ写像できる場合だけ`typescript-closed-local-call-flow-v1`のcandidate `may_call`を出力する。`typescript-closed-local-fresh-instance-flow-v1`は、zero-argument `new Class()`だけのclosed finite flow（direct expressionまたはconditional）、non-inheriting plain class declaration、class上のdecorator/constructor/field/accessor/static block/non-method member不在、direct own method、解析対象のnonoptional direct method/tag invocationだけというreceiverの唯一のnon-declaration useをすべて証明できる場合だけ使う。いずれもcandidateが1件でも`resolved`へ昇格せず、partial/mutable flow、parameter、field、return、candidate-receiver constructor/argument、inheritance、receiver alias/property read/write/argument/return/capture/escape/second use、interface、open receiver、overload、broken callは部分候補を出さずunknown targetのreason付き`unresolved`に留める。`semantic-complete`は引き続き付与しない。
 
 - import / export / re-export / type-only / `require` / literal dynamic import を抽出する
+- `new URL(x, import.meta.url)`、`import.meta.resolve(x)`、`require.resolve(x)` の参照先を、site kind が `module_url`、`import_meta_resolve`、`require_resolve` の `lazy_imports` edge にする。これらの式は参照先を読み込まないので、dynamic import（`dynamic_import`）とは site kind で区別する
 - template / computed import は有限候補または unresolved site とする
 - workspace と lockfile から npm / pnpm / Yarn / Bun の package instance を生成する
 - pnpm peer dependency や Yarn PnP は `name@version` ではなく locator 単位で識別する
