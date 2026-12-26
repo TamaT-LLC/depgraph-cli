@@ -330,6 +330,10 @@ pub(crate) fn map_ordered_rows<R: Send, O: Send>(
     )
 }
 
+/// A batch ends with the row that reaches this many bytes, so that the batches
+/// in flight stay small when the rows are large.
+const BATCH_BYTES: usize = 16 * 1024;
+
 fn in_batches(
     table: &RecordTable,
     hand_over: &mut dyn FnMut(RowBatch) -> Result<()>,
@@ -338,7 +342,7 @@ fn in_batches(
     let mut batch = RowBatch::new(table);
     let visited = visit_rows(&mut |row| {
         batch.push(row)?;
-        if batch.len() == CHUNK_ITEMS {
+        if batch.len() == CHUNK_ITEMS || batch.byte_len() >= BATCH_BYTES {
             hand_over(std::mem::replace(&mut batch, RowBatch::new(table)))?;
         }
         Ok(())

@@ -17,8 +17,8 @@ const MIN_ITEMS_PER_THREAD: usize = 512;
 const MAX_THREADS: usize = 8;
 /// Items handed to a thread at a time.
 pub(crate) const CHUNK_ITEMS: usize = 128;
-/// Finished or waiting chunks per thread, which bounds the memory in flight.
-const WAITING_CHUNKS: usize = 2;
+/// Chunks that each queue of a thread holds, which bounds the memory in flight.
+const WAITING_CHUNKS: usize = 1;
 
 /// Threads worth using for `items` items.
 fn thread_count(items: usize) -> usize {

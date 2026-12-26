@@ -340,7 +340,8 @@ referenced_runtime_sessions(id) AS (
 )";
 
 const SEAL_BUFFER_CAPACITY: usize = 64 * 1024;
-const SEAL_WAITING_CHUNKS: usize = 16;
+/// Bounds the memory in flight.
+const SEAL_WAITING_CHUNKS: usize = 4;
 const SEAL_TAG_ROW: &[u8] = b"\0\0\0\0\0\0\0\x03row";
 const SEAL_TAG_NULL: &[u8] = b"\0\0\0\0\0\0\0\x04null";
 const SEAL_TAG_INTEGER: &[u8] = b"\0\0\0\0\0\0\0\x07integer";
