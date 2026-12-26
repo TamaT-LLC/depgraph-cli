@@ -5,6 +5,7 @@ import ts from "typescript";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
+  canContainJsx,
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
@@ -141,6 +142,10 @@ function rawDependencyTargetKey(target: TypeScriptRawDependencyTarget): string {
 function withNodeCliFlag(evidence: Evidence, target: ResolvedTarget): Evidence {
   const flag = target.kind === "external_package" ? nodeBuiltinCliFlag(target.locator) : null;
   return flag === null ? evidence : { ...evidence, properties: { ...evidence.properties, node_cli_flag: flag } };
+}
+
+function defaultDependencyEnvironment(edgeKind: RawDependency["edgeKind"]): string {
+  return edgeKind === "imports" || edgeKind === "reexports" ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser");
 }
 
 function appendTargetCondition(map: Map<string, Condition[]>, key: string, condition: Condition): void {
@@ -1310,7 +1315,7 @@ class GraphBuilder {
 
   dependency(
     source: GraphNode,
-    raw: Pick<RawDependency, "kind" | "edgeKind" | "specifier" | "evidence">,
+    raw: Pick<RawDependency, "kind" | "edgeKind" | "specifier" | "evidence" | "environment">,
     resolution: Resolution,
     generated = false,
   ): void {
@@ -1361,7 +1366,7 @@ class GraphBuilder {
         kind: raw.edgeKind,
         site_id: siteId,
         phase: "source",
-        environment: raw.edgeKind === "imports" || raw.edgeKind === "reexports" ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser"),
+        environment: raw.environment ?? defaultDependencyEnvironment(raw.edgeKind),
         profile_id: PROFILE_ID,
         condition: target.condition,
         resolution_status: resolution.status,
@@ -3170,8 +3175,7 @@ export async function scan(
   const scannedCodeTokensByPath = new Map<string, readonly TypeScriptSyntaxToken[]>();
   const typeScriptPathRequests: TypeScriptPathRequest[] = [];
   const preextractCompilerSource = (absolute: string, relative: string, source: string): ReturnType<typeof extractDependencies> => {
-    const ext = path.extname(relative).toLowerCase();
-    const scanned = scanTypeScriptFileOnce(source, ext === ".tsx" || ext === ".jsx");
+    const scanned = scanTypeScriptFileOnce(source, canContainJsx(relative));
     const extraction = extractDependencies(absolute, relative, source, [], scanned.codeTokens);
     precompilerExtractions.set(relative, extraction);
     scannedCodeTokensByPath.set(relative, scanned.codeTokens);
@@ -3440,9 +3444,10 @@ export async function scan(
     node.properties.analysis_hash = analysisHashByPath.get(relative) ?? analysisContentHash(source, relative);
     if (extension === ".astro") astroSources.set(relative, source);
     const typeOnlyRanges = nativeTypeScript.typeOnlyDependencyRanges.get(relative) ?? [];
-    const extraction = typeOnlyRanges.length === 0
-      ? precompilerExtractions.get(relative) ?? extractDependencies(file, relative, source, [], scannedCodeTokensByPath.get(relative))
-      : extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative));
+    const commentDependencies = nativeTypeScript.commentDependencies.get(relative) ?? [];
+    const cachedExtraction = typeOnlyRanges.length + commentDependencies.length === 0 ? precompilerExtractions.get(relative) : undefined;
+    const extraction = cachedExtraction
+      ?? extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative), commentDependencies);
     if (extraction.fallbackReason) {
       graph.addDiagnostic({
         severity: "warning",
@@ -3475,8 +3480,8 @@ export async function scan(
         evidence: [syntaxEvidence(source, relative, diagnostic.startOffset, diagnostic.endOffset)],
       });
     }
-    for (const dependency of extraction.dependencies) {
-      const resolved = await resolver.resolve(dependency, file, owner);
+    const sites = await Promise.all(extraction.dependencies.map((dependency) => resolver.resolveSites(dependency, file, owner)));
+    for (const { dependency, resolution: resolved } of sites.flat()) {
       const resolution = dependency.precisionHint && resolved.precision === "exact"
         ? { ...resolved, precision: "heuristic" as const, reason: resolved.reason ?? "astro_compiler_tokenizer_fallback" }
         : resolved;

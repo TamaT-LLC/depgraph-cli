@@ -33,6 +33,37 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `extends` 先のパッケージのように読んでいない設定が `paths` を決めている可能性があるときは、読めた設定の alias で見つけたファイルも候補にとどめ、理由に `path_alias_config_unresolved` を記録します。
 - 参照先がない、リポジトリの外にある、または解釈できないときは、`web.static_config_unresolved` を出し、残りの設定だけで行き先を決めます。その設定を使うパッケージには `syntax-complete` と `semantic-complete` を付けません。
 
+## Astro の `<script>` とテンプレートの式から読み込むファイルを使用中と数える
+
+- これまでは `.astro` の frontmatter だけから import を集めていたため、`<script>` の中の import、`<script src="...">`、テンプレートの式の `import()` で読み込むファイルを、診断も出さずに `unused-file` に数えていました（#771）。今後は `.astro` のファイルからの辺を出します。
+- `<script>` の本文と `src` の辺は、環境を `browser` に限ります。`package.json` の `exports` が環境ごとに別のファイルを示すときは、ブラウザー用のファイルだけを探して結ぶので、ブラウザー用のファイルしかないパッケージも結びます。`src` の辺は `side_effect_imports`、テンプレートの式の `import()` の辺は `lazy_imports` で、環境を `server` に限ります。プロファイルの `web_environments` がその環境を外しているときは、ほかの辺と同じく、プロファイルにある環境で解決します。
+- 対象は Astro が処理するスクリプトだけです。`is:inline` があるもの、`hoist` がなく `type` や `define:vars` など `src` 以外の属性があるもの、式で書いた `src`、`https://` で始まる `src`、`/src/` 以外の `/` で始まる `src` からは、辺を出しません。
+- `/` で始まるパスの import は、`astro.config.*` がある最も近いディレクトリと、そのファイルが属するパッケージのルートを、ファイルに近い方から探し、なければこれまでどおりリポジトリのルートから探します。
+- frontmatter の前に全角文字を含むコメントがあるファイルも、frontmatter とテンプレートの両方を Astro のコンパイラの結果から読みます。
+- `<script>` の本文の構文に誤りがあるときは、`web.unsupported_syntax` の診断を出します。
+
+## `import.defer()` と `import.source()` をモジュールの読み込みとして扱う
+
+- `import.defer("./x")` と `import.source("./x")` を、`import("./x")` と同じ `lazy_imports` の辺にします（#739）。リテラルでない引数は、`import()` と同じく未解決として残します。
+- これまでは `import.defer()` が 1 か所あるだけで、同梱の TypeScript が異常終了し、すべてのファイルの意味解析の辺を失っていました。今後は残ります。
+
+## `.js` に書いた JSX を JSX として読む
+
+- `.js`、`.mjs`、`.cjs` も、TypeScript と同じく JSX を含みうるファイルとして読みます（#746）。これまでは JSX の文中の `'` や `` ` `` を文字列の始まりとみなし、`Unterminated StringLiteral` と診断したり、後ろの `import()` を落としたりしていました。
+
+## コメントに書いた型の依存 (#753)
+
+- JavaScript のファイルの JSDoc に書いた `@import` (`/** @import { T } from "./a.js" */`) と、ファイルの先頭の `/// <reference path="./globals.d.ts" />` を、型だけの依存 (`type_only`) としてファイル間の辺に出します。これまではどちらの辺も出ず、参照先が `dependents` に出ませんでした。
+- 参照先が見つからない `/// <reference path>` は、未解決 (`relative_target_not_found`) に数えます。`./` で始まらない path も、書いたファイルからの相対で探し、指定子には `./` を付けて記録します。path は1つのファイルの名前なので、import のように `.js` を `.ts` へ読み替えたり、フォルダーの `index` を探したりしません。
+- `/// <reference types>` と `/// <reference lib>` は、これまでどおり依存に出しません。
+
+## `import.meta.glob()` で読み込むファイルを使用中と数える
+
+- Vite の `import.meta.glob("./pages/*.ts")` に一致するリポジトリのファイルへ、それぞれ辺を出します（#749）。既定は `import()` と同じ `lazy_imports`、`{ eager: true }` のときは `imports` です。これまでは辺がなく、対象のファイルを `unused-file` に数えていました。
+- 読むのは、文字列か文字列の配列で書いた、`./`、`../`、`/`、`**` で始まるパターンです。先頭の `!` は除外です。`/` と `**` は、元のファイルに近いほうの Astro の設定かパッケージのディレクトリからの指定として扱い、`!**` はどのディレクトリのファイルも除きます。ディレクトリを除くと、その中のファイルもすべて除きます。`.` で始まる名前のファイルは、`*` には一致しません。
+- 引数がリテラルでないとき、`base`、`exhaustive`、`caseSensitive`、スプレッドがあるとき、`@/` のような alias で始まるパターンか、`\[id\]` のようにエスケープしていない `[` や `(`、波かっこの中の `..`、32 通りを超える波かっこを含むパターンがあるとき、5,000 件を超えて一致するときは、辺を出さずに 1 件の未解決として残します。一致するファイルがないときは、Vite と同じくエラーにせず、何も出しません。
+- 未解決が増えるので、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。
+
 ## tsconfig の `customConditions` で `exports` を読む
 
 - 型の解決と意味解析で、ファイルに適用する設定（`extends` を含む）の `customConditions` にある条件を、`exports` と `imports` の中で成り立つものとして扱います（#743）。`{"@w/source": "./src/index.ts", "types": "./dist/index.d.ts"}` のような workspace のパッケージが、ビルドの前でも後でもソースにつながります。1 つのファイルに適用する設定どうしで条件が違うときや、読んでいない設定が、読めた条件を置き換える可能性があるときは、それぞれの行き先を候補に残し、理由に `custom_conditions_uncertain` を記録します。`node_modules` の公開パッケージの `exports` には、これまでどおり使いません。

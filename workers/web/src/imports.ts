@@ -1,14 +1,18 @@
 import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
+import type { RootNode } from "@astrojs/compiler/types";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { collectAstroTemplateSources, frontmatterStart, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, portableRelativePath, readJson, readUtf8, recordProbe, resolvePortableRepositoryPath, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { frameworkEnvironmentCondition, type ExecutionEnvironment } from "./framework-semantic";
+import { globbedFiles, globCallOpenIndex, locateGlob, readGlobImport } from "./glob-imports";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
 import { parseStaticJsonc } from "./static-jsonc";
 import { projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
-import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
+import type { CommentDependency, TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   aggregateConditions,
   canonicalizeCondition,
@@ -36,6 +40,9 @@ import {
   type Workspace,
 } from "./workspace";
 
+/** Version of the installed `@astrojs/compiler`, recorded in evidence. */
+export const ASTRO_COMPILER_VERSION = "4.0.0";
+
 export interface RawDependency {
   kind: string;
   edgeKind: "imports" | "reexports" | "lazy_imports" | "side_effect_imports" | "depends_on";
@@ -47,6 +54,17 @@ export interface RawDependency {
   resolutionMode?: "import" | "require";
   evidence: Evidence;
   precisionHint?: "heuristic";
+  /** Names a file, as `/// <reference path>` does, so module resolution does not apply. */
+  isFilePath?: true;
+  /** What an `import.meta.glob()` call names. `ModuleResolver.resolveSites` gives a site for each matching file. */
+  globPatterns?: readonly string[];
+  /** The only environment that loads the module. Absent when nothing limits it to one. */
+  environment?: ExecutionEnvironment;
+}
+
+export interface ResolvedSite {
+  dependency: RawDependency;
+  resolution: Resolution;
 }
 
 /** What resolution reads of a dependency. */
@@ -225,6 +243,8 @@ interface PreparedSource {
   extractorVersion: string;
   precisionHint?: "heuristic";
   fallbackReason?: string;
+  /** Present when the Astro compiler could read the file. */
+  astroRoot?: RootNode;
 }
 
 function maskOutside(source: string, start: number, end: number): string {
@@ -269,17 +289,14 @@ function prepareSource(absoluteFile: string, source: string): PreparedSource {
     const parsed = parseAstroCached(source);
     const errors = parsed.diagnostics.filter((diagnostic) => diagnostic.severity === 1);
     if (errors.length > 0) throw new Error(errors.map((diagnostic) => diagnostic.text).join("; "));
+    const compiled = { extractor: "astro-compiler-frontmatter", extractorVersion: ASTRO_COMPILER_VERSION, astroRoot: parsed.ast };
     const frontmatter = parsed.ast.children.find((node) => node.type === "frontmatter");
     if (!frontmatter || frontmatter.type !== "frontmatter") {
-      return { input: source.replace(/[^\r\n]/gu, " "), extractor: "astro-compiler-frontmatter", extractorVersion: "4.0.0" };
+      return { ...compiled, input: source.replace(/[^\r\n]/gu, " ") };
     }
-    const start = source.indexOf(frontmatter.value, frontmatter.position?.start.offset ?? 0);
+    const start = frontmatterStart(source, frontmatter);
     if (start < 0) throw new Error("compiler frontmatter span could not be mapped to source text");
-    return {
-      input: maskOutside(source, start, start + frontmatter.value.length),
-      extractor: "astro-compiler-frontmatter",
-      extractorVersion: "4.0.0",
-    };
+    return { ...compiled, input: maskOutside(source, start, start + frontmatter.value.length) };
   } catch (error) {
     return {
       input: astroTokenizerSource(source),
@@ -322,25 +339,30 @@ function span(
   };
 }
 
-const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
+/** Values that a following `<` always compares, even on the next line. */
+const COMPARED_VALUE_TOKENS: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.NumericLiteral,
   SyntaxKind.BigIntLiteral,
-  SyntaxKind.StringLiteral,
   SyntaxKind.RegularExpressionLiteral,
   SyntaxKind.NoSubstitutionTemplateLiteral,
   SyntaxKind.TemplateTail,
+  SyntaxKind.PlusPlusToken,
+  SyntaxKind.MinusMinusToken,
+  SyntaxKind.FalseKeyword,
+  SyntaxKind.NullKeyword,
+  SyntaxKind.TrueKeyword,
+]);
+
+const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
+  ...COMPARED_VALUE_TOKENS,
+  SyntaxKind.StringLiteral,
   SyntaxKind.Identifier,
   SyntaxKind.PrivateIdentifier,
   SyntaxKind.CloseParenToken,
   SyntaxKind.CloseBracketToken,
   SyntaxKind.CloseBraceToken,
-  SyntaxKind.PlusPlusToken,
-  SyntaxKind.MinusMinusToken,
-  SyntaxKind.FalseKeyword,
-  SyntaxKind.NullKeyword,
   SyntaxKind.SuperKeyword,
   SyntaxKind.ThisKeyword,
-  SyntaxKind.TrueKeyword,
 ]);
 
 function slashStartsRegularExpression(previous: Token | undefined): boolean {
@@ -375,9 +397,22 @@ function isContextualGenericCallee(kind: SyntaxKind): boolean {
     && !JSX_CONTEXTUAL_EXPRESSION_PREFIXES.has(kind);
 }
 
-function isGenericCalleeToken(previous: Token | undefined, propertyName: boolean): boolean {
+function isGenericCallee(kind: SyntaxKind): boolean {
+  return GENERIC_TSX_CALL_PREDECESSORS.has(kind) || isContextualGenericCallee(kind);
+}
+
+/**
+ * Whether `<` compares the string before it. On the next line it can also open
+ * an element, after an import declaration that ends without a semicolon.
+ */
+function comparesString(source: string, offset: number, previous: Token | undefined): boolean {
+  return previous?.kind === SyntaxKind.StringLiteral && !/[\r\n]/u.test(source.slice(previous.end, offset));
+}
+
+/** Whether `<` after this token opens type arguments or compares, so that no JSX element starts there. */
+function isOperandBeforeLessThan(previous: Token | undefined, propertyName: boolean): boolean {
   if (previous === undefined) return false;
-  return propertyName || GENERIC_TSX_CALL_PREDECESSORS.has(previous.kind) || isContextualGenericCallee(previous.kind);
+  return propertyName || isGenericCallee(previous.kind) || COMPARED_VALUE_TOKENS.has(previous.kind);
 }
 
 const GENERIC_ARROW_PARAMETER_DELIMITERS = new Set([SyntaxKind.CommaToken, SyntaxKind.EqualsToken]);
@@ -396,11 +431,11 @@ function startsGenericArrowParameters(scanner: ReturnType<typeof createScanner>,
   return next === SyntaxKind.ExtendsKeyword && !JSX_EXTENDS_ATTRIBUTE_FOLLOWERS.has(scanner.scan());
 }
 
-function looksLikeGenericTsxConstruct(source: string, offset: number, previous: Token | undefined, propertyName: boolean): boolean {
-  // A callee or declaration name remains the predecessor across whitespace
-  // and comments. JSX expressions instead follow tokens such as `=`,
+function cannotStartJsxElement(source: string, offset: number, previous: Token | undefined, propertyName: boolean): boolean {
+  // A compared value, callee, or declaration name remains the predecessor
+  // across whitespace and comments. JSX expressions instead follow tokens such as `=`,
   // `return`, `(`, or `=>`, so parenthesized JSX text stays in JSX mode.
-  if (isGenericCalleeToken(previous, propertyName)) return true;
+  if (isOperandBeforeLessThan(previous, propertyName) || comparesString(source, offset, previous)) return true;
   const scanner = createScanner(true, LanguageVariant.Standard, source, offset);
   scanner.scan(); // `<`
   let first = scanner.scan();
@@ -452,7 +487,7 @@ function looksLikeJsxElementStart(source: string, offset: number, previous?: Tok
   const match = JSX_OPEN_TAG_STICKY.exec(source);
   if (!match?.[1]) return false;
   if (match[1] === ">") return source.indexOf("</>", offset + 2) >= 0;
-  if (looksLikeGenericTsxConstruct(source, offset, previous, propertyName)) return false;
+  if (cannotStartJsxElement(source, offset, previous, propertyName)) return false;
   return looksLikeNamedJsxElementStart(source, offset, match[1]);
 }
 
@@ -460,6 +495,16 @@ function looksLikeJsxClosingElement(source: string, offset: number): boolean {
   if (source.startsWith("</>", offset)) return true;
   JSX_CLOSE_TAG_STICKY.lastIndex = offset;
   return JSX_CLOSE_TAG_STICKY.test(source);
+}
+
+/**
+ * Files whose `<` can open a JSX element. TypeScript parses every JavaScript
+ * file as if it contained JSX; `.ts`, `.mts`, and `.cts` files cannot.
+ */
+const JSX_SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([".tsx", ".jsx", ".js", ".mjs", ".cjs"]);
+
+export function canContainJsx(filePath: string): boolean {
+  return JSX_SOURCE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
 function scanTokens(
@@ -672,9 +717,7 @@ export function extractPotentialTypeScriptModuleSpecifiers(
   source: string,
   preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
 ): string[] {
-  const languageVariant = [".tsx", ".jsx"].includes(path.extname(absoluteFile).toLowerCase())
-    ? LanguageVariant.JSX
-    : LanguageVariant.Standard;
+  const languageVariant = canContainJsx(absoluteFile) ? LanguageVariant.JSX : LanguageVariant.Standard;
   const specifiers = new Set<string>();
   const tokens = preScannedTokensWithTrivia ?? scanTokens(source, languageVariant, false);
   for (const token of tokens) {
@@ -706,6 +749,38 @@ function matchingParen(tokens: readonly Token[], openIndex: number): number | nu
 function isMemberName(tokens: readonly Token[], index: number): boolean {
   const previous = tokens[index - 1]?.kind;
   return previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken;
+}
+
+/** Whether a keyword only names a property, as in `exports.import` or `{ import: 1 }`. */
+function isPropertyName(tokens: readonly Token[], index: number): boolean {
+  return isMemberName(tokens, index) || tokens[index + 1]?.kind === SyntaxKind.ColonToken;
+}
+
+function isMetaProperty(tokens: readonly Token[], index: number): boolean {
+  return tokens[index + 1]?.kind === SyntaxKind.DotToken;
+}
+
+/** The loading phases that can be called like `import()`. `import.meta` is not one of them. */
+export const IMPORT_CALL_PHASES: ReadonlySet<string> = new Set(["defer", "source"]);
+
+type ImportCallTokens = ReadonlyArray<Pick<Token, "kind" | "value">>;
+
+function isTokenKindAt(tokens: ImportCallTokens, index: number, kind: SyntaxKind): boolean {
+  return tokens[index]?.kind === kind;
+}
+
+function hasImportCallPhase(tokens: ImportCallTokens, importIndex: number): boolean {
+  const phase = tokens[importIndex + 2];
+  return phase !== undefined
+    && isTokenKindAt(tokens, importIndex + 1, SyntaxKind.DotToken)
+    && IMPORT_CALL_PHASES.has(phase.value);
+}
+
+/** Index of the `(` that calls `import`, `import.defer`, or `import.source` at `importIndex`. */
+export function importCallOpenIndex(tokens: ImportCallTokens, importIndex: number): number | null {
+  if (!isTokenKindAt(tokens, importIndex, SyntaxKind.ImportKeyword)) return null;
+  const openIndex = importIndex + (hasImportCallPhase(tokens, importIndex) ? 3 : 1);
+  return isTokenKindAt(tokens, openIndex, SyntaxKind.OpenParenToken) ? openIndex : null;
 }
 
 function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null): boolean {
@@ -917,6 +992,7 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
       const first = tokens[index + 1];
       if (
         first === undefined
+        || isPropertyName(tokens, index)
         || first.kind === SyntaxKind.OpenParenToken
         || first.kind === SyntaxKind.DotToken
         || first.kind === SyntaxKind.StringLiteral
@@ -963,24 +1039,90 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   )) === index);
 }
 
+interface ExtractedDependencies {
+  dependencies: RawDependency[];
+  parseErrors: Array<{ message: string; evidence: Evidence }>;
+}
+
+const ASTRO_SCRIPT_EXTRACTOR = { extractor: "astro-compiler-script", extractor_version: ASTRO_COMPILER_VERSION } as const;
+const ASTRO_EXPRESSION_EXTRACTOR = { extractor: "astro-compiler-expression", extractor_version: ASTRO_COMPILER_VERSION } as const;
+
+/** Limits a dependency to the environment that runs it, unless the profile leaves that one out. */
+function runsOnlyIn(environment: ExecutionEnvironment): Pick<RawDependency, "environment"> {
+  return WEB_ENVIRONMENTS.includes(environment) ? { environment } : {};
+}
+
+function scriptSourceDependency(source: string, relativePath: string, { specifier, start, end }: AstroScriptSource): RawDependency {
+  const { extractor, extractor_version: extractorVersion } = ASTRO_SCRIPT_EXTRACTOR;
+  return {
+    kind: "side_effect_import",
+    edgeKind: "side_effect_imports",
+    specifier,
+    literal: true,
+    typeOnly: false,
+    evidence: span(source, start, end, relativePath, extractor, extractorVersion),
+    ...runsOnlyIn("browser"),
+  };
+}
+
+function templateCodeTokens(source: string, { kind, parts }: AstroTemplateCode): Token[] {
+  const start = parts[0]?.start ?? 0;
+  // Spaces stand for the elements inside an expression, which keeps its strings and offsets whole.
+  const code = parts.reduce((text, part) => text.padEnd(part.start - start) + source.slice(part.start, part.end), "");
+  // The expression of an attribute still contains its elements.
+  return scanTokens(code, kind === "script" ? LanguageVariant.Standard : LanguageVariant.JSX)
+    .map((token) => ({ ...token, start: token.start + start, end: token.end + start }));
+}
+
+function templateCodeDependencies(source: string, relativePath: string, code: AstroTemplateCode): ExtractedDependencies {
+  // The compiler removes the types from scripts and expressions, so both are TypeScript.
+  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], templateCodeTokens(source, code));
+  const isScript = code.kind === "script";
+  const extractor = isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR;
+  // Astro evaluates the expressions while it renders the page on the server.
+  const environment = runsOnlyIn(isScript ? "browser" : "server");
+  return {
+    dependencies: dependencies.map((dependency) => ({
+      ...dependency,
+      ...environment,
+      evidence: { ...dependency.evidence, ...extractor },
+    })),
+    // Astro markup is not quite JSX, so errors in an expression say nothing.
+    parseErrors: isScript
+      ? parseErrors.map((error) => ({ ...error, evidence: { ...error.evidence, ...extractor } }))
+      : [],
+  };
+}
+
+/** What the source loads outside the frontmatter. Empty unless the Astro compiler could read it. */
+function extractAstroTemplate(source: string, relativePath: string, root: RootNode | undefined): ExtractedDependencies {
+  if (root === undefined) return { dependencies: [], parseErrors: [] };
+  const { code, scriptSources } = collectAstroTemplateSources(root, source);
+  const extracted = code.map((item) => templateCodeDependencies(source, relativePath, item));
+  return {
+    dependencies: [
+      ...extracted.flatMap((item) => item.dependencies),
+      ...scriptSources.map((item) => scriptSourceDependency(source, relativePath, item)),
+    ],
+    parseErrors: extracted.flatMap((item) => item.parseErrors),
+  };
+}
+
 export function extractDependencies(
   absoluteFile: string,
   relativePath: string,
   source: string,
   parserTypeOnlyRanges: readonly TypeOnlyDependencyRange[] = [],
   preScannedTokens?: readonly TypeScriptSyntaxToken[],
-): {
-  dependencies: RawDependency[];
-  parseErrors: Array<{ message: string; evidence: Evidence }>;
-  fallbackReason?: string;
-} {
+  commentDependencies: readonly CommentDependency[] = [],
+): ExtractedDependencies & { fallbackReason?: string } {
   const prepared = prepareSource(absoluteFile, source);
   const input = prepared.input;
   const extension = path.extname(absoluteFile).toLowerCase();
   // Astro input is a masked script frontmatter even when the component body
-  // contains JSX-like markup. Native TSX/JSX files must use the JSX lexical
-  // variant so closing tags and JSX tokens are not reinterpreted as JS.
-  const languageVariant = extension === ".tsx" || extension === ".jsx" ? LanguageVariant.JSX : LanguageVariant.Standard;
+  // contains JSX-like markup. Files that can contain JSX must use the JSX
+  // lexical variant so closing tags and JSX tokens are not reinterpreted as JS.
+  const languageVariant = canContainJsx(absoluteFile) ? LanguageVariant.JSX : LanguageVariant.Standard;
   const tokens = preScannedTokens !== undefined && extension !== ".astro"
     ? preScannedTokens
     : scanTokens(input, languageVariant);
@@ -995,8 +1137,8 @@ export function extractDependencies(
     kind: string,
     edgeKind: RawDependency["edgeKind"],
     typeOnly = false,
-  ): void {
-    dependencies.push({
+  ): RawDependency {
+    const dependency: RawDependency = {
       kind,
       edgeKind,
       specifier: literal ?? source.slice(expressionStart, expressionEnd).trim(),
@@ -1004,26 +1146,29 @@ export function extractDependencies(
       typeOnly,
       evidence: span(source, startIndex, endIndex, relativePath, prepared.extractor, prepared.extractorVersion, typeOnly ? "type_only=true" : undefined),
       ...(prepared.precisionHint ? { precisionHint: prepared.precisionHint } : {}),
-    });
+    };
+    dependencies.push(dependency);
+    return dependency;
   }
   let clauseEnd = 0;
+  /** The `)` of each glob, by its `(`. Type arguments before the `(` can name modules. */
+  const globCloseIndexes = new Map<number, number>();
   for (let index = 0; index < tokens.length; index += 1) {
+    index = globCloseIndexes.get(index) ?? index;
     const token = tokens[index]!;
     // An `import` or `export` in a clause is a listed name. Searching from it would read the clause again.
     const isInsideClause = index < clauseEnd;
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
-      // `import.meta` is a meta-property, not a declaration or dynamic import.
-      // Do not let a later `from`-shaped token in the same statement turn it
-      // into a synthetic dependency site.
-      continue;
-    }
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.OpenParenToken && !isMemberName(tokens, index)) {
-      const close = matchingParen(tokens, index + 1);
-      if (isMethodDeclaration(tokens, close)) {
+    // `exports.import` names a property. It is neither a declaration nor a dynamic import.
+    if (token.kind === SyntaxKind.ImportKeyword && isPropertyName(tokens, index)) continue;
+    const importOpenIndex = importCallOpenIndex(tokens, index);
+    if (importOpenIndex !== null) {
+      const close = matchingParen(tokens, importOpenIndex);
+      // Only a bare `import(...) {` can be a method that is named `import`.
+      if (importOpenIndex === index + 1 && isMethodDeclaration(tokens, close)) {
         index = close!;
         continue;
       }
-      const expressionTokens = close === null ? tokens.slice(index + 2) : tokens.slice(index + 2, close);
+      const expressionTokens = tokens.slice(importOpenIndex + 1, close ?? undefined);
       // Import attributes/options are subsequent arguments. Resolution is
       // determined solely by the first argument, which remains literal for
       // `import("./data.json", { with: { type: "json" } })`.
@@ -1032,7 +1177,7 @@ export function extractDependencies(
         && (expressionTokens.length === 1 || expressionTokens[1]?.kind === SyntaxKind.CommaToken)
         ? first
         : null;
-      const expressionStart = expressionTokens[0]?.start ?? tokens[index + 1]!.end;
+      const expressionStart = expressionTokens[0]?.start ?? tokens[importOpenIndex]!.end;
       const expressionEnd = expressionTokens.at(-1)?.end ?? expressionStart;
       const end = close === null ? expressionEnd : tokens[close]!.end;
       const typeOnlyRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "import_type");
@@ -1051,6 +1196,21 @@ export function extractDependencies(
       if (close !== null) index = close;
       continue;
     }
+    const globOpenIndex = token.kind === SyntaxKind.ImportKeyword ? globCallOpenIndex(tokens, index) : null;
+    const globCloseIndex = globOpenIndex === null ? null : matchingParen(tokens, globOpenIndex);
+    if (globOpenIndex !== null && globCloseIndex !== null) {
+      const glob = readGlobImport(tokens.slice(globOpenIndex + 1, globCloseIndex));
+      const kinds = glob?.isEager ? { kind: "import", edgeKind: "imports" } as const : { kind: "dynamic_import", edgeKind: "lazy_imports" } as const;
+      const { end } = tokens[globCloseIndex]!;
+      const dependency = add(token.start, end, tokens[globOpenIndex]!.end, tokens[globCloseIndex]!.start, null, kinds.kind, kinds.edgeKind);
+      if (glob !== null) dependency.globPatterns = glob.patterns;
+      globCloseIndexes.set(globOpenIndex, globCloseIndex);
+      continue;
+    }
+    // `import.meta` is a meta-property, not a declaration or dynamic import.
+    // Do not let a later `from`-shaped token in the same statement turn it
+    // into a synthetic dependency site.
+    if (token.kind === SyntaxKind.ImportKeyword && isMetaProperty(tokens, index)) continue;
     if (token.kind === SyntaxKind.ImportKeyword && !isInsideClause) {
       const first = tokens[index + 1];
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
@@ -1144,13 +1304,19 @@ export function extractDependencies(
       true,
     );
   }
+  for (const { startOffset, endOffset, specifier, syntax } of commentDependencies) {
+    const dependency = add(startOffset, endOffset, startOffset, endOffset, specifier, "type_import", "imports", true);
+    if (syntax === "reference_path") dependency.isFilePath = true;
+  }
+  const template = extractAstroTemplate(source, relativePath, prepared.astroRoot);
+  dependencies.push(...template.dependencies);
   dependencies.sort((left, right) => (
     left.evidence.start_line - right.evidence.start_line
     || left.evidence.start_column - right.evidence.start_column
     || compareUtf8(left.kind, right.kind)
     || compareUtf8(left.specifier, right.specifier)
   ));
-  const parseErrors = typescriptParseDiagnostics(tokens, source, relativePath, prepared);
+  const parseErrors = [...typescriptParseDiagnostics(tokens, source, relativePath, prepared), ...template.parseErrors];
   for (const token of tokens.filter((candidate) => candidate.unterminated || candidate.scannerError !== undefined)) {
     parseErrors.push({
       message: token.scannerError ?? `Unterminated ${SyntaxKind[token.kind] ?? "token"}`,
@@ -1781,10 +1947,11 @@ async function searchPackageTargets(
   moduleKind: ModuleResolutionKind,
   customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[],
 ): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "searchComplete" | "reason">> {
   const profiles = typeOnly
     ? [{ environment: "neutral", guards: [] as Condition[] }]
-    : WEB_ENVIRONMENTS.map((environment) => ({
+    : environments.map((environment) => ({
       environment,
       guards: [{ op: "eq", key: "environment", value: environment } as Condition],
     }));
@@ -1821,6 +1988,7 @@ async function packageEntrySelection(
   moduleKind: ModuleResolutionKind,
   customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[] = WEB_ENVIRONMENTS,
 ): Promise<PackageEntrySelection> {
   const exportsDefined = packageExportsAreEnabled(manifest, typeOnly);
   if (exportsDefined) {
@@ -1829,7 +1997,7 @@ async function packageEntrySelection(
     if (entry.invalid === true) {
       return { targets: [], searchComplete: true, exportsDefined: true, matched: true, reason: "package_exports_configuration_invalid" };
     }
-    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, customConditions, probe);
+    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, customConditions, probe, environments);
     return { ...search, exportsDefined: true, matched: true };
   }
 
@@ -1868,6 +2036,7 @@ async function packageImportSelection(
   moduleKind: ModuleResolutionKind,
   customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[],
 ): Promise<PackageEntrySelection> {
   if (specifier === "#") {
     return { targets: [], searchComplete: true, exportsDefined: false, matched: false, reason: "package_import_specifier_invalid" };
@@ -1883,7 +2052,7 @@ async function packageImportSelection(
   if (entry.invalid === true) {
     return { targets: [], searchComplete: true, exportsDefined: false, matched: true, reason: "package_import_specifier_invalid" };
   }
-  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, customConditions, probe);
+  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, customConditions, probe, environments);
   return { ...search, exportsDefined: false, matched: true };
 }
 
@@ -2250,6 +2419,10 @@ function finalizeExternalPackageTargets(
   };
 }
 
+function environmentsOf({ environment }: ResolutionRequest): readonly string[] {
+  return environment === undefined ? WEB_ENVIRONMENTS : [environment];
+}
+
 function buildResolveCacheKey(
   dependency: ResolutionRequest,
   sourceDir: string,
@@ -2258,7 +2431,26 @@ function buildResolveCacheKey(
 ): string {
   const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
   const useTypesCondition = usesTypes(dependency);
-  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}\0${projectKey}`;
+  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${environmentsOf(dependency).join(",")}\0${sourceDir}\0${projectKey}`;
+}
+
+function targetConditionsOf(
+  { targets, targetConditions, condition = WEB_CONDITION }: Pick<Resolution, "targets" | "targetConditions" | "condition">,
+): Condition[] {
+  return targetConditions ?? targets.map(() => condition);
+}
+
+function conditionInEnvironment(condition: Condition, environment: ExecutionEnvironment): Condition {
+  return combineConditions(frameworkEnvironmentCondition(environment), condition === WEB_CONDITION ? undefined : condition);
+}
+
+/** Records that only this environment loads the targets. */
+function limitToEnvironment(resolution: Resolution, environment: ExecutionEnvironment): Resolution {
+  return {
+    ...resolution,
+    condition: conditionInEnvironment(resolution.condition ?? WEB_CONDITION, environment),
+    targetConditions: targetConditionsOf(resolution).map((condition) => conditionInEnvironment(condition, environment)),
+  };
 }
 
 /** The `tsconfig.json` of each directory, or the `jsconfig.json` where there is none. */
@@ -2376,10 +2568,18 @@ function projectsContaining({ root, references }: ProjectGroup, relativePath: st
   return containing.length === 0 ? [root] : containing;
 }
 
+function inEnvironment(resolution: Resolution, environment: ExecutionEnvironment | undefined): Resolution {
+  return environment === undefined ? resolution : limitToEnvironment(resolution, environment);
+}
+
 export class ModuleResolver {
   readonly #root: string;
   readonly #workspace: Workspace;
   readonly #fileSet: Set<string>;
+  /** Finds the nearest directory with an Astro config. */
+  readonly #nearestAstroProject: DirectoryLookup;
+  /** The files of each glob, or the reason why they are unknown. */
+  readonly #globbedFiles = new Map<string, string[] | string>();
   /** Keyed by the directory of the root config. */
   readonly #projectGroups = new Map<string, ProjectGroup>();
   readonly #projectsByFile = new Map<string, readonly TypeScriptProject[]>();
@@ -2410,6 +2610,9 @@ export class ModuleResolver {
     this.#nearestProjectGroup = nearestDirectoryIn(workspace.root, this.#projectGroups);
     this.#workspace = workspace;
     this.#fileSet = new Set(allFiles.map((file) => path.resolve(file)));
+    this.#nearestAstroProject = nearestDirectoryIn(workspace.root, new Map([...this.#fileSet]
+      .filter((file) => path.basename(file).startsWith("astro.config."))
+      .map((file) => [path.dirname(file), file])));
   }
 
   static async create(workspace: Workspace, allFiles: string[]): Promise<ModuleResolver> {
@@ -2907,6 +3110,7 @@ export class ModuleResolver {
     record: PackageRecord,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
     customConditions: ReadonlySet<string>,
   ): Promise<LocatedPackage> {
     const subpath = subpathOf(specifier);
@@ -2921,6 +3125,7 @@ export class ModuleResolver {
       moduleKind,
       customConditions,
       (target) => findFiles(target).length > 0,
+      environments,
     );
     // A dropped target gets no edge; this only adds what is known about it.
     for (const target of selection.droppedTargets ?? []) findFiles(target.value);
@@ -3040,11 +3245,12 @@ export class ModuleResolver {
     workspaceMatches: PackageRecord[],
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
     customConditions: ReadonlySet<string>,
     declaredLocal = false,
   ): Promise<Resolution> {
     const resolved = await Promise.all(workspaceMatches.map((record) => (
-      this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind, customConditions)
+      this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind, environments, customConditions)
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
     // A package without a name otherwise matches by its directory name, which no specifier means.
@@ -3061,7 +3267,7 @@ export class ModuleResolver {
         unlocated,
       };
     }
-    const targetConditions = resolved.flatMap((entry) => entry.targetConditions);
+    const targetConditions = resolved.flatMap(targetConditionsOf);
     const conditions = resolved.map((entry) => entry.condition).filter((condition): condition is Condition => condition !== undefined);
     const conditionNames = [...new Set(resolved.flatMap((entry) => entry.conditionNames))].sort(compareUtf8);
     const targetReasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
@@ -3175,11 +3381,12 @@ export class ModuleResolver {
     subpath: string,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[] = WEB_ENVIRONMENTS,
   ): Promise<PackageFileTargets> {
-    const cacheKey = `${record.root}\0${subpath}\0${typeOnly ? "1" : "0"}\0${moduleKind}`;
+    const cacheKey = `${record.root}\0${subpath}\0${typeOnly ? "1" : "0"}\0${moduleKind}\0${environments.join(",")}`;
     let cached = this.#externalPackageFilesCache.get(cacheKey);
     if (cached === undefined) {
-      cached = this.#computeExternalPackageFiles(record, subpath, typeOnly, moduleKind);
+      cached = this.#computeExternalPackageFiles(record, subpath, typeOnly, moduleKind, environments);
       this.#externalPackageFilesCache.set(cacheKey, cached);
     }
     return cached;
@@ -3190,6 +3397,7 @@ export class ModuleResolver {
     subpath: string,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
   ): Promise<PackageFileTargets> {
     const targetCache = new Map<string, Promise<string | null>>();
     const resolveTarget = async (
@@ -3237,6 +3445,7 @@ export class ModuleResolver {
       moduleKind,
       NO_CUSTOM_CONDITIONS,
       async (target) => await resolveRootTarget(target) !== null,
+      environments,
     );
     return resolveSelectedExternalTargets(selection, resolveRootTarget);
   }
@@ -3345,9 +3554,10 @@ export class ModuleResolver {
     packageName: string,
     owner: PackageRecord,
     lookupDirectory: string,
-    selectedInstances: readonly LockInstance[] | null = null,
-    typeOnly = false,
-    moduleKind: ModuleResolutionKind = "import",
+    selectedInstances: readonly LockInstance[] | null,
+    typeOnly: boolean,
+    moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
   ): Promise<Resolution> {
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     if (lookup === null) {
@@ -3363,7 +3573,7 @@ export class ModuleResolver {
     if (installed.length > 0) {
       const inspected = await Promise.all(installed.map(async (record) => ({
         record,
-        files: await this.#externalPackageFiles(record, subpath, typeOnly, moduleKind),
+        files: await this.#externalPackageFiles(record, subpath, typeOnly, moduleKind, environments),
       })));
       const relevant = inspected;
       const valid = relevant.filter((entry) => entry.files.files.length > 0);
@@ -3504,6 +3714,7 @@ export class ModuleResolver {
       moduleKind,
       dependency.customConditions,
       probe,
+      environmentsOf(dependency),
     );
     const byTarget = new Map<string, { target: ResolvedTarget; conditions: Condition[]; precision: Precision }>();
     const nestedResolutions: Resolution[] = [];
@@ -3577,11 +3788,76 @@ export class ModuleResolver {
     };
   }
 
-  resolve(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+  /** TypeScript adds an extension only to a path that has none. */
+  #resolveFilePath(file: string): Resolution {
+    const candidates = path.extname(file) === "" ? [".ts", ".tsx", ".d.ts", ".js", ".jsx"].map((extension) => `${file}${extension}`) : [file];
+    const target = candidates.find((candidate) => this.#fileSet.has(candidate));
+    if (target === undefined) return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
+    return { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: target }], reason: null };
+  }
+
+  async resolve(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+    const resolution = await this.#resolveCached(dependency, sourceFile, owner);
+    return inEnvironment(resolution, dependency.environment);
+  }
+
+  /** The closest one is first. */
+  #projectRootsOf(sourceFile: string): string[] {
+    return [
+      this.#nearestAstroProject(path.dirname(sourceFile)),
+      packageCountingFile(this.#workspace, sourceFile).absolutePath,
+    ].filter((root) => root !== undefined).sort((left, right) => right.length - left.length);
+  }
+
+  /**
+   * A path from the project root starts at the directory of the Astro config or
+   * at the package of the source, whichever is closer, or at the repository root.
+   */
+  #projectRootImportBase(specifier: string, sourceFile: string): string {
+    return this.#projectRootsOf(sourceFile)
+      .map((root) => path.resolve(root, `.${specifier}`))
+      .find((base) => this.#resolveFileBase(base, new Set(), 0, true, false).length > 0)
+      ?? path.resolve(this.#root, `.${specifier}`);
+  }
+
+  /**
+   * The sites that a dependency makes, each with its resolution. Only a glob makes
+   * more or less than one. `resolve` finds no target for a glob, which is enough to
+   * choose the sources of the compiler: the types of a glob do not depend on its files.
+   */
+  async resolveSites(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<ResolvedSite[]> {
+    if (dependency.globPatterns === undefined) return [{ dependency, resolution: await this.resolve(dependency, sourceFile, owner) }];
+    const files = this.#filesOfGlob(dependency.globPatterns, sourceFile);
+    if (typeof files === "string") {
+      return [{ dependency, resolution: { status: "unresolved", precision: "heuristic", targets: [], reason: files } }];
+    }
+    return files.filter((file) => file !== sourceFile).map((file) => {
+      const relative = normalizeRelative(path.relative(path.dirname(sourceFile), file));
+      const specifier = relative.startsWith("../") ? relative : `./${relative}`;
+      const resolution: Resolution = { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: file }], reason: null };
+      return { dependency: { ...dependency, specifier, literal: true }, resolution: inEnvironment(resolution, dependency.environment) };
+    });
+  }
+
+  /** The files, or the reason why they are unknown. */
+  #filesOfGlob(patterns: readonly string[], sourceFile: string): string[] | string {
+    const located = locateGlob(patterns, {
+      source: path.dirname(sourceFile),
+      project: this.#projectRootsOf(sourceFile)[0]!,
+    });
+    if (typeof located === "string") return located;
+    const key = JSON.stringify(located);
+    const matched = this.#globbedFiles.get(key) ?? globbedFiles(this.#fileSet, located)?.sort(compareUtf8) ?? "glob_match_limit_exceeded";
+    this.#globbedFiles.set(key, matched);
+    return matched;
+  }
+
+  #resolveCached(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     if (!dependency.literal) {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
     const sourceDir = path.dirname(path.resolve(sourceFile));
+    if (dependency.isFilePath) return Promise.resolve(this.#resolveFilePath(path.resolve(sourceDir, dependency.specifier)));
     const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner, this.projectKeyOf(sourceFile));
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;
@@ -3637,7 +3913,7 @@ export class ModuleResolver {
     nextSeen.add(cycleKey);
     if (specifier.startsWith(".") || specifier.startsWith("/")) {
       const base = specifier.startsWith("/")
-        ? useTypesCondition ? path.resolve(specifier) : path.resolve(this.#root, `.${specifier}`)
+        ? useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile)
         : path.resolve(path.dirname(sourceFile), specifier);
       // Runtime profiles intentionally support bundler resource suffixes.
       // Semantic/type promotion must mirror TS Bundler, which does not strip
@@ -3727,7 +4003,7 @@ export class ModuleResolver {
     const selfReferenceEnabled = owner.name === packageName
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
-      const self = await this.#resolveWorkspacePackages(packageSpecifier, [owner], useTypesCondition, moduleKind, dependency.customConditions);
+      const self = await this.#resolveWorkspacePackages(packageSpecifier, [owner], useTypesCondition, moduleKind, environmentsOf(dependency), dependency.customConditions);
       return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
@@ -3774,6 +4050,7 @@ export class ModuleResolver {
         selection.workspacePackages,
         useTypesCondition,
         moduleKind,
+        environmentsOf(dependency),
         dependency.customConditions,
         selection.declaredLocal,
       ));
@@ -3787,6 +4064,7 @@ export class ModuleResolver {
         selection.externalInstances,
         useTypesCondition,
         moduleKind,
+        environmentsOf(dependency),
       ));
     }
     // A published package leads nowhere in the workspace.
@@ -3826,9 +4104,7 @@ export class ModuleResolver {
     if (targets.length === 0) {
       return { status: "unresolved", precision: "heuristic", targets: [], reason: unresolvedReason(...reasons), unlocated };
     }
-    const targetConditions = resolutions.flatMap((resolution) => (
-      resolution.targetConditions ?? resolution.targets.map(() => resolution.condition ?? WEB_CONDITION)
-    ));
+    const targetConditions = resolutions.flatMap(targetConditionsOf);
     const conditions = resolutions
       .filter((resolution) => resolution.targets.length > 0)
       .map((resolution) => resolution.condition ?? canonicalizeCondition({

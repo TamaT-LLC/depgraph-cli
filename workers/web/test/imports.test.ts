@@ -1,3 +1,4 @@
+import { transform as transformAstro } from "@astrojs/compiler";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -13,6 +14,7 @@ import {
   type RawDependency,
 } from "../src/imports";
 import { parseStaticJsonc } from "../src/static-jsonc";
+import { MAX_GLOB_MATCHES } from "../src/glob-imports";
 import { analyzeTypeScriptProject } from "../src/typescript-compiler";
 import { canonicalizeCondition, WEB_CONDITION } from "../src/types";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
@@ -1853,6 +1855,27 @@ const computed = import(name, { with: { type: "json" } });
   assert.equal(result.parseErrors.length, 0);
 });
 
+test("JavaScript files are read with the JSX lexical rules", () => {
+  const jsx = 'import { c } from "./c.js";\nexport const App = () => <p>Don\'t {c} it`s</p>; export const later = () => import("./d.js");\n';
+  const read = (file: string, source: string) => {
+    const { dependencies, parseErrors } = extractDependencies(`/repo/${file}`, file, source);
+    return { specifiers: dependencies.map((dependency) => dependency.specifier), errors: parseErrors.map((error) => error.message) };
+  };
+  for (const file of ["App.js", "App.mjs", "App.cjs", "App.jsx", "App.JS"]) {
+    assert.deepEqual(read(file, jsx), { specifiers: ["./c.js", "./d.js"], errors: [] }, file);
+    assert.ok(extractPotentialTypeScriptModuleSpecifiers(`/repo/${file}`, jsx).includes("./d.js"), file);
+  }
+  // `.ts` has no JSX: there `<T>value` is a type assertion.
+  assert.deepEqual(read("assertion.ts", 'const value = <T>"it`s"; import("./d.js"); "</T>";\n').specifiers, ["./d.js"]);
+
+  // A comparison is not an element, even when text later looks like its closing tag.
+  for (const comparison of ["a <n", "a[0] <n", "f() <n", "0 <n", "10n <n", "'a' <n", "`a` <n", "i++ <n", "i-- <n", "null <n", "/a/ <n"]) {
+    const source = `const smaller = ${comparison} && 2 >1; const text = "it's </n>"; import("./d.js");\n`;
+    assert.deepEqual(read("compare.js", source), { specifiers: ["./d.js"], errors: [] }, comparison);
+  }
+  assert.deepEqual(read("statement.js", 'import "./c.js"\n<p>it\'s</p>; import("./d.js")\n'), { specifiers: ["./c.js", "./d.js"], errors: [] });
+});
+
 test("import.meta expressions are not dependency declarations", async () => {
   const source = `
 const metadata = (import.meta, { from: "ghost" });
@@ -1862,6 +1885,34 @@ const resolved = import.meta.resolve("also-not-a-static-import");
   assert.deepEqual(analysis.get("meta.ts"), []);
   const result = extractDependencies("/repo/meta.ts", "meta.ts", source, analysis.typeOnlyDependencyRanges.get("meta.ts"));
   assert.deepEqual(result.dependencies, []);
+  assert.deepEqual(result.parseErrors, []);
+});
+
+test("import.defer and import.source load a module like import()", () => {
+  const source = `
+const deferred = () => import.defer("./deferred");
+const source = () => import.source("./module.wasm", { with: {} });
+const computed = () => import.defer(name);
+const missing = () => import . defer();
+import.defer("./before-block")
+{ const block = 1; }
+const member = loader.import.defer("./member")
+const required = require("./required")
+const meta = import.meta("./meta");
+import defer * as namespace from "./static";
+`;
+  const result = extractDependencies("/repo/phases.ts", "phases.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, edgeKind, specifier, literal, evidence }) => (
+    { kind, edgeKind, specifier, literal, start: evidence.start_column, end: evidence.end_column }
+  )), [
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./deferred", literal: true, start: 24, end: 50 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./module.wasm", literal: true, start: 22, end: 66 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "name", literal: false, start: 24, end: 42 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "", literal: false, start: 23, end: 39 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./before-block", literal: true, start: 1, end: 31 },
+    { kind: "require", edgeKind: "imports", specifier: "./required", literal: true, start: 18, end: 39 },
+    { kind: "import", edgeKind: "imports", specifier: "./static", literal: true, start: 1, end: 44 },
+  ]);
   assert.deepEqual(result.parseErrors, []);
 });
 
@@ -1943,6 +1994,192 @@ function returnedFromJsDoc() {}
     { kind: "type_import", edgeKind: "imports", specifier: "./jsdoc-return", typeOnly: true },
   ]);
   assert.equal(jsResult.parseErrors.length, 0);
+});
+
+test("comments that name a file are type-only imports", async () => {
+  const sources = new Map([
+    ["src/main.ts", `/// <reference path="./globals.d.ts" />
+/// <reference path='sub\\sibling.d.ts' />
+/// <reference types="node" />
+/// <reference lib="dom" />
+export const value = 1;
+/// <reference path="./late.d.ts" />
+`],
+    ["src/tag.js", `/** @import { T } from "./a.js" */
+/** @type {T} */ export const value = 1;
+/**
+ * @import D, * as N from './b.js'
+ * @import {
+ *   U
+ * } from "./c.js"
+ * Prose such as import { X } from "./prose.js" is no tag.
+ */
+export const other = import("./runtime.js");
+/** @import E from "./end.js" */
+`],
+    ["src/typedef.js", `/**
+ * @import { T } from "./a.js"
+ * @typedef {T} Alias
+ */
+`],
+    ["src/prose.ts", `/** @import { T } from "./a.js" */
+export const value = 1;
+`],
+  ]);
+  const analysis = await analyzeTypeScriptProject(sources);
+  const extracted = [...sources].map(([file, source]) => {
+    const { dependencies, parseErrors } = extractDependencies(
+      `/repo/${file}`, file, source, analysis.typeOnlyDependencyRanges.get(file), undefined, analysis.commentDependencies.get(file),
+    );
+    assert.deepEqual(parseErrors, []);
+    return dependencies.map(({ kind, edgeKind, specifier, typeOnly, evidence }) => (
+      `${evidence.start_line}:${evidence.start_column}-${evidence.end_line}:${evidence.end_column} ${kind} ${edgeKind} ${specifier} ${typeOnly}`
+    ));
+  });
+  assert.deepEqual(extracted, [
+    [
+      "1:22-1:36 type_import imports ./globals.d.ts true",
+      "2:22-2:38 type_import imports ./sub/sibling.d.ts true",
+    ],
+    [
+      "1:5-1:32 type_import imports ./a.js true",
+      "4:4-4:35 type_import imports ./b.js true",
+      "5:4-7:19 type_import imports ./c.js true",
+      "10:22-10:44 dynamic_import lazy_imports ./runtime.js false",
+      "11:5-11:30 type_import imports ./end.js true",
+    ],
+    ["2:4-2:31 type_import imports ./a.js true"],
+    [],
+  ]);
+});
+
+test("import.meta.glob reads the literal patterns and whether they are eager", () => {
+  const globOf = (call: string): string => {
+    const { dependencies, parseErrors } = extractDependencies("/repo/main.ts", "main.ts", `export const pages = ${call};`);
+    assert.deepEqual(parseErrors, []);
+    assert.equal(dependencies.length, 1, call);
+    const { kind, edgeKind, literal, globPatterns } = dependencies[0]!;
+    assert.equal(literal, false);
+    return `${kind} ${edgeKind} ${globPatterns?.join(" ") ?? "computed"}`;
+  };
+  assert.equal(globOf('import.meta.glob("./a/*.ts")'), "dynamic_import lazy_imports ./a/*.ts");
+  assert.equal(globOf("import.meta.glob(`./a/*.ts`,)"), "dynamic_import lazy_imports ./a/*.ts");
+  assert.equal(globOf('import.meta.glob<{ load: (<T>(value: T) => () => Set<Set<T>>) }>(["./a/*.ts", "!./a/b.ts",], { eager: true })'), "import imports ./a/*.ts !./a/b.ts");
+  assert.equal(globOf('import.meta.glob("./a/*.md", { eager: false, query: "?raw" })'), "dynamic_import lazy_imports ./a/*.md");
+  for (const call of [
+    "import.meta.glob()",
+    "import.meta.glob([])",
+    "import.meta.glob(pattern)",
+    "import.meta.glob(`./${name}/*.ts`)",
+    'import.meta.glob("./a" + "/*.ts")',
+    'import.meta.glob(["./a/*.ts", pattern])',
+    'import.meta.glob("./*.ts", options)',
+    'import.meta.glob("./*.ts", { ...options })',
+    'import.meta.glob("./*.ts", { base: "./a" })',
+    'import.meta.glob("./*.ts", { exhaustive: true })',
+    'import.meta.glob("./*.ts", { caseSensitive: false })',
+    'import.meta.glob("./*.ts", { ["base"]: "./a" })',
+    'import.meta.glob("./*.ts", { eager })',
+  ]) assert.equal(globOf(call), "dynamic_import lazy_imports computed", call);
+  assert.equal(globOf('import.meta.glob("./*.ts", { import: "base", query: { eager: true } })'), "dynamic_import lazy_imports ./*.ts");
+  assert.equal(globOf('import.meta.glob("./*.ts", { import: "eager", "eager": true })'), "import imports ./*.ts");
+  assert.equal(globOf('import.meta.glob<<T>() => T>("./*.ts")'), "dynamic_import lazy_imports ./*.ts");
+  const typed = extractDependencies("/repo/main.ts", "main.ts", 'import.meta.glob<typeof import("./types")>("./a/*.ts", { import: "default" }); import("./next");');
+  assert.deepEqual(typed.dependencies.map(({ specifier, globPatterns }) => globPatterns?.join() ?? specifier), ["./a/*.ts", "./types", "./next"]);
+  const other = extractDependencies("/repo/main.ts", "main.ts", "import.meta.glob; import.meta.globs('./*.ts'); vite.import.meta.glob('./*.ts');");
+  assert.deepEqual(other.dependencies, []);
+});
+
+test("import.meta.glob makes a site for each matching file", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-glob-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const main = "app/src/[id]/main.ts";
+  const relatives = [
+    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts", "app/src/x,y.ts", "app/src/@core/ui/Page.ts", "app/.config/pages/a.ts", "app/.config/pages/a.test.ts",
+    "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "app/src/docs/LICENSE", "src/pages/outside.ts",
+    "shared/one.ts", "shared/one.test.ts",
+  ];
+  const files = relatives.map((relative) => path.join(root, relative));
+  await Promise.all(files.map(async (file) => {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, file.endsWith("package.json") ? `{"name":"${path.basename(path.dirname(file)).toLowerCase()}"}` : "");
+  }));
+  const workspace = await discoverWorkspace(root, files);
+  const owner = workspace.packages.find(({ relativePath }) => relativePath === "app")!;
+  const resolver = await ModuleResolver.create(workspace, files);
+  const sitesOf = async (...patterns: string[]): Promise<string[]> => {
+    const sites = await resolver.resolveSites({ ...rawDependency("", { kind: "dynamic_import" }), literal: false, globPatterns: patterns }, path.join(root, main), owner);
+    return sites.map(({ dependency, resolution }) => {
+      const target = resolution.targets[0];
+      if (target?.kind !== "file") return `${resolution.status} ${resolution.reason}`;
+      assert.equal(path.resolve(root, path.dirname(main), dependency.specifier), target.absolutePath);
+      return `${resolution.status} ${dependency.specifier}`;
+    });
+  };
+  assert.deepEqual(await sitesOf("./*.ts"), ["resolved ./a.ts"]);
+  assert.deepEqual(await sitesOf("./**/*.ts"), ["resolved ./a.ts", "resolved ./deep/b.ts"]);
+  assert.deepEqual(await sitesOf("../pages/*.{ts,md}", "!../pages/two.ts"), ["resolved ../pages/one.ts", "resolved ../pages/post.md"]);
+  assert.deepEqual(await sitesOf("/src/pages/*.ts", "!**/one.ts"), ["resolved ../pages/two.ts"]);
+  assert.deepEqual(await sitesOf("/src//docs/../pages/two.ts"), ["resolved ../pages/two.ts"]);
+  assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
+  assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
+  assert.deepEqual(await sitesOf("../\\[id\\]/*.ts"), ["resolved ./a.ts"]);
+  for (const pattern of ["../[id]/*.ts", "../[!a]*/*.ts", "./*.(ts|js)", "./{1..99999}.ts", "./{deep,../pages}/*.ts", `./${"{a,b,c}".repeat(6)}.ts`, "../\\!a/*.ts"]) {
+    assert.deepEqual(await sitesOf(pattern), ["unresolved glob_pattern_unsupported"], pattern);
+  }
+  assert.deepEqual(await sitesOf("../../../shared/*.ts", "!**/*.test.ts"), ["resolved ../../../shared/one.ts"]);
+  assert.deepEqual(await sitesOf("/shared/one.ts"), [], "a glob from the root of the package does not reach the repository root");
+  assert.deepEqual(await sitesOf("../../.config/pages/*.ts", "!**/*.test.ts"), ["resolved ../../.config/pages/a.ts"]);
+  assert.deepEqual(await sitesOf("../*.ts", "!../x,y.ts"), []);
+  assert.deepEqual(await sitesOf("../@core/ui/*.ts", "!**/ui/**"), ["resolved ../@core/ui/Page.ts"]);
+  assert.deepEqual(await sitesOf("../@core/ui/?age.ts", "../@core/ui/*page.ts"), ["resolved ../@core/ui/Page.ts"]);
+  assert.deepEqual(await sitesOf(`${"../".repeat(30)}outside/*.ts`, "./*.ts"), ["resolved ./a.ts"]);
+  for (const exclusion of ["!./deep", "!./deep/", "!**/deep"]) {
+    assert.deepEqual(await sitesOf("./**/*.ts", exclusion), ["resolved ./a.ts"], exclusion);
+  }
+  assert.deepEqual(await sitesOf("./deep/**/*.ts", "!./*"), ["resolved ./deep/b.ts"], "Vite starts inside the excluded directory");
+  assert.deepEqual(await sitesOf("!./a.ts"), []);
+  assert.deepEqual(await sitesOf("./missing/*.ts"), []);
+  assert.deepEqual(await sitesOf("./*.ts", "@/pages/*.ts"), ["unresolved glob_alias_unsupported"]);
+});
+
+test("import.meta.glob with too many matches stays one unresolved site", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-glob-limit-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const manifest = path.join(root, "package.json");
+  await writeFile(manifest, '{"name":"demo"}');
+  const pages = Array.from({ length: MAX_GLOB_MATCHES + 1 }, (_, index) => path.join(root, "pages", `${index}.ts`));
+  const workspace = await discoverWorkspace(root, [manifest]);
+  const sitesWith = async (files: string[]) => {
+    const resolver = await ModuleResolver.create(workspace, [manifest, ...files]);
+    const dependency = { ...rawDependency("", { kind: "dynamic_import" }), literal: false, globPatterns: ["./pages/*.ts"] };
+    return await resolver.resolveSites(dependency, path.join(root, "main.ts"), workspace.packages[0]!);
+  };
+  assert.equal((await sitesWith(pages.slice(1))).length, MAX_GLOB_MATCHES);
+  assert.deepEqual((await sitesWith(pages)).map(({ resolution }) => resolution.reason), ["glob_match_limit_exceeded"]);
+});
+
+test("a referenced path names one file, without the lookup of a module", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-reference-path-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "main.ts", "legacy.js", "legacy.d.ts", "script.js", "only.ts", "globals.d.ts", "types/index.d.ts"]
+    .map((relative) => path.join(root, relative));
+  await mkdir(path.join(root, "types"));
+  await Promise.all(files.map((file, index) => writeFile(file, index === 0 ? '{"name":"demo"}' : "export {};\n")));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const targetOf = async (specifier: string): Promise<string> => {
+    const dependency: RawDependency = { ...rawDependency(specifier, { kind: "type_import", typeOnly: true }), isFilePath: true };
+    const { targets, reason } = await resolver.resolve(dependency, files[1]!, workspace.packages[0]!);
+    const target = targets[0];
+    return target?.kind === "file" ? path.relative(root, target.absolutePath) : String(reason);
+  };
+  assert.equal(await targetOf("./legacy.js"), "legacy.js");
+  assert.equal(await targetOf("./globals"), "globals.d.ts");
+  assert.equal(await targetOf("./legacy"), "legacy.d.ts");
+  assert.equal(await targetOf("./script"), "script.js");
+  assert.equal(await targetOf("./only.js"), "relative_target_not_found");
+  assert.equal(await targetOf("./types"), "relative_target_not_found");
 });
 
 test("const assertions are not parser diagnostics or named type dependencies", async () => {
@@ -2146,14 +2383,184 @@ const afterRequire = require("./after-require")
   assert.ok(malformedResult.parseErrors.some((error) => /CloseBraceToken expected/u.test(error.message)));
 });
 
-test("Astro extraction only scans frontmatter and preserves source spans", () => {
-  const source = `---\nimport Card from "../Card.astro";\n---\n<script>import("runtime-only")</script>`;
-  const result = extractDependencies("/repo/page.astro", "page.astro", source);
-  assert.equal(result.dependencies.length, 1);
-  assert.equal(result.dependencies[0]?.specifier, "../Card.astro");
-  assert.equal(result.dependencies[0]?.evidence.start_line, 2);
-  assert.equal(result.dependencies[0]?.evidence.extractor, "astro-compiler-frontmatter");
-  assert.equal(result.dependencies[0]?.evidence.extractor_version, "4.0.0");
+function astroDependencies(source: string) {
+  const { dependencies, parseErrors, fallbackReason } = extractDependencies("/repo/page.astro", "page.astro", source);
+  assert.equal(fallbackReason, undefined);
+  assert.deepEqual(parseErrors, []);
+  return dependencies;
+}
+
+test("Astro extraction scans frontmatter and preserves source spans", () => {
+  const dependencies = astroDependencies(`---\nimport Card from "../Card.astro";\n---\n<Card />`);
+  assert.equal(dependencies.length, 1);
+  assert.equal(dependencies[0]?.specifier, "../Card.astro");
+  assert.equal(dependencies[0]?.evidence.start_line, 2);
+  assert.equal(dependencies[0]?.evidence.extractor, "astro-compiler-frontmatter");
+  assert.equal(dependencies[0]?.evidence.extractor_version, "4.0.0");
+  assert.equal(dependencies[0]?.environment, undefined);
+});
+
+test("Astro extraction reads processed scripts and template expressions with exact spans", () => {
+  const source = [
+    "---",
+    'import Card from "../Card.astro";',
+    "---",
+    '<p>日本語😀 {(await import("../lazy")).value}</p>',
+    "{items.map((item) => <li title={await import(\"./title\")}>{import('./item')}</li>)}",
+    '<Card {...await import("./spread")} label=`あ&amp;&amp;${import("./label")}` />',
+    '<script src="../scripts/card.ts"></script>',
+    "<script>",
+    '  import { track } from "../scripts/track";',
+    '  import "./effect";',
+    '  if (1 < 2) import("./on-demand");',
+    "</script>",
+    '{show && <script>import "./conditional";</script>}',
+  ].join("\r\n");
+  const lines = source.split("\r\n");
+  assert.deepEqual(astroDependencies(source).map(({ kind, edgeKind, specifier, environment, evidence }) => ({
+    kind, edgeKind, specifier, environment, extractor: evidence.extractor,
+    text: lines[evidence.start_line - 1]!.slice(evidence.start_column - 1, evidence.end_column - 1),
+  })), [
+    { kind: "import", edgeKind: "imports", specifier: "../Card.astro", environment: undefined, extractor: "astro-compiler-frontmatter", text: 'import Card from "../Card.astro"' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "../lazy", environment: "server", extractor: "astro-compiler-expression", text: 'import("../lazy")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./title", environment: "server", extractor: "astro-compiler-expression", text: 'import("./title")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./item", environment: "server", extractor: "astro-compiler-expression", text: "import('./item')" },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./spread", environment: "server", extractor: "astro-compiler-expression", text: 'import("./spread")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./label", environment: "server", extractor: "astro-compiler-expression", text: 'import("./label")' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "../scripts/card.ts", environment: "browser", extractor: "astro-compiler-script", text: 'src="../scripts/card.ts"' },
+    { kind: "import", edgeKind: "imports", specifier: "../scripts/track", environment: "browser", extractor: "astro-compiler-script", text: 'import { track } from "../scripts/track"' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "./effect", environment: "browser", extractor: "astro-compiler-script", text: 'import "./effect"' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./on-demand", environment: "browser", extractor: "astro-compiler-script", text: 'import("./on-demand")' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "./conditional", environment: "browser", extractor: "astro-compiler-script", text: 'import "./conditional"' },
+  ]);
+});
+
+test("Astro extraction reads an expression around the elements that it contains", () => {
+  const source = [
+    '<p>{fn(`a ${<b>1</b>} b`, import("./after-element"))}</p>',
+    '{ok ? `${n ? `<i>` : ""}` : import("./after-tag-text")}',
+    '<Card icon={<p>Don\'t {import("./in-attribute")}</p>} />',
+    '<Card icon={<p>import("./prose")</p>} />',
+    '{items.map((item) => <p>Don\'t import("./text") {import("./nested")}</p>)}',
+    '{a < b && c > d ? import("./compared") : null}',
+  ].join("\n");
+  assert.deepEqual(astroDependencies(source).map(({ specifier }) => specifier), [
+    "./after-element", "./after-tag-text", "./in-attribute", "./nested", "./compared",
+  ]);
+});
+
+test("Astro extraction matches the scripts that the Astro compiler processes", async () => {
+  const body = 'import "./a";';
+  const cases: Array<[source: string, isExtracted: boolean]> = [
+    [`<script>${body}</script>`, true],
+    ['<script src="./a"></script>', true],
+    ["<script src='./a'></script>", true],
+    ["<script src=./a></script>", true],
+    ["<script src=`./a`></script>", true],
+    [`<script src="./a">import "./ignored";</script>`, true],
+    ['<script>export * from "./a";</script>', true],
+    [`<script hoist>${body}</script>`, true],
+    ['<script hoist src="./a"></script>', true],
+    ['<script hoist src="./a" defer></script>', true],
+    ['<script hoist is:inline src="./a"></script>', false],
+    [`<script hoist type="module">${body}</script>`, true],
+    ['<script hoist={true} src="./a"></script>', true],
+    ['<script hoist={false} src="./a"></script>', false],
+    ['<script hoist="{true}" src="./a"></script>', false],
+    ['<script hoist=`true` src="./a"></script>', false],
+    ['<script hoist="false" src="./a"></script>', false],
+    ['<script src="./a" src="./b"></script>', false],
+    [`<script hoist is:inline>${body}</script>`, false],
+    [`<custom-element><script>${body}</script></custom-element>`, true],
+    [`<svg><path d="M0"></svg><script>${body}</script>`, true],
+    [`<template><li>é</template><script>${body}</script>`, true],
+    [`<svg><svg><path></svg><script>${body}</script></svg>`, false],
+    [`<svg><path></svg><svg><script>${body}</script></svg>`, false],
+    [`<svg><path><svg-icon/><svg/></svg><script>${body}</script>`, true],
+    [`<svg><svg data-x="/>"></svg><script>${body}</script></svg>`, false],
+    [`<svg><svg style={{ a: { b: 1 } }}></svg><script>${body}</script></svg>`, false],
+    [`<template>{"</template>"}<script>${body}</script></template>`, false],
+    [`<svg viewBox={"</svg>"}><script>${body}</script></svg>`, false],
+    [`<svg><path></svg><script is:inline>"<svg>"</script><script>${body}</script>`, true],
+    [`<svg><path></svg><style>/* <svg> */</style><script>${body}</script>`, true],
+    [`<template><script is:inline>"</template>"</script><script>${body}</script></template>`, false],
+    [`<svg><path></svg><title>a <svg> b</title><script>${body}</script>`, true],
+    [`<svg><path></svg><div is:raw><svg></div><script>${body}</script>`, true],
+    [`<template><li>x</template><Template><script>${body}</script></Template>`, true],
+    [`<template data-a={f("{")}><li>x</template ><script>${body}</script>`, true],
+    [`<svg><path><script>${body}</script></svg>`, false],
+    ["<script {hoist} src=\"./a\"></script>", false],
+    [`<script {...hoist}>${body}</script>`, false],
+    [`<svg><path>{size}</svg><script>${body}</script>`, true],
+    [`<svg><g data-x="</svg>"><script>${body}</script></g></svg>`, false],
+    [`<svg><!-- </svg> --><script>${body}</script></svg>`, false],
+    [`<svg>{show && <script>${body}</script>}</svg>`, true],
+    [`<script is:inline>${body}</script>`, false],
+    [`<script type="module">${body}</script>`, false],
+    [`<script define:vars={{ show }}>${body}</script>`, false],
+    [`<script {...show}>${body}</script>`, false],
+    ['<script is:inline src="./a"></script>', false],
+    ['<script src={"./a"}></script>', false],
+    [`<svg><g><script>${body}</script></g></svg>`, false],
+    [`<noscript><script>${body}</script></noscript>`, false],
+    [`<template><script>${body}</script></template>`, false],
+    [`<div is:raw><script>${body}</script></div>`, false],
+    [`<!-- <script>${body}</script> -->`, false],
+  ];
+  for (const [source, isExtracted] of cases) {
+    const compiled = await transformAstro(source, { filename: "/repo/page.astro", resolvePath: async (specifier) => specifier });
+    assert.equal(compiled.scripts.length, isExtracted ? 1 : 0, `compiler: ${source}`);
+    assert.deepEqual(astroDependencies(source).map(({ specifier }) => specifier), isExtracted ? ["./a"] : [], source);
+  }
+});
+
+test("Astro extraction reads valid scripts without parse errors", () => {
+  const scripts = [
+    "const half = (a + b) / 2, other = c.if(a) / 3; import './a'; // it's",
+    "import { from } from './a'; from([1]);",
+    "a.replace?.(/[(']/, b); import './a';",
+    "const half = { valueOf() { return 4; } }\n/ 2; import './a'; // it's",
+    "const names = { import: 'Import', export: 'Export' }.import; import './a';",
+  ];
+  for (const script of scripts) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/page.astro", "page.astro", `<script>${script}</script>`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./a"], script);
+    assert.deepEqual(parseErrors, [], script);
+  }
+});
+
+test("Astro extraction reads the frontmatter after a comment that is not ASCII", () => {
+  const source = '<!-- 日本語のコメント日本語のコメント -->\n---\nimport "./b";\n---\n<script>import "./a";</script>';
+  const { dependencies, fallbackReason } = extractDependencies("/repo/page.astro", "page.astro", source);
+  assert.equal(fallbackReason, undefined);
+  assert.deepEqual(dependencies.map(({ specifier }) => specifier).sort(), ["./a", "./b"]);
+});
+
+test("Astro extraction finds code after characters that the compiler counts as line breaks", () => {
+  for (const separator of ["\u2028", "\u2029", "\r"]) {
+    const dependencies = astroDependencies(`<p>a${separator}b</p>\n<script>import "./a";</script>\n<p>x</p>`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./a"], JSON.stringify(separator));
+  }
+});
+
+test("Astro extraction leaves out sources that Astro does not bundle and text that only looks like code", () => {
+  assert.deepEqual(astroDependencies([
+    '<script src="/public.js"></script>',
+    '<script src="https://example.com/a.js"></script>',
+    '<script src="//example.com/a.js"></script>',
+    '<script src=""></script>',
+    '<p>import("./prose")</p>',
+    '<p title="import(\'./attribute\')">{/* import("./comment") */ "import(\'./string\')"}</p>',
+    '<style>@import "./a.css";</style>',
+  ].join("\n")), []);
+});
+
+test("Astro extraction reports syntax errors in scripts but not in expression fragments", () => {
+  const broken = extractDependencies("/repo/page.astro", "page.astro", '<script>import { a from "./a"; (</script>');
+  assert.ok(broken.parseErrors.length > 0);
+  assert.ok(broken.parseErrors.every((error) => error.evidence.extractor === "astro-compiler-script"));
+  const fragments = astroDependencies('{import("./a").then((m) => <b>{m.x}</b>)}');
+  assert.deepEqual(fragments.map(({ specifier }) => specifier), ["./a"]);
 });
 
 test("Astro compiler failures retain an explicit tokenizer fallback reason", () => {
