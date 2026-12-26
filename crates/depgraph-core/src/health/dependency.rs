@@ -174,14 +174,11 @@ pub(crate) fn analyze_dependencies_with_budget(
         } else if is_python_node(source) {
             site.target_ids.clone()
         } else if is_package_declaration(site) {
-            let mut paths = site.target_ids.clone();
-            paths.extend(
-                site.target_ids
-                    .iter()
-                    .map(|id| workspace_usage_key(specifier, id)),
-            );
-            paths.push(specifier.to_owned());
-            paths
+            let targets = site.target_ids.iter();
+            targets
+                .flat_map(|id| [id.clone(), workspace_usage_key(specifier, id)])
+                .chain([specifier.to_owned()])
+                .collect()
         } else if cargo_targets.is_empty() {
             vec![specifier.to_owned()]
         } else {
