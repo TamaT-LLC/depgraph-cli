@@ -20,6 +20,7 @@ use crate::{
 const TEST_ENVIRONMENT: &str = "test";
 const BUILD_UNIT: &str = "build_unit";
 const CONTAINS: &str = "contains";
+const PACKAGE_KINDS: [&str; 2] = ["package", "package_instance"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -599,6 +600,7 @@ pub(crate) fn add_test_records<'a>(
     if let Some(index) = index {
         add_test_edges(source, index, graph, &reached, mappings, cancellation)?;
     }
+    add_cargo_packages(source, index, graph, &reached, mappings)?;
     add_pytest_files(source, graph, &reached, mappings, cancellation)?;
     let packages = graph.nodes.iter().filter_map(package_id);
     let packages = packages.map(str::to_owned).collect::<BTreeSet<_>>();
@@ -632,6 +634,46 @@ fn add_test_edges(
         edges.extend(edges_from(Some(BUILD_UNIT), |axes| axes.kind == CONTAINS));
     }
     source.add_edges(graph, index, &edges)
+}
+
+/// Rust のテストがどのパッケージのものかを決める行を足す。テストのノードを含む build_unit と
+/// パッケージを先に見て、なければディレクトリの近いパッケージを使う。読み飛ばした Cargo.toml が
+/// 近くにあれば、その上のパッケージのものとはいえない。
+fn add_cargo_packages(
+    source: &QueryGraphSource<'_>,
+    index: Option<&EdgeIndex>,
+    graph: &mut GraphSnapshot,
+    reached: &HashSet<String>,
+    mappings: &[ChangedNodeMapping],
+) -> anyhow::Result<()> {
+    let is_rust = |node: &&NodeRecord| {
+        property(node, "language").unwrap_or_else(|| path_language(path_of(node))) == "rust"
+    };
+    let nodes = graph.nodes.iter();
+    let reached = nodes
+        .filter(|node| reached.contains(&node.id))
+        .filter(is_rust)
+        .map(|node| node.id.as_str())
+        .collect::<Vec<_>>();
+    let is_changed = mappings
+        .iter()
+        .any(|mapping| path_language(mapping.change.new_path.as_deref()) == "rust");
+    if reached.is_empty() && !is_changed {
+        return Ok(());
+    }
+    if let Some(index) = index {
+        let containers = EdgeReach {
+            reverse: true,
+            depth: Some(2),
+            ..EdgeReach::default()
+        };
+        let edges = index.reachable(reached, containers, |axes| axes.kind == CONTAINS);
+        source.add_edges(graph, index, &edges)?;
+    }
+    let mut packages = source.nodes_of_kinds(&PACKAGE_KINDS)?;
+    packages.retain(|package| property(package, "ecosystem") == Some("cargo"));
+    merge_nodes(graph, packages);
+    source.add_file_coverage(graph)
 }
 
 /// 影響または変更のあったファイルと、conftest.py の適用範囲について、[`pytest_files`] が
@@ -709,7 +751,7 @@ pub fn select_affected_tests(
     let mut packages = BTreeMap::new();
     for node in &snapshot.nodes {
         check_impact_cancellation(cancellation)?;
-        if matches!(node.kind.as_str(), "package" | "package_instance") {
+        if PACKAGE_KINDS.contains(&node.kind.as_str()) {
             packages.insert(node.id.as_str(), node);
         }
         if !removed.is_empty()
