@@ -1,6 +1,4 @@
-use crate::manifest::{
-    ManifestDocument, normalize_path, slash_path, workspace_document_for_package,
-};
+use crate::manifest::{ManifestDocument, normalize_path, slash_path, workspace_root_of};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -1039,7 +1037,7 @@ fn workspace_document_for_entry<'a>(
         let target = resolve_relative(root, &entry.dir, raw, &entry.rel_path, false)?;
         return manifest_at_directory(root, &target, documents, index, entry);
     }
-    Ok(workspace_document_for_package(entry, documents).unwrap_or(entry))
+    Ok(workspace_root_of(entry, documents))
 }
 
 fn collect_implicit_targets(

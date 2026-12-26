@@ -31,7 +31,8 @@ pub(crate) struct Package {
     pub proc_macro: bool,
     pub cfg_profile_overrides: BTreeSet<String>,
     pub workspace_member: bool,
-    /// Tells the workspaces of one project model apart.
+    /// The workspace that has the package as a member, or else the first one
+    /// that uses it. Set once all workspaces are known.
     pub workspace_index: usize,
     pub from_metadata: bool,
 }
@@ -102,14 +103,14 @@ pub(crate) fn parse_packages(documents: &[ManifestDocument]) -> Vec<Package> {
         .iter()
         .filter_map(|document| {
             let workspace_document = workspace_document_for_package(document, documents);
-            let settings_document = workspace_document.unwrap_or(document);
+            let workspace_root = workspace_document.unwrap_or(document);
             parse_package(
                 document,
                 &workspace_dependencies,
                 workspace_document.map(|workspace| workspace.dir.as_path()),
                 &workspace_package_values(workspace_document),
-                workspace_document_resolver(settings_document),
-                &workspace_cfg_profile_overrides(Some(settings_document)),
+                workspace_document_resolver(workspace_root),
+                &workspace_cfg_profile_overrides(workspace_root),
             )
         })
         .collect()
@@ -125,16 +126,18 @@ pub(crate) fn parse_packages_by_dir(documents: &[ManifestDocument]) -> BTreeMap<
 /// Selects the manifests that the workspace of a root manifest would own when
 /// Cargo cannot tell. `exclude` applies to members and to path dependencies.
 /// The root manifest itself is retained as evidence even when it is virtual.
+///
+/// The packages at `patched_dirs` and their path dependencies are selected too.
 pub(crate) fn select_static_documents(
     workspace_root: &ManifestDocument,
     documents: &[ManifestDocument],
+    patched_dirs: &BTreeSet<PathBuf>,
 ) -> Vec<ManifestDocument> {
     let base = Path::new(&workspace_root.rel_dir);
     let members: Vec<_> = workspace_patterns(workspace_root, "members")
         .map(|pattern| slash_path(&normalize_path(&base.join(normalize_pattern(pattern)))))
         .collect();
     let mut selected_paths = BTreeSet::from([workspace_root.rel_path.as_str()]);
-    let patched_dirs = patched_package_dirs(workspace_root);
     selected_paths.extend(
         documents
             .iter()
@@ -491,17 +494,7 @@ fn parse_package(
     })
 }
 
-pub(crate) fn workspace_feature_resolver_at(
-    documents: &[ManifestDocument],
-    workspace_root: &Path,
-) -> Option<u8> {
-    documents
-        .iter()
-        .find(|document| normalize_path(&document.dir) == normalize_path(workspace_root))
-        .and_then(workspace_document_resolver)
-}
-
-fn workspace_document_resolver(workspace: &ManifestDocument) -> Option<u8> {
+pub(crate) fn workspace_document_resolver(workspace: &ManifestDocument) -> Option<u8> {
     if let Some(resolver) = workspace
         .value
         .get("workspace")
@@ -571,21 +564,8 @@ pub(crate) fn edition_feature_resolver(edition: &str) -> u8 {
     }
 }
 
-pub(crate) fn workspace_cfg_profile_overrides_at(
-    documents: &[ManifestDocument],
-    workspace_root: &Path,
-) -> BTreeSet<String> {
-    let workspace = documents
-        .iter()
-        .find(|document| normalize_path(&document.dir) == normalize_path(workspace_root));
-    workspace_cfg_profile_overrides(workspace)
-}
-
-fn workspace_cfg_profile_overrides(workspace: Option<&ManifestDocument>) -> BTreeSet<String> {
-    let Some(profile) = workspace
-        .and_then(|document| document.value.get("profile"))
-        .and_then(Value::as_table)
-    else {
+pub(crate) fn workspace_cfg_profile_overrides(workspace: &ManifestDocument) -> BTreeSet<String> {
+    let Some(profile) = workspace.value.get("profile").and_then(Value::as_table) else {
         return BTreeSet::new();
     };
     ["dev", "test"]
@@ -1163,7 +1143,7 @@ fn workspace_dependencies(
 
 /// The workspace that Cargo looks for a package in, whether or not it lists
 /// the package. A package that every workspace above it excludes has none.
-pub(crate) fn workspace_document_for_package<'a>(
+fn workspace_document_for_package<'a>(
     package_document: &ManifestDocument,
     documents: &'a [ManifestDocument],
 ) -> Option<&'a ManifestDocument> {
@@ -1197,6 +1177,15 @@ pub(crate) fn workspace_document_for_package<'a>(
                 && !is_excluded_from_workspace(workspace_document, package_document)
         })
         .max_by_key(|workspace_document| workspace_document.dir.components().count())
+}
+
+/// The root manifest of the workspace of a package, which is that of the
+/// package itself when no workspace is above it.
+pub(crate) fn workspace_root_of<'a>(
+    document: &'a ManifestDocument,
+    documents: &'a [ManifestDocument],
+) -> &'a ManifestDocument {
+    workspace_document_for_package(document, documents).unwrap_or(document)
 }
 
 fn workspace_package_values(

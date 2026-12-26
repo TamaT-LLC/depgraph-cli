@@ -4708,6 +4708,17 @@ fn issue_795_a_patched_package_is_analyzed() {
             "{members}"
         );
         assert_eq!(result.coverage.files_skipped, 0, "{members}");
+        for (locator, is_member) in [("cargo:app@", true), ("cargo:vendored@", false)] {
+            let package = result
+                .nodes
+                .iter()
+                .find(|node| node.kind == "package_instance" && node.locator.starts_with(locator))
+                .expect(locator);
+            assert_eq!(
+                package.properties["workspace_member"], is_member,
+                "{members}"
+            );
+        }
     }
 }
 

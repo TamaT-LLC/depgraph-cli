@@ -540,10 +540,10 @@ fn scan_with_shared_site_evidence(
         state.ensure_file_coverage(&document.rel_path);
     }
     for workspace in &cargo.workspaces {
-        if let Some(lock_path) = &workspace.lock.path {
+        if let Some(lock_path) = &workspace.lock_path {
             state.ensure_file_coverage(lock_path);
         }
-        if let Some(failure) = &workspace.lock.failure {
+        if let Some(failure) = &workspace.lock_failure {
             state.mark_file_skipped(&failure.path, &failure.reason);
             state.unsupported_syntax += 1;
             state.add_diagnostic(
@@ -1283,7 +1283,7 @@ impl State {
             Value::String(crate_graph_source.into()),
         );
 
-        let mut workspaces = self.apply_hir_enable_gates(cargo, hir_toolchain_status);
+        let workspaces = self.apply_hir_enable_gates(cargo, hir_toolchain_status);
         if hir_mode == HirMode::SyntaxOnly {
             self.skip_hir_for_memory_budget(workspaces.is_empty());
             return None;
@@ -1291,63 +1291,97 @@ impl State {
         if workspaces.is_empty() {
             return None;
         }
-        let sysroot = self.load_sysroot();
-        // One workspace that the model cannot represent must not take HIR away
-        // from the others.
-        loop {
-            let error = match self.build_model_of_workspaces(cargo, &workspaces, sources, &sysroot)
-            {
-                Ok(model) => {
-                    for source in sources {
-                        source.text = None;
-                    }
-                    self.record_hir_project_model(&model);
-                    return Some(model);
+        let mut sysroot = self.load_sysroot();
+        let model = match self.build_model_of_workspaces(cargo, &workspaces, sources, &mut sysroot)
+        {
+            Err(error) if workspaces.len() > 1 => self.build_model_of_usable_workspaces(
+                cargo,
+                &workspaces,
+                sources,
+                &mut sysroot,
+                error,
+            ),
+            result => result,
+        };
+        match model {
+            Ok(model) => {
+                for source in sources {
+                    source.text = None;
+                    source.hir_syntax_facts = None;
                 }
-                Err(error) => error,
-            };
-            if workspaces.len() == 1 {
+                self.record_hir_project_model(&model);
+                Some(model)
+            }
+            Err(error) => {
                 self.record_hir_project_error(&error, true);
-                return None;
+                None
             }
-            let (usable, errors) = self.probe_workspaces(cargo, &workspaces, sources, &sysroot);
-            for error in &errors {
-                self.record_hir_project_error(error, usable.is_empty());
-            }
-            if usable.is_empty() {
-                return None;
-            }
-            workspaces = if errors.is_empty() {
-                // They fail only in combination, so the first one is kept.
-                self.record_hir_project_error(&error, false);
-                usable.into_iter().take(1).collect()
-            } else {
-                usable
-            };
         }
     }
 
-    /// Builds the model of each workspace alone. Returns the workspaces that
-    /// have one and the errors of the others.
-    fn probe_workspaces(
-        &self,
+    /// Leaves out the workspaces that the model cannot represent, so that they
+    /// do not take HIR away from the others. `error` is that of all together.
+    fn build_model_of_usable_workspaces(
+        &mut self,
         cargo: &CargoWorkspaces,
         workspaces: &BTreeSet<usize>,
         sources: &mut [SourceUnit],
-        sysroot: &Option<AttestedSysroot>,
-    ) -> (BTreeSet<usize>, Vec<ProjectModelError>) {
+        sysroot: &mut Option<AttestedSysroot>,
+        mut error: ProjectModelError,
+    ) -> std::result::Result<SafeProjectModel, ProjectModelError> {
         let mut usable = BTreeSet::new();
-        let mut errors = Vec::new();
         for workspace in workspaces {
-            let alone = BTreeSet::from([*workspace]);
-            match self.build_model_of_workspaces(cargo, &alone, sources, sysroot) {
-                Ok(_) => {
+            match self.probe_workspace(cargo, *workspace, sources) {
+                Ok(()) => {
                     usable.insert(*workspace);
                 }
-                Err(error) => errors.push(error),
+                Err(error) => self.record_hir_project_error(&error, false),
             }
         }
-        (usable, errors)
+        if usable.len() > 1 && usable.len() < workspaces.len() {
+            match self.build_model_of_workspaces(cargo, &usable, sources, sysroot) {
+                Ok(model) => return Ok(model),
+                Err(usable_error) => error = usable_error,
+            }
+        }
+        let Some(first) = usable.pop_first() else {
+            return Err(error);
+        };
+        if !usable.is_empty() {
+            // They fail only in combination, so the first one is kept.
+            self.record_hir_project_error(&error, false);
+        }
+        self.build_model_of_workspaces(cargo, &BTreeSet::from([first]), sources, sysroot)
+    }
+
+    /// Checks whether a workspace has a model on its own. Features can be
+    /// requested for another workspace, so they are not checked here.
+    fn probe_workspace(
+        &self,
+        cargo: &CargoWorkspaces,
+        workspace: usize,
+        sources: &[SourceUnit],
+    ) -> std::result::Result<(), ProjectModelError> {
+        let (packages, model_indices) = model_packages(cargo, &BTreeSet::from([workspace]));
+        let inventory = sources
+            .iter()
+            .filter_map(|source| {
+                Some(InventorySource {
+                    rel_path: source.rel_path.clone(),
+                    package_index: Some(*model_indices.get(&source.package_index?)?),
+                    text: source.text.clone()?,
+                    syntax_facts: source.hir_syntax_facts.clone(),
+                })
+            })
+            .collect();
+        build_safe_project_model_with_sysroot_owned(
+            &packages,
+            inventory,
+            None,
+            &self.hir_project_profile(Vec::new()),
+            Path::new(""),
+        )
+        .map(drop)
     }
 
     fn build_model_of_workspaces(
@@ -1355,48 +1389,34 @@ impl State {
         cargo: &CargoWorkspaces,
         workspaces: &BTreeSet<usize>,
         sources: &mut [SourceUnit],
-        sysroot: &Option<AttestedSysroot>,
+        sysroot: &mut Option<AttestedSysroot>,
     ) -> std::result::Result<SafeProjectModel, ProjectModelError> {
-        let mut packages = Vec::new();
-        let mut model_package_indices = BTreeMap::new();
-        for (index, package) in cargo.packages.iter().enumerate() {
-            let owner = cargo.package_owners[index].filter(|owner| workspaces.contains(owner));
-            let workspace_index = owner.or_else(|| {
-                workspaces
-                    .iter()
-                    .copied()
-                    .find(|workspace| cargo.workspaces[*workspace].packages.contains(&index))
-            });
-            if let Some(workspace_index) = workspace_index {
-                model_package_indices.insert(index, packages.len());
-                packages.push(Package {
-                    // Without its own workspace it is only a path dependency.
-                    workspace_member: owner.is_some(),
-                    workspace_index,
-                    ..package.clone()
-                });
-            }
-        }
-        let inventory: Vec<_> = sources
+        let (packages, model_indices) = model_packages(cargo, workspaces);
+        // A single workspace is the last attempt, so nothing needs the inputs
+        // again and they are not held in memory twice.
+        let is_last_attempt = workspaces.len() == 1;
+        let inventory = sources
             .iter_mut()
             .filter_map(|source| {
-                // Nothing reads the sources again when this is the only
-                // workspace, so they need not be in memory twice.
-                let (text, syntax_facts) = if cargo.workspaces.len() == 1 {
+                let package_index = *model_indices.get(&source.package_index?)?;
+                let (text, syntax_facts) = if is_last_attempt {
                     (source.text.take(), source.hir_syntax_facts.take())
                 } else {
                     (source.text.clone(), source.hir_syntax_facts.clone())
                 };
-                text.map(|text| InventorySource {
+                Some(InventorySource {
                     rel_path: source.rel_path.clone(),
-                    package_index: source
-                        .package_index
-                        .and_then(|index| model_package_indices.get(&index).copied()),
-                    text,
+                    package_index: Some(package_index),
+                    text: text?,
                     syntax_facts,
                 })
             })
             .collect();
+        let sysroot = if is_last_attempt {
+            sysroot.take()
+        } else {
+            sysroot.clone()
+        };
         let requested_features = self
             .profile
             .properties
@@ -1407,23 +1427,26 @@ impl State {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
+        build_safe_project_model_with_sysroot_owned(
+            &packages,
+            inventory,
+            sysroot,
+            &self.hir_project_profile(requested_features),
+            Path::new(""),
+        )
+    }
+
+    fn hir_project_profile(&self, requested_features: Vec<String>) -> HirProjectProfile {
         let mode = match self.profile.command.as_deref() {
             Some("test") => HirProjectMode::Test,
             Some("build") => HirProjectMode::Build,
             Some("check") | None | Some(_) => HirProjectMode::Check,
         };
-        let project_profile = HirProjectProfile {
+        HirProjectProfile {
             target_triple: self.profile.target.clone().unwrap_or_default(),
             mode,
             requested_features,
-        };
-        build_safe_project_model_with_sysroot_owned(
-            &packages,
-            inventory,
-            sysroot.clone(),
-            &project_profile,
-            Path::new(""),
-        )
+        }
     }
 
     fn load_sysroot(&mut self) -> Option<AttestedSysroot> {
@@ -4706,6 +4729,34 @@ fn unsupported_edition(package: &Package) -> Option<(&str, &str)> {
         .map(|target| (target.src_path.as_str(), target.edition.as_str()))
         .chain([(package.manifest_path.as_str(), package.edition.as_str())])
         .find(|(_, edition)| !supported_rust_edition(edition))
+}
+
+/// The packages of some workspaces as the project model takes them, and the
+/// position there of each package of `cargo`.
+fn model_packages(
+    cargo: &CargoWorkspaces,
+    workspaces: &BTreeSet<usize>,
+) -> (Vec<Package>, BTreeMap<usize, usize>) {
+    let mut packages = Vec::new();
+    let mut model_indices = BTreeMap::new();
+    for (index, package) in cargo.packages.iter().enumerate() {
+        if workspaces.contains(&package.workspace_index) {
+            model_indices.insert(index, packages.len());
+            packages.push(package.clone());
+        } else if let Some(user) = workspaces
+            .iter()
+            .find(|workspace| cargo.workspaces[**workspace].packages.contains(&index))
+        {
+            // Without its own workspace it is only a path dependency.
+            model_indices.insert(index, packages.len());
+            packages.push(Package {
+                workspace_member: false,
+                workspace_index: *user,
+                ..package.clone()
+            });
+        }
+    }
+    (packages, model_indices)
 }
 
 fn supported_rust_edition(edition: &str) -> bool {

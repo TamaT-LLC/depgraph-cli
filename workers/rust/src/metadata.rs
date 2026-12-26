@@ -3,7 +3,7 @@ use crate::{
     manifest::{
         Dependency, DependencyKind, ManifestDocument, Package, Target, dependency_condition,
         normalize_feature_map, normalize_path, package_feature_resolver, patched_package_dirs,
-        slash_path, workspace_cfg_profile_overrides_at, workspace_feature_resolver_at,
+        slash_path, workspace_cfg_profile_overrides, workspace_document_resolver,
     },
     toolchain::RustToolchainCommands,
 };
@@ -351,26 +351,25 @@ impl CargoMetadata {
     pub fn into_packages(
         self,
         root: &Path,
-        lock: &LockIndex,
         documents: &[ManifestDocument],
         static_packages: &BTreeMap<PathBuf, Package>,
     ) -> Result<(Vec<Package>, Vec<ManifestDocument>)> {
-        let workspace_resolver = workspace_feature_resolver_at(documents, &self.workspace_root);
-        let cfg_profile_overrides =
-            workspace_cfg_profile_overrides_at(documents, &self.workspace_root);
         let members: BTreeSet<_> = self.workspace_members.into_iter().collect();
         let documents_by_path: BTreeMap<_, _> = documents
             .iter()
             .map(|document| (normalize_path(&document.abs_path), document))
             .collect();
-        let mut active_documents = Vec::new();
-        let mut patched_dirs = BTreeSet::new();
-        if let Some(workspace_document) =
-            documents_by_path.get(&normalize_path(&self.workspace_root.join("Cargo.toml")))
-        {
-            active_documents.push((*workspace_document).clone());
-            patched_dirs = patched_package_dirs(workspace_document);
-        }
+        let workspace_document = documents_by_path
+            .get(&normalize_path(&self.workspace_root.join("Cargo.toml")))
+            .copied();
+        let workspace_resolver = workspace_document.and_then(workspace_document_resolver);
+        let cfg_profile_overrides = workspace_document
+            .map(workspace_cfg_profile_overrides)
+            .unwrap_or_default();
+        let patched_dirs = workspace_document
+            .map(patched_package_dirs)
+            .unwrap_or_default();
+        let mut active_documents: Vec<_> = workspace_document.into_iter().cloned().collect();
         let mut packages = Vec::new();
         for package in self
             .packages
@@ -452,8 +451,6 @@ impl CargoMetadata {
                         _ => DependencyKind::Normal,
                     };
                     let alias = dependency.rename.unwrap_or_else(|| dependency.name.clone());
-                    let locked_version =
-                        lock.resolve(&package.name, &package.version, &dependency.name);
                     let path = dependency.path.map(|path| normalize_path(&path));
                     if path.as_ref().is_some_and(|path| !path.starts_with(root)) {
                         bail!(
@@ -467,7 +464,7 @@ impl CargoMetadata {
                     Ok(Dependency {
                         alias: alias.clone(),
                         package: dependency.name,
-                        version: Some(locked_version.map(str::to_owned).unwrap_or(dependency.req)),
+                        version: Some(dependency.req),
                         path,
                         optional: dependency.optional,
                         features: dependency_features,
@@ -482,7 +479,7 @@ impl CargoMetadata {
                         ),
                         target: dependency.target,
                         source: dependency.source,
-                        locked: locked_version.is_some(),
+                        locked: false,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -559,7 +556,6 @@ impl CargoMetadata {
                 break;
             }
         }
-        apply_lock_versions(&mut packages, lock);
         packages.sort_by(|left, right| left.rel_dir.cmp(&right.rel_dir));
         active_documents.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
         active_documents.dedup_by(|left, right| left.rel_path == right.rel_path);
@@ -802,15 +798,11 @@ fn resolve_safe_tool_on_path(name: &str, root: &Path, path: &OsStr) -> Result<Pa
     bail!("{name} is unavailable on the sanitized PATH")
 }
 
-pub(crate) fn apply_lock_versions(packages: &mut [Package], lock: &LockIndex) {
-    for package in packages {
-        for dependency in &mut package.dependencies {
-            if let Some(version) =
-                lock.resolve(&package.name, &package.version, &dependency.package)
-            {
-                dependency.version = Some(version.into());
-                dependency.locked = true;
-            }
+pub(crate) fn apply_lock_versions(package: &mut Package, lock: &LockIndex) {
+    for dependency in &mut package.dependencies {
+        if let Some(version) = lock.resolve(&package.name, &package.version, &dependency.package) {
+            dependency.version = Some(version.into());
+            dependency.locked = true;
         }
     }
 }
@@ -1201,12 +1193,7 @@ source = "git+file:///outside/repository#deadbeef"
         .unwrap();
 
         let (packages, active_documents) = metadata
-            .into_packages(
-                &root,
-                &LockIndex::default(),
-                &documents,
-                &parse_packages_by_dir(&documents),
-            )
+            .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
             .expect("confined path closure");
 
         assert_eq!(
@@ -1287,12 +1274,7 @@ source = "git+file:///outside/repository#deadbeef"
             let fallback_resolver = parse_packages(&documents)[0].feature_resolver;
 
             let (packages, _) = metadata
-                .into_packages(
-                    &root,
-                    &LockIndex::default(),
-                    &documents,
-                    &parse_packages_by_dir(&documents),
-                )
+                .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
                 .expect("metadata conversion succeeds");
 
             assert_eq!(fallback_resolver, expected);
@@ -1373,12 +1355,7 @@ source = "git+file:///outside/repository#deadbeef"
         .expect("valid metadata DTO");
 
         let (packages, _) = metadata
-            .into_packages(
-                &root,
-                &LockIndex::default(),
-                &documents,
-                &parse_packages_by_dir(&documents),
-            )
+            .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
             .expect("metadata conversion succeeds");
 
         assert_eq!(
@@ -1442,12 +1419,7 @@ source = "git+file:///outside/repository#deadbeef"
         .unwrap();
 
         let (packages, _) = metadata
-            .into_packages(
-                &root,
-                &LockIndex::default(),
-                &documents,
-                &parse_packages_by_dir(&documents),
-            )
+            .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
             .expect("metadata conversion succeeds");
 
         assert_eq!(packages[0].feature_resolver, 3);
@@ -1576,12 +1548,7 @@ source = "git+file:///outside/repository#deadbeef"
         }];
 
         let (packages, _) = metadata
-            .into_packages(
-                &root,
-                &LockIndex::default(),
-                &documents,
-                &parse_packages_by_dir(&documents),
-            )
+            .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
             .expect("metadata conversion succeeds");
         assert_eq!(packages[0].features["json"], ["dep:serde"]);
         assert!(packages[0].dependencies[0].optional);
