@@ -222,12 +222,16 @@ fn source_candidates(path: &str) -> Vec<String> {
     for (extension, source) in [
         (".js", ".ts"),
         (".js", ".tsx"),
+        (".js", ".d.ts"),
         (".js", ".jsx"),
         (".jsx", ".tsx"),
         (".jsx", ".ts"),
+        (".jsx", ".d.ts"),
         (".jsx", ".js"),
         (".mjs", ".mts"),
+        (".mjs", ".d.mts"),
         (".cjs", ".cts"),
+        (".cjs", ".d.cts"),
     ] {
         if let Some(base) = path.strip_suffix(extension) {
             candidates.push(format!("{base}{source}"));

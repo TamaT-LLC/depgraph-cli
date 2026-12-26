@@ -377,7 +377,7 @@ function assertsNotNull(source: string, tokens: readonly Token[], mark: Token): 
 
 /** Whether the slash starts a statement after a block, and does not end a tag such as `<a b={c} />`. */
 function startsStatementAfterBlock(source: string, last: Token | undefined, slash: number): boolean {
-  return last?.kind === SyntaxKind.CloseBraceToken && /^\s*[\r\n]\s*\/[^>]/u.test(source.slice(last.end, slash + 2));
+  return last?.kind === SyntaxKind.CloseBraceToken && /[\r\n]/u.test(source.slice(last.end, slash)) && source[slash + 1] !== ">";
 }
 
 function slashStartsRegularExpression(source: string, tokens: readonly Token[], slash: number): boolean {

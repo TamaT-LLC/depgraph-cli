@@ -299,13 +299,16 @@ fn leaves_scripts_unprocessed(element: &OpeningTag<'_>) -> bool {
     element.has_content() && matches!(element.name, "noscript" | "svg" | "template")
 }
 
-/// What Astro bundles for a script. Any attribute except `src` makes Astro leave
-/// the script alone, unless `hoist` asks to process it.
+/// What Astro bundles for a script. Any attribute except one `src` makes Astro
+/// leave the script alone, unless `hoist` asks to process it.
 fn bundled_script_loads(script: &OpeningTag<'_>, body: &str) -> Result<Vec<String>> {
-    let is_processed = if script.has("hoist") {
-        !script.has("is:inline")
-    } else {
-        script.attributes.iter().all(|(name, _)| *name == "src")
+    let is_hoisted = script
+        .attributes
+        .iter()
+        .any(|attribute| matches!(attribute, ("hoist", "" | "true" | "{true}")));
+    let is_processed = match script.attributes.as_slice() {
+        [] | [("src", _)] => true,
+        _ => is_hoisted && !script.has("is:inline"),
     };
     if !is_processed {
         return Ok(Vec::new());
@@ -952,7 +955,7 @@ mod tests {
 
     #[test]
     fn a_quote_without_an_end_hides_one_line() -> Result<()> {
-        let text = "<Fade a={b}\n/>; <Fade in />; import(\"./after-property\");\n<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
+        let text = "<Fade a={b}\n// last\n/>; <Fade in />; import(\"./after-property\");\n<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
         assert_eq!(
             extract(text)?,
             [
@@ -1003,7 +1006,10 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
 <script hoist="" src="./hoisted-empty.ts"></script>
 <script hoist=true src="./hoisted-true.ts"></script>
 <script hoist src="./hoisted-deferred.ts" defer></script>
+<script hoist={true} src="./hoisted-expression.ts"></script>
 <script hoist is:inline src="./hoisted-inline.js"></script>
+<script hoist={false} src="./hoisted-false.js"></script>
+<script src="./repeated.js" src="./repeated-again.js"></script>
 <script is:inline src="./inline.js"></script>
 <script src="./deferred.js" defer></script>
 <script type="module">import "./typed";</script>
@@ -1068,6 +1074,7 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
                 "./expression",
                 "./hoisted-deferred.ts",
                 "./hoisted-empty.ts",
+                "./hoisted-expression.ts",
                 "./hoisted-true.ts",
                 "./hoisted.ts",
                 "./important",

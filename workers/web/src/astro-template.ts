@@ -108,13 +108,15 @@ function addScriptSource(collector: Collector, attribute: AttributeNode): void {
   });
 }
 
-/**
- * Any attribute except `src` implies `is:inline`, which leaves the script as it
- * is. Older versions required `hoist`, and it still makes Astro process a script.
- */
+/** Older versions required `hoist` to process a script. The compiler accepts these values. */
+function isHoist({ name, kind, value }: AttributeNode): boolean {
+  return name === "hoist" && kind !== "template-literal" && (value === "" || value === "true");
+}
+
+/** Any attribute except one `src` implies `is:inline`, which leaves the script as it is, unless `hoist` is there. */
 function isProcessedScript({ attributes }: ElementNode): boolean {
-  const names = attributes.map(({ name }) => name);
-  return names.includes("hoist") ? !names.includes("is:inline") : names.every((name) => name === "src");
+  if (attributes.some(isHoist)) return !attributes.some(({ name }) => name === "is:inline");
+  return ["", "src"].includes(attributes.map(({ name }) => name).join());
 }
 
 function addScript(collector: Collector, script: ElementNode): void {
@@ -137,8 +139,10 @@ function unprocessedAncestors(node: AstroNode, ancestors: readonly ElementNode[]
 function endsBefore({ source, sourceOffset }: Collector, element: ElementNode, script: ElementNode): boolean {
   const between = source
     .slice(sourceOffset(startByteOffset(element)) + 1, sourceOffset(startByteOffset(script)))
-    .toLowerCase();
-  return between.split(`</${element.name}`).length > between.split(`<${element.name}`).length;
+    .replace(/<!--.*?-->/gsu, "");
+  const closing = between.match(new RegExp(`</${element.name}(?=[\\s/>])`, "giu")) ?? [];
+  const opening = between.match(new RegExp(`<${element.name}(?=[\\s/>])(?![^>]*/>)`, "giu")) ?? [];
+  return closing.length > opening.length;
 }
 
 /** The compiler cuts the end of `raw` by what decoding HTML entities removes, so the source gives the end. */
