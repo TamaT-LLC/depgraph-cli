@@ -28,7 +28,7 @@ import {
 } from "typescript/unstable/ast";
 import { literal, propertyName, visit, withoutTypes } from "./tanstack-ast";
 import { boundNames, declaredValue, fileNameKey, type FileName } from "./tanstack-module-names";
-import { asObject, isLocalName, localValue } from "./tanstack-start-syntax";
+import { asObject, bindingScope, isLocalName, localValue } from "./tanstack-start-syntax";
 
 /** An expression in a file. */
 export interface Located {
@@ -131,20 +131,25 @@ function isWithin(node: Node, container: Node): boolean {
   return current === container;
 }
 
+/** `getRouteApi(id).redirect` starts from the ID itself, unlike the `Link` and `useNavigate` beside it. */
+function memberOrigin(role: ToolRole, origin: NavigationOrigin): NavigationOrigin {
+  return role === "redirect" && origin.kind === "route-id" ? { kind: "path", path: origin.routeId } : origin;
+}
+
 function isConstant({ parent: declaration }: Expression): boolean {
   return (declaration.parent.flags & NodeFlags.Const) !== 0;
 }
 
-/** `props`, or `rest` of `{ size, ...rest }`. With `{ to, ...rest }` the component decides about the target itself. */
+/** The options that decide where a navigation leads. A link that states one behind the passed properties ignores that of its user. */
+const DESTINATION_OPTIONS: ReadonlySet<string> = new Set(["to", "from", "mask", "unsafeRelative"]);
+
+/** `props`, or `rest` of `{ size, ...rest }`. With `{ to, ...rest }` the component decides about the destination itself. */
 function passedName(parameter: BindingName): string[] {
   if (isIdentifier(parameter)) return [parameter.text];
   const elements = [...parameter.elements].filter(isBindingElement);
-  if (elements.some(({ propertyName: taken, name }) => propertyName(taken ?? name!) === "to")) return [];
+  if (elements.some(({ propertyName: taken, name }) => DESTINATION_OPTIONS.has(propertyName(taken ?? name!) ?? ""))) return [];
   return elements.filter(({ dotDotDotToken }) => dotDotDotToken).flatMap(({ name }) => boundNames(name!));
 }
-
-/** The options that decide where a navigation leads. A link that states one behind the passed properties ignores that of its user. */
-const DESTINATION_OPTIONS = ["to", "from", "mask", "unsafeRelative"];
 
 /** The names of the properties that a component passes on. */
 function passedNames(component: Node): string[] {
@@ -161,11 +166,14 @@ interface PassingElement {
 /** The elements to which a component passes its own properties. */
 function elementsWithPassedProperties(component: Node): PassingElement[] {
   const names = passedNames(component);
+  const isPassed = (spread: Expression): boolean => (
+    isIdentifier(spread) && names.includes(spread.text) && bindingScope(spread, spread.text) === component
+  );
   const elements: PassingElement[] = [];
   if (names.length > 0) visit(component, (node) => {
     if (!isJsxOpening(node)) return;
     const items = jsxItems(node);
-    const passed = items.findIndex((item) => "spread" in item && isIdentifier(item.spread) && names.includes(item.spread.text));
+    const passed = items.findIndex((item) => "spread" in item && isPassed(item.spread));
     if (passed >= 0) elements.push({ element: node, laterItems: items.slice(passed + 1) });
   });
   return elements;
@@ -235,7 +243,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const memberTool = (relativePath: string, { name, expression }: PropertyAccessExpression): Tool | null => {
     const role = ROUTE_TOOLS.get(name.text);
     const origin = role ? routeOf({ relativePath, expression }) : null;
-    return role && origin ? { role, origin } : null;
+    return role && origin ? { role, origin: memberOrigin(role, origin) } : null;
   };
   const madeTool = (relativePath: string, call: CallExpression): Tool | null => {
     const maker = toolOf({ relativePath, expression: call.expression });
@@ -245,7 +253,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   /** The tool of `(props) => <CreatedLink {...props} />`. */
   const componentTool = (relativePath: string, component: Expression): Tool | null => (
     elementsWithPassedProperties(component)
-      .filter(({ laterItems }) => !DESTINATION_OPTIONS.some((name) => statedOption(relativePath, laterItems, name)))
+      .filter(({ laterItems }) => ![...DESTINATION_OPTIONS].some((name) => statedOption(relativePath, laterItems, name)))
       .map(({ element }) => ({ element, tool: toolOf({ relativePath, expression: element.tagName as Expression }) }))
       .filter(({ tool }) => tool?.role === "link")
       .map(({ element, tool }): Tool => ({ role: "link", origin: originOf(relativePath, jsxItems(element), tool!) }))[0] ?? null
@@ -263,7 +271,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     const call = withoutTypes(expression);
     if (!isCallExpression(call) || !hasRole(relativePath, call, "route-api")) return null;
     const routeId = literal(call.arguments[0]);
-    return routeId === null ? null : { kind: "route-id", routeId };
+    return routeId === null ? { kind: "unknown" } : { kind: "route-id", routeId };
   };
   const declaredRoute = (route: FileName | null): NavigationOrigin | null => (route && input.isRoute(route) ? { kind: "route", route } : null);
   const namedRoute = (relativePath: string, identifier: Identifier): NavigationOrigin | null => {

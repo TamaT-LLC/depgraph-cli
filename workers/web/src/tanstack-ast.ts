@@ -36,7 +36,7 @@ export function withoutTypes(expression: Expression): Expression {
 
 export function literal(expression: Expression | null | undefined): string | null {
   if (!expression) return null;
-  const value = unwrap(expression);
+  const value = withoutTypes(expression);
   return isStringLiteral(value) || isNoSubstitutionTemplateLiteral(value) ? value.text : null;
 }
 

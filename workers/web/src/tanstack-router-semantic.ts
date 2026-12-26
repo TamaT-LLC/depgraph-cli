@@ -35,7 +35,7 @@ import {
 import { stableId } from "./ids";
 import { declarationFinder, fileNameKey, type ModuleFile } from "./tanstack-module-names";
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
-import { literal, namedImports, property, propertyExpression, unwrap, visit } from "./tanstack-ast";
+import { literal, namedImports, property, propertyExpression, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
   isGeneratedParent,
@@ -546,7 +546,7 @@ function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
 
 /** The strings that a target can be: one, or the literals of a condition. */
 function literalTargets(expression: Expression): string[] {
-  const value = unwrap(expression);
+  const value = withoutTypes(expression);
   const branches = isConditionalExpression(value) ? [value.whenTrue, value.whenFalse] : [value];
   return branches.map(literal).filter((candidate) => candidate !== null);
 }
@@ -653,14 +653,17 @@ export function collectTanStackRouterSemanticDelta(
   };
   const declarationsByPath = new Map<string, RouteDeclaration[]>();
   const bindingsByPath = new Map<string, ReadonlyMap<string, string>>();
+  /** Also of the packages without routes, which can make links for the others. */
+  const routerImports = new Map<string, ReadonlyMap<string, string>>();
   const registrations: Registration[] = [];
   const lazyCalls: Array<{ routeName: string; relativePath: string; call: CallExpression }> = [];
   const maskCalls: Array<{ relativePath: string; call: CallExpression; options: ObjectLiteralExpression }> = [];
 
   for (const [relativePath, sourceFile] of input.sourceFiles) {
-    if (!inPackageScope(relativePath)) continue;
     const bindings = importBindings(sourceFile);
     if (bindings.size === 0) continue;
+    routerImports.set(relativePath, bindings);
+    if (!inPackageScope(relativePath)) continue;
     const localDeclarations = routeDeclarations(relativePath, sourceFile, bindings);
     for (const declaration of localDeclarations) declarations.set(declarationKey(relativePath, declaration.name), declaration);
     declarationsByPath.set(relativePath, localDeclarations);
@@ -1263,12 +1266,16 @@ export function collectTanStackRouterSemanticDelta(
   );
   const isCodeRoute = ({ kind }: RouteDeclaration): boolean => kind === "code";
   /** The ID says nothing about the URL of a code route with a custom ID, and of a virtual route such as `route("/_internal")`. */
-  const statedUrls = new Map([
+  const statedUrls = new Map<string, string | null>([
     ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)),
     ...virtualUrls,
-    ...urlsByRouteId(isCodeRoute, ({ url }) => url),
   ]);
-  /** Null for a route that these files do not declare. */
+  const codeUrls = urlsByRouteId(isCodeRoute, ({ url }) => url);
+  const lastCodeUrls = new Map(codeUrls);
+  for (const [key, url] of lastCodeUrls) statedUrls.set(key, url);
+  // Two routers of one package can use the same ID for different URLs.
+  for (const [key, url] of codeUrls) if (lastCodeUrls.get(key) !== url) statedUrls.set(key, null);
+  /** Null for a route that these files do not declare, or declare twice. */
   const routeIdUrl = (routeId: string, relativePath: string): string | null => statedUrls.get(routeIdKey(relativePath, routeId)) ?? null;
   const declaredUrl = (route: RouteDeclaration): string | null => {
     const position = declarationPosition(route, []);
@@ -1282,7 +1289,7 @@ export function collectTanStackRouterSemanticDelta(
   };
   const navigationsIn = navigationReader({
     sourceFiles: input.sourceFiles,
-    routerImports: bindingsByPath,
+    routerImports,
     declarationOf: declarationFinder(input.sourceFiles, input.moduleFile),
     isRoute: (name) => declarations.has(fileNameKey(name)),
   });

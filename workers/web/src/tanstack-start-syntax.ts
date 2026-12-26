@@ -162,7 +162,7 @@ function localNames(scope: Node): ReadonlySet<string> {
 }
 
 /** The function or the block around a node that binds the name. */
-function bindingScope(node: Node, name: string): Node | undefined {
+export function bindingScope(node: Node, name: string): Node | undefined {
   let scope: Node | undefined = node.parent;
   while (scope && !localNames(scope).has(name)) scope = scope.parent;
   return scope;

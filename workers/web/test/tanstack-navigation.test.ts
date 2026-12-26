@@ -82,17 +82,19 @@ test("a relative target starts from the route or the path that the code states",
       export function LinkFromRoute() { return <Link from={Route.fullPath} to="..">x</Link>; }
       export function hookFrom() { const go = useNavigate({ from: "/posts" }); go({ to: "./$id" }); go({ from: "/team/edit", to: ".." }); }
       export function routeOrigin() { Route.useNavigate()({ to: "." }); }
-      export function pathless() { throw team.redirect({ to: ".." }); }
+      export function pathless() { team.useNavigate()({ to: ".." }); }
+      export function byId() { throw team.redirect({ to: ".." }); }
+      export function named(id: string) { const go = getRouteApi(id).useNavigate(); go({ to: "/login" as const }); go({ to: ".." }); }
       export function unknown() { const go = useNavigate(); go({ to: ".." }); }
       export function partlyKnown(ok: boolean) { const go = useNavigate(); go({ to: ok ? "/login" : "posts" }); }
-      export function otherRoute() { throw getRouteApi("/elsewhere/page").redirect({ to: "../../login" }); }
+      export function otherRoute() { getRouteApi("/elsewhere/page").useNavigate()({ to: "../../login" }); }
       export function hiddenFrom(from: any) { Route.useNavigate()({ from, to: ".." }); }
       export function Browser() { return <Link from="/posts/$id" unsafeRelative="path" to="login" />; }
       export function Masked() { return <Link from="/posts/$id" to="." mask={{ from: "/team/edit", to: ".." }} />; }
     `,
   });
   assert.deepEqual(navigations(model), [
-    "Browser -> ?", "LinkFrom -> /posts", "LinkFromRoute -> /posts", "Masked -> /posts/$id", "hiddenFrom -> ?", "hookFrom -> /posts/$id", "hookFrom -> /team", "otherRoute -> ?", "partlyKnown -> ?", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
+    "Browser -> ?", "LinkFrom -> /posts", "LinkFromRoute -> /posts", "Masked -> /posts/$id", "byId -> ?", "hiddenFrom -> ?", "hookFrom -> /posts/$id", "hookFrom -> /team", "named -> /login", "named -> ?", "otherRoute -> ?", "partlyKnown -> ?", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
   ]);
   assert.deepEqual(navigations(model, "masks_to"), ["Masked -> /team"]);
 });
@@ -106,10 +108,36 @@ test("a route API with the custom ID of a code route starts from the URL of that
       const listRoute = createRoute({ getParentRoute: () => layoutRoute, path: "/list" });
       const itemRoute = createRoute({ getParentRoute: () => listRoute, path: "$itemId" });
       rootRoute.addChildren([layoutRoute.addChildren([listRoute.addChildren([itemRoute])])]);
-      export function up() { throw getRouteApi("/layout/list/$itemId").redirect({ to: ".." }); }
+      export function up() { getRouteApi("/layout/list/$itemId").useNavigate()({ to: ".." }); }
     `,
   });
   assert.deepEqual(navigations(model), ["up -> /list"]);
+});
+
+test("a route ID that two routers of a package use has no known URL", async (context) => {
+  const router = (name: string, segment: string): string => `
+    const ${name}Root = createRootRoute();
+    const ${name}List = createRoute({ getParentRoute: () => ${name}Root, path: "${segment}" });
+    const ${name}Layout = createRoute({ getParentRoute: () => ${name}Root, id: "detail", ${name === "a" ? "" : 'path: "/users/$id"'} });
+    ${name}Root.addChildren([${name}List, ${name}Layout]);`;
+  const model = await scanApp(context, {
+    "src/main.tsx": `
+      import { createRootRoute, createRoute, getRouteApi } from ${ROUTER};
+      ${router("a", "/posts-a")} ${router("b", "/users")}
+      export function up() { getRouteApi("/detail").useNavigate()({ to: "../posts" }); }
+    `,
+  });
+  assert.deepEqual(navigations(model), ["up -> ?"]);
+});
+
+test("follows a link of a workspace package without routes", async (context) => {
+  const model = await scanApp(context, {
+    "pnpm-workspace.yaml": "packages: [packages/*]",
+    "packages/ui/package.json": JSON.stringify({ name: "@app/ui", private: true, exports: "./link.tsx", dependencies: { "@tanstack/react-router": "1.172.1" } }),
+    "packages/ui/link.tsx": `import { createLink } from ${ROUTER}; export const AppLink = createLink("a");`,
+    "src/nav.tsx": 'import { AppLink } from "../packages/ui/link"; export function App() { return <AppLink to="/login" />; }',
+  });
+  assert.deepEqual(navigations(model), ["App -> /login"]);
 });
 
 test("a route API of a virtual route starts from the URL that the config states", async (context) => {
@@ -118,7 +146,7 @@ test("a route API of a virtual route starts from the URL that the config states"
       export default { plugins: [tanstackRouter({ virtualRouteConfig: rootRoute("__root.tsx", [route("/_internal", "login.tsx", [route("/page", "posts.tsx")])]) })] };`,
     "src/routes/posts.tsx": fileRoute("/_internal/page", "", 'export function ofRoute() { throw Route.redirect({ to: ".." }); }'),
     "src/routes/posts.lazy.tsx": `import { createLazyFileRoute } from ${ROUTER}; export const Route = createLazyFileRoute("/_internal/page")({}); export function ofLazy() { throw Route.redirect({ to: ".." }); }`,
-    "src/nav.tsx": `import { getRouteApi } from ${ROUTER}; export function up() { throw getRouteApi("/_internal/page").redirect({ to: ".." }); }`,
+    "src/nav.tsx": `import { getRouteApi } from ${ROUTER}; export function up() { getRouteApi("/_internal/page").useNavigate()({ to: ".." }); }`,
   });
   assert.deepEqual(navigations(model), ["ofLazy -> /_internal", "ofRoute -> /_internal", "up -> /_internal"]);
 });
@@ -142,16 +170,20 @@ test("follows a link that createLink makes, also through a component and another
       export const AdminLink = ({ to, ...rest }: any) => <Created to={"/admin" + to} {...rest} />;
       export const LoginLink = (props: any) => <Created {...props} to="/login" />;
       export const FixedLink = (props: any) => <Created {...props} from="/posts/$id" />;
+      export const OwnFrom = ({ from, ...rest }: any) => <Created title={from} {...rest} />;
+      export const Menu = (props: any) => <ul>{props.items.map((props: any) => <Created {...props} />)}</ul>;
       export const PostLink = (props: any) => <Created from="/posts/$id" {...props} />;
     `,
     "src/ui/index.ts": 'export * from "./link";',
     "src/nav.tsx": `
-      import { AdminLink, AppLink, FixedLink, LoginLink, Other, PostLink, RestLink, Tile } from "./ui";
+      import { AdminLink, AppLink, FixedLink, LoginLink, Menu, Other, OwnFrom, PostLink, RestLink, Tile } from "./ui";
       export function App() { return <AppLink to="/login" />; }
       export function Rest() { return <RestLink to="/posts">x</RestLink>; }
       export function Admin() { return <AdminLink to="/posts" />; }
       export function Login() { return <LoginLink to="/posts" />; }
       export function Fixed() { return <FixedLink from="/login" to=".." />; }
+      export function Own() { return <OwnFrom from="/posts/$id" to=".." />; }
+      export function List() { return <Menu to="/login" items={[]} />; }
       export function Up() { return <PostLink to=".." />; }
       export function Tiled() { return <Tile to="/login" linkProps={{ to: "/posts" }} />; }
       export function Plain() { return <Other to="/login" />; }
