@@ -106,10 +106,26 @@ const BRANCHES: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.QuestionToken, SyntaxKind.QuestionQuestionToken, SyntaxKind.BarBarToken, SyntaxKind.AmpersandAmpersandToken,
 ]);
 
+const OPENINGS: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.OpenBraceToken, SyntaxKind.TemplateHead,
+]);
+const CLOSINGS: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken, SyntaxKind.CloseBraceToken, SyntaxKind.TemplateTail,
+]);
+
+/** Whether the expression chooses between values. A choice inside `${…}` or a call decides only a part of the value. */
+function hasBranches(target: readonly Token[]): boolean {
+  let depth = 0;
+  return target.some(({ kind }) => {
+    depth += Number(OPENINGS.has(kind)) - Number(CLOSINGS.has(kind));
+    return depth === 0 && BRANCHES.has(kind);
+  });
+}
+
 /** Whether the text at the start or the end of a computed URL shows that it leads away or names a directory. */
 function cannotComputeFileUrl(target: readonly Token[], expression: string): boolean {
   const cannotName = (/^["'`]/u.test(expression) && leadsAway(expression.slice(1))) || /["'`}][^?#"'`}]*\/["'`]$/u.test(expression);
-  return cannotName && !target.some(({ kind }) => BRANCHES.has(kind));
+  return cannotName && !hasBranches(target);
 }
 
 function computedTarget({ form, target }: ModuleReference, source: string): string | null {
