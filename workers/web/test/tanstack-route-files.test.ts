@@ -138,9 +138,12 @@ test("the pattern does not hide the files of a virtual subtree", async (context)
 test("a split file of a route is no second target of a navigation", async (context) => {
   const model = await scanFiles(context, {
     ...router, "src/routes/posts.tsx": fileRoute("/posts"), "src/routes/posts.component.tsx": "export const component = () => null;",
-    "src/routes/page.tsx": fileRoute("/page", ' export function Go() { const navigate = useNavigate(); return navigate({ to: "/posts" }); }'),
+    // A code route and a route that only the generated tree lists have no place in the tree of files.
+    "src/routes/code.tsx": 'import { createRoute } from "@tanstack/react-router"; export const Route = createRoute({});',
+    "src/routeTree.gen.ts": generatedTree(["/posts", "/reports"]),
+    "src/routes/page.tsx": fileRoute("/page", ' export function Go() { const navigate = useNavigate(); navigate({ to: "/posts" }); return navigate({ to: "/reports" }); }'),
   });
-  assert.deepEqual(model.edges.filter(({ kind }) => kind === "navigates_to").map(({ resolution_status }) => resolution_status), ["resolved"]);
+  assert.deepEqual(model.edges.filter(({ kind }) => kind === "navigates_to").map(({ resolution_status }) => resolution_status), ["resolved", "resolved"]);
 });
 
 test("an API route of an earlier TanStack Start is a route", async (context) => {
