@@ -3768,8 +3768,8 @@ export async function scan(
       });
     }
   }
-  // Apart from the parents of file routes, a batch sees only its own routes, so it
-  // cannot relate its files to the routes of another batch, such as a link to its route.
+  // Apart from the parents of file routes, a batch builds route nodes only for its
+  // own routes, so it cannot relate a link to the route of another batch.
   if (analysisUnit !== null && analysisUnit.chunk_count > 1) {
     for (const framework of detectedFrameworks) markFrameworkIssue(framework, "relations_between_source_batches_not_emitted");
   }
