@@ -209,8 +209,8 @@ test("a file whose exported route cannot be read is still a route", async (conte
   };
   const parents = ["src/routes/posts.$id.tsx -> src/routes/screens/list.tsx", "src/routes/screens/list.tsx -> src/routes/__root.tsx"];
   // The scanner takes these expressions for a division and the start of a template or a comment, so it sees no export.
-  for (const expression of ["/`/", "/\\/*$/"]) {
-    const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}`;
+  for (const [expression, rest] of [["/`/", ""], ["/\\/*$/", ""], ["/\\/*$/", "\n/** The page. */"], ["/[ /*]/", "\n/** The page. */"]] as const) {
+    const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}${rest}`;
     assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": misread }))], false), parents);
   }
 
@@ -364,6 +364,22 @@ test("a comment does not make a file the parent", async (context) => {
   });
   const model = (await scanUnits(root, "semantic", 1))[2]!;
   assert.deepEqual(parentFiles([model], true), ["src/routes/posts.$id.tsx -> src/routes/posts.tsx"]);
+});
+
+test("a comment in a helper does not state a parent route", async (context) => {
+  for (const comment of [
+    '// createFileRoute("/posts")',
+    '/*\nexport const Route = createFileRoute("/posts")({});\n*/',
+    '/** Links to `createFileRoute("/posts")`. */',
+  ]) {
+    const root = await project(context, {
+      "package.json": manifest("comment"),
+      "src/routes/__root.tsx": rootRoute,
+      "src/routes/links.ts": `${comment}\nexport const pageSize = 20;`,
+      "src/routes/posts.$id.tsx": fileRoute("/posts/$id"),
+    });
+    assert.deepEqual(parentFiles([await scanWhole(root)], false), ["src/routes/posts.$id.tsx -> src/routes/__root.tsx"], comment);
+  }
 });
 
 test("a package below the routes does not take a parent from the package around it", async (context) => {
@@ -624,6 +640,26 @@ test("only a config of a Router package can declare virtual routes", async (cont
   };
   for (const [label, files] of Object.entries(cases)) {
     assert.deepEqual(detectedRoutes(await scanWhole(await project(context, files)), [], label), [], label);
+  }
+});
+
+test("a virtual route tree outside a config adds no route to a package with file routes", async (context) => {
+  const tree = '{ virtualRouteConfig: { type: "root", file: "x.tsx", children: [{ type: "route", path: "/ghost", file: "ghost.tsx" }] } }';
+  const files = {
+    "package.json": manifest("virtual"),
+    "src/routes/__root.tsx": rootRoute,
+    "src/routes/a.tsx": fileRoute("/a"),
+  };
+  const expected = detectedRoutes(await scanWhole(await project(context, files)), ["tanstack-router"], "without the tree");
+  assert.ok(expected.length > 0);
+  const root = await project(context, { ...files, "src/docs.ts": `declare function describe(options: object): void; describe(${tree});` });
+  assert.deepEqual(detectedRoutes(await scanWhole(root), ["tanstack-router"], "with the tree"), expected);
+
+  // The router has plugins for other bundlers too. Vite reads another name only when a command states it.
+  const virtual = ["tanstack-router tanstack-virtual-root-route /", "tanstack-router tanstack-virtual-route /ghost"];
+  for (const [config, added] of [["rsbuild.config.ts", virtual], ["vite.config.prod.ts", []]] as const) {
+    const configured = await project(context, { ...files, [config]: `export default ${tree};` });
+    assert.deepEqual(detectedRoutes(await scanWhole(configured), ["tanstack-router"], config), [...expected, ...added].sort());
   }
 });
 

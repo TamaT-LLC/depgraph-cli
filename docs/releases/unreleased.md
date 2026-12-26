@@ -7,7 +7,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 意味解析が出すファイルルートの `parent_route` は、URL の前方一致で親を選んでいました。URL が `/` になる `_auth` や `(marketing)/index.tsx` があると、無関係なルートを確定した親として記録していました。今後は構文解析と同じくルート ID で決め、TanStack の生成器が `routeTree.gen.ts` に書く親子と一致させます。`_auth` や index のように URL が親と同じルートにも、親を出します。TanStack Start も同じです。
 - `.lazy.tsx` や `.component.tsx` などの分割ファイルは、本体のファイルと同じルートとみなし、本体と同じ親を持たせます。子の親は、本体があれば本体です。
 - 大きなパッケージを複数の解析単位に分けたときも、同じ親を出します。これまでは、親のファイルが別の単位にあると、構文解析と意味解析のどちらも親を出さないか、離れた祖先を親にしていました。構文解析では、Next.js と Astro のルートも同じです。
-- `createFileRoute` などの文字列のルート ID も、`Route`（以前の TanStack Start では `ServerRoute`）のエクスポートもないファイルと、`createRoute` で定義したルートをエクスポートするファイルは、`src/routes` の下にあってもルートの親子に加えません。`__root` と、`.lazy` や `.component` などの分割ファイルは、名前だけで加えます。`__root` 以外の名前のファイルでも、`createRootRoute` か `createRootRouteWithContext` の結果を `Route` としてエクスポートしていれば、ルート全体の親とみなします。
+- `createFileRoute` などの文字列のルート ID も、`Route`（以前の TanStack Start では `ServerRoute`）のエクスポートもないファイルと、`createRoute` で定義したルートをエクスポートするファイルは、`src/routes` の下にあってもルートの親子に加えません。`__root` と、`.lazy` や `.component` などの分割ファイルは、名前だけで加えます。`__root` 以外の名前のファイルでも、`createRootRoute` か `createRootRouteWithContext` の結果を `Route` としてエクスポートしていれば、ルート全体の親とみなします。コメントの中だけに `createFileRoute("/posts")` と書いたファイルは、`/posts` のルートにも、その下のルートの親にもしません。
 - エクスポートする `Route` の宣言が直接 `createFileRoute` などを呼ぶファイルは、そのルートだけを出します。これまでは、コメントなどに別の `createFileRoute("/old")` があると、そのルートも出し、TanStack Router の意味解析の結果をすべて捨てていました。
 - ルート全体の親になるファイルがなく親が決まらないルートは、理由 `tanstack_root_route_not_found` の未解決な `parent_route` として残します。
 - 意味解析の `parent_route` は、条件 `tanstack.parent_basis` の値が `generated-registration` から `route-id` に、根拠の `occurrence_kind` が `tanstack_generated_parent_registration` から `tanstack_file_route_parent` に変わります。このため、該当する site と edge の ID も変わります。ルートのノードの ID は、上のコメントの例のように別のルートを出していたファイルと、エクスポートする `Route` のほかに自分の `createRootRoute` も持つファイルを除いて変わりません。根拠の `generated_tree_corroborated` は、`routeTree.gen.ts` の `parentRoute` が同じ親を指すときだけ `true` です。
@@ -18,6 +18,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 対象は、`package.json` で TanStack Router か TanStack Start に依存するパッケージです。判定に使うのは、`@tanstack/react-router` か `@tanstack/router-core` から名前を指定して import した関数だけです。`import * as` で取り込んだ関数は対象外で、別のパッケージの `createRoute` も同じです。テストのファイルも区別せず、そこにある `createRootRoute` もルートとして数えます。`@tanstack/react-start` に依存するパッケージでは、TanStack Start のルートとして出します。
 - 読み取れる登録の書き方は、下の「コード方式の TanStack Router で、入れ子の登録、遅延読み込み、URL を正しく読む」に書きます。大きなパッケージを複数の解析単位に分けたときは、宣言と登録が別の単位にあるルートは出さず、登録されていないルートとして診断 `web.tanstack_route_declaration_unregistered` を出します。
 - `virtualRouteConfig` をオブジェクトのリテラルで書いた設定だけがあるパッケージと、`vite.config.ts` があり `Link` だけを使うパッケージでも、同じ失敗が起きていました。前者は仮想ルートを出し、後者は TanStack Router の検出対象にしません。TanStack Start のパッケージでは、仮想ルートだけでは検出しません。
+- `virtualRouteConfig` の木は、設定ファイルだけから読みます。これまでは、ほかのルートがあるパッケージで、説明用のコードなどに書いた同じ名前のプロパティからもルートを出していました。`build.mjs` や `vite.config.prod.ts` のような名前のファイルに書いた木は、読まなくなります。読む設定ファイルの名前は、下の「TanStack Router の仮想ルートを、公式の書き方で読む」に書きます。
 
 ## コード方式の TanStack Router で、入れ子の登録、遅延読み込み、URL を正しく読む
 
