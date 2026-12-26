@@ -1840,6 +1840,35 @@ impl Store {
         Ok(nodes)
     }
 
+    /// Load only the known sites of one batch of usage edges.
+    pub fn load_health_dependency_sites(
+        &self,
+        identity: &HealthInputIdentity,
+        ids: &[String],
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<SiteRecord>> {
+        if !identity.is_plain() || ids.len() > SQL_BATCH_SIZE {
+            bail!("invalid health dependency site batch");
+        }
+        let mut sites = Vec::new();
+        if ids.is_empty() {
+            return Ok(sites);
+        }
+        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
+        parameters.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        query_sites_charged(
+            &self.connection,
+            &format!(
+                "SELECT {SITE_COLUMNS} FROM sites WHERE scan_id=? AND id IN ({}) ORDER BY id",
+                placeholders(ids.len())
+            ),
+            &parameters,
+            budget,
+            &mut sites,
+        )?;
+        Ok(sites)
+    }
+
     /// Import sites whose specifiers can contribute requested Go module usage.
     /// Exact keys include non-Go declarations because a Go usage may still
     /// satisfy an unscoped dependency declaration in a mixed-language graph.
