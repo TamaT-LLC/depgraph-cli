@@ -3104,7 +3104,7 @@ fn finish_graph_events(
             failure: None,
         })
         .collect::<Vec<_>>();
-    depgraph_store::update_all(&mut events, JsonTape::default, |tape, event| {
+    depgraph_protocol::parallel::update_all(&mut events, JsonTape::default, |tape, event| {
         event.failure = finish_graph_event(event, aliases, previous_web_nodes, tape).err();
     });
     let failed = events.iter().position(|event| event.failure.is_some());

@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 use crate::{
     DependencySite, Evidence, EvidenceKind, GraphEdge, GraphNode, Phase, Precision, Profile,
-    ProtocolError, ResolutionStatus, ValidatedProtocol, stable_id_from_value, write_canonical_json,
+    ProtocolError, ResolutionStatus, ValidatedProtocol, parallel, stable_id_from_value,
+    write_canonical_json,
 };
 
 pub const CROSS_LANGUAGE_CONTRACT_VERSION: &str = "cross-language-contract-v1";
@@ -321,14 +322,18 @@ pub fn has_cross_language_claim(protocol: &ValidatedProtocol) -> bool {
         .values()
         .any(profile_claims_cross_language)
         || protocol.nodes.values().any(is_cross_language_node)
-        || protocol
-            .sites
-            .values()
-            .any(|site| site.evidence.iter().any(evidence_claims_cross_language))
-        || protocol
-            .edges
-            .values()
-            .any(|edge| edge.evidence.iter().any(evidence_claims_cross_language))
+        || any_evidence_claims_cross_language(&protocol.sites, &protocol.edges)
+}
+
+fn any_evidence_claims_cross_language(
+    sites: &BTreeMap<String, DependencySite>,
+    edges: &BTreeMap<String, GraphEdge>,
+) -> bool {
+    let claims = |evidence: &[Evidence]| evidence.iter().any(evidence_claims_cross_language);
+    let sites = sites.values().collect::<Vec<_>>();
+    let edges = edges.values().collect::<Vec<_>>();
+    parallel::any(&sites, |site| claims(&site.evidence))
+        || parallel::any(&edges, |edge| claims(&edge.evidence))
 }
 
 pub fn validate_cross_language_contract(protocol: &ValidatedProtocol) -> Result<(), ProtocolError> {
@@ -449,13 +454,7 @@ pub(crate) fn validate_cross_language_maps(
                 "cross-language nodes or evidence require a claimed cross-language profile",
             );
         }
-        let has_cross_evidence = sites
-            .values()
-            .any(|site| site.evidence.iter().any(evidence_claims_cross_language))
-            || edges
-                .values()
-                .any(|edge| edge.evidence.iter().any(evidence_claims_cross_language));
-        if !has_cross_evidence {
+        if !any_evidence_claims_cross_language(sites, edges) {
             return Ok(());
         }
         return invariant(

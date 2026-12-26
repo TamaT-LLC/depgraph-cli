@@ -12,7 +12,8 @@ use rusqlite::{
 };
 use serde::Deserialize;
 
-use crate::parallel::{CHUNK_ITEMS, produce_then_map};
+use crate::parallel::produce_then_map;
+use depgraph_protocol::parallel::CHUNK_ITEMS;
 
 /// The rowids between which all rows of `scan_id` lie. Rows of other scans may
 /// lie between them as well.

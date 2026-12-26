@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
-use depgraph_protocol::JsonTape;
+use depgraph_protocol::{JsonTape, parallel::map_ahead};
 use graph_rows::{DiagnosticRow, EdgeRow, EvidenceRow, GraphRow, JsonView, NodeRow, SiteRow};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, Transaction, params};
 use serde_json::{Value, json};
@@ -77,7 +77,7 @@ pub use impact_cache::{
     IMPACT_QUERY_CACHE_MAX_PAYLOAD_BYTES,
 };
 pub use incremental::{IncrementalDeltaRecord, IncrementalReplacementScope};
-pub use parallel::{map_ahead, map_all, update_all};
+
 use profile_matrix::refresh_profile_matrix;
 pub use profile_matrix::{
     PROFILE_MATRIX_SCHEMA_VERSION, PhaseCoverageRecord, ProfileAxisConflictRecord,

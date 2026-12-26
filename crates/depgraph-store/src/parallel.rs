@@ -1,116 +1,9 @@
-//! Splitting work over the available cores without changing its result.
-//!
-//! Every function returns what running its steps one after another returns,
-//! including the error that comes first in input order.
+//! Splitting batches over the available cores without changing the result.
 
-use std::{
-    num::NonZeroUsize,
-    panic::resume_unwind,
-    sync::{Mutex, PoisonError, mpsc},
-    thread,
-};
+use std::{sync::mpsc, thread};
 
 use anyhow::Result;
-
-/// Below this many items per thread, starting one costs more than it saves.
-const MIN_ITEMS_PER_THREAD: usize = 512;
-const MAX_THREADS: usize = 8;
-/// Items handed to a thread at a time.
-pub(crate) const CHUNK_ITEMS: usize = 128;
-/// Chunks that each queue of a thread holds, which bounds the memory in flight.
-const WAITING_CHUNKS: usize = 1;
-
-/// Threads worth using for `items` items.
-fn thread_count(items: usize) -> usize {
-    thread::available_parallelism()
-        .map_or(1, NonZeroUsize::get)
-        .min(MAX_THREADS)
-        .min(items / MIN_ITEMS_PER_THREAD)
-        .max(1)
-}
-
-/// The result of a finished thread, or its panic.
-pub(crate) fn joined<T>(worker: thread::ScopedJoinHandle<'_, T>) -> T {
-    worker.join().unwrap_or_else(|panic| resume_unwind(panic))
-}
-
-/// Maps `items` on other threads ahead of `consume`, which receives the
-/// results on this thread in item order. Each thread keeps one `state`.
-///
-/// What `consume` leaves in the iterator is discarded, and mapping stops.
-pub fn map_ahead<'a, T: Sync, S, R: Send, O>(
-    items: &'a [T],
-    state: impl Fn() -> S + Sync,
-    map: impl Fn(&mut S, &'a T) -> R + Sync,
-    consume: impl FnOnce(&mut dyn Iterator<Item = R>) -> O,
-) -> O {
-    let threads = thread_count(items.len());
-    if threads == 1 {
-        let mut state = state();
-        return consume(&mut items.iter().map(|item| map(&mut state, item)));
-    }
-    let (state, map) = (&state, &map);
-    thread::scope(|scope| {
-        // Chunks are dealt out in turn, so taking the results in turn restores
-        // their order.
-        let results = (0..threads)
-            .map(|thread| {
-                let (sender, receiver) = mpsc::sync_channel::<Vec<R>>(WAITING_CHUNKS);
-                scope.spawn(move || {
-                    let mut state = state();
-                    for chunk in items.chunks(CHUNK_ITEMS).skip(thread).step_by(threads) {
-                        let mapped = chunk.iter().map(|item| map(&mut state, item)).collect();
-                        if sender.send(mapped).is_err() {
-                            return;
-                        }
-                    }
-                });
-                receiver
-            })
-            .collect::<Vec<_>>();
-        let mut in_turn = results.iter().cycle();
-        consume(&mut std::iter::from_fn(|| in_turn.next()?.recv().ok()).flatten())
-    })
-}
-
-/// Maps every item on several threads, like [`map_ahead`], and collects the
-/// results in item order.
-pub fn map_all<'a, T: Sync, S, R: Send>(
-    items: &'a [T],
-    state: impl Fn() -> S + Sync,
-    map: impl Fn(&mut S, &'a T) -> R + Sync,
-) -> Vec<R> {
-    map_ahead(items, state, map, |mapped| {
-        let mut results = Vec::with_capacity(items.len());
-        results.extend(mapped);
-        results
-    })
-}
-
-/// Changes every item in place, on several threads when there are many. Each
-/// thread keeps one `state`.
-pub fn update_all<T: Send, S>(
-    items: &mut [T],
-    state: impl Fn() -> S + Sync,
-    update: impl Fn(&mut S, &mut T) + Sync,
-) {
-    let threads = thread_count(items.len());
-    let chunks = Mutex::new(items.chunks_mut(CHUNK_ITEMS));
-    let work = || {
-        let mut state = state();
-        loop {
-            let chunk = chunks.lock().unwrap_or_else(PoisonError::into_inner).next();
-            let Some(chunk) = chunk else { return };
-            chunk.iter_mut().for_each(|item| update(&mut state, item));
-        }
-    };
-    thread::scope(|scope| {
-        for _ in 1..threads {
-            scope.spawn(work);
-        }
-        work();
-    });
-}
+use depgraph_protocol::parallel::{WAITING_CHUNKS, joined, thread_count};
 
 /// Produces batches on this thread, maps them on others, and consumes the
 /// results in production order on one more thread. `items` is an estimate of
@@ -172,21 +65,14 @@ pub(crate) fn produce_then_map<B: Send, R: Send, O: Send>(
 mod tests {
     use super::*;
     use anyhow::{bail, ensure};
+    use depgraph_protocol::parallel::{CHUNK_ITEMS, MIN_ITEMS_PER_THREAD};
 
     const ITEMS: usize = MIN_ITEMS_PER_THREAD * 3 + 17;
 
     #[test]
-    fn results_keep_the_input_order() -> Result<()> {
+    fn results_keep_the_production_order() -> Result<()> {
         let items = (0..ITEMS).collect::<Vec<_>>();
         let double = |chunk: &[usize]| chunk.iter().map(|item| item * 2).collect::<Vec<_>>();
-        let expected = double(&items);
-        assert_eq!(map_all(&items, || (), |(), item| item * 2), expected);
-        let mut updated = items.clone();
-        update_all(&mut updated, || (), |(), item| *item *= 2);
-        assert_eq!(updated, expected);
-        let first = map_ahead(&items, || (), |(), item| item * 2, |mapped| mapped.nth(5));
-        assert_eq!(first, Some(10));
-
         let produced = produce_then_map(
             ITEMS,
             |emit| items.chunks(100).try_for_each(|chunk| emit(chunk.to_vec())),
@@ -197,7 +83,7 @@ mod tests {
                 Ok(())
             },
         )?;
-        assert_eq!(produced, expected);
+        assert_eq!(produced, double(&items));
         Ok(())
     }
 

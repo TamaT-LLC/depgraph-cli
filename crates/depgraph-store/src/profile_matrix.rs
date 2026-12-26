@@ -740,7 +740,7 @@ pub(crate) fn correlate_sites<'a>(
     }
     drop(group_of_site);
     let mut correlations =
-        crate::parallel::map_all(&groups, ConditionCache::default, |cache, group| {
+        depgraph_protocol::parallel::map_all(&groups, ConditionCache::default, |cache, group| {
             correlation_record(group, cache)
         });
     correlations.sort_by(|left, right| left.id.cmp(&right.id));
