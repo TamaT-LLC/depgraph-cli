@@ -645,7 +645,7 @@ fn add_pytest_files(
     if paths.is_empty() && directories.is_empty() {
         return Ok(());
     }
-    source.add_files_ending_with(graph, ".py", |node| {
+    source.add_files_ending_with(graph, &["file", "symbol"], ".py", |node| {
         (node.kind == "file" || may_declare_python_test(node))
             && path_of(node).is_some_and(|path| {
                 paths.contains(path)

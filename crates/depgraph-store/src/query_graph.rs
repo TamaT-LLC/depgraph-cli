@@ -764,17 +764,21 @@ impl QueryGraphSource<'_> {
         Ok(())
     }
 
-    /// Adds to `graph` the nodes that `is_read` accepts among those with a string
-    /// in their properties that ends with `suffix`, and the coverage of every
-    /// file.
+    /// Adds to `graph` the nodes that `is_read` accepts among those of `kinds`
+    /// with a string in their properties that ends with `suffix`, and the coverage
+    /// of every file.
     pub fn add_files_ending_with(
         &self,
         graph: &mut GraphSnapshot,
+        kinds: &[&str],
         suffix: &str,
         is_read: impl Fn(&NodeRecord) -> bool + Sync,
     ) -> Result<()> {
         let end = format!("{suffix}\"");
         let added = load_some_records(self.connection, &NODES, &self.scan_id, |row| {
+            if !kinds.contains(&row.text(1)?) {
+                return Ok(None);
+            }
             // As in `may_name`.
             let properties = row.text(4)?;
             if !properties.contains(&end) && !properties.contains('\\') {
