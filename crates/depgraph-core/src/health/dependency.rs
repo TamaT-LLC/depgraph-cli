@@ -7,7 +7,7 @@ use std::{
 use depgraph_store::{
     EdgeRecord, GraphSnapshot, MANIFEST_SITE_KINDS, NodeRecord, RUST_MACRO_SITE_KINDS, SiteRecord,
     WEB_IMPORT_SITE_KINDS, external_crate_name, health_package_name, is_health_go_node,
-    macro_crate_name,
+    macro_crate_name, rust_crate_name,
 };
 use serde_json::json;
 
@@ -870,11 +870,6 @@ fn named_crate(target: &NodeRecord, site: Option<&SiteRecord>) -> Option<String>
         let site = site.filter(|site| RUST_MACRO_SITE_KINDS.contains(&site.kind.as_str()))?;
         macro_crate_name(site.specifier.as_deref()?).map(str::to_owned)
     })
-}
-
-/// Cargo exposes a dependency to source code under its name with `-` as `_`.
-pub(super) fn rust_crate_name(dependency: &str) -> String {
-    dependency.replace('-', "_")
 }
 
 fn string_property<'a>(node: &'a NodeRecord, key: &str) -> Option<&'a str> {
