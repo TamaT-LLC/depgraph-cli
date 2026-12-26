@@ -15,7 +15,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - npm の名前として正しくても、import 元の `package.json`、lockfile、workspace のどこにもないパッケージは、外部パッケージのまま、理由に `package_not_declared_or_locked` を加えます。`node_modules` で実体を確認できたものには付けません。
 - `dep?raw` や `dep/style.css#x` のように query や fragment が付いた指定子は、それを除いた `dep` を、パッケージの名前として調べます。
 - npm の名前になり得ない指定子の import が未解決のとき、そこから得た名前の呼び出しも、外部パッケージへの辺ではなく未解決にします。
-- `@/logo.svg` や `@/data.json` のように、alias の先のファイルを TypeScript が読み込まないときは、理由 `asset_type_declaration_unavailable` を意味解析の結果に記録します。
+- `@/logo.svg` のように、alias の先のファイルを TypeScript が読み込まないときは、理由 `asset_type_declaration_unavailable` を意味解析の結果に記録します。
 
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
@@ -91,3 +91,11 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `moduleSuffixes` に空文字がなくても、接尾辞のないファイルを探します。TypeScript は探しませんが、バンドラーは読むためです。
 - パッケージの `exports` や `main` が指すファイルには、`moduleSuffixes` を使いません。
 - ほかのファイルを経由して再エクスポートした関数の呼び出しと、`new Button().press()` のようなメソッドの呼び出しは、これまでどおり接尾辞のないファイルの側につながります。
+
+## JSON やテキストの import を、意味解析で「ファイルがない」と数えない
+
+- `import data from "./data.json"` を、意味解析でも `data.json` への確定した依存にします（#751）。JSON の中身をコンパイラーに渡すので、`data.list.map(...)` のような呼び出しも型から読めます。渡すのは、拡張子まで書いて import した、正しい JSON だけです。1 ファイル 1 MiB、合わせて 8 MiB が上限で、超えたものと壊れたものは下の理由で未解決になります。
+- `declare module "*.txt"` のような宣言があるファイルの import も、そのファイルへの確定した依存にします。`./other.ts?raw` のように TypeScript か JavaScript のファイルを指すものは、宣言があっても未解決のままです。
+- どちらでもない、実在するファイル（`.wasm`、`.md`、`.vue` など）の未解決の理由は、`relative_target_not_found` から `asset_type_declaration_unavailable` に変わります。ファイルがないときの理由は `relative_target_not_found` のままです。
+- 意味解析の `imports`、`reexports`、`type_uses` の辺が、名前を指定した import でも、JSON などのファイルを直接指すことがあります。
+- `foo.d.css.ts` のような宣言ファイル（`allowArbitraryExtensions`）は、これまでどおり使いません。

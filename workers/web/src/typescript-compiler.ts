@@ -113,6 +113,8 @@ export interface TypeScriptStaticConfig {
 export interface TypeScriptAnalysisOptions {
   /** Confined declaration bytes; context only, never repository definitions or roots. */
   externalDeclarations?: ReadonlyMap<string, ExternalDeclarationFile>;
+  /** Contents of imported JSON files by path; they give types, and are never sources or roots. */
+  jsonModules?: ReadonlyMap<string, string>;
   /** Assigned static framework configs; retained for framework collectors only. */
   frameworkConfigPaths?: ReadonlySet<string>;
   /** Bounded export names needed by framework entrypoints without import sites. */
@@ -817,6 +819,16 @@ function isExternalDeclarationPath(relative: string, sources: ReadonlyMap<string
   return isConfinedTypeScriptInputPath(relative) && /\.d\.[cm]?ts$/u.test(relative) && !sources.has(relative);
 }
 
+/** Returns the keys of the files, which the program may contain. */
+function addJsonModules(virtualFiles: Map<string, string>, { jsonModules = new Map() }: TypeScriptAnalysisOptions): string[] {
+  return [...jsonModules].map(([relative, text]) => {
+    if (!isConfinedTypeScriptInputPath(relative) || !relative.endsWith(".json")) throw new Error(`refusing unsafe JSON module input: ${relative}`);
+    const file = path.join(VIRTUAL_ROOT, ...relative.split("/"));
+    virtualFiles.set(file, text);
+    return pathKey(file);
+  });
+}
+
 function addExternalDeclarations(
   virtualFiles: Map<string, string>, sources: ReadonlyMap<string, string>, declarations: ReadonlyMap<string, ExternalDeclarationFile>,
 ): Map<string, { locator: string; displayName: string }> {
@@ -880,6 +892,7 @@ async function analyzeTypeScriptProjectInner(
     result.callSpans.set(portable, []);
   }
   const externalDeclarationTargets = addExternalDeclarations(virtualFiles, sources, options.externalDeclarations ?? new Map());
+  const jsonModuleKeys = addJsonModules(virtualFiles, options);
   const internalRoot = path.join(VIRTUAL_ROOT, "__depgraph_empty_project__.d.ts");
   if (configFiles.length === 0) {
     virtualFiles.set(internalRoot, "declare const __depgraph_empty_project__: unique symbol;\n");
@@ -1029,7 +1042,7 @@ async function analyzeTypeScriptProjectInner(
       }
       const standardLibraryKeys = new Set([...standardLibrary.files.keys()].map(pathKey));
       const workerOwnedKeys = new Set([internalRootKey, pathKey(VIRTUAL_CONFIG)]);
-      const allowedCompilerFiles = new Set([...standardLibraryKeys, ...workerOwnedKeys, ...externalDeclarationTargets.keys()]);
+      const allowedCompilerFiles = new Set([...standardLibraryKeys, ...workerOwnedKeys, ...externalDeclarationTargets.keys(), ...jsonModuleKeys]);
       const programFiles = await project.program.getSourceFileNames();
       for (const file of programFiles) {
         const key = pathKey(file);

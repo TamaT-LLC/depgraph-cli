@@ -21,7 +21,7 @@ import {
   type TypeReferenceNode,
 } from "typescript/unstable/ast";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
-import { canContainJsx, importCallOpenIndex, scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
+import { canContainJsx, importCallOpenIndex, isWithoutDefinitions, scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
 import { aggregateConditions, canonicalizeCondition, type Condition } from "./types";
 import {
   isTypeUseTargetKind,
@@ -2812,7 +2812,7 @@ function validateTypeScriptDependencySites(
       } else if (target.kind === "file") {
         if (!isCanonicalRelativePath(target.relativePath)) throw new DependencyContractError("raw dependency target file path is not canonical");
         if (!sourceLengths.has(target.relativePath) && !repositoryModulePaths.has(target.relativePath)) throw new DependencyContractError("raw dependency target file is missing");
-        if (!moduleLevelOccurrences.has(site.evidence.occurrenceKind)) throw new DependencyContractError("raw named binding target cannot fall back to a file");
+        if (!moduleLevelOccurrences.has(site.evidence.occurrenceKind) && !isWithoutDefinitions(target.relativePath)) throw new DependencyContractError("raw named binding target cannot fall back to a file");
       } else if (target.kind === "external") {
         if (
           target.locator.length === 0

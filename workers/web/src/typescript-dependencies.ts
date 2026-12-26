@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   ModifierFlags,
   SignatureKind,
@@ -41,7 +42,7 @@ import type {
   TypeScriptSemanticIssue,
   TypeScriptSemanticSource,
 } from "./typescript-semantic";
-import { isRuntimeProvidedModule, packageNameOf, scanTypeScriptSyntaxTokens } from "./imports";
+import { isRuntimeProvidedModule, isWithoutDefinitions, packageNameOf, scanTypeScriptSyntaxTokens } from "./imports";
 import { nodeBuiltinLocator } from "./node-builtins";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
 import {
@@ -1195,7 +1196,8 @@ async function compilerSymbolTargets(
   for (const declaration of unwrapped.declarations) {
     const declaredSource = sourcesByPath.get(compilerPathKey(String(declaration.path)));
     if (declaredSource === undefined) {
-      external = true;
+      // The compiler gets the JSON files of the repository only.
+      external ||= !String(declaration.path).endsWith(".json");
       continue;
     }
     repositoryDeclarations = true;
@@ -1707,6 +1709,21 @@ function boundedBindingName(name: string | null): string | null {
   return name !== null && name.length <= MAX_BINDING_NAME_CHARS && !hasUnpairedSurrogate(name) ? name : null;
 }
 
+/** Whether a declaration such as `declare module "*.txt"` declares the module. The name of a module that is a file is an absolute path. */
+function isAmbientPattern({ name }: CompilerSymbol): boolean {
+  const declared = name.replace(/^"|"$/gu, "");
+  return declared.includes("*") && !path.isAbsolute(declared);
+}
+
+function recordAmbientSpecifier(counter: QueryCounter, moduleSpecifier: string, symbol: CompilerSymbol | undefined): void {
+  if (symbol !== undefined && isAmbientPattern(symbol)) counter.ambientSpecifiers?.add(moduleSpecifier);
+}
+
+/** Whether the specifier ends in an extension that is not one of a source, such as `./a.svg`. */
+function namesFileWithoutDefinitions(moduleSpecifier: string): boolean {
+  return path.posix.extname(moduleSpecifier) !== "" && isWithoutDefinitions(moduleSpecifier);
+}
+
 async function moduleTargets(
   checker: Checker,
   counter: QueryCounter,
@@ -1718,6 +1735,7 @@ async function moduleTargets(
   if (moduleSpecifier.length === 0) return [];
   const symbol = await querySymbol(checker, moduleNode, counter, "module");
   if (symbol !== undefined) {
+    recordAmbientSpecifier(counter, moduleSpecifier, symbol);
     const resolved = await compilerSymbolTargets(symbol, checker, counter, index, sourcesByPath, false);
     if (resolved.targets.length > 0) return resolved.targets;
     if (resolved.external) return [externalTarget(moduleSpecifier, symbol.name)];
@@ -1750,6 +1768,8 @@ async function bindingTargets(
   if (targets.length === 0) {
     const moduleBoundary = await moduleTargets(checker, counter, moduleNode, moduleSpecifier, index, sourcesByPath);
     if (moduleBoundary.every((target) => target.kind === "external")) targets = moduleBoundary;
+  } else if (namesFileWithoutDefinitions(moduleSpecifier)) {
+    recordAmbientSpecifier(counter, moduleSpecifier, await querySymbol(checker, moduleNode, counter, "module"));
   }
   if (symbol !== undefined) {
     externalBindings?.set(symbol.id, {
@@ -4436,6 +4456,8 @@ export async function extractTypeScriptRawDependencyDelta(
   const counter: QueryCounter = verifyCorrelation
     ? { value: 0, prior: priorTypeCheckerQueries }
     : { value: 0, prior: priorTypeCheckerQueries, session: createTypeCheckerQuerySession(false) };
+  const ambientSpecifiers = new Set<string>();
+  counter.ambientSpecifiers = ambientSpecifiers;
   if (!verifyCorrelation) dependencyCheckerCaches.set(counter, createDependencyCheckerCache());
   const sites: TypeScriptRawDependencySite[] = [];
   const calls: TypeScriptRawCallSite[] = [];
@@ -4929,6 +4951,7 @@ export async function extractTypeScriptRawDependencyDelta(
       sites: uniqueSites,
       calls: uniqueCalls,
       moduleExports,
+      ambientSpecifiers,
       issues,
       typeCheckerQueries: counter.value,
     };

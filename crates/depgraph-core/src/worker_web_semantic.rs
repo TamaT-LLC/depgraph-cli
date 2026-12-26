@@ -2894,7 +2894,9 @@ pub(crate) fn validate_web_definition_graph(
                                     .and_then(Value::as_str)
                                     .is_some_and(is_web_callable_symbol_kind)
                         } else if site.kind == "type_use" {
-                            if occurrence_kind == "type_query" {
+                            if depgraph_protocol::is_web_file_without_definitions(target) {
+                                true
+                            } else if occurrence_kind == "type_query" {
                                 target.kind == "symbol"
                                     || (target.kind == "type"
                                         && matches!(
@@ -2923,7 +2925,14 @@ pub(crate) fn validate_web_definition_graph(
                         ));
                     }
                     if target.kind == "file" {
-                        if !web_occurrence_requires_repository_module(&site.kind, occurrence_kind) {
+                        let has_no_definitions =
+                            depgraph_protocol::is_web_file_without_definitions(target);
+                        if !has_no_definitions
+                            && !web_occurrence_requires_repository_module(
+                                &site.kind,
+                                occurrence_kind,
+                            )
+                        {
                             return Err(format!(
                                 "Web semantic dependency site {} occurrence_kind {occurrence_kind:?} cannot weaken a named binding target to a repository file",
                                 site.id
@@ -2951,13 +2960,14 @@ pub(crate) fn validate_web_definition_graph(
                                 .is_none_or(|package_id| {
                                     !repository_package_ids.contains(package_id)
                                 })
-                            || !matches!(
-                                target.properties.get("language").and_then(Value::as_str),
-                                Some("typescript" | "javascript")
-                            )
+                            || !(has_no_definitions
+                                || matches!(
+                                    target.properties.get("language").and_then(Value::as_str),
+                                    Some("typescript" | "javascript")
+                                ))
                         {
                             return Err(format!(
-                                "Web semantic dependency site {} target file {} is not a repository TypeScript/JavaScript file",
+                                "Web semantic dependency site {} target file {} is not a file of the repository that an import can lead to",
                                 site.id, target.id
                             ));
                         }
