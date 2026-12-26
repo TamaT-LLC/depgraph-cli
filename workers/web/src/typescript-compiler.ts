@@ -819,12 +819,23 @@ function isExternalDeclarationPath(relative: string, sources: ReadonlyMap<string
   return isConfinedTypeScriptInputPath(relative) && /\.d\.[cm]?ts$/u.test(relative) && !sources.has(relative);
 }
 
+/** The fields of a `package.json` that change how the compiler resolves other imports. */
+const MANIFEST_RESOLUTION_FIELDS = ["exports", "imports", "main", "module", "type", "types", "typesVersions", "typings"];
+
+/** An imported `package.json` gives types only, as the compiler does not see the ones that no source imports. */
+function jsonModuleText(relative: string, text: string): string {
+  if (path.posix.basename(relative) !== "package.json") return text;
+  const manifest: unknown = JSON.parse(text.replace(/^\uFEFF/u, ""));
+  if (typeof manifest !== "object" || manifest === null) return text;
+  return JSON.stringify(Object.fromEntries(Object.entries(manifest).filter(([field]) => !MANIFEST_RESOLUTION_FIELDS.includes(field))));
+}
+
 /** Returns the keys of the files, which the program may contain. */
 function addJsonModules(virtualFiles: Map<string, string>, { jsonModules = new Map() }: TypeScriptAnalysisOptions): string[] {
   return [...jsonModules].map(([relative, text]) => {
     if (!isConfinedTypeScriptInputPath(relative) || !relative.endsWith(".json")) throw new Error(`refusing unsafe JSON module input: ${relative}`);
     const file = path.join(VIRTUAL_ROOT, ...relative.split("/"));
-    virtualFiles.set(file, text);
+    virtualFiles.set(file, jsonModuleText(relative, text));
     return pathKey(file);
   });
 }

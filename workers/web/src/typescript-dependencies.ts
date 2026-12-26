@@ -1709,14 +1709,9 @@ function boundedBindingName(name: string | null): string | null {
   return name !== null && name.length <= MAX_BINDING_NAME_CHARS && !hasUnpairedSurrogate(name) ? name : null;
 }
 
-/** Whether a declaration such as `declare module "*.txt"` declares the module. The name of a module that is a file is an absolute path. */
-function isAmbientPattern({ name }: CompilerSymbol): boolean {
-  const declared = name.replace(/^"|"$/gu, "");
-  return declared.includes("*") && !path.isAbsolute(declared);
-}
-
+/** Remembers a module that a declaration such as `declare module "*.txt"` declares, and not a file of its own. */
 function recordAmbientSpecifier(counter: QueryCounter, moduleSpecifier: string, symbol: CompilerSymbol | undefined): void {
-  if (symbol !== undefined && isAmbientPattern(symbol)) counter.ambientSpecifiers?.add(moduleSpecifier);
+  if (symbol?.declarations.some(({ kind }) => kind === SyntaxKind.ModuleDeclaration)) counter.ambientSpecifiers?.add(moduleSpecifier);
 }
 
 /** Whether the specifier ends in an extension, such as `./a.svg`, and does not lead to a source such as `./user.service`. */

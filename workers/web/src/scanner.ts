@@ -1,4 +1,4 @@
-import { externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
+import { commentModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
@@ -1521,8 +1521,12 @@ function namesNoPackage({ moduleSpecifier, reason }: TypeScriptRawDependencySite
 
 /** Whether the import leads to no definition that is certain, and to no package. */
 function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencySite): boolean {
-  if (targets.every((target) => target.kind === "file" && isWithoutDefinitions(target.relativePath))) return true;
   return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
+}
+
+/** Whether the import leads to files such as JSON, which no name of a package can change. */
+function leadsToFilesWithoutDefinitions({ targets }: TypeScriptRawDependencySite): boolean {
+  return targets.every((target) => target.kind === "file" && isWithoutDefinitions(target.relativePath));
 }
 
 /** Identifies what a specifier means in one file. */
@@ -1538,7 +1542,7 @@ function withoutCallsToImpossiblePackages(
   const imports = Map.groupBy(sites, (site) => importKey(site.evidence.relativePath, site.moduleSpecifier));
   // Only the modules that no import settles, with the reason of the first one.
   const uncertain = new Map([...imports]
-    .filter(([, ofModule]) => ofModule.every((site) => isUncertainWithoutPackage(site) && namesNoPackage(site)))
+    .filter(([, ofModule]) => ofModule.every((site) => leadsToFilesWithoutDefinitions(site) || (isUncertainWithoutPackage(site) && namesNoPackage(site))))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason ?? "module_export_not_proven"]));
   return calls.map((call) => {
     const reason = isCallToAssumedPackage(call) ? uncertain.get(importKey(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
@@ -1585,7 +1589,7 @@ async function resolveTypedModule(
 
 /** Where an import that matches `declare module "*.txt"` leads. The declaration for `./a.ts?raw` does not describe the exports of `a.ts`. */
 async function resolveDeclaredAsset(resolver: ModuleResolver, request: ResolutionRequest, source: string, owner: PackageRecord): Promise<Resolution> {
-  const resolution = await resolver.resolve({ ...request, useTypesCondition: false }, source, owner);
+  const resolution = await resolver.resolve({ ...request, typeOnly: false, useTypesCondition: false }, source, owner);
   const isAsset = resolution.targets.every((target) => target.kind === "file" && isWithoutDefinitions(target.absolutePath));
   return isAsset ? resolution : UNTYPED_ASSET;
 }
@@ -3389,7 +3393,7 @@ export async function scan(
       },
     });
   }
-  const jsonModules = analysisUnit?.stage === "syntax" ? new Map<string, string>() : await readJsonModules(root, await importedJsonFiles(root, resolver, workspace, precompilerExtractions));
+  const jsonModules = analysisUnit?.stage === "syntax" ? new Map<string, string>() : await readJsonModules(root, await importedJsonFiles(root, resolver, workspace, compilerSources, precompilerExtractions));
   const staticCompilerConfig = await resolver.compilerConfigFor(typeScriptPathRequests, moduleRequests);
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
@@ -4135,18 +4139,29 @@ function isJsonFile(target: ResolvedTarget): target is Extract<ResolvedTarget, {
   return target.kind === "file" && target.absolutePath.endsWith(".json");
 }
 
-/** The JSON files that the sources import with the extension, as TypeScript needs it. */
+/** TypeScript needs the extension in a relative import of JSON. An alias or a map such as `exports` can name the file without it. */
+function mayNameJson({ specifier }: ResolutionRequest): boolean {
+  return specifier.endsWith(".json") || !/^[./]/u.test(specifier);
+}
+
+function jsonRequests(text: string, { dependencies }: { dependencies: readonly RawDependency[] } = { dependencies: [] }): ResolutionRequest[] {
+  const inComments = commentModuleRequests(text).map((specifier) => ({ kind: "import_type", specifier, literal: true, typeOnly: true }));
+  return [...dependencies, ...inComments].filter(mayNameJson);
+}
+
+/** The JSON files that the sources import, in JSDoc too. */
 async function importedJsonFiles(
   root: string,
   resolver: ModuleResolver,
   workspace: Workspace,
+  sources: ReadonlyMap<string, string>,
   extractions: ReadonlyMap<string, ReturnType<typeof extractDependencies>>,
 ): Promise<string[]> {
   const files = new Set<string>();
-  for (const [relative, { dependencies }] of extractions) {
+  for (const [relative, text] of sources) {
     const source = path.join(root, ...relative.split("/"));
-    for (const dependency of dependencies.filter(({ specifier }) => specifier.endsWith(".json"))) {
-      const { targets } = await resolver.resolve({ ...dependency, useTypesCondition: true }, source, owningPackage(workspace, source));
+    for (const request of jsonRequests(text, extractions.get(relative))) {
+      const { targets } = await resolver.resolve({ ...request, useTypesCondition: true }, source, owningPackage(workspace, source));
       for (const { absolutePath } of targets.filter(isJsonFile)) files.add(absolutePath);
     }
   }

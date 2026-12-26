@@ -94,7 +94,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## JSON やテキストの import を、意味解析で「ファイルがない」と数えない
 
-- `import data from "./data.json"` を、意味解析でも `data.json` への確定した依存にします（#751）。JSON の中身をコンパイラーに渡すので、相対パスで import した値の `data.list.map(...)` のような呼び出しも型から読めます。`@/data.json` のような alias で import した値の呼び出しは、理由 `module_export_not_proven` で未解決になります。渡すのは、拡張子まで書いて import した、正しい JSON だけです。1 ファイル 1 MiB、合わせて 8 MiB が上限で、超えたものと壊れたものは下の理由で未解決になります。
+- `import data from "./data.json"` を、意味解析でも `data.json` への確定した依存にします（#751）。JSON の中身をコンパイラーに渡すので、相対パスで import した値の `data.list.map(...)` のような呼び出しも型から読めます。`@/data.json` のような alias やパッケージ名で import した値の呼び出しは、理由 `module_export_not_proven` で未解決になります。`./data` のように拡張子を省いた相対 import は、TypeScript と同じく JSON につなげません。`package.json` は、`exports` や `imports` など、ほかの import の解決に影響する項目を除いて渡します。1 ファイル 1 MiB、合わせて 8 MiB が上限で、超えたものと、JSON として正しくないものは、下の理由で未解決になります。
 - `declare module "*.txt"` のような宣言があるファイルの import も、そのファイルへの確定した依存にします。`./other.ts?raw` のように TypeScript か JavaScript のファイルを指すものは、宣言があっても未解決のままです。
 - どちらでもない、実在するファイル（`.wasm`、`.md`、`.vue` など）の未解決の理由は、`relative_target_not_found` から `asset_type_declaration_unavailable` に変わります。ファイルがないときの理由は `relative_target_not_found` のままです。
 - 意味解析の `imports`、`reexports`、`type_uses` の辺が、名前を指定した import でも、JSON などのファイルを直接指すことがあります。

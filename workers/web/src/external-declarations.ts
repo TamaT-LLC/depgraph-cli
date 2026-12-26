@@ -87,7 +87,8 @@ export function externalDeclarationRequests(
   });
 }
 
-function commentModuleRequests(text: string): string[] {
+/** The modules that JSDoc names with `import("…")` or `@import`. */
+export function commentModuleRequests(text: string): string[] {
   const inline = [...text.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/gu)].map((match) => match[1]!);
   const tags = [...text.matchAll(/@import[^\r\n]*?\bfrom\s*["']([^"']+)["']/gu)].map((match) => match[1]!);
   return [...inline, ...tags];

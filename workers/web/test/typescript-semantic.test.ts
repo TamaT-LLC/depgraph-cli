@@ -4323,12 +4323,48 @@ test("an import of JSON leads to the file, with the types of its contents", asyn
   ]);
 });
 
+test("the compiler gets the JSON that JSDoc, an alias, or a map names", async (context) => {
+  const { outcomes, calls } = await semanticImportOutcomes(context, {
+    ...PACKAGE_WITH_BUNDLER,
+    "package.json": '{"name":"files-fixture","version":"1.0.0","type":"module","imports":{"#data":"./mapped.json","#u":"./u.ts"}}',
+    "tsconfig.json": '{"compilerOptions":{"module":"preserve","target":"esnext","allowJs":true,"paths":{"$config":["./aliased.json"],"config/*":["./*"]}}}',
+    "mapped.json": '{"list":[1]}',
+    "aliased.json": '{"list":[1]}',
+    "documented.json": '{"list":[1]}',
+    "u.ts": "export function u(): void {}",
+    "documented.js": '/** @type {import("./documented.json")} */\nexport const value = null;',
+    "index.ts": [
+      'import mapped from "#data";',
+      'import aliased from "$config";',
+      'import named from "config/aliased.json";',
+      'import { version } from "./package.json";',
+      'import { u } from "#u";',
+      "export const values = [mapped, aliased, version];",
+      "named.list.map(String);",
+      "u();",
+    ].join("\n"),
+  });
+  assert.deepEqual(outcomes, [
+    "web_import #data 1 -> mapped.json",
+    "web_import #u 5 -> symbol",
+    "web_import $config 2 -> aliased.json",
+    "web_import ./documented.json 1 -> documented.json",
+    "web_import ./package.json 4 -> package.json",
+    "web_import config/aliased.json 3 -> aliased.json",
+  ]);
+  // The manifest that `index.ts` imports does not change what `#u` means to the compiler.
+  assert.deepEqual(calls, ["call named.list.map 7 -> module_export_not_proven", "call u 8 -> external_package_instance_unavailable"]);
+});
+
 test("a declared module pattern gives a type to a file that TypeScript does not load", async (context) => {
   const { outcomes, calls } = await semanticImportOutcomes(context, {
     ...PACKAGE_WITH_BUNDLER,
+    "tsconfig.json": '{"compilerOptions":{"module":"preserve","target":"esnext","paths":{"@/*":["./*"]}}}',
     "env.d.ts": [
       'declare module "*.txt" { const text: string; export default text; }',
       'declare module "*.wasm" { export function go(): void; }',
+      'declare module "/*" { const text: string; export default text; }',
+      'declare module "@/note.md" { const text: string; export default text; }',
       'declare module "*?raw" { const text: string; export default text; }',
     ].join("\n"),
     "note.txt": "note",
@@ -4342,17 +4378,26 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
       'import raw from "./note.md?raw";',
       'import source from "./other.ts?raw";',
       'import gone from "./gone.txt";',
-      "export const values = [note, markdown, raw, source, gone];",
+      'import type noteType from "./note.txt";',
+      "export type Note = typeof note | typeof noteType;",
+      'import rooted from "/note.md";',
+      'import exact from "@/note.md";',
+      "export const values = [note, markdown, raw, source, gone, rooted, exact];",
       "go();",
     ].join("\n"),
   });
   assert.deepEqual(outcomes, [
+    "type_use default 8 -> note.txt",
+    "type_use default 8 -> note.txt",
     "web_import ./code.wasm 2 -> code.wasm",
     "web_import ./gone.txt 6 -> relative_target_not_found",
     "web_import ./note.md 3 -> asset_type_declaration_unavailable",
     "web_import ./note.md?raw 4 -> note.md",
     "web_import ./note.txt 1 -> note.txt",
+    "web_import ./note.txt 7 -> note.txt",
     "web_import ./other.ts?raw 5 -> asset_type_declaration_unavailable",
+    "web_import /note.md 9 -> note.md",
+    "web_import @/note.md 10 -> note.md",
   ]);
-  assert.deepEqual(calls, ["call go 8 -> symbol"]);
+  assert.deepEqual(calls, ["call go 12 -> symbol"]);
 });
