@@ -209,8 +209,8 @@ test("a file whose exported route cannot be read is still a route", async (conte
   };
   const parents = ["src/routes/posts.$id.tsx -> src/routes/screens/list.tsx", "src/routes/screens/list.tsx -> src/routes/__root.tsx"];
   // The scanner takes these expressions for a division and the start of a template or a comment, so it sees no export.
-  for (const expression of ["/`/", "/\\/*$/"]) {
-    const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}`;
+  for (const [expression, rest] of [["/`/", ""], ["/\\/*$/", ""], ["/\\/*$/", "\n/** The page. */"], ["/[ /*]/", "\n/** The page. */"]] as const) {
+    const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}${rest}`;
     assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": misread }))], false), parents);
   }
 
@@ -364,6 +364,22 @@ test("a comment does not make a file the parent", async (context) => {
   });
   const model = (await scanUnits(root, "semantic", 1))[2]!;
   assert.deepEqual(parentFiles([model], true), ["src/routes/posts.$id.tsx -> src/routes/posts.tsx"]);
+});
+
+test("a comment in a helper does not state a parent route", async (context) => {
+  for (const comment of [
+    '// createFileRoute("/posts")',
+    '/*\nexport const Route = createFileRoute("/posts")({});\n*/',
+    '/** Links to `createFileRoute("/posts")`. */',
+  ]) {
+    const root = await project(context, {
+      "package.json": manifest("comment"),
+      "src/routes/__root.tsx": rootRoute,
+      "src/routes/links.ts": `${comment}\nexport const pageSize = 20;`,
+      "src/routes/posts.$id.tsx": fileRoute("/posts/$id"),
+    });
+    assert.deepEqual(parentFiles([await scanWhole(root)], false), ["src/routes/posts.$id.tsx -> src/routes/__root.tsx"], comment);
+  }
 });
 
 test("a package below the routes does not take a parent from the package around it", async (context) => {
