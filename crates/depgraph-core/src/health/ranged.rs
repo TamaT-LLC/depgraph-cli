@@ -772,7 +772,9 @@ mod tests {
                 }
             } else if let Some(site) = event.get_mut("site") {
                 let status = &site["resolution_status"];
-                if random.chance(30) && (status == "resolved" || status == "candidates") {
+                if random.chance(30) && status == "external" {
+                    site["kind"] = json!("cargo_dependency");
+                } else if random.chance(30) && (status == "resolved" || status == "candidates") {
                     site["kind"] = json!(random.pick(&[
                         "module_requirement",
                         "cargo_dependency",
