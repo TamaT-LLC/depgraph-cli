@@ -314,6 +314,100 @@ fn cyclic_configs_and_local_lock_entries_do_not_certify_external_imports() -> Re
 }
 
 #[test]
+fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
+    for protocol in ["file:", "link:", "portal:", ""] {
+        let temp = tempfile::tempdir()?;
+        let app = json!({"name": "app", "dependencies": {"ext": format!("{protocol}../../ext")}});
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )?;
+        write(temp.path(), "packages/app/package.json", &app.to_string())?;
+        write(temp.path(), "packages/app/index.ts", "import \"ext\";\n")?;
+        write(temp.path(), "ext/package.json", r#"{"name":"ext"}"#)?;
+        write(temp.path(), "ext/index.ts", "export {};\n")?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/app");
+        let ext = executable(&plan, "ext");
+        let found: Vec<_> = references(app, "ext")
+            .into_iter()
+            .map(|reference| (reference.kind, reference.target_unit_id.as_ref()))
+            .collect();
+        // The name index covers one workspace, so the import stays unknown.
+        let expected = [
+            (AnalysisDependencyKind::LocalPath, Some(&ext.id)),
+            (AnalysisDependencyKind::SourceImport, None),
+        ];
+        assert_eq!(found.len(), expected.len(), "{protocol}: {found:?}");
+        assert!(
+            expected.iter().all(|item| found.contains(item)),
+            "{protocol}: {found:?}"
+        );
+        assert!(app.unknown_dependencies, "{protocol}");
+        // A change in the package has to reach the units that depend on it.
+        assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
+    }
+    Ok(())
+}
+
+#[test]
+fn other_paths_and_archives_are_external_dependencies() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let declared = [
+        ("absolute", "/ext"),
+        ("archive", "./ext.tgz"),
+        ("home", "~/ext"),
+        ("shorthand", "user/repo"),
+    ];
+    let manifest = json!({"name": "app", "dependencies": BTreeMap::from(declared)});
+    write(temp.path(), "package.json", &manifest.to_string())?;
+    write(temp.path(), "index.ts", "export {};\n")?;
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, ".");
+    for (name, specifier) in declared {
+        let [reference] = references(app, name)[..] else {
+            panic!("{specifier} has not exactly one reference");
+        };
+        assert_eq!(
+            reference.resolution,
+            AnalysisDependencyResolution::External,
+            "{specifier}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
+    for (specifier, source, expected) in [
+        ("../", "ext/index.ts", Some("ext")),
+        ("..", "ext/index.ts", Some("ext")),
+        ("file:..", "ext/other/index.ts", None),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let app = json!({"name": "app", "dependencies": {"shared": specifier}});
+        let root = r#"{"name":"ext","workspaces":["*"]}"#;
+        write(temp.path(), "ext/package.json", root)?;
+        write(temp.path(), "ext/app/package.json", &app.to_string())?;
+        write(temp.path(), "ext/app/index.ts", "export {};\n")?;
+        write(temp.path(), "ext/other/package.json", r#"{"name":"other"}"#)?;
+        write(temp.path(), source, "export {};\n")?;
+        let plan = plan(temp.path())?;
+        let [shared] = references(executable(&plan, "ext/app"), "shared")[..] else {
+            panic!("{specifier} has not exactly one reference");
+        };
+        let target = shared
+            .target_unit_id
+            .as_deref()
+            .and_then(|id| plan.unit(id))
+            .map(|unit| unit.unit_root.as_str());
+        assert_eq!(target, expected, "{specifier}");
+    }
+    Ok(())
+}
+
+#[test]
 fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
     use AnalysisDependencyResolution::{External, Unknown};
 
@@ -555,99 +649,5 @@ fn cloudflare_workers_falls_back_to_the_runtime_only_when_an_alias_names_no_file
         references(unit, "cloudflare:workers")[0].resolution,
         AnalysisDependencyResolution::Unknown
     );
-    Ok(())
-}
-
-#[test]
-fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
-    for protocol in ["file:", "link:", "portal:", ""] {
-        let temp = tempfile::tempdir()?;
-        let app = json!({"name": "app", "dependencies": {"ext": format!("{protocol}../../ext")}});
-        write(
-            temp.path(),
-            "package.json",
-            r#"{"name":"root","workspaces":["packages/*"]}"#,
-        )?;
-        write(temp.path(), "packages/app/package.json", &app.to_string())?;
-        write(temp.path(), "packages/app/index.ts", "import \"ext\";\n")?;
-        write(temp.path(), "ext/package.json", r#"{"name":"ext"}"#)?;
-        write(temp.path(), "ext/index.ts", "export {};\n")?;
-        let plan = plan(temp.path())?;
-        let app = executable(&plan, "packages/app");
-        let ext = executable(&plan, "ext");
-        let found: Vec<_> = references(app, "ext")
-            .into_iter()
-            .map(|reference| (reference.kind, reference.target_unit_id.as_ref()))
-            .collect();
-        // The name index covers one workspace, so the import stays unknown.
-        let expected = [
-            (AnalysisDependencyKind::LocalPath, Some(&ext.id)),
-            (AnalysisDependencyKind::SourceImport, None),
-        ];
-        assert_eq!(found.len(), expected.len(), "{protocol}: {found:?}");
-        assert!(
-            expected.iter().all(|item| found.contains(item)),
-            "{protocol}: {found:?}"
-        );
-        assert!(app.unknown_dependencies, "{protocol}");
-        // A change in the package has to reach the units that depend on it.
-        assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
-    }
-    Ok(())
-}
-
-#[test]
-fn other_paths_and_archives_are_external_dependencies() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let declared = [
-        ("absolute", "/ext"),
-        ("archive", "./ext.tgz"),
-        ("home", "~/ext"),
-        ("shorthand", "user/repo"),
-    ];
-    let manifest = json!({"name": "app", "dependencies": BTreeMap::from(declared)});
-    write(temp.path(), "package.json", &manifest.to_string())?;
-    write(temp.path(), "index.ts", "export {};\n")?;
-    let plan = plan(temp.path())?;
-    let app = executable(&plan, ".");
-    for (name, specifier) in declared {
-        let [reference] = references(app, name)[..] else {
-            panic!("{specifier} has not exactly one reference");
-        };
-        assert_eq!(
-            reference.resolution,
-            AnalysisDependencyResolution::External,
-            "{specifier}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
-    for (specifier, source, expected) in [
-        ("../", "ext/index.ts", Some("ext")),
-        ("..", "ext/index.ts", Some("ext")),
-        ("file:..", "ext/other/index.ts", None),
-    ] {
-        let temp = tempfile::tempdir()?;
-        let app = json!({"name": "app", "dependencies": {"shared": specifier}});
-        let root = r#"{"name":"ext","workspaces":["*"]}"#;
-        write(temp.path(), "ext/package.json", root)?;
-        write(temp.path(), "ext/app/package.json", &app.to_string())?;
-        write(temp.path(), "ext/app/index.ts", "export {};\n")?;
-        write(temp.path(), "ext/other/package.json", r#"{"name":"other"}"#)?;
-        write(temp.path(), source, "export {};\n")?;
-        let plan = plan(temp.path())?;
-        let [shared] = references(executable(&plan, "ext/app"), "shared")[..] else {
-            panic!("{specifier} has not exactly one reference");
-        };
-        let target = shared
-            .target_unit_id
-            .as_deref()
-            .and_then(|id| plan.unit(id))
-            .map(|unit| unit.unit_root.as_str());
-        assert_eq!(target, expected, "{specifier}");
-    }
     Ok(())
 }
