@@ -2,6 +2,7 @@ use crate::{
     CompletenessLevel, Condition, DependencySite, Diagnostic, Evidence, EvidenceKind, GraphEdge,
     GraphNode, PROTOCOL_VERSION, Phase, Precision, Profile, ProtocolEvent, ResolutionStatus,
     cross_language::{is_cross_language_artifact_evidence, validate_cross_language_maps},
+    parallel::{both, check_all, map_all},
     stable_id::{
         Sha256Writer, canonical_json_sha256, format_stable_id, matches_stable_id,
         write_canonical_condition, write_canonical_json, write_json_str,
@@ -888,7 +889,7 @@ pub fn validate_build_contract(protocol: &ValidatedProtocol) -> Result<(), Proto
 /// Validates the opt-in Milestone 2 semantic graph contract on an already
 /// validated protocol stream.
 pub fn validate_semantic_contract(protocol: &ValidatedProtocol) -> Result<(), ProtocolError> {
-    let edges_by_site = validate_site_edge_maps(
+    let index = validate_site_edge_maps(
         &protocol.nodes,
         &protocol.edges,
         &protocol.sites,
@@ -901,7 +902,7 @@ pub fn validate_semantic_contract(protocol: &ValidatedProtocol) -> Result<(), Pr
         &protocol.edges,
         &protocol.sites,
         EdgeEvidence::Required,
-        Some(&edges_by_site),
+        Some(&index),
     )?;
     validate_cross_language_maps(
         &protocol.profiles,
@@ -1046,17 +1047,10 @@ fn validate_graph_maps(
     sites: &BTreeMap<String, DependencySite>,
     edge_evidence: EdgeEvidence,
 ) -> Result<(), ProtocolError> {
-    let edges_by_site =
+    let index =
         validate_site_edge_maps(nodes, edges, sites, edge_evidence, EntityValidation::Full)?;
     let profiles = BTreeMap::new();
-    validate_semantic_maps(
-        &profiles,
-        nodes,
-        edges,
-        sites,
-        edge_evidence,
-        Some(&edges_by_site),
-    )
+    validate_semantic_maps(&profiles, nodes, edges, sites, edge_evidence, Some(&index))
 }
 
 /// Whether a site-linked edge with empty `evidence` shares its site's
@@ -1101,12 +1095,25 @@ impl<T: fmt::Display> fmt::Display for SuffixedOwner<T> {
     }
 }
 
-#[derive(Clone, Copy)]
+/// The 1-based source range that a semantic ID is made of.
+#[derive(Clone, Copy, Debug)]
 struct SourceSpan {
     start_line: u32,
     start_column: u32,
     end_line: u32,
     end_column: u32,
+}
+
+impl SourceSpan {
+    /// The range of `evidence`, if all of it is known.
+    fn of_evidence(evidence: &Evidence) -> Option<Self> {
+        Some(Self {
+            start_line: evidence.start_line?,
+            start_column: evidence.start_column?,
+            end_line: evidence.end_line?,
+            end_column: evidence.end_column?,
+        })
+    }
 }
 
 /// Returns the effective evidence slice for `edge` without cloning `GraphEdge`
@@ -1162,29 +1169,131 @@ fn validate_site_target_node(
     Ok(())
 }
 
+type NodesById<'a> = HashMap<&'a str, &'a GraphNode>;
+
+/// The objects of a graph in ID order, with the links that its checks follow.
+///
+/// The IDs share long prefixes, which makes comparing them along a tree path
+/// slow. So each link is looked up once, by hash.
+#[derive(Debug)]
+struct GraphIndex<'a> {
+    nodes: NodesById<'a>,
+    node_list: Vec<&'a GraphNode>,
+    edges: Vec<&'a GraphEdge>,
+    sites: Vec<&'a DependencySite>,
+    /// The position of each edge's site, unless the edge has no known site.
+    edge_sites: Vec<Option<usize>>,
+    /// The edges that have a known site, by the position of the site.
+    site_edges: Vec<&'a GraphEdge>,
+    /// Where the edges of each site end in `site_edges`.
+    site_edge_ends: Vec<usize>,
+}
+
+/// The position of the site of each edge, unless the edge has no known site.
+fn positions_of_sites(
+    edges: &[&GraphEdge],
+    sites: &BTreeMap<String, DependencySite>,
+) -> Vec<Option<usize>> {
+    let positions = sites
+        .keys()
+        .enumerate()
+        .map(|(position, id)| (id.as_str(), position))
+        .collect::<HashMap<_, _>>();
+    map_all(
+        edges,
+        || (),
+        |(), edge| positions.get(edge.site_id.as_deref()?).copied(),
+    )
+}
+
+/// The edges by the position of their site, and where those of each site end. A
+/// stable counting sort.
+fn edges_by_site<'a>(
+    edges: &[&'a GraphEdge],
+    edge_sites: &[Option<usize>],
+    site_count: usize,
+) -> (Vec<&'a GraphEdge>, Vec<usize>) {
+    let mut next = vec![0; site_count];
+    for site in edge_sites.iter().flatten() {
+        next[*site] += 1;
+    }
+    let mut start = 0;
+    for count in &mut next {
+        start += std::mem::replace(count, start);
+    }
+    let mut by_site = Vec::new();
+    if let Some(&any_edge) = edges.first() {
+        by_site.resize(start, any_edge);
+    }
+    for (edge, site) in edges.iter().zip(edge_sites) {
+        if let Some(site) = *site {
+            by_site[next[site]] = edge;
+            next[site] += 1;
+        }
+    }
+    // Past the last edge of a site is where its edges end.
+    (by_site, next)
+}
+
+impl<'a> GraphIndex<'a> {
+    fn new(
+        nodes: &'a BTreeMap<String, GraphNode>,
+        edges: &'a BTreeMap<String, GraphEdge>,
+        sites: &'a BTreeMap<String, DependencySite>,
+    ) -> Self {
+        let index_nodes = || {
+            let by_id = nodes.iter().map(|(id, node)| (id.as_str(), node));
+            (by_id.collect(), nodes.values().collect())
+        };
+        let index_links = || {
+            let edges = edges.values().collect::<Vec<_>>();
+            let edge_sites = positions_of_sites(&edges, sites);
+            let (site_edges, site_edge_ends) = edges_by_site(&edges, &edge_sites, sites.len());
+            (edges, edge_sites, site_edges, site_edge_ends)
+        };
+        let ((nodes, node_list), (edges, edge_sites, site_edges, site_edge_ends)) =
+            both(nodes.len().min(edges.len()), index_nodes, index_links);
+        Self {
+            nodes,
+            node_list,
+            edges,
+            sites: sites.values().collect(),
+            edge_sites,
+            site_edges,
+            site_edge_ends,
+        }
+    }
+
+    fn site_of_edge(&self, edge: usize) -> Option<&'a DependencySite> {
+        self.edge_sites[edge].map(|site| self.sites[site])
+    }
+
+    fn edges_of_site(&self, site: usize) -> &[&'a GraphEdge] {
+        let start = site
+            .checked_sub(1)
+            .map_or(0, |previous| self.site_edge_ends[previous]);
+        &self.site_edges[start..self.site_edge_ends[site]]
+    }
+
+    /// The edges of the site with this ID, if the graph has that site.
+    #[cfg(test)]
+    fn get(&self, site_id: &str) -> Option<&[&'a GraphEdge]> {
+        let site = self.sites.iter().position(|site| site.id == site_id)?;
+        Some(self.edges_of_site(site))
+    }
+}
+
 fn validate_site_edge_maps<'a>(
-    nodes: &BTreeMap<String, GraphNode>,
+    nodes: &'a BTreeMap<String, GraphNode>,
     edges: &'a BTreeMap<String, GraphEdge>,
     sites: &'a BTreeMap<String, DependencySite>,
     edge_evidence: EdgeEvidence,
     entity_validation: EntityValidation,
-) -> Result<HashMap<&'a str, Vec<&'a GraphEdge>>, ProtocolError> {
-    // Every edge looks up its endpoints and its site. The IDs share long
-    // prefixes, which makes comparing them along a tree path slow.
-    fn by_id<T>(objects: &BTreeMap<String, T>) -> HashMap<&str, &T> {
-        objects
-            .iter()
-            .map(|(id, object)| (id.as_str(), object))
-            .collect()
-    }
-    let nodes = &by_id(nodes);
-    let sites_by_id = by_id(sites);
-    let mut edges_by_site = HashMap::<&'a str, Vec<&'a GraphEdge>>::with_capacity(sites.len());
-    for edge in edges.values() {
-        let linked_site = edge
-            .site_id
-            .as_deref()
-            .and_then(|site_id| sites_by_id.get(site_id).copied());
+) -> Result<GraphIndex<'a>, ProtocolError> {
+    let index = GraphIndex::new(nodes, edges, sites);
+    let nodes = &index.nodes;
+    let check_edge = |(): &mut (), position: usize, &edge: &&'a GraphEdge| {
+        let linked_site = index.site_of_edge(position);
         if entity_validation == EntityValidation::Full {
             validate_edge_with_evidence(
                 edge,
@@ -1203,18 +1312,19 @@ fn validate_site_edge_maps<'a>(
                 edge.id, edge.target
             ));
         }
-        if let Some(site_id) = edge.site_id.as_deref() {
-            if linked_site.is_none() {
-                return invariant(format!(
-                    "edge {} references missing dependency site {}",
-                    edge.id, site_id
-                ));
-            }
-            edges_by_site.entry(site_id).or_default().push(edge);
+        if let Some(site_id) = edge.site_id.as_deref()
+            && linked_site.is_none()
+        {
+            return invariant(format!(
+                "edge {} references missing dependency site {}",
+                edge.id, site_id
+            ));
         }
-    }
+        Ok(())
+    };
+    check_all(&index.edges, || (), check_edge)?;
 
-    for site in sites.values() {
+    let check_site = |(): &mut (), position: usize, &site: &&'a DependencySite| {
         if entity_validation == EntityValidation::Full {
             validate_site(site)?;
         }
@@ -1278,9 +1388,7 @@ fn validate_site_edge_maps<'a>(
         }
 
         let target_count = multi_targets.as_ref().map_or(1, BTreeSet::len);
-        let site_edges: &[&GraphEdge] = edges_by_site
-            .get(site.id.as_str())
-            .map_or(&[], Vec::as_slice);
+        let site_edges = index.edges_of_site(position);
         if site_edges.len() != target_count {
             return invariant(format!(
                 "dependency site {} has {} targets but {} edges",
@@ -1382,13 +1490,13 @@ fn validate_site_edge_maps<'a>(
             // all. Each concrete candidate edge may further narrow that site
             // (for example package exports' browser vs. server targets).
         }
-    }
+        Ok(())
+    };
+    check_all(&index.sites, || (), check_site)?;
     if entity_validation == EntityValidation::Full {
-        for node in nodes.values() {
-            validate_node(node)?;
-        }
+        check_all(&index.node_list, || (), |(), _, node| validate_node(node))?;
     }
-    Ok(edges_by_site)
+    Ok(index)
 }
 
 const SOURCE_BATCH_CONTRACT_VERSION: &str = "depgraph-analysis-unit-v2";
@@ -1497,13 +1605,22 @@ fn resolve_logical_profile_id<'cache, 'key>(
 
 fn validate_semantic_maps<'a>(
     profiles: &BTreeMap<String, Profile>,
-    nodes: &BTreeMap<String, GraphNode>,
+    nodes: &'a BTreeMap<String, GraphNode>,
     edges: &'a BTreeMap<String, GraphEdge>,
     sites: &'a BTreeMap<String, DependencySite>,
     edge_evidence: EdgeEvidence,
-    prebuilt_edges_by_site: Option<&HashMap<&'a str, Vec<&'a GraphEdge>>>,
+    prebuilt_index: Option<&GraphIndex<'a>>,
 ) -> Result<(), ProtocolError> {
-    for node in nodes.values() {
+    let built_index;
+    let index = match prebuilt_index {
+        Some(index) => index,
+        None => {
+            built_index = GraphIndex::new(nodes, edges, sites);
+            &built_index
+        }
+    };
+    let nodes = &index.nodes;
+    let check_node = |(): &mut (), _: usize, &node: &&'a GraphNode| {
         validate_semantic_node(node)?;
         if node.kind == "symbol"
             && let Some(identity) = node.properties.get("canonical_identity")
@@ -1525,14 +1642,15 @@ fn validate_semantic_maps<'a>(
                 }
             }
         }
-    }
+        Ok(())
+    };
+    check_all(&index.node_list, || (), check_node)?;
 
-    let mut logical_profile_ids = HashMap::<&'a str, String>::with_capacity(profiles.len());
-    for edge in edges.values() {
-        let linked_site = edge
-            .site_id
-            .as_deref()
-            .and_then(|site_id| sites.get(site_id));
+    type LogicalProfileIds<'a> = HashMap<&'a str, String>;
+    let check_edge = |logical_profile_ids: &mut LogicalProfileIds<'a>,
+                      position: usize,
+                      &edge: &&'a GraphEdge| {
+        let linked_site = index.site_of_edge(position);
         let effective_evidence = effective_edge_evidence(edge, linked_site, edge_evidence);
         let linked_to_strict_site = linked_site.is_some_and(is_evidence_driven_semantic_site);
         if let Some(expected_kind) = linked_site.and_then(source_fallback_edge_kind_for_site) {
@@ -1542,13 +1660,10 @@ fn validate_semantic_maps<'a>(
                 effective_evidence,
                 expected_kind,
             )?;
-            continue;
+            return Ok(());
         }
-        let logical_profile_id = resolve_logical_profile_id(
-            &mut logical_profile_ids,
-            edge.profile_id.as_str(),
-            profiles,
-        )?;
+        let logical_profile_id =
+            resolve_logical_profile_id(logical_profile_ids, edge.profile_id.as_str(), profiles)?;
         validate_semantic_edge(
             edge,
             effective_evidence,
@@ -1561,7 +1676,7 @@ fn validate_semantic_maps<'a>(
         }
 
         let Some(site) = linked_site else {
-            continue;
+            return Ok(());
         };
         let expected_edge_kind = semantic_edge_kind_for_site(site, linked_to_strict_site);
         if expected_edge_kind.is_none() {
@@ -1573,7 +1688,7 @@ fn validate_semantic_maps<'a>(
                     edge.id, edge.kind, site.kind
                 ));
             }
-            continue;
+            return Ok(());
         }
         let expected_edge_kind = expected_edge_kind.expect("semantic site kind checked");
         if edge.kind != expected_edge_kind {
@@ -1582,43 +1697,34 @@ fn validate_semantic_maps<'a>(
                 site.id, site.kind, edge.kind
             ));
         }
-    }
-
-    // Index edges by their dependency site once (reusing the caller's index
-    // when available). Scanning every edge for every site made this validation
-    // quadratic, which took tens of minutes on a workspace with a few hundred
-    // thousand HIR edges (#564).
-    let owned_edges_by_site;
-    let edges_by_site = match prebuilt_edges_by_site {
-        Some(index) => index,
-        None => {
-            let mut index = HashMap::<&'a str, Vec<&'a GraphEdge>>::with_capacity(sites.len());
-            for edge in edges.values() {
-                if let Some(site_id) = edge.site_id.as_deref() {
-                    index.entry(site_id).or_default().push(edge);
-                }
-            }
-            owned_edges_by_site = index;
-            &owned_edges_by_site
-        }
+        Ok(())
     };
+    check_all(&index.edges, LogicalProfileIds::new, check_edge)?;
 
-    let mut code_link_sources = BTreeSet::new();
-    for site in sites.values() {
+    // Which site comes first depends on their order, so this is not checked in
+    // parallel.
+    let mut code_link_sources = HashSet::new();
+    let repeated_code_links = index
+        .sites
+        .iter()
+        .filter(|site| {
+            is_framework_code_link_kind(&site.kind)
+                && !code_link_sources.insert((
+                    site.kind.as_str(),
+                    site.profile_id.as_str(),
+                    site.source.as_str(),
+                ))
+        })
+        .map(|site| site.id.as_str())
+        .collect::<HashSet<_>>();
+    let check_site = |logical_profile_ids: &mut LogicalProfileIds<'a>,
+                      position: usize,
+                      &site: &&'a DependencySite| {
         let strict_dependency_site = is_evidence_driven_semantic_site(site);
-        let logical_profile_id = resolve_logical_profile_id(
-            &mut logical_profile_ids,
-            site.profile_id.as_str(),
-            profiles,
-        )?;
+        let logical_profile_id =
+            resolve_logical_profile_id(logical_profile_ids, site.profile_id.as_str(), profiles)?;
         validate_semantic_site(site, strict_dependency_site, logical_profile_id)?;
-        if is_framework_code_link_kind(&site.kind)
-            && !code_link_sources.insert((
-                site.kind.as_str(),
-                site.profile_id.as_str(),
-                site.source.as_str(),
-            ))
-        {
+        if repeated_code_links.contains(site.id.as_str()) {
             return invariant(format!(
                 "framework semantic source {} must have at most one {} site",
                 site.source, site.kind
@@ -1626,13 +1732,13 @@ fn validate_semantic_maps<'a>(
         }
         if source_fallback_edge_kind_for_site(site).is_some() {
             validate_source_fallback_site(nodes, site)?;
-            continue;
+            return Ok(());
         }
         if semantic_edge_kind_for_site(site, strict_dependency_site).is_none() {
-            continue;
+            return Ok(());
         }
         let source_node = nodes
-            .get(&site.source)
+            .get(site.source.as_str())
             .expect("base validation requires dependency-site sources to exist");
         let rust_semantic_site = is_rust_semantic_dependency_site(site, source_node);
         let web_semantic_site = is_web_semantic_dependency_site(site, source_node);
@@ -1724,7 +1830,7 @@ fn validate_semantic_maps<'a>(
         if go_semantic_site {
             for target_id in &site.target_ids {
                 let target = nodes
-                    .get(target_id)
+                    .get(target_id.as_str())
                     .expect("base validation requires dependency-site targets to exist");
                 if target.properties.get("language").and_then(Value::as_str) != Some("go") {
                     return invariant(format!(
@@ -1741,7 +1847,7 @@ fn validate_semantic_maps<'a>(
         ) {
             for target_id in &site.target_ids {
                 let target = nodes
-                    .get(target_id)
+                    .get(target_id.as_str())
                     .expect("base validation requires dependency-site targets to exist");
                 match site.kind.as_str() {
                     "call" if target.kind != "symbol" => {
@@ -1811,10 +1917,7 @@ fn validate_semantic_maps<'a>(
             || go_semantic_site
             || framework_semantic_site
             || (web_semantic_site && site.kind == "call");
-        for &edge in edges_by_site
-            .get(site.id.as_str())
-            .map_or(&[][..], Vec::as_slice)
-        {
+        for &edge in index.edges_of_site(position) {
             let effective_evidence = effective_edge_evidence(edge, Some(site), edge_evidence);
             if edge.kind != expected_edge_kind {
                 return invariant(format!(
@@ -1840,8 +1943,9 @@ fn validate_semantic_maps<'a>(
                 validate_framework_edge_contract(nodes, site, edge, effective_evidence)?;
             }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    check_all(&index.sites, LogicalProfileIds::new, check_site)
 }
 
 fn is_common_semantic_edge_kind(kind: &str) -> bool {
@@ -1910,14 +2014,14 @@ fn is_semantic_definition_relation(edge: &GraphEdge, evidence: &[Evidence]) -> b
 }
 
 fn validate_definition_relation_endpoints(
-    nodes: &BTreeMap<String, GraphNode>,
+    nodes: &NodesById<'_>,
     edge: &GraphEdge,
 ) -> Result<(), ProtocolError> {
     let source = nodes
-        .get(&edge.source)
+        .get(edge.source.as_str())
         .expect("base validation requires relation sources to exist");
     let target = nodes
-        .get(&edge.target)
+        .get(edge.target.as_str())
         .expect("base validation requires relation targets to exist");
 
     let valid = match edge.kind.as_str() {
@@ -2037,7 +2141,7 @@ fn source_fallback_edge_kind_for_site(site: &DependencySite) -> Option<&'static 
 }
 
 fn validate_source_fallback_site(
-    nodes: &BTreeMap<String, GraphNode>,
+    nodes: &NodesById<'_>,
     site: &DependencySite,
 ) -> Result<(), ProtocolError> {
     validate_primary_source_evidence(
@@ -2061,7 +2165,7 @@ fn validate_source_fallback_site(
     {
         for target_id in &site.target_ids {
             let target = nodes
-                .get(target_id)
+                .get(target_id.as_str())
                 .expect("base validation requires dependency-site targets to exist");
             if target.kind != "type" {
                 return invariant(format!(
@@ -3129,14 +3233,7 @@ fn validate_semantic_definition_relation(
             .expect("complete semantic evidence path"),
         logical_profile_id,
         &edge.source,
-        SourceSpan {
-            start_line: primary.start_line.expect("complete semantic evidence span"),
-            start_column: primary
-                .start_column
-                .expect("complete semantic evidence span"),
-            end_line: primary.end_line.expect("complete semantic evidence span"),
-            end_column: primary.end_column.expect("complete semantic evidence span"),
-        },
+        SourceSpan::of_evidence(primary).expect("complete semantic evidence span"),
         &edge.target,
     );
     if !matches_stable_id(&edge.id, "edge", &digest) {
@@ -3256,12 +3353,7 @@ fn validate_semantic_site(
         path,
         logical_profile_id,
         &site.source,
-        SourceSpan {
-            start_line: primary.start_line.expect("complete span"),
-            start_column: primary.start_column.expect("complete span"),
-            end_line: primary.end_line.expect("complete span"),
-            end_column: primary.end_column.expect("complete span"),
-        },
+        SourceSpan::of_evidence(primary).expect("complete span"),
     );
     if !matches_stable_id(&site.id, "site", &digest) {
         let expected_id = format_stable_id("site", &digest);
@@ -3396,11 +3488,11 @@ fn condition_allows_environment(condition: &Condition, environment: &str) -> boo
 }
 
 fn validate_framework_site_endpoints(
-    nodes: &BTreeMap<String, GraphNode>,
+    nodes: &NodesById<'_>,
     site: &DependencySite,
 ) -> Result<(), ProtocolError> {
     let source = nodes
-        .get(&site.source)
+        .get(site.source.as_str())
         .expect("base validation requires framework site sources");
     let valid_source = match site.kind.as_str() {
         "renders" => matches!(source.kind.as_str(), "component" | "route"),
@@ -3447,7 +3539,7 @@ fn validate_framework_site_endpoints(
     }
     for target_id in &site.target_ids {
         let target = nodes
-            .get(target_id)
+            .get(target_id.as_str())
             .expect("base validation requires framework site targets");
         let valid_target = match site.kind.as_str() {
             "renders" | "hydrates" | "client_boundary" | "server_boundary" => {
@@ -3594,7 +3686,7 @@ fn validate_framework_code_link_site(
 }
 
 fn validate_framework_edge_contract(
-    nodes: &BTreeMap<String, GraphNode>,
+    nodes: &NodesById<'_>,
     site: &DependencySite,
     edge: &GraphEdge,
     edge_evidence: &[Evidence],
@@ -3623,7 +3715,7 @@ fn validate_framework_edge_contract(
     }
     if is_framework_code_link_kind(&edge.kind) {
         let source_environment = nodes
-            .get(&edge.source)
+            .get(edge.source.as_str())
             .and_then(|source| source.properties.get("environment"))
             .and_then(Value::as_str);
         if source_environment != Some(environment) {
@@ -3648,7 +3740,7 @@ fn validate_framework_edge_contract(
         .expect("framework evidence validation requires framework");
     for endpoint_id in [&edge.source, &edge.target] {
         let endpoint = nodes
-            .get(endpoint_id)
+            .get(endpoint_id.as_str())
             .expect("base validation requires framework edge endpoints");
         if is_framework_semantic_node_kind(&endpoint.kind)
             && !endpoint.properties.contains_key("canonical_identity")

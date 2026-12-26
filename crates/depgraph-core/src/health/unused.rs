@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use depgraph_protocol::Condition;
-use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, SiteRecord, update_all};
+use depgraph_protocol::parallel::update_all;
+use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, SiteRecord};
 use serde::Deserialize as _;
 
 use super::{

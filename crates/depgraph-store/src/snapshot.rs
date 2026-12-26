@@ -20,7 +20,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use depgraph_protocol::{JsonTape, stable_id_from_value};
+use depgraph_protocol::{JsonTape, parallel::joined, stable_id_from_value};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
@@ -36,7 +36,6 @@ use crate::{
     incremental, load_adapter_logs, load_diagnostics, load_edges, load_evidence,
     load_file_coverage, load_nodes, load_profiles, load_sites, merge_build_delta,
     observed_coverage,
-    parallel::joined,
     profile_matrix::{
         correlated_fields, is_observation, refresh_profile_matrix,
         refresh_profile_matrix_for_identity,

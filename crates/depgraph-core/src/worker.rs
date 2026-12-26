@@ -3524,7 +3524,7 @@ fn parse_events_with_expansion_limit(
         }
     };
     // The checks depend on every earlier event, but decoding a line does not.
-    depgraph_store::map_ahead(
+    depgraph_protocol::parallel::map_ahead(
         &lines,
         || (),
         |(), (line_number, line)| (*line_number, decode(line)),
