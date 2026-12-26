@@ -732,17 +732,22 @@ function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
   return isModuleFrom(tokens, clauseEnd) ? clauseEnd : -1;
 }
 
-/** What a binding named `from` follows, as in `import type from from "module"`. */
+/** What a default binding named `from` follows, as in `import type from from "module"`. */
 const BEFORE_BINDING_NAME: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.ImportKeyword,
   SyntaxKind.TypeKeyword,
   SyntaxKind.TypeOfKeyword,
-  SyntaxKind.AsKeyword,
 ]);
+
+/** Whether the token is the name of a default or a namespace binding, as in `* as from`. */
+function isBindingName(tokens: readonly Token[], index: number): boolean {
+  const before = tokens[index - 1]!.kind;
+  return BEFORE_BINDING_NAME.has(before) || (before === SyntaxKind.AsKeyword && tokens[index - 2]!.kind === SyntaxKind.AsteriskToken);
+}
 
 /** Whether a stray `from` stands before the one at the index, as in `import { a } from from "module"`. */
 function repeatsFrom(tokens: readonly Token[], fromIndex: number): boolean {
-  return tokens[fromIndex - 1]!.kind === SyntaxKind.FromKeyword && !BEFORE_BINDING_NAME.has(tokens[fromIndex - 2]!.kind);
+  return tokens[fromIndex - 1]!.kind === SyntaxKind.FromKeyword && !isBindingName(tokens, fromIndex - 1);
 }
 
 /** The index of `require` in `import name = require("module")`, or -1. */
@@ -875,7 +880,8 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
         && tokens[bindingIndex + 2]?.value === "require"
       ) continue;
       clauseEnd = moduleClauseEnd(tokens, index);
-      if (moduleFromIndex(tokens, clauseEnd) < 0 || repeatsFrom(tokens, clauseEnd)) addIncompleteClause(index, clauseEnd);
+      if (moduleFromIndex(tokens, clauseEnd) < 0) addIncompleteClause(index, clauseEnd);
+      else if (repeatsFrom(tokens, clauseEnd)) add("module string literal expected after FromKeyword", tokens[clauseEnd]!);
       continue;
     }
     if (token.kind === SyntaxKind.ConstKeyword || token.kind === SyntaxKind.LetKeyword || token.kind === SyntaxKind.VarKeyword) {
