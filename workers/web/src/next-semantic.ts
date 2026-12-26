@@ -36,6 +36,7 @@ import { stableId } from "./ids";
 import type { RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
+import { hasModifier, transparentCallExpression } from "./typescript-dependency-contract";
 import {
   canonicalizeCondition,
   compareUtf8,
@@ -161,6 +162,14 @@ function componentEntryKind(entry: RouteEntry, kind: RouteContext["routerKind"],
 
 function routeEntryKind(entry: RouteEntry, kind: RouteContext["routerKind"]): string {
   return `next-${kind}-${entry.entryKind}`;
+}
+
+/**
+ * The exports that Next calls. Only App Router handlers export one function per
+ * HTTP method. A Pages Router API route handles every method in its default export.
+ */
+export function nextEntryExportNames(entry: RouteEntry): readonly string[] {
+  return entry.entryKind === "route" ? NEXT_HTTP_METHODS : ["default"];
 }
 
 function isComponentEntry(entry: RouteEntry): boolean {
@@ -373,11 +382,6 @@ function directDynamicImport(loader: Node): CallExpression | null {
   return isCallExpression(body) && body.expression.kind === SyntaxKind.ImportKeyword ? body : null;
 }
 
-function hasModifier(node: Node, kind: SyntaxKind): boolean {
-  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
-  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
-}
-
 function syntaxExportDefinitionKeys(
   exportName: string,
   sourceFile: SourceFile | undefined,
@@ -394,9 +398,10 @@ function syntaxExportDefinitionKeys(
           if (definition.startOffset >= start && definition.endOffset <= end) keys.add(definition.key);
         }
       } else if (isExportAssignment(statement) && !statement.isExportEquals) {
-        if (isIdentifier(statement.expression)) {
-          const exportedName = statement.expression.text;
-          for (const definition of localDefinitions.filter((definition) => definition.displayName === exportedName)) {
+        const exported = transparentCallExpression(statement.expression);
+        if (isIdentifier(exported)) {
+          const exportedName = exported.text;
+          for (const definition of localDefinitions.filter((definition) => definition.displayName === exportedName && definition.owner.kind === "file")) {
             keys.add(definition.key);
           }
         } else {
@@ -416,6 +421,12 @@ function syntaxExportDefinitionKeys(
     }
   }
   return [...keys].sort(compareUtf8);
+}
+
+/** The component's span, unless the entry file re-exports it from another file. */
+function entryComponentSpan(component: GraphNode, entry: RouteEntry): Span {
+  const isDeclaredInEntry = component.properties.source_path === entry.relativeFile;
+  return (isDeclaredInEntry ? frameworkNodeSpan(component) : null) ?? defaultEntrySpan(entry);
 }
 
 export function collectNextSemanticDelta(input: NextSemanticInput): NextSemanticResult {
@@ -446,6 +457,20 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     exportProofKey(proof.relativePath, proof.exportPath),
     proof.definitionKeys,
   ]));
+  const isTopLevelClass = (key: string): boolean => {
+    const definition = definitions.get(key);
+    return definition?.graphKind === "type" && definition.owner.kind === "file";
+  };
+  /**
+   * A function does not export what its body declares, nor the members of a
+   * class in there. The members of a class at the top of a module stand for the
+   * class, which is a type.
+   */
+  const isExportable = (key: string): boolean => {
+    const definition = definitions.get(key);
+    return definition?.graphKind === "symbol"
+      && (definition.owner.kind === "file" || isTopLevelClass(definition.owner.key));
+  };
   const exportedDefinitionKeys = (relativePath: string, exportName: string): string[] => {
     const proven = proofKeys.get(exportProofKey(relativePath, [exportName])) ?? [];
     return [...new Set([
@@ -455,7 +480,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         input.sourceFiles.get(relativePath),
         definitionsByPath.get(relativePath) ?? [],
       ),
-    ].filter((key) => definitions.get(key)?.graphKind === "symbol"))].sort(compareUtf8);
+    ].filter(isExportable))].sort(compareUtf8);
   };
   const metadata = new Map<string, SourceMetadata>();
   const metadataFor = (relativePath: string): SourceMetadata | null => {
@@ -536,19 +561,27 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     return added;
   };
 
+  /** Another analysis unit can own the file of a definition. Its directives and coverage are not known here. */
+  const isDefinedInUnit = (key: string): boolean => {
+    const definition = definitions.get(key);
+    return definition !== undefined && input.sourceFiles.has(definition.relativePath);
+  };
+
   const contexts: RouteContext[] = [];
   for (const entry of input.entries.filter((candidate) => candidate.framework === "next")) {
     const owner = input.owner(entry);
     const kind = routerKind(entry);
     const entryMetadata = metadataFor(entry.relativeFile);
     const route = addNode(frameworkRoute(entry, owner, kind));
-    const exportNames = entry.entryKind === "route" || entry.entryKind === "api-route"
-      ? NEXT_HTTP_METHODS
-      : ["default"] as const;
+    const exportsHttpMethods = entry.entryKind === "route";
     const components: GraphNode[] = [];
-    for (const exportName of exportNames) {
-      const keys = exportedDefinitionKeys(entry.relativeFile, exportName);
-      for (const key of keys) {
+    const exportsInOtherUnits: string[] = [];
+    for (const exportName of nextEntryExportNames(entry)) {
+      // A page can be a class, but Next calls the default export of an API route.
+      const keys = exportedDefinitionKeys(entry.relativeFile, exportName)
+        .filter((key) => entry.entryKind !== "api-route" || definitions.get(key)?.owner.kind === "file");
+      if (!keys.every(isDefinedInUnit)) exportsInOtherUnits.push(exportName);
+      for (const key of keys.filter(isDefinedInUnit)) {
         const component = componentFor(key, componentEntryKind(entry, kind, exportName), kind);
         if (component) {
           components.push(component);
@@ -559,15 +592,14 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       .sort((left, right) => compareUtf8(left.id, right.id));
     const file = input.fileNode(entry.relativeFile);
     if (!file) throw new Error(`Next semantic route has no inventory file ${entry.relativeFile}`);
-    const routeHandler = entry.entryKind === "route" || entry.entryKind === "api-route";
-    if (uniqueComponents.length === 1 || (routeHandler && uniqueComponents.length > 0)) {
+    if (uniqueComponents.length === 1 || (exportsHttpMethods && uniqueComponents.length > 0)) {
       for (const component of uniqueComponents) {
-        const componentSpan = frameworkNodeSpan(component) ?? defaultEntrySpan(entry);
+        const componentSpan = entryComponentSpan(component, entry);
         const componentCondition = nextCondition(
           component.properties.environment as string,
           entryMetadata,
           kind,
-          routeHandler ? componentHttpMethod(component) : null,
+          exportsHttpMethods ? componentHttpMethod(component) : null,
         );
         addRelation(
           component,
@@ -646,6 +678,17 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           );
         }
       }
+    }
+    if (components.length > 0 && exportsInOtherUnits.length > 0) {
+      addDiagnostic({
+        severity: "warning",
+        code: "web.next_component_export_unresolved",
+        message: `Next route ${entry.relativeFile} re-exports ${exportsInOtherUnits.join(", ")} from a file of another analysis unit; the route has no edge to it`,
+        path: entry.relativeFile,
+        profile_id: PROFILE_ID,
+        evidence: [evidence(entry.relativeFile, defaultEntrySpan(entry), "next_component_export_unresolved")[1]!],
+        properties: { framework_semantic_issue: true },
+      });
     }
     if (entryMetadata?.runtime?.dynamic) {
       addDiagnostic({
@@ -734,9 +777,37 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   }
 
   const routeContextByPath = new Map(contexts.map((context) => [context.entry.relativeFile, context]));
+  // Only a symbol can implement a component, and a class is a type.
+  const canBeComponent = (key: string): boolean => (
+    isDefinedInUnit(key) && definitions.get(key)?.graphKind === "symbol"
+  );
+  const leadsToUnlinkedDefinition = ({ targets }: TypeScriptRawDependencyDelta["sites"][number]): boolean => targets.some((target) => (
+    target.kind === "definition" && definitions.has(target.key) && !canBeComponent(target.key)
+  ));
+  const renderedNamesByPath = new Map<string, ReadonlySet<string | null>>();
+  // The loop below reports a relative import without a target, but no import by alias or package name.
+  for (const site of input.dependencies.sites) {
+    const context = routeContextByPath.get(site.evidence.relativePath);
+    if (context?.components.length !== 1 || !context.metadata) continue;
+    if (site.localName === null || site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToUnlinkedDefinition(site)) continue;
+    const { relativePath, startOffset, endOffset } = site.evidence;
+    const source = input.sources.get(relativePath) ?? "";
+    const renderedNames = renderedNamesByPath.get(relativePath) ?? renderedComponentNames(context.metadata.sourceFile);
+    renderedNamesByPath.set(relativePath, renderedNames);
+    if (!renderedNames.has(site.localName)) continue;
+    addDiagnostic({
+      severity: "warning",
+      code: "web.next_component_import_unresolved",
+      message: `JSX component import ${site.moduleSpecifier} in ${relativePath} leads to a class or a file of another analysis unit, which the graph cannot link`,
+      path: relativePath,
+      profile_id: PROFILE_ID,
+      evidence: [evidence(relativePath, spanFor(source, startOffset, endOffset), "next_component_import_unresolved")[1]!],
+      properties: { framework_semantic_issue: true },
+    });
+  }
   const componentForImportedDefinition = (key: string, sourceKind: RouteContext["routerKind"]): GraphNode | null => {
     const definition = definitions.get(key);
-    if (!definition) return null;
+    if (!definition || !canBeComponent(key)) return null;
     const routeContext = routeContextByPath.get(definition.relativePath);
     const entryKind = routeContext
       ? componentEntryKind(routeContext.entry, routeContext.routerKind)
@@ -1001,6 +1072,16 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       `${right.path ?? ""}\0${right.code}\0${right.message}`,
     )),
   };
+}
+
+/** The names that lead to the components in the JSX tags of the file, such as `ui` for `<ui.Card>`. */
+function renderedComponentNames(sourceFile: SourceFile): ReadonlySet<string | null> {
+  const tagNames: JsxTagNameExpression[] = [];
+  visit(sourceFile, (node) => {
+    if (isJsxOpeningElement(node) || isJsxSelfClosingElement(node)) tagNames.push(node.tagName);
+  });
+  const isHtmlElement = (tagName: JsxTagNameExpression): boolean => isIdentifier(tagName) && /^[a-z]/u.test(tagName.text);
+  return new Set(tagNames.filter((tagName) => !isHtmlElement(tagName)).map(jsxTagRoot));
 }
 
 function positionOffset(source: string, line: number, column: number): number {
