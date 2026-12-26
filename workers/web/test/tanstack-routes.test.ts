@@ -959,7 +959,7 @@ test("a tree of virtual routes is the same however the config states it", async 
 test("virtual routes nest as the generator nests them", async (context) => {
   const tree = `rootRoute("root.tsx", [
     index("home.tsx"),
-    layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx"), layout("app/plain.tsx", [route("inner", "inner.tsx")])]),
+    layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx"), layout("app/plain.tsx", [route("inner", "inner.tsx")]), layout("admin/shell", "admin.tsx", [route("users", "users.tsx")])]),
     route("/posts", "posts.tsx", [index("posts-home.tsx"), route("$postId", "post.tsx"), route("/(old)", [])]),
     route("/group", [route("/x[.]y", "xy.tsx")]),
     route("/_auth/login", "auth.tsx"),
@@ -973,11 +973,11 @@ test("virtual routes nest as the generator nests them", async (context) => {
   }));
   // The IDs, URLs and parents that @tanstack/router-generator 1.169.3 writes. `/group` has no file, so its tree leaves it out.
   assert.deepEqual(virtualPositions(model), [
-    "/", "/", "/(shop) => /", "/(shop)/cart/(steps)/pay => /cart/pay", "/_app => /", "/_app/_plain => /", "/_app/_plain/inner => /inner", "/_app/dash => /dash",
+    "/", "/", "/(shop) => /", "/(shop)/cart/(steps)/pay => /cart/pay", "/_app => /", "/_app/_admin/shell => /shell", "/_app/_admin/shell/users => /shell/users", "/_app/_plain => /", "/_app/_plain/inner => /inner", "/_app/dash => /dash",
     "/_auth/login", "/group", "/group/x.y", "/posts", "/posts/", "/posts/$postId", "/posts/(old) => /posts",
   ]);
   assert.deepEqual(virtualRelations(model, "parent_route"), [
-    "/ -> /", "/(shop) -> /", "/(shop)/cart/(steps)/pay -> /(shop)", "/_app -> /", "/_app/_plain -> /_app", "/_app/_plain/inner -> /_app/_plain", "/_app/dash -> /_app",
+    "/ -> /", "/(shop) -> /", "/(shop)/cart/(steps)/pay -> /(shop)", "/_app -> /", "/_app/_admin/shell -> /_app", "/_app/_admin/shell/users -> /_app/_admin/shell", "/_app/_plain -> /_app", "/_app/_plain/inner -> /_app/_plain", "/_app/dash -> /_app",
     "/_auth/login -> /", "/group -> /", "/group/x.y -> /group", "/posts -> /", "/posts/ -> /posts", "/posts/$postId -> /posts", "/posts/(old) -> /posts",
   ]);
   assert.deepEqual(unreadVirtualRoutes(model), []);
@@ -1024,10 +1024,15 @@ test("what only running a virtual route config can tell is reported beside the r
       "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'),
       "routes.ts": `${builderImport}\nexport { routes } from "./tree";\nexport default ${virtualAppTree};`, subjects: ["an export"], positions: [],
     },
-    "nested push": {
-      "vite.config.ts": routerConfig("virtualRouteConfig: tree", builderImport, 'const tree = rootRoute("root.tsx", []);', 'tree.children!.push(route("/admin", "a.tsx"));'),
+    ...Object.fromEntries([
+      'tree.children!.push(route("/admin", "a.tsx"));',
+      '(tree.children as object[]).push(route("/admin", "a.tsx"));',
+      '(tree.children ??= []).push(route("/admin", "a.tsx"));',
+      'tree.children ??= [route("/admin", "a.tsx")];',
+    ].map((change) => [change, {
+      "vite.config.ts": routerConfig("virtualRouteConfig: tree", builderImport, 'const tree = rootRoute("root.tsx", []);', change),
       subjects: ["a route"], positions: [],
-    },
+    }])),
     let: { "vite.config.ts": inConfig("...late", "let late = [];"), subjects: ["a list of routes"] },
     map: { "vite.config.ts": inConfig("...names.map((name) => route(name, name))", "const names = [];"), subjects: ["a list of routes"] },
     "other function": { "vite.config.ts": inConfig("make()", "const make = () => index(\"a.tsx\");"), subjects: ["a route"] },
@@ -1165,7 +1170,7 @@ test("a navigation to a virtual route has the file route as its only target", as
     ...virtualAppFiles,
     "src/nav.tsx": 'import { useNavigate } from "@tanstack/react-router"; export function Nav() { const go = useNavigate(); go({ to: "/dash" }); go({ to: "/group" }); go({ to: "/" }); }',
     "src/home.tsx": "export const element = null;",
-    "vite.config.ts": routerConfig('virtualRouteConfig: rootRoute("root.tsx", [layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx")]), route("/group", [route("/(part)", [])]), index("../home.tsx")]), basepath: "/base"', builderImport),
+    "rsbuild.config.ts": routerConfig('virtualRouteConfig: rootRoute("root.tsx", [layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx")]), route("/group", [route("/(part)", [])]), index("../home.tsx")]), basepath: "/base"', builderImport),
     "src/api.ts": 'export const api = { basePath: "/api" };',
   }));
   assert.deepEqual(model.sites.filter(({ kind }) => kind === "navigates_to").map(({ specifier, resolution_status: status }) => [specifier, status]).sort(), [

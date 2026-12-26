@@ -690,7 +690,7 @@ export function collectTanStackRouterSemanticDelta(
   const baseByPackage = new Map<string, string>();
   /** The base of a package without a `__root` file. */
   const configuredBase = (owner: ReturnType<typeof input.ownerForPath>): string => (
-    input.virtualRouteSources.find((source) => source.basePath !== "/" && input.ownerForPath(source.relativePath) === owner)?.basePath
+    input.virtualRouteSources.find((source) => input.ownerForPath(source.relativePath) === owner)?.basePath
     ?? basePath(input.sources, owner.relativePath)
   );
   const packageBaseFor = (relativePath: string): string => {
@@ -1114,7 +1114,7 @@ export function collectTanStackRouterSemanticDelta(
       reason,
     );
   };
-  const fileRoutePatterns = new Set(input.repositoryEntries.filter(isTanStackFileRoute).map(({ relativeFile, pattern }) => `${relativeFile}\0${pattern}`));
+  const fileRoutePatterns = new Set(input.entries.filter(isTanStackFileRoute).map(({ relativeFile, pattern }) => `${relativeFile}\0${pattern}`));
   /** A virtual route and the file route of its file are one route, and the file defines it. */
   const isNavigable = ({ isPathless }: VirtualRoute, { pattern }: SemanticRoute, file: GraphNode | null): boolean => (
     !isPathless && !fileRoutePatterns.has(`${String(file?.properties.path)}\0${pattern}`)

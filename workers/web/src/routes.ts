@@ -411,7 +411,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   let tanstackRouteRoots = [path.join(record.absolutePath, "src", "routes"), path.join(record.absolutePath, "app", "routes")];
   let tanstackGeneratedFiles: string[] = [];
   const configs = (fileIndex.byDir.get(record.absolutePath) ?? [])
-    .filter((file) => /^(?:next|astro|vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)));
+    .filter((file) => /^(?:next|astro|vite|tanstack|router|rsbuild|rspack)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)));
   for (const file of configs.sort()) {
     const rawSource = await readUtf8(workspaceRoot, file);
     const relativeFile = normalizeRelative(path.relative(workspaceRoot, file));
@@ -828,7 +828,7 @@ function generatedParentIds(source: string): Map<string, string> {
 
 /** Whether the file name is one of the configs that can set up TanStack routes. */
 export function isTanStackConfigFile(file: string): boolean {
-  return /^(?:vite|tanstack|router)\.config\./u.test(path.posix.basename(file));
+  return /^(?:vite|tanstack|router|rsbuild|rspack)\.config\./u.test(path.posix.basename(file));
 }
 
 export type TanStackFramework = "tanstack-router" | "tanstack-start";

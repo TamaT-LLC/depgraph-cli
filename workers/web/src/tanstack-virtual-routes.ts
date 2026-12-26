@@ -119,12 +119,15 @@ const isAccess = (node: Node): node is AccessExpression => (
 
 /** The variable at the start of `routes.children.push`. */
 function rootVariable(node: Node): string[] {
-  if (isAccess(node)) return rootVariable(node.expression);
-  return isIdentifier(node) ? [node.text] : [];
+  const value = withoutTypes(node as Expression);
+  // `(routes.children ??= []).push`
+  if (isAssignment(value)) return rootVariable(value.left);
+  if (isAccess(value)) return rootVariable(value.expression);
+  return isIdentifier(value) ? [value.text] : [];
 }
 
 const isAssignment = (node: Node): node is BinaryExpression => (
-  isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.EqualsToken
+  isBinaryExpression(node) && node.operatorToken.kind >= SyntaxKind.FirstAssignment && node.operatorToken.kind <= SyntaxKind.LastAssignment
 );
 
 /** The variable that `routes.push(a)` or `routes.children = [a]` changes. */
@@ -316,8 +319,13 @@ function rootPosition({ type }: RouteParts): VirtualRoutePosition | null {
   return type === "root" ? { routeId: "/", url: "/", isPathless: false } : null;
 }
 
-function isPathlessSegment({ type }: RouteParts, segment: string): boolean {
-  return type === "layout" || (segment !== "" && segment.replace(ROUTE_GROUP, "") === "");
+/** Only the underscore of a layout ID has a meaning. In a path it is part of the URL. */
+const LAYOUT_SEGMENT = /(?:^|\/)_[^/]*/gu;
+
+/** The part of a segment that the URL has. */
+function urlSegment({ type }: RouteParts, segment: string): string {
+  const path = segment.replace(ROUTE_GROUP, "");
+  return type === "layout" ? path.replace(LAYOUT_SEGMENT, "") : path;
 }
 
 function childPosition(
@@ -328,11 +336,12 @@ function childPosition(
 ): VirtualRoutePosition | null {
   const segment = childSegment(parts, file, reader);
   if (segment === null) return null;
-  const isPathless = isPathlessSegment(parts, segment);
+  const urlPart = urlSegment(parts, segment);
+  const isPathless = segment !== "" && urlPart === "";
   return {
     isPathless,
     routeId: joinPath(parent.routeId, segment),
-    url: isPathless ? parent.url : joinPath(parent.url, segment.replace(ROUTE_GROUP, "")),
+    url: isPathless ? parent.url : joinPath(parent.url, urlPart),
   };
 }
 
