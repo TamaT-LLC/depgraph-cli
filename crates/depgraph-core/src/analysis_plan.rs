@@ -2126,7 +2126,7 @@ fn web_workspace_name<'a>(name: &'a str, specifier: &'a str) -> Option<&'a str> 
 }
 
 /// `lib` in the declaration `"alias": "workspace:lib@*"`.
-/// `workspacePackageName` in the Web worker applies the same rule.
+/// `namedWorkspacePackages` in the Web worker applies the same rule.
 fn workspace_alias_target(declared: &str) -> Option<&str> {
     let base = if declared.starts_with('@') {
         declared.find('/')? + 1

@@ -257,9 +257,17 @@ export function declaredLocalPath(owner: PackageRecord, declared: string): strin
   return reference === undefined ? undefined : path.resolve(owner.absolutePath, decodedReference(reference));
 }
 
-/** The package that a dependency means: `lib` for `"alias": "workspace:lib@*"`, otherwise its own name. */
-function workspacePackageName(name: string, declared: string | null): string {
-  return declared?.match(/^workspace:((?:@[^/@]+\/)?[^._/@][^/@]*)@/u)?.[1] ?? name;
+/** The packages that a `workspace:` dependency names: `lib` for `"alias": "workspace:lib@*"`, otherwise its own name. */
+function namedWorkspacePackages(
+  owner: PackageRecord,
+  declared: string,
+  namedLocal: PackageRecord[],
+  allPackages: PackageRecord[],
+): PackageRecord[] {
+  const alias = declared.match(/^workspace:((?:@[^/@]+\/)?[^._/@][^/@]*)@/u)?.[1];
+  return alias === undefined
+    ? namedLocal
+    : allPackages.filter((record) => record.name === alias && record.workspaceRoot === owner.workspaceRoot);
 }
 
 function explicitLocalPackages(
@@ -269,11 +277,10 @@ function explicitLocalPackages(
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
   const target = declaredLocalPath(owner, declared);
-  const isWorkspace = declared.startsWith("workspace:");
-  if (target === undefined) return isWorkspace ? namedLocal : null;
-  const atPath = allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  const atPath = target === undefined ? [] : allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  if (!declared.startsWith("workspace:")) return target === undefined ? null : atPath;
   // Yarn matches the name, and counts a path from the root of the workspace.
-  return isWorkspace && atPath.length === 0 ? namedLocal : atPath;
+  return atPath.length > 0 ? atPath : namedWorkspacePackages(owner, declared, namedLocal, allPackages);
 }
 
 export function selectPackageInstallCandidates(
@@ -284,7 +291,7 @@ export function selectPackageInstallCandidates(
   excludedWorkspacePackageIds: ReadonlySet<string> = new Set(),
 ): PackageInstallSelection {
   const scopedPackages = workspace.packageByScopeName.get(owner.workspaceRoot);
-  const local = ((scopedPackages ?? workspace.packageByName).get(workspacePackageName(name, declared)) ?? [])
+  const local = (scopedPackages === undefined ? workspace.packageByName.get(name) ?? [] : scopedPackages.get(name) ?? [])
     .filter((record) => !excludedWorkspacePackageIds.has(record.id));
   if (declared !== null) {
     const explicit = explicitLocalPackages(owner, declared, local, workspace.packages);
