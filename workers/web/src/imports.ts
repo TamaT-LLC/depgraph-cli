@@ -52,6 +52,11 @@ export interface RawDependency {
 /** What resolution reads of a dependency. */
 type ResolutionRequest = Omit<RawDependency, "edgeKind" | "evidence"> & Partial<RawDependency>;
 
+/** TypeScript enables `types` for every import that it resolves, type-only or not. */
+function usesTypes({ typeOnly, useTypesCondition }: ResolutionRequest): boolean {
+  return typeOnly || useTypesCondition === true;
+}
+
 /** A dependency under one of the condition sets that may apply to its types. */
 type ConditionedDependency = ResolutionRequest & { customConditions: ReadonlySet<string> };
 
@@ -2163,7 +2168,7 @@ function declarationsOf({ targets, droppedTargets = [], reason }: PackageEntrySe
 interface LocatedSelection {
   targets: Array<ResolvedTarget & { kind: "file" }>;
   condition?: Condition;
-  targetConditions?: Condition[];
+  targetConditions: Condition[];
   conditionNames: string[];
   reason: string | null;
 }
@@ -2183,7 +2188,7 @@ function locateSelection(selection: PackageEntrySelection, filesOf: (target: str
   const files = [...byFile.keys()].sort(compareUtf8);
   const located = files.map((file) => byFile.get(file)!.map(({ declaration }) => declaration));
   const reason = externalPackageReason(selection.reason, selection.exportsDefined, files.length, located.flat().length, declarations.length);
-  if (reason !== null && !dependsOnUnknownCondition(declarations)) return { targets: [], conditionNames: [], reason };
+  if (reason !== null && !dependsOnUnknownCondition(declarations)) return { targets: [], targetConditions: [], conditionNames: [], reason };
   const condition = conditionForTargets(located.flat());
   return {
     targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
@@ -2252,7 +2257,7 @@ function buildResolveCacheKey(
   projectKey: string,
 ): string {
   const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
-  const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
+  const useTypesCondition = usesTypes(dependency);
   return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}\0${projectKey}`;
 }
 
@@ -2338,32 +2343,23 @@ function compilerOptionsOf({ config }: ProjectConfig): Record<string, unknown> {
   return options !== null && typeof options === "object" && !Array.isArray(options) ? options as Record<string, unknown> : {};
 }
 
-function declaresPaths(config: ProjectConfig): boolean {
-  return Object.hasOwn(compilerOptionsOf(config), "paths");
+/** The config whose value of an option applies. A child replaces the value of its parents, and an unread config may do so too. */
+function optionDeclaration(chain: readonly LoadedConfig[], option: string): { declaration: LoadedConfig | undefined; isKnown: boolean } {
+  const index = chain.findLastIndex((config) => Object.hasOwn(compilerOptionsOf(config), option));
+  return { declaration: chain[index], isKnown: chain.slice(index + 1).every(({ isUnread }) => !isUnread) };
 }
 
-function customConditionsIn(config: ProjectConfig): ReadonlySet<string> | null {
-  const { customConditions } = compilerOptionsOf(config);
-  if (customConditions === undefined) return null;
-  return new Set(Array.isArray(customConditions) ? customConditions.filter((name) => typeof name === "string") : []);
-}
-
-/** A config that declares `customConditions` replaces those of every config before it, and an unread one may do so. */
 function customConditionSetsIn(chain: readonly LoadedConfig[]): ReadonlySet<string>[] {
-  const index = chain.findLastIndex((config) => customConditionsIn(config) !== null);
-  if (index < 0) return [NO_CUSTOM_CONDITIONS];
-  const mayBeReplaced = chain.slice(index).some(({ isUnread }) => isUnread);
-  return [customConditionsIn(chain[index]!)!, ...(mayBeReplaced ? [NO_CUSTOM_CONDITIONS] : [])];
+  const { declaration, isKnown } = optionDeclaration(chain, "customConditions");
+  if (declaration === undefined) return [NO_CUSTOM_CONDITIONS];
+  const { customConditions } = compilerOptionsOf(declaration);
+  const names = Array.isArray(customConditions) ? customConditions.filter((name) => typeof name === "string") : [];
+  return [new Set(names), ...(isKnown ? [] : [NO_CUSTOM_CONDITIONS])];
 }
 
 /** Identifies a set of conditions, whatever their order. */
 function conditionsKey(conditions: ReadonlySet<string>): string {
   return JSON.stringify([...conditions].sort(compareUtf8));
-}
-
-/** Whether no unread parent can replace the `paths` that apply. A config that declares `paths` replaces those of every config before it. */
-function knowsPaths(chain: readonly LoadedConfig[]): boolean {
-  return chain.slice(chain.findLastIndex(declaresPaths) + 1).every(({ isUnread }) => !isUnread);
 }
 
 const UNKNOWN_CONFIG_REASON = "path_alias_config_unresolved";
@@ -2604,6 +2600,7 @@ export class ModuleResolver {
   /** The static config with an entry for each requested workspace module that custom conditions may lead elsewhere. */
   async compilerConfigFor(requests: readonly TypeScriptPathRequest[]): Promise<TypeScriptStaticConfig> {
     const config = this.typeScriptStaticConfig(requests);
+    if (![...this.#sourceProjects].some(({ customConditionSets }) => customConditionSets.some((set) => set.size > 0))) return config;
     const entries = await Promise.all([...Map.groupBy(requests, ({ specifier }) => specifier)].map(async ([specifier, importers]) => {
       const file = await this.#customConditionTarget(specifier, [...new Set(importers.map(({ sourceFile }) => sourceFile))]);
       return file === null ? [] : [[specifier, [repositoryPath(this.#root, file)]] as const];
@@ -2613,7 +2610,7 @@ export class ModuleResolver {
 
   /** The file that every importer gets through `import` and `require`, when one of them has custom conditions. */
   async #customConditionTarget(specifier: string, importers: readonly string[]): Promise<string | null> {
-    if (!this.#workspace.packages.some(({ name }) => name === packageNameOf(specifier))) return null;
+    if (specifier.includes("*") || !this.#workspace.packageByName.has(packageNameOf(specifier))) return null;
     if (!importers.some((importer) => this.#customConditionSetsOf(importer).some((set) => set.size > 0))) return null;
     const resolutions = await Promise.all(importers.flatMap((importer) => (["import", "require"] as const).map((resolutionMode) => this.resolve(
       { kind: "type_import", specifier, literal: true, typeOnly: true, resolutionMode },
@@ -2685,7 +2682,7 @@ export class ModuleResolver {
       project: {
         configPath: repositoryPath(this.#root, configPath),
         rules,
-        knowsRules: isReadable && knowsPaths(chain),
+        knowsRules: isReadable && optionDeclaration(chain, "paths").isKnown,
         customConditionSets: customConditionSetsIn(chain),
         containsFile: isReadable ? projectFileMatcher(chain) : () => false,
         hasIssue,
@@ -2724,7 +2721,7 @@ export class ModuleResolver {
   #aliasRulesOf(report: ConfigIssueReporter, chain: readonly LoadedConfig[]): readonly AliasRule[] {
     // `compilerOptions.paths` is one option: a child declaration replaces
     // the complete parent object.
-    const declaration = chain.findLast(declaresPaths);
+    const { declaration } = optionDeclaration(chain, "paths");
     if (declaration === undefined) return NO_ALIAS_RULES;
     const parsed = this.#aliasRules.get(declaration.config) ?? aliasRulesIn(this.#root, declaration);
     this.#aliasRules.set(declaration.config, parsed);
@@ -3059,18 +3056,19 @@ export class ModuleResolver {
         unlocated,
       };
     }
-    const targetConditions = resolved.flatMap((entry) => entry.targetConditions ?? entry.targets.map(() => entry.condition ?? WEB_CONDITION));
+    const targetConditions = resolved.flatMap((entry) => entry.targetConditions);
     const conditions = resolved.map((entry) => entry.condition).filter((condition): condition is Condition => condition !== undefined);
     const conditionNames = [...new Set(resolved.flatMap((entry) => entry.conditionNames))].sort(compareUtf8);
     const targetReasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
     const mayHaveOtherTargets = targetReasons.length > 0;
+    const isSingle = targets.length === 1 && workspaceMatches.length === 1;
     return {
-      status: targets.length === 1 && workspaceMatches.length === 1 && !mayHaveOtherTargets ? "resolved" : "candidates",
+      status: isSingle && !mayHaveOtherTargets ? "resolved" : "candidates",
       ...(mayHaveOtherTargets ? { mayHaveOtherTargets } : {}),
-      precision: mayHaveOtherTargets ? "heuristic" : targets.length === 1 && workspaceMatches.length === 1 ? "exact" : "overapprox",
+      precision: mayHaveOtherTargets ? "heuristic" : isSingle ? "exact" : "overapprox",
       targets,
       targetConditions,
-      reason: targetReasons.length > 0
+      reason: mayHaveOtherTargets
         ? targetReasons.join(",")
         : conditionNames.length > 0
           ? `package_exports_conditions=${conditionNames.join(",")}`
@@ -3458,7 +3456,7 @@ export class ModuleResolver {
     /** The path alias that matches the specifier and leads to no file in some project. */
     missedAlias: ProjectAliasLookup | null,
   ): Promise<Resolution> {
-    const effectiveTypes = dependency.typeOnly || dependency.useTypesCondition === true;
+    const effectiveTypes = usesTypes(dependency);
     const prefixReasons = (...reasons: Array<string | null | undefined>): string => (
       unresolvedReasons(missedAlias, reasons) || "package_import_target_not_found"
     );
@@ -3589,8 +3587,7 @@ export class ModuleResolver {
 
   /** Only types depend on `customConditions`: a runtime takes its conditions from elsewhere. */
   async #resolveInEveryProject(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord, sourceDir: string): Promise<Resolution> {
-    const usesTypes = dependency.typeOnly || dependency.useTypesCondition === true;
-    const conditionSets = usesTypes ? this.#customConditionSetsOf(sourceFile) : [NO_CUSTOM_CONDITIONS];
+    const conditionSets = usesTypes(dependency) ? this.#customConditionSetsOf(sourceFile) : [NO_CUSTOM_CONDITIONS];
     return mergeConditionSets(await Promise.all(conditionSets.map((customConditions) => (
       this.#resolve({ ...dependency, customConditions }, sourceFile, owner, new Set(), 0, null, sourceDir)
     ))));
@@ -3611,7 +3608,7 @@ export class ModuleResolver {
     }
     const specifier = dependency.specifier;
     const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
-    const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
+    const useTypesCondition = usesTypes(dependency);
     const normalizedLookupDirectory = normalizeRelative(path.relative(this.#root, path.resolve(bareLookupDirectory)));
     const cycleKey = `${owner.id}\0${specifier}\0${useTypesCondition ? "types" : "runtime"}\0${moduleKind}\0${normalizedLookupDirectory}`;
     if (depth > 24 || seen.has(cycleKey)) {

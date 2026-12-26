@@ -35,6 +35,6 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## tsconfig の `customConditions` で `exports` を読む
 
-- 型の解決と意味解析で、ファイルに適用する設定（`extends` を含む）の `customConditions` にある条件を、`exports` と `imports` の中で成り立つものとして扱います（#743）。`{"@w/source": "./src/index.ts", "types": "./dist/index.d.ts"}` のような workspace のパッケージが、ビルドの前でも後でもソースにつながります。1 つのファイルに適用する設定どうしで条件が違うときや、読んでいない設定が条件を置き換える可能性があるときは、それぞれの行き先を候補に残し、理由に `custom_conditions_uncertain` を記録します。`node_modules` の公開パッケージの `exports` には、これまでどおり使いません。
+- 型の解決と意味解析で、ファイルに適用する設定（`extends` を含む）の `customConditions` にある条件を、`exports` と `imports` の中で成り立つものとして扱います（#743）。`{"@w/source": "./src/index.ts", "types": "./dist/index.d.ts"}` のような workspace のパッケージが、ビルドの前でも後でもソースにつながります。1 つのファイルに適用する設定どうしで条件が違うときや、読んでいない設定が、読めた条件を置き換える可能性があるときは、それぞれの行き先を候補に残し、理由に `custom_conditions_uncertain` を記録します。`node_modules` の公開パッケージの `exports` には、これまでどおり使いません。
 - 実行時の import では、`@w/source` のような条件が成り立つかどうかは `--conditions` 次第なので、これまでどおり両方の行き先を候補にします。片方のファイルがないときは、サイト全体を未解決にせず、見つかったファイルを候補（`heuristic`）に残し、理由に `package_export_target_partially_unavailable` を記録します。
 - `browser` や `node` のような条件だけで分かれる `exports` で行き先が欠けているときは、これまでどおり未解決です。
