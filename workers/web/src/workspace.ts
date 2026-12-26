@@ -429,7 +429,12 @@ function placedInstall(scope: WorkspaceScope | undefined, { owner, name, install
   // Every lookup binds the semantic checkpoint to a lockfile fact, so look only where there can be an answer.
   if (!["npm", "bun", "yarn"].includes(owner.manager)) return undefined;
   const placed = scope?.placedInstalls.get(pnpmImporterKey(importerPath(owner), name));
-  return placed?.range === installRange ? placed : undefined;
+  return placed !== undefined && isCurrentInstall(placed, owner.manager, installRange) ? placed : undefined;
+}
+
+/** The installs of Yarn follow the current manifest already, and may come from another section of it. */
+function isCurrentInstall({ range }: PlacedInstall, manager: string, installRange: string): boolean {
+  return manager === "yarn" || range === installRange;
 }
 
 function placedSelection(
@@ -1178,9 +1183,10 @@ function yarnInstanceLookup(
 ): PlacedInstanceLookup {
   return (_, importer, name) => {
     const { installRange, isPeerOnly } = importer.dependencies.get(name)!;
-    const range = resolvedYarnRange(resolutions, importer.name, name, catalogRangeOf(catalogs, name, installRange));
+    const range = resolvedYarnRange(resolutions, importer.name, name, installRange);
     if (isPeerOnly || range === null) return null;
-    return yarnDescriptors(name, range).flatMap((key) => installs.get(key) ?? [])[0] ?? null;
+    // A resolution applies to what the manifest spells, so before the catalog.
+    return yarnDescriptors(name, catalogRangeOf(catalogs, name, range)).flatMap((key) => installs.get(key) ?? [])[0] ?? null;
   };
 }
 
@@ -1452,6 +1458,8 @@ interface LockLoadResult {
   placedInstalls?: PlacedInstalls;
   /** By descriptor, such as `lib@npm:^1.0.0`. */
   yarnInstalls?: ReadonlyMap<string, LockInstance>;
+  /** Whether Yarn 1 wrote the lockfile. */
+  isYarnClassic?: boolean;
   invalidReason: string | null;
 }
 
@@ -1815,31 +1823,35 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
     instances: result,
     linkedPackages,
     yarnInstalls,
+    isYarnClassic: manager === "yarn" && !/^__metadata:/mu.test(source),
     ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
   };
 }
 
+type ScopeManifests = ReadonlyMap<string, Record<string, unknown> | null>;
+
 /** `yarn.lock` does not say which importer an entry is for, so this follows the manifests of the scope, by their directory in it. */
-async function yarnPlacedInstalls(
-  directory: string,
-  installs: ReadonlyMap<string, LockInstance>,
-  manifests: ReadonlyMap<string, Record<string, unknown> | null>,
-): Promise<PlacedInstalls> {
-  const catalogs = parseYarnCatalogs(await readUtf8(directory, path.join(directory, ".yarnrc.yml")) ?? "");
-  const resolutions = objectEntries(manifests.get(".")?.resolutions);
-  return placedInstalls(lockedImporters([...manifests]), catalogs, yarnInstanceLookup(installs, catalogs, resolutions));
+async function yarnPlacedInstalls(directory: string, installs: ReadonlyMap<string, LockInstance>, manifests: ScopeManifests, isClassic: boolean): Promise<PlacedInstalls> {
+  const catalogs = parseYarnCatalogs(await readUtf8(directory, path.join(directory, ".yarnrc.yml")));
+  // The keys that Yarn 1 writes already hold every range that a resolution replaced.
+  const resolutions = isClassic ? [] : objectEntries(manifests.get(".")?.resolutions);
+  const importers = lockedImporters(isClassic ? [...manifests] : withDevPrecedence(manifests));
+  return placedInstalls(importers, catalogs, yarnInstanceLookup(installs, catalogs, resolutions));
 }
 
-async function currentInstalls(
-  directory: string,
-  manager: string,
-  loaded: LockLoadResult,
-  manifests: ReadonlyMap<string, Record<string, unknown> | null>,
-): Promise<PlacedInstalls> {
-  const { yarnInstalls = new Map() } = loaded;
+/** From Yarn 2, `devDependencies` win where another section lists the package too. */
+function withDevPrecedence(manifests: ScopeManifests): [string, Record<string, unknown>][] {
+  return [...manifests].flatMap(([local, manifest]) => (manifest === null ? [] : [[local, {
+    ...manifest,
+    optionalDependencies: Object.fromEntries([manifest.optionalDependencies, manifest.devDependencies].flatMap(objectEntries)),
+  }]]));
+}
+
+async function currentInstalls(directory: string, manager: string, loaded: LockLoadResult, manifests: ScopeManifests): Promise<PlacedInstalls> {
+  const { yarnInstalls = new Map(), isYarnClassic = false } = loaded;
   return yarnInstalls.size > 0
-    ? yarnPlacedInstalls(directory, yarnInstalls, manifests)
+    ? yarnPlacedInstalls(directory, yarnInstalls, manifests, isYarnClassic)
     : explainedInstalls(loaded.placedInstalls, manager, manifests.get(".") ?? null);
 }
 

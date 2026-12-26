@@ -1514,22 +1514,22 @@ test("Yarn manager-native resolution identity preserves same-version install ins
   ]);
   for (const [variant, lock] of locks) {
     const root = path.join(parent, variant);
-    await mkdir(root);
+    await mkdir(path.join(root, "packages/app"), { recursive: true });
     await Promise.all([
       writeFile(path.join(root, "package.json"), JSON.stringify({
         name: `yarn-${variant}`,
         packageManager: "yarn@4.0.0",
+        workspaces: ["packages/*"],
         dependencies: { twin: "^1.0.0" },
       })),
+      writeFile(path.join(root, "packages/app/package.json"), JSON.stringify({ name: "app", dependencies: { twin: "~1.0.0" } })),
       writeFile(path.join(root, "yarn.lock"), lock),
     ]);
     const result = await run(`yarn-${variant}-identity`, root);
     const nodes = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node]));
-    const site = result.events.find((event) => event.site?.kind === "package_dependency" && event.site?.specifier === "twin")?.site;
-    assert.equal(site?.resolution_status, "candidates", variant);
-    assert.equal(site?.reason, "multiple_locked_package_instances", variant);
-    assert.equal(site?.target_ids.length, 2, variant);
-    const targets = site.target_ids.map((id: string) => nodes.get(id));
+    const sites = result.events.map((event) => event.site).filter((site) => site?.kind === "package_dependency" && site.specifier === "twin");
+    assert.deepEqual(sites.map((site) => site.resolution_status), ["external", "external"], variant);
+    const targets = sites.flatMap((site) => site.target_ids).map((id: string) => nodes.get(id));
     assert.equal(new Set(targets.map((node: any) => node.id)).size, 2, variant);
     assert.equal(new Set(targets.map((node: any) => node.properties.locator)).size, 2, variant);
     assert.ok(targets.every((node: any) => node.properties.version === "1.0.0"), variant);

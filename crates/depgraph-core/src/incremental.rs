@@ -514,6 +514,8 @@ fn classify_control_path(path: &str) -> ControlPath {
         | "bun.lockb" => ControlPath::Lockfile("web"),
         ".depgraph.toml" => ControlPath::Config(None),
         "rust-toolchain" | "rust-toolchain.toml" => ControlPath::Config(Some("rust")),
+        // Holds the catalogs that `catalog:` ranges read.
+        ".yarnrc.yml" => ControlPath::Config(Some("web")),
         _ if name == "tsconfig.json"
             || name == "jsconfig.json"
             || name.starts_with("tsconfig.")
@@ -995,6 +997,17 @@ mod tests {
         assert_eq!(
             cargo.replacement_scope.replanned_profile_ids,
             ["rust:a", "rust:b", "rust:d"]
+        );
+
+        let yarn_catalogs = plan_incremental_invalidation(
+            "snapshot:base",
+            &snapshot(),
+            &[IncrementalFileChange::modified(".yarnrc.yml")],
+        )
+        .unwrap();
+        assert_eq!(
+            yarn_catalogs.replacement_scope.replanned_profile_ids,
+            ["web:c"]
         );
 
         let global = plan_incremental_invalidation(

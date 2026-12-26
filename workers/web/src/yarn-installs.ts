@@ -32,8 +32,8 @@ function yamlScalar(value = ""): string {
 }
 
 /** Reads the block mappings `catalog` and `catalogs` of `.yarnrc.yml`. An entry in another form is left out. */
-export function parseYarnCatalogs(source: string): Record<string, unknown> {
-  const entries = yamlEntries(source).filter(({ value }) => value !== "");
+export function parseYarnCatalogs(source: string | null): Record<string, unknown> {
+  const entries = yamlEntries(source ?? "").filter(({ value }) => value !== "");
   const inCatalog = entries.filter(({ path }) => path.length === 2 && path[0] === "catalog");
   const inCatalogs = entries.filter(({ path }) => path.length === 3 && path[0] === "catalogs");
   const ranges = (group: readonly YamlEntry[]) => Object.fromEntries(group.map(({ path, value }) => [path.at(-1)!, value]));
@@ -74,19 +74,29 @@ function resolutionApplies(pattern: string, owner: string | null, name: string, 
   return target === name && parent === owner && withProtocol(range) === withProtocol(declared);
 }
 
+/** What Yarn 2, 3 and 4 write for a patch that they apply by themselves. */
+const BUILTIN_PATCH = /^(?:@[^/]+\/)?[^@/]+@patch:(?<source>[^#]+)#(?:~|optional!)?builtin<[^>]*>$/u;
+
 /**
  * By descriptor, such as `lib@npm:^1.0.0`, what the entries of `yarn.lock` hold.
  * Yarn patches some packages by itself, and then installs the patched one for
  * the descriptor that the key of the patch quotes.
  */
 export function yarnInstallsOf<Install>(entries: readonly (readonly [descriptor: string, install: Install])[]): Map<string, Install> {
-  const patched = entries.flatMap(([descriptor, install]): [string, Install][] => {
-    const source = descriptor.match(/^(?:@[^/]+\/)?[^@/]+@patch:([^#]+)#optional!builtin<[^>]*>$/u)?.[1];
-    return source === undefined ? [] : [[decodedPatchSource(source), install]];
+  // The locator names the package that a relative path starts from. The manifest does not spell it.
+  const byDescriptor = Map.groupBy(entries, ([descriptor]) => descriptor.replace(/::locator=.*$/u, ""));
+  const plain = [...byDescriptor].flatMap(([descriptor, group]) => (group.length === 1 ? [[descriptor, group[0]![1]] as const] : []));
+  const patched = entries.flatMap(([descriptor, install]) => {
+    const source = descriptor.match(BUILTIN_PATCH)?.groups?.source;
+    return source === undefined ? [] : [[patchedDescriptor(source), install] as const];
   });
-  // The binding of a patch file to the package that names it is not in the manifest.
-  const plain = entries.map(([descriptor, install]) => [descriptor.replace(/::locator=.*$/u, ""), install] as const);
   return new Map([...plain, ...patched]);
+}
+
+/** Yarn 2 and 3 quote the range without `npm:`. */
+function patchedDescriptor(source: string): string {
+  const [, name, range] = decodedPatchSource(source).match(/^((?:@[^/]+\/)?[^@/]+)@(.+)$/u) ?? ["", "", ""];
+  return `${name}@${withProtocol(range!)}`;
 }
 
 function decodedPatchSource(source: string): string {

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
+import { yarnInstallsOf } from "../src/yarn-installs";
 
 type Manifest = Record<string, unknown>;
 
@@ -413,6 +414,9 @@ test("Yarn takes the entry of yarn.lock that the range leads to", async (context
   for (const [name, selection] of expected) assert.deepEqual(await selectYarn(context, name), selection, name);
   const old = await selectYarn(context, "is-number", { app: { dependencies: { "is-number": "catalog:old" } } });
   assert.deepEqual(old, placed("yarn:is-number@6.0.0#resolution:is-number@npm:6.0.0"));
+  // Yarn 4.19.0 installs what `devDependencies` say.
+  const both = { dependencies: { "is-number": "^6.0.0" }, devDependencies: { "is-number": "^7.0.0" } };
+  assert.deepEqual(await selectYarn(context, "is-number", { app: both }), placed("yarn:is-number@7.0.0#resolution:is-number@npm:7.0.0"));
 });
 
 test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lack the range", async (context) => {
@@ -422,6 +426,8 @@ test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lac
     ["is-number", { settings: "catalog: { is-number: ^7.0.0 }\n" }],
     ["is-odd", { root: {} }],
     ["is-odd", { root: { resolutions: { "is-odd": "3.1.0" } } }],
+    // Yarn matches the pattern before it reads the catalog, and that range has no entry here.
+    ["is-odd", { app: { dependencies: { "is-odd": "catalog:" } }, settings: "catalog:\n  is-odd: ^3.0.1\n", root: { resolutions: { "is-odd@npm:^3.0.1": "3.0.0" } } }],
     // Only for the dependency of another package, or for another range.
     ["is-odd", { root: { resolutions: { "other/is-odd": "3.0.0" } } }],
     ["is-odd", { root: { resolutions: { "is-odd@npm:^2.0.0": "3.0.0" } } }],
@@ -446,6 +452,30 @@ test("Yarn 1 takes the entry of the declared range", async (context) => {
   const lock = '# yarn lockfile v1\n\n\n"@fx/ext@^1.0.0", "@fx/ext@~1.2.0":\n  version "1.2.0"\n  resolved "https://registry.example/ext-1.2.0.tgz"\n\n"@fx/ext@^1.1.0":\n  version "1.3.0"\n  resolved "https://registry.example/ext-1.3.0.tgz"\n';
   const selection = await selectYarn(context, "@fx/ext", { lock, app: { dependencies: { "@fx/ext": "^1.0.0" } } });
   assert.deepEqual(selection, placed("yarn:@fx/ext@1.2.0#resolved:https://registry.example/ext-1.2.0.tgz"));
+  // Yarn 1 does not match this pattern, and lists the range beside the version where one does match.
+  const root = { resolutions: { "@fx/app/@fx/ext": "^1.1.0" } };
+  const app = { dependencies: { "@fx/ext": "^1.0.0" } };
+  assert.deepEqual(await selectYarn(context, "@fx/ext", { lock, app, root }), selection);
+});
+
+test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
+  const entries = [
+    // Yarn 3.8.7
+    ["resolve@npm:^1.22.0", "resolve"],
+    ["resolve@patch:resolve@^1.22.0#~builtin<compat/resolve>", "patched resolve"],
+    // Yarn 4.19.0, with a patch of the package under its own one
+    ["typescript@npm:5.4.5", "typescript"],
+    ["typescript@patch:typescript@npm%3A5.4.5#./p.patch::locator=root%40workspace%3A.", "p.patch"],
+    ["typescript@patch:typescript@patch%3Atypescript@npm%253A5.4.5%23./p.patch#optional!builtin<compat/typescript>", "patched p.patch"],
+    // Yarn 4.19.0, with a file of the same name in two packages
+    ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=a%40workspace%3Aa", "a"],
+    ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=b%40workspace%3Ab", "b"],
+  ] as const;
+  const installs = yarnInstallsOf(entries);
+  assert.equal(installs.get("resolve@npm:^1.22.0"), "patched resolve");
+  assert.equal(installs.get("typescript@npm:5.4.5"), "typescript");
+  assert.equal(installs.get("typescript@patch:typescript@npm%3A5.4.5#./p.patch"), "patched p.patch");
+  assert.equal(installs.get("ms@patch:ms@npm%3A2.1.3#./ms.patch"), undefined);
 });
 
 test("a link from before a change of the declaration does not stand for the new one", async (context) => {
