@@ -2,7 +2,7 @@ import { commentModuleRequests, externalDeclarationRequests, loadExternalDeclara
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
-import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
+import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, readUtf8Within, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
   BASE_URL_REASON,
@@ -1574,28 +1574,43 @@ interface TypedModules {
   ambientSpecifiers: ReadonlySet<string>;
 }
 
+/** Drops the JSON files that the compiler did not get, such as one that is too large. */
+function withoutUntypedJson(resolution: Resolution, { root, jsonModules }: TypedModules): Resolution {
+  const files = resolution.targets.filter(isJsonFile).map(({ absolutePath }) => normalizeRelative(path.relative(root, absolutePath)));
+  return files.every((file) => jsonModules.has(file)) ? resolution : UNTYPED_ASSET;
+}
+
 /** The resolution of an import for its types, with the files that the compiler got a type for in another way than from a source. */
 async function resolveTypedModule(
   resolver: ModuleResolver,
   request: ResolutionRequest,
   source: string,
   owner: PackageRecord,
-  { root, jsonModules, ambientSpecifiers }: TypedModules,
+  typedModules: TypedModules,
 ): Promise<Resolution> {
-  const resolution = await resolver.resolve(request, source, owner);
-  const hasUntypedJson = resolution.targets.some((target) => (
-    isJsonFile(target) && !jsonModules.has(normalizeRelative(path.relative(root, target.absolutePath)))
-  ));
-  if (!hasUntypedJson && resolution.targets.length > 0) return resolution;
-  const declared = ambientSpecifiers.has(request.specifier) ? await resolveDeclaredAsset(resolver, request, source, owner) : null;
-  return declared ?? (hasUntypedJson ? UNTYPED_ASSET : resolution);
+  const resolution = withoutUntypedJson(await resolver.resolve(request, source, owner), typedModules);
+  if (resolution.targets.length > 0 || !typedModules.ambientSpecifiers.has(request.specifier)) return resolution;
+  return await resolveDeclaredAsset(resolver, request, source, owner, resolution);
 }
 
 /** Where an import that matches `declare module "*.txt"` leads. The declaration for `./a.ts?raw` does not describe the exports of `a.ts`. */
-async function resolveDeclaredAsset(resolver: ModuleResolver, request: ResolutionRequest, source: string, owner: PackageRecord): Promise<Resolution | null> {
+async function resolveDeclaredAsset(
+  resolver: ModuleResolver,
+  request: ResolutionRequest,
+  source: string,
+  owner: PackageRecord,
+  fallback: Resolution,
+): Promise<Resolution> {
   const resolution = await resolver.resolve({ ...request, typeOnly: false, useTypesCondition: false }, source, owner);
   const isAsset = resolution.targets.every((target) => target.kind === "file" && isWithoutDefinitions(target.absolutePath));
-  return isAsset && resolution.targets.length > 0 ? resolution : null;
+  return isAsset && resolution.targets.length > 0 ? resolution : fallback;
+}
+
+/** Only the types of an import can lead to a file, so the syntax stage may not have added it. */
+function addFileTargets(graph: GraphBuilder, root: string, { sites }: TypeScriptRawDependencyDelta): void {
+  for (const target of sites.flatMap(({ targets }) => targets)) {
+    if (target.kind === "file") graph.fileNode(path.resolve(root, ...target.relativePath.split("/")));
+  }
 }
 
 async function refineTypeScriptDependencyDelta(
@@ -3640,6 +3655,7 @@ export async function scan(
         scannedCodeTokensByPath,
       );
       scannedCodeTokensByPath.clear();
+      addFileTargets(graph, root, nativeTypeScript.dependencyGraph);
       const counts = graph.mergeTypeScriptSemanticGraph(
         nativeTypeScript.definitionGraph,
         nativeTypeScript.dependencyGraph,
@@ -4151,10 +4167,12 @@ function isJsonFile(target: ResolvedTarget): target is Extract<ResolvedTarget, {
   return target.kind === "file" && target.absolutePath.endsWith(".json");
 }
 
-/** The modules that a source names, in JSDoc too. */
+/** The modules that a source names, in JSDoc too. An import with a `resolution-mode` attribute can lead to another file. */
 function moduleRequestsOf(text: string, { dependencies }: { dependencies: readonly RawDependency[] } = { dependencies: [] }): ResolutionRequest[] {
   const inComments = commentModuleRequests(text).map((specifier) => ({ kind: "import_type", specifier, literal: true, typeOnly: true }));
-  return [...dependencies, ...inComments];
+  const requests = [...dependencies, ...inComments];
+  if (!text.includes("resolution-mode")) return requests;
+  return requests.flatMap((request) => [request, { ...request, resolutionMode: "import" as const }, { ...request, resolutionMode: "require" as const }]);
 }
 
 /** The JSON files that the sources import. An alias or a map such as `exports` can name one without its extension. */
@@ -4182,7 +4200,7 @@ async function readJsonModules(root: string, files: readonly string[]): Promise<
   let remainingBytes = MAX_JSON_MODULES_BYTES;
   // The configuration of the worker takes the place of the root `tsconfig.json`.
   for (const file of files.filter((candidate) => candidate !== path.join(root, "tsconfig.json"))) {
-    const source = await readUtf8(root, file, Math.min(MAX_JSON_MODULE_BYTES, remainingBytes));
+    const source = await readUtf8Within(root, file, Math.min(MAX_JSON_MODULE_BYTES, remainingBytes));
     const text = source === null ? null : normalizedJson(source);
     if (text === null) continue;
     remainingBytes -= Buffer.byteLength(text, "utf8");

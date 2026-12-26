@@ -225,11 +225,10 @@ export async function resolveWithinRoot(root: string, candidate: string): Promis
   }
 }
 
-export async function readUtf8(root: string, file: string, maxBytes = Infinity): Promise<string | null> {
+export async function readUtf8(root: string, file: string): Promise<string | null> {
   const resolved = await resolveWithinRoot(root, file);
   if (resolved === null) return null;
   try {
-    if (maxBytes !== Infinity && (await stat(resolved)).size > maxBytes) return null;
     const bytes = await readFile(resolved);
     recordRead(resolved, bytes);
     return bytes.toString("utf8");
@@ -237,6 +236,17 @@ export async function readUtf8(root: string, file: string, maxBytes = Infinity):
     noteFailure(error);
     return null;
   }
+}
+
+/** Reads a file only when it has at most `maxBytes`. */
+export async function readUtf8Within(root: string, file: string, maxBytes: number): Promise<string | null> {
+  try {
+    if ((await stat(file)).size > maxBytes) return null;
+  } catch (error) {
+    noteFailure(error);
+    return null;
+  }
+  return await readUtf8(root, file);
 }
 
 export async function readJson(root: string, file: string): Promise<Record<string, unknown> | null> {

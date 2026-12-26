@@ -1722,6 +1722,18 @@ function mayNameAsset(moduleSpecifier: string, targets: readonly TypeScriptRawDe
   return sources.length > 0 || (path.posix.extname(moduleSpecifier) !== "" && isWithoutDefinitions(moduleSpecifier));
 }
 
+async function recordDeclaredAsset(
+  checker: Checker,
+  counter: QueryCounter,
+  moduleNode: Node,
+  moduleSpecifier: string,
+  targets: readonly TypeScriptRawDependencyTarget[],
+  index: DefinitionIndex,
+): Promise<void> {
+  if (!mayNameAsset(moduleSpecifier, targets, index)) return;
+  recordAmbientSpecifier(counter, moduleSpecifier, await querySymbol(checker, moduleNode, counter, "module"));
+}
+
 async function moduleTargets(
   checker: Checker,
   counter: QueryCounter,
@@ -1766,8 +1778,8 @@ async function bindingTargets(
   if (targets.length === 0) {
     const moduleBoundary = await moduleTargets(checker, counter, moduleNode, moduleSpecifier, index, sourcesByPath);
     if (moduleBoundary.every((target) => target.kind === "external")) targets = moduleBoundary;
-  } else if (mayNameAsset(moduleSpecifier, targets, index)) {
-    recordAmbientSpecifier(counter, moduleSpecifier, await querySymbol(checker, moduleNode, counter, "module"));
+  } else {
+    await recordDeclaredAsset(checker, counter, moduleNode, moduleSpecifier, targets, index);
   }
   if (symbol !== undefined) {
     externalBindings?.set(symbol.id, {
@@ -2485,6 +2497,7 @@ async function collectExportDeclaration(
       const resolved = await compilerSymbolTargets(targetSymbol, checker, counter, index, sourcesByPath, typeOnly);
       targets = resolved.targets.filter((target) => target.kind === "definition" || target.kind === "external");
       if (targets.length === 0 && resolved.external) targets = [externalTarget(moduleSpecifier, targetSymbol.name)];
+      await recordDeclaredAsset(checker, counter, node.moduleSpecifier, moduleSpecifier, targets, index);
     }
     if (targets.length === 0) {
       targets = await bindingTargets(checker, counter, element.name, node.moduleSpecifier, moduleSpecifier, index, sourcesByPath, typeOnly);

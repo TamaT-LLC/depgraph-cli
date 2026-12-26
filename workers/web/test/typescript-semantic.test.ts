@@ -4338,10 +4338,11 @@ test("an import of JSON leads to the file, with the types of its contents", asyn
 test("the compiler gets the JSON that JSDoc, an alias, or a map names", async (context) => {
   const { outcomes, calls } = await semanticImportOutcomes(context, {
     ...PACKAGE_WITH_BUNDLER,
-    "package.json": '{"name":"files-fixture","version":"1.0.0","type":"module","imports":{"#data":"./mapped.json","#u":"./u.ts"}}',
+    "package.json": '{"name":"files-fixture","version":"1.0.0","type":"module","imports":{"#data":"./mapped.json","#modes":{"import":"./mapped.json","require":"./required.json"},"#u":"./u.ts"}}',
     "tsconfig.json": '{"compilerOptions":{"module":"preserve","target":"esnext","allowJs":true,"paths":{"$config":["./aliased.json"],"config/*":["./*"]}}}',
     "mapped.json": '{"list":[1]}',
     "aliased.json": '{"list":[1]}',
+    "required.json": '{"list":[1]}',
     "documented.json": '{"list":[1]}',
     "u.ts": "export function u(): void {}",
     "documented.js": '/** @type {import("./documented.json")} */\nexport const value = null;',
@@ -4354,10 +4355,14 @@ test("the compiler gets the JSON that JSDoc, an alias, or a map names", async (c
       "export const values = [mapped, aliased, version];",
       "named.list.map(String);",
       "u();",
+      'import type required from "#modes" with { "resolution-mode": "require" };',
+      "export type Required = typeof required;",
     ].join("\n"),
   });
   assert.deepEqual(outcomes, [
+    "type_use default 10 -> required.json",
     "web_import #data 1 -> mapped.json",
+    "web_import #modes 9 -> required.json",
     "web_import #u 5 -> symbol",
     "web_import $config 2 -> aliased.json",
     "web_import ./documented.json 1 -> documented.json",
@@ -4383,6 +4388,7 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
       'declare module "*?raw" { const text: string; export default text; }',
     ].join("\n"),
     "note.txt": "note",
+    "reexported.txt": "note",
     "note.md": "note",
     "code.wasm": "",
     "other.ts": "export default 1;",
@@ -4401,6 +4407,7 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
       'import mapped from "#note";',
       "export const values = [note, markdown, raw, source, gone, rooted, exact, hidden, mapped];",
       "go();",
+      'export { default as reexported } from "./reexported.txt";',
     ].join("\n"),
   });
   assert.deepEqual(outcomes, [
@@ -4417,6 +4424,7 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
     "web_import /note.md 9 -> note.md",
     "web_import @/note.md 10 -> note.md",
     "web_import @notes/note 11 -> note.md",
+    "web_reexport ./reexported.txt 15 -> reexported.txt",
   ]);
   assert.deepEqual(calls, ["call go 14 -> symbol"]);
 });
