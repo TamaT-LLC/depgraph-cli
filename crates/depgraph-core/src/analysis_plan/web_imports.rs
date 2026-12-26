@@ -25,7 +25,14 @@ impl Token<'_> {
 pub(super) fn extract(text: &str) -> Result<Vec<String>> {
     let mut tokens = Vec::new();
     let mut imports = Vec::new();
-    code_tokens(text, &mut 0, false, 0, &mut tokens, &mut imports)?;
+    let text = text.trim_start_matches('\u{feff}');
+    // A shebang is no code, so a reference can follow it.
+    let mut start = if text.starts_with("#!") {
+        text.find('\n').unwrap_or(text.len())
+    } else {
+        0
+    };
+    code_tokens(text, &mut start, false, 0, &mut tokens, &mut imports)?;
     collect(&tokens, false, &mut imports);
     imports.sort();
     imports.dedup();
@@ -37,8 +44,7 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
 
 fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
     for (index, token) in tokens.iter().enumerate() {
-        let follows = |punct| index > 0 && tokens[index - 1].punct(punct);
-        if follows(b'.') {
+        if index > 0 && tokens[index - 1].punct(b'.') {
             continue;
         }
         let rest = &tokens[index + 1..];
@@ -54,7 +60,7 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
             }
             continue;
         }
-        if jsdoc && !(import && follows(b'@')) {
+        if jsdoc {
             continue;
         }
         if import && let Some(Token::Literal(value)) = rest.first() {
@@ -74,30 +80,46 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         {
             continue;
         }
-        // Only declaration-shaped tokens can precede `from`. In particular,
-        // a method called `from` or a later quoted argument is not an import.
-        let mut braces = 0_usize;
-        for (offset, token) in rest.iter().enumerate() {
-            if token.word("from") && braces == 0 {
-                if let Some(Token::Literal(value)) = rest.get(offset + 1) {
-                    imports.push(value.clone());
-                }
-                break;
+        imports.extend(module_after_from(rest));
+    }
+}
+
+/// The module that the clause after `import` or `export` names.
+fn module_after_from(clause: &[Token<'_>]) -> Option<String> {
+    // Only declaration-shaped tokens can precede `from`. In particular,
+    // a method called `from` or a later quoted argument is not an import.
+    let mut braces = 0_usize;
+    for (offset, token) in clause.iter().enumerate() {
+        if token.word("from") && braces == 0 {
+            return match clause.get(offset + 1) {
+                Some(Token::Literal(value)) => Some(value.clone()),
+                _ => None,
+            };
+        }
+        match token {
+            Token::Word(word) if matches!(*word, "import" | "export" | "const" | "function") => {
+                return None;
             }
-            match token {
-                Token::Word(word)
-                    if matches!(*word, "import" | "export" | "const" | "function") =>
-                {
-                    break;
-                }
-                Token::Word(_) => {}
-                Token::Punct(b'{') => braces += 1,
-                Token::Punct(b'}') if braces > 0 => braces -= 1,
-                Token::Punct(b',' | b'*') => {}
-                _ => break,
-            }
+            Token::Word(_) => {}
+            Token::Punct(b'{') => braces += 1,
+            Token::Punct(b'}') if braces > 0 => braces -= 1,
+            Token::Punct(b',' | b'*') => {}
+            _ => return None,
         }
     }
+    None
+}
+
+/// The modules of the `@import` tags. Each tag is read on its own, because an
+/// apostrophe in the prose before it would open a string.
+fn jsdoc_tag_modules(comment: &str, depth: usize) -> Result<Vec<String>> {
+    let mut modules = Vec::new();
+    for clause in comment.split("@import").skip(1) {
+        let mut tokens = Vec::new();
+        code_tokens(clause, &mut 0, false, depth, &mut tokens, &mut Vec::new())?;
+        modules.extend(module_after_from(&tokens));
+    }
+    Ok(modules)
 }
 
 fn code_tokens<'a>(
@@ -143,6 +165,7 @@ fn code_tokens<'a>(
                         imports,
                     )?;
                     collect(&comment_tokens, true, imports);
+                    imports.extend(jsdoc_tag_modules(comment, depth + 1)?);
                 }
                 *at = (end + 2).min(bytes.len());
             }
@@ -447,6 +470,7 @@ mod tests {
             /** @type {import('type-package').Config} */
             const config = {};
             /**
+             * Don't let an apostrophe hide the tag.
              * @import { Tagged } from './jsdoc-tag'
              * Prose such as import value from 'jsdoc-prose' is no tag.
              */
@@ -484,6 +508,14 @@ mod tests {
             )?,
             ["./globals.d.ts", "./sibling.d.ts"]
         );
+        let reference = "/// <reference path=\"./globals.d.ts\" />\n";
+        for prefix in ["\u{feff}", "#!/usr/bin/env node\n"] {
+            assert_eq!(
+                extract(&format!("{prefix}{reference}"))?,
+                ["./globals.d.ts"],
+                "{prefix:?}"
+            );
+        }
         Ok(())
     }
 

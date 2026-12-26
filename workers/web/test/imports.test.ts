@@ -1614,6 +1614,14 @@ export const value = 1;
 export const other = import("./runtime.js");
 /** @import E from "./end.js" */
 `],
+    ["src/typedef.js", `/**
+ * @import { T } from "./a.js"
+ * @typedef {T} Alias
+ */
+`],
+    ["src/prose.ts", `/** @import { T } from "./a.js" */
+export const value = 1;
+`],
   ]);
   const analysis = await analyzeTypeScriptProject(sources);
   const extracted = [...sources].map(([file, source]) => {
@@ -1637,7 +1645,30 @@ export const other = import("./runtime.js");
       "10:22-10:44 dynamic_import lazy_imports ./runtime.js false",
       "11:5-11:30 type_import imports ./end.js true",
     ],
+    ["2:4-2:31 type_import imports ./a.js true"],
+    [],
   ]);
+});
+
+test("a referenced path names one file, without the lookup of a module", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-reference-path-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "main.ts", "legacy.js", "legacy.d.ts", "only.ts", "globals.d.ts", "types/index.d.ts"]
+    .map((relative) => path.join(root, relative));
+  await mkdir(path.join(root, "types"));
+  await Promise.all(files.map((file, index) => writeFile(file, index === 0 ? '{"name":"demo"}' : "export {};\n")));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const targetOf = async (specifier: string): Promise<string> => {
+    const dependency: RawDependency = { ...rawDependency(specifier, { kind: "type_import", typeOnly: true }), isFilePath: true };
+    const { targets, reason } = await resolver.resolve(dependency, files[1]!, workspace.packages[0]!);
+    const target = targets[0];
+    return target?.kind === "file" ? path.relative(root, target.absolutePath) : String(reason);
+  };
+  assert.equal(await targetOf("./legacy.js"), "legacy.js");
+  assert.equal(await targetOf("./globals"), "globals.d.ts");
+  assert.equal(await targetOf("./only.js"), "relative_target_not_found");
+  assert.equal(await targetOf("./types"), "relative_target_not_found");
 });
 
 test("const assertions are not parser diagnostics or named type dependencies", async () => {

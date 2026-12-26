@@ -9,6 +9,7 @@ import { API, type Diagnostic as CompilerDiagnostic } from "typescript/unstable/
 import {
   isJSDocImportTag,
   isStringLiteral,
+  ScriptKind,
   SyntaxKind,
   type ExportDeclaration,
   type ImportDeclaration,
@@ -149,6 +150,7 @@ export interface CommentDependency {
   startOffset: number;
   endOffset: number;
   specifier: string;
+  syntax: "jsdoc_import" | "reference_path";
 }
 
 /**
@@ -499,7 +501,14 @@ function isEntirelyTypeOnlyExport(node: ExportDeclaration): boolean {
 
 function jsDocImportDependency(node: Node): CommentDependency[] {
   if (!isJSDocImportTag(node) || !isStringLiteral(node.moduleSpecifier)) return [];
-  return [{ startOffset: node.pos, endOffset: node.moduleSpecifier.end, specifier: node.moduleSpecifier.text }];
+  const { end, text } = node.moduleSpecifier;
+  return [{ startOffset: node.pos, endOffset: end, specifier: text, syntax: "jsdoc_import" }];
+}
+
+/** In TypeScript files the tag is only prose. A comment that declares a type can appear in the tree twice. */
+function effectiveJSDocImports({ scriptKind }: SourceFile, found: readonly CommentDependency[]): CommentDependency[] {
+  if (scriptKind !== ScriptKind.JS && scriptKind !== ScriptKind.JSX) return [];
+  return [...new Map(found.map((dependency) => [dependency.startOffset, dependency])).values()];
 }
 
 interface SyntaxTypeDependencies {
@@ -541,7 +550,7 @@ function collectTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies
     });
   };
   visit(sourceFile);
-  return { ranges: deduplicateTypeOnlyRanges(ranges), jsDocImports };
+  return { ranges: deduplicateTypeOnlyRanges(ranges), jsDocImports: effectiveJSDocImports(sourceFile, jsDocImports) };
 }
 
 /** A referenced path is relative to its file also when it does not start with a dot. */
@@ -550,10 +559,11 @@ function referencedPathSpecifier(fileName: string): string {
 }
 
 function referencedPathDependencies(sourceFile: SourceFile): CommentDependency[] {
-  return sourceFile.referencedFiles.map(({ pos, end, fileName }) => ({
+  return sourceFile.referencedFiles.filter(({ fileName }) => fileName !== "").map(({ pos, end, fileName }) => ({
     startOffset: pos,
     endOffset: end,
     specifier: referencedPathSpecifier(fileName),
+    syntax: "reference_path",
   }));
 }
 

@@ -42,6 +42,8 @@ export interface RawDependency {
   resolutionMode?: "import" | "require";
   evidence: Evidence;
   precisionHint?: "heuristic";
+  /** Names a file, as `/// <reference path>` does, so module resolution does not apply. */
+  isFilePath?: true;
 }
 
 export type ResolvedTarget =
@@ -1008,8 +1010,9 @@ export function extractDependencies(
       true,
     );
   }
-  for (const { startOffset, endOffset, specifier } of commentDependencies) {
+  for (const { startOffset, endOffset, specifier, syntax } of commentDependencies) {
     add(startOffset, endOffset, startOffset, endOffset, specifier, "type_import", "imports", true);
+    if (syntax === "reference_path") dependencies.at(-1)!.isFilePath = true;
   }
   dependencies.sort((left, right) => (
     left.evidence.start_line - right.evidence.start_line
@@ -3243,11 +3246,20 @@ export class ModuleResolver {
     };
   }
 
+  /** TypeScript adds an extension only to a path that has none. */
+  #resolveFilePath(file: string): Resolution {
+    const candidates = path.extname(file) === "" ? [".ts", ".tsx", ".d.ts"].map((extension) => `${file}${extension}`) : [file];
+    const target = candidates.find((candidate) => this.#fileSet.has(candidate));
+    if (target === undefined) return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
+    return { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: target }], reason: null };
+  }
+
   resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     if (!dependency.literal) {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
     const sourceDir = path.dirname(path.resolve(sourceFile));
+    if (dependency.isFilePath) return Promise.resolve(this.#resolveFilePath(path.resolve(sourceDir, dependency.specifier)));
     const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner);
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;
