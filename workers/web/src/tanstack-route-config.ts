@@ -7,6 +7,7 @@ export type PlaceSetting = "srcDirectory" | "routesDirectory" | "generatedRouteT
 /** What one config file says about the places. A value is null when only running the config can tell it. */
 export interface PlaceConfig {
   relativeFile: string;
+  isCalled: boolean;
   /** Whether the config sets up the plugin of Start, which replaces the places of `tsr.config.json` with its own. */
   isStart: boolean;
   /** Whether `routesDirectory` starts from `srcDirectory`, as in the Vite plugin of Start, or from the package. */
@@ -34,14 +35,14 @@ export interface TanStackPlaces {
 const START_SOURCE_DIRECTORY = "src";
 const START_ROUTES_DIRECTORY = "routes";
 
-export function readPlaceConfig(relativeFile: string, { isStart, stringOf, has }: PluginSettings): PlaceConfig {
+export function readPlaceConfig(relativeFile: string, { isCalled, isStart, stringOf, has }: PluginSettings): PlaceConfig {
   const names: PlaceSetting[] = [...(isStart ? ["srcDirectory" as const] : []), "routesDirectory", "generatedRouteTree"];
   const settings = names.flatMap((name) => {
     const value = stringOf(name);
     return value === undefined ? [] : [[name, value] as const];
   });
   // The first releases had these settings in `tsr`, and only their defaults were below `srcDirectory`.
-  return { relativeFile, isStart, isBelowSource: isStart && !has("tsr"), settings: new Map(settings) };
+  return { relativeFile, isCalled, isStart, isBelowSource: isStart && !has("tsr"), settings: new Map(settings) };
 }
 
 const below = (directory: string, value: string): string => (path.isAbsolute(value) ? value : path.join(directory, value));

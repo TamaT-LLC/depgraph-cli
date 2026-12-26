@@ -110,7 +110,7 @@ test("finds the JavaScript tree that disableTypes writes", async (context) => {
 });
 
 test("a setting that only running the config can tell is reported with the route that it hides", async (context) => {
-  const hidden = "src/pages/page.tsx: TanStack file routes were found outside the routes directory (src/routes, app/routes) and were not read as routes";
+  const hidden = "src/pages/page.tsx: TanStack file routes were found outside the routes directory of the package (src/routes, app/routes), so they are no routes of it";
   for (const [files, message] of [
     [{ ...router, "vite.config.ts": routerPlugin("{ routesDirectory: directory() }") }, "vite.config.ts: TanStack routesDirectory is not a static string literal"],
     [{ ...router, "tsr.config.json": '{"routesDirectory":1}' }, "tsr.config.json: TanStack routesDirectory is not a static string literal"],
@@ -128,15 +128,11 @@ test("a setting that only running the config can tell is reported with the route
   assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...routes("src/pages"), "src/routes/helper.ts": "export {};" })), [hidden]);
 });
 
-test("no warning names a file that is a route of another package", async (context) => {
-  const model = await scanFiles(context, {
-    "package.json": '{"name":"all","private":true,"workspaces":["app","pages"]}',
-    "app/package.json": router["package.json"]!, "app/tsr.config.json": '{"routesDirectory":"../pages/src"}',
-    "pages/package.json": router["package.json"]!.replace(/"name":\s*"[^"]+"/u, '"name":"pages"'),
-    ...routes("pages/src"),
-  });
-  assert.deepEqual(routeFiles(model), ["pages/src/__root.tsx", "pages/src/page.tsx"]);
-  assert.deepEqual(configDiagnostics(model).filter((message) => message.includes("outside")), []);
+test("an unrelated object does not replace what tsr.config.json states", async (context) => {
+  for (const config of ['export default { plugins: [docs({ routesDirectory: "./docs" })] };', 'export default { plugins: [docs({ routesDirectory })] };']) {
+    const model = await scanFiles(context, { ...router, ...routes("src/pages"), "tsr.config.json": '{"routesDirectory":"./src/pages"}', "vite.config.ts": config });
+    assert.deepEqual(routeFiles(model), inDirectory("src/pages"), config);
+  }
 });
 
 test("no warning names a file that is no route on purpose, or that a virtual tree places", async (context) => {

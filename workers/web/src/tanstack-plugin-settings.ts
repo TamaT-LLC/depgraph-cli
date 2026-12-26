@@ -4,6 +4,8 @@ import { importClauses, kindAt, literalOf, type Kinds, type Tokens } from "./tan
 
 /** What the TanStack plugin in a config module gets. */
 export interface PluginSettings {
+  /** Whether the config calls the plugin. Without a call, a setting can belong to anything else. */
+  isCalled: boolean;
   isStart: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
   stringOf: (name: string) => string | null | undefined;
@@ -39,6 +41,8 @@ function importAliases(tokens: Tokens): ReadonlyMap<string, string> {
 
 interface PluginCall {
   name: string;
+  /** The index of the first token in `options`. */
+  start: number;
   options: Tokens;
 }
 
@@ -47,7 +51,7 @@ function pluginCalls(tokens: Tokens): PluginCall[] {
   return tokens
     .map(({ text }, index) => ({ name: aliases.get(text) ?? text, index }))
     .filter(({ name, index }) => PLUGIN_NAME.test(name) && kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken)
-    .map(({ name, index }) => ({ name, options: argumentTokens(tokens, index + 1) }));
+    .map(({ name, index }) => ({ name, start: index + 2, options: argumentTokens(tokens, index + 1) }));
 }
 
 const isNamed = (tokens: Tokens, index: number, name: string): boolean => [name, `"${name}"`, `'${name}'`].includes(tokens[index]!.text);
@@ -90,9 +94,10 @@ function isInPlace({ options }: PluginCall): boolean {
     && !["router", "tsr"].some((name) => hasNamedObject(options, name));
 }
 
-function withoutImports(tokens: Tokens): Tokens {
-  const clauses = importClauses(tokens);
-  return tokens.filter((_, index) => !clauses.some(({ start, end }) => index >= start && index < end));
+/** The tokens that can state an options object: neither an import nor the options of a call. */
+function otherTokens(tokens: Tokens, calls: readonly PluginCall[]): Tokens {
+  const excluded = [...importClauses(tokens), ...calls.map(({ start, options }) => ({ start, end: start + options.length }))];
+  return tokens.filter((_, index) => !excluded.some(({ start, end }) => index >= start && index < end));
 }
 
 /** The values of a property. That of `{ name }` is null. */
@@ -102,22 +107,25 @@ function stringsOf(tokens: Tokens, name: string): Array<string | null> {
 
 /**
  * Reads the settings of the plugin from the tokens of a config module. The options that the call states come first. When
- * it names other objects, a property anywhere in the file counts too. Options from another module are not read.
+ * it names other objects, a property anywhere in the file counts too, unless the file has different values for it. Options
+ * from another module are not read.
  */
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
   // The settings of one router belong together, so those of a second one are left out. Start brings its own router.
-  const calls = pluginCalls(tokens).sort((left, right) => Number(isStartCall(right)) - Number(isStartCall(left))).slice(0, 1);
+  const allCalls = pluginCalls(tokens);
+  const calls = allCalls.toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left))).slice(0, 1);
   const options = calls.flatMap((call) => call.options);
-  const others = calls.length > 0 && calls.every(isInPlace) ? [] : withoutImports(tokens);
+  const others = calls.length > 0 && calls.every(isInPlace) ? [] : otherTokens(tokens, allCalls);
   return {
+    isCalled: calls.length > 0,
     isStart: calls.some(isStartCall),
     has: (name) => hasProperty(options, name) || hasObject(others, name),
     stringOf: (name) => {
       const stated = stringsOf(options, name);
       if (stated.length > 0) return stated.at(-1);
-      const named = stringsOf(others, name);
-      return named.find((value) => value !== null) ?? named[0];
+      const [value, ...different] = new Set(stringsOf(others, name));
+      return different.length > 0 ? null : value;
     },
   };
 }

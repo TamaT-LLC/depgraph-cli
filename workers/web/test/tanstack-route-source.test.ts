@@ -81,6 +81,7 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`const shared = { dir: "b" }; ${plugin('{ ...shared, dir: "a" }')}`, "a"], [`const shared = { dir: "b" }; ${plugin("{ ...shared, dir: dir() }")}`, null],
     [`const options = { dir: "a" }; ${plugin("options")}; Array.from([])`, "a"],
     [`function tanstackRouterPlugin() { return tanstackRouter({ dir: "a" }); }`, "a"], [`test ? tanstackRouter() : tanstackStart({ dir: "a" });`, "a"],
+    [`const admin = { dir: "a" }; const web = { dir: "b" }; ${plugin("web")}`, null], [`tanstackRouter(options); tanstackRouter({ dir: "b" });`, undefined],
     [`tanstackRouter({ dir: "a" }); tanstackRouter({ dir: "b" });`, "a"], [`tanstackRouter({ other: "a" }); tanstackRouter({ dir: "b" });`, undefined],
     [`const options = { dir }; ${plugin("options")}`, null], [`import { shared, dir } from "./paths"; ${plugin("shared")}`, undefined], ["import { tanstackStart as", undefined], [`const options = {}; ${plugin("options")}`, undefined],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
