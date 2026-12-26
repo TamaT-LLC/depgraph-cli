@@ -20,6 +20,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The position of the primary workspace in `CargoWorkspaces::workspaces`.
+pub(crate) const PRIMARY_WORKSPACE_INDEX: usize = 0;
+
 pub(crate) struct CargoWorkspace {
     /// The manifest at the root of the workspace.
     pub manifest_path: String,
@@ -98,6 +101,7 @@ pub(crate) fn resolve_cargo_workspaces(
             continue;
         }
         let index = workspaces.len();
+        let build_settings = workspace_build_settings(workspace_root);
         let mut workspace = resolve_workspace(
             root,
             workspace_root,
@@ -119,7 +123,13 @@ pub(crate) fn resolve_cargo_workspaces(
                     .map(|package| package.rel_dir.clone()),
             );
         }
-        add_dependency_packages(&mut workspace, workspace_root, documents, &static_packages);
+        add_dependency_packages(
+            &mut workspace,
+            workspace_root,
+            &build_settings,
+            documents,
+            &static_packages,
+        );
         for document in workspace.documents {
             used_documents.insert(document.rel_path.clone(), document);
         }
@@ -140,10 +150,11 @@ pub(crate) fn resolve_cargo_workspaces(
                 // `cargo metadata` names some targets and requirements in
                 // another way than the manifest, which would change the IDs of
                 // what the primary workspace builds.
-                resolved.workspace_member = true;
-                resolved.workspace_index = index;
-                resolved.feature_resolver = package.feature_resolver;
-                resolved.cfg_profile_overrides = package.cfg_profile_overrides;
+                *resolved = Package {
+                    workspace_member: true,
+                    workspace_index: index,
+                    ..resolved.built_with(&build_settings)
+                };
             } else {
                 package.user_workspaces = std::mem::take(&mut resolved.user_workspaces);
                 *resolved = package;
@@ -152,7 +163,7 @@ pub(crate) fn resolve_cargo_workspaces(
         workspaces.push(CargoWorkspace {
             manifest_path: workspace_root.rel_path.clone(),
             metadata_succeeded: workspace.metadata_succeeded,
-            build_settings: workspace_build_settings(workspace_root),
+            build_settings,
         });
         record_lockfile(&mut lockfiles, &workspace.lock);
         locks.push(workspace.lock);
@@ -162,9 +173,14 @@ pub(crate) fn resolve_cargo_workspaces(
     let mut package_lock_paths = Vec::new();
     for mut package in resolved_packages.into_values() {
         package.is_in_primary_workspace = primary_package_dirs.contains(&package.rel_dir);
+        if !package.is_in_primary_workspace && package.workspace_index == PRIMARY_WORKSPACE_INDEX {
+            // The primary workspace only patches it in, so another user comes
+            // first.
+            package.workspace_index = package.user_workspaces.get(1).copied().unwrap_or_default();
+        }
         package.is_shared = if package.is_in_primary_workspace {
             shared_manifests.contains(package.manifest_path.as_str())
-                && package.manifest_path == workspaces[0].manifest_path
+                && package.manifest_path == workspaces[PRIMARY_WORKSPACE_INDEX].manifest_path
         } else {
             !package.workspace_member || shared_manifests.contains(package.manifest_path.as_str())
         };
@@ -375,6 +391,7 @@ fn resolve_from_manifests(
 fn add_dependency_packages(
     workspace: &mut ResolvedWorkspace,
     workspace_root: &ManifestDocument,
+    build_settings: &WorkspaceBuildSettings,
     documents: &[ManifestDocument],
     static_packages: &BTreeMap<PathBuf, Package>,
 ) {
@@ -383,12 +400,8 @@ fn add_dependency_packages(
         .iter()
         .flat_map(Package::path_dependency_dirs)
         .chain(patched_package_dirs(workspace_root));
-    let (non_members, _) = non_member_packages(
-        &workspace.packages,
-        dirs,
-        static_packages,
-        &workspace_build_settings(workspace_root),
-    );
+    let (non_members, _) =
+        non_member_packages(&workspace.packages, dirs, static_packages, build_settings);
     for package in &non_members {
         workspace.documents.extend(
             documents

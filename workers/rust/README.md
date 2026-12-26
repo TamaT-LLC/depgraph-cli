@@ -64,8 +64,8 @@ the primary workspace adds the features that it asks for, and a package that
 belongs to its dependents, or whose workspace is not in the model, takes the
 features from all its dependents. What the primary workspace builds takes no
 features from other workspaces, except when its root is itself such a package.
-A package that it uses by path and that has its own `[workspace]` also gets its own
-default features.
+A package that it uses by path and that has its own `[workspace]` also gets its
+own default features.
 
 A package that is both a workspace of its own and a path dependency of another
 one is read through its own manifest. When a package has no `Cargo.lock` of its
@@ -73,7 +73,8 @@ own, its dependency versions come from that of a workspace that depends on it.
 A package that belongs to its dependents uses their lockfile, as Cargo does, and
 its own only when they have none. All its targets are analyzed, except when the
 primary workspace uses it: then only its library is, and only when a dependency
-that is active in the profile reaches it.
+that is active in the profile reaches it. A package that only the primary
+workspace uses, through `[patch]` or `[replace]`, stays on syntax analysis.
 The packages that the primary workspace builds always use its lockfile, so that
 the lockfile of another workspace does not change the IDs of their dependencies.
 

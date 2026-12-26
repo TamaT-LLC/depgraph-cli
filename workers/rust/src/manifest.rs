@@ -223,7 +223,9 @@ pub(crate) fn select_static_documents(
     workspace_root: &ManifestDocument,
     documents: &[ManifestDocument],
 ) -> Vec<ManifestDocument> {
-    let base = Path::new(&workspace_root.rel_dir);
+    // The directory of the workspace is no pattern itself.
+    let base = escape_wildcards(&workspace_root.rel_dir);
+    let base = Path::new(&base);
     let members: Vec<_> = workspace_patterns(workspace_root, "members")
         .map(|pattern| slash_path(&normalize_path(&base.join(normalize_pattern(pattern)))))
         .collect();
@@ -382,6 +384,15 @@ fn normalize_pattern(pattern: &str) -> String {
         .trim_start_matches("./")
         .trim_end_matches('/')
         .replace('\\', "/")
+}
+
+fn escape_wildcards(path: &str) -> String {
+    path.chars()
+        .map(|character| match character {
+            '*' | '?' | '[' => format!("[{character}]"),
+            _ => character.to_string(),
+        })
+        .collect()
 }
 
 fn wildcard_match(pattern: &str, candidate: &str) -> bool {
@@ -857,7 +868,7 @@ fn parse_target_array(
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or(package_name);
-        let default_path = format!("{default_dir}/{name}.rs");
+        let default_path = default_target_path(document, package_name, name, key, default_dir);
         let path = entry
             .get("path")
             .and_then(Value::as_str)
@@ -879,6 +890,23 @@ fn parse_target_array(
             proc_macro: false,
         });
     }
+}
+
+/// The source of a target that names none, where Cargo looks for it.
+fn default_target_path(
+    document: &ManifestDocument,
+    package_name: &str,
+    name: &str,
+    kind: &str,
+    default_dir: &str,
+) -> String {
+    let file = format!("{default_dir}/{name}.rs");
+    let is_main = kind == "bin" && name == package_name;
+    [format!("{default_dir}/{name}/main.rs")]
+        .into_iter()
+        .chain(is_main.then(|| "src/main.rs".to_owned()))
+        .find(|path| !document.dir.join(&file).is_file() && document.dir.join(path).is_file())
+        .unwrap_or(file)
 }
 
 fn target_required_features(table: Option<&toml::map::Map<String, Value>>) -> Vec<String> {

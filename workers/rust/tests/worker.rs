@@ -4949,6 +4949,108 @@ fn issue_795_the_primary_workspace_keeps_the_target_names_of_what_it_builds() {
 }
 
 #[test]
+fn issue_795_an_inactive_dependency_of_the_primary_workspace_takes_the_features_of_its_users() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dev-dependencies]\nhelper = { path = \"helper\" }\n[workspace]\nexclude = [\"helper\", \"tool\"]\n",
+    );
+    let helper = temp.path().join("helper");
+    write_independent_package(
+        &helper,
+        "helper",
+        "[features]\ndefault = [\"std\"]\nstd = []\n",
+    );
+    fs::write(
+        helper.join("src/lib.rs"),
+        "#[cfg(feature = \"std\")]\npub fn run() {}\n",
+    )
+    .unwrap();
+    let tool = temp.path().join("tool");
+    write_independent_package(
+        &tool,
+        "tool",
+        "[dependencies]\nhelper = { path = \"../helper\" }\n",
+    );
+    fs::write(tool.join("src/lib.rs"), "pub fn run() { helper::run(); }\n").unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["src/lib.rs", "tool/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_development_dependency_of_another_workspace_does_not_turn_on_features() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nmiddle = { path = \"middle\" }\nleaf = { path = \"leaf\" }\n[workspace]\nexclude = [\"middle\", \"leaf\"]\n",
+    );
+    // Resolver 1 unifies the features of development dependencies.
+    write_independent_package(
+        &temp.path().join("middle"),
+        "middle",
+        "[dev-dependencies]\nleaf = { path = \"../leaf\", features = [\"server\"] }\n[workspace]\nresolver = \"1\"\n",
+    );
+    let leaf = temp.path().join("leaf");
+    write_independent_package(&leaf, "leaf", "[features]\nserver = []\n");
+    fs::write(
+        leaf.join("src/lib.rs"),
+        "#[cfg(not(feature = \"server\"))]\npub fn run() { helper(); }\n#[cfg(not(feature = \"server\"))]\nfn helper() {}\n",
+    )
+    .unwrap();
+    assert!(files_with_resolved_calls(&scan(temp.path()).unwrap()).contains("leaf/src/lib.rs"));
+}
+
+#[test]
+fn issue_795_a_shared_package_can_name_its_main_binary_without_a_path() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "[[bin]]\nname = \"shared\"\n");
+    fs::write(
+        shared.join("src/main.rs"),
+        "fn run() {}\nfn main() { run(); }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from([
+            "aaa/src/lib.rs",
+            "app/src/lib.rs",
+            "shared/src/lib.rs",
+            "shared/src/main.rs"
+        ])
+    );
+}
+
+#[test]
+fn issue_795_the_directory_of_a_workspace_is_not_a_pattern() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("templates/[app]");
+    write_independent_package(&workspace.join("core"), "core", "");
+    // The glob keeps the workspace on its static manifests.
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"c*\"]\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        ["cargo:core@0.1.0#templates/[app]/core"]
+    );
+    assert_eq!(result.coverage.files_skipped, 0);
+}
+
+#[test]
 fn issue_795_a_shared_package_turns_on_features_for_each_workspace_that_uses_it() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(&temp.path().join("aaa"), "aaa", "");
@@ -5264,7 +5366,7 @@ fn issue_795_a_package_can_depend_on_a_member_of_another_workspace() {
 #[test]
 fn issue_795_a_patched_package_is_analyzed() {
     // The glob keeps the workspace on its static manifests, without HIR.
-    let analyzed = BTreeSet::from(["app/src/lib.rs", "vendor/vendored/src/lib.rs"]);
+    let analyzed = BTreeSet::from(["app/src/lib.rs"]);
     for (members, expected) in [("app", analyzed), ("ap*", BTreeSet::new())] {
         let temp = tempfile::tempdir().unwrap();
         fs::write(
@@ -5279,7 +5381,14 @@ fn issue_795_a_patched_package_is_analyzed() {
             "app",
             "[dependencies]\nvendored = \"0.1\"\n",
         );
-        write_independent_package(&temp.path().join("vendor/vendored"), "vendored", "");
+        let vendored = temp.path().join("vendor/vendored");
+        write_independent_package(&vendored, "vendored", "");
+        // HIR does not support this cfg, which must not affect `app`.
+        fs::write(
+            vendored.join("src/lib.rs"),
+            "#![cfg_attr(docsrs, feature(doc_cfg))]\n",
+        )
+        .unwrap();
         let result = scan(temp.path()).unwrap();
         assert_eq!(
             package_locators(&result),

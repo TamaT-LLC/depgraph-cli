@@ -23,7 +23,7 @@ use crate::{
         RustToolchainSelection, TOOLCHAIN_REMEDIATION, TOOLCHAIN_SELECTION_CONTRACT,
         ToolchainProbeStatus, probe_rust_toolchain,
     },
-    workspaces::{CargoWorkspaces, resolve_cargo_workspaces},
+    workspaces::{CargoWorkspaces, PRIMARY_WORKSPACE_INDEX, resolve_cargo_workspaces},
 };
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{
@@ -4812,27 +4812,36 @@ fn model_packages(
     cargo: &CargoWorkspaces,
     workspaces: &BTreeSet<usize>,
 ) -> (Vec<Package>, BTreeMap<usize, usize>) {
+    let has_primary = workspaces.contains(&PRIMARY_WORKSPACE_INDEX);
     let mut packages = Vec::new();
     let mut model_indices = BTreeMap::new();
     for (index, package) in cargo.packages.iter().enumerate() {
-        if workspaces.contains(&package.workspace_index) {
-            model_indices.insert(index, packages.len());
-            packages.push(package.clone());
-        } else if let Some(user) = package
-            .user_workspaces
-            .iter()
-            .find(|user| workspaces.contains(user))
-        {
+        // What the primary workspace only patches in stays on syntax analysis.
+        // It has never been in the model, and it can keep the model from being
+        // built.
+        let is_user = |workspace: &usize| {
+            workspaces.contains(workspace)
+                && (package.is_in_primary_workspace || *workspace != PRIMARY_WORKSPACE_INDEX)
+        };
+        let model_package = if is_user(&package.workspace_index) {
+            package.clone()
+        } else if let Some(user) = package.user_workspaces.iter().copied().find(is_user) {
             // Without its own workspace it is only a path dependency, unless it
             // is shared and so has none.
-            model_indices.insert(index, packages.len());
-            packages.push(Package {
+            Package {
                 is_analysis_root: package.is_analysis_root && package.is_shared,
-                is_shared: !package.is_in_primary_workspace,
-                workspace_index: *user,
-                ..package.built_with(&cargo.workspaces[*user].build_settings)
-            });
-        }
+                is_shared: package.is_shared || !has_primary || !package.is_in_primary_workspace,
+                workspace_index: user,
+                ..package.built_with(&cargo.workspaces[user].build_settings)
+            }
+        } else {
+            continue;
+        };
+        model_indices.insert(index, packages.len());
+        packages.push(Package {
+            is_in_primary_workspace: package.is_in_primary_workspace && has_primary,
+            ..model_package
+        });
     }
     (packages, model_indices)
 }

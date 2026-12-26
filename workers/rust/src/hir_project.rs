@@ -11,6 +11,7 @@ use crate::{
     RUST_TOOLCHAIN_BASELINE,
     hir_sysroot::AttestedSysroot,
     manifest::{Dependency, DependencyKind, Package, Target, expanded_named_features},
+    workspaces::PRIMARY_WORKSPACE_INDEX,
 };
 use proc_macro2::TokenStream;
 use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, Symbol};
@@ -1782,6 +1783,9 @@ fn resolve_package_features(
         .enumerate()
         .map(|(index, package)| (package.dir.clone(), index))
         .collect();
+    // The plain dependencies that the primary workspace builds. They are known
+    // once the features are settled from its edges alone.
+    let mut primary_dependencies: Option<BTreeSet<usize>> = None;
     loop {
         let before_features = resolved.clone();
         let before_active = active_packages.clone();
@@ -1796,6 +1800,12 @@ fn resolve_package_features(
                     continue;
                 };
                 if dependency.kind == DependencyKind::Development && !package.is_analysis_root {
+                    continue;
+                }
+                let is_primary_edge = edge_workspaces(package, dependency)
+                    .contains(&PRIMARY_WORKSPACE_INDEX)
+                    && package.is_in_primary_workspace;
+                if primary_dependencies.is_none() && !is_primary_edge {
                     continue;
                 }
                 if proc_macro_packages.contains(&dependency_index) {
@@ -1836,18 +1846,21 @@ fn resolve_package_features(
                 if !active_packages.contains(&dependency_index) {
                     continue;
                 }
-                // The package is analyzed as its own workspace builds it. A
-                // dependent that this workspace does not build must not change
-                // its cfg, unless the package is shared. The primary workspace
-                // is the exception, so that the calls it makes with the
-                // features it turns on are resolved.
+                // The package is analyzed as its own workspace builds it, or
+                // else as the primary one does. An edge of another workspace
+                // must not change its cfg, unless the package is shared. The
+                // edges of the primary workspace always count, so that the
+                // calls it makes with the features it turns on are resolved.
                 let dependency_package = &packages[dependency_index];
-                if !dependency_package.is_shared
-                    && !package
-                        .user_workspaces
+                let is_built_without_this_edge = if dependency_package.is_analysis_root {
+                    !edge_workspaces(package, dependency)
                         .contains(&dependency_package.workspace_index)
-                    && !package.is_in_primary_workspace
-                {
+                } else {
+                    primary_dependencies
+                        .as_ref()
+                        .is_some_and(|built| built.contains(&dependency_index))
+                };
+                if is_built_without_this_edge && !is_primary_edge && !dependency_package.is_shared {
                     continue;
                 }
                 let feature_edge = match dependency.kind {
@@ -1893,10 +1906,32 @@ fn resolve_package_features(
             }
         }
         if resolved == before_features && active_packages == before_active {
-            break;
+            if primary_dependencies.is_some() {
+                break;
+            }
+            primary_dependencies = Some(
+                active_packages
+                    .iter()
+                    .copied()
+                    .filter(|index| {
+                        packages[*index].is_in_primary_workspace
+                            && !packages[*index].is_analysis_root
+                    })
+                    .collect(),
+            );
         }
     }
     Ok((resolved, active_packages))
+}
+
+/// The workspaces that build a dependency of a package. Only the workspace that
+/// has the package as a member builds its development dependencies.
+fn edge_workspaces<'a>(package: &'a Package, dependency: &Dependency) -> &'a [usize] {
+    if dependency.kind == DependencyKind::Development {
+        std::slice::from_ref(&package.workspace_index)
+    } else {
+        &package.user_workspaces
+    }
 }
 
 /// Whether a requested `feature` or `package/feature` is one of the package.
@@ -2425,7 +2460,7 @@ mod tests {
             workspace_index: 0,
             is_shared: false,
             is_analysis_root: true,
-            is_in_primary_workspace: false,
+            is_in_primary_workspace: true,
             from_metadata: true,
         }
     }
