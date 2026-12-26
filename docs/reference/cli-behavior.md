@@ -263,6 +263,27 @@ CLI で `--allow-partial` を指定すると、探索を打ち切った時点の
 - `--scan-id attempt:<ID> impact --changed HEAD` は、セレクターを省略し、試行のリビジョンが HEAD と一致するときに使えます。JSON の `partial.analysis_complete` は `false` です。
 - `deleted-impact --base-scan-id ID` には `--target-scan-id ID`、`--changed REF`、`--paths-from FILE` のいずれか一つを指定します。ID は完了したスキャンの ID、`name:名前`、安定 ID、`current` に対応します。比較先を指定した場合のみ `still_present_in_target` が真偽値になります。Git の削除・移動元や指定パスを使う場合は JSON で `null`、テキストで `unknown` です。
 
+### `affected-tests` が選ぶ Python のテスト
+
+pytest はテストに import がなくても `conftest.py` を読み込みます。この関係は依存グラフの辺にはないため、`affected-tests` が次のように補います。
+
+- 変更の影響が `conftest.py` に届くか、`conftest.py` 自身が変わると、同じディレクトリとその下のテストをすべて選びます。どの fixture をどのテストが使うかでは絞り込みません。ほかの言語と同じく、`fixtures/`、`testdata/`、`__fixtures__/` 以下のファイルはテストにも補助モジュールにも数えません。そこにある `conftest.py` は、ほかの `conftest.py` と同じように扱います。
+- この方法で選んだテストは `match_reason` が `conftest` です。`dependency_path` は `conftest.py` から変更したノードまでを示し、`depth` はその長さに 1 を足した値です。`--depth` はグラフの辺だけを数えるので、`depth` が指定値より 1 大きくなることがあります。グラフの辺だけで同じ距離以内に届くテストには、その経路と理由を出します。
+- 削除、移動元、スキャン後の追加などでグラフにない `conftest.py` の変更では、経路を示せません。適用範囲のテストを `unmapped_test_files` に入れます。
+- `conftest.py` から始まる経路の合計が 50,000 辺を超えるか、テストごとの `reached_from` を集める件数が 1,000,000 を超える分のテストも、経路を付けずに `unmapped_test_files` に入れます。グラフの辺で届くテストには、その経路と到達元だけを出します。
+- `conftest.py`、`.pyi`、`tests/` 以下の補助モジュール（`__init__.py` を含む）は、実行するテストとして出しません。補助モジュールとみなすのは、名前が `test_*.py` でも `*_test.py` でもなく、名前が `test` で始まる関数もクラスもトップレベルにないファイルです。構文エラーなどで解析できなかったファイル、途中で終わったスキャンがまだ読んでいないファイル、`--changed` でコミットしていない編集があるファイルは、テストとして扱います（グラフにない `__init__.py` は除きます）。クラスがあるだけのファイルも選ぶため、`run_hints` を 1 つずつ実行すると、テストが集まらないことがあります。`__init__.py` のある `tests/` などのディレクトリは、それ自体が候補になることがあります。
+- 変更の影響を受けた補助モジュールと、適用範囲に選べるテストのない `conftest.py` は、使う側のテストに届かなかったおそれがあるため、`unmapped_test_files` と `file_paths` に入れます。単独では実行できないので、`run_hints` には入れません。`.pyi` は、変更しても結果に出ません。
+- セレクターと `--changed` を併用すると、直接変更したテストと同じように、変更した `conftest.py` の適用範囲のテストも、セレクターに関係なく選びます。
+
+次の関係は補いません。`data.complete` が `true` でも、影響を受けるテストが結果にないことがあります。
+
+- テストかどうかはスキャンした内容で決めます。`--paths-from` で渡したファイルにスキャンのあとでテストを足しても、補助モジュールのまま扱います。スキャンした範囲に Python のテストが無ければ、`conftest.py` を変えてもテストは選べません。
+- `__init__.py` のない `tests/` で `from util import make` のように隣のモジュールを読む import は、未解決になります。`tests/util.py` を変えても、そのテストを選びません。
+- `python_files` の設定は読みません。`tests/` の外にある `app/tests.py` のようなファイルはテストに数えず、`tests/` 以下でも、上のどれにも当たらないファイルのテスト（`if` の中で定義したもの、代入や再エクスポートで作ったものなど）は選びません。
+- 構文エラーなどで解析できなかった `conftest.py` からは import を読めません。その `conftest.py` が import するファイルだけを変えたとき、適用範囲のテストを選びません。
+- `pytest_plugins` の文字列で読み込むモジュールや外部プラグインの fixture だけを変えたとき、使う側のテストを選びません。
+- `impact` は、テストと `conftest.py` の関係を表示しません。テストファイルをセレクターにして `--changed` と併用した場合も、変更が `conftest.py` の import を通じて届くだけなら、そのテストは結果に出ません。
+
 ### レポートと終了コード
 
 `--format` は `--json` と排他です。`policy` の `--github-annotations` とも併用できません。
