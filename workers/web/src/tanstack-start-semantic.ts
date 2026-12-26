@@ -708,9 +708,11 @@ export function collectTanStackStartSemanticDelta(
   }
 
   const { declaredRoutes, treeRouteIds } = routeResult;
-  const declaredRouteFiles = new Set(declaredRoutes.map(({ relativePath }) => relativePath));
-  // The unit of an imported component does not always know the route that renders it, so such a component is not taken for a caller.
-  const isRouteFileComponent = ({ kind, properties }: GraphNode): boolean => kind === "component" && declaredRouteFiles.has(String(properties.source_path));
+  const sourcePathOf = (id: string): JsonValue | undefined => nodes.get(id)?.properties.source_path;
+  // Only the unit of a route knows the components that it renders. For the unit of any other file they are functions like others.
+  const ownComponents = new Set([...edges.values()]
+    .filter(({ kind, source, target }) => kind === "renders" && sourcePathOf(source) === sourcePathOf(target))
+    .map(({ target }) => target));
   const routeNodesByPath = new Map<string, GraphNode[]>();
   const componentsByDefinitionId = new Map<string, GraphNode>();
   for (const node of nodes.values()) {
@@ -721,7 +723,7 @@ export function collectTanStackStartSemanticDelta(
       values.push(node);
       routeNodesByPath.set(sourcePath, values);
     }
-    if (isRouteFileComponent(node) && typeof node.properties.typescript_definition_id === "string") {
+    if (ownComponents.has(node.id) && typeof node.properties.typescript_definition_id === "string") {
       componentsByDefinitionId.set(node.properties.typescript_definition_id, node);
     }
   }

@@ -23,7 +23,10 @@ const isTurnedOff = (value: Node): boolean => (
   value.kind === SyntaxKind.FalseKeyword || value.kind === SyntaxKind.NullKeyword || (isIdentifier(value) && value.text === "undefined")
 );
 
-const handlerOf = (loader: Node | null): Node | null => (loader && isObjectLiteralExpression(loader) ? member(loader, "handler") : loader);
+/** An object that does not state its `handler` stands for itself, because a spread can hold the handler. */
+const handlerOf = (loader: Node | null): Node | null => (
+  loader && isObjectLiteralExpression(loader) ? member(loader, "handler") ?? loader : loader
+);
 
 /** The value of an option, or its method. Null for a route that does not use the option. */
 export function routeOption(options: ObjectLiteralExpression, name: string): Node | null {

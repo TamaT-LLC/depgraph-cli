@@ -105,6 +105,7 @@ test("a loader can be an object or a method", async (context) => {
     ["loader: { handler() { return 1; } }", "handler"],
     ["loader() { return 1; }", "loader"],
     ["loader: () => fetchHome()", "anonymous function"],
+    ["loader: { ...shared }", "tanstack_route_hook_definition_unresolved"],
     ["loader: (fetchHome as () => unknown)", "fetchHome"],
   ] as const) {
     const model = await scanWhole(await project(context, { ...parts, "src/routes/about.tsx": route('import { fetchHome } from "../api";', loader) }));
@@ -157,4 +158,48 @@ test("a name of the route file wins over a method with the same name", async (co
   const [site] = model.sites.filter(isOption);
   const target = model.nodes.find(({ id }) => id === site?.target_ids[0]);
   assert.equal(target?.properties.symbol_kind ?? (target?.properties.canonical_identity as Record<string, unknown> | undefined)?.symbol_kind, "function");
+});
+
+test("a class can be a component, but not a loader", async (context) => {
+  const model = await scanWhole(await project(context, {
+    "src/boundary.tsx": "export class Boundary { render() { return null; } }",
+    "src/routes/about.tsx": route(
+      'import { Boundary } from "../boundary";',
+      "component: () => <Boundary />, errorComponent: Boundary, pendingComponent: Pending, loader: Boundary",
+      "class Pending { render() { return null; } }",
+    ),
+  }));
+  assert.deepEqual(optionRelations(model), [
+    "loader loads -> tanstack_route_hook_definition_unresolved",
+    "route_component renders -> Boundary", "route_error_component renders -> Boundary", "route_pending_component renders -> Pending",
+  ]);
+});
+
+test("an imported name leads to the JavaScript that Vite loads", async (context) => {
+  const model = await scanWhole(await project(context, {
+    "src/hero.js": "export function Hero() { return null; }",
+    "src/hero.d.ts": "export declare function Hero(): null;",
+    "src/api.mjs": "export function load() { return 1; }",
+    "src/routes/about.tsx": route('import { Hero } from "../hero"; import { load } from "../api";', "component: Hero, loader: load"),
+  }));
+  const files = new Map(model.nodes.map(({ id, properties }) => [id, properties.source_path]));
+  const targets = model.sites.filter(isOption).flatMap(({ target_ids: ids }) => ids.map((id) => files.get(id)));
+  assert.deepEqual(targets.sort(), ["src/api.mjs", "src/hero.js"]);
+});
+
+test("the caller of a server function does not depend on how the scan is split", async (context) => {
+  const start = 'import { createServerFn } from "@tanstack/react-start"; export const getPosts = createServerFn().handler(async () => 1);';
+  const file = (id: string, imports: string, options: string, rest: string): string => (
+    `import { createFileRoute } from "@tanstack/react-router"; ${imports}\nexport const Route = createFileRoute("${id}")({ ${options} });\n${rest}`
+  );
+  const root = await project(context, {
+    "src/routes/a.tsx": file("/a", 'import { getPosts } from "../posts";', "component: Own", "export function Shared() { getPosts(); return null; }\nfunction Own() { getPosts(); return null; }"),
+    "src/routes/b.tsx": file("/b", 'import { Shared } from "./a";', "component: Shared", ""),
+    "src/posts.ts": start,
+  }, { "@tanstack/react-start": "1.172.1" });
+  const model = await scanWhole(root);
+  const kinds = new Map(model.nodes.map(({ id, kind }) => [id, kind]));
+  const callers = model.edges.filter(({ kind }) => kind === "rpc_call").map(({ source }) => kinds.get(source));
+  // The unit of `a.tsx` cannot know that `b.tsx` renders `Shared`.
+  assert.deepEqual(callers.sort(), ["component", "route"]);
 });

@@ -108,7 +108,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## TanStack のルートを、別ファイルの部品とデータの取得に結ぶ
 
-- `component`、`loader`、`beforeLoad`、`context` に渡した名前を、import 先の定義までたどります。これまでは、ルートと同じファイルにある定義だけを探していました。import した `component` と `beforeLoad` は何も記録せず、import した `loader` と `context` は、`loads` の先をルートのファイル自身にしていました。別名の import、default import、再エクスポートもたどります。TanStack Start も同じです。
+- `component`、`loader`、`beforeLoad`、`context` に渡した名前を、import 先の定義までたどります。これまでは、ルートと同じファイルにある定義だけを探していました。import した `component` と `beforeLoad` は何も記録せず、import した `loader` と `context` は、`loads` の先をルートのファイル自身にしていました。別名の import、default import、再エクスポートもたどります。部品はクラスでもかまいませんが、クラスの部品には定義への `implemented_by` がなく、ファイルへの `declared_in` だけを持ちます。TanStack Start も同じです。
 - `errorComponent`、`pendingComponent`、`notFoundComponent`、`shellComponent` からも `renders` を出します。どの項目のものかは、条件の `tanstack.component_option` と、`tanstack_route_error_component` のような出どころの種類で見分けられます。`component` の `renders` には、この条件を付けません。
 - `loader: { handler: fetchHome }` のようなオブジェクトと、`loader() {}` のようなメソッドも読みます。
 - `component: () => <Hero />` のように名前のない関数を直接書いたルートは、その中に書いた部品への `renders` を出します。HTML の要素と、パッケージから import した `<Outlet />` などは記録しません。

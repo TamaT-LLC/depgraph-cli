@@ -8,6 +8,8 @@ export interface DefinitionLookup {
   definitionsOf(relativePath: string): readonly TypeScriptRawDefinition[];
   /** The definition of a top-level name. A method or an inner function can have the same name. */
   definitionNamed(relativePath: string, name: string): TypeScriptRawDefinition | null;
+  /** The top-level class with a name. A class is a type, so it is not among the symbols. */
+  classNamed(relativePath: string, name: string): TypeScriptRawDefinition | null;
   /** The definitions around a node, from the inside out. */
   containingDefinitions(relativePath: string, node: Node): TypeScriptRawDefinition[];
 }
@@ -26,13 +28,17 @@ export function definitionLookup(
   definitions: readonly TypeScriptRawDefinition[],
   sourceFiles: ReadonlyMap<string, SourceFile>,
 ): DefinitionLookup {
-  const byPath = Map.groupBy(definitions.filter(({ graphKind }) => graphKind === "symbol"), ({ relativePath }) => relativePath);
-  const definitionsOf = (relativePath: string): readonly TypeScriptRawDefinition[] => byPath.get(relativePath) ?? [];
-  const definitionNamed = (relativePath: string, name: string): TypeScriptRawDefinition | null => {
+  const inFiles = (found: readonly TypeScriptRawDefinition[]): DefinitionLookup["definitionsOf"] => {
+    const byPath = Map.groupBy(found, ({ relativePath }) => relativePath);
+    return (relativePath) => byPath.get(relativePath) ?? [];
+  };
+  const definitionsOf = inFiles(definitions.filter(({ graphKind }) => graphKind === "symbol"));
+  const classesOf = inFiles(definitions.filter(({ semanticKind }) => semanticKind === "class"));
+  const named = (candidatesOf: DefinitionLookup["definitionsOf"]) => (relativePath: string, name: string): TypeScriptRawDefinition | null => {
     const sourceFile = sourceFiles.get(relativePath);
     const statement = sourceFile && declaringStatement(sourceFile, name);
     if (!statement) return null;
-    return definitionsOf(relativePath)
+    return candidatesOf(relativePath)
       .filter(({ displayName, startOffset, endOffset }) => displayName === name && startOffset >= statement.pos && endOffset <= statement.end)
       .sort(fromOutside)[0] ?? null;
   };
@@ -45,5 +51,5 @@ export function definitionLookup(
       .filter(({ startOffset, endOffset }) => startOffset <= start && endOffset >= end)
       .sort(fromInside);
   };
-  return { definitionsOf, definitionNamed, containingDefinitions };
+  return { definitionsOf, definitionNamed: named(definitionsOf), classNamed: named(classesOf), containingDefinitions };
 }

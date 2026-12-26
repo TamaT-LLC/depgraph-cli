@@ -35,7 +35,7 @@ import {
 } from "./framework-semantic";
 import { stableId } from "./ids";
 import { definitionLookup } from "./tanstack-definitions";
-import { declarationFinder, fileNameKey, type ModuleFile } from "./tanstack-module-names";
+import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, routeOption } from "./tanstack-route-options";
@@ -510,10 +510,13 @@ function routeNode(
 
 const snakeCase = (name: string): string => name.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`);
 
+const isClass = ({ properties }: GraphNode): boolean => (properties.canonical_identity as Record<string, JsonValue>).type_kind === "class";
+
 function componentNode(framework: TanStackFramework, symbol: GraphNode, componentKind: string): GraphNode | null {
   const resolverIdentity = symbol.properties.resolver_identity;
   const packageLocator = symbol.properties.package_locator;
   const sourcePath = symbol.properties.source_path;
+  if (symbol.kind === "type" && !isClass(symbol)) return null;
   if (typeof resolverIdentity !== "string" || typeof packageLocator !== "string" || typeof sourcePath !== "string") return null;
   const environment = preferredWebEnvironment("browser");
   const canonicalIdentity: Record<string, JsonValue> = {
@@ -539,7 +542,8 @@ function componentNode(framework: TanStackFramework, symbol: GraphNode, componen
       resolver_identity: resolverIdentity,
       source_path: sourcePath,
       source_span: symbol.properties.source_span ?? null,
-      typescript_definition_id: symbol.id,
+      // A class is a type, and only a symbol can be the definition of a component.
+      typescript_definition_id: symbol.kind === "symbol" ? symbol.id : null,
     },
   };
 }
@@ -647,29 +651,44 @@ export function collectTanStackRouterSemanticDelta(
     );
   };
 
-  const { definitionNamed, containingDefinitions } = definitionLookup(input.definitions.definitions, input.sourceFiles);
+  const { definitionNamed, classNamed, containingDefinitions } = definitionLookup(input.definitions.definitions, input.sourceFiles);
   const definitionNodeOf = (definition: TypeScriptRawDefinition | null | undefined): GraphNode | null => (
     definition ? input.definitionNode(definition.key) : null
   );
-  const importedDefinition = ({ targets: [target] }: ImportSite): GraphNode | null => (
-    target?.kind === "definition" ? input.definitionNode(target.key) : null
+  const declarationOf = declarationFinder(input.sourceFiles, input.moduleFile);
+  const declaredDefinition = (declared: FileName | null): GraphNode | null => (
+    declared && definitionNodeOf(definitionNamed(declared.relativePath, declared.name) ?? classNamed(declared.relativePath, declared.name))
   );
+  const checkedDefinition = ({ status, targets: [target] }: ImportSite): GraphNode | null => (
+    status === "resolved" && target?.kind === "definition" ? input.definitionNode(target.key) : null
+  );
+  const isDeclarationFile = ({ properties }: GraphNode): boolean => /\.d\.[cm]?ts$/u.test(String(properties.source_path));
+  /** The definition of an imported name. The TypeChecker does not know the JavaScript beside a declaration file, nor all files that Vite finds. */
+  const importedDefinition = (used: FileName, site: ImportSite): GraphNode | null => {
+    const checked = checkedDefinition(site);
+    return checked && !isDeclarationFile(checked) ? checked : declaredDefinition(declarationOf(used)) ?? checked;
+  };
   /** The definition that a top-level or an imported name stands for, if there is exactly one. */
   const namedDefinition = (relativePath: string, identifier: Identifier): GraphNode | null => {
-    const name = identifier.text;
-    if (isLocalName(identifier, name)) return null;
-    const site = importSites.get(fileNameKey({ relativePath, name }));
-    if (!site) return definitionNodeOf(definitionNamed(relativePath, name));
-    return site.status === "resolved" ? importedDefinition(site) : null;
+    const used = { relativePath, name: identifier.text };
+    if (isLocalName(identifier, used.name)) return null;
+    const site = importSites.get(fileNameKey(used));
+    return site ? importedDefinition(used, site) : declaredDefinition(used);
   };
   /** The definition of a function that is stated in place. Of `wrap(run)` only the definition around it is known. */
   const statedDefinition = (relativePath: string, node: Node): GraphNode | null => {
     const definition = isFunctionNode(node) ? containingDefinitions(relativePath, node)[0] : undefined;
     return definition?.endOffset === node.getEnd() ? definitionNodeOf(definition) : null;
   };
-  const functionDefinition = (relativePath: string, value: Node): GraphNode | null => (
+  /** The function or the class that a value names, or the function that it states. */
+  const valueDefinition = (relativePath: string, value: Node): GraphNode | null => (
     isIdentifier(value) ? namedDefinition(relativePath, value) : statedDefinition(relativePath, value)
   );
+
+  const functionDefinition = (relativePath: string, value: Node): GraphNode | null => {
+    const definition = valueDefinition(relativePath, value);
+    return definition?.kind === "symbol" ? definition : null;
+  };
 
   const declarationKey = (relativePath: string, name: string): string => `${relativePath}\0${name}`;
   const declarations = new Map<string, RouteDeclaration>();
@@ -1037,7 +1056,7 @@ export function collectTanStackRouterSemanticDelta(
     if (!component) return null;
     componentCache.set(cacheKey, component);
     const added = addNode(component);
-    emitFrameworkCodeLinks(codeLinks, added, symbol);
+    emitFrameworkCodeLinks(codeLinks, added, symbol.kind === "symbol" ? symbol : null);
     return added;
   };
   const isLazyRouteComponent = (relativePath: string, value: Node): boolean => (
@@ -1106,7 +1125,7 @@ export function collectTanStackRouterSemanticDelta(
     const { relativePath } = declaration;
     const componentKind = declaration.kind === "lazy-file" ? "tanstack-lazy-route-component" : "tanstack-route-component";
     const componentFor = (named: Node): GraphNode | string => {
-      const symbol = functionDefinition(relativePath, named);
+      const symbol = valueDefinition(relativePath, named);
       // Only the unit of a file can say where its components are declared.
       if (symbol && !input.sourceFiles.has(String(symbol.properties.source_path))) return "tanstack_route_component_in_another_unit";
       return (symbol && componentOf(symbol, componentKind)) ?? "tanstack_route_component_definition_unresolved";
@@ -1356,7 +1375,7 @@ export function collectTanStackRouterSemanticDelta(
   const navigationsIn = navigationReader({
     sourceFiles: input.sourceFiles,
     routerImports,
-    declarationOf: declarationFinder(input.sourceFiles, input.moduleFile),
+    declarationOf,
     isRoute: (name) => declarations.has(fileNameKey(name)),
   });
   for (const relativePath of input.sourceFiles.keys()) {
