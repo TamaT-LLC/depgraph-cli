@@ -337,7 +337,7 @@ function fileRouteDeclaration(entry: RouteEntry, declarations: readonly RouteDec
 
 /** The virtual route trees in a config of any bundler. The same property in another source sets up nothing. */
 function virtualRouteConfigs(relativePath: string, sourceFile: SourceFile): ObjectLiteralExpression[] {
-  if (!/\.config\.[^./]+$/u.test(relativePath)) return [];
+  if (!/\.config\.[^/]+$/u.test(relativePath)) return [];
   const configs: ObjectLiteralExpression[] = [];
   visit(sourceFile, (node) => {
     if (!isPropertyAssignment(node) || propertyName(node.name) !== "virtualRouteConfig") return;

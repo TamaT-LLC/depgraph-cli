@@ -640,10 +640,12 @@ test("a virtual route tree outside a config adds no route to a package with file
   assert.deepEqual(detectedRoutes(await scanWhole(root), ["tanstack-router"], "with the tree"), expected);
 
   // The router has plugins for other bundlers too.
-  const configured = await project(context, { ...files, "rsbuild.config.ts": `export default ${tree};` });
-  assert.deepEqual(detectedRoutes(await scanWhole(configured), ["tanstack-router"], "rsbuild"), [
-    ...expected, "tanstack-router tanstack-virtual-root-route /", "tanstack-router tanstack-virtual-route /ghost",
-  ].sort());
+  for (const config of ["rsbuild.config.ts", "vite.config.prod.ts"]) {
+    const configured = await project(context, { ...files, [config]: `export default ${tree};` });
+    assert.deepEqual(detectedRoutes(await scanWhole(configured), ["tanstack-router"], config), [
+      ...expected, "tanstack-router tanstack-virtual-root-route /", "tanstack-router tanstack-virtual-route /ghost",
+    ].sort());
+  }
 });
 
 test("virtual routes of a config are detected in the unit that emits the config", async (context) => {
