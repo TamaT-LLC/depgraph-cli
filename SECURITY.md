@@ -4,15 +4,11 @@
 
 | Version | Security fixes |
 | --- | --- |
-| `v0.6.4` | Supported; current published stable baseline |
-| `v0.6.3` | Unsupported after the verified `v0.6.4` publication |
-| `v0.6.2` | Unsupported after the verified `v0.6.3` publication |
-| `v0.6.1` | Unsupported after the verified `v0.6.2` publication |
-| `v0.5.4` | Unsupported after the verified `v0.6.0` publication |
-| `v0.5.3` | Unsupported after the verified `v0.5.4` publication |
-| `v0.5.2` | Unsupported |
-| `v0.5.1` | Unsupported |
-| `v0.5.0` | Unsupported |
+| `v0.8.0` | Supported; current published stable baseline |
+| `v0.7.8` | Unsupported after the verified `v0.8.0` publication |
+| `v0.7.0`–`v0.7.7` | Unsupported |
+| `v0.6.0`–`v0.6.4` | Unsupported |
+| `v0.5.0`–`v0.5.4` | Unsupported |
 | `main` and release candidates | Evaluation only; fixes land on `main` first |
 | v0.4 candidates and older versions | Unsupported |
 
@@ -21,9 +17,9 @@ supported. The release and maintenance policy is documented in
 [GOVERNANCE.md](GOVERNANCE.md). Unsupported versions may still receive a
 public advisory, but are not promised a patch.
 
-`v0.6.4` retains the v0.6.0 Store schema `19` and code-health contract/API.
-Security fixes target the current v0.6 stable line. A Store migrated to schema 19 must not be
-opened by the `v0.5.4` binary.
+`v0.8.0` uses Store schema `20` (retained from `v0.7.7` and `v0.7.8`) and retains the code-health contract/API.
+Security fixes target the current v0.8 stable line. A Store migrated to schema `20` must not be
+opened by `v0.5.4` or `v0.6.x`–`v0.7.6` binaries.
 
 ## Report a vulnerability privately
 
