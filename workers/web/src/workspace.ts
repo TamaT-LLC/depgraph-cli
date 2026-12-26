@@ -400,6 +400,29 @@ function lockedPackage(alias: string, version: string): { name: string; version:
   return { name, version: own };
 }
 
+/** npm's name for the package in `jsr:@scope/name@range`, or for the alias in `jsr:range`. */
+function jsrPackages(alias: string, specifier: string): string[] {
+  const [jsr, name = alias] = specifier.match(/^jsr:(@[^@]+)?/u) ?? [];
+  return jsr === undefined ? [] : [name.replace(/^@([^/]+)\//u, "@jsr/$1__")];
+}
+
+/** Whether the whole text is a semver range. The names `7zip-bin` and `2.js` and the file `1.0.0-ms.tgz` are not. */
+function isVersionRange(text: string): boolean {
+  return !/\.(?:tgz|tar|tar\.gz)$/u.test(text)
+    && /^(?:[\s~^<>=|-]|v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:[-+][\w.+-]+)?)?)?(?=[\s|]|$))*$/u.test(text);
+}
+
+/**
+ * The packages that a specifier can ask for. A range asks for the alias itself.
+ * pnpm 11 reads `npm:2` as such a range too, but pnpm 10 as a package named `2`.
+ * Empty when only the lockfile knows the name, as for `catalog:`, a dist-tag, or a URL.
+ */
+function specifiedPackages(alias: string, specifier: string): string[] {
+  const target = specifier.replace(/^npm:/u, "");
+  const named = target === specifier ? jsrPackages(alias, specifier) : [target.replace(/(?<=.)@.*$/u, "")];
+  return isVersionRange(target) ? [alias, ...named] : named;
+}
+
 /** The range in `npm:name@range`, `npm:range`, or either with `jsr:`. */
 function rangeOfSpecifier(specifier: string): string {
   return specifier.replace(/^(?:npm|jsr):(?:@?[^@]+@)?/u, "");
@@ -417,16 +440,23 @@ function contradictsRange(version: string, range: string): boolean {
   return semverSatisfies(version, expandPartialBounds(expandPartialCaretsAndTildes(range))) === false;
 }
 
-/** The instances that the entry's version means, unless the version contradicts its specifier. */
+/** Whether an importer's specifier asks for another package than `name`, or for another version. */
+function contradictsSpecifier(alias: string, specifier: string, name: string, version: string): boolean {
+  const names = specifiedPackages(alias, specifier);
+  return (names.length > 0 && !names.includes(name)) || contradictsRange(version, rangeOfSpecifier(specifier));
+}
+
+/** The instances that the entry's version means, unless its name or version contradicts the specifier. */
 function importedInstances(
   lockInstances: WorkspaceScope["lockInstances"],
   alias: string,
   imported: PnpmImporterResolution,
 ): LockInstance[] {
   const { name, version } = lockedPackage(alias, imported.version);
-  const range = rangeOfSpecifier(imported.specifier);
   const instances = (lockInstances.get(name) ?? [])
-    .filter((instance) => instance.locator === `pnpm:${name}@${version}` && !contradictsRange(instance.version, range));
+    .filter((instance) => (
+      instance.locator === `pnpm:${name}@${version}` && !contradictsSpecifier(alias, imported.specifier, name, instance.version)
+    ));
   return name === alias ? instances : instances.map((instance) => ({ ...instance, name }));
 }
 

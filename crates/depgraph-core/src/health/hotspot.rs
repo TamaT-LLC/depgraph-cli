@@ -1573,9 +1573,20 @@ mod tests {
         snapshot(nodes, edges)
     }
 
+    /// The expected digests were taken with analyzer 1.0.4. A version bump
+    /// alone must not look like a changed ranking.
     fn issue_562_findings_digest(findings: &[HealthFinding]) -> String {
         use sha2::{Digest as _, Sha256};
-        let canonical = serde_json::to_string(findings).expect("findings serialize");
+        let mut findings = findings.to_vec();
+        for finding in &mut findings {
+            assert_eq!(
+                finding.fingerprint,
+                crate::health::finding_fingerprint(finding)
+            );
+            finding.analyzer_version = "1.0.4".to_owned();
+            finding.fingerprint = crate::health::finding_fingerprint(finding);
+        }
+        let canonical = serde_json::to_string(&findings).expect("findings serialize");
         hex::encode(Sha256::digest(canonical.as_bytes()))
     }
 
