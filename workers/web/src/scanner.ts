@@ -8,6 +8,7 @@ import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
+  packageNameOf,
   scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
@@ -54,10 +55,12 @@ import type {
   TypeScriptDependencyValidationSource,
   TypeScriptRawCallSource,
   TypeScriptRawDependencyDelta,
+  TypeScriptRawCallSite,
   TypeScriptRawDependencySite,
   TypeScriptRawDependencyTarget,
 } from "./typescript-dependencies";
 import {
+  canonicalExternalLocator,
   TYPESCRIPT_CLOSED_LOCAL_CALL_FLOW_ALGORITHM,
   TYPESCRIPT_CLOSED_LOCAL_FRESH_INSTANCE_FLOW_ALGORITHM,
   validateTypeScriptRawDependencyDelta,
@@ -86,6 +89,7 @@ import {
   type ScanModel,
 } from "./types";
 import {
+  canNamePackage,
   discoverWorkspace,
   owningPackage,
   onlyConfiguresDirectory,
@@ -1471,6 +1475,44 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
+/** Whether the target is one that the compiler proved, such as a method of the standard library. */
+function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
+  return target.kind === "external" && canonicalExternalLocator(target.locator);
+}
+
+/** Whether the call has an external target only because of an import whose specifier can name no package. */
+function isCallToImpossiblePackage({ status, moduleSpecifier, targets }: TypeScriptRawCallSite): boolean {
+  if (status !== "external" || targets.some(isProvenExternal)) return false;
+  return moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
+}
+
+/** When no import of such a specifier is resolved, a call through its binding leads to no package either. */
+function withoutCallsToImpossiblePackages(
+  calls: readonly TypeScriptRawCallSite[],
+  sites: readonly TypeScriptRawDependencySite[],
+): TypeScriptRawCallSite[] {
+  const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
+  const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
+  // Only the modules that no import resolves, with the reason of the first one.
+  const unresolved = new Map([...imports]
+    .filter(([, ofModule]) => ofModule.every(({ status }) => status === "unresolved"))
+    .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
+  return calls.map((call) => {
+    const reason = isCallToImpossiblePackage(call) ? unresolved.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
+    if (reason === undefined) return call;
+    return {
+      ...call,
+      dispatch: "dynamic",
+      status: "unresolved",
+      precision: "heuristic",
+      reason,
+      targets: [{ kind: "unknown" }],
+      targetConditions: [call.condition],
+      evidence: { ...call.evidence, targetBasis: "unresolved" },
+    };
+  });
+}
+
 async function refineTypeScriptDependencyDelta(
   delta: TypeScriptRawDependencyDelta,
   definitions: TypeScriptRawDefinitionDelta,
@@ -1747,7 +1789,7 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined };
+  const result = { ...delta, sites: refined, calls: withoutCallsToImpossiblePackages(delta.calls, refined) };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,
