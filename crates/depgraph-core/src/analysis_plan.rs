@@ -2686,7 +2686,9 @@ fn add_static_source_imports(
         }
         let (imports, references_only) = match adapter {
             AnalysisAdapter::Go => (extract_go_imports(root, path)?, Vec::new()),
-            AnalysisAdapter::Web => extract_web_imports(root, path)?,
+            AnalysisAdapter::Web => {
+                extract_web_imports(root, path, web_inputs.tries_other_paths(path))?
+            }
             AnalysisAdapter::Rust => Default::default(),
         };
         if imports.is_empty() && references_only.is_empty() {
@@ -2703,6 +2705,11 @@ fn add_static_source_imports(
         };
         let path_options = if adapter == AnalysisAdapter::Web {
             web_inputs.path_options(path)
+        } else {
+            Vec::new()
+        };
+        let root_dirs = if adapter == AnalysisAdapter::Web {
+            web_inputs.root_dirs(path)
         } else {
             Vec::new()
         };
@@ -2760,8 +2767,13 @@ fn add_static_source_imports(
                     web_resolution::resolve_alias(&path_options, &specifier, files, units, named)
                 })
                 .flatten();
-            let (target, resolution) = if let Some(alias) = alias {
-                alias
+            let in_root_dirs = (adapter == AnalysisAdapter::Web && specifier.starts_with('.'))
+                .then(|| {
+                    web_resolution::resolve_in_root_dirs(&root_dirs, path, &specifier, files, units)
+                })
+                .flatten();
+            let (target, resolution) = if let Some(found) = alias.or(in_root_dirs) {
+                found
             } else if let Some(owner) = (adapter == AnalysisAdapter::Web)
                 .then(|| project_root_import_owner(path, &specifier, files, units))
                 .flatten()
@@ -3081,7 +3093,12 @@ fn module_files(root: &Path, source_path: &str, named: &str) -> Vec<String> {
 }
 
 /// The specifiers of the imports, and those that a source names without loading them.
-fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<String>)> {
+/// `tries_other_paths` says that a relative path can lead to a file it does not spell.
+fn extract_web_imports(
+    root: &Path,
+    path: &str,
+    tries_other_paths: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
     // Plain Markdown is still an owned source, but fenced documentation is
     // not an executable JavaScript module. MDX keeps its real ESM imports.
     if path.ends_with(".md") {
@@ -3115,13 +3132,16 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
         let is_directory =
             metadata_beside(root, path, without_query).is_some_and(|metadata| !metadata.is_file());
         // A `#` or `?` can also belong to the name.
-        [module.as_str(), without_query]
+        let files = [module.as_str(), without_query]
             .into_iter()
             .map(|named| module_files(root, path, named))
             .find(|files| !files.is_empty())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Without a file here, the worker looks where the options of a config lead.
+        let is_open = is_directory || (tries_other_paths && files.is_empty());
+        files
             .into_iter()
-            .chain(is_directory.then(|| module.clone()))
+            .chain(is_open.then(|| module.clone()))
             .collect()
     });
     let files = urls.iter().flat_map(|url| module_files(root, path, url));

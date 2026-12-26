@@ -84,6 +84,14 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `baseUrl` は TypeScript 7 で廃止されたので、これまでどおり適用しません。適用しなかったことを、設定ファイルごとに info の診断 `web.static_config_runtime_ignored` で知らせます。`paths` を設定ファイルからの相対で書くと、import がファイルにつながります。
 - 未解決が増えるので、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。
 
+## tsconfig の `rootDirs` と `moduleSuffixes` で import の行き先を探す
+
+- `rootDirs` のディレクトリを 1 つに重ねて、相対 import の行き先を探します（#742）。`src/views/view.ts` の `./template` は、`generated/views/template.ts` にもつながります。書いたとおりの場所にファイルがあれば、そちらを使います。
+- `moduleSuffixes` の接尾辞を付けたファイルも探します。相対 import と `paths` の両方が対象です。`./button` に `button.ios.ts` と `button.ts` があるときは、どちらが使われるかがバンドラーの設定で変わるので、両方を候補 (`candidates`) にし、理由 `tsconfig_file_lookup_not_unique` を付けます。これまでは `button.ts` だけを確定した依存先にし、`button.ios.ts` を使われていないファイルとして扱っていました。1 つしかなければ、それに確定します。接尾辞がないと行き先が決まらない import から得た関数の呼び出しは、理由 `tsconfig_module_suffix_not_followed` を付けて未解決にします。
+- `moduleSuffixes` に空文字がなくても、接尾辞のないファイルを探します。TypeScript は探しませんが、バンドラーは読むためです。
+- パッケージの `exports` や `main` が指すファイルには、`moduleSuffixes` を使いません。
+- ほかのファイルを経由して再エクスポートした関数の呼び出しと、`new Button().press()` のようなメソッドの呼び出しは、これまでどおり接尾辞のないファイルの側につながります。
+
 ## `new URL(…, import.meta.url)`、`import.meta.resolve`、`require.resolve` の参照先を使用中と数える
 
 - `new Worker(new URL("./worker.ts", import.meta.url))` のように、読み込まずにファイルを指す式から、参照先のファイルやパッケージへ `lazy_imports` の辺を出します（#748）。これまでは辺がなく、Worker のファイルなどを `unused-file` と報告していました。影響分析でも、参照先の変更が参照元に届くようになります。

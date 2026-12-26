@@ -19,6 +19,9 @@ pub(super) struct PathOptions {
     origin: String,
     /// The directory of the config that the chain ends with. `load_project` sets it.
     config_directory: String,
+    /// The plan does not try the names that `moduleSuffixes` gives a file.
+    /// `load_project` sets it.
+    has_module_suffixes: bool,
     /// Shared by every config that inherits it.
     patterns: Rc<BTreeMap<String, Vec<String>>>,
     patterns_defined: bool,
@@ -35,13 +38,31 @@ struct ConfigChain {
     is_cut_short: bool,
     /// `None` when a part of the chain that can decide them could not be interpreted.
     paths: Option<PathOptions>,
+    /// The last config of the chain that sets an option decides it. A parent that
+    /// was not read may set it too, so the value is empty after one.
+    root_dirs: Option<DeclaredStrings>,
+    module_suffixes: Option<DeclaredStrings>,
     file_lists: FileLists,
     /// What the config itself references. A child does not inherit it.
     references: Vec<String>,
 }
 
+/// The strings of an option as the config in `origin` writes them.
+#[derive(Clone, Default)]
+struct DeclaredStrings {
+    origin: String,
+    values: Vec<String>,
+}
+
+/// The directories that a relative import treats as one.
+pub(super) struct RootDirs {
+    directories: Vec<String>,
+    has_module_suffixes: bool,
+}
+
 struct Project {
     chain: ConfigChain,
+    root_dirs: RootDirs,
     files: ProjectFiles,
 }
 
@@ -168,6 +189,30 @@ impl WebInputs {
             .collect()
     }
 
+    /// The `rootDirs` of each project of `source`, and nothing when none has any.
+    pub(super) fn root_dirs(&self, source: &str) -> Vec<&RootDirs> {
+        let root_dirs = self
+            .nearest(source)
+            .into_iter()
+            .flat_map(|(_, group)| group.projects_of(source))
+            .map(|project| &project.root_dirs)
+            .collect::<Vec<_>>();
+        if root_dirs.iter().all(|roots| roots.directories.is_empty()) {
+            return Vec::new();
+        }
+        root_dirs
+    }
+
+    /// Whether `rootDirs` or `moduleSuffixes` can lead a relative path of `source`
+    /// to a file that it does not spell.
+    pub(super) fn tries_other_paths(&self, source: &str) -> bool {
+        self.nearest(source)
+            .into_iter()
+            .flat_map(|(_, group)| group.projects_of(source))
+            .map(|project| &project.root_dirs)
+            .any(|roots| roots.has_module_suffixes || !roots.directories.is_empty())
+    }
+
     pub(super) fn source_config(&self, source: &str) -> Option<&str> {
         self.nearest(source).map(|(path, _)| path)
     }
@@ -223,10 +268,15 @@ pub(super) fn resolve_alias(
         .into_iter()
         .map(|target| target?.map_or_else(&named, |(owner, _)| owner))
         .collect::<BTreeSet<_>>();
+    Some(shared_owner(owners))
+}
+
+/// The owner that every project names.
+fn shared_owner(owners: BTreeSet<Option<String>>) -> AliasTarget {
     let mut owners = owners.into_iter();
     match (owners.next(), owners.next()) {
-        (Some(Some(owner)), None) => Some((Some(owner), AnalysisDependencyResolution::Resolved)),
-        _ => Some((None, AnalysisDependencyResolution::Unknown)),
+        (Some(Some(owner)), None) => (Some(owner), AnalysisDependencyResolution::Resolved),
+        _ => (None, AnalysisDependencyResolution::Unknown),
     }
 }
 
@@ -264,8 +314,16 @@ impl PathOptions {
                 let target = target.replace('*', wildcard);
                 declared_path(&self.config_directory, &self.origin, &target)
             });
-            for path in paths.clone() {
+            for (index, path) in paths.clone().enumerate() {
                 if let Some(owner) = source_owner(&path, files, units) {
+                    // An earlier target may have the file under a suffixed name.
+                    let is_elsewhere = |earlier: String| {
+                        most_specific_executable(&earlier, AnalysisAdapter::Web, units)
+                            .is_none_or(|unit| unit.id != owner)
+                    };
+                    if self.has_module_suffixes && paths.clone().take(index).any(is_elsewhere) {
+                        return Some((None, AnalysisDependencyResolution::Unknown));
+                    }
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
                 }
             }
@@ -282,6 +340,88 @@ impl PathOptions {
         }
         None
     }
+}
+
+/// The unit that a relative import reaches only through `rootDirs`. `None` when
+/// they do not matter, so that the path itself decides. As for an alias, no
+/// single unit is the target when the projects do not all name one.
+pub(super) fn resolve_in_root_dirs(
+    root_dirs: &[&RootDirs],
+    source: &str,
+    specifier: &str,
+    files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
+) -> Option<AliasTarget> {
+    if root_dirs.is_empty() {
+        return None;
+    }
+    let specifier = specifier.split(['?', '#']).next()?;
+    let path = join_relative(parent_directory(source), specifier)?;
+    if source_owner(&path, files, units).is_some() {
+        return None;
+    }
+    let paths = root_dirs
+        .iter()
+        .map(|roots| paths_in_other_root_dirs(&path, &roots.directories))
+        .collect::<Vec<_>>();
+    let unit_of = |path: &str| {
+        most_specific_executable(path, AnalysisAdapter::Web, units).map(|unit| unit.id.as_str())
+    };
+    let own = unit_of(&path);
+    if paths.iter().flatten().all(|other| unit_of(other) == own) {
+        return None;
+    }
+    // `files` leaves out an image, so its path decides.
+    let is_asset = path
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| ASSET_EXTENSIONS.contains(&extension));
+    // The plan reads neither a suffixed name nor the entry in the manifest of a directory.
+    let has_unread_name = root_dirs.iter().any(|roots| roots.has_module_suffixes)
+        || std::iter::once(&path)
+            .chain(paths.iter().flatten())
+            .any(|directory| files.contains_key(&format!("{directory}/package.json")));
+    if !is_asset && has_unread_name {
+        return Some((None, AnalysisDependencyResolution::Unknown));
+    }
+    let owners = paths
+        .iter()
+        .map(|paths| {
+            paths
+                .iter()
+                .find_map(|path| source_owner(path, files, units))
+        })
+        .collect::<BTreeSet<_>>();
+    if owners.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(shared_owner(owners))
+}
+
+/// The assets that the worker takes for files without types.
+const ASSET_EXTENSIONS: [&str; 16] = [
+    "css", "scss", "sass", "less", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico",
+    "woff", "woff2", "ttf", "otf",
+];
+
+/// `path` in every directory of `root_dirs` but the one that contains it.
+fn paths_in_other_root_dirs(path: &str, root_dirs: &[String]) -> Vec<String> {
+    let Some(containing) = root_dirs
+        .iter()
+        .filter(|directory| is_within(path, directory))
+        .max_by_key(|directory| (*directory != REPOSITORY_ROOT, directory.len()))
+    else {
+        return Vec::new();
+    };
+    let relative = if containing == REPOSITORY_ROOT {
+        path
+    } else {
+        path[containing.len()..].trim_start_matches('/')
+    };
+    root_dirs
+        .iter()
+        .filter(|directory| *directory != containing)
+        .filter_map(|directory| join_relative(directory, relative))
+        .collect()
 }
 
 /// The unit of the file that an import of `path` names.
@@ -392,11 +532,30 @@ impl ProjectLoader<'_> {
             return Ok(Rc::clone(project));
         }
         let mut chain = self.load_chain(path, &mut BTreeSet::new())?;
+        let has_module_suffixes = chain
+            .module_suffixes
+            .iter()
+            .flat_map(|declared| &declared.values)
+            .any(|suffix| !suffix.is_empty());
         if let Some(paths) = &mut chain.paths {
+            paths.has_module_suffixes = has_module_suffixes;
             paths.config_directory = parent_directory(path).to_owned();
         }
         let files = chain.file_lists.project_files(parent_directory(path));
-        let project = Rc::new(Project { chain, files });
+        let root_dirs = chain.root_dirs.iter().flat_map(|declared| {
+            declared
+                .values
+                .iter()
+                .filter_map(|value| declared_path(parent_directory(path), &declared.origin, value))
+        });
+        let project = Rc::new(Project {
+            root_dirs: RootDirs {
+                directories: root_dirs.collect(),
+                has_module_suffixes,
+            },
+            chain,
+            files,
+        });
         self.projects.insert(path.to_owned(), Rc::clone(&project));
         Ok(project)
     }
@@ -524,17 +683,24 @@ impl ProjectLoader<'_> {
         let mut interpreted = true;
         let mut is_cut_short = false;
         let mut inherited_lists = FileLists::default();
+        let mut root_dirs = None;
+        let mut module_suffixes = None;
         for parent in parents {
             let parent = self.parent_config(path, parent);
             sources.extend(parent.manifest);
             let Some(parent_path) = parent.path else {
                 interpreted = false;
+                root_dirs = Some(DeclaredStrings::default());
+                module_suffixes = Some(DeclaredStrings::default());
                 continue;
             };
             let parent_chain = self.load_chain(&parent_path, visiting)?;
             sources.extend(parent_chain.sources);
             is_cut_short |= parent_chain.is_cut_short;
             inherited_lists = inherited_lists.overridden_by(parent_chain.file_lists);
+            let unread = (!parent_chain.is_readable).then(DeclaredStrings::default);
+            root_dirs = parent_chain.root_dirs.or(unread.clone()).or(root_dirs);
+            module_suffixes = parent_chain.module_suffixes.or(unread).or(module_suffixes);
             let Some(parent_config) = parent_chain.paths else {
                 interpreted = false;
                 continue;
@@ -560,10 +726,27 @@ impl ProjectLoader<'_> {
             is_cut_short,
             // TypeScript rejects a config that extends itself, so its options stay unknown.
             paths: (interpreted && !is_cut_short).then_some(config),
+            root_dirs: declared_strings(directory, &value, "rootDirs").or(root_dirs),
+            module_suffixes: declared_strings(directory, &value, "moduleSuffixes")
+                .or(module_suffixes),
             file_lists: inherited_lists.overridden_by(FileLists::read(directory, &value)),
             references: referenced_configs(directory, &value),
         })
     }
+}
+
+/// The strings of a compiler option that the config itself sets. Any other value
+/// than an array, such as `null`, takes the inherited ones away.
+fn declared_strings(directory: &str, config: &Value, option: &str) -> Option<DeclaredStrings> {
+    let value = config["compilerOptions"].get(option)?;
+    let strings = value.as_array().into_iter().flatten();
+    Some(DeclaredStrings {
+        origin: directory.to_owned(),
+        values: strings
+            .filter_map(Value::as_str)
+            .map(|value| value.replace('\\', "/"))
+            .collect(),
+    })
 }
 
 /// The `paths` that the config itself sets.
