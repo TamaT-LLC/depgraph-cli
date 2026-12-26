@@ -55,7 +55,8 @@ pub use health_range::{
     HealthInputSelector, HealthLayer, HealthLedgerUnit, HealthRange, HealthRangeInput,
     HealthRangeLimits, HealthRangePlan, HealthTargetStats, HealthTargetlessSiteFlags,
     HealthWorkBudget, HealthWorkError, RUST_MACRO_SITE_KINDS, RangeSplitReason,
-    health_range_plan_digest, health_range_subject_ids, health_work_error, resplit_health_range,
+    WEB_IMPORT_SITE_KINDS, health_range_plan_digest, health_range_subject_ids, health_work_error,
+    resplit_health_range,
 };
 pub use impact_cache::{
     IMPACT_QUERY_CACHE_CONTRACT_VERSION, IMPACT_QUERY_CACHE_MAX_ENTRIES,

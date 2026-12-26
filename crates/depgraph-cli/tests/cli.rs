@@ -11149,3 +11149,55 @@ fn web_dev_dependencies_are_not_dependency_findings() {
         .collect()
     );
 }
+
+/// The import of a workspace dependency resolves to a file of the package, or to
+/// nothing before the package is built. A computed import names no package.
+#[test]
+fn web_workspace_dependencies_are_used_by_the_imports_that_name_them() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    for (path, content) in [
+        ("package.json", r#"{"name":"root","private":true}"#),
+        ("pnpm-workspace.yaml", "packages:\n  - '*'\n"),
+        (
+            "app/package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"@demo/shared":"workspace:*","unbuilt":"workspace:*","idle":"workspace:*"}}"#,
+        ),
+        (
+            "app/index.ts",
+            "import { value } from \"@demo/shared\";\nimport \"unbuilt\";\nexport const load = (idle: string) => [value, import(idle)];\n",
+        ),
+        (
+            "shared/package.json",
+            r#"{"name":"@demo/shared","version":"1.0.0","main":"index.ts"}"#,
+        ),
+        ("shared/index.ts", "export const value = 1;\n"),
+        (
+            "unbuilt/package.json",
+            r#"{"name":"unbuilt","version":"1.0.0","main":"dist/index.js"}"#,
+        ),
+        (
+            "idle/package.json",
+            r#"{"name":"idle","version":"1.0.0","main":"index.ts"}"#,
+        ),
+        ("idle/index.ts", "export const idle = 1;\n"),
+    ] {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    workers_scan(&worker, root.path(), &store, &[], 0);
+    assert_eq!(
+        dependency_findings(&store),
+        [(
+            "unused-dependency".to_owned(),
+            "declared dependency has no graph usage edges: idle".to_owned(),
+        )]
+        .into_iter()
+        .collect()
+    );
+}

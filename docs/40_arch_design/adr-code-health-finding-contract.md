@@ -300,6 +300,16 @@ that a project uses is not reported for another that declares it. An entry of
 `requirements*.txt` is never reported as `test-only-dependency`, because the file does
 not say what is only for development.
 
+A Web import of a workspace package ends at a file of the package, or at an unknown
+target before the package is built, and not at the package. It is a usage of the
+declared package that its specifier names, such as `@scope/name` in
+`@scope/name/button`, when its target is unknown or below the directory of that
+package. A computed specifier and a path alias or a `#` subpath that does not name the
+package are not usages, and neither is a relative path into the package, because it
+does not need the declaration. An import from inside that directory is one only when
+the importing package declares the dependency; otherwise the package imports itself.
+Usage is matched across the whole graph here too.
+
 An iterative traversal retains every structural ancestor needed to determine
 the usage owner's manifest scope, including ambiguous parents and cycles.
 Distinct manifest paths and content hashes remain available for discovery and
