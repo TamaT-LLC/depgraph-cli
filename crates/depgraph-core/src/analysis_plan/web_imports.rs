@@ -216,12 +216,13 @@ fn opening_tag<'a>(
         match text.as_bytes().get(*at) {
             None => return Ok(tag),
             Some(b'>') => {
+                // Also after `src=./a/`, whose value takes the slash.
+                tag.is_self_closing = text[..*at].ends_with('/');
                 *at += 1;
                 return Ok(tag);
             }
             Some(b'/') => {
                 *at += 1;
-                tag.is_self_closing = text[*at..].starts_with('>');
             }
             Some(b'{') => {
                 let value = attribute_value(text, at, depth, imports)?;
@@ -485,6 +486,7 @@ fn code_tokens<'a>(
         bail!("template nesting exceeds the analysis planning limit");
     }
     let bytes = text.as_bytes();
+    let first = tokens.len();
     let mut braces = 0_usize;
     while *at < bytes.len() {
         let start = *at;
@@ -518,7 +520,8 @@ fn code_tokens<'a>(
                 *at = (end + 2).min(bytes.len());
             }
             b'\'' | b'"' => {
-                if let Some(value) = literal(text, at, byte) {
+                let is_jsx_value = matches!(tokens.last(), Some(Token::Punct(b'=')));
+                if let Some(value) = literal(text, at, byte, is_jsx_value) {
                     tokens.push(Token::Literal(value));
                 }
             }
@@ -537,7 +540,7 @@ fn code_tokens<'a>(
                 *at = start + 3;
                 return Ok(());
             }
-            b'/' if regex_can_start(tokens.last()) || follows_arrow(tokens) => {
+            b'/' if regex_can_start(tokens[first..].last()) => {
                 let mut class = false;
                 while *at < bytes.len() {
                     let ch = bytes[*at];
@@ -639,10 +642,6 @@ fn template_literal<'a>(
     Ok(())
 }
 
-fn follows_arrow(tokens: &[Token<'_>]) -> bool {
-    matches!(tokens, [.., Token::Punct(b'='), Token::Punct(b'>')])
-}
-
 fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
     match previous {
         None => true,
@@ -661,22 +660,42 @@ fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
                 | b'+'
                 | b'-'
                 | b'*'
+                | b'%'
+                | b'>'
         ),
         Some(Token::Word(word)) => matches!(
             *word,
-            "return" | "throw" | "case" | "yield" | "void" | "typeof" | "delete"
+            "await"
+                | "case"
+                | "delete"
+                | "do"
+                | "else"
+                | "in"
+                | "instanceof"
+                | "of"
+                | "return"
+                | "throw"
+                | "typeof"
+                | "void"
+                | "yield"
         ),
         _ => false,
     }
 }
 
-fn literal(text: &str, at: &mut usize, quote: u8) -> Option<String> {
+/// The value of a string whose opening quote is before `at`. A line break ends a
+/// string without a closing quote, such as an apostrophe in a pattern or in JSX
+/// text, unless the string is the value of a JSX attribute.
+fn literal(text: &str, at: &mut usize, quote: u8, is_jsx_value: bool) -> Option<String> {
     let mut value = String::new();
     while *at < text.len() {
         let ch = text[*at..].chars().next()?;
         *at += ch.len_utf8();
         if ch as u32 == quote as u32 {
             return Some(value);
+        }
+        if ch == '\n' && !is_jsx_value {
+            return None;
         }
         if ch == '\\' {
             if let Some(ch) = escaped(text, at) {
@@ -860,6 +879,13 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_without_an_end_hides_one_line() -> Result<()> {
+        let text = "<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
+        assert_eq!(extract(text)?, ["./after-text", "./after-value"]);
+        Ok(())
+    }
+
+    #[test]
     fn finds_what_an_astro_template_loads_after_an_apostrophe() -> Result<()> {
         let text = r#"<p>Don't panic</p>
 <script src="./double.ts"></script>
@@ -868,6 +894,11 @@ mod tests {
 <script src=`./template.ts`></script>
 <script src=./unquoted.ts></script>
 <script src="./self-closing.ts" />
+<script src=./unquoted-directory/>
+<script src="./after-directory.ts"></script>
+{`${/'/.test(a)}`}{a > /'/.exec(b)}{a % /'/.exec(b)}{import("./after-pattern")}
+{(() => { if (a) /'/.test(b); })()}
+{import("./after-condition")}
 {names.map((name) => /'s$/.test(name) ? name : import("./after-regex"))}
 <script hoist src="./hoisted.ts"></script>
 <script hoist="" src="./hoisted-empty.ts"></script>
@@ -911,8 +942,11 @@ mod tests {
                 "./after-await",
                 "./after-brace",
                 "./after-comment",
+                "./after-condition",
+                "./after-directory.ts",
                 "./after-less",
                 "./after-parameter",
+                "./after-pattern",
                 "./after-regex",
                 "./after-space",
                 "./after-tag",
@@ -937,6 +971,7 @@ mod tests {
                 "./spread",
                 "./template.ts",
                 "./track",
+                "./unquoted-directory/",
                 "./unquoted.ts",
                 "/src/root.ts"
             ]

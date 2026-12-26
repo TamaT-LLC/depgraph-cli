@@ -2965,9 +2965,10 @@ fn quoted_value(value: &str) -> Option<String> {
 }
 
 /// The unit of the file that a path from the project root, such as `/src/a.ts`,
-/// names. The worker looks in the package of the source, then in the repository
-/// root. The plan does not know which manifest above the source is that package,
-/// so the unit is unknown when they lead to different ones.
+/// names. The worker looks in the directory of the Astro config, in the package
+/// of the source, then in the repository root. The plan does not know which
+/// directory above the source the worker takes, so the unit is unknown when they
+/// lead to different ones.
 fn project_root_import_owner(
     source_path: &str,
     specifier: &str,
@@ -2978,7 +2979,10 @@ fn project_root_import_owner(
     let mut owners = source_path
         .rmatch_indices('/')
         .map(|(slash, _)| &source_path[..slash])
-        .filter(|directory| files.contains_key(&format!("{directory}/package.json")))
+        .filter(|directory| {
+            files.contains_key(&format!("{directory}/package.json"))
+                || has_astro_config(directory, files)
+        })
         .chain([REPOSITORY_ROOT])
         .filter_map(|directory| join_relative(directory, relative))
         .filter_map(|candidate| web_resolution::source_owner(&candidate, files, units));
@@ -2988,6 +2992,14 @@ fn project_root_import_owner(
     } else {
         (None, AnalysisDependencyResolution::Unknown)
     })
+}
+
+fn has_astro_config(directory: &str, files: &BTreeMap<String, FileKind>) -> bool {
+    let prefix = format!("{directory}/astro.config.");
+    files
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(path, _)| path.starts_with(&prefix))
 }
 
 fn resolve_source_import(

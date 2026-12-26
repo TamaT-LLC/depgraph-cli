@@ -275,7 +275,37 @@ fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() ->
             r#"{"name":"@site/duplicate"}"#,
         )?;
     }
+    write(
+        temp.path(),
+        "examples/basic/astro.config.mjs",
+        "export default {};\n",
+    )?;
+    write(
+        temp.path(),
+        "examples/basic/src/entry/package.json",
+        r#"{"name":"@site/entry"}"#,
+    )?;
+    write(
+        temp.path(),
+        "examples/basic/src/entry/index.ts",
+        "export {};\n",
+    )?;
+    write(
+        temp.path(),
+        "examples/basic/src/pages/index.astro",
+        "<script src=\"/src/entry/index.ts\"></script>\n",
+    )?;
     let plan = plan(temp.path())?;
+    let example = plan
+        .units
+        .iter()
+        .flat_map(|unit| references(unit, "/src/entry/index.ts"))
+        .collect::<Vec<_>>();
+    assert_eq!(example.len(), 1);
+    assert_eq!(
+        example[0].target_unit_id.as_ref(),
+        Some(&executable(&plan, "examples/basic/src/entry").id)
+    );
     let docs = executable(&plan, "packages/docs").id.clone();
     let pages = executable(&plan, "packages/docs/src/pages");
     let entry = references(pages, "/src/scripts/entry.js?v=1");

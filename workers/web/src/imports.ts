@@ -2189,6 +2189,7 @@ export class ModuleResolver {
   readonly #root: string;
   readonly #workspace: Workspace;
   readonly #fileSet: Set<string>;
+  readonly #astroProjectRoots: Set<string>;
   readonly #aliasRules = new Map<string, AliasRule[]>();
   readonly #staticConfigFiles = new Set<string>();
   readonly #projectPathMappings = new Map<string, string[]>();
@@ -2213,6 +2214,9 @@ export class ModuleResolver {
     this.#root = workspace.root;
     this.#workspace = workspace;
     this.#fileSet = new Set(allFiles.map((file) => path.resolve(file)));
+    this.#astroProjectRoots = new Set([...this.#fileSet]
+      .filter((file) => path.basename(file).startsWith("astro.config."))
+      .map((file) => path.dirname(file)));
     this.#sourceOwnerIds = new Set(allFiles
       .filter((file) => WEB_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase()))
       .map((file) => owningPackage(workspace, path.resolve(file)).id));
@@ -3355,11 +3359,25 @@ export class ModuleResolver {
     return dependency.environment === undefined ? resolution : limitToEnvironment(resolution, dependency.environment);
   }
 
-  /** A path from the project root starts at the package of the source, or at the repository root. */
+  /**
+   * A path from the project root starts at the directory of the Astro config, at
+   * the package of the source, or at the repository root.
+   */
   #projectRootImportBase(specifier: string, sourceFile: string): string {
-    const base = path.resolve(packageCountingFile(this.#workspace, sourceFile).absolutePath, `.${specifier}`);
-    const isFound = this.#resolveFileBase(base, new Set(), 0, true, false).length > 0;
-    return isFound ? base : path.resolve(this.#root, `.${specifier}`);
+    const roots = [
+      this.#astroProjectRoot(path.dirname(sourceFile)),
+      packageCountingFile(this.#workspace, sourceFile).absolutePath,
+    ].filter((root) => root !== null);
+    return roots
+      .map((root) => path.resolve(root, `.${specifier}`))
+      .find((base) => this.#resolveFileBase(base, new Set(), 0, true, false).length > 0)
+      ?? path.resolve(this.#root, `.${specifier}`);
+  }
+
+  #astroProjectRoot(directory: string): string | null {
+    if (this.#astroProjectRoots.has(directory)) return directory;
+    const parent = path.dirname(directory);
+    return parent === directory || directory === this.#root ? null : this.#astroProjectRoot(parent);
   }
 
   #resolveCached(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {

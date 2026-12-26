@@ -3993,6 +3993,10 @@ test("Astro processed scripts and template expressions reach the files they load
     // This manifest only configures its directory.
     "packages/docs/src/pages/package.json": JSON.stringify({ type: "module" }),
     "packages/docs/src/pages/index.astro": '<script src="/src/scripts/entry.ts"></script>\n<script src="/analytics.js"></script>\n',
+    // This project has no manifest of its own.
+    "examples/basic/astro.config.mjs": "export default {};\n",
+    "examples/basic/src/scripts/card.ts": "export {};\n",
+    "examples/basic/src/pages/index.astro": '<script src="/src/scripts/card.ts"></script>\n',
     "packages/browser-only/package.json": JSON.stringify({ name: "@site/browser-only", version: "1.0.0", exports: { ".": { browser: "./index.js" } } }),
     "packages/browser-only/index.js": "export {};\n",
     "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }),
@@ -4044,6 +4048,7 @@ test("Astro processed scripts and template expressions reach the files they load
     "imports src/pages/index.astro -> src/components/Card.astro",
     "imports src/pages/index.astro -> src/scripts/track.ts",
     "lazy_imports src/pages/index.astro -> src/scripts/lazy.ts",
+    "side_effect_imports examples/basic/src/pages/index.astro -> examples/basic/src/scripts/card.ts",
     "side_effect_imports packages/docs/src/pages/index.astro -> packages/docs/src/scripts/entry.ts",
     "side_effect_imports src/components/Card.astro -> src/scripts/alias.ts",
     "side_effect_imports src/components/Card.astro -> src/scripts/card.ts",
@@ -4060,7 +4065,7 @@ test("Astro processed scripts and template expressions reach the files they load
   // Two packages have this name, and leaving out the server files does not tell which one is meant.
   assert.deepEqual(edgesTo("packages/duplicate-a/browser.js").map((edge) => edge.resolution_status), ["candidates"]);
   const browserOnly = sourceEdges.filter(({ edge }) => /(?:track|card|alias|client|env\/browser|browser-only\/index)\.[jt]s$/u.test(paths.get(edge.target)));
-  assert.equal(browserOnly.length, 6);
+  assert.equal(browserOnly.length, 7);
   for (const { edge, label } of browserOnly) {
     assert.equal(edge.environment, "browser", label);
     assert.equal(edge.resolution_status, "resolved", label);
