@@ -1754,6 +1754,10 @@ fn file_cfg_is_uncertain(
     let Some(HirSyntaxFacts::Parsed { condition, .. }) = &source.syntax_facts else {
         return false;
     };
+    // Most files have no cfg of their own.
+    if matches!(condition, CfgPredicate::All(predicates) if predicates.is_empty()) {
+        return false;
+    }
     crates.iter().any(|krate| {
         evaluate_cfg(condition, inputs.cfg_scope(krate))
             .map_or(true, |result| !result.assumed.is_empty())
