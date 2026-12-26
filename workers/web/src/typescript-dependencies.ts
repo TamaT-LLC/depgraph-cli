@@ -4654,7 +4654,7 @@ export async function extractTypeScriptRawDependencyDelta(
             ? await isModuleLoaderCall(callExpression, checker, counter)
             : lexicalModuleLoader(callExpression.expression) !== null;
           if (context.syntacticallyValid && moduleLoader) {
-            const occurrence = moduleCallValidationOccurrence(callExpression, sourceFile);
+            const occurrence = moduleCallValidationOccurrence(callExpression, sourceFile, !isImportCallee(callExpression.expression));
             validation.moduleCalls.set(JSON.stringify(occurrence), occurrence);
           }
         }

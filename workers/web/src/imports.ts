@@ -882,12 +882,6 @@ export function extractDependencies(
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
     const importOpenIndex = importCallOpenIndex(tokens, index);
-    if (token.kind === SyntaxKind.ImportKeyword && importOpenIndex === null && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
-      // `import.meta` is a meta-property, not a declaration or dynamic import.
-      // Do not let a later `from`-shaped token in the same statement turn it
-      // into a synthetic dependency site.
-      continue;
-    }
     if (importOpenIndex !== null && !isMemberName(tokens, index)) {
       const close = matchingParen(tokens, importOpenIndex);
       if (isMethodDeclaration(tokens, close)) {
@@ -920,6 +914,12 @@ export function extractDependencies(
         typeOnly,
       );
       if (close !== null) index = close;
+      continue;
+    }
+    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
+      // `import.meta` is a meta-property, not a declaration or dynamic import.
+      // Do not let a later `from`-shaped token in the same statement turn it
+      // into a synthetic dependency site.
       continue;
     }
     if (token.kind === SyntaxKind.ImportKeyword) {
