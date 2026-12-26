@@ -2,9 +2,9 @@ import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
-import { collectAstroTemplateSources, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
+import { collectAstroTemplateSources, startOffsetIn, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
-import { frameworkEnvironmentCondition } from "./framework-semantic";
+import { frameworkEnvironmentCondition, type ExecutionEnvironment } from "./framework-semantic";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
@@ -224,7 +224,7 @@ function prepareSource(absoluteFile: string, source: string): PreparedSource {
     if (!frontmatter || frontmatter.type !== "frontmatter") {
       return { input: source.replace(/[^\r\n]/gu, " "), extractor: "astro-compiler-frontmatter", extractorVersion: ASTRO_COMPILER_VERSION };
     }
-    const start = source.indexOf(frontmatter.value, frontmatter.position?.start.offset ?? 0);
+    const start = source.indexOf(frontmatter.value, startOffsetIn(source, frontmatter));
     if (start < 0) throw new Error("compiler frontmatter span could not be mapped to source text");
     return {
       input: maskOutside(source, start, start + frontmatter.value.length),
@@ -283,8 +283,8 @@ const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
   SyntaxKind.Identifier,
   SyntaxKind.PrivateIdentifier,
   SyntaxKind.CloseParenToken,
-  SyntaxKind.CloseBraceToken,
   SyntaxKind.CloseBracketToken,
+  SyntaxKind.CloseBraceToken,
   SyntaxKind.PlusPlusToken,
   SyntaxKind.MinusMinusToken,
   SyntaxKind.FalseKeyword,
@@ -992,7 +992,8 @@ export function extractDependencies(
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
     if (token.kind === SyntaxKind.ImportKeyword && (isMetaProperty(tokens, index) || isPropertyName(tokens, index))) {
-      // `import.meta` is a meta-property, not a declaration or dynamic import.
+      // `import.meta` is a meta-property, and `exports.import` names a property.
+      // Neither is a declaration or dynamic import.
       // Do not let a later `from`-shaped token in the same statement turn it
       // into a synthetic dependency site.
       continue;
@@ -2229,8 +2230,6 @@ function targetConditionsOf(
 ): Condition[] {
   return targetConditions ?? targets.map(() => condition);
 }
-
-type ExecutionEnvironment = "browser" | "server";
 
 function conditionInEnvironment(condition: Condition, environment: ExecutionEnvironment): Condition {
   return combineConditions(frameworkEnvironmentCondition(environment), condition === WEB_CONDITION ? undefined : condition);

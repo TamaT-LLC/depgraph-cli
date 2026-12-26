@@ -346,15 +346,10 @@ fn skip_to_closing_tag(text: &str, at: &mut usize, name: &str) {
     *at = end.map_or(text.len(), |(start, _)| *at + start);
 }
 
-fn skip_to(text: &str, at: &mut usize, end: &str) {
+fn skip_past(text: &str, at: &mut usize, end: &str) {
     *at = text[*at..]
         .find(end)
-        .map_or(text.len(), |found| *at + found);
-}
-
-fn skip_past(text: &str, at: &mut usize, end: &str) {
-    skip_to(text, at, end);
-    *at = (*at + end.len()).min(text.len());
+        .map_or(text.len(), |found| *at + found + end.len());
 }
 
 fn sorted_within_limit(mut imports: Vec<String>) -> Result<Vec<String>> {
@@ -664,8 +659,7 @@ fn template_literal<'a>(
 }
 
 /// Whether a `/` between `before`, whose last tokens these are, and `after` starts
-/// a regular expression. Where elements are read as code, a `>` also ends a tag, whose text
-/// can start with a slash, so only a `>` between spaces compares there.
+/// a regular expression.
 fn regex_can_start(tokens: &[Token<'_>], before: &str, after: &str, elements: Elements) -> bool {
     match tokens.last() {
         None => true,
@@ -676,6 +670,8 @@ fn regex_can_start(tokens: &[Token<'_>], before: &str, after: &str, elements: El
             before.trim_end_matches([' ', '\t']).ends_with('\n') && !after.starts_with('>')
         }
         Some(Token::Punct(b'!')) => !asserts_not_null(tokens, before, after, elements),
+        // Where elements are not read, a `>` can also end a tag, whose text can
+        // start with a slash. Only an arrow and a spaced ` > ` are operators there.
         Some(Token::Punct(b'>')) => {
             elements != Elements::Nowhere
                 || matches!(tokens, [.., Token::Punct(b'='), _])
@@ -722,9 +718,8 @@ fn asserts_not_null(tokens: &[Token<'_>], before: &str, after: &str, elements: E
         .iter()
         .rposition(|token| !token.punct(b'!'))
         .map_or(&[][..], |last| &tokens[..=last]);
-    let is_on_line = value.trim_end_matches([' ', '\t']) == value.trim_end();
-    is_on_line
-        && !value.trim_end().ends_with('}')
+    let line = value.trim_end_matches([' ', '\t']);
+    !line.ends_with(|last: char| last == '}' || last.is_whitespace())
         && !regex_can_start(value_tokens, value, after, elements)
 }
 

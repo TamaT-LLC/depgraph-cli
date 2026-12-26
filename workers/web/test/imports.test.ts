@@ -1922,6 +1922,13 @@ test("Astro extraction reads valid scripts without parse errors", () => {
   }
 });
 
+test("Astro extraction reads the frontmatter after a comment that is not ASCII", () => {
+  const source = '<!-- 日本語のコメント日本語のコメント -->\n---\nimport "./b";\n---\n<script>import "./a";</script>';
+  const { dependencies, fallbackReason } = extractDependencies("/repo/page.astro", "page.astro", source);
+  assert.equal(fallbackReason, undefined);
+  assert.deepEqual(dependencies.map(({ specifier }) => specifier).sort(), ["./a", "./b"]);
+});
+
 test("Astro extraction finds code after characters that the compiler counts as line breaks", () => {
   for (const separator of ["\u2028", "\u2029", "\r"]) {
     const dependencies = astroDependencies(`<p>a${separator}b</p>\n<script>import "./a";</script>\n<p>x</p>`);

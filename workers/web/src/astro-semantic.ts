@@ -6,6 +6,7 @@ import type {
   Node as AstroNode,
 } from "@astrojs/compiler/types";
 import { SyntaxKind } from "typescript/unstable/ast";
+import { startOffsetIn } from "./astro-template";
 import {
   WEB_FRAMEWORK_SEMANTIC_CAPABILITY,
   WEB_FRAMEWORK_SEMANTIC_EXTRACTOR_VERSION,
@@ -496,7 +497,7 @@ function parseFrontmatter(source: string, frontmatter: FrontmatterNode | null): 
     contentCalls: [],
   };
   if (!frontmatter) return result;
-  const valueStart = source.indexOf(frontmatter.value, Math.max(0, frontmatter.position?.start.offset ?? 0));
+  const valueStart = source.indexOf(frontmatter.value, startOffsetIn(source, frontmatter));
   if (valueStart < 0) return result;
   const tokens = scanTypeScriptSyntaxTokens(frontmatter.value, true);
   for (let index = 0; index < tokens.length; index += 1) {

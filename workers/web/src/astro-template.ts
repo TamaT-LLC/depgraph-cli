@@ -57,6 +57,11 @@ function startByteOffset(node: AstroNode | AttributeNode): number {
   return node.position?.start.offset ?? 0;
 }
 
+/** The offset in `source`, not in its bytes, where the node starts. */
+export function startOffsetIn(source: string, node: AstroNode): number {
+  return createByteOffsetReader(source)(startByteOffset(node));
+}
+
 function attributesOf(node: AstroNode): readonly AttributeNode[] {
   return "attributes" in node ? node.attributes : [];
 }
