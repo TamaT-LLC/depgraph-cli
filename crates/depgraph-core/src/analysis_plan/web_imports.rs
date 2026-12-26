@@ -84,6 +84,8 @@ fn markup(
     let mut unprocessed_ancestors = Vec::new();
     while *at < bytes.len() {
         match bytes[*at] {
+            // The expression around the element ends, as after `{ok && <option>A}`.
+            b'}' if is_element => return Ok(()),
             b'{' => {
                 *at += 1;
                 expression(text, at, Elements::Anywhere, depth, imports)?;
@@ -928,6 +930,15 @@ mod tests {
                 "type-package"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_expression_ends_an_element_without_a_closing_tag() -> Result<()> {
+        let options = "{ok && <option>A}\n".repeat(200);
+        let text =
+            format!("<select>{options}</select> it's <script src=\"./after-options.ts\"></script>");
+        assert_eq!(extract_astro(&text)?, ["./after-options.ts"]);
         Ok(())
     }
 
