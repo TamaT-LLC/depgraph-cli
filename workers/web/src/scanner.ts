@@ -8,6 +8,7 @@ import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
+  packageNameOf,
   scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
@@ -59,7 +60,6 @@ import type {
   TypeScriptRawDependencyTarget,
 } from "./typescript-dependencies";
 import {
-  canonicalExternalLocator,
   TYPESCRIPT_CLOSED_LOCAL_CALL_FLOW_ALGORITHM,
   TYPESCRIPT_CLOSED_LOCAL_FRESH_INSTANCE_FLOW_ALGORITHM,
   validateTypeScriptRawDependencyDelta,
@@ -88,6 +88,7 @@ import {
   type ScanModel,
 } from "./types";
 import {
+  canNamePackage,
   discoverWorkspace,
   owningPackage,
   onlyConfiguresDirectory,
@@ -1473,29 +1474,24 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
-/** The import leads to several packages, or versions of one, so it is unresolved although each is known. */
-const SEVERAL_PACKAGES_REASON = "mixed_or_multiple_external_targets";
-
-/** Whether the call has a package as its target only because of the import of its binding. */
-function isCallToImportedPackage({ status, moduleSpecifier, targets }: TypeScriptRawCallSite): boolean {
-  return status === "external" && moduleSpecifier !== null
-    && targets.every((target) => target.kind === "external" && !canonicalExternalLocator(target.locator));
+/** Whether the call has an external target only because of an import whose specifier can name no package. */
+function isCallToImpossiblePackage({ status, moduleSpecifier }: TypeScriptRawCallSite): boolean {
+  return status === "external" && moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
 }
 
-/** A call through a binding leads to an external package only if some import of the module may. */
-function withoutCallsToUnresolvedImports(
+/** When no import of such a specifier is resolved, a call through its binding leads to no package either. */
+function withoutCallsToImpossiblePackages(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
   const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
   const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
-  // Only the modules that no import leads to a package, with the reason of the first one.
+  // Only the modules that no import resolves, with the reason of the first one.
   const unresolved = new Map([...imports]
-    .filter(([, ofModule]) => ofModule.every(({ status, reason }) => status === "unresolved" && reason !== SEVERAL_PACKAGES_REASON))
+    .filter(([, ofModule]) => ofModule.every(({ status }) => status === "unresolved"))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const key = isCallToImportedPackage(call) ? keyOf(call.evidence.relativePath, call.moduleSpecifier) : "";
-    const reason = unresolved.get(key);
+    const reason = isCallToImpossiblePackage(call) ? unresolved.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
     if (reason === undefined) return call;
     return {
       ...call,
@@ -1686,7 +1682,7 @@ async function refineTypeScriptDependencyDelta(
       if (externalTargets.length > 0) {
         if (fileTargets.length > 0 || externalTargets.length > 1) {
           conditionedTargets = [];
-          emptyTargetReason = SEVERAL_PACKAGES_REASON;
+          emptyTargetReason = "mixed_or_multiple_external_targets";
         } else {
           conditionedTargets = externalTargets.map(({ target, conditions }) => ({
             target,
@@ -1762,7 +1758,7 @@ async function refineTypeScriptDependencyDelta(
     const hasRepository = targets.some((target) => target.kind === "definition" || target.kind === "file");
     const hasExternal = targets.some((target) => target.kind === "external");
     if (targets.length === 0 || (hasRepository && hasExternal) || (hasExternal && targets.length !== 1)) {
-      refined.push(unresolvedSite(targets.length === 0 ? (resolution.reason === "asset_type_declaration_unavailable" ? resolution.reason : emptyTargetReason) : SEVERAL_PACKAGES_REASON));
+      refined.push(unresolvedSite(targets.length === 0 ? (resolution.reason === "asset_type_declaration_unavailable" ? resolution.reason : emptyTargetReason) : "mixed_or_multiple_external_targets"));
       continue;
     }
     const condition = aggregateConditions(targetConditions);
@@ -1786,7 +1782,7 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined, calls: withoutCallsToUnresolvedImports(delta.calls, refined) };
+  const result = { ...delta, sites: refined, calls: withoutCallsToImpossiblePackages(delta.calls, refined) };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,

@@ -995,7 +995,7 @@ function qualifiedIdentifierPath(node: Node): Identifier[] {
 }
 
 /** Externals whose identity is fixed by the compiler, Node, or a host runtime rather than an install. */
-export function canonicalExternalLocator(locator: string): boolean {
+function canonicalExternalLocator(locator: string): boolean {
   return locator.startsWith("typescript:stdlib:") || locator.startsWith("node:") || isRuntimeProvidedModule(locator);
 }
 
