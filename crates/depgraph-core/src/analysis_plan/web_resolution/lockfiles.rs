@@ -7,6 +7,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+type PackageReader = fn(&[u8]) -> BTreeSet<String>;
+
 /// Adds `yarn.lock` and `bun.lock` where no lockfile that `locked` holds
 /// already decides. A repository can keep an old one of another package manager.
 pub(super) fn add_yarn_and_bun(
@@ -33,7 +35,7 @@ pub(super) fn add_yarn_and_bun(
     locked.extend(added);
 }
 
-fn reader(file_name: &str) -> Option<fn(&[u8]) -> BTreeSet<String>> {
+fn reader(file_name: &str) -> Option<PackageReader> {
     match file_name {
         "yarn.lock" => Some(|bytes| yarn_packages(&String::from_utf8_lossy(bytes))),
         "bun.lock" => Some(|bytes| bun_packages(&jsonc(bytes).unwrap_or_default())),
