@@ -25,7 +25,7 @@ import {
   sourceSpanFromLineStarts as sourceSpan,
 } from "./source-positions";
 import { NOOP_PROGRESS, type ProgressReporter } from "./progress";
-import { compareRouteSource, discoverRoutes, routeParentKeys, routeTreeKey, type RouteEntry } from "./routes";
+import { buildRouteTree, compareRouteSource, discoverRoutes, isTanStackFileRoute, type RouteEntry } from "./routes";
 import { mergeTypeScriptDefinitionDelta, type TypeScriptDefinitionDelta } from "./semantic-delta";
 import {
   buildFrameworkCompleteness,
@@ -2713,6 +2713,15 @@ function enqueueTypeScriptAstPath(
   state.pending.push(relativePath);
 }
 
+function enqueueTypeScriptAstPaths(
+  relativePaths: readonly string[],
+  compilerSources: ReadonlyMap<string, string>,
+  state: TypeScriptAstSelectionState,
+  expandDependencies = true,
+): void {
+  for (const relativePath of relativePaths) enqueueTypeScriptAstPath(relativePath, compilerSources, state, expandDependencies);
+}
+
 function typeScriptAstExtraction(
   root: string,
   relativePath: string,
@@ -2820,6 +2829,7 @@ async function selectTypeScriptAstPaths(
   workspace: Workspace,
   compilerSources: ReadonlyMap<string, string>,
   ownedPaths: ReadonlySet<string>,
+  parentRoutePaths: ReadonlySet<string>,
   resolver: ModuleResolver,
   precompilerExtractions: ReadonlyMap<string, ReturnType<typeof extractDependencies>>,
   progress: ProgressReporter,
@@ -2836,7 +2846,11 @@ const requested = [...ownedPaths]
    expanded: new Set<string>(),
    truncated: false,
  };
- for (const relativePath of requested) enqueueTypeScriptAstPath(relativePath, compilerSources, state);
+ enqueueTypeScriptAstPaths(requested, compilerSources, state);
+ // Before any other context: at the limit, a route would lose its parent to a
+ // file that merely adds detail. Only the route declaration is read, so parents
+ // bring in no dependencies.
+ enqueueTypeScriptAstPaths([...parentRoutePaths].sort(compareUtf8), compilerSources, state, false);
  const extractionCache = new Map(precompilerExtractions);
  if (includeDependencyClosure) {
    // Ambient declarations are part of the compiler's global namespace even
@@ -3069,6 +3083,16 @@ export async function scan(
   const outputRouteEntries = analysisUnit === null
     ? routeDiscovery.entries
     : routeDiscovery.entries.filter((entry) => analysisSourcePaths?.has(entry.relativeFile) === true);
+  const routeTree = buildRouteTree(routeDiscovery.entries, (entry) => owningPackage(workspace, entry.absoluteFile).id);
+  // A framework route's identity includes the factory that declares it, so a
+  // parent that another unit owns is read as context.
+  const parentRoutePaths = new Set(analysisUnit?.stage === "semantic"
+    ? outputRouteEntries
+      .filter(isTanStackFileRoute)
+      .map((entry) => routeTree.parentOf(entry).entry?.relativeFile)
+      .filter((relativePath): relativePath is string => relativePath !== undefined && analysisSourcePaths?.has(relativePath) === false)
+    : []);
+  const frameworkContextPaths = new Set([...frameworkConfigPaths, ...parentRoutePaths]);
   // Parse repository-owned JSON/JSONC without executing it, retain only
   // repository-relative TypeScript 7 `paths` mappings, and feed the normalized
   // allowlist into the worker-owned compiler config. Deprecated `baseUrl` is
@@ -3088,7 +3112,7 @@ export async function scan(
     if (!TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase())) return false;
     if (compilerScopePaths === null) return true;
     const relative = normalizeRelative(path.relative(root, file));
-    return compilerScopePaths.has(relative) || frameworkConfigPaths.has(relative);
+    return compilerScopePaths.has(relative) || frameworkContextPaths.has(relative);
   });
   const scanFiles = analysisUnit === null
     ? sourceFiles
@@ -3222,6 +3246,7 @@ export async function scan(
       workspace,
       compilerSources,
       new Set([...analysisUnit.source_paths, ...frameworkConfigPaths]),
+      parentRoutePaths,
       resolver,
       precompilerExtractions,
       progress,
@@ -3261,7 +3286,7 @@ export async function scan(
     {
       externalDeclarations: externalDeclarations.files,
       moduleExportPaths: astroEndpointExportPaths(outputRouteEntries),
-      frameworkConfigPaths,
+      frameworkContextPaths,
       deferDependencyValidation: true,
       ...(analysisUnit === null ? {} : {
         sourcePaths: new Set(analysisUnit.source_paths),
@@ -3641,9 +3666,15 @@ export async function scan(
       try {
         const result = collectTanStackRouterSemanticDelta({
           entries: tanstackRouterEntries,
+          repositoryEntries: routeDiscovery.entries,
+          routeTree,
+          contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
           configurationPaths: frameworkConfigPaths,
           sources: compilerSources,
-          sourceFiles: new Map([...nativeTypeScript.semanticSourceFiles, ...nativeTypeScript.frameworkConfigSourceFiles]),
+          sourceFiles: new Map([
+            ...nativeTypeScript.semanticSourceFiles,
+            ...[...nativeTypeScript.frameworkContextSourceFiles].filter(([relativePath]) => frameworkConfigPaths.has(relativePath)),
+          ]),
           definitions: nativeTypeScript.definitionGraph,
           definitionNode: (key) => graph.typeScriptDefinitionNode(key),
           fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
@@ -3681,6 +3712,9 @@ export async function scan(
       try {
         const result = collectTanStackStartSemanticDelta({
           entries: tanstackStartEntries,
+          repositoryEntries: routeDiscovery.entries,
+          routeTree,
+          contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
           sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
           definitions: nativeTypeScript.definitionGraph,
@@ -3738,21 +3772,36 @@ export async function scan(
   });
   progress.start("graph_finalize");
 
+  const routeNodeIdOf = (entry: RouteEntry): string => graph.routeNodeId(entry, owningPackage(workspace, entry.absoluteFile));
+  const firstEntryByRouteNode = (entries: readonly RouteEntry[]): Map<string, RouteEntry> => {
+    const first = new Map<string, RouteEntry>();
+    for (const entry of entries) {
+      const id = routeNodeIdOf(entry);
+      const current = first.get(id);
+      if (current === undefined || compareRouteSource(entry, current) < 0) first.set(id, entry);
+    }
+    return first;
+  };
   // Choose each route node's source_path from the repository-wide entries, not
   // only this analysis unit's, so units that share a route emit identical nodes.
-  const routeSourceEntries = new Map<string, RouteEntry>();
-  for (const entry of routeDiscovery.entries) {
-    const id = graph.routeNodeId(entry, owningPackage(workspace, entry.absoluteFile));
-    const current = routeSourceEntries.get(id);
-    if (current === undefined || compareRouteSource(entry, current) < 0) routeSourceEntries.set(id, entry);
-  }
-  const routeNodesByGroup = new Map<string, Map<string, { node: GraphNode; evidence: Evidence; entry: RouteEntry }>>();
+  const routeSourceEntries = firstEntryByRouteNode(routeDiscovery.entries);
+  const routeNodeFor = (entry: RouteEntry): GraphNode => {
+    const owner = owningPackage(workspace, entry.absoluteFile);
+    const sourceEntry = routeSourceEntries.get(graph.routeNodeId(entry, owner)) ?? entry;
+    return graph.routeNode(entry, owner, sourceEntry.relativeFile);
+  };
+  // Routes without a route ID share a node when their URLs are equal. One entry
+  // draws the parent edge of a node, so units do not repeat it with other evidence.
+  const hasParentNode = (entry: RouteEntry): boolean => {
+    const parent = routeTree.parentOf(entry).entry;
+    return parent !== null && routeNodeIdOf(parent) !== routeNodeIdOf(entry);
+  };
+  const routeChildEntries = firstEntryByRouteNode(routeDiscovery.entries.filter(hasParentNode));
   for (const entry of outputRouteEntries) {
     const fileNode = graph.fileNode(entry.absoluteFile, entry.generated);
     const coverage = graph.ensureCoverage(fileNode, entry.relativeFile);
     const owner = owningPackage(workspace, entry.absoluteFile);
-    const sourceEntry = routeSourceEntries.get(graph.routeNodeId(entry, owner)) ?? entry;
-    const routeNode = graph.routeNode(entry, owner, sourceEntry.relativeFile);
+    const routeNode = routeNodeFor(entry);
     const resolution: Resolution = {
       status: "resolved",
       precision: entry.generated ? "exact" : entry.framework === "astro" ? "heuristic" : "exact",
@@ -3799,17 +3848,8 @@ export async function scan(
       evidence: [entry.evidence],
     });
     if (addedRouteSite) graph.countSite(entry.relativeFile, "resolved");
-    // Generated fullPath records describe URLs, not the file-route parent hierarchy.
-    if (entry.framework.startsWith("tanstack-") && entry.generated) continue;
-    const groupKey = `${owner.id}\0${entry.framework}`;
-    const group = routeNodesByGroup.get(groupKey) ?? new Map();
-    group.set(routeTreeKey(entry), { node: routeNode, evidence: entry.evidence, entry });
-    routeNodesByGroup.set(groupKey, group);
-  }
-  for (const group of routeNodesByGroup.values()) {
-    for (const child of group.values()) {
-      const parent = routeParentKeys(child.entry).map((key) => group.get(key)).find((candidate) => candidate !== undefined);
-      if (parent) graph.structureEdge(child.node, parent.node, "parent_route", child.evidence, child.evidence.kind === "build");
+    if (routeChildEntries.get(routeNode.id) === entry) {
+      graph.structureEdge(routeNode, routeNodeFor(routeTree.parentOf(entry).entry!), "parent_route", entry.evidence);
     }
   }
 

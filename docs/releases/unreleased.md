@@ -1,3 +1,13 @@
 # 未リリース
 
 v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) に収録しています。
+
+## TanStack Router のファイルルートの親を、ルート ID で決める
+
+- 意味解析が出すファイルルートの `parent_route` は、URL の前方一致で親を選んでいました。URL が `/` になる `_auth` や `(marketing)/index.tsx` があると、無関係なルートを確定した親として記録していました。今後は構文解析と同じくルート ID で決め、TanStack の生成器が `routeTree.gen.ts` に書く親子と一致させます。`_auth` や index のように URL が親と同じルートにも、親を出します。TanStack Start も同じです。
+- `.lazy.tsx` や `.component.tsx` などの分割ファイルは、本体のファイルと同じルートとみなし、本体と同じ親を持たせます。子の親は、本体があれば本体です。
+- 大きなパッケージを複数の解析単位に分けたときも、同じ親を出します。これまでは、親のファイルが別の単位にあると、構文解析と意味解析のどちらも親を出さないか、離れた祖先を親にしていました。構文解析では、Next.js と Astro のルートも同じです。
+- `createFileRoute` などの文字列のルート ID も、`Route`（以前の TanStack Start では `ServerRoute`）のエクスポートもないファイルと、`createRoute` で定義したルートをエクスポートするファイルは、`src/routes` の下にあってもルートの親子に加えません。`__root` と、`.lazy` や `.component` などの分割ファイルは、名前だけで加えます。`__root` 以外の名前のファイルでも、`createRootRoute` か `createRootRouteWithContext` の結果を `Route` としてエクスポートしていれば、ルート全体の親とみなします。
+- エクスポートする `Route` の宣言が直接 `createFileRoute` などを呼ぶファイルは、そのルートだけを出します。これまでは、コメントなどに別の `createFileRoute("/old")` があると、そのルートも出し、TanStack Router の意味解析の結果をすべて捨てていました。
+- ルート全体の親になるファイルがなく親が決まらないルートは、理由 `tanstack_root_route_not_found` の未解決な `parent_route` として残します。
+- 意味解析の `parent_route` は、条件 `tanstack.parent_basis` の値が `generated-registration` から `route-id` に、根拠の `occurrence_kind` が `tanstack_generated_parent_registration` から `tanstack_file_route_parent` に変わります。このため、該当する site と edge の ID も変わります。ルートのノードの ID は、上のコメントの例のように別のルートを出していたファイルと、エクスポートする `Route` のほかに自分の `createRootRoute` も持つファイルを除いて変わりません。根拠の `generated_tree_corroborated` は、`routeTree.gen.ts` の `parentRoute` が同じ親を指すときだけ `true` です。
