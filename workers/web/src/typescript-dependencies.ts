@@ -2542,17 +2542,18 @@ async function collectCallImport(
     // excluded, and mixed ambient/non-ambient declaration sets fail closed.
     if (callee !== undefined && !await isAmbientRequireSymbol(callee, counter)) return [];
   }
+  const occurrenceKind = loader === "require" ? "require_call" : "dynamic_import";
   const argument = node.arguments[0];
   if (argument === undefined) return [createSite(context, "web_import", "imports",
-    loader === "require" ? "require_call" : "dynamic_import", node, "", [], "missing_module_specifier",
+    occurrenceKind, node, "", [], "missing_module_specifier",
     `TypeChecker ${loader} call without a module argument`)];
   const moduleSpecifier = stringLiteralText(argument);
   if (moduleSpecifier === null) return [createSite(context, "web_import", "imports",
-    loader === "require" ? "require_call" : "dynamic_import", argument,
+    occurrenceKind, argument,
     argument.getText(context.source.sourceFile), [], "computed_module_specifier",
     `TypeChecker ${loader} call with a computed module occurrence`)];
   return [createSite(context, "web_import", "imports",
-    loader === "require" ? "require_call" : "dynamic_import", argument, moduleSpecifier,
+    occurrenceKind, argument, moduleSpecifier,
     await moduleTargets(checker, counter, argument, moduleSpecifier, index, sourcesByPath), null,
     `TypeChecker ${loader} module occurrence`)];
 }
@@ -4247,15 +4248,16 @@ function collectInvalidOccurrences(node: Node, context: CollectionContext): Type
     const call = node as Node & { readonly expression: Node; readonly arguments: readonly Node[] };
     const loader = lexicalModuleLoader(call.expression);
     if (loader === null) return [];
+    const occurrenceKind = loader === "require" ? "require_call" : "dynamic_import";
     const argument = call.arguments[0];
     if (argument === undefined) {
       return [unresolved(
-        "web_import", "imports", loader === "require" ? "require_call" : "dynamic_import", call,
+        "web_import", "imports", occurrenceKind, call,
         "<missing>",
       )];
     }
     return [unresolved(
-      "web_import", "imports", loader === "require" ? "require_call" : "dynamic_import",
+      "web_import", "imports", occurrenceKind,
       evidenceAnchor(argument, call),
       stringLiteralText(argument) ?? argument.getText(context.source.sourceFile),
     )];
@@ -4646,18 +4648,13 @@ export async function extractTypeScriptRawDependencyDelta(
       ) {
         const call = node as CallExpression | NewExpression | TaggedTemplateExpression;
         let moduleLoader = false;
-        let isRequire = false;
         if (call.kind === SyntaxKind.CallExpression) {
           const callExpression = call as CallExpression;
-          const loader = lexicalModuleLoader(callExpression.expression);
-          isRequire = loader === "require";
-          if (context.syntacticallyValid && isRequire) {
-            const symbol = await querySymbol(checker, callExpression.expression, counter, "validation require callee");
-            if (symbol !== undefined && !await isAmbientRequireSymbol(symbol, counter)) isRequire = false;
-          }
-          moduleLoader = loader === "import" || isRequire;
+          moduleLoader = context.syntacticallyValid
+            ? await isModuleLoaderCall(callExpression, checker, counter)
+            : lexicalModuleLoader(callExpression.expression) !== null;
           if (context.syntacticallyValid && moduleLoader) {
-            const occurrence = moduleCallValidationOccurrence(callExpression, sourceFile, isRequire);
+            const occurrence = moduleCallValidationOccurrence(callExpression, sourceFile);
             validation.moduleCalls.set(JSON.stringify(occurrence), occurrence);
           }
         }

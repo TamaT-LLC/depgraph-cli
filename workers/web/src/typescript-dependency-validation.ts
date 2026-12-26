@@ -298,17 +298,13 @@ export function nonLiteralModuleValidationSpans(
   ));
 }
 
-export function moduleCallValidationOccurrence(
-  node: Node & { readonly expression: Node; readonly arguments: readonly Node[] },
-  sourceFile: SourceFile,
-  isRequire: boolean,
-): TypeScriptModuleCallValidationSpan {
+export function moduleCallValidationOccurrence(node: CallExpression, sourceFile: SourceFile): TypeScriptModuleCallValidationSpan {
   const argument = node.arguments[0];
   const anchor = argument ?? node;
   const spanValue = nodeSpan(anchor, sourceFile);
   return {
     ...spanValue,
-    occurrenceKind: isRequire ? "require_call" : "dynamic_import",
+    occurrenceKind: isImportCallee(node.expression) ? "dynamic_import" : "require_call",
     syntax: argument === undefined
       ? "missing"
       : stringLiteralText(argument) === null ? "computed" : "literal",
@@ -341,10 +337,9 @@ export function moduleCallValidationSpansFromSyntax(sourceFile: SourceFile): Typ
     count += 1;
     if (count > MAX_AST_NODES) throw new DependencyContractError("dependency validation AST node limit exceeded");
     if (node.kind === SyntaxKind.CallExpression) {
-      const call = node as Node & { readonly expression: Node; readonly arguments: readonly Node[] };
-      const loader = lexicalModuleLoader(call.expression);
-      if (loader !== null) {
-        const occurrence = moduleCallValidationOccurrence(call, sourceFile, loader === "require");
+      const call = node as CallExpression;
+      if (lexicalModuleLoader(call.expression) !== null) {
+        const occurrence = moduleCallValidationOccurrence(call, sourceFile);
         spans.set(JSON.stringify(occurrence), occurrence);
       }
     }
@@ -389,8 +384,7 @@ export async function moduleCallValidationSpans(
     count += 1;
     if (count > MAX_AST_NODES) throw new DependencyContractError("dependency validation AST node limit exceeded");
     if (node.kind === SyntaxKind.CallExpression && await isModuleLoaderCall(node as CallExpression, checker, counter)) {
-      const call = node as CallExpression;
-      const occurrence = moduleCallValidationOccurrence(call, sourceFile, !isImportCallee(call.expression));
+      const occurrence = moduleCallValidationOccurrence(node as CallExpression, sourceFile);
       spans.set(JSON.stringify(occurrence), occurrence);
     }
     for (const child of distinctChildren(node, sourceFile)) await visit(child, depth + 1);
