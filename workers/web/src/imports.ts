@@ -4,6 +4,7 @@ import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { collectAstroTemplateSources, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { frameworkEnvironmentCondition } from "./framework-semantic";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
@@ -47,7 +48,7 @@ export interface RawDependency {
   evidence: Evidence;
   precisionHint?: "heuristic";
   /** The only environment that loads the module. Absent when nothing limits it to one. */
-  environment?: string;
+  environment?: ExecutionEnvironment;
 }
 
 export type ResolvedTarget =
@@ -319,7 +320,6 @@ function endsStatementHead(tokens: readonly Token[]): boolean {
   return keyword !== undefined && STATEMENT_HEAD_KEYWORDS.has(keyword.kind) && !followsPropertyAccess(before.at(-2));
 }
 
-
 function nextCodePointOffset(source: string, offset: number): number {
   const codePoint = source.codePointAt(offset);
   return Math.min(source.length, offset + (codePoint !== undefined && codePoint > 0xffff ? 2 : 1));
@@ -460,8 +460,6 @@ function scanTokens(
 ): Token[] {
   const scanner = createScanner(skipTrivia, languageVariant, source);
   const tokens: Token[] = [];
-  let previousSignificantToken: Token | undefined;
-  let previousSignificantTokenIsPropertyName = false;
   let braceDepth = 0;
   const templateBases: number[] = [];
   let consumedOffset = 0;
@@ -507,7 +505,6 @@ function scanTokens(
       };
       tokens.push(recoveryToken);
       codeTokens.push(recoveryToken);
-      previousSignificantToken = recoveryToken;
       scanner.resetTokenState(recoveryEnd);
       consumedOffset = recoveryEnd;
       continue;
@@ -520,13 +517,11 @@ function scanTokens(
       end,
       unterminated: scanner.isUnterminated(),
     };
-    const previousToken = previousSignificantToken;
-    const previousTokenIsPropertyName = previousSignificantTokenIsPropertyName;
+    const previousToken = codeTokens.at(-1);
+    const previousTokenIsPropertyName = followsPropertyAccess(codeTokens.at(-2));
     tokens.push(token);
     if (isSignificantTokenInMode(modeAtScan, token)) {
       codeTokens.push(token);
-      previousSignificantTokenIsPropertyName = followsPropertyAccess(previousSignificantToken);
-      previousSignificantToken = token;
     }
     consumedOffset = end;
 
@@ -698,6 +693,15 @@ function isMemberName(tokens: readonly Token[], index: number): boolean {
   return previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken;
 }
 
+/** Whether a keyword only names a property, as in `exports.import` or `{ import: 1 }`. */
+function isPropertyName(tokens: readonly Token[], index: number): boolean {
+  return isMemberName(tokens, index) || tokens[index + 1]?.kind === SyntaxKind.ColonToken;
+}
+
+function isMetaProperty(tokens: readonly Token[], index: number): boolean {
+  return tokens[index + 1]?.kind === SyntaxKind.DotToken;
+}
+
 function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null): boolean {
   return closeParen !== null && tokens[closeParen + 1]?.kind === SyntaxKind.OpenBraceToken;
 }
@@ -795,8 +799,7 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
       const first = tokens[index + 1];
       if (
         first === undefined
-        // The name of a property, as in `{ import: 1 }`.
-        || first.kind === SyntaxKind.ColonToken
+        || isPropertyName(tokens, index)
         || first.kind === SyntaxKind.OpenParenToken
         || first.kind === SyntaxKind.DotToken
         || first.kind === SyntaxKind.StringLiteral
@@ -870,7 +873,7 @@ const ASTRO_SCRIPT_EXTRACTOR = { extractor: "astro-compiler-script", extractor_v
 const ASTRO_EXPRESSION_EXTRACTOR = { extractor: "astro-compiler-expression", extractor_version: ASTRO_COMPILER_VERSION } as const;
 
 /** Limits a dependency to the environment that runs it, unless the profile leaves that one out. */
-function runsOnlyIn(environment: "browser" | "server"): Pick<RawDependency, "environment"> {
+function runsOnlyIn(environment: ExecutionEnvironment): Pick<RawDependency, "environment"> {
   return WEB_ENVIRONMENTS.includes(environment) ? { environment } : {};
 }
 
@@ -971,19 +974,19 @@ export function extractDependencies(
   }
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
+    if (token.kind === SyntaxKind.ImportKeyword && (isMetaProperty(tokens, index) || isPropertyName(tokens, index))) {
       // `import.meta` is a meta-property, not a declaration or dynamic import.
       // Do not let a later `from`-shaped token in the same statement turn it
       // into a synthetic dependency site.
       continue;
     }
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.OpenParenToken && !isMemberName(tokens, index)) {
+    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.OpenParenToken) {
       const close = matchingParen(tokens, index + 1);
       if (isMethodDeclaration(tokens, close)) {
         index = close!;
         continue;
       }
-      const expressionTokens = close === null ? tokens.slice(index + 2) : tokens.slice(index + 2, close);
+      const expressionTokens = tokens.slice(index + 2, close ?? tokens.length);
       // Import attributes/options are subsequent arguments. Resolution is
       // determined solely by the first argument, which remains literal for
       // `import("./data.json", { with: { type: "json" } })`.
@@ -2210,16 +2213,14 @@ function targetConditionsOf(
   return targetConditions ?? targets.map(() => condition);
 }
 
-function conditionInEnvironment(condition: Condition, environment: string): Condition {
-  return combineConditions(
-    { op: "eq", key: "mode", value: "production" },
-    { op: "eq", key: "environment", value: environment },
-    condition === WEB_CONDITION ? undefined : condition,
-  );
+type ExecutionEnvironment = "browser" | "server";
+
+function conditionInEnvironment(condition: Condition, environment: ExecutionEnvironment): Condition {
+  return combineConditions(frameworkEnvironmentCondition(environment), condition === WEB_CONDITION ? undefined : condition);
 }
 
 /** Records that only this environment loads the targets. */
-function limitToEnvironment(resolution: Resolution, environment: string): Resolution {
+function limitToEnvironment(resolution: Resolution, environment: ExecutionEnvironment): Resolution {
   return {
     ...resolution,
     condition: conditionInEnvironment(resolution.condition ?? WEB_CONDITION, environment),

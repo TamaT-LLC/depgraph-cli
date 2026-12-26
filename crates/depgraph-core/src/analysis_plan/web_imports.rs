@@ -226,15 +226,12 @@ fn opening_tag<'a>(
                 *at += 1;
                 return Ok(tag);
             }
-            Some(b'/') => {
+            Some(b'/' | b'=') => {
                 *at += 1;
             }
             Some(b'{') => {
                 let value = attribute_value(text, at, depth, imports)?;
                 tag.attributes.push(("", value));
-            }
-            Some(b'=') => {
-                *at += 1;
             }
             Some(_) => {
                 let name = take_until(text, at, ends_name);
