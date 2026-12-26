@@ -29,8 +29,8 @@ use crate::{
         correlated_fields, effective_profiles, phase_index, profile_matrix_without_correlations,
     },
     read::{
-        EDGES, EVIDENCE, NODES, SITES, edge_record, evidence_record, node_record, site_record,
-        sort_evidence,
+        EDGES, EVIDENCE, NODES, SITES, edge_record, evidence_record, load_file_coverage,
+        node_record, site_record, sort_evidence,
     },
     read_cache,
     row_scan::{
@@ -359,6 +359,13 @@ fn may_name(properties: &str, paths: &BTreeSet<&str>) -> bool {
             .skip(1)
             .step_by(2)
             .any(|string| paths.contains(string))
+}
+
+/// Adds `added` to the nodes of `graph`, unless it has them.
+fn merge_nodes(graph: &mut GraphSnapshot, mut added: Vec<NodeRecord>) {
+    graph.nodes.append(&mut added);
+    graph.nodes.sort_by(|left, right| left.id.cmp(&right.id));
+    graph.nodes.dedup_by(|left, right| left.id == right.id);
 }
 
 /// Whose evidence and correlations a query reads.
@@ -752,9 +759,31 @@ impl QueryGraphSource<'_> {
             .map(|node| node.id.as_str())
             .collect::<HashSet<_>>();
         let missing = ids.into_iter().filter(|id| !known.contains(id));
-        let mut added = self.nodes_by_id(missing)?;
-        graph.nodes.append(&mut added);
-        graph.nodes.sort_by(|left, right| left.id.cmp(&right.id));
+        let added = self.nodes_by_id(missing)?;
+        merge_nodes(graph, added);
+        Ok(())
+    }
+
+    /// Adds to `graph` the nodes that `is_read` accepts among those with a string
+    /// in their properties that ends with `suffix`, and the coverage of every
+    /// file.
+    pub fn add_files_ending_with(
+        &self,
+        graph: &mut GraphSnapshot,
+        suffix: &str,
+        is_read: impl Fn(&NodeRecord) -> bool + Sync,
+    ) -> Result<()> {
+        let end = format!("{suffix}\"");
+        let added = load_some_records(self.connection, &NODES, &self.scan_id, |row| {
+            // As in `may_name`.
+            let properties = row.text(4)?;
+            if !properties.contains(&end) && !properties.contains('\\') {
+                return Ok(None);
+            }
+            Ok(Some(node_record(row)?).filter(&is_read))
+        })?;
+        merge_nodes(graph, added);
+        graph.file_coverage = load_file_coverage(self.connection, &self.scan_id)?;
         Ok(())
     }
 

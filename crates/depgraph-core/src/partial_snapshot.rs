@@ -142,10 +142,13 @@ impl Part {
         mappings: &[ChangedNodeMapping],
         cancellation: &CancellationToken,
     ) -> anyhow::Result<()> {
-        match &self.index {
-            Some(index) => add_test_records(source, index, &mut self.graph, mappings, cancellation),
-            None => Ok(()),
-        }
+        add_test_records(
+            source,
+            self.index.as_ref(),
+            &mut self.graph,
+            mappings,
+            cancellation,
+        )
     }
 }
 
@@ -558,7 +561,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        HealthHotspotsRequest, TestImpact,
+        AffectedTest, HealthHotspotsRequest, TestImpact, TestMatchReason,
         health::{DEFAULT_HOTSPOT_WEIGHTS, hotspot::HotspotEdges},
         impact::GitChange,
         property_testing::{Choices, check},
@@ -616,6 +619,7 @@ mod tests {
     /// [`random_graph`] with tests, packages, and evidence in several files.
     fn random_graph_with_tests(random: &mut Choices) -> Vec<Value> {
         let mut events = random_graph(random);
+        let python = random.chance(70);
         for event in &mut events {
             for record in ["site", "edge"] {
                 let evidence = event[record]["evidence"].as_array_mut();
@@ -635,7 +639,14 @@ mod tests {
                 node["properties"]["path"] = json!(null);
                 node["properties"]["variant"] = json!("xtest");
             }
-            if node["kind"] == "file" && random.chance(50) {
+            if python && matches!(node["kind"].as_str(), Some("file" | "symbol")) {
+                node["properties"]["path"] = json!(random_python_path(random));
+                node["properties"]["symbol_kind"] =
+                    json!(random.pick(&["function", "function", "class", "variable"]));
+                if random.chance(50) {
+                    node["display_name"] = json!("test_name");
+                }
+            } else if node["kind"] == "file" && random.chance(50) {
                 node["properties"]["path"] = json!(random_path(random));
             }
             if random.chance(50) {
@@ -647,7 +658,66 @@ mod tests {
                     json!(random_path(random));
             }
         }
+        let read_files = PYTHON_PATHS
+            .into_iter()
+            .filter(|_| python && random.chance(80))
+            .collect::<Vec<_>>();
+        let completed = read_files.into_iter().map(|path| {
+            let skipped = random.chance(20);
+            json!({"event":"file_completed","path":path,"discovered_sites":0,"emitted_sites":0,
+                "skipped_sites":0,"skipped":skipped,"reason":skipped.then_some("unread")})
+        });
+        let end = events
+            .iter()
+            .position(|event| event["event"] == "profile_completed")
+            .expect("the profiles are completed");
+        let completed = completed.collect::<Vec<_>>();
+        let skipped = completed.iter().filter(|file| file["skipped"] == true);
+        let skipped = skipped.count();
+        for event in &mut events[end..] {
+            event["coverage"]["files_discovered"] = json!(completed.len());
+            event["coverage"]["files_analyzed"] = json!(completed.len() - skipped);
+            event["coverage"]["files_skipped"] = json!(skipped);
+        }
+        events.splice(end..end, completed);
+        number_events(&mut events, "web");
         events
+    }
+
+    fn number_events(events: &mut [Value], adapter: &str) {
+        for (at, event) in events.iter_mut().enumerate() {
+            event["scan_id"] = json!("scan");
+            event["adapter"] = json!(adapter);
+            event["seq"] = json!(at + 1);
+        }
+    }
+
+    /// Files in and outside the scope of each `conftest.py`.
+    const PYTHON_PATHS: [&str; 10] = [
+        "conftest.py",
+        "app/conftest.py",
+        "app/tests/conftest.py",
+        "app/tests/test_app.py",
+        "app/tests/helpers.py",
+        "app/tests/unit/__init__.py",
+        "app/tests/unit/checks.py",
+        "app/models.py",
+        "tests/other_test.py",
+        "tests/stubs.pyi",
+    ];
+
+    fn random_python_path(random: &mut Choices) -> &'static str {
+        // The one at the root applies to every test.
+        let first = usize::from(random.chance(80));
+        PYTHON_PATHS[first + random.below(PYTHON_PATHS.len() - first)]
+    }
+
+    fn random_changed_path(random: &mut Choices) -> String {
+        if random.chance(30) {
+            random_python_path(random).to_owned()
+        } else {
+            random_path(random)
+        }
     }
 
     fn random_path(random: &mut Choices) -> String {
@@ -666,14 +736,14 @@ mod tests {
                 let path = if random.chance(5) {
                     "../outside.ts".to_owned()
                 } else {
-                    random_path(random)
+                    random_changed_path(random)
                 };
                 GitChange {
                     status: status.to_owned(),
                     similarity: None,
-                    old_path: (status != "added").then(|| random_path(random)),
+                    old_path: (status != "added").then(|| random_changed_path(random)),
                     new_path: (status != "deleted").then_some(path),
-                    sources: vec!["committed".to_owned()],
+                    sources: vec![random.pick(&["committed", "worktree"]).to_string()],
                 }
             })
             .collect();
@@ -744,7 +814,7 @@ mod tests {
     #[test]
     fn a_part_answers_queries_like_the_whole_snapshot() {
         let answers = RefCell::default();
-        let (selections, removals) = (Cell::new(0), Cell::new(0));
+        let (selections, removals, conftests) = (Cell::new(0), Cell::new(0), Cell::new(0));
         check("partial-snapshot", 12, |random| {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("graph.db");
@@ -869,6 +939,10 @@ mod tests {
                     let is_unit_removed = select(&without_contained)? != tests;
                     selections.set(selections.get() + usize::from(!tests.tests.is_empty()));
                     removals.set(removals.get() + usize::from(is_unit_removed));
+                    let is_conftest =
+                        |test: &AffectedTest| test.match_reason == TestMatchReason::Conftest;
+                    let through_conftest = tests.tests.iter().any(is_conftest);
+                    conftests.set(conftests.get() + usize::from(through_conftest));
                     Ok(tests)
                 });
             }
@@ -907,6 +981,7 @@ mod tests {
             Ok(())
         });
         assert!(selections.get() > 20, "{} with tests", selections.get());
+        assert!(conftests.get() > 5, "{} by a conftest", conftests.get());
         assert!(removals.get() > 0, "{} without a unit", removals.get());
         let answers = answers.into_inner();
         assert_eq!(answers.len(), 9);
@@ -917,5 +992,102 @@ mod tests {
                 "{query}: {found:?}"
             );
         }
+    }
+    /// A snapshot of Python files, where `imports` are pairs of a file and what
+    /// it imports. `declared` files declare a test and `skipped` ones were not
+    /// read.
+    fn python_events(imports: &[(&str, &str)], declared: &[&str], skipped: &[&str]) -> Vec<Value> {
+        let mut events = vec![json!({"event":"profile_declared","profile":{
+            "id":"python:base","language":"python","target":"any","features":[],
+            "environment":{},"properties":{}}})];
+        let node = |id: String, kind: &str, name: &str, path: &str| {
+            json!({"event":"node_upsert","node":{"id":id,"kind":kind,"locator":path,
+                "display_name":name,
+                "properties":{"path":path,"language":"python","symbol_kind":"function"}}})
+        };
+        for path in PYTHON_PATHS {
+            events.push(node(format!("file:{path}"), "file", path, path));
+        }
+        for path in declared {
+            events.push(node(format!("symbol:{path}"), "symbol", "test_it", path));
+        }
+        for (source, target) in imports {
+            events.push(json!({"event":"edge_upsert","edge":{
+                "id":format!("{source}->{target}"),"site_id":null,
+                "source":format!("file:{source}"),"target":format!("file:{target}"),
+                "kind":"imports","phase":"source","environment":"any",
+                "profile_id":"python:base","resolution_status":"resolved","precision":"exact",
+                "condition":{"op":"all","conditions":[]},"generated":false,
+                "evidence":[{"kind":"source","extractor":"test","extractor_version":"1",
+                    "path":source,"start_line":1,"start_column":1,"end_line":1,"end_column":2,
+                    "properties":{}}]}}));
+        }
+        for path in PYTHON_PATHS {
+            let skipped = skipped.contains(&path);
+            events.push(
+                json!({"event":"file_completed","path":path,"discovered_sites":0,
+                "emitted_sites":0,"skipped_sites":0,"skipped":skipped,
+                "reason":skipped.then_some("unread")}),
+            );
+        }
+        let (all, skipped) = (PYTHON_PATHS.len(), skipped.len());
+        let coverage = json!({"profiles":1,"files_discovered":all,
+            "files_analyzed":all - skipped,"files_skipped":skipped,"dependency_sites":0,"resolved":0,"candidates":0,"external":0,
+            "unresolved":0,"unsupported_syntax":0,"project_code_executed":false,
+            "completeness":[],"reasons":["files-skipped"]});
+        events.push(
+            json!({"event":"profile_completed","profile_id":"python:base",
+            "coverage":coverage}),
+        );
+        events.push(json!({"event":"scan_completed","coverage":coverage}));
+        number_events(&mut events, "python");
+        events
+    }
+
+    #[test]
+    fn a_part_holds_the_tests_that_a_conftest_applies_to() -> anyhow::Result<()> {
+        let imports = [("app/tests/conftest.py", "app/models.py")];
+        let checks = "app/tests/unit/checks.py";
+        let events = python_events(&imports, &[checks], &["app/tests/helpers.py"]);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("graph.db");
+        let mut store = Store::open(&path)?;
+        store.start_scan("scan", directory.path(), false)?;
+        store.ingest_events(&events.iter().collect::<Vec<_>>())?;
+        store.finish_scan("scan", "completed", None, true)?;
+        drop(store);
+        let service = DepgraphService::new(DepgraphServiceConfig::new(
+            directory.path(),
+            &path,
+            DepgraphCapabilitySet::read_only(),
+            DepgraphServiceLimits::default(),
+        )?);
+        let token = CancellationToken::new();
+        let tests_affected_by = |selector: &str| -> anyhow::Result<Vec<String>> {
+            PARTS_READ.set(0);
+            READ_WHOLE_SNAPSHOTS.set(false);
+            let filters = ImpactFilters::new(None, Vec::new(), Vec::new(), 100, 100)?;
+            let request = ImpactRequest::try_new(selector.to_owned(), None, filters)?;
+            let mut snapshot = service.start_snapshot_request_for_scan("scan", &token)?;
+            let answer = service.affected_tests(&mut snapshot, &request, &token)?;
+            assert_eq!(PARTS_READ.get(), 1, "{selector}");
+            Ok(answer.file_paths)
+        };
+        let app = [
+            "app/tests/helpers.py",
+            "app/tests/test_app.py",
+            "app/tests/unit/checks.py",
+        ];
+        assert_eq!(tests_affected_by("app/models.py")?, app);
+        assert_eq!(tests_affected_by("app/tests/conftest.py")?, app);
+        assert_eq!(
+            tests_affected_by("conftest.py")?,
+            [&app[..], &["tests/other_test.py"]].concat()
+        );
+        // A file that only helps tests cannot be run.
+        let helper = "app/tests/unit/__init__.py";
+        assert_eq!(tests_affected_by(helper)?, [helper]);
+        assert_eq!(tests_affected_by(&format!("id:file:{checks}"))?, [checks]);
+        Ok(())
     }
 }

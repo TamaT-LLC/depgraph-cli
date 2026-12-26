@@ -577,8 +577,25 @@ fn package_id(node: &NodeRecord) -> Option<&str> {
 }
 
 /// `graph` 上の影響から [`select_affected_tests`] が選ぶときに読む行を足す。
+/// `index` は、影響の経路がたどる辺があるときに渡す。
 /// 選び方を変えるときは、ここで読む行も合わせる。
 pub(crate) fn add_test_records(
+    source: &QueryGraphSource<'_>,
+    index: Option<&EdgeIndex>,
+    graph: &mut GraphSnapshot,
+    mappings: &[ChangedNodeMapping],
+    cancellation: &CancellationToken,
+) -> anyhow::Result<()> {
+    if let Some(index) = index {
+        add_test_edges(source, index, graph, mappings, cancellation)?;
+    }
+    add_pytest_files(source, graph, mappings, cancellation)?;
+    let packages = graph.nodes.iter().filter_map(package_id);
+    let packages = packages.map(str::to_owned).collect::<BTreeSet<_>>();
+    source.add_nodes(graph, packages.iter().map(String::as_str))
+}
+
+fn add_test_edges(
     source: &QueryGraphSource<'_>,
     index: &EdgeIndex,
     graph: &mut GraphSnapshot,
@@ -601,10 +618,40 @@ pub(crate) fn add_test_records(
     if !removed_test_paths(mappings, cancellation)?.is_empty() {
         edges.extend(edges_from(Some(BUILD_UNIT), |axes| axes.kind == CONTAINS));
     }
-    let packages = graph.nodes.iter().filter_map(package_id);
-    let packages = packages.map(str::to_owned).collect::<BTreeSet<_>>();
-    source.add_edges(graph, index, &edges)?;
-    source.add_nodes(graph, packages.iter().map(String::as_str))
+    source.add_edges(graph, index, &edges)
+}
+
+/// [`pytest_files`] が、影響または変更のあったファイルと、conftest.py の適用範囲について
+/// 全体と同じ答えを返すための行を足す。
+fn add_pytest_files(
+    source: &QueryGraphSource<'_>,
+    graph: &mut GraphSnapshot,
+    mappings: &[ChangedNodeMapping],
+    cancellation: &CancellationToken,
+) -> anyhow::Result<()> {
+    let changed = mappings
+        .iter()
+        .filter_map(|mapping| mapping.change.new_path.as_deref());
+    let paths = graph
+        .nodes
+        .iter()
+        .filter_map(path_of)
+        .chain(changed)
+        .filter(|path| path.ends_with(".py"))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    let mut directories = changed_conftest_directories(mappings, cancellation)?;
+    directories.extend(paths.iter().filter_map(|path| conftest_directory(path)));
+    if paths.is_empty() && directories.is_empty() {
+        return Ok(());
+    }
+    source.add_files_ending_with(graph, ".py", |node| {
+        (node.kind == "file" || may_declare_python_test(node))
+            && path_of(node).is_some_and(|path| {
+                paths.contains(path)
+                    || ancestor_directories(path).any(|directory| directories.contains(directory))
+            })
+    })
 }
 
 /// 同じノードへの複数経路は最短を残し、到達元はすべて保持する。
