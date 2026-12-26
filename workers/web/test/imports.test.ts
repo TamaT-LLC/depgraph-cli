@@ -1593,6 +1593,53 @@ function returnedFromJsDoc() {}
   assert.equal(jsResult.parseErrors.length, 0);
 });
 
+test("comments that name a file are type-only imports", async () => {
+  const sources = new Map([
+    ["src/main.ts", `/// <reference path="./globals.d.ts" />
+/// <reference path='sibling.d.ts' />
+/// <reference types="node" />
+/// <reference lib="dom" />
+export const value = 1;
+/// <reference path="./late.d.ts" />
+`],
+    ["src/tag.js", `/** @import { T } from "./a.js" */
+/** @type {T} */ export const value = 1;
+/**
+ * @import D, * as N from './b.js'
+ * @import {
+ *   U
+ * } from "./c.js"
+ * Prose such as import { X } from "./prose.js" is no tag.
+ */
+export const other = import("./runtime.js");
+/** @import E from "./end.js" */
+`],
+  ]);
+  const analysis = await analyzeTypeScriptProject(sources);
+  const extracted = [...sources].map(([file, source]) => {
+    const { dependencies, parseErrors } = extractDependencies(
+      `/repo/${file}`, file, source, analysis.typeOnlyDependencyRanges.get(file), undefined, analysis.commentDependencies.get(file),
+    );
+    assert.deepEqual(parseErrors, []);
+    return dependencies.map(({ kind, edgeKind, specifier, typeOnly, evidence }) => (
+      `${evidence.start_line}:${evidence.start_column}-${evidence.end_line}:${evidence.end_column} ${kind} ${edgeKind} ${specifier} ${typeOnly}`
+    ));
+  });
+  assert.deepEqual(extracted, [
+    [
+      "1:22-1:36 type_import imports ./globals.d.ts true",
+      "2:22-2:34 type_import imports ./sibling.d.ts true",
+    ],
+    [
+      "1:5-1:32 type_import imports ./a.js true",
+      "4:4-4:35 type_import imports ./b.js true",
+      "5:4-7:19 type_import imports ./c.js true",
+      "10:22-10:44 dynamic_import lazy_imports ./runtime.js false",
+      "11:5-11:30 type_import imports ./end.js true",
+    ],
+  ]);
+});
+
 test("const assertions are not parser diagnostics or named type dependencies", async () => {
   const source = `
 export const scalar = "red" as const;

@@ -6,7 +6,7 @@ import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFa
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
-import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
+import type { CommentDependency, TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   canonicalizeCondition,
   compareUtf8,
@@ -819,6 +819,7 @@ export function extractDependencies(
   source: string,
   parserTypeOnlyRanges: readonly TypeOnlyDependencyRange[] = [],
   preScannedTokens?: readonly TypeScriptSyntaxToken[],
+  commentDependencies: readonly CommentDependency[] = [],
 ): {
   dependencies: RawDependency[];
   parseErrors: Array<{ message: string; evidence: Evidence }>;
@@ -1006,6 +1007,9 @@ export function extractDependencies(
       "imports",
       true,
     );
+  }
+  for (const { startOffset, endOffset, specifier } of commentDependencies) {
+    add(startOffset, endOffset, startOffset, endOffset, specifier, "type_import", "imports", true);
   }
   dependencies.sort((left, right) => (
     left.evidence.start_line - right.evidence.start_line

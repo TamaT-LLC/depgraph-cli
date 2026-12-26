@@ -53,7 +53,7 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
             }
             continue;
         }
-        if jsdoc {
+        if jsdoc && !(import && index > 0 && tokens[index - 1].punct(b'@')) {
             continue;
         }
         if import && let Some(Token::Literal(value)) = rest.first() {
@@ -121,6 +121,10 @@ fn code_tokens<'a>(
             b'/' if bytes.get(*at) == Some(&b'/') => {
                 while *at < bytes.len() && bytes[*at] != b'\n' {
                     *at += 1;
+                }
+                // TypeScript reads a reference only before the first statement.
+                if depth == 0 && tokens.is_empty() {
+                    imports.extend(referenced_path(&text[start..*at]));
                 }
             }
             b'/' if bytes.get(*at) == Some(&b'*') => {
@@ -226,6 +230,23 @@ fn code_tokens<'a>(
         }
     }
     Ok(())
+}
+
+/// The file that `/// <reference path="..." />` names, as a relative specifier.
+fn referenced_path(comment: &str) -> Option<String> {
+    let attributes = comment
+        .strip_prefix("///")?
+        .trim_start()
+        .strip_prefix("<reference")?;
+    let (_, value) = attributes.split_once("path")?;
+    let value = value.trim_start().strip_prefix('=')?.trim_start();
+    let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\''))?;
+    let (path, _) = value[1..].split_once(quote)?;
+    Some(if path.starts_with(['.', '/']) {
+        path.to_owned()
+    } else {
+        format!("./{path}")
+    })
 }
 
 fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
@@ -426,12 +447,18 @@ mod tests {
             const staticTemplate = import(`./static-template`);
             /** @type {import('type-package').Config} */
             const config = {};
+            /**
+             * @import { Tagged } from './jsdoc-tag'
+             * Prose such as import value from 'jsdoc-prose' is no tag.
+             */
+            /// <reference path="./after-the-first-statement.d.ts" />
         "#,
         )?;
         assert_eq!(
             imports,
             [
                 "./commonjs",
+                "./jsdoc-tag",
                 "./lazy",
                 "./re-export",
                 "./side-effect",
@@ -440,6 +467,23 @@ mod tests {
                 "actual-package",
                 "type-package"
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_referenced_paths_before_the_first_statement() -> Result<()> {
+        assert_eq!(
+            extract(
+                r#"// A plain comment, as <reference path="./plain.d.ts" />
+                /// <reference path="./globals.d.ts" />
+                ///<reference  path = 'sibling.d.ts'/>
+                /// <reference types="node" />
+                /// <reference lib="dom" />
+                const value = 1;
+                /// <reference path="./late.d.ts" />"#
+            )?,
+            ["./globals.d.ts", "./sibling.d.ts"]
         );
         Ok(())
     }
