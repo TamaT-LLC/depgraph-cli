@@ -142,6 +142,14 @@ impl CargoInputMirror {
         let reachable =
             reachable_document_positions(&original_root, entry_index, documents, index)?;
 
+        let inherited_dependencies: BTreeSet<_> = reachable
+            .iter()
+            .flat_map(|&position| dependency_tables(&documents[position].value))
+            .filter_map(Value::as_table)
+            .flatten()
+            .filter(|(_, dependency)| is_inherited(dependency))
+            .map(|(name, _)| name.as_str())
+            .collect();
         let mut placeholders = BTreeSet::new();
         let mut sanitized = Vec::with_capacity(reachable.len());
         for &position in &reachable {
@@ -154,6 +162,7 @@ impl CargoInputMirror {
                     documents,
                     index,
                     &mut placeholders,
+                    &inherited_dependencies,
                     position == cargo_root_position,
                 )?,
             ));
@@ -478,18 +487,7 @@ fn add_reachable_manifest_paths(
         own_workspace = Some(workspace);
     }
 
-    let dependency_kinds = ["dependencies", "dev-dependencies", "build-dependencies"];
-    let mut tables: Vec<_> = dependency_kinds
-        .iter()
-        .filter_map(|key| document.value.get(*key))
-        .collect();
-    if let Some(targets) = document.value.get("target").and_then(Value::as_table) {
-        tables.extend(
-            targets
-                .values()
-                .flat_map(|target| dependency_kinds.iter().filter_map(|key| target.get(*key))),
-        );
-    }
+    let mut tables = dependency_tables(&document.value);
     // Of the workspace of a dependency, Cargo only reads what is inherited.
     if cargo_root {
         tables.extend(
@@ -512,12 +510,29 @@ fn add_reachable_manifest_paths(
 /// Whether a manifest takes a value such as `version.workspace = true` from the
 /// root of its workspace. The mirror removes lints, so they do not count.
 fn inherits_from_workspace(value: &Value) -> bool {
-    value.as_table().is_some_and(|table| {
-        table.get("workspace").and_then(Value::as_bool) == Some(true)
-            || table
+    is_inherited(value)
+        || value.as_table().is_some_and(|table| {
+            table
                 .iter()
                 .any(|(key, value)| key != "lints" && inherits_from_workspace(value))
-    })
+        })
+}
+
+fn is_inherited(value: &Value) -> bool {
+    value.get("workspace").and_then(Value::as_bool) == Some(true)
+}
+
+/// The dependency tables of a package, also those for a target platform.
+fn dependency_tables(manifest: &Value) -> Vec<&Value> {
+    let targets = manifest.get("target").and_then(Value::as_table);
+    std::iter::once(manifest)
+        .chain(targets.into_iter().flat_map(|targets| targets.values()))
+        .flat_map(|parent| {
+            ["dependencies", "dev-dependencies", "build-dependencies"]
+                .into_iter()
+                .filter_map(|key| parent.get(key))
+        })
+        .collect()
 }
 
 fn add_dependency_specs(
@@ -535,9 +550,8 @@ fn add_dependency_specs(
         )
     })?;
     for (name, dependency) in dependencies {
-        let is_inherited = dependency.get("workspace").and_then(Value::as_bool) == Some(true);
         let (document, dependency) = match own_workspace {
-            Some(workspace) if is_inherited => {
+            Some(workspace) if is_inherited(dependency) => {
                 let inherited = workspace
                     .value
                     .get("workspace")
@@ -580,6 +594,7 @@ fn sanitize_manifest(
     documents: &[ManifestDocument],
     index: &DocumentIndex,
     placeholders: &mut BTreeSet<PathBuf>,
+    inherited_dependencies: &BTreeSet<&str>,
     cargo_root: bool,
 ) -> MirrorResult<Value> {
     let mut value = document.value.clone();
@@ -641,9 +656,15 @@ fn sanitize_manifest(
             rewrite_workspace_paths(root, document, documents, index, workspace)?;
         } else {
             // Only inherited values are read from the workspace of a
-            // dependency, so its members need not be admitted.
+            // dependency, so nothing else in it need be admitted.
             for key in ["members", "default-members", "exclude"] {
                 workspace.remove(key);
+            }
+            if let Some(dependencies) = workspace
+                .get_mut("dependencies")
+                .and_then(Value::as_table_mut)
+            {
+                dependencies.retain(|name, _| inherited_dependencies.contains(name));
             }
         }
         rewrite_dependency_key(root, document, index, workspace, "dependencies")?;

@@ -78,7 +78,7 @@ pub(crate) fn resolve_cargo_workspaces(
             (document.rel_path.as_str(), workspace_root)
         })
         .collect();
-    let mut workspaces = Vec::new();
+    let mut workspaces: Vec<CargoWorkspace> = Vec::new();
     let mut locks = Vec::new();
     let mut lockfiles = BTreeMap::new();
     let mut repository_identity = None;
@@ -94,12 +94,15 @@ pub(crate) fn resolve_cargo_workspaces(
         .map(|workspace_root| workspace_root.rel_path.as_str())
         .collect();
     // A dependency is only a root when no workspace turns out to use it, as in
-    // a cycle of dependencies.
+    // a cycle of dependencies, or when Cargo cannot read those that do.
     for workspace_root in roots.into_iter().chain(dependency_roots) {
         let root_path = workspace_root.rel_path.as_str();
         let has_user = resolved_packages
             .get(&workspace_root.rel_dir)
-            .is_some_and(|package| !package.user_workspaces.is_empty());
+            .is_some_and(|package| {
+                let mut users = package.user_workspaces.iter();
+                users.any(|user: &usize| workspaces[*user].metadata_succeeded)
+            });
         if shared_manifests.contains(root_path) && has_user {
             continue;
         }

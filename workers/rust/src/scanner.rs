@@ -555,9 +555,6 @@ fn scan_with_shared_site_evidence(
             );
         } else {
             state.reasons.insert("cargo-metadata-fallback".into());
-            state
-                .reasons
-                .insert("rust-hir-crate-graph-unavailable".into());
             state.add_diagnostic(
                 DiagnosticSeverity::Warning,
                 "CARGO_METADATA_FALLBACK",
@@ -566,14 +563,7 @@ fn scan_with_shared_site_evidence(
                 None,
                 "cargo-metadata-fallback",
             );
-            state.add_diagnostic(
-                DiagnosticSeverity::Warning,
-                "RUST_HIR_CRATE_GRAPH_UNAVAILABLE",
-                "a confined Cargo crate graph was unavailable; HIR remains disabled for the packages of this manifest and syntax analysis continues",
-                manifest_path,
-                None,
-                "rust-hir-crate-graph-unavailable",
-            );
+            state.record_missing_crate_graph(&workspace.manifest_path);
         }
     }
     for document in &cargo.unlisted_documents {
@@ -1397,20 +1387,26 @@ impl State {
                 Err(error) => self.record_hir_project_error(&error, false),
             }
         }
-        if usable.len() > 1 && usable.len() < workspaces.len() {
-            match self.build_model_of_workspaces(cargo, &usable, sources, sysroot) {
-                Ok(model) => return Ok(model),
-                Err(usable_error) => error = usable_error,
+        let mut is_untried = usable.len() < workspaces.len();
+        while usable.len() > 1 {
+            if is_untried {
+                match self.build_model_of_workspaces(cargo, &usable, sources, sysroot) {
+                    Ok(model) => return Ok(model),
+                    Err(usable_error) => error = usable_error,
+                }
             }
-        }
-        let Some(first) = usable.pop_first() else {
-            return Err(error);
-        };
-        if !usable.is_empty() {
-            // They fail only in combination, so the first one is kept.
+            // They fail only in combination.
             self.record_hir_project_error(&error, false);
+            for workspace in conflicting_workspaces(cargo, &usable, error.path.as_deref()) {
+                usable.remove(&workspace);
+                self.record_missing_crate_graph(&cargo.workspaces[workspace].manifest_path);
+            }
+            is_untried = true;
         }
-        self.build_model_of_workspaces(cargo, &BTreeSet::from([first]), sources, sysroot)
+        if usable.is_empty() {
+            return Err(error);
+        }
+        self.build_model_of_workspaces(cargo, &usable, sources, sysroot)
     }
 
     /// Checks whether a workspace has a model on its own.
@@ -1648,6 +1644,20 @@ impl State {
             error.path.as_deref(),
             None,
             identity,
+        );
+    }
+
+    /// Records that a workspace is not in the project model.
+    fn record_missing_crate_graph(&mut self, manifest_path: &str) {
+        self.reasons
+            .insert("rust-hir-crate-graph-unavailable".into());
+        self.add_diagnostic(
+            DiagnosticSeverity::Warning,
+            "RUST_HIR_CRATE_GRAPH_UNAVAILABLE",
+            "a confined Cargo crate graph was unavailable; HIR remains disabled for the packages of this manifest and syntax analysis continues",
+            Some(manifest_path),
+            None,
+            "rust-hir-crate-graph-unavailable",
         );
     }
 
@@ -4804,6 +4814,32 @@ fn unsupported_edition(package: &Package) -> Option<(&str, &str)> {
         .map(|target| (target.src_path.as_str(), target.edition.as_str()))
         .chain([(package.manifest_path.as_str(), package.edition.as_str())])
         .find(|(_, edition)| !supported_rust_edition(edition))
+}
+
+/// The workspaces to leave out when they have no model together, so that one of
+/// those that use the package of the failing path stays. When the path does not
+/// tell, only the first workspace stays.
+fn conflicting_workspaces(
+    cargo: &CargoWorkspaces,
+    workspaces: &BTreeSet<usize>,
+    failing_path: Option<&str>,
+) -> Vec<usize> {
+    let users = failing_path.and_then(|path| {
+        let package = cargo
+            .packages
+            .iter()
+            .filter(|package| {
+                package.rel_dir == "." || Path::new(path).starts_with(&package.rel_dir)
+            })
+            .max_by_key(|package| package.dir.components().count())?;
+        let mut users = package.user_workspaces.clone();
+        users.retain(|workspace| workspaces.contains(workspace));
+        users.sort_unstable();
+        (users.len() > 1).then_some(users)
+    });
+    users
+        .unwrap_or_else(|| workspaces.iter().copied().collect())
+        .split_off(1)
 }
 
 /// The packages of some workspaces as the project model takes them, and the

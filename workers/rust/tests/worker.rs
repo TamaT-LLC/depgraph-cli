@@ -5192,6 +5192,103 @@ fn issue_795_a_member_below_another_workspace_stays_a_member() {
 }
 
 #[test]
+fn issue_795_a_shared_package_is_analyzed_when_cargo_cannot_read_its_user() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(&temp.path().join("common"), "common", "");
+    fs::create_dir(temp.path().join("server")).unwrap();
+    // The confined mirror does not take a glob.
+    fs::write(
+        temp.path().join("server/Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    write_independent_package(
+        &temp.path().join("server/crates/api"),
+        "api",
+        "[dependencies]\ncommon = { path = \"../../../common\" }\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FALLBACK"),
+        ["server/Cargo.toml"]
+    );
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["aaa/src/lib.rs", "common/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_broken_entry_that_nobody_inherits_does_not_reach_a_dependent() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = temp.path().join("main");
+    fs::create_dir(&main).unwrap();
+    // `missing` makes the metadata of `main` itself fail.
+    fs::write(
+        main.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.dependencies]\nb = { path = \"b\" }\nmissing = { path = \"../../missing\" }\n",
+    )
+    .unwrap();
+    write_independent_package(&main.join("a"), "a", "[dependencies]\nb.workspace = true\n");
+    write_independent_package(&main.join("b"), "b", "");
+    write_independent_package(
+        &temp.path().join("tool"),
+        "tool",
+        "[dependencies]\na = { path = \"../main/a\" }\n[workspace]\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["tool/Cargo.toml"]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FALLBACK"),
+        ["main/Cargo.toml"]
+    );
+}
+
+#[test]
+fn issue_795_workspaces_that_conflict_do_not_stop_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, manifest_tail) in [
+        ("aaa", ""),
+        (
+            "u1",
+            "[dependencies]\nshared = { path = \"../shared\", features = [\"a\"] }\n",
+        ),
+        (
+            "u2",
+            "[dependencies]\nshared = { path = \"../shared\", features = [\"b\"] }\n",
+        ),
+        ("shared", "[features]\na = []\nb = []\n"),
+        ("zzz", ""),
+    ] {
+        write_independent_package(&temp.path().join(name), name, manifest_tail);
+    }
+    // HIR supports each feature, but not both.
+    fs::write(
+        temp.path().join("shared/src/lib.rs"),
+        "#![cfg_attr(all(feature = \"a\", feature = \"b\"), no_core)]\nmod dep;\npub fn u() { dep::f(); }\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from([
+            "aaa/src/lib.rs",
+            "shared/src/lib.rs",
+            "u1/src/lib.rs",
+            "zzz/src/lib.rs"
+        ])
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_HIR_CRATE_GRAPH_UNAVAILABLE"),
+        ["u2/Cargo.toml"]
+    );
+}
+
+#[test]
 fn issue_795_a_directory_of_vendored_packages_is_still_analyzed() {
     let temp = tempfile::tempdir().unwrap();
     for name in ["a", "b"] {

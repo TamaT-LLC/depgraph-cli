@@ -890,6 +890,8 @@ fn listed_targets(
     default_dir: &str,
     found: &[(String, String)],
 ) -> Vec<Target> {
+    let has_library = document.value.get("lib").is_some()
+        || (finds_library(&document.value) && document.dir.join("src/lib.rs").is_file());
     let entries = document.value.get(kind).and_then(Value::as_array);
     let entries = entries.into_iter().flatten().filter_map(Value::as_table);
     entries
@@ -902,7 +904,14 @@ fn listed_targets(
                 let mut same_name = found.iter().filter(|(found_name, _)| found_name == name);
                 match (same_name.next(), same_name.next()) {
                     (Some((_, path)), None) => path.clone(),
-                    // The 2015 edition falls back to `src/main.rs` for any name.
+                    // The 2015 edition has older places to fall back to.
+                    _ if kind == "bin"
+                        && edition == "2015"
+                        && !has_library
+                        && document.dir.join(format!("src/{name}.rs")).is_file() =>
+                    {
+                        format!("src/{name}.rs")
+                    }
                     _ if kind == "bin"
                         && edition == "2015"
                         && document.dir.join("src/main.rs").is_file() =>
