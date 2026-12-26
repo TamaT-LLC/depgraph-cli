@@ -79,7 +79,11 @@ fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
             let arguments = markup[start + loader.len()..].trim_start();
             if arguments.starts_with('(') || arguments.starts_with(".meta.glob") {
                 collect_code(&markup[start..end], imports)?;
-                end = start;
+                // The type argument of `glob<typeof import("./page")>(…)` does not end the glob.
+                let before = markup[..start].trim_end();
+                if !(before.ends_with('<') || before.ends_with("typeof")) {
+                    end = start;
+                }
             }
         }
     }
@@ -218,9 +222,10 @@ fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
     }
     // Type arguments, as in `glob<typeof import("./page")>("./*.ts")`, have calls too.
     let open = if rest.first().is_some_and(|token| token.punct(b'<')) {
-        rest.windows(2)
-            .position(|pair| pair[0].punct(b'>') && pair[1].punct(b'('))
-            .map_or(rest.len(), |close| close + 1)
+        // An arrow, as in `glob<() => () => void>(…)`, does not close them.
+        rest.windows(3)
+            .position(|three| !three[0].punct(b'=') && three[1].punct(b'>') && three[2].punct(b'('))
+            .map_or(rest.len(), |before| before + 2)
     } else {
         0
     };
@@ -635,6 +640,7 @@ mod tests {
             const source = import.source('./source.wasm', {});
             const meta = import.meta('./meta-is-not-a-loader');
             const pages = import.meta.glob<typeof import('./glob-types')>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
+            const loaders = import.meta.glob<() => () => void>("./loaders/*.ts");
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -658,6 +664,7 @@ mod tests {
                 "./glob-types",
                 "./jsdoc-tag",
                 "./lazy",
+                "./loaders/*",
                 "./re-export",
                 "./side-effect",
                 "./source.wasm",
@@ -709,7 +716,7 @@ import Card from "./Card.astro";
 // Don't use import("./in-comment").
 ---
 <p>it's</p>
-{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}{import.meta.glob("./globbed/*.astro")}
+{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}{import.meta.glob<typeof import("./glob-types")>("./globbed/*.astro")}
 <script src="./self-closing.ts" /><p>it's</p>{import("./after-script")}
 <script>import { track } from "./track"; import "./effect";</script>
 <script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>
@@ -731,6 +738,7 @@ import Card from "./Card.astro";
                 "./compared",
                 "./double.ts",
                 "./effect",
+                "./glob-types",
                 "./globbed/*",
                 "./hoisted.ts",
                 "./import-map",

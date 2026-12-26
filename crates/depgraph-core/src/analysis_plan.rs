@@ -2708,9 +2708,12 @@ fn add_static_source_imports(
         };
         for specifier in imports {
             if adapter == AnalysisAdapter::Web
-                && let Some(directory) = globbed_directory(path, &specifier, files)
+                && let Some(directory) = specifier.strip_suffix("/*")
             {
-                let mut targets: Vec<_> = web_units_of_directory(&directory, units)
+                let mut targets: Vec<_> = globbed_directories(path, directory, files, units)
+                    .iter()
+                    .flat_map(|directory| web_units_of_directory(directory, units))
+                    .collect::<BTreeSet<_>>()
                     .into_iter()
                     .map(|id| (Some(id), AnalysisDependencyResolution::Resolved))
                     .collect();
@@ -2836,21 +2839,38 @@ fn add_static_source_imports(
     Ok(())
 }
 
-/// The directory of a specifier that ends with `/*`, as `import.meta.glob` gives.
-fn globbed_directory(
+/// The places in the repository of a directory that `import.meta.glob` names. The
+/// worker skips a package without a name when its manifest only configures a
+/// directory. The plan does not read that, so it takes the package around it too.
+fn globbed_directories(
     source: &str,
-    specifier: &str,
+    directory: &str,
     files: &BTreeMap<String, FileKind>,
-) -> Option<String> {
-    let directory = specifier.strip_suffix("/*")?;
-    if specifier.starts_with('/') {
-        let root = web_project_roots(source, files).next()?;
-        return join_relative(root, directory.trim_start_matches('/'));
+    units: &[AnalysisUnit],
+) -> Vec<String> {
+    if directory.starts_with('.') {
+        return join_relative(parent_directory(source), directory)
+            .into_iter()
+            .collect();
     }
-    directory
-        .starts_with('.')
-        .then(|| join_relative(parent_directory(source), directory))
-        .flatten()
+    let is_unnamed_package = |root: &str| {
+        let manifest = format!("{root}/package.json");
+        !has_astro_config(root, files)
+            && units
+                .iter()
+                .any(|unit| unit.adapter == AnalysisAdapter::Web && unit.locator == manifest)
+    };
+    let mut roots = Vec::new();
+    for root in web_project_roots(source, files) {
+        roots.push(root);
+        if !is_unnamed_package(root) {
+            break;
+        }
+    }
+    roots
+        .into_iter()
+        .filter_map(|root| join_relative(root, directory.trim_start_matches('/')))
+        .collect()
 }
 
 /// The unit that holds the directory, and the units below it.

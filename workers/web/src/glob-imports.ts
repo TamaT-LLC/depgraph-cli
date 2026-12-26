@@ -52,22 +52,38 @@ function literalPatterns(tokens: readonly GlobToken[]): string[] | null {
 }
 
 const FILE_OPTIONS: ReadonlySet<string> = new Set(["base", "exhaustive"]);
+const PROPERTY_SEPARATORS: ReadonlySet<SyntaxKind | undefined> = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
+const BRACE_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([[SyntaxKind.OpenBraceToken, 1], [SyntaxKind.CloseBraceToken, -1]]);
 const EAGER_VALUES: ReadonlyMap<SyntaxKind | undefined, boolean> = new Map([
   [SyntaxKind.TrueKeyword, true],
   [SyntaxKind.FalseKeyword, false],
 ]);
 
+/** The indexes where the properties of the object start, without those of `{ query: { … } }`. */
+function propertyIndexes(object: readonly GlobToken[]): number[] {
+  let depth = 0;
+  return object.flatMap(({ kind }, index) => {
+    const isProperty = depth === 1 && PROPERTY_SEPARATORS.has(kindAt(object, index - 1));
+    depth += BRACE_DEPTHS.get(kind) ?? 0;
+    return isProperty ? [index] : [];
+  });
+}
+
 /** `base` and `exhaustive` change the files, and a spread can hold any option. */
-function isReadableObject(options: readonly GlobToken[]): boolean {
-  return hasKindAt(options, 0, SyntaxKind.OpenBraceToken)
-    && !options.some(({ kind, value }) => kind === SyntaxKind.DotDotDotToken || FILE_OPTIONS.has(value));
+function changesFiles({ kind, value }: GlobToken): boolean {
+  return kind === SyntaxKind.DotDotDotToken || FILE_OPTIONS.has(value);
+}
+
+function eagerValue(options: readonly GlobToken[], eagerIndex: number | undefined): boolean | null {
+  return eagerIndex === undefined ? false : EAGER_VALUES.get(kindAt(options, eagerIndex + 2)) ?? null;
 }
 
 /** Whether the options load the files eagerly, or `null` when they cannot be read. */
 function eagerOption(options: readonly GlobToken[]): boolean | null {
-  if (!isReadableObject(options)) return null;
-  const index = options.findIndex(({ value }) => value === "eager");
-  return index < 0 ? false : EAGER_VALUES.get(kindAt(options, index + 2)) ?? null;
+  if (!hasKindAt(options, 0, SyntaxKind.OpenBraceToken)) return null;
+  const properties = propertyIndexes(options);
+  if (properties.some((index) => changesFiles(options[index]!))) return null;
+  return eagerValue(options, properties.find((index) => options[index]!.value === "eager"));
 }
 
 /** The options after the patterns: `, { eager: true }`, a trailing comma or nothing. */
@@ -110,7 +126,8 @@ function fixedPrefix(pattern: string): string {
   return /^[^*?[\]{}()!+@|]*/u.exec(pattern)![0];
 }
 
-function locatedPattern(isNegated: boolean, from: string, relative: string): LocatedPattern {
+function locatedPattern(isNegated: boolean, from: string, text: string): LocatedPattern {
+  const relative = path.posix.normalize(text);
   const climbs = /^(?:\.\.\/)*/u.exec(relative)![0];
   const pattern = relative.slice(climbs.length);
   return { isNegated, directory: path.resolve(from, climbs), pattern, prefix: fixedPrefix(pattern) };
@@ -125,7 +142,7 @@ function locateFromRoot(isNegated: boolean, pattern: string, { repository, proje
 function locatePattern(text: string, directories: GlobDirectories): LocatedPattern | null {
   const isNegated = text.startsWith("!");
   const pattern = portablePattern(text.replace(/^!/u, ""));
-  if (/^\.{1,2}\//u.test(pattern)) return locatedPattern(isNegated, directories.source, path.posix.normalize(pattern));
+  if (/^\.{1,2}\//u.test(pattern)) return locatedPattern(isNegated, directories.source, pattern);
   return /^(?:\/|\*\*)/u.test(pattern) ? locateFromRoot(isNegated, pattern, directories) : null;
 }
 

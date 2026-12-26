@@ -1999,6 +1999,8 @@ test("import.meta.glob reads the literal patterns and whether they are eager", (
     'import.meta.glob("./*.ts", { exhaustive: true })',
     'import.meta.glob("./*.ts", { eager })',
   ]) assert.equal(globOf(call), "dynamic_import lazy_imports computed", call);
+  assert.equal(globOf('import.meta.glob("./*.ts", { import: "base", query: { eager: true } })'), "dynamic_import lazy_imports ./*.ts");
+  assert.equal(globOf('import.meta.glob("./*.ts", { import: "eager", "eager": true })'), "import imports ./*.ts");
   const typed = extractDependencies("/repo/main.ts", "main.ts", 'import.meta.glob<typeof import("./types")>("./a/*.ts", { import: "default" }); import("./next");');
   assert.deepEqual(typed.dependencies.map(({ specifier, globPatterns }) => globPatterns?.join() ?? specifier), ["./a/*.ts", "./types", "./next"]);
   const other = extractDependencies("/repo/main.ts", "main.ts", "import.meta.glob; import.meta.globs('./*.ts'); vite.import.meta.glob('./*.ts');");
@@ -2035,6 +2037,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   assert.deepEqual(await sitesOf("./**/*.ts"), ["resolved ./a.ts", "resolved ./deep/b.ts"]);
   assert.deepEqual(await sitesOf("../pages/*.{ts,md}", "!../pages/two.ts"), ["resolved ../pages/one.ts", "resolved ../pages/post.md"]);
   assert.deepEqual(await sitesOf("/src/pages/*.ts", "!**/one.ts"), ["resolved ../pages/two.ts"]);
+  assert.deepEqual(await sitesOf("/src//docs/../pages/two.ts"), ["resolved ../pages/two.ts"]);
   assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
   assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
   assert.deepEqual(await sitesOf("../\\[id\\]/*.(ts|js)"), ["resolved ./a.ts"]);

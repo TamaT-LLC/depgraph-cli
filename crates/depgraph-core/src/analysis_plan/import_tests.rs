@@ -1166,10 +1166,21 @@ fn a_glob_depends_on_every_package_that_can_hold_its_files() -> Result<()> {
         import.meta.glob("/pages/*.ts");
         "#,
     )?;
+    // This manifest makes a unit of its own, but the project root stays above it.
+    write(
+        temp.path(),
+        "packages/app/esm/package.json",
+        r#"{"type":"module"}"#,
+    )?;
+    write(
+        temp.path(),
+        "packages/app/esm/main.ts",
+        r#"import.meta.glob("/pages/*.ts");"#,
+    )?;
     let plan = plan(temp.path())?;
     let app = executable(&plan, "packages/app");
-    let targets = |specifier: &str| -> Vec<&str> {
-        let mut roots: Vec<_> = references(app, specifier)
+    let targets = |unit, specifier: &str| -> Vec<&str> {
+        let mut roots: Vec<_> = references(unit, specifier)
             .into_iter()
             .map(|reference| {
                 let target = reference.target_unit_id.as_deref().unwrap();
@@ -1179,15 +1190,20 @@ fn a_glob_depends_on_every_package_that_can_hold_its_files() -> Result<()> {
         roots.sort_unstable();
         roots
     };
-    let every = targets("../*");
+    let every = targets(app, "../*");
     assert!(
         ["packages/a", "packages/app", "packages/b"]
             .iter()
             .all(|root| every.contains(root)),
         "{every:?}"
     );
-    assert_eq!(targets("../a/pages/*"), ["packages/a"]);
-    assert_eq!(targets("/pages/*"), ["packages/app"]);
+    assert_eq!(targets(app, "../a/pages/*"), ["packages/a"]);
+    assert_eq!(targets(app, "/pages/*"), ["packages/app"]);
+    let esm = executable(&plan, "packages/app/esm");
+    assert_eq!(
+        targets(esm, "/pages/*"),
+        ["packages/app", "packages/app/esm"]
+    );
     assert!(!app.unknown_dependencies);
     Ok(())
 }
