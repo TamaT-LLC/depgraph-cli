@@ -4537,6 +4537,11 @@ fn issue_795_a_package_that_its_workspace_does_not_list_is_reported_as_skipped()
         ]
     );
     assert_eq!(result.coverage.files_skipped, 3);
+    // Cargo cannot build the fixture, so it takes nothing away from the rest.
+    assert_eq!(
+        result.coverage.completeness,
+        [CompletenessLevel::SyntaxComplete]
+    );
     assert_eq!(
         files_with_resolved_calls(&result),
         BTreeSet::from(["src/lib.rs"])
@@ -5285,6 +5290,28 @@ fn issue_795_workspaces_that_conflict_do_not_stop_the_others() {
     assert_eq!(
         diagnostic_paths(&result, "RUST_HIR_CRATE_GRAPH_UNAVAILABLE"),
         ["u2/Cargo.toml"]
+    );
+}
+
+#[test]
+fn issue_795_a_file_that_another_workspace_includes_keeps_its_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(temp.path(), "app", "[workspace]\nexclude = [\"fuzz\"]\n");
+    let fuzz = temp.path().join("fuzz");
+    write_independent_package(&fuzz, "fuzz", "");
+    fs::write(
+        fuzz.join("src/lib.rs"),
+        "#[path = \"../../src/lib.rs\"]\nmod app;\nmod dep;\npub fn u() { dep::f(); }\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["fuzz/src/lib.rs", "src/lib.rs"])
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_HIR_SOURCE_CONTEXT_AMBIGUOUS"),
+        ["src/dep.rs", "src/lib.rs"]
     );
 }
 

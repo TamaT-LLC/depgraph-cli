@@ -870,7 +870,12 @@ impl State {
         coverage.reasons.sort();
         coverage.reasons.dedup();
 
-        let syntax_complete = coverage.files_skipped == 0 && coverage.unsupported_syntax == 0;
+        // Cargo refuses to build an unlisted package, so its files are missing
+        // from no build that the graph describes.
+        let syntax_complete = coverage.unsupported_syntax == 0
+            && files.iter().all(|file| {
+                !file.skipped || file.reason.as_deref() == Some(UNLISTED_PACKAGE_REASON)
+            });
         if syntax_complete {
             coverage
                 .completeness
@@ -1866,6 +1871,7 @@ impl State {
                 krate.key.clone(),
                 SemanticCrateContext {
                     package_locator: package_locator(package),
+                    is_in_primary_workspace: package.is_in_primary_workspace,
                     module_nodes,
                     ambiguous_module_paths,
                     cfg: krate.cfg.clone(),

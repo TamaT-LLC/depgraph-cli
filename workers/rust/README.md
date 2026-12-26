@@ -324,6 +324,8 @@ tree is additionally required for exact standard-library resolution and
 | A release artifact/component is missing, changed, added to a checked tree, or symlinked; or the Rust backend manifest/handshake differs | The package verifier and core attestation reject the archive before analysis | `security_failed`, exit `4`, and no development/project/system backend or sysroot fallback |
 
 `syntax-complete` means all supported syntax dependency sites were classified.
+Skipped files rule it out, except those of a package that no workspace lists or
+excludes, because Cargo refuses to build it.
 It does not imply HIR resolution. The complete condition is the conjunction of
 `syntax-complete`, exact compatible HIR, `confined-cargo-metadata`, a `ready`
 project model, `import-type-call-graph-emitted`, semantic issue count `0`,
