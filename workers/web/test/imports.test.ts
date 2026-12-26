@@ -2171,9 +2171,12 @@ snapshots:
   const others = ["pnpm:@types/react@18.3.1", "pnpm:react@18.3.1"];
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${snapshots}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${snapshots}${packages}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
-  // A snapshot that cannot be read leaves the description of its version.
+  // The value of a snapshot can be on the line of its key.
   const reformatted = snapshots.replace(/ {2}react-dom.*:\n {4}dependencies:\n {6}react: 18.3.1\n/u, "  react-dom@18.3.1(react@18.3.1): {dependencies: {react: 18.3.1}}\n");
-  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${reformatted}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${reformatted}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // A description stays when no install of its version can be read.
+  const unread = snapshots.replace("react-dom@18.3.1(react@18.3.1):", "react-dom@18.3.1(react@18.3.1): &anchor");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unread}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
   const unmerged = snapshots.replace("  '@types", "<<<<<<< HEAD\n||||||| base\n=======\n>>>>>>> branch\n  '@types");
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unmerged}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
   // An install without the optional peer stays beside the one that has it.
@@ -2187,7 +2190,7 @@ snapshots:
   );
   // js-yaml writes a long key as `? key`.
   const longPeer = `(${"p".repeat(1_024)}@1.0.0)`;
-  const long = snapshots.replace("  react-dom", `  ? react-dom@18.3.1${longPeer}\n  : dependencies:\n      react: 18.3.1\n\n  react-dom`);
+  const long = snapshots.replace("  react-dom", `  ? react-dom@18.3.1${longPeer} # long\n  : dependencies:\n      react: 18.3.1\n\n  react-dom`);
   assert.deepEqual(
     await instances(`lockfileVersion: '9.0'\n\n${packages}${long}`),
     [others[0], `pnpm:react-dom@18.3.1${longPeer}`, "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]],

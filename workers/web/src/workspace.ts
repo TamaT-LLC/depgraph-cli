@@ -1196,14 +1196,14 @@ function lineBlocks(lines: readonly string[], startsBlock: (line: string) => boo
 }
 
 /**
- * The nested keys that have no value on their line, or `{}`. pnpm writes a key
- * of more than 1,024 characters as `? key`, with the value on the next line.
+ * The nested keys that hold a mapping, on their line or below it. pnpm writes a
+ * key of more than 1,024 characters as `? key`, with the value on the next line.
  */
 function pnpmBlockKeys(lines: readonly string[]): string[] {
   return lines
-    .map((line) => line.replace(/^(\s+)\? (.*)$/u, "$1$2:"))
-    .filter((line) => /^\s{2,}/u.test(line) && hasEmptyYamlValue(line))
-    .map((line) => unquoteLockScalar(line.match(YAML_KEY)![0].replace(/\s*:$/u, "")));
+    .map((line) => line.replace(/^(\s+)\? (.*?)(?:\s+#.*)?$/u, "$1$2:"))
+    .filter((line) => /^\s{2,}/u.test(line) && /^\s*(?:$|[{#])/u.test(line.replace(YAML_KEY, "")))
+    .map((line) => unquoteLockScalar(line.match(YAML_KEY)?.[0].replace(/\s*:$/u, "") ?? ""));
 }
 
 function withoutPnpmPeers(instance: string): string {
