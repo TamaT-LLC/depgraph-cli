@@ -11,6 +11,7 @@ use crate::{
     RUST_TOOLCHAIN_BASELINE,
     hir_sysroot::AttestedSysroot,
     manifest::{Dependency, DependencyKind, Package, Target, expanded_named_features},
+    workspaces::PRIMARY_WORKSPACE_INDEX,
 };
 use proc_macro2::TokenStream;
 use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, Symbol};
@@ -1837,10 +1838,13 @@ fn resolve_package_features(
                     continue;
                 }
                 // The package is analyzed as its own workspace builds it. A
-                // dependent in another workspace must not change its cfg.
+                // dependent in another workspace must not change its cfg. The
+                // primary workspace is the exception, so that the calls it
+                // makes with the features it turns on are resolved.
                 let dependency_package = &packages[dependency_index];
                 if dependency_package.workspace_member
                     && dependency_package.workspace_index != package.workspace_index
+                    && package.workspace_index != PRIMARY_WORKSPACE_INDEX
                 {
                     continue;
                 }

@@ -49,18 +49,23 @@ input.
 One scan root can hold any number of Cargo workspaces. Each `[workspace]`
 manifest, each package that its workspace excludes, and each package without a
 workspace above it is a workspace of its own, and the worker reads all of them.
+Two kinds of package without a `[workspace]` of their own are not: one that
+another package depends on by path belongs to the workspace of that package,
+unless all such packages are below it, as `fuzz` is; and the copies that
+`cargo vendor` writes are left out like other registry packages.
 The primary workspace is that of the root `Cargo.toml`, or else that of the
 first manifest; repository identity comes from it alone. `cargo metadata` runs
 once per workspace, so a workspace that falls back to its static manifests
 leaves the others on confined metadata. The packages of all workspaces with
 usable metadata go into one HIR project model.
 Each package keeps the features of its own workspace there: a dependent in
-another workspace does not turn features on or off. Only when the workspace of a
-package is not in the model do the features come from its dependents.
+another workspace does not turn features on or off. There are two exceptions:
+the primary workspace adds the features that it asks for, and when the workspace
+of a package is not in the model, the features come from its dependents.
 
 A package that is both a workspace of its own and a path dependency of another
-one is read through its own manifest. When it has no `Cargo.lock`, its
-dependency versions come from the lockfile of a workspace that depends on it.
+one is read through its own manifest. When a package has no `Cargo.lock` of its
+own, its dependency versions come from that of a workspace that depends on it.
 
 A `rust-toolchain` file below the scan root applies to the workspaces below it:
 another Rust release is reported and rules out `semantic-complete`, and a custom

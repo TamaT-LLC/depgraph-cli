@@ -1009,8 +1009,16 @@ impl State {
                         .with_context(|| format!("inspect Rust source {}", candidate.display()));
                 }
             };
-            if is_in_unlisted_package(cargo, &candidate) {
-                self.mark_file_skipped(&relative_path(&root, &candidate), UNLISTED_PACKAGE_REASON);
+            if is_in_unused_package(cargo, &cargo.vendored_documents, &candidate) {
+                continue;
+            }
+            if is_in_unused_package(cargo, &cargo.unlisted_documents, &candidate) {
+                let ledger_path = confined_skipped_ledger_path(
+                    &root,
+                    &candidate,
+                    &relative_path(&root, &candidate),
+                );
+                self.mark_file_skipped(&ledger_path, UNLISTED_PACKAGE_REASON);
                 continue;
             }
             if metadata.file_type().is_symlink() {
@@ -1484,6 +1492,7 @@ impl State {
         let is_declared = |packages: &[Package], feature: &str| {
             packages
                 .iter()
+                .filter(|package| package.workspace_member)
                 .any(|package| declares_requested_feature(package, feature))
         };
         // A feature of a workspace that is not in the model is no error of the
@@ -5345,11 +5354,14 @@ fn package_for_path(packages: &[Package], path: &Path) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-/// Whether the closest package above a file is one that its workspace does not
-/// list.
-fn is_in_unlisted_package(cargo: &CargoWorkspaces, path: &Path) -> bool {
-    cargo
-        .unlisted_documents
+/// Whether the closest package above a file is one of the given packages, which
+/// no workspace uses.
+fn is_in_unused_package(
+    cargo: &CargoWorkspaces,
+    unused_documents: &[ManifestDocument],
+    path: &Path,
+) -> bool {
+    unused_documents
         .iter()
         .filter(|document| path.starts_with(&document.dir))
         .any(|document| {
