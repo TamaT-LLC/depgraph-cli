@@ -8,6 +8,7 @@ import {
   isSpreadAssignment,
   type CallExpression,
   type Expression,
+  type Identifier,
   type Node,
   type ObjectLiteralExpression,
 } from "typescript/unstable/ast";
@@ -27,7 +28,8 @@ import { literal, namedImports, propertyExpression, propertyName, unwrap, visit,
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
 import { START_PACKAGES, startVersion, type PackageVersions } from "./tanstack-start-version";
 import { definitionLookup } from "./tanstack-definitions";
-import { declarationFinder, declaredValue, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
+import { routeOption } from "./tanstack-route-options";
+import { declarationFinder, declaredValue, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import { asObject, chainDeclarations, isLocalName, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
 import type { TypeScriptRawDefinition } from "./typescript-semantic";
@@ -213,11 +215,9 @@ function identifierText(expression: Expression | null | undefined): string | nul
   return isIdentifier(value) ? value.text : null;
 }
 
-/** The functions that the router calls to load a route. `loader` can also be an object with a `handler`. */
-function routeHooks(options: ObjectLiteralExpression | null): Expression[] {
-  const loader = propertyExpression(options, "loader");
-  const handler = loader && isObjectLiteralExpression(loader) ? propertyExpression(loader, "handler") : loader;
-  return [handler, propertyExpression(options, "beforeLoad")].filter((value) => value !== null);
+/** The names of the functions that the router calls to load a route. */
+function routeHooks(options: ObjectLiteralExpression | null): Identifier[] {
+  return options ? ["loader", "beforeLoad"].map((name) => routeOption(options, name)).filter((value) => value !== null && isIdentifier(value)) : [];
 }
 
 function stepNamed<Step extends ChainStep>(steps: readonly Step[], ...names: string[]): Step | undefined {
@@ -710,9 +710,10 @@ export function collectTanStackStartSemanticDelta(
   const { declaredRoutes, treeRouteIds } = routeResult;
   const sourcePathOf = (id: string): JsonValue | undefined => nodes.get(id)?.properties.source_path;
   // Only the unit of a route knows the components that it renders. For the unit of any other file they are functions like others.
-  const ownComponents = new Set([...edges.values()]
-    .filter(({ kind, source, target }) => kind === "renders" && sourcePathOf(source) === sourcePathOf(target))
-    .map(({ target }) => target));
+  const ownComponents = new Set<string>();
+  for (const { kind, source, target } of edges.values()) {
+    if (kind === "renders" && sourcePathOf(source) === sourcePathOf(target)) ownComponents.add(target);
+  }
   const routeNodesByPath = new Map<string, GraphNode[]>();
   const componentsByDefinitionId = new Map<string, GraphNode>();
   for (const node of nodes.values()) {

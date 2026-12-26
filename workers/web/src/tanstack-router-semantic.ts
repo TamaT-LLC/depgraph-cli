@@ -38,7 +38,7 @@ import { definitionLookup } from "./tanstack-definitions";
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
-import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, routeOption } from "./tanstack-route-options";
+import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, routeOption, tagRoot } from "./tanstack-route-options";
 import { isFunctionNode, isLocalName } from "./tanstack-start-syntax";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
@@ -1130,10 +1130,15 @@ export function collectTanStackRouterSemanticDelta(
       if (symbol && !input.sourceFiles.has(String(symbol.properties.source_path))) return "tanstack_route_component_in_another_unit";
       return (symbol && componentOf(symbol, componentKind)) ?? "tanstack_route_component_definition_unresolved";
     };
+    const component = componentFor(value);
+    if (typeof component !== "string" || !isFunctionNode(value)) {
+      addRendered(route, declaration, option, value, component);
+      return;
+    }
     // A function without a name has no component of its own, so the route renders what the function renders.
-    const isNameless = isFunctionNode(value) && typeof componentFor(value) === "string";
-    const rendered = isNameless ? componentTags(value).filter(({ root }) => !isExternalName(relativePath, root)).map(({ node }) => node) : [value];
-    for (const node of rendered) addRendered(route, declaration, option, node, componentFor(node));
+    for (const tag of componentTags(value)) {
+      if (!isExternalName(relativePath, tagRoot(tag))) addRendered(route, declaration, option, tag, componentFor(tag));
+    }
   };
   const addHook = (route: SemanticRoute, { relativePath }: RouteDeclaration, option: string, kind: string, value: Node): void => {
     const { target, status, reason } = resolutionOf(functionDefinition(relativePath, value) ?? "tanstack_route_hook_definition_unresolved");

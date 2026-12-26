@@ -109,7 +109,7 @@ type JsxOpening = JsxOpeningElement | JsxSelfClosingElement;
 export const isJsxOpening = (node: Node): node is JsxOpening => isJsxOpeningElement(node) || isJsxSelfClosingElement(node);
 
 /** Whether an element is of HTML, such as `<div>`, and not a component. */
-const isIntrinsic = ({ tagName }: JsxOpening): boolean => isIdentifier(tagName) && /^[a-z]/u.test(tagName.text);
+export const isIntrinsic = ({ tagName }: JsxOpening): boolean => isIdentifier(tagName) && /^[a-z]/u.test(tagName.text);
 
 function objectItems({ properties }: ObjectLiteralExpression): OptionItem[] {
   return properties.map((item) => {

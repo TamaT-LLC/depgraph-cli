@@ -9,7 +9,7 @@ import {
   type ObjectLiteralExpression,
 } from "typescript/unstable/ast";
 import { visit } from "./tanstack-ast";
-import { isJsxOpening } from "./tanstack-navigation";
+import { isIntrinsic, isJsxOpening } from "./tanstack-navigation";
 import { member } from "./tanstack-start-syntax";
 
 /** The options of a route that name a component. Only a root route has `shellComponent`. */
@@ -35,26 +35,19 @@ export function routeOption(options: ObjectLiteralExpression, name: string): Nod
   return value && !isTurnedOff(value) ? value : null;
 }
 
-/** An element like `<Hero />`. `root` is null when a tag does not start with a name. */
-export interface ComponentTag {
-  node: Node;
-  root: Identifier | null;
-}
-
-function rootOf(tag: Expression): Identifier | null {
-  if (isPropertyAccessExpression(tag)) return rootOf(tag.expression);
+/** The name in front of a tag like `Posts.Page`. */
+export function tagRoot(tag: Expression): Identifier | null {
+  if (isPropertyAccessExpression(tag)) return tagRoot(tag.expression);
   return isIdentifier(tag) ? tag : null;
 }
 
-const isHtmlTag = (tag: Expression): boolean => isIdentifier(tag) && /^[a-z]/u.test(tag.text);
-
-/** The first element of each component in the code of a function. HTML elements are left out. */
-export function componentTags(code: Node): ComponentTag[] {
-  const tags = new Map<string, ComponentTag>();
+/** The first tag of each component in the code of a function. HTML elements are left out. */
+export function componentTags(code: Node): Expression[] {
+  const tags = new Map<string, Expression>();
   visit(code, (node) => {
-    if (!isJsxOpening(node) || isHtmlTag(node.tagName)) return;
+    if (!isJsxOpening(node) || isIntrinsic(node)) return;
     const name = node.tagName.getText();
-    if (!tags.has(name)) tags.set(name, { node: node.tagName, root: rootOf(node.tagName) });
+    if (!tags.has(name)) tags.set(name, node.tagName);
   });
   return [...tags.values()];
 }
