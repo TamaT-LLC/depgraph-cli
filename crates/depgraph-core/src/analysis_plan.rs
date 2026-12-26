@@ -2788,14 +2788,18 @@ fn add_static_source_imports(
                     &go_resolution,
                 )
             };
-            let is_local_name = same_name_units.is_some()
-                || project_root_owner.is_some()
-                || (is_web_package && web_inputs.has_alias_for(path, &specifier))
-                || specifier.starts_with("/src/")
-                || specifier.starts_with('#');
+            let is_local_name = || {
+                same_name_units.is_some()
+                    || project_root_owner.is_some()
+                    || (is_web_package && web_inputs.has_alias_for(path, &specifier))
+                    || specifier.starts_with("/src/")
+                    || specifier.starts_with('#')
+            };
             // Text that only looks like an import must not count as an unknown
             // dependency. It counts when the repository has something of that name.
-            if !is_certain && resolution != AnalysisDependencyResolution::Resolved && !is_local_name
+            if !is_certain
+                && resolution != AnalysisDependencyResolution::Resolved
+                && !is_local_name()
             {
                 continue;
             }

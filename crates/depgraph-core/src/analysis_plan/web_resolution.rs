@@ -151,14 +151,7 @@ impl WebInputs {
             .chain(self.nearest(source, |chain| chain.paths.is_some()))
             .flat_map(|chain| &chain.alias_patterns)
             .filter(|pattern| *pattern != "*")
-            .any(|pattern| {
-                pattern == specifier
-                    || pattern.split_once('*').is_some_and(|(prefix, suffix)| {
-                        specifier
-                            .strip_prefix(prefix)
-                            .is_some_and(|rest| rest.ends_with(suffix))
-                    })
-            })
+            .any(|pattern| match_alias(pattern, specifier).is_some())
     }
 
     pub(super) fn resolve_alias(
@@ -173,15 +166,8 @@ impl WebInputs {
             .patterns
             .iter()
             .filter_map(|(pattern, targets)| {
-                if pattern == specifier {
-                    return Some((usize::MAX, "", targets));
-                }
-                let (prefix, suffix) = pattern.split_once('*')?;
-                if suffix.contains('*') {
-                    return None;
-                }
-                let matched = specifier.strip_prefix(prefix)?.strip_suffix(suffix)?;
-                Some((prefix.len(), matched, targets))
+                let (length, matched) = match_alias(pattern, specifier)?;
+                Some((length, matched, targets))
             })
             .collect::<Vec<_>>();
         matches.sort_by_key(|(length, _, _)| std::cmp::Reverse(*length));
@@ -217,6 +203,19 @@ impl WebInputs {
         }
         None
     }
+}
+
+/// How specific a `paths` pattern is for `specifier`, and the text its `*` stands for.
+fn match_alias<'a>(pattern: &str, specifier: &'a str) -> Option<(usize, &'a str)> {
+    if pattern == specifier {
+        return Some((usize::MAX, ""));
+    }
+    let (prefix, suffix) = pattern.split_once('*')?;
+    if suffix.contains('*') {
+        return None;
+    }
+    let matched = specifier.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    Some((prefix.len(), matched))
 }
 
 /// The unit of the file that an import of `path` names.
