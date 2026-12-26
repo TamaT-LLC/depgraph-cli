@@ -104,14 +104,19 @@ function addScriptSource(collector: Collector, attribute: AttributeNode): void {
 }
 
 /**
- * Astro processes a script without attributes, or with `src` alone. Any other
- * attribute implies `is:inline`, except `hoist`, which older versions required.
+ * Any attribute except `src` implies `is:inline`, which leaves the script as it
+ * is. Older versions required `hoist`, and it still makes Astro process a script.
  */
+function isProcessedScript({ attributes }: ElementNode): boolean {
+  const names = attributes.map(({ name }) => name);
+  return names.includes("hoist") ? !names.includes("is:inline") : names.every((name) => name === "src");
+}
+
 function addScript(collector: Collector, script: ElementNode): void {
-  const attributes = script.attributes.filter(({ name }) => name !== "hoist");
-  const [attribute] = attributes;
-  if (attribute === undefined) addCode(collector, "script", textsBelow(script));
-  else if (attributes.length === 1 && attribute.name === "src") addScriptSource(collector, attribute);
+  if (!isProcessedScript(script)) return;
+  const source = script.attributes.find(({ name }) => name === "src");
+  if (source === undefined) addCode(collector, "script", textsBelow(script));
+  else addScriptSource(collector, source);
 }
 
 /** Whether the compiler outputs a script below `node` without processing it. */

@@ -153,8 +153,12 @@ struct OpeningTag<'a> {
 impl OpeningTag<'_> {
     /// Whether braces and tags in the content are text.
     fn has_raw_text(&self) -> bool {
-        let is_raw = self.attributes.iter().any(|(name, _)| *name == "is:raw");
-        self.has_content() && (is_raw || matches!(self.name, "iframe" | "script" | "style" | "xmp"))
+        self.has_content()
+            && (self.has("is:raw") || matches!(self.name, "iframe" | "script" | "style" | "xmp"))
+    }
+
+    fn has(&self, attribute: &str) -> bool {
+        self.attributes.iter().any(|(name, _)| *name == attribute)
     }
 
     fn has_content(&self) -> bool {
@@ -279,20 +283,21 @@ fn attribute_value<'a>(
     }
 }
 
-/// What Astro bundles for a script. It leaves a script alone that has an
-/// attribute other than `src` and `hoist`.
+/// What Astro bundles for a script. Any attribute except `src` makes Astro leave
+/// the script alone, unless `hoist` asks to process it.
 fn bundled_script_loads(script: &OpeningTag<'_>, body: &str) -> Result<Vec<String>> {
-    let attributes = script
-        .attributes
-        .iter()
-        .filter(|(name, _)| *name != "hoist")
-        .collect::<Vec<_>>();
-    match attributes[..] {
-        [] => extract(body),
-        [(name, source)] if *name == "src" && is_bundled_source(source) => {
-            Ok(vec![(*source).to_owned()])
-        }
-        _ => Ok(Vec::new()),
+    let is_processed = if script.has("hoist") {
+        !script.has("is:inline")
+    } else {
+        script.attributes.iter().all(|(name, _)| *name == "src")
+    };
+    if !is_processed {
+        return Ok(Vec::new());
+    }
+    match script.attributes.iter().find(|(name, _)| *name == "src") {
+        None => extract(body),
+        Some((_, source)) if is_bundled_source(source) => Ok(vec![(*source).to_owned()]),
+        Some(_) => Ok(Vec::new()),
     }
 }
 
@@ -418,8 +423,8 @@ enum CodeEnd {
 enum Elements {
     #[default]
     Nowhere,
-    /// In an attribute, which the Astro compiler passes on as code. A `<` right
-    /// after a value compares it or opens type arguments.
+    /// In an attribute, which the Astro compiler passes on as code. A `<` after
+    /// a value compares it or opens type arguments.
     OutsideValues,
     /// In an expression between elements, where the Astro compiler does not
     /// look at what comes before the `<`.
@@ -431,24 +436,30 @@ impl Elements {
     fn can_start(self, before: &str, after: &str) -> bool {
         match self {
             Self::Nowhere => false,
-            Self::OutsideValues => !(ends_value(before) || starts_type_parameter(after)),
+            Self::OutsideValues => !ends_value(before) && is_closed_element(after),
             Self::Anywhere => true,
         }
     }
 }
 
 fn ends_value(code: &str) -> bool {
-    code.ends_with(|character: char| {
-        character.is_alphanumeric() || matches!(character, '_' | '$' | ')' | ']')
-    })
+    let code = code.trim_end();
+    let before_word = code.trim_end_matches(|character: char| {
+        character.is_alphanumeric() || matches!(character, '_' | '$')
+    });
+    match &code[before_word.len()..] {
+        "" => code.ends_with([')', ']']),
+        "await" | "case" | "default" | "else" | "return" | "yield" => false,
+        _ => true,
+    }
 }
 
-/// Whether `code` starts as in `<T,>(value: T)` or `<T extends object>(value: T)`.
-fn starts_type_parameter(code: &str) -> bool {
-    let after_name = code
-        .trim_start_matches(|character: char| character.is_alphanumeric() || character == '_')
-        .trim_start();
-    after_name.starts_with(',') || after_name.starts_with("extends ")
+/// Whether the tag whose name starts `code` closes itself or has a closing tag.
+/// The type parameters of `<T>(value: T) => value` do neither.
+fn is_closed_element(code: &str) -> bool {
+    let end = code.find('>').unwrap_or(code.len());
+    let name = code.split(ends_name).next().unwrap_or_default();
+    code[..end].ends_with('/') || code[end..].contains(&format!("</{name}>"))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -861,6 +872,8 @@ mod tests {
 <script hoist src="./hoisted.ts"></script>
 <script hoist="" src="./hoisted-empty.ts"></script>
 <script hoist=true src="./hoisted-true.ts"></script>
+<script hoist src="./hoisted-deferred.ts" defer></script>
+<script hoist is:inline src="./hoisted-inline.js"></script>
 <script is:inline src="./inline.js"></script>
 <script src="./deferred.js" defer></script>
 <script type="module">import "./typed";</script>
@@ -879,7 +892,7 @@ mod tests {
 {(async () => await <p>it's</p>)()} {import("./after-await")}
 {ok && <_Icon>Don't</_Icon>} {(() => { if (ok) { return <b/>; } else <b>Don't</b> })()}
 <img is:raw src="x"><xmp>{</xmp>
-<A f={(a: Array<string>) => import("./after-type")} g={i<n ? import("./after-less") : null} h={<T,>(x: T) => import("./after-parameter")} i={ok ? null : <b>Don't</b>} />
+<A f={(a: Array<string>) => import("./after-type")} g={i<n ? import("./after-less") : null} h={<T,>(x: T) => import("./after-parameter")} j={<T>(x: T) => i <n ? import("./after-space") : null} k={() => { return<b>Don't</b> }} i={ok ? null : <b>Don't</b>} />
 {ok && <div><input></input>Don't {import("./after-void")}</div>}
 { <!-- Don't show twice --> import("./after-comment") }
 <script-list src="./element.ts"></script-list>
@@ -901,6 +914,7 @@ mod tests {
                 "./after-less",
                 "./after-parameter",
                 "./after-regex",
+                "./after-space",
                 "./after-tag",
                 "./after-type",
                 "./after-void",
@@ -908,6 +922,7 @@ mod tests {
                 "./double.ts",
                 "./effect",
                 "./expression",
+                "./hoisted-deferred.ts",
                 "./hoisted-empty.ts",
                 "./hoisted-true.ts",
                 "./hoisted.ts",
