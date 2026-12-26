@@ -1130,6 +1130,27 @@ test("a Next render stays a candidate when only some projects have the alias of 
   assert.deepEqual(renders, [["./Known", "resolved", null], ["@/Widget", "candidates", "path_alias_differs_between_projects"]]);
 });
 
+test("an Astro component chosen in frontmatter keeps the targets of uncertain imports", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-astro-projects-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const pages = path.join(root, "src", "pages");
+  await mkdir(pages, { recursive: true });
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "astro-projects", version: "1.0.0", type: "module", dependencies: { astro: "5.0.0" } })),
+    // The package that it extends may replace the aliases of the first config.
+    writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ extends: ["./tsconfig.paths.json", "astro/tsconfigs/strict"] })),
+    writeFile(path.join(root, "tsconfig.paths.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } })),
+    writeFile(path.join(root, "src", "A.astro"), "<p>a</p>\n"),
+    writeFile(path.join(root, "src", "B.astro"), "<p>b</p>\n"),
+    writeFile(path.join(pages, "index.astro"), '---\nimport A from "@/A.astro";\nimport B from "@/B.astro";\nconst Chosen = Astro.url.search ? A : B;\n---\n<Chosen />\n'),
+  ]);
+  const { events } = await run("astro-projects", root);
+  const renders = events
+    .filter(({ site }) => site?.kind === "renders" && site.specifier === "Chosen")
+    .map(({ site }) => [site.resolution_status, site.reason, site.target_ids.length]);
+  assert.deepEqual(renders, [["candidates", "path_alias_config_unresolved", 2]]);
+});
+
 test("stable IDs and events are independent of checkout directory", async (context) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-checkouts-"));
   context.after(async () => rm(temp, { recursive: true, force: true }));

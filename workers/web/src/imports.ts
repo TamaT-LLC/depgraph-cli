@@ -3503,10 +3503,13 @@ export class ModuleResolver {
     if (aliases !== null) {
       if (aliases.coversEveryProject) return resolutionOfAlias(aliases);
       const { resolution, isLocated } = await resolveWithoutAliases();
-      const partial = withOrdinaryTargets(aliases, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier)));
+      const ofAlias = resolutionOfAlias(aliases);
       // As above, for the projects whose alias finds no file.
-      const ofAlias = isLocated ? [] : [this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition)];
-      return { ...partial, unlocated: mergeUnlocatedTargets([...ofAlias, partial.unlocated ?? NO_UNLOCATED_TARGETS]) };
+      const missed = isLocated ? NO_UNLOCATED_TARGETS : this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
+      return {
+        ...withOrdinaryTargets(aliases, ofAlias, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier))),
+        unlocated: mergeUnlocatedTargets([missed, ...[ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? [])]),
+      };
     }
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
       [...new Set([
@@ -3667,10 +3670,7 @@ function isExactInEveryProject({ uncertainty }: ProjectAliasLookup, ordinary: Re
  * Adds what the import means in the projects that find no file through the
  * alias. `isKnown` is `false` for a package that is only a guess from the name.
  */
-function withOrdinaryTargets(aliases: ProjectAliasLookup, resolution: Resolution, isKnown: boolean): Resolution {
-  const ofAlias = resolutionOfAlias(aliases);
-  const unlocated = [ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? []);
-  if (unlocated.length > 0) ofAlias.unlocated = mergeUnlocatedTargets(unlocated);
+function withOrdinaryTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution, isKnown: boolean): Resolution {
   if (!isKnown || resolution.targets.length === 0) return { ...ofAlias, mayHaveOtherTargets: true };
   return mergedTargets(aliases, ofAlias, resolution);
 }

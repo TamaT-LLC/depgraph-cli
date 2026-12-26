@@ -620,6 +620,28 @@ function directiveFor(node: AstroComponentNode): { directive: AstroDirective | n
   };
 }
 
+function hasKnownTargets({ status }: ResolvedTag): boolean {
+  return status === "resolved" || status === "candidates";
+}
+
+/** What a frontmatter value leads to when it is one of several components. */
+function closedFlow(tags: readonly ResolvedTag[]): Omit<ResolvedTag, "properties"> {
+  const targets = [...new Map(tags.flatMap((tag) => tag.targets).map((target) => [target.id, target])).values()]
+    .sort((left, right) => compareUtf8(left.id, right.id));
+  // Only an uncertain target has a reason.
+  const reasons = tags.flatMap(({ reason }) => reason ?? []);
+  if (targets.length === 1 && reasons.length === 0) {
+    return { status: "resolved", precision: "exact", targets, reason: null, algorithm: null };
+  }
+  return {
+    status: "candidates",
+    precision: "overapprox",
+    targets,
+    reason: reasons[0] ?? "multiple_closed_frontmatter_component_targets",
+    algorithm: "astro-closed-frontmatter-component-flow-v1",
+  };
+}
+
 function normalizedStatus(status: ResolutionStatus, count: number): ResolutionStatus {
   if (status === "resolved" && count > 1) return "candidates";
   return status;
@@ -923,23 +945,14 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     const resolved = await Promise.all(references.map(async (reference) => (
       await resolveReference(relativePath, parsed, reference, environment)
     )));
-    if (resolved.some((target) => target === null || target.status !== "resolved")) {
+    if (resolved.some((target) => target === null || !hasKnownTargets(target))) {
       return {
         status: "unresolved", precision: "heuristic", targets: [input.unknownTarget()],
         reason: "astro_dynamic_component_flow_incomplete", algorithm: null,
         properties: { local_name: name, candidate_references: references },
       };
     }
-    const targets = [...new Map(resolved.flatMap((target) => target!.targets).map((target) => [target.id, target])).values()]
-      .sort((left, right) => compareUtf8(left.id, right.id));
-    return {
-      status: targets.length === 1 ? "resolved" : "candidates",
-      precision: targets.length === 1 ? "exact" : "overapprox",
-      targets,
-      reason: targets.length === 1 ? null : "multiple_closed_frontmatter_component_targets",
-      algorithm: targets.length === 1 ? null : "astro-closed-frontmatter-component-flow-v1",
-      properties: { local_name: name, candidate_references: references },
-    };
+    return { ...closedFlow(resolved.map((target) => target!)), properties: { local_name: name, candidate_references: references } };
   };
 
   for (const [relativePath, source] of [...input.sources].sort(([left], [right]) => compareUtf8(left, right))) {
@@ -1041,7 +1054,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       if (rendered.status === "candidates" && isClient) {
         addDiagnostic({
           severity: "warning", code: "web.astro_hydration_candidates_unresolved",
-          message: `Astro hydration for dynamic component ${occurrence.name} retained render candidates but was not promoted to exact hydration edges`,
+          message: `Astro hydration for component ${occurrence.name} retained render candidates but was not promoted to exact hydration edges`,
           path: relativePath, profile_id: PROFILE_ID,
           evidence: [evidence(relativePath, span, occurrenceKind, { tag_name: occurrence.name })[1]!],
           properties: { framework_semantic_issue: true },
