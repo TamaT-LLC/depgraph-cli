@@ -1975,7 +1975,7 @@ export const value = 1;
 test("a referenced path names one file, without the lookup of a module", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-reference-path-"));
   context.after(() => rm(root, { recursive: true, force: true }));
-  const files = ["package.json", "main.ts", "legacy.js", "legacy.d.ts", "only.ts", "globals.d.ts", "types/index.d.ts"]
+  const files = ["package.json", "main.ts", "legacy.js", "legacy.d.ts", "script.js", "only.ts", "globals.d.ts", "types/index.d.ts"]
     .map((relative) => path.join(root, relative));
   await mkdir(path.join(root, "types"));
   await Promise.all(files.map((file, index) => writeFile(file, index === 0 ? '{"name":"demo"}' : "export {};\n")));
@@ -1989,6 +1989,8 @@ test("a referenced path names one file, without the lookup of a module", async (
   };
   assert.equal(await targetOf("./legacy.js"), "legacy.js");
   assert.equal(await targetOf("./globals"), "globals.d.ts");
+  assert.equal(await targetOf("./legacy"), "legacy.d.ts");
+  assert.equal(await targetOf("./script"), "script.js");
   assert.equal(await targetOf("./only.js"), "relative_target_not_found");
   assert.equal(await targetOf("./types"), "relative_target_not_found");
 });

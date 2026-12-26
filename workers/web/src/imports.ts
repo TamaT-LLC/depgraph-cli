@@ -3673,7 +3673,7 @@ export class ModuleResolver {
 
   /** TypeScript adds an extension only to a path that has none. */
   #resolveFilePath(file: string): Resolution {
-    const candidates = path.extname(file) === "" ? [".ts", ".tsx", ".d.ts"].map((extension) => `${file}${extension}`) : [file];
+    const candidates = path.extname(file) === "" ? [".ts", ".tsx", ".d.ts", ".js", ".jsx"].map((extension) => `${file}${extension}`) : [file];
     const target = candidates.find((candidate) => this.#fileSet.has(candidate));
     if (target === undefined) return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
     return { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: target }], reason: null };
