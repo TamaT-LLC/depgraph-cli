@@ -4,7 +4,11 @@
 //! comments out of the dependency plan while retaining multiline declarations,
 //! literal loader calls, template expressions, and JSDoc import types.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, bail};
+
+use crate::compiler_precise::percent_decode;
 
 #[derive(Debug)]
 enum Token<'a> {
@@ -18,7 +22,13 @@ impl Token<'_> {
         matches!(self, Self::Word(word) if *word == value)
     }
     fn punct(&self, value: u8) -> bool {
-        matches!(self, Self::Punct(punct) if *punct == value)
+        self.punctuation() == Some(value)
+    }
+    fn punctuation(&self) -> Option<u8> {
+        match self {
+            Self::Punct(punct) => Some(*punct),
+            _ => None,
+        }
     }
 }
 
@@ -33,6 +43,35 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
         bail!("source import count exceeds the analysis planning limit");
     }
     Ok(imports)
+}
+
+/// The targets of the expressions that name a module or a file without loading
+/// it. `extractModuleReferences` in the Web worker gives these an edge.
+#[derive(Debug, Default)]
+pub(super) struct ModuleReferences {
+    /// From `require.resolve(x)` and `import.meta.resolve(x)`.
+    pub(super) modules: BTreeSet<String>,
+    /// From `new URL(x, import.meta.url)`, as relative paths.
+    pub(super) urls: BTreeSet<String>,
+}
+
+pub(super) fn extract_module_references(text: &str) -> Result<ModuleReferences> {
+    // Few sources need the second pass.
+    let requires = text.contains("require") && text.contains("resolve");
+    if !requires && !text.contains("import.meta") {
+        return Ok(ModuleReferences::default());
+    }
+    let mut tokens = Vec::new();
+    code_tokens(text, &mut 0, false, 0, &mut tokens, &mut Vec::new())?;
+    let starts = || {
+        (0..tokens.len())
+            .filter(|&index| index == 0 || !tokens[index - 1].punct(b'.'))
+            .map(|index| &tokens[index..])
+    };
+    Ok(ModuleReferences {
+        modules: starts().filter_map(resolved_module).collect(),
+        urls: starts().filter_map(module_url).collect(),
+    })
 }
 
 fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
@@ -99,6 +138,69 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
     }
 }
 
+/// The module that `require.resolve` or `import.meta.resolve` names.
+fn resolved_module(tokens: &[Token<'_>]) -> Option<String> {
+    if let Some(arguments) = after(tokens, &["require", ".", "resolve", "("]) {
+        return only_literal(arguments).map(str::to_owned);
+    }
+    let arguments = after(tokens, &["import", ".", "meta", ".", "resolve", "("])?;
+    let specifier = only_literal(arguments)?;
+    if specifier.starts_with('.') {
+        return relative_url_path(specifier);
+    }
+    let is_url = specifier.starts_with("data:") || specifier.starts_with("blob:");
+    (!is_url && specifier != "/").then(|| specifier.to_owned())
+}
+
+/// The only argument of a call. A second one changes where the search starts.
+fn only_literal<'t>(arguments: &'t [Token<'_>]) -> Option<&'t str> {
+    let [Token::Literal(specifier), end @ ..] = arguments else {
+        return None;
+    };
+    ends_arguments(end).then_some(specifier)
+}
+
+fn ends_arguments(tokens: &[Token<'_>]) -> bool {
+    after(tokens, &[")"]).is_some() || after(tokens, &[",", ")"]).is_some()
+}
+
+fn names_directory(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("" | "." | ".."))
+}
+
+fn module_url(tokens: &[Token<'_>]) -> Option<String> {
+    let [Token::Literal(url), base @ ..] = after(tokens, &["new", "URL", "("])? else {
+        return None;
+    };
+    let end = after(base, &[",", "import", ".", "meta", ".", "url"])?;
+    ends_arguments(end).then(|| relative_url_path(url))?
+}
+
+/// The tokens that follow the given words and punctuation.
+fn after<'t, 'a>(tokens: &'t [Token<'a>], expected: &[&str]) -> Option<&'t [Token<'a>]> {
+    let (head, rest) = tokens.split_at_checked(expected.len())?;
+    let matches = head
+        .iter()
+        .zip(expected)
+        .all(|(token, text)| token.word(text) || text.bytes().eq(token.punctuation()));
+    matches.then_some(rest)
+}
+
+/// The specifier that leads to the same file as a URL relative to the module. No
+/// file has the name that a URL with a scheme gives.
+fn relative_url_path(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next()?;
+    if path.starts_with('/') || names_directory(path) {
+        return None;
+    }
+    let path = percent_decode(path).unwrap_or_else(|_| path.to_owned());
+    Some(if path.starts_with('.') {
+        path
+    } else {
+        format!("./{path}")
+    })
+}
+
 fn code_tokens<'a>(
     text: &'a str,
     at: &mut usize,
@@ -142,8 +244,10 @@ fn code_tokens<'a>(
                 *at = (end + 2).min(bytes.len());
             }
             b'\'' | b'"' => {
-                if let Some(value) = literal(text, at, byte) {
-                    tokens.push(Token::Literal(value));
+                let is_jsx_value = tokens.last().is_some_and(|token| token.punct(b'='));
+                match literal(text, at, byte, is_jsx_value) {
+                    Some(value) => tokens.push(Token::Literal(value)),
+                    None => *at = start + 1,
                 }
             }
             b'`' => {
@@ -255,13 +359,19 @@ fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
     }
 }
 
-fn literal(text: &str, at: &mut usize, quote: u8) -> Option<String> {
+/// The value of a string whose opening quote is before `at`. A line break ends a
+/// string without a closing quote, such as an apostrophe in JSX text, unless the
+/// string is the value of a JSX attribute.
+fn literal(text: &str, at: &mut usize, quote: u8, is_jsx_value: bool) -> Option<String> {
     let mut value = String::new();
     while *at < text.len() {
         let ch = text[*at..].chars().next()?;
         *at += ch.len_utf8();
         if ch as u32 == quote as u32 {
             return Some(value);
+        }
+        if ch == '\n' && !is_jsx_value {
+            return None;
         }
         if ch == '\\' {
             if let Some(ch) = escaped(text, at) {
