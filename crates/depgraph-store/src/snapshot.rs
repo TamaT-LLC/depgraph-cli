@@ -1841,23 +1841,10 @@ fn apply_semantic_noop_overlay(snapshot: &mut GraphSnapshot, overlay: GraphSnaps
             );
         }
     }
-    for log in overlay.adapter_logs {
-        if let Some(existing) = snapshot
-            .adapter_logs
-            .iter_mut()
-            .find(|item| item.adapter == log.adapter)
-        {
-            *existing = log;
-        } else {
-            snapshot.adapter_logs.push(log);
-        }
-    }
+    crate::repeated_scan::replace_adapter_logs(&mut snapshot.adapter_logs, overlay.adapter_logs);
     snapshot.analysis_dependency_coverage = None;
     snapshot.scan = overlay.scan;
     snapshot.nodes.sort_by(|left, right| left.id.cmp(&right.id));
-    snapshot
-        .adapter_logs
-        .sort_by(|left, right| left.adapter.cmp(&right.adapter));
     refresh_profile_matrix(snapshot, false);
     Ok(())
 }

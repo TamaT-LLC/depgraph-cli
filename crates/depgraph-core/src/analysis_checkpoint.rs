@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::worker::{EncodedEvent, WorkerEvents};
+use crate::{
+    repeated_scan::CompletedScanRecord,
+    worker::{EncodedEvent, WorkerEvents},
+};
 
 const CONTRACT: &str = "depgraph-analysis-checkpoint-v1";
 const MAX_ENTRIES: usize = 4_096;
@@ -482,7 +485,13 @@ pub(crate) struct LockfileReadIndex {
 
 pub(crate) const LOCKFILE_READ_INDEX_CONTRACT: &str = "depgraph-lockfile-read-index-v1";
 const SIDE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
-const SIDE_FILE_PREFIXES: [&str; 3] = ["lockfile-reads-", "node-modules-probes-", "unit-key-"];
+const SIDE_FILE_PREFIXES: [&str; 4] = [
+    "lockfile-reads-",
+    "node-modules-probes-",
+    "unit-key-",
+    COMPLETED_SCAN_FILE,
+];
+const COMPLETED_SCAN_FILE: &str = "completed-scan";
 
 /// The `node_modules` paths the last stored runs of a witness-neutral key
 /// probed, most recent first.  Like [`LockfileReadIndex`] it only names what
@@ -571,6 +580,20 @@ impl UnitCheckpointStore {
 
     pub(crate) fn write_unit_key_record(&self, record: &UnitKeyRecord) -> Result<()> {
         self.write_side_file(&self.unit_key_record_path(&record.unit), record)
+    }
+
+    fn completed_scan_path(&self) -> PathBuf {
+        self.directory.join(format!("{COMPLETED_SCAN_FILE}.json"))
+    }
+
+    pub(crate) fn read_completed_scan(&self) -> Option<CompletedScanRecord> {
+        self.read_side_file(&self.completed_scan_path())
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn write_completed_scan(&self, record: &CompletedScanRecord) -> Result<()> {
+        self.write_side_file(&self.completed_scan_path(), record)
     }
 
     fn read_side_file<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Result<Option<T>> {

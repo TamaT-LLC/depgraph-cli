@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::{BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Instant,
@@ -12,7 +11,7 @@ use depgraph_protocol::{GraphEventKind, JsonTape};
 use depgraph_store::{
     AnalysisCoverageSummary, AnalysisUnitLedgerRecord, AnalysisUnitResult, CacheEventRecord,
     CacheLayer, CompletedScanSnapshot, CoverageRecord, DiagnosticRecord, GraphRecordIdentity,
-    ScanHealthProvenance, ScanOperationStagingIdentity, Store, ValidatedScan,
+    RepeatedSnapshot, ScanHealthProvenance, ScanOperationStagingIdentity, Store, ValidatedScan,
     ValidatedScanCacheHit,
 };
 use serde::{Deserialize, Serialize};
@@ -55,6 +54,7 @@ use crate::{
     },
     profile_selection_preview::plan_repository_profiles,
     profile_selection_rank::profile_selection_doctor_status,
+    repeated_scan::{self, RepeatedScan},
     repository_inventory::{
         InventoryFilter, SCAN_FILTER, build_repository_file_inventory, with_inventory_filter,
     },
@@ -155,24 +155,13 @@ impl PendingScanPromotion {
         outcome: &mut ScanOutcome,
     ) -> Result<CompletedScanSnapshot> {
         let completed = store.finish_validated_scan(self.validation, true)?;
-        if let Some(plan) = self.cache_plan.as_ref()
-            && let Err(error) = store_completed_scan_cache(store, plan, &completed)
-        {
-            tracing::warn!(
-                scan_id = outcome.scan_id,
-                error = %error,
-                "completed scan cache population failed"
-            );
-        }
-        apply_auto_store_retention(store, &self.store_config, &outcome.scan_id);
-        match store.cache_events_for_scan(&outcome.scan_id) {
-            Ok(cache_events) => outcome.cache_events = cache_events,
-            Err(error) => tracing::warn!(
-                scan_id = outcome.scan_id,
-                error = %error,
-                "failed to refresh cache events for completed scan outcome"
-            ),
-        }
+        maintain_store_after_promotion(
+            store,
+            outcome,
+            &completed,
+            self.cache_plan.as_ref(),
+            &self.store_config,
+        );
         Ok(completed)
     }
 }
@@ -295,13 +284,7 @@ struct DeferredAnalysisFailure {
 
 impl DeferredAnalysisFailure {
     fn stage(sequence: u64, mut output: WorkerOutput) -> Result<Self> {
-        let events = tempfile::NamedTempFile::new()?;
-        {
-            let mut writer = BufWriter::new(events.as_file());
-            output.events.write_to(&mut writer)?;
-            writer.flush()?;
-        }
-        output.events = WorkerEvents::default();
+        let events = output.spill_events()?;
         Ok(Self {
             sequence,
             events,
@@ -310,8 +293,7 @@ impl DeferredAnalysisFailure {
     }
 
     fn restore(mut self) -> Result<WorkerOutput> {
-        self.events.as_file_mut().rewind()?;
-        self.output.events = WorkerEvents::read_from(BufReader::new(self.events.as_file()))?;
+        self.output.restore_events(self.events)?;
         Ok(self.output)
     }
 }
@@ -1159,6 +1141,32 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             .map(|plan| plan.input_digest.as_str()),
         &ledger_records,
     )?;
+    // What each unit returns, by unit ID, for the next scan to compare with.
+    let mut results = BTreeMap::new();
+    // A policy is evaluated on the rows of its own scan, which has to store them.
+    let is_repeatable =
+        promotion.mode == ScanPromotionMode::Immediate && config.policy.rules.is_empty();
+    let scan_inputs = cache_plan
+        .as_ref()
+        .filter(|_| is_repeatable)
+        .map(|plan| repeated_scan::scan_inputs_digest(plan, config, &profile_plan.plan_id))
+        .transpose()?;
+    let digest_of = |events: &WorkerEvents, is_complete: bool| {
+        (scan_inputs.is_some() && is_complete)
+            .then(|| repeated_scan::result_digest(events, &scan_id))
+            .flatten()
+    };
+    let mut repeated = match (&scan_inputs, &checkpoint_store_path) {
+        (Some(inputs), Some(path)) => store
+            .repeatable_snapshot(&scan_id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(scan_id, %error, "the stored scan cannot be compared with");
+                None
+            })
+            .and_then(|snapshot| repeated_scan::read_record(path, config, inputs, &snapshot))
+            .map(RepeatedScan::new),
+        _ => None,
+    };
     // 再分割で増える行の後に Python の進捗と台帳を同じ順で追加する。
     let python_work = python.as_ref().map(|spec| {
         let record = ledger_records
@@ -1193,12 +1201,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     // failed retry restores the full-mode prefix instead of merging with it.
     let defer_rust_retry_failures = AtomicBool::new(false);
     let mut rust_syntax_only_fallback_applied = false;
-    let mut consume = |store: &mut Store, unit_id: &str, output: WorkerOutput| -> Result<bool> {
-        let ingest_started = Instant::now();
-        if profiling {
-            protocol_event_count += output.events.len() as u64;
-            performance_phases.extend(worker_phase_performance(&output));
-        }
+    let mut ingest = |store: &mut Store, unit_id: &str, output: WorkerOutput| -> Result<bool> {
         let adapter = output.adapter;
         let failure_kind = output.failure_kind;
         let security_violation = output.security_violation;
@@ -1267,7 +1270,6 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 }
             }
         };
-        ingest_ms += elapsed_ms(ingest_started);
         match result {
             Ok(()) => Ok(true),
             Err(error) => {
@@ -1287,6 +1289,31 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 Ok(false)
             }
         }
+    };
+    let mut consume = |store: &mut Store, unit_id: &str, output: WorkerOutput| -> Result<bool> {
+        let ingest_started = Instant::now();
+        if profiling {
+            protocol_event_count += output.events.len() as u64;
+            performance_phases.extend(worker_phase_performance(&output));
+        }
+        let digest = digest_of(&output.events, output.error.is_none());
+        let to_ingest = match repeated.as_mut() {
+            Some(scan) if scan.repeats(unit_id, digest.as_deref()) => scan.hold(unit_id, output),
+            _ => Some(output),
+        };
+        let complete = match to_ingest {
+            Some(output) => {
+                // A cancelled scan does not take the time to store them.
+                if !cancellation.is_cancelled() {
+                    ingest_held_results(store, &mut repeated, &mut ingest)?;
+                }
+                ingest(store, unit_id, output)?
+            }
+            None => true,
+        };
+        results.extend(digest.map(|digest| (unit_id.to_owned(), digest)));
+        ingest_ms += elapsed_ms(ingest_started);
+        Ok(complete)
     };
     let reuse_validation_ms = AtomicU64::new(0);
     let reuse_validation_count = AtomicU64::new(0);
@@ -1617,6 +1644,13 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let mut analysis =
         restore_deferred_analysis_failures(execution, &deferred_failures, |unit_id, output| {
             consume(store, unit_id, output)
+        })
+        .inspect_err(|_| {
+            if !cancellation.is_cancelled()
+                && let Err(error) = ingest_held_results(store, &mut repeated, &mut ingest)
+            {
+                tracing::warn!(scan_id, %error, "results held back by a failed scan are lost");
+            }
         })?;
     attach_plan_unknown_references(
         &mut analysis,
@@ -1624,6 +1658,67 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         &superseded_indices,
         analysis_plan.as_ref(),
     );
+    let python_output = match &python_work {
+        Some((spec, _))
+            if !cancellation.is_cancelled()
+                && !failures.iter().any(|failure| failure.security_violation)
+                && !lock_failures(&unit_failures)
+                    .values()
+                    .any(|failure| failure.security_violation) =>
+        {
+            let started = Instant::now();
+            let output = execute_python_worker(
+                spec,
+                &root,
+                &scan_id,
+                &config.scan,
+                &config.profiles,
+                &initial_inventory.paths,
+                &cancellation,
+            )
+            .await;
+            Some((elapsed_ms(started), output))
+        }
+        _ => None,
+    };
+    if let (Some((_, record)), Some((_, output))) = (&python_work, &python_output) {
+        let digest = digest_of(&output.events, output.error.is_none());
+        results.extend(digest.map(|digest| (record.unit_id.clone(), digest)));
+    }
+    let repeated_snapshot = match &repeated {
+        Some(scan) if !cancellation.is_cancelled() && scan.repeats_all(&results) => store
+            .verify_repeated_snapshot(&scan_id, scan.snapshot_id())
+            .inspect_err(|error| {
+                tracing::warn!(scan_id, %error, "the stored graph cannot be used again");
+            })
+            .ok(),
+        _ => None,
+    };
+    let mut graph = if cancellation.is_cancelled() {
+        // The current snapshot has their graph, so nothing is lost with them.
+        let dropped = repeated.take().map(RepeatedScan::into_unit_ids);
+        for unit in &mut analysis.units {
+            if dropped
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&unit.unit_id))
+            {
+                unit.status = "cancelled".into();
+                unit.reused = false;
+            }
+        }
+        ScanGraph::Staged
+    } else if let Some(snapshot) = repeated_snapshot {
+        let logs = repeated.take().map(RepeatedScan::into_logs);
+        for (adapter, (stderr, truncated)) in logs.into_iter().flatten() {
+            store.save_adapter_log(&scan_id, adapter, &stderr, truncated)?;
+        }
+        ScanGraph::Repeated(snapshot)
+    } else {
+        let ingest_started = Instant::now();
+        ingest_held_results(store, &mut repeated, &mut ingest)?;
+        ingest_ms += elapsed_ms(ingest_started);
+        ScanGraph::Staged
+    };
     failures.extend(
         unit_failures
             .into_inner()
@@ -1633,6 +1728,14 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let analysis_unit_failures = analysis_unit_failures
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A result that was held back counted as taken until the Store saw it.
+    for unit in &mut analysis.units {
+        if unit.status == "completed" && analysis_unit_failures.contains_key(&unit.unit_id) {
+            unit.status = "failed".into();
+            unit.failure_reason = Some("ingestion-failed".into());
+            unit.reused = false;
+        }
+    }
     if let Some((spec, record)) = python_work {
         let mut progress = crate::analysis_execution::AnalysisUnitProgress {
             unit_id: record.unit_id.clone(),
@@ -1646,20 +1749,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             loader: BTreeMap::new(),
             diagnosis: None,
         };
-        if !cancellation.is_cancelled()
-            && !failures.iter().any(|failure| failure.security_violation)
-        {
-            let started = Instant::now();
-            let output = execute_python_worker(
-                spec,
-                &root,
-                &scan_id,
-                &config.scan,
-                &config.profiles,
-                &initial_inventory.paths,
-                &cancellation,
-            )
-            .await;
+        if let Some((run_ms, output)) = python_output {
             let ingest_started = Instant::now();
             if let Some(peak) = output.peak_memory_bytes {
                 progress.loader.insert(
@@ -1691,14 +1781,19 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 && !cancellation.is_cancelled()
                 && failures.is_empty()
                 && analysis.units.iter().any(|unit| unit.status == "completed");
-            let result = if optional_failure {
+            let is_repeated = matches!(graph, ScanGraph::Repeated(_));
+            let result = if is_repeated || optional_failure {
                 store.save_adapter_log(
                     &scan_id,
                     spec.adapter.name(),
                     &output.stderr,
                     output.stderr_truncated,
                 )?;
-                Err(anyhow::anyhow!("python worker failed: {}", kind.as_str()))
+                if is_repeated {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("python worker failed: {}", kind.as_str()))
+                }
             } else {
                 match bind_worker_output_to_profile_plan(output, &profile_plan) {
                     Ok(output) => ingest_worker_output(
@@ -1722,7 +1817,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 }
             };
             ingest_ms += elapsed_ms(ingest_started);
-            progress.duration_ms = elapsed_ms(started);
+            progress.duration_ms = run_ms + elapsed_ms(ingest_started);
             match result {
                 Ok(()) => progress.status = "completed".into(),
                 Err(error) => {
@@ -1807,8 +1902,11 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         .into_iter()
         .map(|(record, _)| record)
         .collect::<Vec<_>>();
-    let analysis_coverage = store.finalize_analysis_unit_ledger(&scan_id, &terminal_ledger)?;
-    if analysis_coverage
+    let mut analysis_coverage = store.finalize_analysis_unit_ledger(&scan_id, &terminal_ledger)?;
+    // A repeated graph has the diagnostics and the coverage that these steps add.
+    if let ScanGraph::Repeated(snapshot) = &graph {
+        analysis_coverage.semantic_complete_units = snapshot.semantic_complete_units;
+    } else if analysis_coverage
         .reasons
         .iter()
         .any(|reason| reason == "analysis-unit-unknown-dependency")
@@ -1822,6 +1920,9 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             "analysis completed with unresolved dependency context; semantic coverage is not complete",
             "analysis-unit-unknown-dependency",
         )?;
+    }
+    if !analysis_coverage.complete || !failures.is_empty() {
+        graph.stage(store, &scan_id)?;
     }
     if !analysis_coverage.complete {
         let reason = analysis_coverage
@@ -1910,7 +2011,10 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         )?;
     }
 
-    if failures.is_empty() && !store.has_final_coverage(&scan_id)? {
+    if failures.is_empty()
+        && matches!(graph, ScanGraph::Staged)
+        && !store.has_final_coverage(&scan_id)?
+    {
         ingest_empty_coverage(store, &scan_id)?;
     }
 
@@ -1959,7 +2063,8 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             _ => proof.matches_postflight(&root, checkpoint_store_path.as_deref()),
         };
         if !proof_unchanged {
-            let mut outcome = finish_changed_input_scan(store, &scan_id, &cancellation)?;
+            let mut outcome =
+                finish_changed_input_scan(store, &scan_id, &mut graph, &cancellation)?;
             outcome.analysis = Some(analysis);
             outcome.analysis_coverage = Some(analysis_coverage);
             return Ok(outcome);
@@ -1979,7 +2084,8 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             && !plan_analysis_units(&root, config, checkpoint_store_path.as_deref())
                 .is_ok_and(|observed| observed.input_digest == expected.input_digest)
         {
-            let mut outcome = finish_changed_input_scan(store, &scan_id, &cancellation)?;
+            let mut outcome =
+                finish_changed_input_scan(store, &scan_id, &mut graph, &cancellation)?;
             outcome.analysis = Some(analysis);
             outcome.analysis_coverage = Some(analysis_coverage);
             return Ok(outcome);
@@ -1988,6 +2094,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let observed_profile_plan = match plan_repository_profiles(&root, config, None) {
         Ok(preview) if preview.plan.plan_id == profile_plan.plan_id => preview.plan,
         _ => {
+            graph.stage(store, &scan_id)?;
             record_cache_rejection(
                 store,
                 &scan_id,
@@ -2056,7 +2163,8 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             }
             _ => {
                 record_cache_rejection(store, &scan_id, "input-or-toolchain-changed-during-scan")?;
-                let mut outcome = finish_changed_input_scan(store, &scan_id, &cancellation)?;
+                let mut outcome =
+                    finish_changed_input_scan(store, &scan_id, &mut graph, &cancellation)?;
                 outcome.analysis = Some(analysis);
                 outcome.analysis_coverage = Some(analysis_coverage);
                 return Ok(outcome);
@@ -2076,15 +2184,44 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     // whole-snapshot cache cannot serve it, so retain the input checks above
     // without serializing and storing an unused snapshot cache payload.
     let reusable_snapshot_cache = cache_plan.as_ref().filter(|_| whole_snapshot_cache_allowed);
-    let mut outcome = complete_scan_with_mode(
-        store,
-        &scan_id,
-        strict,
-        config,
-        reusable_snapshot_cache,
-        &cancellation,
-        promotion,
-    )?;
+    let repeated_outcome = match &graph {
+        ScanGraph::Repeated(snapshot) => complete_repeated_scan(
+            store,
+            &scan_id,
+            snapshot,
+            strict,
+            config,
+            reusable_snapshot_cache,
+            &cancellation,
+        )?,
+        ScanGraph::Staged => None,
+    };
+    let mut outcome = match repeated_outcome {
+        Some(outcome) => outcome,
+        None => {
+            graph.stage(store, &scan_id)?;
+            complete_scan_with_mode(
+                store,
+                &scan_id,
+                strict,
+                config,
+                reusable_snapshot_cache,
+                &cancellation,
+                promotion,
+            )?
+        }
+    };
+    if outcome.status == "completed"
+        && matches!(graph, ScanGraph::Staged)
+        && results.len() == unit_count
+        && let (Some(inputs), Some(path)) = (scan_inputs, &checkpoint_store_path)
+        && let Err(error) = store
+            .snapshot_id_for_source("scan", &scan_id)
+            .and_then(|snapshot_id| snapshot_id.context("the scan has no snapshot"))
+            .and_then(|id| repeated_scan::write_record(path, config, inputs, id, results))
+    {
+        tracing::warn!(scan_id, %error, "the results of the scan could not be noted");
+    }
     outcome.analysis = Some(analysis);
     outcome.analysis_coverage = Some(analysis_coverage);
     if profiling {
@@ -2105,11 +2242,50 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     Ok(outcome)
 }
 
+/// Where the graph of a scan is once its units have returned.
+enum ScanGraph {
+    /// In the rows of the scan.
+    Staged,
+    /// In a stored snapshot. The scan has no rows of its own.
+    Repeated(RepeatedSnapshot),
+}
+
+impl ScanGraph {
+    /// Gives the scan rows of its own, which a partial attempt keeps. Every way
+    /// to end an attempt but completing or cancelling it starts with this.
+    fn stage(&mut self, store: &mut Store, scan_id: &str) -> Result<()> {
+        match std::mem::replace(self, Self::Staged) {
+            Self::Staged => Ok(()),
+            Self::Repeated(snapshot) => store.restore_repeated_graph(scan_id, &snapshot),
+        }
+    }
+}
+
+/// Hands the Store the results held back by a scan that turned out to differ
+/// from the one before.
+fn ingest_held_results(
+    store: &mut Store,
+    repeated: &mut Option<RepeatedScan>,
+    ingest: &mut impl FnMut(&mut Store, &str, WorkerOutput) -> Result<bool>,
+) -> Result<()> {
+    for held in repeated
+        .take()
+        .into_iter()
+        .flat_map(RepeatedScan::into_held)
+    {
+        let (unit_id, output) = held?;
+        ingest(store, &unit_id, output)?;
+    }
+    Ok(())
+}
+
 fn finish_changed_input_scan(
     store: &mut Store,
     scan_id: &str,
+    graph: &mut ScanGraph,
     cancellation: &CancellationToken,
 ) -> Result<ScanOutcome> {
+    graph.stage(store, scan_id)?;
     add_core_diagnostic(
         store,
         scan_id,
@@ -2488,25 +2664,77 @@ fn complete_scan_with_mode(
         return cancel_scan(store, scan_id);
     };
     let completed = promotion?;
+    maintain_store_after_promotion(store, &mut outcome, &completed, cache_plan, &config.store);
+    Ok(outcome)
+}
+
+/// Completes a scan with the stored graph that it repeats. `None` when it needs
+/// rows of its own: it fails a strict policy, was cancelled, or another
+/// snapshot has become the current one.
+fn complete_repeated_scan(
+    store: &mut Store,
+    scan_id: &str,
+    snapshot: &RepeatedSnapshot,
+    strict: bool,
+    config: &Config,
+    cache_plan: Option<&ScanCachePlan>,
+    cancellation: &CancellationToken,
+) -> Result<Option<ScanOutcome>> {
+    if strict && violates_strict_policy(&snapshot.coverage, config) {
+        return Ok(None);
+    }
+    let Some(completed) =
+        cancellation.run_if_active(|| store.finish_repeated_scan(scan_id, snapshot))
+    else {
+        return cancel_scan(store, scan_id).map(Some);
+    };
+    let Some(completed) = completed? else {
+        return Ok(None);
+    };
+    let mut outcome = ScanOutcome {
+        scan_id: scan_id.to_owned(),
+        status: "completed".to_owned(),
+        exit_code: 0,
+        error: None,
+        coverage: snapshot.coverage.clone(),
+        diagnostics: snapshot.diagnostics.clone(),
+        cache_events: Vec::new(),
+        policy: None,
+        performance: None,
+        analysis: None,
+        analysis_coverage: None,
+    };
+    maintain_store_after_promotion(store, &mut outcome, &completed, cache_plan, &config.store);
+    Ok(Some(outcome))
+}
+
+/// Fills the caches and removes old snapshots once the graph of the scan is
+/// current. What fails here is only logged: the graph is already visible.
+fn maintain_store_after_promotion(
+    store: &mut Store,
+    outcome: &mut ScanOutcome,
+    completed: &CompletedScanSnapshot,
+    cache_plan: Option<&ScanCachePlan>,
+    store_config: &StoreConfig,
+) {
     if let Some(plan) = cache_plan
-        && let Err(error) = store_completed_scan_cache(store, plan, &completed)
+        && let Err(error) = store_completed_scan_cache(store, plan, completed)
     {
         tracing::warn!(
-            scan_id,
+            scan_id = outcome.scan_id,
             error = %error,
             "completed scan cache population failed"
         );
     }
-    apply_auto_store_retention(store, &config.store, scan_id);
-    match store.cache_events_for_scan(scan_id) {
+    apply_auto_store_retention(store, store_config, &outcome.scan_id);
+    match store.cache_events_for_scan(&outcome.scan_id) {
         Ok(cache_events) => outcome.cache_events = cache_events,
         Err(error) => tracing::warn!(
-            scan_id,
+            scan_id = outcome.scan_id,
             error = %error,
             "failed to refresh cache events for completed scan outcome"
         ),
     }
-    Ok(outcome)
 }
 
 fn finish_non_promoted_scan(
@@ -4051,6 +4279,7 @@ fn analysis_contract_version(records: &[AnalysisUnitLedgerRecord]) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis_checkpoint::UnitCheckpointStore;
     use crate::cache::prepare_scan_cache;
     use depgraph_store::{CACHE_CONTRACT_VERSION, CacheKey};
 
@@ -5450,6 +5679,127 @@ mod tests {
                 .iter()
                 .any(|u| u.stage == "semantic" && !u.reused)
         );
+        Ok(())
+    }
+
+    /// A repository of two Web files and an empty store beside it.
+    fn web_project(directory: &Path) -> Result<(PathBuf, Store)> {
+        let root = directory.join("project");
+        std::fs::create_dir(&root)?;
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"repeated","private":true}"#,
+        )?;
+        std::fs::write(root.join("a.ts"), "export function run() { return 1; }\n")?;
+        std::fs::write(root.join("b.ts"), "import { run } from './a'; run();\n")?;
+        Ok((root, Store::open(directory.join("graph.sqlite"))?))
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_web_scan_keeps_the_stored_snapshot() -> Result<()> {
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (root, mut store) = web_project(temp.path())?;
+        let config = Config::default();
+        let (first, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let snapshot = store.current_snapshot_id()?.context("no snapshot")?;
+        let first_coverage = store.analysis_coverage(&first.scan.id)?;
+        assert!(
+            first_coverage
+                .as_ref()
+                .is_some_and(|coverage| coverage.semantic_complete_units > 0),
+            "{first_coverage:?}"
+        );
+        for _ in 0..2 {
+            let again = run_scan(&mut store, root.clone(), &config, false).await?;
+            assert_eq!(again.status, "completed");
+            assert_same_graph(&store.load_snapshot(&again.scan_id)?, &first);
+            assert_eq!(again.coverage, first.coverage);
+            assert_eq!(again.diagnostics, first.diagnostics);
+            assert_eq!(again.analysis_coverage, first_coverage);
+            assert_eq!(store.analysis_coverage(&again.scan_id)?, first_coverage);
+            let units = again.analysis.context("no analysis")?.units;
+            assert!(units.iter().all(|unit| unit.reused));
+            assert_eq!(store.current_snapshot_id()?, Some(snapshot.clone()));
+        }
+
+        std::fs::write(root.join("a.ts"), "export function run() { return 2; }\n")?;
+        let (edited, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_ne!(store.current_snapshot_id()?, Some(snapshot));
+        let (fresh, _) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Disabled).await?;
+        assert_same_graph(&edited, &fresh);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_result_that_differs_after_all_is_stored_with_those_held_back() -> Result<()> {
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (root, mut store) = web_project(temp.path())?;
+        let config = Config::default();
+        let (first, cold) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let snapshot = store.current_snapshot_id()?.context("no snapshot")?;
+        let checkpoints = UnitCheckpointStore::open(
+            &store.database_path().context("no store file")?,
+            config.scan.max_protocol_bytes,
+        )?;
+        let mut record =
+            serde_json::to_value(checkpoints.read_completed_scan().context("no record")?)?;
+        let last = &cold.units.last().context("no unit")?.unit_id;
+        assert!(
+            record["results"]
+                .as_object()
+                .is_some_and(|all| all.len() > 1)
+        );
+        record["results"][last] = json!("another result");
+        checkpoints.write_completed_scan(&serde_json::from_value(record)?)?;
+
+        let (again, progress) =
+            checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_same_graph(&again, &first);
+        assert!(progress.units.iter().all(|unit| unit.reused));
+        let stored_again = store.current_snapshot_id()?.context("no snapshot")?;
+        assert_ne!(stored_again, snapshot);
+        // The scan noted its own results, so the next one repeats it.
+        checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        assert_eq!(store.current_snapshot_id()?, Some(stored_again));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_strict_scan_judges_the_graph_that_it_repeats() -> Result<()> {
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (root, mut store) = web_project(temp.path())?;
+        std::fs::write(
+            root.join("b.ts"),
+            "import { run } from './missing'; run();\n",
+        )?;
+        let config = Config::default();
+        checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let snapshot = store.current_snapshot_id()?;
+        let outcome =
+            run_scan_with_cache_mode(&mut store, root, &config, true, ScanCacheMode::Enabled)
+                .await?;
+        assert_eq!(outcome.status, "policy_failed", "{outcome:#?}");
+        assert!(outcome.coverage.unresolved > 0);
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "strict-policy")
+        );
+        assert_eq!(store.current_snapshot_id()?, snapshot);
         Ok(())
     }
 

@@ -731,24 +731,23 @@ impl Store {
         if current_entry != hit.entry {
             bail!("compiler-precise cache entry changed before promotion");
         }
-        let current_scan_id: Option<String> = tx
-            .query_row(
-                "SELECT scan_id FROM current_successful WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let selected_safe_snapshot: Option<String> = tx
-            .query_row(
-                "SELECT snapshot_id FROM snapshot_sources
-                  WHERE source_kind='scan' AND source_attempt_id=?1",
-                [base_scan_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if current_scan_id.as_deref() != Some(base_scan_id)
-            || selected_safe_snapshot.as_deref() != Some(hit.entry.base_snapshot_id.as_str())
-        {
+        // The latest scan may have been completed with the snapshot of the base
+        // scan instead of one of its own.
+        let is_current_base: bool = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM current_successful AS latest
+                   JOIN snapshot_sources AS own
+                     ON own.source_kind='scan' AND own.source_attempt_id=latest.scan_id
+                   JOIN snapshot_sources AS base
+                     ON base.source_kind='scan' AND base.source_attempt_id=?1
+                    AND base.snapshot_id=own.snapshot_id
+                  WHERE latest.singleton=1 AND base.snapshot_id=?2
+             )",
+            params![base_scan_id, hit.entry.base_snapshot_id],
+            |row| row.get(0),
+        )?;
+        if !is_current_base {
             bail!("compiler-precise safe base snapshot changed before promotion");
         }
         let audit_json = serde_json::to_string(audit)?;
@@ -1137,11 +1136,7 @@ impl Store {
             )?)
         };
         let completed_at = now();
-        let updated_scan = tx.execute(
-            "UPDATE scans SET status='completed', completed_at=?2, project_code_executed=0
-              WHERE id=?1",
-            params![scan_id, completed_at],
-        )?;
+        let updated_scan = complete_safe_scan(&tx, scan_id, &completed_at)?;
         let promoted_id = if let Some(identity) = imported_identity {
             // 別 root から取り込む完全なグラフには、その時点での Store
             // 全体の親を付けない。同じ内容の再ヒットで同じ ID を解決し、
@@ -1172,12 +1167,8 @@ impl Store {
             }
             id
         } else {
-            let inserted_source = tx.execute(
-                "INSERT INTO snapshot_sources(
-                    source_kind, source_attempt_id, snapshot_id, promoted_at
-                 ) VALUES ('scan', ?1, ?2, ?3)",
-                params![scan_id, hit.snapshot_id, completed_at],
-            )?;
+            let inserted_source =
+                attach_scan_to_snapshot(&tx, scan_id, &hit.snapshot_id, &completed_at)?;
             let expected_writes = (updated_scan + inserted_source) as u64;
             if changes_at_tx_start.checked_add(expected_writes) != Some(tx.total_changes()) {
                 seal_still_verified = false;
@@ -1186,11 +1177,7 @@ impl Store {
             hit.snapshot_id.clone()
         };
         let before_success = tx.total_changes();
-        tx.execute(
-            "INSERT INTO current_successful(singleton, scan_id) VALUES (1, ?1)
-             ON CONFLICT(singleton) DO UPDATE SET scan_id=excluded.scan_id",
-            [scan_id],
-        )?;
+        select_latest_successful(&tx, scan_id)?;
         if before_success.checked_add(1) != Some(tx.total_changes())
             && completed_snapshot_seal_table_exists(&tx)?
         {
@@ -2024,7 +2011,45 @@ fn cache_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEventR
     })
 }
 
-fn now() -> String {
+pub(super) fn complete_safe_scan(
+    connection: &Connection,
+    scan_id: &str,
+    completed_at: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE scans SET status='completed', completed_at=?2, project_code_executed=0
+          WHERE id=?1",
+        params![scan_id, completed_at],
+    )
+}
+
+/// Makes the stored snapshot the one of the scan, which has no rows of its own.
+pub(super) fn attach_scan_to_snapshot(
+    connection: &Connection,
+    scan_id: &str,
+    snapshot_id: &str,
+    completed_at: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "INSERT INTO snapshot_sources(
+            source_kind, source_attempt_id, snapshot_id, promoted_at
+         ) VALUES ('scan', ?1, ?2, ?3)",
+        params![scan_id, snapshot_id, completed_at],
+    )
+}
+
+pub(super) fn select_latest_successful(
+    connection: &Connection,
+    scan_id: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "INSERT INTO current_successful(singleton, scan_id) VALUES (1, ?1)
+         ON CONFLICT(singleton) DO UPDATE SET scan_id=excluded.scan_id",
+        [scan_id],
+    )
+}
+
+pub(super) fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 

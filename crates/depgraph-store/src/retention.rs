@@ -193,6 +193,7 @@ fn compute_retention_report(
     expand_protected_snapshot_closure(connection)?;
     populate_protected_dependents(
         connection,
+        options.keep_recent_anonymous,
         options.prune_unreferenced_attempts,
         options.include_runtime_sessions,
     )?;
@@ -311,13 +312,18 @@ fn seed_protected_snapshots(
            JOIN snapshot_sources AS ss
              ON ss.source_kind='scan' AND ss.source_attempt_id=cur.scan_id;
 
+         -- The latest scan may have the snapshot of the scan under the build.
          INSERT OR IGNORE INTO temp._gc_protected_snapshots(id)
-         SELECT ss.snapshot_id
-           FROM current_build_successful AS cb
-           JOIN current_successful AS cur
-             ON cur.singleton=1 AND cur.scan_id=cb.base_scan_id
-           JOIN snapshot_sources AS ss
-             ON ss.source_kind='build' AND ss.source_attempt_id=cb.attempt_id;
+         SELECT built.snapshot_id
+           FROM current_successful AS cur
+           LEFT JOIN snapshot_sources AS own
+             ON own.source_kind='scan' AND own.source_attempt_id=cur.scan_id
+           LEFT JOIN completed_snapshots AS graph ON graph.id=own.snapshot_id
+           JOIN current_build_successful AS cb
+             ON cb.base_scan_id IN (cur.scan_id, graph.scan_id)
+           JOIN snapshot_sources AS built
+             ON built.source_kind='build' AND built.source_attempt_id=cb.attempt_id
+          WHERE cur.singleton=1;
 
          INSERT OR IGNORE INTO temp._gc_protected_snapshots(id)
          SELECT s.parent_snapshot_id
@@ -501,6 +507,7 @@ fn expand_protected_snapshot_closure(connection: &Connection) -> Result<()> {
 
 fn populate_protected_dependents(
     connection: &Connection,
+    keep_recent_anonymous: usize,
     prune_unreferenced_attempts: bool,
     include_runtime_sessions: bool,
 ) -> Result<()> {
@@ -599,15 +606,41 @@ fn populate_protected_dependents(
            JOIN completed_snapshots AS cs ON cs.id=p.id;
 
          INSERT OR IGNORE INTO temp._gc_protected_scans(id)
-         SELECT ss.source_attempt_id
-           FROM temp._gc_protected_snapshots AS p
-           JOIN snapshot_sources AS ss
-             ON ss.snapshot_id=p.id AND ss.source_kind='scan';
-
-         INSERT OR IGNORE INTO temp._gc_protected_scans(id)
          SELECT ba.base_scan_id
            FROM temp._gc_protected_build_attempts AS pba
            JOIN build_attempts AS ba ON ba.id=pba.id;",
+    )?;
+    if table_exists(connection, "displaced_repository_currents")? {
+        connection.execute_batch(
+            "INSERT OR IGNORE INTO temp._gc_protected_scans(id)
+             SELECT scan_id FROM displaced_repository_currents;",
+        )?;
+    }
+    // A scan that repeats a snapshot adds a unit ledger, not a snapshot. Without
+    // a limit of their own, such scans pile up while the snapshot is kept.
+    let has_ledger = if table_exists(connection, "analysis_scan_metadata")? {
+        "EXISTS (SELECT 1 FROM analysis_scan_metadata AS plan
+                  WHERE plan.scan_id=ss.source_attempt_id)"
+    } else {
+        "0"
+    };
+    connection.execute(
+        &format!(
+            "INSERT OR IGNORE INTO temp._gc_protected_scans(id)
+         SELECT attempt FROM (
+             SELECT ss.source_attempt_id AS attempt,
+                    ss.source_attempt_id<>cs.scan_id AND {has_ledger} AS repeats,
+                    row_number() OVER (
+                        PARTITION BY ss.snapshot_id
+                        ORDER BY julianday(ss.promoted_at) DESC, ss.rowid DESC
+                    ) AS age
+               FROM temp._gc_protected_snapshots AS p
+               JOIN completed_snapshots AS cs ON cs.id=p.id
+               JOIN snapshot_sources AS ss ON ss.snapshot_id=p.id AND ss.source_kind='scan'
+         ) WHERE NOT repeats OR age<=?1"
+        ),
+        [i64::try_from(keep_recent_anonymous)
+            .context("keep_recent_anonymous limit overflows SQLite INTEGER")?],
     )?;
 
     if !prune_unreferenced_attempts {
@@ -697,6 +730,10 @@ fn delete_unprotected_rows(connection: &Connection) -> Result<()> {
 
          DELETE FROM sites
           WHERE scan_id IN (SELECT id FROM temp._gc_deleted_scans);
+
+         DELETE FROM snapshot_sources
+          WHERE source_kind='scan'
+            AND source_attempt_id IN (SELECT id FROM temp._gc_deleted_scans);
 
          DELETE FROM scans
           WHERE id IN (SELECT id FROM temp._gc_deleted_scans);",

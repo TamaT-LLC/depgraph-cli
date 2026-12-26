@@ -276,6 +276,18 @@ impl WorkerOutput {
         let error = self.error.as_ref().map_or(0, String::len);
         self.events.memory_bytes() + self.stderr.len() + error
     }
+
+    /// Moves the events to a private file. They stay if that fails.
+    pub(crate) fn spill_events(&mut self) -> Result<tempfile::NamedTempFile> {
+        let file = self.events.spill()?;
+        self.events = WorkerEvents::default();
+        Ok(file)
+    }
+
+    pub(crate) fn restore_events(&mut self, file: tempfile::NamedTempFile) -> Result<()> {
+        self.events = WorkerEvents::unspill(file)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]

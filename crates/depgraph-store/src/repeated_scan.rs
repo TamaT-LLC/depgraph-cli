@@ -1,0 +1,472 @@
+//! Completes a scan with the graph of an earlier one that it repeats.
+//!
+//! Nothing here tells whether the units of the scan returned the same results
+//! as before; the caller has compared them. The Store checks the rest of what a
+//! snapshot is identified by, and that the stored graph is intact.
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+
+use super::{
+    AdapterLogRecord, AnalysisUnitLedgerRecord, CompletedScanSnapshot, CoverageRecord,
+    DiagnosticRecord, Store,
+    cache::{attach_scan_to_snapshot, complete_safe_scan, now, select_latest_successful},
+    ensure_scan_staging,
+    incremental::scan_is_semantic_noop_overlay,
+    load_adapter_logs, load_completed_snapshot_record, load_diagnostics, read,
+    snapshot::{promote_completed_snapshot_with_seal_state, verify_completed_snapshot_seal},
+};
+
+/// A stored graph that a scan repeats, proven intact.
+#[derive(Debug)]
+pub struct RepeatedSnapshot {
+    snapshot_id: String,
+    /// What SQLite calls the state of the database when the graph was checked.
+    data_version: i64,
+    pub coverage: CoverageRecord,
+    pub diagnostics: Vec<DiagnosticRecord>,
+    /// What the units of its scan reached. Only its profiles tell.
+    pub semantic_complete_units: u64,
+}
+
+impl Store {
+    /// The current snapshot, if the staging scan would get the same one from
+    /// the same results: both scanned the same revision of the same root under
+    /// the same health policy, with the same plan and the same units.
+    pub fn repeatable_snapshot(&self, scan_id: &str) -> Result<Option<String>> {
+        let Some((snapshot_id, source_scan_id)) = repeatable_source(&self.connection, scan_id)?
+        else {
+            return Ok(None);
+        };
+        let stored = self.analysis_units(&source_scan_id)?;
+        let is_complete = stored
+            .iter()
+            .all(|unit| unit.status == "completed" && unit.error.is_none());
+        let is_planned_again = is_complete
+            && stored.into_iter().map(without_outcome).eq(self
+                .analysis_units(scan_id)?
+                .into_iter()
+                .map(without_outcome));
+        Ok(is_planned_again.then_some(snapshot_id))
+    }
+
+    /// Checks that the stored graph of the snapshot is intact.
+    pub fn verify_repeated_snapshot(
+        &self,
+        scan_id: &str,
+        snapshot_id: &str,
+    ) -> Result<RepeatedSnapshot> {
+        let source_scan_id = source_if_still_current(&self.connection, scan_id, snapshot_id)?
+            .context("the snapshot that the scan repeats is not the current one")?;
+        // Taken first, so a write of another connection in the meantime shows.
+        let data_version = data_version(&self.connection)?;
+        verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
+        Ok(RepeatedSnapshot {
+            snapshot_id: snapshot_id.to_owned(),
+            data_version,
+            coverage: read::load_final_coverage(&self.connection, &source_scan_id)?,
+            diagnostics: load_diagnostics(&self.connection, &source_scan_id)?,
+            semantic_complete_units: self
+                .analysis_coverage(&source_scan_id)?
+                .context("the repeated scan has no unit ledger")?
+                .semantic_complete_units,
+        })
+    }
+
+    /// Completes the staging scan with the snapshot that it repeats, which
+    /// stays the current one. The scan keeps its own unit ledger and logs.
+    /// `None` when another snapshot has become the current one.
+    pub fn finish_repeated_scan(
+        &mut self,
+        scan_id: &str,
+        repeated: &RepeatedSnapshot,
+    ) -> Result<Option<CompletedScanSnapshot>> {
+        let snapshot_id = repeated.snapshot_id.as_str();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_scan_staging(&tx, scan_id)?;
+        if source_if_still_current(&tx, scan_id, snapshot_id)?.is_none() {
+            return Ok(None);
+        }
+        let is_still_verified = data_version(&tx)? == repeated.data_version;
+        // The snapshot has the diagnostics of the scan.
+        tx.execute("DELETE FROM diagnostics WHERE scan_id=?1", [scan_id])?;
+        let completed_at = now();
+        complete_safe_scan(&tx, scan_id, &completed_at)?;
+        attach_scan_to_snapshot(&tx, scan_id, snapshot_id, &completed_at)?;
+        promote_completed_snapshot_with_seal_state(&tx, snapshot_id, is_still_verified)?;
+        select_latest_successful(&tx, scan_id)?;
+        tx.commit()?;
+        Ok(Some(CompletedScanSnapshot {
+            scan_id: scan_id.to_owned(),
+            snapshot_id: snapshot_id.to_owned(),
+        }))
+    }
+
+    /// Gives the staging scan the graph that it repeats as rows of its own, for
+    /// an attempt that is not completed with the stored snapshot after all.
+    pub fn restore_repeated_graph(
+        &mut self,
+        scan_id: &str,
+        repeated: &RepeatedSnapshot,
+    ) -> Result<()> {
+        let own_logs = load_adapter_logs(&self.connection, scan_id)?;
+        for table in ["diagnostics", "adapter_logs"] {
+            self.connection
+                .execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
+        }
+        self.clone_completed_scan_into_staging(&repeated.snapshot_id, scan_id)?;
+        for log in own_logs {
+            self.save_adapter_log(scan_id, &log.adapter, &log.stderr, log.truncated)?;
+        }
+        Ok(())
+    }
+
+    /// The scan whose rows are the graph of `scan_id`: another one if the scan
+    /// was completed with a stored snapshot, otherwise itself. What builds on
+    /// the graph of a scan has to name this one.
+    pub fn graph_scan_id(&self, scan_id: &str) -> Result<String> {
+        let snapshot = match self.alias_snapshot_id(scan_id)? {
+            Some(snapshot_id) => load_completed_snapshot_record(&self.connection, &snapshot_id)?,
+            None => None,
+        };
+        Ok(snapshot.map_or_else(|| scan_id.to_owned(), |snapshot| snapshot.scan_id))
+    }
+}
+
+/// Puts the logs of a scan in the place of those of the scan that it builds on.
+pub(super) fn replace_adapter_logs(logs: &mut Vec<AdapterLogRecord>, own: Vec<AdapterLogRecord>) {
+    logs.retain(|log| own.iter().all(|own| own.adapter != log.adapter));
+    logs.extend(own);
+    logs.sort_unstable_by(|left, right| left.adapter.cmp(&right.adapter));
+}
+
+/// The current snapshot and its scan, if only the results of the units could
+/// tell it from the snapshot of the staging scan.
+fn repeatable_source(connection: &Connection, scan_id: &str) -> Result<Option<(String, String)>> {
+    let source = connection
+        .query_row(
+            "SELECT snapshot.id, source.id
+               FROM scans AS scan
+               JOIN current_completed_snapshot AS current ON current.singleton=1
+               JOIN completed_snapshots AS snapshot ON snapshot.id=current.snapshot_id
+               JOIN scans AS source ON source.id=snapshot.scan_id
+               JOIN analysis_scan_metadata AS plan ON plan.scan_id=scan.id
+               JOIN analysis_scan_metadata AS source_plan ON source_plan.scan_id=source.id
+              WHERE scan.id=?1
+                AND scan.parent_snapshot_id=snapshot.id
+                AND snapshot.source_kind='scan'
+                AND snapshot.source_revision IS scan.source_revision
+                AND source.root=scan.root
+                AND source.status='completed'
+                AND source.project_code_executed=0
+                AND source.protocol_version=scan.protocol_version
+                AND source.health_policy_config_digest IS scan.health_policy_config_digest
+                AND source.health_analyzer_version IS scan.health_analyzer_version
+                AND source.health_finding_contract_version
+                    IS scan.health_finding_contract_version
+                AND source_plan.contract_version=plan.contract_version
+                AND source_plan.plan_id IS plan.plan_id
+                AND source_plan.input_digest IS plan.input_digest",
+            [scan_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    match source {
+        // An overlay holds only what differs from its parent.
+        Some((_, source)) if scan_is_semantic_noop_overlay(connection, &source)? => Ok(None),
+        source => Ok(source),
+    }
+}
+
+/// The scan of `snapshot_id`, if the staging scan can still repeat it.
+fn source_if_still_current(
+    connection: &Connection,
+    scan_id: &str,
+    snapshot_id: &str,
+) -> Result<Option<String>> {
+    Ok(repeatable_source(connection, scan_id)?
+        .filter(|(current, _)| current == snapshot_id)
+        .map(|(_, source_scan_id)| source_scan_id))
+}
+
+fn data_version(connection: &Connection) -> Result<i64> {
+    Ok(connection.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+}
+
+/// What was planned for the unit, whichever scan ran it and however it ended.
+fn without_outcome(unit: AnalysisUnitLedgerRecord) -> AnalysisUnitLedgerRecord {
+    AnalysisUnitLedgerRecord {
+        scan_id: String::new(),
+        status: String::new(),
+        reused: false,
+        error: None,
+        ..unit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{RetentionVacuumMode, SnapshotRetentionOptions};
+
+    const UNIT_CONTRACT: &str = "depgraph-analysis-unit-v2";
+
+    struct Attempt<'a> {
+        root: &'a str,
+        revision: &'a str,
+        plan_id: &'a str,
+        input: &'a str,
+    }
+
+    const FIRST: Attempt<'_> = Attempt {
+        root: "/fixture",
+        revision: "revision",
+        plan_id: "plan",
+        input: "input",
+    };
+
+    fn unit(scan_id: &str, input: &str) -> AnalysisUnitLedgerRecord {
+        AnalysisUnitLedgerRecord {
+            scan_id: scan_id.into(),
+            contract_version: UNIT_CONTRACT.into(),
+            unit_id: "unit".into(),
+            adapter: "web".into(),
+            unit_root: "app".into(),
+            stage: "syntax".into(),
+            chunk_id: String::new(),
+            chunk_index: None,
+            chunk_count: None,
+            status: "queued".into(),
+            reused: false,
+            source_paths: vec!["app/index.ts".into()],
+            context_paths: vec!["app/index.ts".into()],
+            auxiliary_paths: Vec::new(),
+            context_fingerprint: Some("context".into()),
+            input_fingerprint: Some(input.into()),
+            dependency_ids: Vec::new(),
+            unknown_dependencies: false,
+            error: None,
+        }
+    }
+
+    /// Starts a scan and plans its one unit.
+    fn start(store: &mut Store, scan_id: &str, attempt: &Attempt<'_>) -> Result<()> {
+        store.start_scan_with_revision(
+            scan_id,
+            Path::new(attempt.root),
+            false,
+            Some(attempt.revision),
+        )?;
+        store.initialize_analysis_unit_ledger(
+            scan_id,
+            UNIT_CONTRACT,
+            Some(attempt.plan_id),
+            Some("digest"),
+            &[unit(scan_id, attempt.input)],
+        )
+    }
+
+    fn finish_unit(store: &mut Store, scan_id: &str, reused: bool) -> Result<()> {
+        store.finalize_analysis_unit_ledger(
+            scan_id,
+            &[AnalysisUnitLedgerRecord {
+                status: "completed".into(),
+                reused,
+                ..unit(scan_id, FIRST.input)
+            }],
+        )?;
+        Ok(())
+    }
+
+    fn ingest_graph(store: &mut Store, scan_id: &str) -> Result<()> {
+        let events =
+            include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson")
+                .lines()
+                .map(|line| {
+                    let mut event: Value = serde_json::from_str(line)?;
+                    event["scan_id"] = json!(scan_id);
+                    Ok(event)
+                })
+                .collect::<Result<Vec<_>>>()?;
+        let is_edge = |event: &&Value| event["event"] == "edge_upsert";
+        let (edges, others): (Vec<_>, Vec<_>) = events.iter().partition(is_edge);
+        store.ingest_events(&others)?;
+        store.ingest_events(&edges)
+    }
+
+    /// A store whose current snapshot came of the scan `first`.
+    fn scanned_store() -> Result<(Store, String)> {
+        let mut store = Store::open_in_memory()?;
+        start(&mut store, "first", &FIRST)?;
+        ingest_graph(&mut store, "first")?;
+        finish_unit(&mut store, "first", false)?;
+        store.finish_scan("first", "completed", None, true)?;
+        let snapshot = store.current_snapshot_id()?.context("no snapshot")?;
+        Ok((store, snapshot))
+    }
+
+    fn count(store: &Store, table: &str, scan_id: &str) -> Result<i64> {
+        Ok(store.connection.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE scan_id=?1"),
+            [scan_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    #[test]
+    fn a_repeated_scan_has_the_stored_graph_and_its_own_ledger() -> Result<()> {
+        let (mut store, snapshot) = scanned_store()?;
+        start(&mut store, "again", &FIRST)?;
+        assert_eq!(
+            store.repeatable_snapshot("again")?.as_deref(),
+            Some(snapshot.as_str())
+        );
+        let repeated = store.verify_repeated_snapshot("again", &snapshot)?;
+        finish_unit(&mut store, "again", true)?;
+        store.save_adapter_log("again", "web", "own log", false)?;
+        let completed = store.finish_repeated_scan("again", &repeated)?;
+        assert_eq!(completed.context("not completed")?.snapshot_id, snapshot);
+
+        assert_eq!(store.current_snapshot_id()?, Some(snapshot.clone()));
+        assert_eq!(
+            store.snapshot_id_for_source("scan", "again")?,
+            Some(snapshot)
+        );
+        let (first, again) = (store.load_snapshot("first")?, store.load_snapshot("again")?);
+        assert!(!first.nodes.is_empty());
+        assert_eq!(again.nodes, first.nodes);
+        assert_eq!(again.coverage, repeated.coverage);
+        assert_eq!(again.diagnostics, repeated.diagnostics);
+        for table in ["nodes", "sites", "edges", "evidence", "diagnostics"] {
+            assert_eq!(count(&store, table, "again")?, 0, "{table}");
+        }
+        assert_eq!(
+            store.analysis_coverage("again")?,
+            store.analysis_coverage("first")?
+        );
+        assert_eq!(store.graph_scan_id("again")?, "first");
+        assert_eq!(store.graph_scan_id("first")?, "first");
+        let own_log = |adapter: &str, stderr: &str| adapter == "web" && stderr == "own log";
+        assert!(
+            again
+                .adapter_logs
+                .iter()
+                .any(|log| own_log(&log.adapter, &log.stderr))
+        );
+        let summary = store.scan_attempt_summary("again")?;
+        assert!(summary.adapter_logs.iter().any(|log| log.adapter == "web"));
+        assert!(store.analysis_units("again")?[0].reused);
+        assert!(!store.analysis_units("first")?[0].reused);
+        assert_eq!(store.scan("again")?.context("no scan")?.status, "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_scan_of_something_else_repeats_nothing() -> Result<()> {
+        let attempts = [
+            Attempt {
+                root: "/elsewhere",
+                ..FIRST
+            },
+            Attempt {
+                revision: "next",
+                ..FIRST
+            },
+            Attempt {
+                plan_id: "other",
+                ..FIRST
+            },
+            Attempt {
+                input: "edited",
+                ..FIRST
+            },
+        ];
+        for attempt in &attempts {
+            let (mut store, _) = scanned_store()?;
+            start(&mut store, "again", attempt)?;
+            assert_eq!(store.repeatable_snapshot("again")?, None);
+        }
+        let (mut store, snapshot) = scanned_store()?;
+        start(&mut store, "next", &attempts[1])?;
+        assert!(store.verify_repeated_snapshot("next", &snapshot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_latest_repeats_are_kept() -> Result<()> {
+        let (mut store, snapshot) = scanned_store()?;
+        for scan_id in ["second", "third", "fourth", "fifth"] {
+            start(&mut store, scan_id, &FIRST)?;
+            let repeated = store.verify_repeated_snapshot(scan_id, &snapshot)?;
+            finish_unit(&mut store, scan_id, true)?;
+            store
+                .finish_repeated_scan(scan_id, &repeated)?
+                .context("not completed")?;
+        }
+        store.prune_anonymous_snapshots(SnapshotRetentionOptions {
+            keep_recent_anonymous: 2,
+            prune_unreferenced_attempts: false,
+            include_runtime_sessions: false,
+            dry_run: false,
+            vacuum: RetentionVacuumMode::None,
+        })?;
+        for (scan_id, is_kept) in [
+            ("first", true),
+            ("second", false),
+            ("third", false),
+            ("fourth", true),
+            ("fifth", true),
+        ] {
+            assert_eq!(store.scan(scan_id)?.is_some(), is_kept, "{scan_id}");
+            assert_eq!(!store.analysis_units(scan_id)?.is_empty(), is_kept);
+            assert_eq!(
+                store.snapshot_id_for_source("scan", scan_id)?.is_some(),
+                is_kept
+            );
+        }
+        assert!(!store.load_snapshot("fifth")?.nodes.is_empty());
+        assert!(store.verify_snapshot_integrity(&snapshot)?.valid);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_graph_is_not_repeated() -> Result<()> {
+        let (mut store, snapshot) = scanned_store()?;
+        start(&mut store, "again", &FIRST)?;
+        store.connection.execute_batch(
+            "UPDATE nodes SET raw_json=replace(raw_json, '\"kind\"', '\"kinds\"')",
+        )?;
+        assert!(store.verify_repeated_snapshot("again", &snapshot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_graph_is_that_of_a_scan_that_was_not_repeated() -> Result<()> {
+        let snapshot_of_second_scan = |is_restored: bool| -> Result<Option<String>> {
+            let (mut store, snapshot) = scanned_store()?;
+            start(&mut store, "again", &FIRST)?;
+            if is_restored {
+                store.save_adapter_log("again", "web", "log", false)?;
+                let repeated = store.verify_repeated_snapshot("again", &snapshot)?;
+                store.restore_repeated_graph("again", &repeated)?;
+            } else {
+                ingest_graph(&mut store, "again")?;
+            }
+            finish_unit(&mut store, "again", true)?;
+            store.finish_scan("again", "completed", None, true)?;
+            assert!(count(&store, "nodes", "again")? > 0);
+            store.snapshot_id_for_source("scan", "again")
+        };
+        assert_eq!(
+            snapshot_of_second_scan(true)?,
+            snapshot_of_second_scan(false)?
+        );
+        Ok(())
+    }
+}

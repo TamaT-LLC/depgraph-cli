@@ -186,7 +186,10 @@ async fn resolve_build_inner(
     let mut store = Store::open(store_path)?;
     // build の昇格先は Store 全体の current。参照時と違い、他の root
     // が current の間は古い親に戻って build を重ねることも許可しない。
-    let base_scan_id = store.latest_successful_id()?;
+    let base_scan_id = store
+        .latest_successful_id()?
+        .map(|scan_id| store.graph_scan_id(&scan_id))
+        .transpose()?;
     let current = store.current_snapshot_id()?;
     service.bind_build_base(&mut store, base_scan_id.as_deref())?;
     if let Some(id) = &base_scan_id
