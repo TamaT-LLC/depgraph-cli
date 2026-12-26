@@ -996,7 +996,6 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         profile,
         target_cfg: &target_cfg,
         package_features: &package_features,
-        has_sysroot,
         desugar_items_file,
         file_snapshots: &file_snapshots,
         files_by_path: &files_by_path,
@@ -1118,8 +1117,7 @@ struct CrateGraphInputs<'a> {
     profile: &'a HirProjectProfile,
     target_cfg: &'a TargetCfg,
     package_features: &'a [BTreeSet<String>],
-    has_sysroot: bool,
-    /// Where the lang item declarations are, for a model without a sysroot.
+    /// Where the lang item declarations are. Only a model without a sysroot has them.
     desugar_items_file: Option<FileId>,
     file_snapshots: &'a [VfsFileSnapshot],
     files_by_path: &'a BTreeMap<String, FileId>,
@@ -1197,13 +1195,13 @@ fn assemble_crates(
         profile,
         target_cfg,
         package_features,
-        has_sysroot,
         desugar_items_file,
         file_snapshots,
         files_by_path,
         sysroot_files_by_path,
         admitted_inventory_indices,
     } = *inputs;
+    let has_sysroot = desugar_items_file.is_none();
     let proc_macro_cwd = inert_proc_macro_cwd();
     let mut issues = Vec::new();
     let mut externals = Vec::new();
