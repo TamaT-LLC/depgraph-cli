@@ -1,0 +1,73 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { parseAnalysisUnitRequest } from "../src/analysis-unit";
+import { scan } from "../src/scanner";
+import { namesOtherFiles } from "../src/style-files";
+
+test("a style names other files with a literal reference rule", () => {
+  for (const style of [
+    '@import "./theme.css";',
+    "@import './theme.css' layer(base) screen;",
+    "@import url(./theme.css);",
+    '@import url( "./theme.css" );',
+    '@IMPORT "tailwindcss";',
+    '@import (reference) "./mixins";',
+    '@use "./vars" as v;',
+    '@forward "pkg:library";',
+    '@reference "../app.css";',
+    '@plugin "@tailwindcss/typography";',
+    '@config "../tailwind.config.js";',
+    '@import "https://fonts.example/css2?family=A:wght@400;700";\n@import "./theme.css";',
+    '.a { background: url(a"b.png); }\n@use "./vars";',
+    '.a::before { content: "\\""; }\n@use "./vars";',
+  ]) assert.equal(namesOtherFiles(style), true, style);
+  for (const style of [
+    "",
+    ":root { --a: 1px; }",
+    '/* @import "./theme.css"; */',
+    '// @use "./vars";',
+    ".a::before { content: '@import \"./theme.css\"'; }",
+    '@import "https://fonts.example/css2?family=A:wght@400;700";',
+    '@import url("//cdn.example/a.css");',
+    '@use "sass:math";',
+    '@source "../src/**/*.tsx";',
+    "@config: 1px;",
+    '@media (min-width: 1px) { .a { background: url("./a.png"); } }',
+  ]) assert.equal(namesOtherFiles(style), false, style);
+});
+
+test("a style that names other files is a skipped file in both stages", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-style-files-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const sources: Record<string, string> = {
+    "package.json": '{"name":"styles","version":"1.0.0"}',
+    "index.ts": 'import "./app.css";\nimport "./plain.css";',
+    "app.css": '@import "./theme.css";',
+    "plain.css": ".a {}",
+    "unused.scss": '@use "./vars";',
+  };
+  const files = Object.keys(sources).map((name) => path.join(root, name));
+  await Promise.all(Object.values(sources).map(async (text, index) => writeFile(files[index]!, text)));
+  const skipped = ({ files: coverage }: Awaited<ReturnType<typeof scan>>) => coverage
+    .filter(({ skip_reason: reason }) => reason === "unsupported_file_kind").map((file) => file.path);
+
+  const whole = await scan(root, files);
+  assert.deepEqual(skipped(whole), ["app.css", "unused.scss"]);
+  assert.equal(whole.coverage.unsupported_syntax, 0);
+
+  for (const stage of ["syntax", "semantic"]) {
+    const request = parseAnalysisUnitRequest({
+      contract_version: "depgraph-analysis-unit-v2", unit_id: "web:styles", adapter: "web", unit_root: ".",
+      source_paths: ["index.ts"], context_paths: ["index.ts"], auxiliary_paths: ["app.css", "plain.css"],
+      stage, chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1, context_fingerprint: "a".repeat(64),
+    });
+    const model = await scan(root, files, [], undefined, request);
+    assert.deepEqual(skipped(model), ["app.css"]);
+    assert.ok(model.coverage.reasons.includes("unsupported_file_kind"));
+    const diagnostics = model.diagnostics.filter(({ code }) => code === "web.unsupported_file_kind").map((diagnostic) => diagnostic.path);
+    assert.deepEqual(diagnostics, stage === "syntax" ? ["app.css"] : []);
+  }
+});

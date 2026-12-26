@@ -1040,7 +1040,8 @@ fn collect_auxiliary_paths_by_unit<'a>(
         }
     }
     for path in inventory {
-        let Some(reader) = relevant_paths.get(path.as_str()) else {
+        let style = (adapter == AnalysisAdapter::Web && is_web_style_path(path)).then_some(&None);
+        let Some(reader) = relevant_paths.get(path.as_str()).or(style) else {
             continue;
         };
         if let Some(owner) = owner_index.owner(path).or(*reader) {
@@ -1066,6 +1067,13 @@ fn is_web_route_config_path(path: &str) -> bool {
     matches!(web_config_stem(path), Some("vite" | "tanstack" | "router"))
 }
 
+/// Styles that the Web worker checks for references that it does not follow.
+fn is_web_style_path(path: &str) -> bool {
+    [".css", ".less", ".sass", ".scss"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
 fn web_config_stem(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let (stem, extension) = name.rsplit_once(".config.")?;
@@ -1089,11 +1097,13 @@ fn source_batch_auxiliary_paths(
     }
     // Static virtual-route declarations belong to semantic output. Assign
     // their already-fingerprinted config witnesses to the first semantic
-    // batch as well; other auxiliary dependencies remain syntax-owned.
+    // batch as well. The semantic stage decides which files count as skipped,
+    // so it also gets the styles; other auxiliary dependencies remain
+    // syntax-owned.
     context
         .auxiliary_paths
         .iter()
-        .filter(|path| is_web_route_config_path(path))
+        .filter(|path| is_web_route_config_path(path) || is_web_style_path(path))
         .cloned()
         .collect()
 }
@@ -2075,6 +2085,53 @@ mod tests {
                 "{phase}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn first_batch_of_each_web_stage_owns_the_styles() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for (path, text) in [
+            ("package.json", r#"{"name":"root","workspaces":["app"]}"#),
+            ("app/package.json", r#"{"name":"app"}"#),
+            ("app/a.ts", "import './a.css';"),
+            ("app/b.ts", "export const b = 1;"),
+            ("app/a.css", "@import './b.css';"),
+            ("app/notes.txt", "note"),
+            ("outside.scss", "@use './b';"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent"))?;
+            std::fs::write(file, text)?;
+        }
+        let mut config = crate::Config::default();
+        config.scan.max_unit_source_files = 1;
+        let plan = plan_analysis_units(root, &config, None)?;
+        let app = plan
+            .executable_units()
+            .into_iter()
+            .find(|unit| unit.unit_root == "app")
+            .expect("app package");
+        let styles = |stage| -> Result<Vec<Vec<String>>> {
+            Ok(
+                source_batch_requests(root, &config, &plan, app, stage, None)?
+                    .iter()
+                    .map(|request| {
+                        let paths = request["auxiliary_paths"].as_array().expect("paths");
+                        paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|path| !path.ends_with(".json"))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .collect(),
+            )
+        };
+        let expected = vec![vec!["app/a.css".to_owned()], Vec::new()];
+        assert_eq!(styles("syntax")?, expected);
+        assert_eq!(styles("semantic")?, expected);
         Ok(())
     }
 
