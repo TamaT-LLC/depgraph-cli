@@ -93,6 +93,8 @@ test("a pnpm workspace file that is not read is reported and leaves the scan inc
   const model = await scan(root, files);
   const reported = model.diagnostics.filter((diagnostic) => diagnostic.code === "web.pnpm_workspace_unsupported");
   assert.deepEqual(reported.map((diagnostic) => [diagnostic.severity, diagnostic.path]), [["error", "pnpm-workspace.yaml"]]);
+  const standalone = model.diagnostics.find((diagnostic) => diagnostic.code === "web.package_manifest_standalone");
+  assert.match(standalone?.message ?? "", /not selected by the workspace patterns that were read/u);
   assert.equal(model.coverage.completeness.includes("syntax-complete"), false);
 });
 

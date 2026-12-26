@@ -55,5 +55,9 @@
   {"source": "packages: [\"a\"]b\n", "packages": null},
   {"source": "packages:\n  - *dynamic\n", "packages": null},
   {"source": "packages:\n  # c\n\n  - packages/*\n", "packages": ["packages/*"]},
-  {"source": "packages:\n  - \"!**/test/**\"\ncatalog: {}\n", "packages": ["!**/test/**"]}
+  {"source": "packages:\n  - \"!**/test/**\"\ncatalog: {}\n", "packages": ["!**/test/**"]},
+  {"source": "packages: [a # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #\n b]\n", "packages": null},
+  {"source": "packages: [a] # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #\n  x\n", "packages": null},
+  {"source": "{\"packages\": [\"\"]}", "packages": null},
+  {"source": "packages:\n  - 'apps/*' # don't change scope\n  - '- a'\n", "packages": ["apps/*", "- a"]}
 ]

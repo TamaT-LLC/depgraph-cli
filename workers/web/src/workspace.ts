@@ -483,6 +483,8 @@ function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>):
 interface WorkspaceRule {
   root: string;
   globs: WorkspaceGlobs;
+  /** Whether the declaration has a form that is not read. */
+  isUnread: boolean;
 }
 
 function normalizeRemote(value: string): string {
@@ -1099,7 +1101,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       });
     }
     const globs = workspaceGlobs(patterns ?? []);
-    workspaceRules.push({ root: workspaceRoot, globs });
+    workspaceRules.push({ root: workspaceRoot, globs, isUnread: patterns === null });
     issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
       code: "web.workspace_pattern_unsupported",
       path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),
@@ -1131,7 +1133,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     packageScopeRoots.set(candidate.relative, included ? rule.root : candidate.relative);
     if (included) continue;
     standalonePackagePaths.add(candidate.relative);
-    if (rule.globs.mayInclude(local)) possibleMemberPaths.add(candidate.relative);
+    if (rule.isUnread || rule.globs.mayInclude(local)) possibleMemberPaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
   const repository = await repositoryIdentity(root, rootManifest, allFiles);

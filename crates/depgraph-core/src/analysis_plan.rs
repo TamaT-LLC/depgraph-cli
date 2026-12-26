@@ -4207,13 +4207,6 @@ catalog: {}
             "packages/**/src/*",
             "packages/a/b/src/index.ts"
         ));
-        assert!(parse_pnpm_workspace_members("packages: *dynamic\n").is_err());
-        assert_eq!(
-            parse_pnpm_workspace_members(
-                "packages:\n- 'apps/*' # don't change scope\n- 'packages/it''s/*' # quoted 'comment'\n"
-            )?,
-            ["apps/*", "packages/it's/*"]
-        );
         Ok(())
     }
 

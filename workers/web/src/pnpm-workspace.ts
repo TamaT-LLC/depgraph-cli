@@ -3,9 +3,10 @@
  * same rules in `pnpm_workspace.rs`, and both are tested with
  * `fixtures/pnpm-workspace-packages-v1.json`.
  */
-import { parsePnpmPattern } from "./pnpm-scalar";
+import { hasPnpmPatternBounds, parsePnpmPattern } from "./pnpm-scalar";
 
-const GAP = String.raw`\s*(?:(?<=^|\s)#[^\n]*\s*)*`;
+/** Spaces, line ends, and comments. A comment takes its whole line, so there is one way to match. */
+const GAP = String.raw`\s*(?:(?<=^|\s)#[^\n]*(?:\n\s*|$))*`;
 const ANCHOR = String.raw`&[^\s,[\]{}]+`;
 const QUOTED = String.raw`"(?:\\.|[^"\\\n])*"|'(?:''|[^'\n])*'`;
 const PLAIN_START = String.raw`(?:[^\s\-?:,[\]{}#&*!|>'"%@\x60]|[-?:](?=\S))`;
@@ -33,10 +34,9 @@ const NEXT_KEY = /(?<=\n)(?![\s#\]]|-(?:\s|$)|$)/u;
 const VALUE_START = new RegExp(String.raw`^${GAP}(?:${ANCHOR}(?=\s)${GAP})?`, "u");
 
 function readList(text: string, entry: RegExp, end: RegExp): string[] | null {
-  const entries = [...text.matchAll(entry)];
-  const length = entries.reduce((total, [matched]) => total + matched.length, 0);
-  if (!end.test(text.slice(length))) return null;
-  const patterns = entries.map(({ groups }) => parsePnpmPattern(groups!.scalar!));
+  // The entries are sticky, so this removes them from the start only.
+  if (!end.test(text.replace(entry, ""))) return null;
+  const patterns = [...text.matchAll(entry)].map(({ groups }) => parsePnpmPattern(groups!.scalar!));
   return patterns.every((pattern) => pattern !== null) ? patterns : null;
 }
 
@@ -48,7 +48,7 @@ function readValue(value: string): string[] | null {
 }
 
 function isPatternList(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((pattern) => typeof pattern === "string");
+  return Array.isArray(value) && value.every((pattern) => typeof pattern === "string" && hasPnpmPatternBounds(pattern));
 }
 
 function readJson(source: string): string[] | null {

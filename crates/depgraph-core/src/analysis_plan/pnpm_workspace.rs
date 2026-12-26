@@ -41,40 +41,36 @@ fn read_json(content: &str) -> Option<Vec<String>> {
     packages
         .as_array()?
         .iter()
-        .map(|pattern| pattern.as_str().map(str::to_owned))
+        .map(|pattern| valid_pattern(pattern.as_str()?))
         .collect()
 }
 
 fn read_block_mapping(content: &str) -> Option<Vec<String>> {
-    let mut value = None;
-    let mut offset = 0;
-    for line in content.split_inclusive('\n') {
-        if let Some(rest) = after_packages_key(line) {
-            if value.is_some() {
-                return None;
-            }
-            value = Some(offset + line.len() - rest.len());
-        }
-        offset += line.len();
-    }
-    let Some(start) = value else {
+    let mut values = std::iter::once(content)
+        .chain(line_starts(content))
+        .filter_map(after_packages_key);
+    let Some(value) = values.next() else {
         // A key such as `? packages` or `!!str packages` is not read.
         let has_unread_key = content
             .lines()
             .any(|line| line.starts_with(['?', '!', '&']));
         return (!has_unread_key).then(Vec::new);
     };
-    let value = &content[start..];
-    let mut end = 0;
-    for line in value.split_inclusive('\n') {
-        if end > 0 && is_next_key(line) {
-            break;
-        }
-        end += line.len();
+    if values.next().is_some() {
+        return None;
     }
-    read_value(&value[..end])
+    let next_key = line_starts(value).find(|text| is_next_key(text));
+    read_value(&value[..value.len() - next_key.map_or(0, str::len)])
 }
 
+/// The text from the start of each line after the first.
+fn line_starts(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices('\n')
+        .map(|(index, _)| &text[index + 1..])
+        .filter(|rest| !rest.is_empty())
+}
+
+/// The text after the key, when a line starts with it.
 fn after_packages_key(line: &str) -> Option<&str> {
     let rest = ["packages", "\"packages\"", "'packages'"]
         .iter()
@@ -162,35 +158,24 @@ fn is_flow_indicator(ch: char) -> bool {
 
 fn read_scalar(text: &str, is_flow: bool) -> Option<(String, &str)> {
     let text = skip_anchor(text).map_or(text, |rest| rest.trim_start_matches([' ', '\t']));
-    let end = match text.chars().next()? {
-        '"' => double_quoted_end(text)?,
-        '\'' => single_quoted_end(text)?,
-        _ => plain_end(text, is_flow)?,
+    let (value, end) = if text.starts_with('"') {
+        let mut stream = serde_json::Deserializer::from_str(text).into_iter::<String>();
+        (stream.next()?.ok()?, stream.byte_offset())
+    } else if text.starts_with('\'') {
+        let end = single_quoted_end(text)?;
+        (text[1..end - 1].replace("''", "'"), end)
+    } else {
+        let end = plain_end(text, is_flow)?;
+        (text[..end].to_owned(), end)
     };
-    let (scalar, rest) = text.split_at(end);
-    let value = match scalar.as_bytes()[0] {
-        b'"' => serde_json::from_str::<String>(scalar).ok()?,
-        b'\'' => scalar[1..end - 1].replace("''", "'"),
-        _ => scalar.to_owned(),
-    };
+    Some((valid_pattern(&value)?, &text[end..]))
+}
+
+fn valid_pattern(value: &str) -> Option<String> {
     let is_valid = !value.is_empty()
         && value.len() <= MAX_PLAN_PATH_CHARS
         && !value.chars().any(char::is_control);
-    is_valid.then_some((value, rest))
-}
-
-fn double_quoted_end(text: &str) -> Option<usize> {
-    let mut is_escaped = false;
-    for (index, ch) in text.char_indices().skip(1) {
-        match ch {
-            '\n' => return None,
-            _ if is_escaped => is_escaped = false,
-            '\\' => is_escaped = true,
-            '"' => return Some(index + 1),
-            _ => {}
-        }
-    }
-    None
+    is_valid.then(|| value.to_owned())
 }
 
 fn single_quoted_end(text: &str) -> Option<usize> {
@@ -205,30 +190,41 @@ fn single_quoted_end(text: &str) -> Option<usize> {
     None
 }
 
-/// Where a plain scalar ends, without the spaces after it. `None` when it is an
-/// alias, a tag, another construct, or a key.
+/// Whether a plain scalar can start here. An alias, a tag, and other
+/// constructs start with an indicator.
+fn starts_plain(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some('-' | '?' | ':') => chars.next().is_some_and(|next| !next.is_whitespace()),
+        Some(first) => !first.is_whitespace() && !"#&*!|>'\"%@`,[]{}".contains(first),
+        None => false,
+    }
+}
+
+/// Where a plain scalar ends, without the spaces after it. `None` when it is
+/// another construct or a key.
 fn plain_end(text: &str, is_flow: bool) -> Option<usize> {
+    if !starts_plain(text) {
+        return None;
+    }
     let mut end = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
-        let next = chars.peek().map(|(_, next)| *next);
-        let is_before_space = next.is_none_or(char::is_whitespace);
-        if index == 0
-            && ("#&*!|>'\"%@`,[]{}".contains(ch) || ("-?:".contains(ch) && is_before_space))
-        {
-            return None;
-        }
+    for (index, ch) in text.char_indices() {
         if ch == '\n' || (is_flow && is_flow_indicator(ch)) || (ch == '#' && end < index) {
             break;
         }
-        if ch == ':' && is_before_space {
+        if ch == ':'
+            && text[index + 1..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        {
             return None;
         }
         if !ch.is_whitespace() {
             end = index + ch.len_utf8();
         }
     }
-    (end > 0).then_some(end)
+    Some(end)
 }
 
 #[cfg(test)]

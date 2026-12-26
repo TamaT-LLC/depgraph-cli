@@ -42,19 +42,13 @@ function hasPnpmControlCharacter(value: string): boolean {
   return [...value].some(isPnpmControlCharacter);
 }
 
-/**
- * Parse one static pnpm workspace scalar without evaluating YAML features.
- * This mirrors the planner's conservative parser: quoted strings are
- * decoded, plain scalars retain `#` unless it starts a comment, and aliases,
- * tags, and flow collections are rejected instead of widening the workspace.
- */
 function decodePnpmPattern(trimmed: string): string | null {
   if (trimmed.startsWith('"')) return parsePnpmDoubleQuotedPattern(trimmed);
   if (trimmed.startsWith("'")) return parsePnpmSingleQuotedPattern(trimmed);
   return parsePnpmPlainPattern(trimmed);
 }
 
-function hasPnpmPatternBounds(value: string): boolean {
+export function hasPnpmPatternBounds(value: string): boolean {
   return value.length > 0
     && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES
     && !hasPnpmControlCharacter(value);
@@ -64,6 +58,10 @@ function isPnpmPatternPrefixAllowed(value: string, trimmed: string): boolean {
   return !/^[&*[{]/u.test(value) || /^['"]/u.test(trimmed);
 }
 
+/**
+ * Decode one plain or quoted scalar of a pnpm file, which a comment may
+ * follow. Aliases and collections are `null`.
+ */
 export function parsePnpmPattern(text: string): string | null {
   const trimmed = text.trim();
   const value = decodePnpmPattern(trimmed);

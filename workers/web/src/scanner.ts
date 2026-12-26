@@ -2983,10 +2983,13 @@ export async function scan(
     });
   }
   for (const manifestPath of workspace.standaloneManifestPaths) {
+    const cause = workspace.possibleMemberPaths.has(path.posix.dirname(manifestPath))
+      ? "is not selected by the workspace patterns that were read"
+      : "is excluded by the nearest workspace patterns";
     graph.addDiagnostic({
       severity: "info",
       code: "web.package_manifest_standalone",
-      message: `${manifestPath} is excluded by the nearest workspace patterns and is analyzed in its own package scope`,
+      message: `${manifestPath} ${cause} and is analyzed in its own package scope`,
       path: manifestPath,
       profile_id: PROFILE_ID,
     });
