@@ -31,7 +31,7 @@ const FLOW_ENTRY = new RegExp(String.raw`${item(String.raw`,[\]{}`)}${GAP}(?:,${
 const FLOW_START = new RegExp(String.raw`^\[${GAP}`, "u");
 const FLOW_END = new RegExp(String.raw`^\]${GAP}$`, "u");
 
-const DOCUMENT_START = new RegExp(String.raw`^\uFEFF?${GAP}(?:---(?=[ \t\n])${GAP})?`, "u");
+const DOCUMENT_START = new RegExp(String.raw`^${GAP}(?:---(?=[ \t\n])${GAP})?`, "u");
 const PACKAGES_KEY = /(?<![^\n])(?:packages|"packages"|'packages')[ \t]*:(?=[ \t\n]|$)/gu;
 /** The first line that is no part of the value: a key or a document marker. */
 const NEXT_KEY = /(?<=\n)(?![ \t\n#\]]|-(?:[ \t\n]|$)|$)/u;
@@ -90,8 +90,9 @@ function readJson(source: string): string[] | null {
 function readBlockMapping(content: string): string[] | null {
   const [key, duplicate] = [...content.matchAll(PACKAGES_KEY)];
   if (duplicate !== undefined) return null;
-  // Keys such as `? packages`, `!!str packages`, and `<<` are not read.
-  if (key === undefined) return /(?<![^\n])(?:[?!&]|<<)/u.test(content) ? null : [];
+  // Keys such as `? packages`, `!!str packages`, `<<`, and those
+  // after a `%YAML` line are not read.
+  if (key === undefined) return /(?<![^\n])(?:[?!&%]|<<)/u.test(content) ? null : [];
   return readValue(content.slice(key.index + key[0].length).split(NEXT_KEY, 1)[0]!);
 }
 
@@ -109,7 +110,7 @@ function readDocument(start: string, content: string): string[] | null {
 export function pnpmWorkspacePackages(source: string): string[] | null {
   // Settings alone declare no packages, whatever their form is.
   if (!source.includes("packages")) return [];
-  const text = source.replaceAll("\r\n", "\n");
+  const text = source.replace(/^\uFEFF/u, "").replaceAll(/\r\n?/gu, "\n");
   const [start] = text.match(DOCUMENT_START)!;
   return readDocument(start, text.slice(start.length));
 }

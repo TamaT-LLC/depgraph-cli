@@ -77,5 +77,8 @@
   {"source": "packages:\n  - packages/*\n- tools/*\n", "packages": null},
   {"source": "packages: - packages/*\n", "packages": null},
   {"source": "packages:\n  - \"packages/*\"\u3000\n", "packages": null},
-  {"source": "packages:\n  - a\n\ufeff- b\n", "packages": ["a"]}
+  {"source": "packages:\n  - a\n\ufeff- b\n", "packages": ["a"]},
+  {"source": "\ufeff# c\n{\"packages\": [\"packages/*\"]}\n", "packages": ["packages/*"]},
+  {"source": "%YAML 1.2\n---\n{\"packages\": [\"packages/*\"]}\n", "packages": null},
+  {"source": "packages:\r  - packages/*\r", "packages": ["packages/*"]}
 ]

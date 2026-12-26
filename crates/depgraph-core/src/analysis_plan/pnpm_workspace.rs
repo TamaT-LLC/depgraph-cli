@@ -14,7 +14,7 @@ pub(super) fn pnpm_workspace_packages(source: &str) -> Option<Vec<String>> {
     if !source.contains("packages") {
         return Some(Vec::new());
     }
-    let text = source.replace("\r\n", "\n");
+    let text = source.replace("\r\n", "\n").replace('\r', "\n");
     // A comment needs a space before it, except at the start of the file.
     let text = format!("\n{}", text.strip_prefix('\u{feff}').unwrap_or(&text));
     let mut content = skip_gap(&text);
@@ -51,10 +51,11 @@ fn read_block_mapping(content: &str) -> Option<Vec<String>> {
         .chain(line_starts(content))
         .filter_map(after_packages_key);
     let Some(value) = values.next() else {
-        // Keys such as `? packages`, `!!str packages`, and `<<` are not read.
+        // Keys such as `? packages`, `!!str packages`, `<<`, and those
+        // after a `%YAML` line are not read.
         let has_unread_key = content
             .lines()
-            .any(|line| line.starts_with(['?', '!', '&']) || line.starts_with("<<"));
+            .any(|line| line.starts_with(['?', '!', '&', '%']) || line.starts_with("<<"));
         return (!has_unread_key).then(Vec::new);
     };
     if values.next().is_some() {
