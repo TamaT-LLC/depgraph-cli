@@ -20,6 +20,7 @@ use crate::{
 const TEST_ENVIRONMENT: &str = "test";
 const BUILD_UNIT: &str = "build_unit";
 const CONTAINS: &str = "contains";
+const PACKAGE_KINDS: [&str; 2] = ["package", "package_instance"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -584,25 +585,38 @@ fn package_id(node: &NodeRecord) -> Option<&str> {
 /// `graph` 上の影響から [`select_affected_tests`] が選ぶときに読む行を足す。
 /// 影響の探索は `roots` のノードから始まり、たどる辺があれば `index` がある。
 /// 選び方を変えるときは、ここで読む行も合わせる。
-pub(crate) fn add_test_records<'a>(
+pub(crate) fn add_test_records(
     source: &QueryGraphSource<'_>,
     index: Option<&EdgeIndex>,
     graph: &mut GraphSnapshot,
-    roots: impl IntoIterator<Item = &'a String>,
+    roots: &[String],
     mappings: &[ChangedNodeMapping],
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
     // `graph` は、名前の候補になっただけのノードも含む。
-    let mut reached = roots.into_iter().cloned().collect::<HashSet<_>>();
-    let edges = graph.edges.iter();
-    reached.extend(edges.flat_map(|edge| [edge.source.clone(), edge.target.clone()]));
+    let ends = graph.edges.iter();
+    let ends = ends.flat_map(|edge| [&edge.source, &edge.target]);
+    let reached = roots.iter().chain(ends).collect::<HashSet<_>>();
+    let reached = reached.into_iter().cloned().collect::<HashSet<_>>();
+    if reached.is_empty() && mappings.is_empty() {
+        return Ok(());
+    }
     if let Some(index) = index {
         add_test_edges(source, index, graph, &reached, mappings, cancellation)?;
     }
+    add_cargo_packages(source, index, graph, &reached, mappings)?;
     add_pytest_files(source, graph, &reached, mappings, cancellation)?;
     let packages = graph.nodes.iter().filter_map(package_id);
     let packages = packages.map(str::to_owned).collect::<BTreeSet<_>>();
     source.add_nodes(graph, packages.iter().map(String::as_str))
+}
+
+fn reached_nodes<'a>(
+    graph: &'a GraphSnapshot,
+    reached: &HashSet<String>,
+) -> impl Iterator<Item = &'a NodeRecord> {
+    let nodes = graph.nodes.iter();
+    nodes.filter(|node| reached.contains(&node.id))
 }
 
 fn add_test_edges(
@@ -614,10 +628,8 @@ fn add_test_edges(
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
     let edges_from = |kind: Option<&str>, follows: fn(&EdgeAxes) -> bool| {
-        let nodes = graph.nodes.iter();
-        let sources = nodes
-            .filter(|node| reached.contains(&node.id))
-            .filter(|node| kind.is_none_or(|kind| node.kind == kind));
+        let sources =
+            reached_nodes(graph, reached).filter(|node| kind.is_none_or(|kind| node.kind == kind));
         let one_step = EdgeReach {
             depth: Some(1),
             ..EdgeReach::default()
@@ -634,6 +646,44 @@ fn add_test_edges(
     source.add_edges(graph, index, &edges)
 }
 
+/// Rust のテストがどのパッケージのものかを決める行を足す。テストのノードを含む build_unit と
+/// パッケージを先に見て、なければディレクトリの近いパッケージを使う。読み飛ばした Cargo.toml が
+/// 近くにあれば、その上のパッケージのものとはいえない。
+fn add_cargo_packages(
+    source: &QueryGraphSource<'_>,
+    index: Option<&EdgeIndex>,
+    graph: &mut GraphSnapshot,
+    reached: &HashSet<String>,
+    mappings: &[ChangedNodeMapping],
+) -> anyhow::Result<()> {
+    let is_rust = |node: &&NodeRecord| {
+        property(node, "language").unwrap_or_else(|| path_language(path_of(node))) == "rust"
+    };
+    let rust_nodes = reached_nodes(graph, reached)
+        .filter(is_rust)
+        .map(|node| node.id.as_str())
+        .collect::<Vec<_>>();
+    let changes_rust = mappings
+        .iter()
+        .any(|mapping| path_language(mapping.change.new_path.as_deref()) == "rust");
+    if rust_nodes.is_empty() && !changes_rust {
+        return Ok(());
+    }
+    if let Some(index) = index {
+        let containers = EdgeReach {
+            reverse: true,
+            depth: Some(2),
+            ..EdgeReach::default()
+        };
+        let edges = index.reachable(rust_nodes, containers, |axes| axes.kind == CONTAINS);
+        source.add_edges(graph, index, &edges)?;
+    }
+    let mut packages = source.nodes_of_kinds(&PACKAGE_KINDS)?;
+    packages.retain(|package| property(package, "ecosystem") == Some("cargo"));
+    merge_nodes(graph, packages);
+    source.add_file_coverage(graph)
+}
+
 /// 影響または変更のあったファイルと、conftest.py の適用範囲について、[`pytest_files`] が
 /// 全体と同じ答えを返すための行を足す。
 fn add_pytest_files(
@@ -643,11 +693,10 @@ fn add_pytest_files(
     mappings: &[ChangedNodeMapping],
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
-    let reached = graph.nodes.iter().filter(|node| reached.contains(&node.id));
     let changed = mappings
         .iter()
         .filter_map(|mapping| mapping.change.new_path.as_deref());
-    let paths = reached
+    let paths = reached_nodes(graph, reached)
         .filter_map(path_of)
         .chain(changed)
         .filter(|path| path.ends_with(".py"))
@@ -675,8 +724,8 @@ fn add_pytest_files(
     if !undecided.is_empty() {
         source.add_file_coverage(graph)?;
     }
+    files.extend(declarations);
     merge_nodes(graph, files);
-    merge_nodes(graph, declarations);
     Ok(())
 }
 
@@ -709,7 +758,7 @@ pub fn select_affected_tests(
     let mut packages = BTreeMap::new();
     for node in &snapshot.nodes {
         check_impact_cancellation(cancellation)?;
-        if matches!(node.kind.as_str(), "package" | "package_instance") {
+        if PACKAGE_KINDS.contains(&node.kind.as_str()) {
             packages.insert(node.id.as_str(), node);
         }
         if !removed.is_empty()
