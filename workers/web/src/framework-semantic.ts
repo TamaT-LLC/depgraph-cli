@@ -629,7 +629,8 @@ function validSourceKind(kind: string, source: GraphNode): boolean {
   if (["parent_route", "before_load"].includes(kind)) return source.kind === "route";
   if (["navigates_to", "masks_to", "rpc_call"].includes(kind)) return ["component", "route", "symbol"].includes(source.kind);
   if (kind === "client_stub_for") return source.kind === "symbol";
-  if (kind === "handled_by" || kind === "uses_middleware") return source.kind === "route" || source.kind === "server_function";
+  if (kind === "handled_by") return source.kind === "route" || source.kind === "server_function";
+  if (kind === "uses_middleware") return ["route", "server_function", "middleware"].includes(source.kind);
   if (isCodeLinkKind(kind)) return CODE_LINK_SOURCE_KINDS.has(source.kind);
   return false;
 }

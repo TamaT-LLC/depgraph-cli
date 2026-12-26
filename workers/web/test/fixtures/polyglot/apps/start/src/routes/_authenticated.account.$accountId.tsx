@@ -7,7 +7,7 @@ export function AccountPage() {
   return null;
 }
 
-export const Route = createFileRoute("/account/$accountId")({
+export const Route = createFileRoute("/_authenticated/account/$accountId")({
   component: AccountPage,
   loader: () => getAccount({ data: { accountId: "fixture" } }),
   server: { middleware: [accountRouteMiddleware] },

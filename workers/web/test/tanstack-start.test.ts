@@ -245,3 +245,107 @@ test("a server function takes the method, the validator and the middleware of it
     "TanStack Start createServerFn declaration mutable is mutable and was not promoted to a canonical semantic node",
   ]]);
 });
+
+/** The relations with the condition that tells where they come from. */
+function middlewareScopes(model: ScanModel): string[] {
+  const names = new Map(model.nodes.map(({ id, display_name: name }) => [id, name.replace(/^.*route:/u, "")]));
+  return model.edges.filter(({ kind }) => kind === "uses_middleware").map(({ source, target, condition }) => {
+    const scope = /"tanstack\.start\.middleware_scope","value":"([^"]+)"/u.exec(JSON.stringify(condition))?.[1];
+    return `${names.get(source)} -> ${names.get(target)} (${scope ?? JSON.stringify(condition)})`;
+  }).sort();
+}
+
+test("a server route has the handlers and the middleware of each method", async (context) => {
+  const imports = 'import { auth, log } from "../fn/auth"; import { list as listUsers } from "../fn/users";';
+  const model = await scanApp(context, {
+    "src/fn/users.ts": "export async function list() { return new Response(); }",
+    ...route("object", imports, "server: { middleware: [auth], handlers: { GET: listUsers, POST: { middleware: [log], handler: listUsers } } }"),
+    ...route("created", imports, "server: { handlers: ({ createHandlers }) => createHandlers({ GET: { middleware: [log], handler: listUsers }, ANY: listUsers }) }"),
+    ...route("inline", "", "server: { handlers: { GET: async () => new Response(), POST() { return new Response(); }, PUT: { handler() { return new Response(); } } } }"),
+    ...route("wrapped", imports, "server: { handlers: { GET: wrap(listUsers) } }", "const wrap = (run: unknown) => run;"),
+    ...route("spread", imports, "server: { handlers: { ...shared, GET: listUsers } }", "const shared = {};"),
+    ...route("variable", "", "server: { handlers: shared }", "const shared = {};"),
+  });
+  const nodes = new Map(model.nodes.map((node) => [node.id, node]));
+  const handled = model.edges.filter(({ kind }) => kind === "handled_by").flatMap(({ source, target, condition }) => {
+    const method = /"tanstack\.start\.http_method","value":"([^"]+)"/u.exec(JSON.stringify(condition))?.[1];
+    return method ? [`${nodes.get(source)?.properties.route_pattern} ${method} -> ${nodes.get(target)?.kind === "symbol" ? nodes.get(target)?.display_name : "?"}`] : [];
+  });
+  assert.deepEqual(handled.filter((relation) => !relation.startsWith("/inline")).sort(), [
+    "/created ANY -> list", "/created GET -> list", "/object GET -> list", "/object POST -> list", "/spread GET -> list", "/wrapped GET -> ?",
+  ]);
+  const inline = handled.filter((relation) => relation.startsWith("/inline"));
+  assert.equal(inline.length, 3);
+  assert.ok(inline.every((relation) => !relation.endsWith("?")), inline.join());
+  assert.deepEqual(middlewareScopes(model), ["/created -> log (route-handler)", "/object -> auth (route-direct)", "/object -> log (route-handler)"]);
+  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]).sort(), [
+    ["web.tanstack_start_server_handlers_unresolved", "src/routes/spread.tsx"], ["web.tanstack_start_server_handlers_unresolved", "src/routes/variable.tsx"],
+  ]);
+});
+
+test("middleware depends on other middleware, also through a function that makes it", async (context) => {
+  const model = await scanApp(context, {
+    "src/fn/chain.ts": `import { createMiddleware, createServerFn } from "@tanstack/react-start"; import { auth, log } from "./auth";
+      export const audited = createMiddleware().middleware([log, auth]).server(({ next }) => next());
+      export const allow = (role: string) => createMiddleware().middleware([auth]).server(({ next }) => next({ context: { role } }));
+      export function limit(count: number) { return createMiddleware().server(({ next }) => next({ context: { count } })); }
+      export const admin = allow("admin");
+      export const authedFn = createServerFn().middleware([auth]);
+      export const makeFn = () => createServerFn().handler(async () => 1);`,
+    "src/fn/use.ts": `import { createServerFn } from "@tanstack/react-start"; import { admin, allow, audited, authedFn, limit } from "./chain";
+      export const calls = createServerFn().middleware([allow("admin"), limit(3)]).handler(async () => 1);
+      export const names = createServerFn().middleware([admin, audited]).handler(async () => 1);
+      export const merged = createServerFn().middleware([authedFn]).handler(async () => 1);`,
+  });
+  assert.deepEqual(middlewareScopes(model), [
+    "admin -> auth (middleware-inherited)", "allow -> auth (middleware)", "audited -> auth (middleware)", "audited -> log (middleware)",
+    "calls -> allow (handler)", "calls -> limit (handler)", "merged -> auth (handler-inherited)", "names -> admin (handler)", "names -> audited (handler)",
+  ]);
+  assert.deepEqual(serverFunctions(model).map(([name]) => name), ["calls", "getPosts", "merged", "names"]);
+  assert.deepEqual(startWarnings(model), []);
+});
+
+test("middleware that only running the code tells is reported", async (context) => {
+  const model = await scanApp(context, {
+    "src/fn/use.ts": `import { createServerFn } from "@tanstack/react-start"; import { auth } from "./auth"; import { allow } from "outside";
+      const list = [auth];
+      export const outside = createServerFn().middleware([allow("admin"), ...list, auth]).handler(async () => 1);
+      export const variable = createServerFn().middleware(list).handler(async () => 1);`,
+  });
+  assert.deepEqual(middlewareScopes(model), ["outside -> auth (handler)"]);
+  const names = startWarnings(model).map(([, , message]) => /middleware (\S+) could not/u.exec(String(message))?.[1]);
+  assert.deepEqual(names.sort(), ["<dynamic>", "allow", "list"]);
+});
+
+test("routes take the middleware of every route above them", async (context) => {
+  const middleware = 'import { auth, log } from "../fn/auth";';
+  const nested = (path: string): string => `import { createFileRoute } from "@tanstack/react-router"; export const Route = createFileRoute("${path}")({});`;
+  const model = await scanApp(context, {
+    "src/routes/_auth.tsx": `import { createFileRoute } from "@tanstack/react-router"; ${middleware} export const Route = createFileRoute("/_auth")({ server: { middleware: [auth] } });`,
+    "src/routes/_auth/dir.tsx": nested("/_auth/dir"),
+    "src/routes/_auth/dir.deep.tsx": nested("/_auth/dir/deep"),
+    "src/routes/_auth.flat.tsx": nested("/_auth/flat"),
+    "src/routes/_auth_.apart.tsx": nested("/_auth_/apart"),
+    ...route("posts", middleware, "server: { middleware: [log] }"),
+    "src/routes/posts.$id.tsx": nested("/posts/$id"),
+    "src/routes/posts_.$id.edit.tsx": nested("/posts_/$id/edit"),
+  });
+  assert.deepEqual(middlewareScopes(model).filter((relation) => !relation.includes("breakout")), [
+    "/ -> auth (route-direct)", "/dir -> auth (route-inherited-pathless)", "/dir/deep -> auth (route-inherited-pathless)", "/flat -> auth (route-inherited-pathless)",
+    "/posts -> log (route-direct)", "/posts/$id -> log (route-inherited-layout)",
+  ]);
+});
+
+test("the middleware of the start instance runs for every request of its package", async (context) => {
+  const model = await scanApp(context, {
+    "src/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth, log } from "./fn/auth";
+      export const startInstance = createStart(() => ({ requestMiddleware: [log], functionMiddleware: [auth] }));`,
+    "src/other/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth } from "../fn/auth";
+      export const example = createStart(() => ({ requestMiddleware: [auth] }));`,
+    ...route("page", "", ""),
+  });
+  assert.deepEqual(middlewareScopes(model), [
+    "/ -> log (global-request)", "/page -> log (global-request)", "getPosts -> auth (global-function)", "getPosts -> log (global-request)",
+  ]);
+  assert.deepEqual(startWarnings(model), []);
+});
