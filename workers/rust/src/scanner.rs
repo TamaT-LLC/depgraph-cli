@@ -5744,7 +5744,16 @@ fn scannable_entry(entry: &DirEntry) -> bool {
     }
     !matches!(
         entry.file_name().to_string_lossy().as_ref(),
-        ".git" | ".hg" | ".svn" | "target" | "node_modules" | ".next" | "dist" | "build" | ".cache"
+        ".git"
+            | ".hg"
+            | ".svn"
+            | "target"
+            | "node_modules"
+            | ".next"
+            | "dist"
+            | "build"
+            | ".cache"
+            | ".yarn"
     )
 }
 

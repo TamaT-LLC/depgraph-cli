@@ -38,7 +38,7 @@ const GENERATED_DIRECTORIES: &[&str] = &[
 ];
 
 /// Yarn writes this loader beside `.pnp.cjs`, which is only read as configuration.
-const GENERATED_FILES: &[&str] = &[".pnp.loader.mjs"];
+const YARN_PNP_LOADER: &str = ".pnp.loader.mjs";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -440,11 +440,7 @@ fn excluded_relative_path(relative: &str) -> Result<bool> {
     {
         bail!("repository inventory path is not a canonical relative path");
     }
-    if path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| GENERATED_FILES.contains(&name))
-    {
+    if path.ends_with(YARN_PNP_LOADER) {
         return Ok(true);
     }
     Ok(path.components().any(|component| {
