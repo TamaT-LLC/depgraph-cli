@@ -400,7 +400,26 @@ function lockedPackage(alias: string, version: string): { name: string; version:
   return { name, version: own };
 }
 
-/** The range in `npm:name@range`, `npm:range`, or either with `jsr:`. */
+/** npm's name for the package in `jsr:@scope/name@range`, or for the alias in `jsr:range`. */
+function jsrPackage(alias: string, specifier: string): string | null {
+  const [jsr, name = alias] = specifier.match(/^jsr:(@[^@]+)?/u) ?? [];
+  return jsr === undefined ? null : name.replace(/^@([^/]+)\//u, "@jsr/$1__");
+}
+
+/** The alias itself when the specifier is a plain range, which cannot rename a package. */
+function rangePackage(alias: string, specifier: string): string | null {
+  return semverSatisfies("0.0.0", expandPartialCaretsAndTildes(specifier)) === null ? null : alias;
+}
+
+/**
+ * The package that a specifier asks for.
+ * `null` when only the lockfile knows the name, as for `catalog:`, a dist-tag, or a URL.
+ */
+function specifiedPackage(alias: string, specifier: string): string | null {
+  return specifier.match(/^npm:(@?[^@]+)/u)?.[1] ?? jsrPackage(alias, specifier) ?? rangePackage(alias, specifier);
+}
+
+/** The range in `npm:name@range`, `jsr:range`, or `jsr:name@range`. */
 function rangeOfSpecifier(specifier: string): string {
   return specifier.replace(/^(?:npm|jsr):(?:@?[^@]+@)?/u, "");
 }
@@ -417,16 +436,22 @@ function contradictsRange(version: string, range: string): boolean {
   return semverSatisfies(version, expandPartialBounds(expandPartialCaretsAndTildes(range))) === false;
 }
 
-/** The instances that the entry's version means, unless the version contradicts its specifier. */
+/** Whether an importer's specifier asks for another package than `name`, or for another version. */
+function contradictsSpecifier(alias: string, specifier: string, name: string, version: string): boolean {
+  return (specifiedPackage(alias, specifier) ?? name) !== name || contradictsRange(version, rangeOfSpecifier(specifier));
+}
+
+/** The instances that the entry's version means, unless its name or version contradicts the specifier. */
 function importedInstances(
   lockInstances: WorkspaceScope["lockInstances"],
   alias: string,
   imported: PnpmImporterResolution,
 ): LockInstance[] {
   const { name, version } = lockedPackage(alias, imported.version);
-  const range = rangeOfSpecifier(imported.specifier);
   const instances = (lockInstances.get(name) ?? [])
-    .filter((instance) => instance.locator === `pnpm:${name}@${version}` && !contradictsRange(instance.version, range));
+    .filter((instance) => (
+      instance.locator === `pnpm:${name}@${version}` && !contradictsSpecifier(alias, imported.specifier, name, instance.version)
+    ));
   return name === alias ? instances : instances.map((instance) => ({ ...instance, name }));
 }
 
