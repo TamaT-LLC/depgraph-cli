@@ -183,9 +183,11 @@ class GraphBuilder {
   readonly #fileNodesByPath = new Map<string, GraphNode>();
   readonly #typeScriptNodesByDefinitionKey = new Map<string, GraphNode>();
   readonly #workspace: Workspace;
+  readonly #entryFiles: ReadonlySet<string>;
 
-  constructor(workspace: Workspace) {
+  constructor(workspace: Workspace, entryFiles: ReadonlySet<string>) {
     this.#workspace = workspace;
+    this.#entryFiles = entryFiles;
   }
 
   addNode(node: GraphNode): GraphNode {
@@ -1159,6 +1161,7 @@ class GraphBuilder {
         package_id: owner.id,
         package_locator: owner.locator,
         generated,
+        ...(this.#entryFiles.has(absolute) ? { entry_point: true } : {}),
       },
     };
     this.#fileNodesByPath.set(absolute, node);
@@ -2894,7 +2897,7 @@ export async function scan(
     inventory_files: allFiles.length,
     workspace_packages: workspace.packages.length,
   });
-  const graph = new GraphBuilder(workspace);
+  const graph = new GraphBuilder(workspace, await workerEntryFiles(workspace, allFiles));
   if (process.versions.node !== "24.18.0") {
     graph.addDiagnostic({
       severity: "warning",
@@ -3880,11 +3883,6 @@ export async function scan(
 
   if (analysisUnit?.stage === "syntax") {
     await readAnalysisFileWitnesses(root, graph.nodes.values(), compilerSources);
-  }
-  // Every unit that reaches a file must describe it in the same way.
-  const entryFiles = await workerEntryFiles(workspace, allFiles);
-  for (const node of graph.nodes.values()) {
-    if (node.kind === "file" && entryFiles.has(path.resolve(root, node.display_name))) node.properties.entry_point = true;
   }
   if (analysisUnit !== null) hydrateAnalysisFileWitnesses(graph.nodes.values(), compilerSources, analysisHashByPath);
   const files = [...graph.files.values()].sort((left, right) => compareUtf8(left.path, right.path));

@@ -59,6 +59,15 @@ test("a configuration that names no file of the package marks nothing", async (c
   }
 });
 
+test("a configuration outside every package marks nothing", async (context) => {
+  const sources = {
+    "app/package.json": PACKAGE["package.json"],
+    "app/src/worker.ts": "export default {};",
+    "cloudflare.config.ts": 'export default { worker: { entrypoint: "./app/src/worker.ts" } };',
+  };
+  assert.deepEqual(await entryPoints(context, sources), []);
+});
+
 test("a literal entrypoint of cloudflare.config.ts is an entry point", async (context) => {
   const config = 'export default { worker: {\n // entrypoint: "./src/unused.ts"\n entrypoint: "./src/worker.ts", "name": "w" } };';
   assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": config }), ["src/worker.ts"]);
@@ -66,14 +75,18 @@ test("a literal entrypoint of cloudflare.config.ts is an entry point", async (co
   assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": computed }), []);
 });
 
-test("a configuration marks only the files of its own package", async (context) => {
+test("a configuration marks the files of its own package, and one of Wrangler at the root marks any file", async (context) => {
   const packages = {
     "package.json": '{"name":"root","private":true,"workspaces":["apps/*"]}',
-    "wrangler.json": '{"main":"apps/a/src/other.ts"}',
+    "cloudflare.config.ts": 'export default { worker: { entrypoint: "./apps/a/src/other.ts" } };',
+    "apps/b/package.json": '{"name":"b","version":"1.0.0"}',
+    "apps/b/wrangler.json": '{"main":"../a/src/other.ts"}',
     "apps/a/package.json": '{"name":"a","version":"1.0.0"}',
     "apps/a/wrangler.json": '{"main":"src/worker.ts"}',
     "apps/a/src/worker.ts": "export default {};",
     "apps/a/src/other.ts": "export default {};",
   };
   assert.deepEqual(await entryPoints(context, packages), ["apps/a/src/worker.ts"]);
+  const root = { "wrangler.toml": 'main = "apps/a/src/other.ts"' };
+  assert.deepEqual(await entryPoints(context, { ...packages, ...root }), ["apps/a/src/other.ts", "apps/a/src/worker.ts"]);
 });
