@@ -169,6 +169,7 @@ const VIRTUAL_ROUTE_CONFIG = /^(["']?)virtualRouteConfig\1$/u;
 
 /** Finds the values of `virtualRouteConfig` in a config file from its tokens. */
 export function readVirtualRouteConfigs(source: string): VirtualRouteConfigReference[] {
+  if (!source.includes("virtualRouteConfig")) return [];
   const tokens = scanTypeScriptSyntaxTokens(source);
   const clauses = importClauses(tokens);
   const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);

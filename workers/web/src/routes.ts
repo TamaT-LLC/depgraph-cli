@@ -198,6 +198,11 @@ export interface RouteConfigDiagnostic {
   path: string;
 }
 
+interface VirtualRouteConfig {
+  file: string;
+  references: VirtualRouteConfigReference[];
+}
+
 interface StaticRouteConfig {
   nextBasePath: string;
   astroBasePath: string;
@@ -207,6 +212,7 @@ interface StaticRouteConfig {
   tanstackRouteRoots: string[];
   tanstackGeneratedFiles: string[];
   diagnostics: RouteConfigDiagnostic[];
+  virtualRouteConfigs: VirtualRouteConfig[];
 }
 
 interface RouteFileIndex {
@@ -410,6 +416,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   let astroPageRoots = [path.join(record.absolutePath, "src", "pages")];
   let tanstackRouteRoots = [path.join(record.absolutePath, "src", "routes"), path.join(record.absolutePath, "app", "routes")];
   let tanstackGeneratedFiles: string[] = [];
+  const virtualRouteConfigs: VirtualRouteConfig[] = [];
   const configs = (fileIndex.byDir.get(record.absolutePath) ?? [])
     .filter((file) => /^(?:next|astro|vite|tanstack|router|rsbuild|rspack)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)));
   for (const file of configs.sort()) {
@@ -464,6 +471,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
       } else if (hasProperty(source, "srcDir")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "Astro srcDir is not a static string literal", path: relativeFile });
     }
     if (isTanStackConfigFile(name)) {
+      virtualRouteConfigs.push({ file, references: readVirtualRouteConfigs(rawSource) });
       const configuredBase = literalProperty(source, "basepath") ?? literalProperty(source, "basePath");
       if (configuredBase !== null) {
         tanstackBasePath = canonicalBasePath(configuredBase, "basepath", relativeFile, diagnostics);
@@ -498,6 +506,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     astroPageRoots,
     tanstackRouteRoots,
     tanstackGeneratedFiles,
+    virtualRouteConfigs,
     diagnostics,
   };
 }
@@ -827,7 +836,7 @@ function generatedParentIds(source: string): Map<string, string> {
 }
 
 /** Whether the file name is one of the configs that can set up TanStack routes. */
-export function isTanStackConfigFile(file: string): boolean {
+function isTanStackConfigFile(file: string): boolean {
   return /^(?:vite|tanstack|router|rsbuild|rspack)\.config\./u.test(path.posix.basename(file));
 }
 
@@ -880,16 +889,15 @@ function isPackageFile(file: string | null, record: PackageRecord, workspace: Wo
   return file !== null && owningPackage(workspace, file) === record;
 }
 
-async function configuredVirtualRoutes(
-  configFile: string,
+function configuredVirtualRoutes(
+  { file: configFile, references }: VirtualRouteConfig,
   record: PackageRecord,
   fileIndex: RouteFileIndex,
   workspace: Workspace,
   config: StaticRouteConfig,
-): Promise<VirtualRouteDiscovery> {
+): VirtualRouteDiscovery {
   const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
-  const source = await readUtf8(workspace.root, configFile) ?? "";
-  const modules = readVirtualRouteConfigs(source).map((reference) => virtualRouteModule(reference, configFile, record, fileIndex));
+  const modules = references.map((reference) => virtualRouteModule(reference, configFile, record, fileIndex));
   const routesDirectories = config.tanstackRouteRoots.map(relative);
   const sources = modules.flatMap(({ file, exportNames }) => (isPackageFile(file, record, workspace)
     ? [{ relativePath: relative(file), exportNames, routesDirectories, basePath: withBasePath(config.tanstackBasePath, "/") }]
@@ -903,20 +911,15 @@ async function configuredVirtualRoutes(
   return { sources, diagnostics };
 }
 
-/** The configs that a scan parses. A unit does not get `vite.config.mts` and `webpack.config.js`. */
-const VIRTUAL_ROUTE_CONFIG_FILE = /^(?:vite|tanstack|router|rsbuild|rspack)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
-
 /** Finds the files that hold virtual routes. Units of a Start package do not read its configs, so only Router has them. */
-async function discoverVirtualRoutes(
+function discoverVirtualRoutes(
   record: PackageRecord,
   fileIndex: RouteFileIndex,
   workspace: Workspace,
   config: StaticRouteConfig,
-): Promise<VirtualRouteDiscovery> {
-  const configFiles = tanStackDependency(record) === "tanstack-router"
-    ? (fileIndex.byDir.get(record.absolutePath) ?? []).filter((file) => VIRTUAL_ROUTE_CONFIG_FILE.test(path.basename(file)))
-    : [];
-  const configured = await Promise.all(configFiles.map(async (file) => configuredVirtualRoutes(file, record, fileIndex, workspace, config)));
+): VirtualRouteDiscovery {
+  const configs = tanStackDependency(record) === "tanstack-router" ? config.virtualRouteConfigs : [];
+  const configured = configs.map((virtualConfig) => configuredVirtualRoutes(virtualConfig, record, fileIndex, workspace, config));
   return {
     sources: configured.flatMap(({ sources }) => sources),
     diagnostics: configured.flatMap(({ diagnostics }) => diagnostics),
@@ -1034,7 +1037,7 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[]): 
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
-    const virtual = await discoverVirtualRoutes(record, fileIndex, workspace, config);
+    const virtual = discoverVirtualRoutes(record, fileIndex, workspace, config);
     configDiagnostics.push(...virtual.diagnostics);
     virtualRouteSources.push(...virtual.sources);
     if (next.length > 0) frameworks.add("next");

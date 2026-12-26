@@ -7,13 +7,11 @@ import {
   isConditionalExpression,
   isFunctionExpression,
   isIdentifier,
-  isImportDeclaration,
   isJsxAttribute,
   isJsxElement,
   isJsxExpression,
   isJsxOpeningElement,
   isJsxSelfClosingElement,
-  isNamedImports,
   isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAccessExpression,
@@ -535,6 +533,11 @@ function addRouteOnce(routes: Map<string, SemanticRoute[]>, key: string, route: 
 /** Nothing can navigate to such a layout, because its URL is that of its parent. */
 function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
   return declaration?.segment?.path === null;
+}
+
+interface VirtualParent {
+  semantic: SemanticRoute;
+  route: VirtualRoute;
 }
 
 export function collectTanStackRouterSemanticDelta(
@@ -1119,23 +1122,26 @@ export function collectTanStackRouterSemanticDelta(
   const isNavigable = ({ isPathless }: VirtualRoute, { pattern }: SemanticRoute, file: GraphNode | null): boolean => (
     !isPathless && !fileRoutePatterns.has(`${String(file?.properties.path)}\0${pattern}`)
   );
-  const addVirtualParent = ({ node, relativePath }: SemanticRoute, parent: { route: SemanticRoute; id: string }, span: Span): void => {
+  const addVirtualParent = ({ node, relativePath }: SemanticRoute, parent: VirtualParent, span: Span): void => {
+    const { route: { type, routeId }, semantic: { node: parentNode, pattern } } = parent;
     // The index of `route("/")` has the ID and the URL of that route.
-    if (parent.route.node.id === node.id) return;
+    if (parentNode.id === node.id) return;
+    // Tells the root from a `route("/")` below it.
+    const parentId = type === "root" ? "__root__" : routeId;
     addRelation(
       node,
-      [parent.route.node],
+      [parentNode],
       "parent_route",
-      parent.route.pattern,
+      pattern,
       relativePath,
       span,
-      condition("server", { "tanstack.parent_basis": "virtual-registration", "tanstack.parent_route_id": parent.id }),
+      condition("server", { "tanstack.parent_basis": "virtual-registration", "tanstack.parent_route_id": parentId }),
       "server",
       "tanstack_virtual_parent_registration",
     );
   };
   /** Adds one route of a virtual tree with the routes below it. */
-  const addVirtualRoute = (route: VirtualRoute, parent: { route: SemanticRoute; id: string } | null, source: VirtualRouteSource): void => {
+  const addVirtualRoute = (route: VirtualRoute, parent: VirtualParent | null, source: VirtualRouteSource): void => {
     const { relativePath } = source;
     const semantic = virtualRoute(route, source);
     const span = spanFor(input.sources.get(relativePath)!, route.node);
@@ -1155,7 +1161,7 @@ export function collectTanStackRouterSemanticDelta(
     );
     if (parent) addVirtualParent(semantic, parent, span);
     if (route.file) addVirtualRouteFile(semantic.node, route.file, file, relativePath);
-    route.children.forEach((child) => { addVirtualRoute(child, { route: semantic, id: route.type === "root" ? "__root__" : route.routeId }, source); });
+    route.children.forEach((child) => { addVirtualRoute(child, { route, semantic }, source); });
   };
   for (const source of input.virtualRouteSources) {
     const { relativePath } = source;
