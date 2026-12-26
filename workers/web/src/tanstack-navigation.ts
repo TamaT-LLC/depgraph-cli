@@ -143,20 +143,30 @@ function passedName(parameter: BindingName): string[] {
   return elements.filter(({ dotDotDotToken }) => dotDotDotToken).flatMap(({ name }) => boundNames(name!));
 }
 
+/** The options that decide where a navigation leads. A link that states one behind the passed properties ignores that of its user. */
+const DESTINATION_OPTIONS = ["to", "from", "mask", "unsafeRelative"];
+
 /** The names of the properties that a component passes on. */
 function passedNames(component: Node): string[] {
   if (!isArrowFunction(component) && !isFunctionExpression(component)) return [];
   return component.parameters.slice(0, 1).flatMap(({ name }) => passedName(name));
 }
 
+interface PassingElement {
+  element: JsxOpening;
+  /** The items that replace the passed properties. */
+  laterItems: OptionItem[];
+}
+
 /** The elements to which a component passes its own properties. */
-function elementsWithPassedProperties(component: Node): JsxOpening[] {
+function elementsWithPassedProperties(component: Node): PassingElement[] {
   const names = passedNames(component);
-  const elements: JsxOpening[] = [];
+  const elements: PassingElement[] = [];
   if (names.length > 0) visit(component, (node) => {
     if (!isJsxOpening(node)) return;
-    const spreads = jsxItems(node).flatMap((item) => ("spread" in item ? [item.spread] : []));
-    if (spreads.some((spread) => isIdentifier(spread) && names.includes(spread.text))) elements.push(node);
+    const items = jsxItems(node);
+    const passed = items.findIndex((item) => "spread" in item && isIdentifier(item.spread) && names.includes(item.spread.text));
+    if (passed >= 0) elements.push({ element: node, laterItems: items.slice(passed + 1) });
   });
   return elements;
 }
@@ -235,7 +245,8 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   /** The tool of `(props) => <CreatedLink {...props} />`. */
   const componentTool = (relativePath: string, component: Expression): Tool | null => (
     elementsWithPassedProperties(component)
-      .map((element) => ({ element, tool: toolOf({ relativePath, expression: element.tagName as Expression }) }))
+      .filter(({ laterItems }) => !DESTINATION_OPTIONS.some((name) => statedOption(relativePath, laterItems, name)))
+      .map(({ element }) => ({ element, tool: toolOf({ relativePath, expression: element.tagName as Expression }) }))
       .filter(({ tool }) => tool?.role === "link")
       .map(({ element, tool }): Tool => ({ role: "link", origin: originOf(relativePath, jsxItems(element), tool!) }))[0] ?? null
   );

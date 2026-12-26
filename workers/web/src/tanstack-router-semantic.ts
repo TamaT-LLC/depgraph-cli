@@ -1207,14 +1207,16 @@ export function collectTanStackRouterSemanticDelta(
     const sourceText = input.sources.get(relativePath) ?? "";
     const values = target ? literalTargets(target) : [];
     const paths = values.flatMap((value) => resolveNavigationPath(origin, value) ?? []);
-    const targets = [...new Map([...new Set(paths)]
+    // A branch without a known origin can lead anywhere.
+    const knownPaths = paths.length === values.length ? new Set(paths) : [];
+    const targets = [...new Map([...knownPaths]
       .flatMap((value) => routeTargets(value, relativePath))
       .map((target) => [target.node.id, target.node])).values()];
     if (targets.length === 0) addRelation(
       source,
       [input.unknownTarget()],
       kind,
-      values[0] ?? "<dynamic-route>",
+      values.join(" | ") || "<dynamic-route>",
       relativePath,
       spanFor(sourceText, place),
       condition("browser", { "tanstack.navigation": kind }),
@@ -1253,15 +1255,24 @@ export function collectTanStackRouterSemanticDelta(
     }, null);
   }
   const routeIdKey = (relativePath: string, routeId: string): string => `${input.ownerForPath(relativePath).id}\0${routeId}`;
+  const urlsByRouteId = (isKind: (route: RouteDeclaration) => boolean, urlOf: (position: RoutePosition) => string): Array<[string, string]> => (
+    [...declarations.values()].filter(isKind).flatMap((route) => {
+      const position = declarationPosition(route, []);
+      return position ? [[routeIdKey(route.relativePath, position.id), urlOf(position)]] : [];
+    })
+  );
+  const isCodeRoute = ({ kind }: RouteDeclaration): boolean => kind === "code";
   /** The ID says nothing about the URL of a code route with a custom ID, and of a virtual route such as `route("/_internal")`. */
-  const statedUrls = new Map([...virtualUrls, ...[...declarations.values()].filter(({ kind }) => kind === "code").flatMap((route) => {
-    const position = declarationPosition(route, []);
-    return position ? [[routeIdKey(route.relativePath, position.id), position.url] as const] : [];
-  })]);
-  const routeIdUrl = (routeId: string, relativePath: string): string => statedUrls.get(routeIdKey(relativePath, routeId)) ?? tanStackRouteUrl(routeId);
+  const statedUrls = new Map([
+    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)),
+    ...virtualUrls,
+    ...urlsByRouteId(isCodeRoute, ({ url }) => url),
+  ]);
+  /** Null for a route that these files do not declare. */
+  const routeIdUrl = (routeId: string, relativePath: string): string | null => statedUrls.get(routeIdKey(relativePath, routeId)) ?? null;
   const declaredUrl = (route: RouteDeclaration): string | null => {
     const position = declarationPosition(route, []);
-    return position && (route.kind === "file" ? routeIdUrl(position.id, route.relativePath) : position.url);
+    return position && (isCodeRoute(route) ? position.url : routeIdUrl(position.id, route.relativePath));
   };
   /** The URL of the route on which a relative target is based, without the base path. */
   const originUrl = (origin: NavigationOrigin, relativePath: string): string | null => {
