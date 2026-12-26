@@ -94,6 +94,11 @@ function declaredNames(statement: Statement): string[] {
   return isNamedDeclaration(statement) && statement.name ? [statement.name.text] : [];
 }
 
+/** The top-level statement that declares a name of a file. */
+export function declaringStatement({ statements }: SourceFile, name: string): Statement | undefined {
+  return statements.find((statement) => declaredNames(statement).includes(name));
+}
+
 function exportedDeclarations(statement: Statement): Array<[string, string]> {
   // A default export has a local name that other files cannot use.
   if (!hasModifier(statement, SyntaxKind.ExportKeyword) || hasModifier(statement, SyntaxKind.DefaultKeyword)) return [];

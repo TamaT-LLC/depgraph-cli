@@ -1340,6 +1340,11 @@ function observedCondition(environment: TanStackBuildEnvironment, properties: Re
   return frameworkBuildCondition(environment, properties);
 }
 
+/** Whether only the start file loads the middleware. No output tells the routes and the functions that it runs for. */
+function isGlobalMiddleware({ evidence }: GraphEdge): boolean {
+  return String(evidence[0]?.properties?.occurrence_kind).startsWith("tanstack_start_global_");
+}
+
 function addObservedRelation(
   sites: DependencySite[],
   edges: GraphEdge[],
@@ -1707,7 +1712,7 @@ export function buildTanStackStartObservedGraph(
     return false;
   };
   for (const edge of input.baseEdges ?? []) {
-    if (edge.kind !== "uses_middleware") continue;
+    if (edge.kind !== "uses_middleware" || isGlobalMiddleware(edge)) continue;
     const sourceOutputs = outputIdsByBaseNode.get(edge.source);
     const targetOutputs = outputIdsByBaseNode.get(edge.target);
     if (sourceOutputs === undefined) continue;
@@ -1735,7 +1740,8 @@ export function buildTanStackStartObservedGraph(
       "uses_middleware",
       target.display_name,
       "server",
-      observedCondition("server", { "tanstack.start.middleware_chain": "build-correlated" }),
+      // Files can declare middleware of the same name.
+      observedCondition("server", { "tanstack.start.middleware_chain": "build-correlated", "tanstack.start.middleware_id": target.id }),
       commonEvidence,
       input.provenance.profile_id,
     );

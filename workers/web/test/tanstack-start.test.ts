@@ -265,6 +265,10 @@ test("a server route has the handlers and the middleware of each method", async 
     ...route("wrapped", imports, "server: { handlers: { GET: wrap(listUsers) } }", "const wrap = (run: unknown) => run;"),
     ...route("spread", imports, "server: { handlers: { ...shared, GET: listUsers } }", "const shared = {};"),
     ...route("variable", "", "server: { handlers: shared }", "const shared = {};"),
+    ...route("server", "", "server: shared", "const shared = {};"),
+    ...route("helper", imports, "server: { handlers: () => crud({ table: 1, onError: listUsers }) }", "const crud = (options: unknown) => options;"),
+    ...route("method", imports, "server: { handlers({ createHandlers }) { return createHandlers({ GET: { handler: listUsers as unknown } }); } }"),
+    ...route("same", "", "server: { handlers: { GET: { handler }, POST: { handler() { return 1; } } } }", "async function handler() { const text = \"a function that is longer than the method\"; return text; }"),
   });
   const nodes = new Map(model.nodes.map((node) => [node.id, node]));
   const handled = model.edges.filter(({ kind }) => kind === "handled_by").flatMap(({ source, target, condition }) => {
@@ -272,15 +276,17 @@ test("a server route has the handlers and the middleware of each method", async 
     return method ? [`${nodes.get(source)?.properties.route_pattern} ${method} -> ${nodes.get(target)?.kind === "symbol" ? nodes.get(target)?.display_name : "?"}`] : [];
   });
   assert.deepEqual(handled.filter((relation) => !relation.startsWith("/inline")).sort(), [
-    "/created ANY -> list", "/created GET -> list", "/object GET -> list", "/object POST -> list", "/spread GET -> list", "/wrapped GET -> ?",
+    "/created ANY -> list", "/created GET -> list", "/method GET -> list", "/object GET -> list", "/object POST -> list", "/same GET -> handler", "/same POST -> handler", "/spread GET -> list", "/wrapped GET -> ?",
   ]);
+  const sameTargets = model.edges.filter(({ kind, source }) => kind === "handled_by" && nodes.get(source)?.properties.route_pattern === "/same").map(({ target }) => target);
+  assert.equal(new Set(sameTargets).size, 2);
   const inline = handled.filter((relation) => relation.startsWith("/inline"));
   assert.equal(inline.length, 3);
   assert.ok(inline.every((relation) => !relation.endsWith("?")), inline.join());
   assert.deepEqual(middlewareScopes(model), ["/created -> log (route-handler)", "/object -> auth (route-direct)", "/object -> log (route-handler)"]);
-  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]).sort(), [
-    ["web.tanstack_start_server_handlers_unresolved", "src/routes/spread.tsx"], ["web.tanstack_start_server_handlers_unresolved", "src/routes/variable.tsx"],
-  ]);
+  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]).sort(), ["helper", "server", "spread", "variable"].map((name) => (
+    ["web.tanstack_start_server_handlers_unresolved", `src/routes/${name}.tsx`]
+  )));
 });
 
 test("middleware depends on other middleware, also through a function that makes it", async (context) => {
@@ -291,7 +297,9 @@ test("middleware depends on other middleware, also through a function that makes
       export function limit(count: number) { return createMiddleware().server(({ next }) => next({ context: { count } })); }
       export const admin = allow("admin");
       export const authedFn = createServerFn().middleware([auth]);
-      export const makeFn = () => createServerFn().handler(async () => 1);`,
+      export const makeFn = () => createServerFn().handler(async () => 1);
+      const roleFn = (role: string, scope: string) => createServerFn().middleware([allow(role)]);
+      export const adminFn = roleFn("admin", "write");`,
     "src/fn/use.ts": `import { createServerFn } from "@tanstack/react-start"; import { admin, allow, audited, authedFn, limit } from "./chain";
       export const calls = createServerFn().middleware([allow("admin"), limit(3)]).handler(async () => 1);
       export const names = createServerFn().middleware([admin, audited]).handler(async () => 1);
@@ -326,13 +334,15 @@ test("routes take the middleware of every route above them", async (context) => 
     "src/routes/_auth/dir.deep.tsx": nested("/_auth/dir/deep"),
     "src/routes/_auth.flat.tsx": nested("/_auth/flat"),
     "src/routes/_auth_.apart.tsx": nested("/_auth_/apart"),
+    "src/routes/_team/route.tsx": `import { createFileRoute } from "@tanstack/react-router"; import { log } from "../../fn/auth"; export const Route = createFileRoute("/_team")({ server: { middleware: [log] } });`,
+    "src/routes/_team/team.tsx": nested("/_team/team"),
     ...route("posts", middleware, "server: { middleware: [log] }"),
     "src/routes/posts.$id.tsx": nested("/posts/$id"),
     "src/routes/posts_.$id.edit.tsx": nested("/posts_/$id/edit"),
   });
   assert.deepEqual(middlewareScopes(model).filter((relation) => !relation.includes("breakout")), [
-    "/ -> auth (route-direct)", "/dir -> auth (route-inherited-pathless)", "/dir/deep -> auth (route-inherited-pathless)", "/flat -> auth (route-inherited-pathless)",
-    "/posts -> log (route-direct)", "/posts/$id -> log (route-inherited-layout)",
+    "/ -> auth (route-direct)", "/ -> log (route-direct)", "/dir -> auth (route-inherited-pathless)", "/dir/deep -> auth (route-inherited-pathless)", "/flat -> auth (route-inherited-pathless)",
+    "/posts -> log (route-direct)", "/posts/$id -> log (route-inherited-layout)", "/team -> log (route-inherited-pathless)",
   ]);
 });
 
@@ -348,4 +358,13 @@ test("the middleware of the start instance runs for every request of its package
     "/ -> log (global-request)", "/page -> log (global-request)", "getPosts -> auth (global-function)", "getPosts -> log (global-request)",
   ]);
   assert.deepEqual(startWarnings(model), []);
+});
+
+test("options of the start instance that only running the code tells are reported", async (context) => {
+  const model = await scanApp(context, {
+    "src/start.ts": `import { createStart } from "@tanstack/react-start"; import { log } from "./fn/auth"; const base = {};
+      export const startInstance = createStart(() => ({ ...base, requestMiddleware: [log] }));`,
+  });
+  assert.deepEqual(middlewareScopes(model), ["/ -> log (global-request)", "getPosts -> log (global-request)"]);
+  assert.deepEqual(startWarnings(model).map(([code]) => code), ["web.tanstack_start_instance_unresolved"]);
 });

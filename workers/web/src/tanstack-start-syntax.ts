@@ -8,6 +8,7 @@ import {
   isIdentifier,
   isMethodDeclaration,
   isObjectLiteralExpression,
+  isPropertyAccessExpression,
   isPropertyAssignment,
   isReturnStatement,
   isShorthandPropertyAssignment,
@@ -18,6 +19,7 @@ import {
   type Expression,
   type FunctionDeclaration,
   type FunctionExpression,
+  type MethodDeclaration,
   type Node,
   type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
@@ -47,10 +49,10 @@ export interface RouteHandler {
   node: Node;
 }
 
-type FunctionNode = ArrowFunction | FunctionExpression | FunctionDeclaration;
+type FunctionNode = ArrowFunction | FunctionExpression | FunctionDeclaration | MethodDeclaration;
 
 const isFunctionNode = (node: Node): node is FunctionNode => (
-  isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node)
+  isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node) || isMethodDeclaration(node)
 );
 
 function lastReturned(statement: Statement | undefined): Expression | null {
@@ -64,15 +66,15 @@ function returnedValue(node: Node): Expression | null {
   return isBlock(body) ? lastReturned(body.statements.at(-1)) : withoutTypes(body);
 }
 
-function asObject(value: Expression): ObjectLiteralExpression | null {
-  return isObjectLiteralExpression(value) ? value : null;
+export function asObject(expression: Expression | null | undefined): ObjectLiteralExpression | null {
+  const value = expression && withoutTypes(expression);
+  return value && isObjectLiteralExpression(value) ? value : null;
 }
 
 /** An object that is written in place, or that a function written in place returns. */
-export function statedObject(expression: Expression | null | undefined): ObjectLiteralExpression | null {
-  if (!expression) return null;
-  const value = withoutTypes(expression);
-  return asObject(returnedValue(value) ?? value);
+export function returnedObject(value: Node | null | undefined): ObjectLiteralExpression | null {
+  if (!value) return null;
+  return asObject(returnedValue(value) ?? value as Expression);
 }
 
 function chainOf(value: Node): Pick<ChainDeclaration, "root" | "steps" | "isFunction"> | null {
@@ -111,10 +113,11 @@ export function listItems(expression: Expression | null | undefined): Expression
   return isArrayLiteralExpression(list) ? [...list.elements] : [expression];
 }
 
-/** The function of `{ handler: run }` or `{ handler() {} }`. */
-function handlerMember(object: ObjectLiteralExpression): Node | null {
-  const method = object.properties.find((item) => isMethodDeclaration(item) && propertyName(item.name) === "handler");
-  return method ?? propertyExpression(object, "handler");
+/** The value of `{ name: value }`, or the method of `{ name() {} }`. */
+function member(object: ObjectLiteralExpression, name: string): Node | null {
+  const value = propertyExpression(object, name);
+  if (value) return withoutTypes(value);
+  return object.properties.find((item) => isMethodDeclaration(item) && propertyName(item.name) === name) ?? null;
 }
 
 function statedHandler(item: Exclude<ObjectLiteralElementLike, SpreadAssignment>): Pick<RouteHandler, "handler" | "middleware"> {
@@ -122,7 +125,7 @@ function statedHandler(item: Exclude<ObjectLiteralElementLike, SpreadAssignment>
   if (!isPropertyAssignment(item)) return { handler: item, middleware: null };
   const value = withoutTypes(item.initializer);
   return isObjectLiteralExpression(value)
-    ? { handler: handlerMember(value), middleware: propertyExpression(value, "middleware") }
+    ? { handler: member(value, "handler"), middleware: propertyExpression(value, "middleware") }
     : { handler: value, middleware: null };
 }
 
@@ -132,11 +135,16 @@ function routeHandler(item: ObjectLiteralElementLike): RouteHandler | null {
   return method === null ? null : { ...statedHandler(item), method, node: item };
 }
 
+function isCreateHandlers(callee: Expression): boolean {
+  const name = isPropertyAccessExpression(callee) ? callee.name : callee;
+  return isIdentifier(name) && name.text === "createHandlers";
+}
+
 /** The object of `{ GET }` or of `({ createHandlers }) => createHandlers({ GET })`. */
-function handlersObject(expression: Expression): ObjectLiteralExpression | null {
-  const value = withoutTypes(expression);
+function handlersObject(value: Node): ObjectLiteralExpression | null {
   const returned = returnedValue(value);
-  return statedObject(returned && isCallExpression(returned) ? returned.arguments[0] : value);
+  if (!returned || !isCallExpression(returned)) return returnedObject(value);
+  return isCreateHandlers(returned.expression) ? asObject(returned.arguments[0]) : null;
 }
 
 export interface RouteHandlers {
@@ -145,14 +153,22 @@ export interface RouteHandlers {
   unread: Node[];
 }
 
-export function routeHandlers(server: ObjectLiteralExpression | null): RouteHandlers {
-  const expression = propertyExpression(server, "handlers");
-  if (!expression) return { handlers: [], unread: [] };
-  const object = handlersObject(expression);
-  if (!object) return { handlers: [], unread: [expression] };
+function handlersIn(value: Node): RouteHandlers {
+  const object = handlersObject(value);
+  if (!object) return { handlers: [], unread: [value] };
   const items = object.properties.map((item) => ({ item, handler: routeHandler(item) }));
   return {
     handlers: items.flatMap(({ handler }) => handler ?? []),
     unread: items.filter(({ handler }) => !handler).map(({ item }) => item),
   };
+}
+
+/** Reads the `server` option of a route. */
+export function routeHandlers(server: Expression | null): RouteHandlers {
+  if (!server) return { handlers: [], unread: [] };
+  const object = asObject(server);
+  if (!object) return { handlers: [], unread: [server] };
+  const value = member(object, "handlers");
+  const { handlers, unread } = value ? handlersIn(value) : { handlers: [], unread: [] };
+  return { handlers, unread: [...object.properties.filter(isSpreadAssignment), ...unread] };
 }
