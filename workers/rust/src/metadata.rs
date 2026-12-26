@@ -3,7 +3,7 @@ use crate::{
     manifest::{
         Dependency, DependencyKind, ManifestDocument, Package, Target, dependency_condition,
         non_member_packages, normalize_feature_map, normalize_path, package_feature_resolver,
-        slash_path, workspace_cfg_profile_overrides, workspace_document_resolver,
+        slash_path, workspace_build_settings,
     },
     toolchain::RustToolchainCommands,
 };
@@ -385,9 +385,8 @@ impl CargoMetadata {
         let workspace_document = documents_by_path
             .get(&normalize_path(&self.workspace_root.join("Cargo.toml")))
             .copied();
-        let workspace_resolver = workspace_document.and_then(workspace_document_resolver);
-        let cfg_profile_overrides = workspace_document
-            .map(workspace_cfg_profile_overrides)
+        let settings = workspace_document
+            .map(workspace_build_settings)
             .unwrap_or_default();
         let mut active_documents: Vec<_> = workspace_document.into_iter().cloned().collect();
         let mut packages = Vec::new();
@@ -509,7 +508,7 @@ impl CargoMetadata {
                 feature_resolver: package_feature_resolver(
                     document,
                     &package.edition,
-                    workspace_resolver,
+                    settings.feature_resolver,
                 ),
                 edition: package.edition,
                 manifest_path: document.rel_path.clone(),
@@ -520,7 +519,7 @@ impl CargoMetadata {
                 targets,
                 build_script,
                 proc_macro,
-                cfg_profile_overrides: cfg_profile_overrides.clone(),
+                cfg_profile_overrides: settings.cfg_profile_overrides.clone(),
                 workspace_member: true,
                 user_workspaces: Vec::new(),
                 workspace_index: 0,
@@ -537,8 +536,7 @@ impl CargoMetadata {
             &packages,
             packages.iter().flat_map(Package::path_dependency_dirs),
             static_packages,
-            workspace_resolver,
-            &cfg_profile_overrides,
+            &settings,
         );
         if !missing.is_empty() {
             bail!("admitted path dependency has no readable confined package manifest");

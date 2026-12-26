@@ -53,7 +53,31 @@ pub(crate) struct Package {
     pub from_metadata: bool,
 }
 
+/// What the root manifest of a workspace decides for all packages it builds.
+#[derive(Default)]
+pub(crate) struct WorkspaceBuildSettings {
+    pub feature_resolver: Option<u8>,
+    pub cfg_profile_overrides: BTreeSet<String>,
+}
+
+pub(crate) fn workspace_build_settings(
+    workspace_root: &ManifestDocument,
+) -> WorkspaceBuildSettings {
+    WorkspaceBuildSettings {
+        feature_resolver: workspace_document_resolver(workspace_root),
+        cfg_profile_overrides: workspace_cfg_profile_overrides(workspace_root),
+    }
+}
+
 impl Package {
+    pub fn built_with(&self, settings: &WorkspaceBuildSettings) -> Package {
+        Package {
+            feature_resolver: settings.feature_resolver.unwrap_or(self.feature_resolver),
+            cfg_profile_overrides: settings.cfg_profile_overrides.clone(),
+            ..self.clone()
+        }
+    }
+
     /// The name in the locators of its modules. Independent workspaces can
     /// repeat a package name, so only the primary one uses it as it is.
     pub fn module_package_name(&self) -> String {
@@ -152,14 +176,13 @@ pub(crate) fn parse_packages(documents: &[ManifestDocument]) -> Vec<Package> {
 }
 
 /// The packages in `dirs` and all their path dependencies, apart from
-/// `packages`. A workspace builds them, but not as members, with its own
-/// resolver and profiles. The second value has the directories without a usable manifest.
+/// `packages`. A workspace builds them with its own settings, but not as
+/// members. The second value has the directories without a usable manifest.
 pub(crate) fn non_member_packages(
     packages: &[Package],
     dirs: impl IntoIterator<Item = PathBuf>,
     static_packages: &BTreeMap<PathBuf, Package>,
-    workspace_resolver: Option<u8>,
-    cfg_profile_overrides: &BTreeSet<String>,
+    settings: &WorkspaceBuildSettings,
 ) -> (Vec<Package>, Vec<PathBuf>) {
     let mut known_dirs: BTreeSet<_> = packages
         .iter()
@@ -176,9 +199,7 @@ pub(crate) fn non_member_packages(
             pending.extend(package.path_dependency_dirs());
             non_members.push(Package {
                 workspace_member: false,
-                feature_resolver: workspace_resolver.unwrap_or(package.feature_resolver),
-                cfg_profile_overrides: cfg_profile_overrides.clone(),
-                ..package.clone()
+                ..package.built_with(settings)
             });
         } else {
             missing.push(dir.clone());
@@ -608,7 +629,7 @@ fn parse_package(
     })
 }
 
-pub(crate) fn workspace_document_resolver(workspace: &ManifestDocument) -> Option<u8> {
+fn workspace_document_resolver(workspace: &ManifestDocument) -> Option<u8> {
     if let Some(resolver) = workspace
         .value
         .get("workspace")
@@ -678,7 +699,7 @@ pub(crate) fn edition_feature_resolver(edition: &str) -> u8 {
     }
 }
 
-pub(crate) fn workspace_cfg_profile_overrides(workspace: &ManifestDocument) -> BTreeSet<String> {
+fn workspace_cfg_profile_overrides(workspace: &ManifestDocument) -> BTreeSet<String> {
     let Some(profile) = workspace.value.get("profile").and_then(Value::as_table) else {
         return BTreeSet::new();
     };

@@ -7,9 +7,9 @@
 use crate::{
     cargo_mirror::DocumentIndex,
     manifest::{
-        ManifestDocument, Package, non_member_packages, normalize_path, parse_packages_by_dir,
-        patched_package_dirs, select_static_documents, workspace_cfg_profile_overrides,
-        workspace_document_resolver, workspace_identity, workspace_root_of,
+        ManifestDocument, Package, WorkspaceBuildSettings, non_member_packages, normalize_path,
+        parse_packages_by_dir, patched_package_dirs, select_static_documents,
+        workspace_build_settings, workspace_identity, workspace_root_of,
     },
     metadata::{LockFailure, LockIndex, apply_lock_versions, run_cargo_metadata},
     toolchain::RustToolchainCommands,
@@ -26,8 +26,7 @@ pub(crate) struct CargoWorkspace {
     /// `cargo metadata` succeeded; otherwise the manifests were parsed.
     pub metadata_succeeded: bool,
     /// How the workspace builds its packages, whichever others use them too.
-    pub feature_resolver: Option<u8>,
-    pub cfg_profile_overrides: BTreeSet<String>,
+    pub build_settings: WorkspaceBuildSettings,
 }
 
 pub(crate) struct CargoWorkspaces {
@@ -133,31 +132,27 @@ pub(crate) fn resolve_cargo_workspaces(
             let resolved = resolved_packages
                 .entry(package.rel_dir.clone())
                 .or_insert_with(|| package.clone());
-            let mut user_workspaces = std::mem::take(&mut resolved.user_workspaces);
-            user_workspaces.push(index);
-            if package.workspace_member && !resolved.workspace_member {
-                *resolved = if primary_package_dirs.contains(&package.rel_dir) {
-                    // `cargo metadata` names some targets and requirements in
-                    // another way than the manifest, which would change the IDs
-                    // of what the primary workspace builds.
-                    Package {
-                        workspace_member: true,
-                        workspace_index: index,
-                        feature_resolver: package.feature_resolver,
-                        cfg_profile_overrides: package.cfg_profile_overrides,
-                        ..resolved.clone()
-                    }
-                } else {
-                    package
-                };
+            resolved.user_workspaces.push(index);
+            if !package.workspace_member || resolved.workspace_member {
+                continue;
             }
-            resolved.user_workspaces = user_workspaces;
+            if primary_package_dirs.contains(&package.rel_dir) {
+                // `cargo metadata` names some targets and requirements in
+                // another way than the manifest, which would change the IDs of
+                // what the primary workspace builds.
+                resolved.workspace_member = true;
+                resolved.workspace_index = index;
+                resolved.feature_resolver = package.feature_resolver;
+                resolved.cfg_profile_overrides = package.cfg_profile_overrides;
+            } else {
+                package.user_workspaces = std::mem::take(&mut resolved.user_workspaces);
+                *resolved = package;
+            }
         }
         workspaces.push(CargoWorkspace {
             manifest_path: workspace_root.rel_path.clone(),
             metadata_succeeded: workspace.metadata_succeeded,
-            feature_resolver: workspace_document_resolver(workspace_root),
-            cfg_profile_overrides: workspace_cfg_profile_overrides(workspace_root),
+            build_settings: workspace_build_settings(workspace_root),
         });
         record_lockfile(&mut lockfiles, &workspace.lock);
         locks.push(workspace.lock);
@@ -173,10 +168,9 @@ pub(crate) fn resolve_cargo_workspaces(
         } else {
             !package.workspace_member || shared_manifests.contains(package.manifest_path.as_str())
         };
-        // A shared package is analyzed like a workspace of its own. Those of the
-        // primary workspace stay dependencies, as they have always been read.
-        package.is_analysis_root =
-            package.workspace_member || (package.is_shared && !package.is_in_primary_workspace);
+        // Only the non-members that the primary workspace builds stay plain
+        // dependencies, as they have always been read.
+        package.is_analysis_root = package.workspace_member || !package.is_in_primary_workspace;
         let lock_path = if let Some((lock, is_borrowed)) = lock_of_users(&package, &locks) {
             apply_lock_versions(&mut package, lock, is_borrowed);
             lock.path.clone()
@@ -354,25 +348,20 @@ fn resolve_from_manifests(
     lock: LockIndex,
 ) -> ResolvedWorkspace {
     let selected = select_static_documents(workspace_root, documents);
-    let (members, dependencies): (Vec<_>, Vec<_>) = selected.iter().partition(|document| {
-        workspace_root_of(document, documents).rel_path == workspace_root.rel_path
-    });
-    let mut packages: Vec<_> = members
-        .into_iter()
-        .filter_map(|document| static_packages.get(&normalize_path(&document.dir)))
-        .cloned()
+    let settings = workspace_build_settings(workspace_root);
+    let packages = selected
+        .iter()
+        .filter_map(|document| {
+            let package = static_packages.get(&normalize_path(&document.dir))?;
+            if workspace_root_of(document, documents).rel_path == workspace_root.rel_path {
+                return Some(package.clone());
+            }
+            Some(Package {
+                workspace_member: false,
+                ..package.built_with(&settings)
+            })
+        })
         .collect();
-    let (non_members, _) = non_member_packages(
-        &packages,
-        dependencies
-            .into_iter()
-            .map(|document| normalize_path(&document.dir)),
-        static_packages,
-        workspace_document_resolver(workspace_root),
-        &workspace_cfg_profile_overrides(workspace_root),
-    );
-    packages.extend(non_members);
-    packages.sort_by(|left, right| left.manifest_path.cmp(&right.manifest_path));
     ResolvedWorkspace {
         metadata_succeeded: false,
         packages,
@@ -398,8 +387,7 @@ fn add_dependency_packages(
         &workspace.packages,
         dirs,
         static_packages,
-        workspace_document_resolver(workspace_root),
-        &workspace_cfg_profile_overrides(workspace_root),
+        &workspace_build_settings(workspace_root),
     );
     for package in &non_members {
         workspace.documents.extend(

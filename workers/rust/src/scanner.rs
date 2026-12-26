@@ -4829,12 +4829,8 @@ fn model_packages(
             packages.push(Package {
                 is_analysis_root: package.is_analysis_root && package.is_shared,
                 is_shared: !package.is_in_primary_workspace,
-                feature_resolver: cargo.workspaces[*user]
-                    .feature_resolver
-                    .unwrap_or(package.feature_resolver),
-                cfg_profile_overrides: cargo.workspaces[*user].cfg_profile_overrides.clone(),
                 workspace_index: *user,
-                ..package.clone()
+                ..package.built_with(&cargo.workspaces[*user].build_settings)
             });
         }
     }
