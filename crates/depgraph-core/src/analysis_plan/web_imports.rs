@@ -11,6 +11,8 @@ enum Token<'a> {
     Word(&'a str),
     Literal(String),
     Punct(u8),
+    /// An element inside an expression of an Astro template.
+    Element,
 }
 
 impl Token<'_> {
@@ -48,18 +50,18 @@ pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
 /// Where the template starts, or 0 without frontmatter. Only comments can come
 /// before the frontmatter.
 fn frontmatter_end(text: &str) -> usize {
-    let Some((before, after)) = text
-        .split_once("---\n")
-        .or_else(|| text.split_once("---\r\n"))
-    else {
-        return 0;
-    };
-    let before = before.trim();
-    if !(before.is_empty() || before.starts_with("<!--")) {
+    let mut at = 0;
+    skip_white_space(text, &mut at);
+    while text[at..].starts_with("<!--") {
+        skip_past(text, &mut at, "-->");
+        skip_white_space(text, &mut at);
+    }
+    if !text[at..].starts_with("---") {
         return 0;
     }
-    let code = text.len() - after.len();
-    after.find("\n---").map_or(0, |fence| code + fence + 4)
+    at += 3;
+    skip_past(text, &mut at, "\n---");
+    at
 }
 
 /// Reads markup from `at`, up to the end of one element when `is_element`.
@@ -441,7 +443,10 @@ fn code_tokens<'a>(
             {
                 *at = start;
                 markup(text, at, true, depth + 1, imports)?;
-                tokens.push(Token::Punct(b'`'));
+                tokens.push(Token::Element);
+            }
+            b'<' if has_markup && text[start..].starts_with("<!--") => {
+                skip_past(text, at, "-->");
             }
             b'/' if regex_can_start(tokens.last()) => {
                 let mut class = false;
@@ -547,7 +552,9 @@ fn template_literal<'a>(
 
 /// Whether an element can follow. After a value, `<` compares.
 fn can_start_element(previous: Option<&Token<'_>>) -> bool {
-    regex_can_start(previous) || previous.is_some_and(|token| token.punct(b'>'))
+    let follows_markup_or_arrow =
+        previous.is_some_and(|token| token.punct(b'>') || matches!(token, Token::Element));
+    follows_markup_or_arrow || regex_can_start(previous)
 }
 
 fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
@@ -791,6 +798,8 @@ mod tests {
 {a < b ? import("./compared") : <Icon {...await import("./spread")} />}
 <Card label=`a ${import("./label")}`>Don't call import("./prose")</Card>
 <script>const tag = "<script>"; import("./after-tag");</script>
+{ok && <p>a</p><p>Don't</p> <script src="./sibling.ts"></script>}
+{ <!-- Don't show twice --> import("./after-comment") }
 <script-list src="./element.ts"></script-list>
 {(await import("./expression")).value}
 {import ("./spaced")}
@@ -805,6 +814,7 @@ mod tests {
             extract_astro(text)?,
             [
                 "./after-brace",
+                "./after-comment",
                 "./after-tag",
                 "./compared",
                 "./double.ts",
@@ -817,6 +827,7 @@ mod tests {
                 "./label",
                 "./nested",
                 "./required.cjs",
+                "./sibling.ts",
                 "./single.ts",
                 "./spaced",
                 "./spread",
@@ -826,6 +837,19 @@ mod tests {
                 "/src/root.ts"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn separates_the_frontmatter_of_an_astro_file_from_its_template() -> Result<()> {
+        let script = "<script src=\"./a.ts\"></script>";
+        for text in [
+            format!("---\nconst text = '<script>';\n---\n{script}"),
+            format!("<!-- Header -->\n---\r\nconst a = 1;\r\n---\r\n{script}"),
+            format!("<!-- Header -->\n{script}\n<pre>\n---\ntitle: x\n---\n</pre>"),
+        ] {
+            assert_eq!(extract_astro(&text)?, ["./a.ts"], "{text}");
+        }
         Ok(())
     }
 
