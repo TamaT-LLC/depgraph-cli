@@ -85,7 +85,7 @@ fn markup(
         match bytes[*at] {
             b'{' => {
                 *at += 1;
-                expression(text, at, depth, imports)?;
+                expression(text, at, Elements::Anywhere, depth, imports)?;
                 continue;
             }
             b'<' if text[*at..].starts_with("<!--") => {
@@ -122,10 +122,16 @@ fn markup(
 }
 
 /// Reads the code of an expression up to its closing brace.
-fn expression(text: &str, at: &mut usize, depth: usize, imports: &mut Vec<String>) -> Result<()> {
+fn expression(
+    text: &str,
+    at: &mut usize,
+    elements: Elements,
+    depth: usize,
+    imports: &mut Vec<String>,
+) -> Result<()> {
     let context = CodeContext {
         end: CodeEnd::Brace,
-        has_markup: true,
+        elements,
         depth: depth + 1,
     };
     code(text, at, context, imports)
@@ -246,15 +252,15 @@ fn attribute_value<'a>(
     match text.as_bytes().get(start) {
         Some(b'{') => {
             *at += 1;
-            expression(text, at, depth, imports)?;
+            expression(text, at, Elements::OutsideValues, depth, imports)?;
             Ok(&text[start..*at])
         }
         Some(b'`') => {
             *at += 1;
             let context = CodeContext {
-                end: CodeEnd::Text,
-                has_markup: true,
+                elements: Elements::OutsideValues,
                 depth: depth + 1,
+                ..CodeContext::default()
             };
             let mut tokens = Vec::new();
             template_literal(text, at, context, &mut tokens, imports)?;
@@ -407,11 +413,48 @@ enum CodeEnd {
     Fence,
 }
 
+/// Where a `<` before a name opens an element.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Elements {
+    #[default]
+    Nowhere,
+    /// In an attribute, which the Astro compiler passes on as code. A `<` right
+    /// after a value compares it or opens type arguments.
+    OutsideValues,
+    /// In an expression between elements, where the Astro compiler does not
+    /// look at what comes before the `<`.
+    Anywhere,
+}
+
+impl Elements {
+    /// Whether the `<` between `before` and `after` can open an element.
+    fn can_start(self, before: &str, after: &str) -> bool {
+        match self {
+            Self::Nowhere => false,
+            Self::OutsideValues => !(ends_value(before) || starts_type_parameter(after)),
+            Self::Anywhere => true,
+        }
+    }
+}
+
+fn ends_value(code: &str) -> bool {
+    code.ends_with(|character: char| {
+        character.is_alphanumeric() || matches!(character, '_' | '$' | ')' | ']')
+    })
+}
+
+/// Whether `code` starts as in `<T,>(value: T)` or `<T extends object>(value: T)`.
+fn starts_type_parameter(code: &str) -> bool {
+    let after_name = code
+        .trim_start_matches(|character: char| character.is_alphanumeric() || character == '_')
+        .trim_start();
+    after_name.starts_with(',') || after_name.starts_with("extends ")
+}
+
 #[derive(Clone, Copy, Default)]
 struct CodeContext {
     end: CodeEnd,
-    /// Whether an expression can be an element, as in an Astro template.
-    has_markup: bool,
+    elements: Elements,
     depth: usize,
 }
 
@@ -424,7 +467,7 @@ fn code_tokens<'a>(
 ) -> Result<()> {
     let CodeContext {
         end,
-        has_markup,
+        elements,
         depth,
     } = context;
     if depth > 128 {
@@ -469,12 +512,14 @@ fn code_tokens<'a>(
                 }
             }
             b'`' => template_literal(text, at, context, tokens, imports)?,
-            b'<' if has_markup && starts_element(&text[start..]) => {
+            b'<' if elements.can_start(&text[..start], &text[*at..])
+                && starts_element(&text[start..]) =>
+            {
                 *at = start;
                 markup(text, at, true, depth + 1, imports)?;
                 tokens.push(Token::Literal(String::new()));
             }
-            b'<' if has_markup && text[start..].starts_with("<!--") => {
+            b'<' if elements != Elements::Nowhere && text[start..].starts_with("<!--") => {
                 skip_past(text, at, "-->");
             }
             b'-' if end == CodeEnd::Fence && text[start..].starts_with("---") => {
@@ -834,6 +879,7 @@ mod tests {
 {(async () => await <p>it's</p>)()} {import("./after-await")}
 {ok && <_Icon>Don't</_Icon>} {(() => { if (ok) { return <b/>; } else <b>Don't</b> })()}
 <img is:raw src="x"><xmp>{</xmp>
+<A f={(a: Array<string>) => import("./after-type")} g={i<n ? import("./after-less") : null} h={<T,>(x: T) => import("./after-parameter")} i={ok ? null : <b>Don't</b>} />
 {ok && <div><input></input>Don't {import("./after-void")}</div>}
 { <!-- Don't show twice --> import("./after-comment") }
 <script-list src="./element.ts"></script-list>
@@ -852,8 +898,11 @@ mod tests {
                 "./after-await",
                 "./after-brace",
                 "./after-comment",
+                "./after-less",
+                "./after-parameter",
                 "./after-regex",
                 "./after-tag",
+                "./after-type",
                 "./after-void",
                 "./compared",
                 "./double.ts",
