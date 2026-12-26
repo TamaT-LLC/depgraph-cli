@@ -59,6 +59,7 @@ import type {
   TypeScriptRawDependencyTarget,
 } from "./typescript-dependencies";
 import {
+  canonicalExternalLocator,
   TYPESCRIPT_CLOSED_LOCAL_CALL_FLOW_ALGORITHM,
   TYPESCRIPT_CLOSED_LOCAL_FRESH_INSTANCE_FLOW_ALGORITHM,
   validateTypeScriptRawDependencyDelta,
@@ -1472,6 +1473,12 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
+/** Whether the call has a package as its target only because of the import of its binding. */
+function isCallToImportedPackage({ status, moduleSpecifier, targets }: TypeScriptRawCallSite): boolean {
+  return status === "external" && moduleSpecifier !== null
+    && targets.every((target) => target.kind === "external" && !canonicalExternalLocator(target.locator));
+}
+
 /** A call through a binding leads to an external package only if some import of the module does. */
 function withoutCallsToUnresolvedImports(
   calls: readonly TypeScriptRawCallSite[],
@@ -1484,7 +1491,7 @@ function withoutCallsToUnresolvedImports(
     .filter(([, ofModule]) => ofModule.every(({ status }) => status === "unresolved"))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const key = call.status === "external" ? keyOf(call.evidence.relativePath, call.moduleSpecifier) : "";
+    const key = isCallToImportedPackage(call) ? keyOf(call.evidence.relativePath, call.moduleSpecifier) : "";
     const reason = unresolved.get(key);
     if (reason === undefined) return call;
     return {

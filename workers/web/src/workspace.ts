@@ -275,7 +275,9 @@ export function selectPackageInstallCandidates(
 ): PackageInstallSelection {
   const scopedPackages = workspace.packageByScopeName.get(owner.workspaceRoot);
   const local = (scopedPackages === undefined ? workspace.packageByName.get(name) ?? [] : scopedPackages.get(name) ?? [])
-    .filter((record) => !excludedWorkspacePackageIds.has(record.id));
+    .filter((record) => !excludedWorkspacePackageIds.has(record.id))
+    // The name of a directory such as `_components` is not the name of a package.
+    .filter((record) => hasPackageName(record) || canNamePackage(name));
   if (declared !== null) {
     const explicit = explicitLocalPackages(owner, declared, local, workspace.packages);
     if (explicit !== null) {

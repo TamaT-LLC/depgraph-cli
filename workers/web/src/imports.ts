@@ -2539,9 +2539,9 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. */
+  /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. A declared package comes first. */
   #hasUntypedAliasFile(specifier: string, owner: PackageRecord, useTypesCondition: boolean): boolean {
-    if (!useTypesCondition) return false;
+    if (!useTypesCondition || owner.dependencies.has(packageNameOf(specifier))) return false;
     const atRuntime = this.#resolveAlias(specifier, owner, true);
     return atRuntime !== null && atRuntime.files.length > 0;
   }

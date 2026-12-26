@@ -1162,7 +1162,7 @@ test("an alias to a file that TypeScript does not load has the outcome of an ass
   context.after(async () => rm(root, { recursive: true, force: true }));
   const files = ["package.json", "tsconfig.json", "src/logo.svg", "src/main.ts", "src/data.json"].map((relative) => path.join(root, relative));
   await mkdir(path.join(root, "src"));
-  await writeFile(files[0]!, JSON.stringify({ name: "assets" }));
+  await writeFile(files[0]!, JSON.stringify({ name: "assets", dependencies: { data: "^1.0.0" } }));
   await writeFile(files[1]!, JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"], "*": ["./src/*"] } } }));
   await writeFile(files[2]!, "<svg/>");
   await writeFile(files[4]!, "{}");
@@ -1175,6 +1175,8 @@ test("an alias to a file that TypeScript does not load has the outcome of an ass
     )));
     assert.deepEqual(outcomes.map(({ status, reason }) => [status, reason]), [["resolved", null], ["unresolved", "asset_type_declaration_unavailable"]], specifier);
   }
+  const declared = await resolver.resolve(rawDependency("data", { useTypesCondition: true }), files[3]!, workspace.packages[0]!);
+  assert.equal(declared.status, "external");
 });
 
 test("a workspace directory whose name cannot be published gets no published candidate", async (context) => {
@@ -1184,6 +1186,8 @@ test("a workspace directory whose name cannot be published gets no published can
     ["package.json", JSON.stringify({ name: "root", workspaces: ["packages/*"] })],
     ["packages/_components/package.json", JSON.stringify({ name: "_components", main: "index.js" })],
     ["packages/_components/index.js", "export {};\n"],
+    ["packages/_unnamed/package.json", JSON.stringify({ type: "module", main: "index.js" })],
+    ["packages/_unnamed/index.js", "export {};\n"],
     ["main.ts", "export {};\n"],
   ]);
   const files = [...contents.keys()].map((relative) => path.join(root, relative));
@@ -1193,9 +1197,11 @@ test("a workspace directory whose name cannot be published gets no published can
   }
   const workspace = await discoverWorkspace(root, files);
   const resolver = await ModuleResolver.create(workspace, files);
-  const { status, precision, reason, targets } = await resolver.resolve(rawDependency("_components"), files[3]!, workspace.packages.find(({ name }) => name === "root")!);
+  const { status, precision, reason, targets } = await resolver.resolve(rawDependency("_components"), path.join(root, "main.ts"), workspace.packages.find(({ name }) => name === "root")!);
   assert.deepEqual(targets.map((target) => target.kind === "file" ? target.absolutePath : target.kind), [files[2]]);
   assert.deepEqual([status, precision, reason], ["resolved", "heuristic", "package_exports_conditions=main"]);
+  const unnamed = await resolver.resolve(rawDependency("_unnamed"), path.join(root, "main.ts"), workspace.packages.find(({ name }) => name === "root")!);
+  assert.deepEqual([unnamed.status, unnamed.reason], ["unresolved", "package_name_invalid"]);
 });
 
 test("a query on a package subpath leads to the file only outside TypeScript", async (context) => {
