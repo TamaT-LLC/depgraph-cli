@@ -622,30 +622,36 @@ pub(super) fn aliased_targets<'a, E>(
     Ok(targets)
 }
 
-/// The dependency names that a usage of the package counts for. An import says
-/// which name it means; any other usage may mean each of them.
-fn used_names(
+/// The keys of [`PackageUsage::by_name`] that a usage of the package counts for. An
+/// import says which name it means; any other usage may mean every declared name, so
+/// it counts for the node that they share.
+fn usage_names(
     package: String,
+    target: &NodeRecord,
     declared: Option<&BTreeSet<&str>>,
     site: Option<&SiteRecord>,
     importer: &NodeRecord,
-) -> BTreeSet<String> {
-    if let Some(name) = site.and_then(|site| imported_package_name(site, importer)) {
-        if name == package || declared.is_some_and(|declared| declared.contains(name)) {
-            return BTreeSet::from([name.to_owned()]);
+) -> Vec<String> {
+    if let Some(site) = site
+        && let Some(name) = imported_package_name(site, importer)
+    {
+        if name == package {
+            return vec![package];
+        }
+        if declared.is_some_and(|declared| declared.contains(name)) {
+            return vec![name.to_owned()];
         }
         // The lockfile proves that the import means another declaration, such
         // as one in `devDependencies`, which has no site.
-        if site.is_some_and(is_locked_import) {
-            return BTreeSet::new();
+        if is_locked_import(site) {
+            return Vec::new();
         }
     }
-    declared
-        .into_iter()
-        .flatten()
-        .map(|name| (*name).to_owned())
-        .chain([package])
-        .collect()
+    if declared.is_some() {
+        vec![package, target.id.clone()]
+    } else {
+        vec![package]
+    }
 }
 
 fn is_locked_import(site: &SiteRecord) -> bool {
@@ -660,8 +666,8 @@ type UsageOwners = BTreeSet<UsageOwner>;
 
 #[derive(Default)]
 struct PackageUsage<'a> {
-    /// Keyed by the package name, or by the node ID of a Python distribution and of a
-    /// workspace package that a Web import names.
+    /// Keyed by the package name, or by the node ID of a Python distribution, of a
+    /// workspace package that a Web import names, and of a package with an alias.
     by_name: BTreeMap<String, UsageOwners>,
     /// The external nodes that Cargo dependencies resolve to and code uses. They
     /// carry no package name.
@@ -765,13 +771,8 @@ fn package_usage<'a>(
                 .or_default()
                 .insert(owner());
         }
-        let names = used_names(
-            package,
-            aliased_targets.get(target.id.as_str()),
-            site,
-            source,
-        );
-        for name in names {
+        let declared = aliased_targets.get(target.id.as_str());
+        for name in usage_names(package, target, declared, site, source) {
             usage.by_name.entry(name).or_default().insert(owner());
         }
     }
@@ -3397,7 +3398,24 @@ mod tests {
             file_of_package("tool.py", "python", "scripts"),
         ];
         let workspace = ["@demo/kit", "unbuilt", "nested", "tested", "idle", "outer"];
-        let mut sites = Vec::new();
+        // The declared name is not the name of the package.
+        let mut sites: Vec<_> = [
+            ("old-kit", "package:@demo/kit"),
+            ("old-idle", "package:idle"),
+        ]
+        .map(|(name, target)| {
+            let id = format!("declares-{name}");
+            ecosystem_site(
+                &id,
+                "app",
+                "package_dependency",
+                "web",
+                name,
+                target,
+                json!({}),
+            )
+        })
+        .into();
         for name in workspace {
             let id = format!("package:{name}");
             nodes.push(ecosystem_package(
@@ -3449,6 +3467,7 @@ mod tests {
                 "tested",
                 "tested/index.ts",
             ),
+            ("import", "app/main.ts", "old-kit", "@demo/kit/index.ts"),
             // Path aliases that look like a package.
             (
                 "import",
@@ -3487,6 +3506,7 @@ mod tests {
                 BTreeSet::from([
                     finding(FindingKind::TestOnlyDependency, "tested"),
                     finding(FindingKind::UnusedDependency, "idle"),
+                    finding(FindingKind::UnusedDependency, "old-idle"),
                     finding(FindingKind::UnusedDependency, "utils"),
                 ])
             );
