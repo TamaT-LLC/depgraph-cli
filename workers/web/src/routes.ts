@@ -473,14 +473,17 @@ function isRouteFileName(name: string, { prefix, ignorePrefix, ignored }: RouteF
 
 const DEFAULT_FILE_NAMES: RouteFileNames = { prefix: "", ignorePrefix: "-", ignored: new Set() };
 
+function hasVirtualSubtree(paths: readonly string[][], fileNames: RouteFileNames): boolean {
+  return paths.some((names) => isVirtualSubtreeFile(names.at(-1)!) && names.every((name) => isRouteFileName(name, fileNames)));
+}
+
 /** The settings that say which files are routes. They do not count for the files that a virtual tree names, so a package with one has the defaults. */
 function routeFileNames(settings: TanStackPlaces["literals"], paths: readonly string[][], hasVirtualConfig: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
   if (hasVirtualConfig) return DEFAULT_FILE_NAMES;
   const { value: prefix } = settings.get("routeFilePrefix") ?? { value: DEFAULT_FILE_NAMES.prefix };
   const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: DEFAULT_FILE_NAMES.ignorePrefix };
   const fileNames = { prefix, ignorePrefix, ignored: ignoredNames(settings, [...new Set(paths.flat())], diagnostics) };
-  const hasVirtualSubtree = paths.some((names) => isVirtualSubtreeFile(names.at(-1)!) && names.every((name) => isRouteFileName(name, fileNames)));
-  return hasVirtualSubtree ? DEFAULT_FILE_NAMES : fileNames;
+  return hasVirtualSubtree(paths, fileNames) ? DEFAULT_FILE_NAMES : fileNames;
 }
 
 const PATTERN_TIMEOUT_MS = 1_000;
@@ -852,7 +855,7 @@ function exportedRouteId(route: ExportedTanStackRoute, pathRouteId: string): str
 const isScaffolded = (routePath: string): boolean => !isTanStackRoutePieceFile(routePath) || isLazyFile(routePath);
 
 /** The scanner can misread a regular expression and miss this export. Only simple values can come before it in the declaration. */
-const ROUTE_EXPORT = /^export\s+(?:const|let|var)\s+(?:[^;(){}"'`/\n]*,\s*)?(?:Server|API)?Route\s*(?::[^=;]*)?=(?![=>])/gmu;
+const ROUTE_EXPORT = /^export\s+(?:const|let|var)\s+(?:[^;(){}"'`/\n]*,\s*)?(?:Server|API)?Route\s*(?::[^=;]*)?=(?![=>])|^export\s*\{[^}]*\b(?:Server|API)?Route\b[^}]*\}(?!\s*from)/gmu;
 
 function mentionsRouteExport(source: string, relativeFile: string): boolean {
   return outsideComments([...source.matchAll(ROUTE_EXPORT)].map(({ index }) => ({ startOffset: index })), source, relativeFile).length > 0;

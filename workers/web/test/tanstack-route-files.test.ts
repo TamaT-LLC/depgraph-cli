@@ -160,12 +160,13 @@ test("an export that the scanner misses or does not know still makes a route", a
   const cases = {
     "misread server route": `${misread}\nexport const ServerRoute = createServerFileRoute("/users").methods({});`,
     "misread wrapper": `${misread}\nexport const Route = declare();`,
+    "misread list": `${misread}\nconst ServerRoute = createServerFileRoute("/users").methods({});\nexport { ServerRoute };`,
     "second variable": "export const size = 20, Route = declare();",
   };
   for (const [name, source] of Object.entries(cases)) {
     assert.deepEqual(routeUrls(await scanFiles(context, { ...router, "src/routes/users.ts": source })), ["src/routes/users.ts -> /users"], name);
   }
-  for (const source of ["/*\nexport const Route = declare();\n*/ export const size = 20;", "export const size = 20; const Route = 1;", "export const RouteList = [];",
+  for (const source of ["/*\nexport const Route = declare();\n*/ export const size = 20;", "export const size = 20; const Route = 1;", "export const RouteList = [];", 'export { Route } from "./other";',
     'export const PostList = () => {\n  const Route = getRouteApi("/posts");\n  return null; };', "export const isSame = (a) => a.Route === 1;", "export const size = 20; // , Route = 1"]) {
     assert.deepEqual(routeUrls(await scanFiles(context, { ...router, "src/routes/users.ts": source })), [], source);
   }
