@@ -1,16 +1,15 @@
 use crate::{ADAPTER, ADAPTER_VERSION, ScanResult};
-#[cfg(debug_assertions)]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(debug_assertions)]
 use depgraph_protocol::ProtocolValidator;
 use depgraph_protocol::{
-    COMPACT_EVIDENCE_ENCODING_V1, CommonFields, DependencySite, DependencySiteEvent,
+    COMPACT_EVIDENCE_ENCODING_V1, CommonFields, Coverage, DependencySite, DependencySiteEvent,
     DiagnosticEvent, EVIDENCE_ENCODING_PROPERTY, EVIDENCE_PROPERTY_DEFAULTS_PROPERTY, EdgeUpsert,
-    Evidence, EvidencePropertyDefaults, FileCompleted, NodeUpsert, ProfileCompleted,
-    ProfileDeclared, ProtocolEvent, ScanCompleted, ScanStarted, apply_evidence_property_defaults,
+    Evidence, EvidencePropertyDefaults, FileCompleted, GraphObject, NodeUpsert, Profile,
+    ProfileCompleted, ProfileDeclared, ProtocolEvent, ScanCompleted, ScanStarted,
+    apply_evidence_property_defaults, parallel::map_chunks_ahead,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Write};
 
 /// How the evidence of a scan result is written to the event stream.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -35,9 +34,9 @@ pub enum EvidenceEncoding {
 /// `scan_with_options_for_emit`) and is emitted with a copy of it, so the
 /// stream is the same whether or not the result shares site evidence.
 /// This does not validate; `ProtocolValidator` retains every event it checks,
-/// so validating callers wrap the sink themselves (see `build_events` and the
-/// debug build of the worker binary). Release builds rely on the core, which
-/// always validates the worker stream at its process trust boundary.
+/// so validating callers wrap the sink themselves (see `build_events`).
+/// Release builds rely on the core, which always validates the worker stream at
+/// its process trust boundary.
 pub fn emit_events(
     scan_id: &str,
     result: ScanResult,
@@ -73,6 +72,123 @@ pub fn write_events_with_encoding(
     mut sink: impl FnMut(&ProtocolEvent) -> Result<()>,
 ) -> Result<u64> {
     stream_events(scan_id, result, encoding, EventSink::Borrowed(&mut sink))
+}
+
+/// Writes the lines of the event stream that [`write_events`] streams, and
+/// returns how many events it wrote. Debug builds validate every line before
+/// it is written.
+pub fn write_ndjson(scan_id: &str, result: ScanResult, writer: impl Write) -> Result<u64> {
+    let mut writer = LineWriter::new(writer, EvidenceEncoding::Full);
+    let event_count = write_events(scan_id, result, |event| writer.write_event(event))?;
+    writer.finish()?;
+    Ok(event_count)
+}
+
+/// Writes the result like [`write_ndjson`] in the compact encoding, which
+/// holds every object as it is in the result. So the objects are serialized on
+/// several threads, and the lines are written in order.
+pub fn write_compact_ndjson(scan_id: &str, result: &ScanResult, writer: impl Write) -> Result<u64> {
+    let mut writer = LineWriter::new(writer, EvidenceEncoding::Compact);
+    let mut fields = EventFields::new(scan_id);
+    let mut profile = result.profile.clone();
+    declare_compact_evidence(&mut profile, &result.evidence_property_defaults)?;
+    for event in opening_events(&mut fields, result.root.clone(), profile) {
+        writer.write_event(&event)?;
+    }
+    let objects = (result.nodes.iter().map(GraphObject::Node))
+        .chain(result.sites.iter().map(GraphObject::Site))
+        .chain(result.edges.iter().map(GraphObject::Edge))
+        .chain(result.diagnostics.iter().map(GraphObject::Diagnostic))
+        .collect::<Vec<_>>();
+    let first_seq = fields.seq + 1;
+    let common = fields.with_seq(first_seq);
+    let lines_of = |last_len: &mut usize, position: usize, objects: &[GraphObject<'_>]| {
+        // Chunks are alike, so this one needs about as much room as the last.
+        let mut lines = Vec::with_capacity(*last_len);
+        for (seq, object) in (first_seq + position as u64..).zip(objects) {
+            object.write_event_json(&mut lines, &common, seq);
+            lines.push(b'\n');
+        }
+        *last_len = lines.len();
+        lines
+    };
+    map_chunks_ahead(
+        &objects,
+        || 0,
+        lines_of,
+        |chunks| {
+            for lines in chunks {
+                writer.write_lines(&lines)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        },
+    )?;
+    fields.seq += objects.len() as u64;
+    let files = result.files.clone();
+    let coverage = result.coverage.clone();
+    for event in closing_events(&mut fields, files, result.profile.id.clone(), coverage) {
+        writer.write_event(&event)?;
+    }
+    writer.finish()?;
+    Ok(fields.seq)
+}
+
+/// Writes whole lines, which debug builds validate first.
+struct LineWriter<W> {
+    writer: W,
+    /// The buffer of [`Self::write_event`], kept for the next event.
+    line: Vec<u8>,
+    #[cfg(debug_assertions)]
+    validator: ProtocolValidator,
+    /// Only for lines in the compact encoding.
+    #[cfg(debug_assertions)]
+    decoder: Option<depgraph_protocol::CompactEvidenceDecoder>,
+}
+
+impl<W: Write> LineWriter<W> {
+    #[cfg_attr(not(debug_assertions), expect(unused_variables))]
+    fn new(writer: W, encoding: EvidenceEncoding) -> Self {
+        Self {
+            writer,
+            line: Vec::new(),
+            #[cfg(debug_assertions)]
+            validator: ProtocolValidator::new(),
+            #[cfg(debug_assertions)]
+            decoder: (encoding == EvidenceEncoding::Compact)
+                .then(depgraph_protocol::CompactEvidenceDecoder::new),
+        }
+    }
+
+    fn write_event(&mut self, event: &ProtocolEvent) -> Result<()> {
+        let mut line = std::mem::take(&mut self.line);
+        line.clear();
+        serde_json::to_writer(&mut line, event).context("serialize protocol event")?;
+        line.push(b'\n');
+        self.write_lines(&line)?;
+        self.line = line;
+        Ok(())
+    }
+
+    fn write_lines(&mut self, lines: &[u8]) -> Result<()> {
+        #[cfg(debug_assertions)]
+        for line in lines.split_inclusive(|byte| *byte == b'\n') {
+            let event = serde_json::from_slice(line).context("parse a written protocol event")?;
+            match &mut self.decoder {
+                None => self.validator.push(event),
+                Some(decoder) => self.validator.push_compact(decoder, event),
+            }
+            .context("Rust worker generated an invalid protocol event")?;
+        }
+        self.writer.write_all(lines).context("write protocol event")
+    }
+
+    fn finish(self) -> Result<()> {
+        #[cfg(debug_assertions)]
+        self.validator
+            .finish()
+            .context("Rust worker generated an incomplete protocol stream")?;
+        Ok(())
+    }
 }
 
 enum EventSink<'a> {
@@ -116,6 +232,104 @@ impl EventSink<'_> {
     }
 }
 
+/// The fields that every event of one stream carries.
+struct EventFields<'a> {
+    scan_id: &'a str,
+    /// The `seq` of the last event.
+    seq: u64,
+}
+
+impl<'a> EventFields<'a> {
+    fn new(scan_id: &'a str) -> Self {
+        Self { scan_id, seq: 0 }
+    }
+
+    fn next(&mut self) -> CommonFields {
+        self.seq += 1;
+        self.with_seq(self.seq)
+    }
+
+    fn with_seq(&self, seq: u64) -> CommonFields {
+        CommonFields {
+            protocol_version: depgraph_protocol::PROTOCOL_VERSION.into(),
+            scan_id: self.scan_id.into(),
+            adapter: ADAPTER.into(),
+            adapter_version: ADAPTER_VERSION.into(),
+            seq,
+        }
+    }
+}
+
+/// Declares the compact encoding, with the evidence property defaults of the
+/// result, on its profile.
+fn declare_compact_evidence(
+    profile: &mut Profile,
+    defaults: &[EvidencePropertyDefaults],
+) -> Result<()> {
+    profile.properties.insert(
+        EVIDENCE_ENCODING_PROPERTY.into(),
+        COMPACT_EVIDENCE_ENCODING_V1.into(),
+    );
+    if !defaults.is_empty() {
+        profile.properties.insert(
+            EVIDENCE_PROPERTY_DEFAULTS_PROPERTY.into(),
+            serde_json::to_value(defaults)?,
+        );
+    }
+    Ok(())
+}
+
+/// The events before the graph objects.
+fn opening_events(
+    fields: &mut EventFields<'_>,
+    root: String,
+    profile: Profile,
+) -> [ProtocolEvent; 2] {
+    [
+        ProtocolEvent::ScanStarted(ScanStarted {
+            common: fields.next(),
+            root,
+            project_code_executed: false,
+            safe_mode: true,
+        }),
+        ProtocolEvent::ProfileDeclared(ProfileDeclared {
+            common: fields.next(),
+            profile,
+        }),
+    ]
+}
+
+/// The events after the graph objects.
+fn closing_events(
+    fields: &mut EventFields<'_>,
+    files: Vec<crate::FileCoverage>,
+    profile_id: String,
+    coverage: Coverage,
+) -> Vec<ProtocolEvent> {
+    let mut events = Vec::with_capacity(files.len() + 2);
+    events.extend(files.into_iter().map(|file| {
+        ProtocolEvent::FileCompleted(FileCompleted {
+            common: fields.next(),
+            skipped_sites: file.discovered_sites.saturating_sub(file.emitted_sites),
+            path: file.path,
+            discovered_sites: file.discovered_sites,
+            emitted_sites: file.emitted_sites,
+            skipped: file.skipped,
+            reason: file.reason,
+        })
+    }));
+    events.push(ProtocolEvent::ProfileCompleted(ProfileCompleted {
+        common: fields.next(),
+        profile_id,
+        coverage: coverage.clone(),
+    }));
+    events.push(ProtocolEvent::ScanCompleted(ScanCompleted {
+        common: fields.next(),
+        coverage,
+    }));
+    events
+}
+
 fn stream_events(
     scan_id: &str,
     result: ScanResult,
@@ -139,45 +353,18 @@ fn stream_events(
     let defaults: &[EvidencePropertyDefaults] = match encoding {
         EvidenceEncoding::Full => &evidence_property_defaults,
         EvidenceEncoding::Compact => {
-            profile.properties.insert(
-                EVIDENCE_ENCODING_PROPERTY.into(),
-                COMPACT_EVIDENCE_ENCODING_V1.into(),
-            );
-            if !evidence_property_defaults.is_empty() {
-                profile.properties.insert(
-                    EVIDENCE_PROPERTY_DEFAULTS_PROPERTY.into(),
-                    serde_json::to_value(&evidence_property_defaults)?,
-                );
-            }
+            declare_compact_evidence(&mut profile, &evidence_property_defaults)?;
             &[]
         }
     };
-    let mut seq = 0_u64;
-    let mut common = || {
-        seq += 1;
-        CommonFields {
-            protocol_version: depgraph_protocol::PROTOCOL_VERSION.into(),
-            scan_id: scan_id.into(),
-            adapter: ADAPTER.into(),
-            adapter_version: ADAPTER_VERSION.into(),
-            seq,
-        }
-    };
-
-    sink.send(ProtocolEvent::ScanStarted(ScanStarted {
-        common: common(),
-        root,
-        project_code_executed: false,
-        safe_mode: true,
-    }))?;
+    let mut fields = EventFields::new(scan_id);
     let profile_id = profile.id.clone();
-    sink.send(ProtocolEvent::ProfileDeclared(ProfileDeclared {
-        common: common(),
-        profile,
-    }))?;
+    for event in opening_events(&mut fields, root, profile) {
+        sink.send(event)?;
+    }
     for node in nodes {
         sink.send(ProtocolEvent::NodeUpsert(NodeUpsert {
-            common: common(),
+            common: fields.next(),
             node,
         }))?;
     }
@@ -198,11 +385,11 @@ fn stream_events(
         apply_evidence_property_defaults(defaults, &mut site.evidence);
         if let Some(edge_count) = shared_edges.remove(&site.id) {
             let site_id = site.id.clone();
-            let evidence = sink.send_site_keeping_evidence(common(), site)?;
+            let evidence = sink.send_site_keeping_evidence(fields.next(), site)?;
             shared_evidence.insert(site_id, (evidence, edge_count));
         } else {
             sink.send(ProtocolEvent::DependencySite(DependencySiteEvent {
-                common: common(),
+                common: fields.next(),
                 site,
             }))?;
         }
@@ -224,44 +411,28 @@ fn stream_events(
             }
         }
         sink.send(ProtocolEvent::EdgeUpsert(EdgeUpsert {
-            common: common(),
+            common: fields.next(),
             edge,
         }))?;
     }
     for mut diagnostic in diagnostics {
         apply_evidence_property_defaults(defaults, &mut diagnostic.evidence);
         sink.send(ProtocolEvent::Diagnostic(DiagnosticEvent {
-            common: common(),
+            common: fields.next(),
             diagnostic,
         }))?;
     }
-    for file in files {
-        sink.send(ProtocolEvent::FileCompleted(FileCompleted {
-            common: common(),
-            skipped_sites: file.discovered_sites.saturating_sub(file.emitted_sites),
-            path: file.path,
-            discovered_sites: file.discovered_sites,
-            emitted_sites: file.emitted_sites,
-            skipped: file.skipped,
-            reason: file.reason,
-        }))?;
+    for event in closing_events(&mut fields, files, profile_id, coverage) {
+        sink.send(event)?;
     }
-    sink.send(ProtocolEvent::ProfileCompleted(ProfileCompleted {
-        common: common(),
-        profile_id,
-        coverage: coverage.clone(),
-    }))?;
-    sink.send(ProtocolEvent::ScanCompleted(ScanCompleted {
-        common: common(),
-        coverage,
-    }))?;
-    Ok(seq)
+    Ok(fields.seq)
 }
 
 /// Build a complete typed v1.0 event stream in memory.
 ///
 /// Debug and test builds validate the producer contract here. The worker
-/// binary streams with `emit_events` instead so it never holds the stream.
+/// binary writes with [`write_ndjson`] or [`write_compact_ndjson`] instead, so
+/// it never holds the stream.
 pub fn build_events(scan_id: &str, result: ScanResult) -> Result<Vec<ProtocolEvent>> {
     let mut events = Vec::new();
     #[cfg(debug_assertions)]
