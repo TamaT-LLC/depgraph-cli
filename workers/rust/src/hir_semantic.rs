@@ -1273,8 +1273,7 @@ impl Extractor<'_> {
                         .contains_key(&module.krate(self.db).base())
                 })
                 .collect();
-            let is_ambiguous = modules.len() > 1;
-            if is_ambiguous {
+            if modules.len() > 1 {
                 // A `#[path]` in another workspace must not change what is
                 // known of the primary one.
                 modules.retain(|module| {
@@ -1283,13 +1282,15 @@ impl Extractor<'_> {
                         .and_then(|key| self.contexts.get(key))
                         .is_some_and(|context| context.is_in_primary_workspace)
                 });
-            }
-            if is_ambiguous {
+                let reason = if modules.len() == 1 {
+                    "local/reference HIR identity was only emitted for the primary workspace because other workspaces also include the file"
+                } else {
+                    "local/reference HIR identity was not emitted because the file belongs to multiple module or crate instances"
+                };
                 self.issue(
                     "RUST_HIR_SOURCE_CONTEXT_AMBIGUOUS",
                     Some(path.clone()),
-                    "local/reference HIR identity was not emitted because the file belongs to multiple module or crate instances"
-                        .into(),
+                    reason.into(),
                 );
             }
             if modules.len() != 1 {

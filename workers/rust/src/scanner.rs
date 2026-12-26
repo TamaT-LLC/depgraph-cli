@@ -4838,9 +4838,11 @@ fn conflicting_workspaces(
                 package.rel_dir == "." || Path::new(path).starts_with(&package.rel_dir)
             })
             .max_by_key(|package| package.dir.components().count())?;
-        let mut users = package.user_workspaces.clone();
-        users.retain(|workspace| workspaces.contains(workspace));
-        users.sort_unstable();
+        let users: Vec<_> = workspaces
+            .iter()
+            .copied()
+            .filter(|workspace| package.user_workspaces.contains(workspace))
+            .collect();
         (users.len() > 1).then_some(users)
     });
     users
