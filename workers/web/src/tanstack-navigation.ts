@@ -4,6 +4,7 @@ import {
   isBinaryExpression,
   isCallExpression,
   isConditionalExpression,
+  isElementAccessExpression,
   isFunctionExpression,
   isIdentifier,
   isJsxAttribute,
@@ -19,6 +20,7 @@ import {
   NodeFlags,
   type BindingName,
   type CallExpression,
+  type ElementAccessExpression,
   type Expression,
   type Identifier,
   type JsxAttribute,
@@ -135,6 +137,23 @@ function argumentItems(call: CallExpression): OptionItem[] {
 function choices(value: Expression): Expression[] {
   if (isConditionalExpression(value)) return [value.whenTrue, value.whenFalse];
   return isBinaryExpression(value) ? [value.left, value.right] : [];
+}
+
+const isMember = (value: Expression): value is PropertyAccessExpression | ElementAccessExpression => (
+  isPropertyAccessExpression(value) || isElementAccessExpression(value)
+);
+
+/** The `links` of `links.home` and of `links.tabs[0]`. */
+function memberRoot(value: Expression): Identifier | null {
+  if (!isMember(value)) return null;
+  const holder = withoutTypes(value.expression);
+  return isIdentifier(holder) ? holder : memberRoot(holder);
+}
+
+function holdsCall(container: Node, isWanted: (call: CallExpression) => boolean): boolean {
+  let isHeld = false;
+  visit(container, (node) => { isHeld ||= isCallExpression(node) && isWanted(node); });
+  return isHeld;
 }
 
 function isWithin(node: Node, container: Node): boolean {
@@ -357,10 +376,16 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
       return isIdentifier(value) ? variableOption(relativePath, value, name) : choiceOption(relativePath, value, name);
     });
   }
-  /** The option of `ok ? { to: "/posts" } : other` and of `ok && { to: "/posts" }`. The source does not say which one applies. */
+  /** The option of `ok ? { to: "/posts" } : other` and of `ok && { to: "/posts" }`. The source does not say which one applies, and a member is not followed. */
   function choiceOption(relativePath: string, value: Expression, name: string): StatedOption {
     const isStated = choices(value).some((expression) => objectOption({ relativePath, expression }, name) !== null);
-    return isStated ? { relativePath, expression: null } : null;
+    return isStated || isSharedMember(relativePath, value) ? { relativePath, expression: null } : null;
+  }
+  /** Whether a member is of a variable that holds `linkOptions`, as `links.home` can be. */
+  function isSharedMember(relativePath: string, value: Expression): boolean {
+    const root = memberRoot(value);
+    const holder = root && variableValue(relativePath, root);
+    return holder !== null && holdsCall(holder.expression, (call) => hasRole(holder.relativePath, call, "options"));
   }
   const itemOption = (relativePath: string, item: OptionItem, name: string): StatedOption => {
     if ("spread" in item) return objectOption({ relativePath, expression: item.spread }, name);

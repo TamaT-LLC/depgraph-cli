@@ -155,6 +155,16 @@ test("follows a link of a workspace package without routes", async (context) => 
   assert.deepEqual(navigations(model), ["App -> /login"]);
 });
 
+test("a physical file below a virtual route with a custom URL has no known URL", async (context) => {
+  const model = await scanApp(context, {
+    "vite.config.ts": `import { tanstackRouter } from "@tanstack/router-plugin/vite"; import { physical, rootRoute, route } from "@tanstack/virtual-file-routes";
+      export default { plugins: [tanstackRouter({ virtualRouteConfig: rootRoute("__root.tsx", [route("/_internal", "login.tsx", [physical("/", "pages")])]) })] };`,
+    "src/routes/index.tsx": fileRoute("/"),
+    "src/routes/pages/page.tsx": fileRoute("/_internal/page", "", 'export function up() { Route.useNavigate()({ to: ".." }); }'),
+  });
+  assert.deepEqual(navigations(model), ["up -> ?"]);
+});
+
 test("a file route and a code route with one ID have no known URL", async (context) => {
   const model = await scanApp(context, {
     "src/helper.tsx": `import { createRootRoute, createRoute } from ${ROUTER}; const rootRoute = createRootRoute();
@@ -241,6 +251,10 @@ test("reads linkOptions where they are used", async (context) => {
       export function thrown() { throw redirect({ ...opts, replace: true }); }
       export function chosen(ok: boolean) { const go = useNavigate(); go(ok ? { to: "/login" } : { to: "/posts" }); }
       export function Added({ ok }: any) { return <Link to="/login" {...(ok && { to: "/posts" })}>x</Link>; }
+      const links = { home: linkOptions({ to: "/login" }), tabs: linkOptions([{ to: "/posts" }]) };
+      export function Member() { return <Link {...links.home}>x</Link>; }
+      export function Tab() { return <Link {...links.tabs[0]}>x</Link>; }
+      export function PropMember(props: any) { return <Link {...props.link}>x</Link>; }
       export function Later() { return <Link {...opts} to="/posts">x</Link>; }
       export function Earlier() { return <Link to="/posts" {...opts}>x</Link>; }
       export function Hidden() { return <Link {...dynamic}>x</Link>; }
@@ -250,7 +264,7 @@ test("reads linkOptions where they are used", async (context) => {
     `,
   });
   assert.deepEqual(navigations(model), [
-    "Added -> ?", "Changing -> ?", "Earlier -> /login", "Extended -> /posts", "Hidden -> ?", "Imported -> /posts", "Later -> /posts", "Partly -> ?", "PassedLast -> /login", "Spread -> /login", "call -> /login", "chosen -> ?", "thrown -> /login",
+    "Added -> ?", "Changing -> ?", "Earlier -> /login", "Extended -> /posts", "Hidden -> ?", "Imported -> /posts", "Later -> /posts", "Member -> ?", "Partly -> ?", "PassedLast -> /login", "Spread -> /login", "Tab -> ?", "call -> /login", "chosen -> ?", "thrown -> /login",
   ]);
   assert.deepEqual(navigations(model, "masks_to"), ["Imported -> /login"]);
 });

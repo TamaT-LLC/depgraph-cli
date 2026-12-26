@@ -1281,8 +1281,11 @@ export function collectTanStackRouterSemanticDelta(
   const isCodeRoute = ({ kind }: RouteDeclaration): boolean => kind === "code";
   /** The ID says nothing about the URL of a code route with a custom ID, and of a virtual route such as `route("/_internal")`. */
   const virtualIds = new Set(virtualUrls.map(([key]) => key));
+  /** The virtual routes with a URL that their ID does not show. It hides the URL of a `physical` file below them too. */
+  const customUrls = virtualUrls.filter(([key, url]) => normalizeUrl(tanStackRouteUrl(key.split("\0")[1]!)) !== normalizeUrl(url));
+  const isIdOfUrl = ([key]: readonly [string, string]): boolean => !virtualIds.has(key) && !customUrls.some(([parent]) => key.startsWith(`${parent}/`));
   const statedUrls = withoutConflicts([
-    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)).filter(([key]) => !virtualIds.has(key)),
+    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)).filter(isIdOfUrl),
     ...virtualUrls,
     ...urlsByRouteId(isCodeRoute, ({ url }) => url),
   ]);
