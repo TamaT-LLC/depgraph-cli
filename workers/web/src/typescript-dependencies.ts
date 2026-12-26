@@ -41,8 +41,9 @@ import type {
   TypeScriptSemanticIssue,
   TypeScriptSemanticSource,
 } from "./typescript-semantic";
-import { isRuntimeProvidedModule, packageNameOf, scanTypeScriptSyntaxTokens } from "./imports";
+import { packageNameOf, scanTypeScriptSyntaxTokens } from "./imports";
 import { nodeBuiltinLocator } from "./node-builtins";
+import { isRuntimeProvidedModule } from "./runtime-modules";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
 import {
   isTypeUseTargetKind,

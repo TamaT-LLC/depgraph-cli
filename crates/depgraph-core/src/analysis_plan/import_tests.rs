@@ -471,6 +471,46 @@ fn cloudflare_workers_runtime_module_is_external_only_for_the_exact_specifier() 
 }
 
 #[test]
+fn every_cloudflare_runtime_module_is_external() -> Result<()> {
+    let specifiers = [
+        "cloudflare:durable-objects",
+        "cloudflare:email",
+        "cloudflare:node",
+        "cloudflare:pipelines",
+        "cloudflare:sockets",
+        "cloudflare:test",
+        "cloudflare:workers",
+        "cloudflare:workflows",
+    ];
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"worker","version":"1.0.0","private":true}"#,
+    )?;
+    let source: String = specifiers
+        .iter()
+        .map(|specifier| format!("import \"{specifier}\";\n"))
+        .collect();
+    write(temp.path(), "src/index.ts", &source)?;
+    let plan = plan(temp.path())?;
+    let unit = executable(&plan, ".");
+    let resolutions = specifiers.map(|specifier| {
+        let references = references(unit, specifier);
+        assert_eq!(references.len(), 1, "{specifier}: {references:?}");
+        references[0].resolution
+    });
+    assert_eq!(
+        resolutions,
+        [AnalysisDependencyResolution::External; 8],
+        "{:?}",
+        unit.dependency_references
+    );
+    assert!(!unit.unknown_dependencies);
+    Ok(())
+}
+
+#[test]
 fn cloudflare_workers_path_alias_keeps_its_declaration_resolution() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(
