@@ -790,7 +790,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     if (site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToUnlinkedDefinition(site)) continue;
     const { relativePath, startOffset, endOffset } = site.evidence;
     const source = input.sources.get(relativePath) ?? "";
-    if (!jsxTagRoots(context.metadata.sourceFile).has(source.slice(startOffset, endOffset))) continue;
+    if (!renderedComponentNames(context.metadata.sourceFile).has(site.localName)) continue;
     addDiagnostic({
       severity: "warning",
       code: "web.next_component_import_unresolved",
@@ -1070,13 +1070,13 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   };
 }
 
-/** The names that JSX tags of the file start with: `UI` for `<UI.Card>`. */
-function jsxTagRoots(sourceFile: SourceFile): ReadonlySet<string | null> {
-  const roots = new Set<string | null>();
+/** The names of components in the JSX tags of the file. A tag in lower case, such as `<label>`, is an HTML element. */
+function renderedComponentNames(sourceFile: SourceFile): ReadonlySet<string | null> {
+  const names: string[] = [];
   visit(sourceFile, (node) => {
-    if (isJsxOpeningElement(node) || isJsxSelfClosingElement(node)) roots.add(jsxTagRoot(node.tagName));
+    if (isJsxOpeningElement(node) || isJsxSelfClosingElement(node)) names.push(jsxTagRoot(node.tagName) ?? "");
   });
-  return roots;
+  return new Set(names.filter((name) => !/^(?:[a-z]|$)/u.test(name)));
 }
 
 function positionOffset(source: string, line: number, column: number): number {

@@ -652,9 +652,9 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
     "app/api/mixed/route.ts": 'export { GET } from "../../../server/shared";\nexport function POST() {}\n',
     "pages/api/mail.tsx": 'import Welcome from "@/server/welcome";\nexport default function mail() { return <Welcome />; }\n',
     // This page uses the component of the other batch, but does not render it.
-    "pages/label.tsx": 'import Welcome from "@/server/welcome";\nexport default function Label() { return Welcome.name; }\n',
+    "pages/label.tsx": 'import Welcome, { label } from "@/server/welcome";\nexport default function Label() { return <label>{Welcome.name}{label()}</label>; }\n',
     "server/shared.ts": "export default function shared() {}\nexport function GET() {}\n",
-    "server/welcome.tsx": "export default function Welcome() { return null; }\n",
+    "server/welcome.tsx": "export default function Welcome() { return null; }\nexport function label() { return 1; }\n",
   };
   for (const [relative, content] of Object.entries(contents)) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
