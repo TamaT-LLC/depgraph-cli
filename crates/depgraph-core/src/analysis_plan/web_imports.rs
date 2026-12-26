@@ -168,6 +168,9 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         {
             rest = &rest[2..];
         }
+        if import {
+            imports.extend(glob_directories(rest));
+        }
         let loader = import || (!jsdoc && (token.word("require") || token.word("dynamic")));
         if loader && rest.first().is_some_and(|token| token.punct(b'(')) {
             if let Some(Token::Literal(value)) = rest.get(1)
@@ -201,6 +204,32 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         }
         imports.extend(module_after_from(rest));
     }
+}
+
+/// The directories, up to the first special character, that hold the files of
+/// `import.meta.glob`. Patterns from the project root stay in the same project.
+fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
+    let [dot, meta, second_dot, glob, rest @ ..] = after_import else {
+        return Vec::new();
+    };
+    if !(dot.punct(b'.') && meta.word("meta") && second_dot.punct(b'.') && glob.word("glob")) {
+        return Vec::new();
+    }
+    let arguments = rest
+        .iter()
+        .skip_while(|token| !matches!(token, Token::Literal(_)))
+        .take_while(|token| matches!(token, Token::Literal(_)) || token.punct(b','));
+    arguments
+        .filter_map(|token| match token {
+            Token::Literal(pattern) if pattern.starts_with('.') => {
+                let fixed = pattern.split(['*', '?', '[', '{', '(']).next()?;
+                fixed
+                    .rsplit_once('/')
+                    .map(|(directory, _)| format!("{directory}/"))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The module that the clause after `import` or `export` names.
@@ -590,6 +619,7 @@ mod tests {
             const deferred = import.defer('./deferred');
             const source = import.source('./source.wasm', {});
             const meta = import.meta('./meta-is-not-a-loader');
+            const pages = import.meta.glob<Page>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -607,6 +637,7 @@ mod tests {
         assert_eq!(
             imports,
             [
+                "../shared/pages/",
                 "./commonjs",
                 "./deferred",
                 "./jsdoc-tag",

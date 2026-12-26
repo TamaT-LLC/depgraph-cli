@@ -14,6 +14,7 @@ import {
   type RawDependency,
 } from "../src/imports";
 import { parseStaticJsonc } from "../src/static-jsonc";
+import { MAX_GLOB_MATCHES } from "../src/glob-imports";
 import { analyzeTypeScriptProject } from "../src/typescript-compiler";
 import { canonicalizeCondition, WEB_CONDITION } from "../src/types";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
@@ -1970,6 +1971,85 @@ export const value = 1;
     ["2:4-2:31 type_import imports ./a.js true"],
     [],
   ]);
+});
+
+test("import.meta.glob reads the literal patterns and whether they are eager", () => {
+  const globOf = (call: string): string => {
+    const { dependencies, parseErrors } = extractDependencies("/repo/main.ts", "main.ts", `export const pages = ${call};`);
+    assert.deepEqual(parseErrors, []);
+    assert.equal(dependencies.length, 1, call);
+    const { kind, edgeKind, literal, glob } = dependencies[0]!;
+    assert.equal(literal, false);
+    return `${kind} ${edgeKind} ${glob === undefined ? "computed" : glob.patterns.join(" ")}`;
+  };
+  assert.equal(globOf('import.meta.glob("./a/*.ts")'), "dynamic_import lazy_imports ./a/*.ts");
+  assert.equal(globOf("import.meta.glob(`./a/*.ts`,)"), "dynamic_import lazy_imports ./a/*.ts");
+  assert.equal(globOf('import.meta.glob<{ load: () => void }>(["./a/*.ts", "!./a/b.ts",], { eager: true })'), "import imports ./a/*.ts !./a/b.ts");
+  assert.equal(globOf('import.meta.glob("./a/*.md", { eager: false, query: "?raw" })'), "dynamic_import lazy_imports ./a/*.md");
+  for (const call of [
+    "import.meta.glob()",
+    "import.meta.glob([])",
+    "import.meta.glob(pattern)",
+    "import.meta.glob(`./${name}/*.ts`)",
+    'import.meta.glob("./a" + "/*.ts")',
+    'import.meta.glob(["./a/*.ts", pattern])',
+    'import.meta.glob("./*.ts", options)',
+    'import.meta.glob("./*.ts", { ...options })',
+    'import.meta.glob("./*.ts", { base: "./a" })',
+    'import.meta.glob("./*.ts", { eager })',
+  ]) assert.equal(globOf(call), "dynamic_import lazy_imports computed", call);
+  const other = extractDependencies("/repo/main.ts", "main.ts", "import.meta.glob; import.meta.globs('./*.ts'); vite.import.meta.glob('./*.ts');");
+  assert.deepEqual(other.dependencies, []);
+});
+
+test("import.meta.glob makes a site for each matching file", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-glob-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const main = "app/src/[id]/main.ts";
+  const relatives = [
+    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts",
+    "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "src/pages/outside.ts",
+  ];
+  const files = relatives.map((relative) => path.join(root, relative));
+  await Promise.all(files.map(async (file) => {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, file.endsWith("package.json") ? `{"name":"${path.basename(path.dirname(file)).toLowerCase()}"}` : "");
+  }));
+  const workspace = await discoverWorkspace(root, files);
+  const owner = workspace.packages.find(({ relativePath }) => relativePath === "app")!;
+  const resolver = await ModuleResolver.create(workspace, files);
+  const sitesOf = async (...patterns: string[]): Promise<string[]> => {
+    const sites = await resolver.resolveSites({ ...rawDependency("", { kind: "dynamic_import" }), literal: false, glob: { patterns, isEager: false } }, path.join(root, main), owner);
+    return sites.map(({ dependency, resolution }) => {
+      const target = resolution.targets[0];
+      if (target?.kind !== "file") return `${resolution.status} ${resolution.reason}`;
+      assert.equal(path.resolve(root, path.dirname(main), dependency.specifier), target.absolutePath);
+      return `${resolution.status} ${dependency.specifier}`;
+    });
+  };
+  assert.deepEqual(await sitesOf("./*.ts"), ["resolved ./a.ts"]);
+  assert.deepEqual(await sitesOf("./**/*.ts"), ["resolved ./a.ts", "resolved ./deep/b.ts"]);
+  assert.deepEqual(await sitesOf("../pages/*.{ts,md}", "!../pages/two.ts"), ["resolved ../pages/one.ts", "resolved ../pages/post.md"]);
+  assert.deepEqual(await sitesOf("/src/pages/*.ts", "!**/one.ts"), ["resolved ../pages/two.ts"]);
+  assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
+  assert.deepEqual(await sitesOf("./missing/*.ts"), []);
+  assert.deepEqual(await sitesOf("./*.ts", "@/pages/*.ts"), ["unresolved glob_alias_unsupported"]);
+});
+
+test("import.meta.glob with too many matches stays one unresolved site", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-glob-limit-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const manifest = path.join(root, "package.json");
+  await writeFile(manifest, '{"name":"demo"}');
+  const pages = Array.from({ length: MAX_GLOB_MATCHES + 1 }, (_, index) => path.join(root, "pages", `${index}.ts`));
+  const workspace = await discoverWorkspace(root, [manifest]);
+  const sitesWith = async (files: string[]) => {
+    const resolver = await ModuleResolver.create(workspace, [manifest, ...files]);
+    const dependency = { ...rawDependency("", { kind: "dynamic_import" }), literal: false, glob: { patterns: ["./pages/*.ts"], isEager: false } };
+    return await resolver.resolveSites(dependency, path.join(root, "main.ts"), workspace.packages[0]!);
+  };
+  assert.equal((await sitesWith(pages.slice(1))).length, MAX_GLOB_MATCHES);
+  assert.deepEqual((await sitesWith(pages)).map(({ resolution }) => resolution.reason), ["glob_match_limit_exceeded"]);
 });
 
 test("a referenced path names one file, without the lookup of a module", async (context) => {
