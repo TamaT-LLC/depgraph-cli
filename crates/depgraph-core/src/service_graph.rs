@@ -7,6 +7,10 @@ use depgraph_store::{
 
 use crate::{
     AffectedTestsResult, CancellationToken, DeletedImpactResult, TestImpact,
+    deleted_impact::{
+        changes_of_deleted_paths, compare_snapshots, impact_of_deleted_changes,
+        impact_of_deleted_mappings,
+    },
     edge_kind_selection::{EdgeKindFilter, StructuralEdgeSelection},
     impact::{
         ChangedSetImpactResult, GitChangedSet, ImpactFilters, ImpactResult, impact_cancellable,
@@ -14,8 +18,8 @@ use crate::{
         read_git_changed_set_cancellable,
     },
     partial_snapshot::{
-        cycles_from_part, load_changed_set_graph, load_dependency_graph, load_impact_graph,
-        load_path_graph, unresolved_from_part,
+        cycles_from_part, load_changed_set_graph, load_compared_graphs, load_deleted_paths_graph,
+        load_dependency_graph, load_impact_graph, load_path_graph, unresolved_from_part,
     },
     query::{
         BoundedTraversalResult, CycleLevel, CycleResult, GraphQueryFilter, PathStep,
@@ -925,8 +929,16 @@ impl DepgraphService {
         filters: &ImpactFilters,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<DeletedImpactResult> {
+        let changes = changes_of_deleted_paths(paths, filters, cancellation);
+        if let Ok(changes) = &changes
+            && let Some((graph, mappings)) =
+                load_deleted_paths_graph(base, changes, filters, cancellation)?
+        {
+            return impact_of_deleted_mappings(&graph, mappings, filters, cancellation);
+        }
         let base = load_pinned_snapshot(base, cancellation)?;
-        crate::deleted_code_impact(&base, paths, filters, cancellation)
+        // An error of the snapshot comes before one of the request.
+        impact_of_deleted_changes(&base, &changes?, filters, cancellation)
     }
 
     /// 固定済みの 2 つのスナップショットから削除対象と依存元の生存を調べる。
@@ -937,9 +949,14 @@ impl DepgraphService {
         filters: &ImpactFilters,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<DeletedImpactResult> {
-        let base = load_pinned_snapshot(base, cancellation)?;
-        let after = load_pinned_snapshot(target, cancellation)?;
-        crate::deleted_impact::compare_snapshots(&base, &after, filters, cancellation, || {
+        let (base, after) = match load_compared_graphs(base, target, filters, cancellation)? {
+            Some((base, after)) => (base.into(), after.into()),
+            None => (
+                load_pinned_snapshot(base, cancellation)?,
+                load_pinned_snapshot(target, cancellation)?,
+            ),
+        };
+        compare_snapshots(&base, &after, filters, cancellation, || {
             self.deletion_comparison_changes(&base, &after, target, cancellation)
         })
     }

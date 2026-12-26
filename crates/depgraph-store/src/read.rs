@@ -720,7 +720,10 @@ pub(crate) const EDGES: RecordTable = RecordTable {
 };
 
 pub(crate) fn edge_record(row: RowCells<'_>) -> Result<EdgeRecord> {
-    let condition = row.json(10)?;
+    edge_record_with(row, row.json(10)?)
+}
+
+pub(crate) fn edge_record_with(row: RowCells<'_>, condition: Value) -> Result<EdgeRecord> {
     Ok(EdgeRecord {
         id: row.get(0)?,
         site_id: row.get(1)?,

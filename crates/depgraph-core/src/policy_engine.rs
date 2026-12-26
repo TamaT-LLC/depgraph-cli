@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::EvidenceKind;
 use depgraph_store::{
-    EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, ProfileRecord, diff_graph_snapshots,
+    EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, ProfileRecord, diff_graphs,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -477,7 +477,7 @@ fn evaluate_policy_with_work<'a>(
     // Validate all caller-owned JSON before that materialization so a deep
     // manually assembled value cannot recurse through `Value::clone()` even
     // when the policy has no PublicApiChange rule (the diff path performs the
-    // corresponding `from`-side preflight before cloning).
+    // corresponding `from`-side preflight before the diff).
     let mut list_work = PolicyEvaluationWork::new(work.maximum);
     validate_snapshot_values_bounded(snapshot, "snapshot", work, &mut list_work, is_cancelled)?;
     let index = SnapshotPolicyIndex::new_bounded(snapshot, work, is_cancelled)?;
@@ -489,7 +489,7 @@ fn evaluate_policy_with_work<'a>(
         // These rule kinds use specialized evaluation contexts outside this static
         // architecture pass. Their dedicated evaluators compose with this pass, so
         // do not let them discard otherwise valid static architecture violations.
-        if rule.kind == PolicyRuleKind::PublicApiChange {
+        if rule.kind.compares_snapshots() {
             continue;
         }
         let suppressions = resolve_suppressions_with_index_bounded(
@@ -1310,16 +1310,16 @@ fn evaluate_policy_diff_with_work<'a>(
     let plan = plan.into();
     let config = plan.config;
     config.validate()?;
-    let mut has_public_api_changes = false;
+    let mut has_comparing_rule = false;
     for rule in &config.rules {
         work.step(is_cancelled)?;
-        has_public_api_changes |= rule.kind == PolicyRuleKind::PublicApiChange;
+        has_comparing_rule |= rule.kind.compares_snapshots();
     }
     // `evaluate_policy_with_work` can materialize profile/node values while
     // building its context.  Validate the `from` side before entering that
-    // path so it is also safe when the later diff clone is reached; the `to`
+    // path so it is also safe when the later diff is reached; the `to`
     // side is preflighted at the start of `evaluate_policy_with_work`.
-    if has_public_api_changes {
+    if has_comparing_rule {
         let mut unlocated_targets_work = PolicyEvaluationWork::new(work.maximum);
         validate_snapshot_values_bounded(
             from,
@@ -1330,16 +1330,15 @@ fn evaluate_policy_diff_with_work<'a>(
         )?;
     }
     let current = evaluate_policy_with_work(to_snapshot_id, to, plan, work, is_cancelled)?;
-    if !has_public_api_changes {
+    if !has_comparing_rule {
         return Ok(current);
     }
-    // `diff_graph_snapshots` consumes both snapshots and therefore requires a
-    // clone.  Reject deep/oversized JSON and charge the clone/diff preflight
-    // before that allocation so malformed snapshots cannot bypass the shared
-    // policy budget through the PublicApiChange-only path.
+    // Reject deep/oversized JSON and charge the diff preflight before the diff
+    // so malformed snapshots cannot bypass the shared policy budget through the
+    // PublicApiChange-only path.
     charge_diff_precompute_work(from, to, work, is_cancelled)?;
     work.step(is_cancelled)?;
-    let diff = diff_graph_snapshots(from_snapshot_id, to_snapshot_id, from.clone(), to.clone())?;
+    let diff = diff_graphs(from_snapshot_id, to_snapshot_id, from, to)?;
     work.step(is_cancelled)?;
     let mut rename_pairs = Vec::new();
     for rename in &diff.renames {

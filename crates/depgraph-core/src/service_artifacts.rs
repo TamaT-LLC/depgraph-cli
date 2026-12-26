@@ -2,12 +2,14 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Read, Write},
+    sync::Arc,
 };
 
 use depgraph_protocol::{EvidenceKind, stable_id_from_value};
 use depgraph_store::{
     CoverageRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, GraphSnapshotDiff, NodeRecord,
-    NodeRename, ProfileRecord, RecordDiff, RenameConfidence, SiteRecord, diff_graph_snapshots,
+    NodeRename, ProfileRecord, RecordDiff, RenameConfidence, SiteRecord, SnapshotPair, Store,
+    diff_graphs, graph_record_count,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -17,10 +19,11 @@ use crate::DepgraphResourceLimit;
 use crate::{
     CancellationToken, Config, GraphQueryFilter,
     export::{export_filtered_with_partial_metadata, filter_snapshot, partial_export_metadata},
+    partial_snapshot::{load_exported_graph, read_part, read_part_of},
     policy::{
         PolicyAnnotation, PolicyAnnotationLevel, PolicyEntity, PolicyEvidenceSpan, PolicyPathStep,
-        PolicyResultSummary, PolicyRuleKind, PolicySelectorKind, PolicySeverity,
-        PolicyUnevaluatedReference, PublicApiChangeKind, policy_annotations,
+        PolicyResultSummary, PolicySelectorKind, PolicySeverity, PolicyUnevaluatedReference,
+        PublicApiChangeKind, policy_annotations,
     },
     policy_engine::{
         PolicyEvaluationPlan, evaluate_policy_diff_cancellable, is_policy_evaluation_cancelled,
@@ -31,7 +34,7 @@ use crate::{
 
 use crate::service::{
     DepgraphService, DepgraphServiceError, DepgraphServiceResult, RepositoryFileError,
-    SnapshotLocator,
+    SnapshotLocator, SnapshotReadRequest,
 };
 
 pub const SNAPSHOT_DIFF_SERVICE_SCHEMA_VERSION: &str = "depgraph-snapshot-diff-service-v1";
@@ -680,19 +683,17 @@ impl DepgraphService {
         request: &SnapshotDiffRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<SnapshotDiffResult> {
-        let (from_id, from, to_id, to) =
-            self.load_snapshot_pair(request.from(), request.to(), cancellation)?;
-        preflight_graph_work(&from, &to, 1, cancellation)?;
+        let (from_id, to_id, graphs) = self.read_snapshot_pair(
+            request.from(),
+            request.to(),
+            cancellation,
+            read_differing_graphs,
+        )?;
+        let (from, to) = graphs?;
         check_cancelled(cancellation)?;
-        // The diff consumes its inputs; only a snapshot the read cache still
-        // holds is copied here.
-        let raw = diff_graph_snapshots(
-            &from_id,
-            &to_id,
-            std::sync::Arc::unwrap_or_clone(from),
-            std::sync::Arc::unwrap_or_clone(to),
-        )
-        .map_err(|source| cancelled_or_store(source, cancellation))?;
+        let raw = diff_graphs(&from_id, &to_id, &from, &to)
+            .map_err(|source| cancelled_or_store(source, cancellation))?;
+        drop((from, to));
         let filtered = request.filters().apply(raw);
         let items = graph_snapshot_diff_item_count(&filtered);
         if items > MAX_SHARED_ARTIFACT_ITEMS {
@@ -718,20 +719,32 @@ impl DepgraphService {
         request: &PolicyEvaluateRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<PolicyEvaluationResult> {
-        let (from_id, from, to_id, to) =
-            self.load_snapshot_pair(request.from(), request.to(), cancellation)?;
-        let policy = self.read_policy_config(cancellation)?;
+        // An error of the snapshots comes before one of the configuration.
+        let policy = self.read_policy_config(cancellation);
+        let rules = policy.as_ref().map_or(&[][..], |policy| &policy.rules);
+        let comparing_rule_count = rules
+            .iter()
+            .filter(|rule| rule.kind.compares_snapshots())
+            .count();
+        let (from_id, to_id, (from, to)) = self.read_snapshot_pair(
+            request.from(),
+            request.to(),
+            cancellation,
+            |store, from_id, to_id| {
+                load_pair(
+                    store,
+                    (from_id, comparing_rule_count > 0),
+                    (to_id, !rules.is_empty()),
+                )
+            },
+        )?;
+        let policy = policy?;
         let policy_value = policy
             .normalized_identity()
             .map_err(|_| DepgraphServiceError::Internal)?;
         let policy_config_digest = stable_id_from_value("policy-config", &policy_value);
-        let public_api_rule_count = policy
-            .rules
-            .iter()
-            .filter(|rule| rule.kind == PolicyRuleKind::PublicApiChange)
-            .count();
         let from_preflight =
-            (public_api_rule_count > 0).then_some((from.as_ref(), public_api_rule_count));
+            (comparing_rule_count > 0).then_some((from.as_ref(), comparing_rule_count));
         if !policy.rules.is_empty() {
             preflight_policy_work_with_limit(
                 from_preflight,
@@ -888,19 +901,24 @@ impl DepgraphService {
         let mut snapshot_request =
             self.start_snapshot_request_at_cancellable(request.snapshot(), cancellation)?;
         let snapshot_id = snapshot_request.snapshot_id().as_str().to_owned();
+        refuse_large_export(&mut snapshot_request, request, cancellation)?;
         let partial = partial_export_metadata(&snapshot_request);
-        let snapshot =
-            crate::service_graph::load_pinned_snapshot(&mut snapshot_request, cancellation)?;
+        let snapshot = load_exported_graph(&mut snapshot_request, request.filter(), cancellation)?;
         let filtered = if request.filter().is_empty() {
             Cow::Borrowed(snapshot.as_ref())
         } else {
             Cow::Owned(filter_snapshot(&snapshot, request.filter()))
         };
         let selected = select_export_graph(filtered, request, cancellation)?;
-        if let Some(error) = export_bound_error(selected.as_ref(), request) {
+        if let Some(error) = export_bound_error(selected.nodes.len(), selected.edges.len(), request)
+        {
             return Err(cancelled_or(error, cancellation));
         }
-        let mut selected = selected.into_owned();
+        let mut selected = match selected {
+            Cow::Owned(selected) => selected,
+            // Neither a filter nor a selector left anything out.
+            Cow::Borrowed(_) => Arc::unwrap_or_clone(snapshot),
+        };
         canonicalize_export_graph(&mut selected);
         let maximum = self.config().limits().max_output_bytes();
         let mut writer = BoundedOutput::new(maximum, cancellation.clone());
@@ -943,6 +961,7 @@ impl DepgraphService {
         let mut snapshot_request =
             self.start_snapshot_request_at_cancellable(request.snapshot(), cancellation)?;
         let snapshot_id = snapshot_request.snapshot_id().as_str().to_owned();
+        refuse_large_export(&mut snapshot_request, request, cancellation)?;
         let partial = partial_export_metadata(&snapshot_request);
         let snapshot =
             crate::service_graph::load_pinned_snapshot(&mut snapshot_request, cancellation)?;
@@ -952,7 +971,8 @@ impl DepgraphService {
             Cow::Owned(filter_snapshot(&snapshot, request.filter()))
         };
         let selected = select_export_graph(filtered, request, cancellation)?;
-        if let Some(error) = export_bound_error(selected.as_ref(), request) {
+        if let Some(error) = export_bound_error(selected.nodes.len(), selected.edges.len(), request)
+        {
             return Err(cancelled_or(error, cancellation));
         }
         let format = match request.format() {
@@ -994,17 +1014,14 @@ impl DepgraphService {
         })
     }
 
-    fn load_snapshot_pair(
+    /// Resolves both snapshots, and passes them to `read`.
+    fn read_snapshot_pair<T>(
         &self,
         from: &SnapshotLocator,
         to: &SnapshotLocator,
         cancellation: &CancellationToken,
-    ) -> DepgraphServiceResult<(
-        String,
-        std::sync::Arc<GraphSnapshot>,
-        String,
-        std::sync::Arc<GraphSnapshot>,
-    )> {
+        read: impl FnOnce(&Store, &str, &str) -> anyhow::Result<T>,
+    ) -> DepgraphServiceResult<(String, String, T)> {
         check_cancelled(cancellation)?;
         if matches!(from, SnapshotLocator::Attempt(_)) || matches!(to, SnapshotLocator::Attempt(_))
         {
@@ -1012,34 +1029,24 @@ impl DepgraphService {
         }
         // 両端を同じ root、同じ読み取りトランザクションで解決する。
         let mut read_store = self.open_snapshot_store(false)?;
-        let from = from.clone();
-        let to = to.clone();
         let cancellation_check = cancellation.clone();
-        let loaded = read_store.store().interruptible_read(
+        let read = read_store.store().interruptible_read(
             move || cancellation_check.is_cancelled(),
-            move |store| {
-                let Some(from_id) = resolve_locator(store, &from)? else {
+            |store| {
+                let Some(from_id) = resolve_locator(store, from)? else {
                     return Ok(None);
                 };
-                let Some(to_id) = resolve_locator(store, &to)? else {
+                let Some(to_id) = resolve_locator(store, to)? else {
                     return Ok(None);
                 };
-                // Shared with the read cache of a long-lived reader instead of
-                // being copied (Issue #599).
-                let from_snapshot = store.load_completed_snapshot_shared(&from_id)?;
-                let to_snapshot = if from_id == to_id {
-                    std::sync::Arc::clone(&from_snapshot)
-                } else {
-                    store.load_completed_snapshot_shared(&to_id)?
-                };
-                Ok(Some((from_id, from_snapshot, to_id, to_snapshot)))
+                let read = read(store, &from_id, &to_id)?;
+                Ok(Some((from_id, to_id, read)))
             },
         );
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        loaded
-            .map_err(DepgraphServiceError::store_operation)?
+        read.map_err(DepgraphServiceError::store_operation)?
             .ok_or(DepgraphServiceError::NotFound)
     }
 
@@ -1424,17 +1431,7 @@ impl From<CoverageRecord> for SnapshotDiffCoverage {
     }
 }
 
-pub(crate) fn preflight_graph_work(
-    from: &GraphSnapshot,
-    to: &GraphSnapshot,
-    factor: usize,
-    cancellation: &CancellationToken,
-) -> DepgraphServiceResult<()> {
-    check_cancelled(cancellation)?;
-    let count = graph_record_count(from)
-        .checked_add(graph_record_count(to))
-        .and_then(|count| count.checked_mul(factor))
-        .ok_or_else(|| artifact_work_error(None))?;
+fn check_graph_work(count: usize) -> DepgraphServiceResult<()> {
     if count > MAX_SHARED_ARTIFACT_WORK_ITEMS {
         return Err(artifact_work_error(Some(count)));
     }
@@ -1466,20 +1463,63 @@ pub(crate) fn preflight_policy_work_with_limit(
     Ok(())
 }
 
-fn graph_record_count(snapshot: &GraphSnapshot) -> usize {
-    snapshot
-        .nodes
-        .len()
-        .saturating_add(snapshot.sites.len())
-        .saturating_add(snapshot.edges.len())
-        .saturating_add(snapshot.evidence.len())
-        .saturating_add(snapshot.profiles.len())
+/// Two graphs with the same difference as the snapshots, or the error that these
+/// have too many records.
+fn read_differing_graphs(
+    store: &Store,
+    from_id: &str,
+    to_id: &str,
+) -> anyhow::Result<DepgraphServiceResult<(Arc<GraphSnapshot>, Arc<GraphSnapshot>)>> {
+    let graphs = read_part_of(store, from_id, |from| {
+        read_part_of(store, to_id, |to| {
+            let pair = SnapshotPair::new(from, to)?;
+            Ok(Some(match check_graph_work(pair.record_count()?) {
+                Ok(()) => {
+                    let (from, to) = pair.differing_graphs()?;
+                    Ok((from.into(), to.into()))
+                }
+                Err(error) => Err(error),
+            }))
+        })
+    })?;
+    if let Some(graphs) = graphs {
+        return Ok(graphs);
+    }
+    let (from, to) = load_pair(store, (from_id, true), (to_id, true))?;
+    let records = graph_record_count(&from) + graph_record_count(&to);
+    Ok(check_graph_work(records).map(|()| (from, to)))
 }
 
-fn resolve_locator(
-    store: &depgraph_store::Store,
-    locator: &SnapshotLocator,
-) -> anyhow::Result<Option<String>> {
+/// Loads two snapshots by ID. One whose records are not needed may come without
+/// them. Equal IDs need them if the second one does.
+fn load_pair(
+    store: &Store,
+    (from_id, needs_from): (&str, bool),
+    (to_id, needs_to): (&str, bool),
+) -> anyhow::Result<(Arc<GraphSnapshot>, Arc<GraphSnapshot>)> {
+    let load = |id, needs_records: bool| {
+        if !needs_records {
+            let outline = read_part_of(store, id, |source| {
+                source.graph_of_nodes(Vec::new()).map(Some)
+            })?;
+            if let Some(outline) = outline {
+                return Ok(outline.into());
+            }
+        }
+        // Shared with the read cache of a long-lived reader instead of being
+        // copied (Issue #599). The cache keeps the snapshot loaded last, which
+        // is the newer one.
+        store.load_completed_snapshot_shared(id)
+    };
+    if from_id == to_id {
+        let both = load(to_id, needs_to)?;
+        return Ok((Arc::clone(&both), both));
+    }
+    let from = load(from_id, needs_from)?;
+    Ok((from, load(to_id, needs_to)?))
+}
+
+fn resolve_locator(store: &Store, locator: &SnapshotLocator) -> anyhow::Result<Option<String>> {
     let id = match locator {
         SnapshotLocator::Current => store.current_snapshot_id()?,
         SnapshotLocator::Name(name) => store.snapshot_id_for_name(name)?,
@@ -1551,6 +1591,22 @@ fn validate_graph_filter(filter: &GraphQueryFilter) -> DepgraphServiceResult<()>
         }
     }
     Ok(())
+}
+
+/// Fails like the export of a snapshot over its bounds, before that is read.
+fn refuse_large_export(
+    snapshot_request: &mut SnapshotReadRequest,
+    request: &GraphExportRequest,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<()> {
+    if request.selector().is_some() || !request.filter().is_empty() {
+        return Ok(());
+    }
+    let error = read_part(snapshot_request, cancellation, |source| {
+        let (nodes, edges) = (source.node_count()?, source.edge_count()?);
+        Ok(Some(export_bound_error(nodes, edges, request)))
+    })?;
+    error.flatten().map_or(Ok(()), Err)
 }
 
 fn select_export_graph<'a>(
@@ -2136,20 +2192,21 @@ fn policy_work_limit_error(maximum_work: usize) -> DepgraphServiceError {
 /// The export bound a selected graph exceeds, naming `max_nodes` /
 /// `max_edges` (Issue #581).
 fn export_bound_error(
-    selected: &GraphSnapshot,
+    nodes: usize,
+    edges: usize,
     request: &GraphExportRequest,
 ) -> Option<DepgraphServiceError> {
-    if selected.nodes.len() > request.max_nodes() {
+    if nodes > request.max_nodes() {
         Some(DepgraphServiceError::resource_limit(
             DepgraphResourceLimit::ExportNodes,
             saturating_u64(request.max_nodes()),
-            Some(saturating_u64(selected.nodes.len())),
+            Some(saturating_u64(nodes)),
         ))
-    } else if selected.edges.len() > request.max_edges() {
+    } else if edges > request.max_edges() {
         Some(DepgraphServiceError::resource_limit(
             DepgraphResourceLimit::ExportEdges,
             saturating_u64(request.max_edges()),
-            Some(saturating_u64(selected.edges.len())),
+            Some(saturating_u64(edges)),
         ))
     } else {
         None
