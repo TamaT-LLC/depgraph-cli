@@ -1,7 +1,7 @@
 //! 逆方向の影響経路からテストを選ぶ。実行コマンドは生成しない。
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
 
-use depgraph_store::{EdgeAxes, EdgeIndex, EdgeReach, NodeRecord, QueryGraphSource};
+use depgraph_store::{EdgeAxes, EdgeIndex, EdgeReach, NodeRecord, QueryGraphSource, merge_nodes};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -128,6 +128,11 @@ fn ancestor_directories(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(parent_directory(path)), |&directory| {
         (directory != REPOSITORY_ROOT).then(|| parent_directory(directory))
     })
+}
+
+/// `directories` のどれかの下にある。conftest.py の適用範囲を調べる。
+fn is_below_any(path: &str, directories: &BTreeSet<&str>) -> bool {
+    ancestor_directories(path).any(|directory| directories.contains(directory))
 }
 
 /// pytest が既定でテストを集めるファイル名。
@@ -577,19 +582,24 @@ fn package_id(node: &NodeRecord) -> Option<&str> {
 }
 
 /// `graph` 上の影響から [`select_affected_tests`] が選ぶときに読む行を足す。
-/// `index` は、影響の経路がたどる辺があるときに渡す。
+/// 影響の探索は `roots` のノードから始まり、たどる辺があれば `index` がある。
 /// 選び方を変えるときは、ここで読む行も合わせる。
-pub(crate) fn add_test_records(
+pub(crate) fn add_test_records<'a>(
     source: &QueryGraphSource<'_>,
     index: Option<&EdgeIndex>,
     graph: &mut GraphSnapshot,
+    roots: impl IntoIterator<Item = &'a String>,
     mappings: &[ChangedNodeMapping],
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
+    // `graph` は、名前の候補になっただけのノードも含む。
+    let mut reached = roots.into_iter().cloned().collect::<HashSet<_>>();
+    let edges = graph.edges.iter();
+    reached.extend(edges.flat_map(|edge| [edge.source.clone(), edge.target.clone()]));
     if let Some(index) = index {
-        add_test_edges(source, index, graph, mappings, cancellation)?;
+        add_test_edges(source, index, graph, &reached, mappings, cancellation)?;
     }
-    add_pytest_files(source, graph, mappings, cancellation)?;
+    add_pytest_files(source, graph, &reached, mappings, cancellation)?;
     let packages = graph.nodes.iter().filter_map(package_id);
     let packages = packages.map(str::to_owned).collect::<BTreeSet<_>>();
     source.add_nodes(graph, packages.iter().map(String::as_str))
@@ -599,12 +609,15 @@ fn add_test_edges(
     source: &QueryGraphSource<'_>,
     index: &EdgeIndex,
     graph: &mut GraphSnapshot,
+    reached: &HashSet<String>,
     mappings: &[ChangedNodeMapping],
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
     let edges_from = |kind: Option<&str>, follows: fn(&EdgeAxes) -> bool| {
         let nodes = graph.nodes.iter();
-        let sources = nodes.filter(|node| kind.is_none_or(|kind| node.kind == kind));
+        let sources = nodes
+            .filter(|node| reached.contains(&node.id))
+            .filter(|node| kind.is_none_or(|kind| node.kind == kind));
         let one_step = EdgeReach {
             depth: Some(1),
             ..EdgeReach::default()
@@ -621,37 +634,50 @@ fn add_test_edges(
     source.add_edges(graph, index, &edges)
 }
 
-/// [`pytest_files`] が、影響または変更のあったファイルと、conftest.py の適用範囲について
+/// 影響または変更のあったファイルと、conftest.py の適用範囲について、[`pytest_files`] が
 /// 全体と同じ答えを返すための行を足す。
 fn add_pytest_files(
     source: &QueryGraphSource<'_>,
     graph: &mut GraphSnapshot,
+    reached: &HashSet<String>,
     mappings: &[ChangedNodeMapping],
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
+    let reached = graph.nodes.iter().filter(|node| reached.contains(&node.id));
     let changed = mappings
         .iter()
         .filter_map(|mapping| mapping.change.new_path.as_deref());
-    let paths = graph
-        .nodes
-        .iter()
+    let paths = reached
         .filter_map(path_of)
         .chain(changed)
         .filter(|path| path.ends_with(".py"))
-        .map(str::to_owned)
         .collect::<BTreeSet<_>>();
     let mut directories = changed_conftest_directories(mappings, cancellation)?;
     directories.extend(paths.iter().filter_map(|path| conftest_directory(path)));
     if paths.is_empty() && directories.is_empty() {
         return Ok(());
     }
-    source.add_files_ending_with(graph, &["file", "symbol"], ".py", |node| {
-        (node.kind == "file" || may_declare_python_test(node))
-            && path_of(node).is_some_and(|path| {
-                paths.contains(path)
-                    || ancestor_directories(path).any(|directory| directories.contains(directory))
-            })
-    })
+    let mut files = source.nodes_of_kinds(&["file"])?;
+    files.retain(|file| {
+        path_of(file).is_some_and(|path| {
+            path.ends_with(".py") && (paths.contains(path) || is_below_any(path, &directories))
+        })
+    });
+    // 名前でテストと決まらないファイルだけ、宣言と、読んだかどうかを調べる。
+    let undecided = files
+        .iter()
+        .filter_map(path_of)
+        .filter(|path| !pytest_file_name(path))
+        .collect::<BTreeSet<_>>();
+    let declarations = source.nodes_naming(&undecided, |node| {
+        may_declare_python_test(node) && path_of(node).is_some_and(|path| undecided.contains(path))
+    })?;
+    if !undecided.is_empty() {
+        source.add_file_coverage(graph)?;
+    }
+    merge_nodes(graph, files);
+    merge_nodes(graph, declarations);
+    Ok(())
 }
 
 /// 同じノードへの複数経路は最短を残し、到達元はすべて保持する。
@@ -774,8 +800,7 @@ pub fn select_affected_tests(
     let directories = changed_conftest_directories(mappings, cancellation)?;
     for (&path, &node) in &pytest.tests {
         check_impact_cancellation(cancellation)?;
-        if (without_path.contains(path)
-            || ancestor_directories(path).any(|directory| directories.contains(directory)))
+        if (without_path.contains(path) || is_below_any(path, &directories))
             && !removed.contains(path)
             && RepositoryRelativePath::parse(path).is_ok()
             && files.insert(path.to_owned())
