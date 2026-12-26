@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { parseAnalysisUnitRequest } from "../src/analysis-unit";
+import { parseAnalysisUnitRequest, validateAnalysisUnitForRoot } from "../src/analysis-unit";
 import { scan } from "../src/scanner";
 import { namesOtherFiles } from "../src/style-files";
 
@@ -21,6 +21,11 @@ test("a style names other files with a literal reference rule", () => {
     '@plugin "@tailwindcss/typography";',
     '@config "../tailwind.config.js";',
     '@import "https://fonts.example/css2?family=A:wght@400;700";\n@import "./theme.css";',
+    '@import "https://fonts.example/a.css"; @import "./theme.css";',
+    '@import url("https://fonts.example/a.css");@import "./theme.css";',
+    '@use "sass:math"; @use "./vars";',
+    '@import "https://fonts.example/a.css",\n  "./theme";',
+    '@import url(https://fonts.example/a;b.css), "./theme";',
     '.a { background: url(a"b.png); }\n@use "./vars";',
     '.a::before { content: "\\""; }\n@use "./vars";',
   ]) assert.equal(namesOtherFiles(style), true, style);
@@ -33,6 +38,9 @@ test("a style names other files with a literal reference rule", () => {
     '@import "https://fonts.example/css2?family=A:wght@400;700";',
     '@import url("//cdn.example/a.css");',
     '@use "sass:math";',
+    '@use "sass:math"\n.a\n  content: "./theme.css"',
+    '@import "https://fonts.example/a.css" screen;\n.a { content: "./theme.css"; }',
+    "@import-mixin './theme.css';",
     '@source "../src/**/*.tsx";',
     "@config: 1px;",
     '@media (min-width: 1px) { .a { background: url("./a.png"); } }',
@@ -51,6 +59,7 @@ test("a style that names other files is a skipped file in both stages", async (c
   };
   const files = Object.keys(sources).map((name) => path.join(root, name));
   await Promise.all(Object.values(sources).map(async (text, index) => writeFile(files[index]!, text)));
+  await symlink("app.css", path.join(root, "linked.css"));
   const skipped = ({ files: coverage }: Awaited<ReturnType<typeof scan>>) => coverage
     .filter(({ skip_reason: reason }) => reason === "unsupported_file_kind").map((file) => file.path);
 
@@ -61,9 +70,10 @@ test("a style that names other files is a skipped file in both stages", async (c
   for (const stage of ["syntax", "semantic"]) {
     const request = parseAnalysisUnitRequest({
       contract_version: "depgraph-analysis-unit-v2", unit_id: "web:styles", adapter: "web", unit_root: ".",
-      source_paths: ["index.ts"], context_paths: ["index.ts"], auxiliary_paths: ["app.css", "plain.css"],
+      source_paths: ["index.ts"], context_paths: ["index.ts"], auxiliary_paths: ["app.css", "linked.css", "plain.css"],
       stage, chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1, context_fingerprint: "a".repeat(64),
     });
+    await validateAnalysisUnitForRoot(root, files, request);
     const model = await scan(root, files, [], undefined, request);
     assert.deepEqual(skipped(model), ["app.css"]);
     assert.ok(model.coverage.reasons.includes("unsupported_file_kind"));

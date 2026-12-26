@@ -2,7 +2,7 @@ import { commentModuleRequests, externalDeclarationRequests, loadExternalDeclara
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
-import { isStyleFile, namesOtherFiles } from "./style-files";
+import { isStyleFile, stylesNamingOtherFiles } from "./style-files";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, readUtf8Within, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
@@ -1970,48 +1970,6 @@ function coverageForPath(graph: GraphBuilder, root: string, pathValue: string): 
   return graph.ensureCoverage(node, pathValue);
 }
 
-function unsupportedFileMessage(relative: string, extension: string, frameworks: string): string {
-  return `Dependency inventory for ${relative} was skipped because ${extension || "its extension"} is not supported (${frameworks || "unknown framework"})`;
-}
-
-/** Counts a file whose dependencies the worker does not read. */
-function recordUnsupportedFile(graph: GraphBuilder, node: GraphNode, relative: string, frameworks: string): void {
-  const extension = path.extname(relative).toLowerCase();
-  const detail = `extension=${extension || "<none>"};frameworks=${frameworks || "unknown"}`;
-  const coverage = graph.ensureCoverage(node, relative);
-  coverage.expected_sites += 1;
-  coverage.skipped_sites += 1;
-  coverage.skip_reason = "unsupported_file_kind";
-  graph.addDiagnostic({
-    severity: "warning",
-    code: "web.unsupported_file_kind",
-    properties: { diagnostic_category: "unsupported_file_kind", extension, frameworks },
-    message: unsupportedFileMessage(relative, extension, frameworks),
-    path: relative,
-    profile_id: PROFILE_ID,
-    evidence: [sourceEvidence(relative, "route-source-inventory", detail)],
-  });
-}
-
-/** Counts the styles that name other files, because the graph does not show those references. */
-async function recordUnreadStyles(graph: GraphBuilder, workspace: Workspace, styles: readonly string[]): Promise<void> {
-  for (const file of styles) {
-    const text = await readUtf8(workspace.root, file);
-    if (text !== null && !namesOtherFiles(text)) continue;
-    const relative = normalizeRelative(path.relative(workspace.root, file));
-    recordUnsupportedFile(graph, containedFileNode(graph, workspace, file, relative), relative, "");
-  }
-}
-
-/** Adds a file to the package that owns it. */
-function containedFileNode(graph: GraphBuilder, workspace: Workspace, file: string, relative: string, generated = false): GraphNode {
-  const node = graph.fileNode(file, generated);
-  const owner = owningPackage(workspace, file);
-  const ownerNode = graph.nodes.get(owner.id) ?? graph.addPackageNode(owner);
-  graph.structureEdge(ownerNode, node, "contains", sourceEvidence(relative, "filesystem-inventory"), generated);
-  return node;
-}
-
 function recordSkippedInterpretation(graph: GraphBuilder, root: string, pathValue: string): void {
   const coverage = coverageForPath(graph, root, pathValue);
   if (coverage === null) return;
@@ -3304,6 +3262,7 @@ export async function scan(
     && !routeFiles.has(path.resolve(file))
     && (analysisAuxiliaryPaths?.has(normalizeRelative(path.relative(root, file))) ?? true)
   ));
+  const inventoriedFiles = [...scanFiles, ...await stylesNamingOtherFiles(root, styleFiles)];
   const availableCompilerPaths = new Set(sourceFiles
     .filter((file) => TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase()))
     .map((file) => normalizeRelative(path.relative(root, file))));
@@ -3534,12 +3493,14 @@ export async function scan(
     });
   }
   const resolveReference = createModuleReferenceResolver(allFiles);
-  progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
-  for (const file of scanFiles) {
+  progress.start("syntax_dependency_resolution", { source_files: inventoriedFiles.length });
+  for (const file of inventoriedFiles) {
     const relative = normalizeRelative(path.relative(root, file));
     const generated = /^routeTree\.gen\./u.test(path.basename(file));
-    const node = containedFileNode(graph, workspace, file, relative, generated);
+    const node = graph.fileNode(file, generated);
     const owner = owningPackage(workspace, file);
+    const ownerNode = graph.nodes.get(owner.id) ?? graph.addPackageNode(owner);
+    graph.structureEdge(ownerNode, node, "contains", sourceEvidence(relative, "filesystem-inventory"), generated);
     const coverage = graph.ensureCoverage(node, relative);
     const extension = path.extname(file).toLowerCase();
     if (!PARSED_EXTENSIONS.has(extension)) {
@@ -3550,7 +3511,19 @@ export async function scan(
       // syntax-complete dependency inventory.
       if (routeEntries.length > 0 && routeEntries.every((entry) => entry.entryKind === "static-metadata")) continue;
       const frameworks = [...new Set(routeEntries.map((entry) => entry.framework))].sort().join(",");
-      recordUnsupportedFile(graph, node, relative, frameworks);
+      const detail = `extension=${extension || "<none>"};frameworks=${frameworks || "unknown"}`;
+      coverage.expected_sites += 1;
+      coverage.skipped_sites += 1;
+      coverage.skip_reason = "unsupported_file_kind";
+      graph.addDiagnostic({
+        severity: "warning",
+        code: "web.unsupported_file_kind",
+        properties: { diagnostic_category: "unsupported_file_kind", extension, frameworks },
+        message: `Dependency inventory for ${relative} was skipped because ${extension || "its extension"} is not supported (${frameworks || "unknown framework"})`,
+        path: relative,
+        profile_id: PROFILE_ID,
+        evidence: [sourceEvidence(relative, "route-source-inventory", detail)],
+      });
       continue;
     }
     const cachedSource = sourceCache.get(path.resolve(file));
@@ -3634,8 +3607,7 @@ export async function scan(
       graph.countSite(relative, resolution.status);
     }
   }
-  await recordUnreadStyles(graph, workspace, styleFiles);
-  progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
+  progress.complete("syntax_dependency_resolution", { source_files: inventoriedFiles.length });
 
   progress.start("typescript_semantic_refinement", {
     dependency_sites: nativeTypeScript.dependencyGraph.sites.length,

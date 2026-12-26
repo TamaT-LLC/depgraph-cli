@@ -115,6 +115,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## 参照を読んでいない CSS と Sass のファイルを、結果に示す
 
 - `.css`、`.less`、`.sass`、`.scss` の中に、`@import`、`@use`、`@forward`、`@reference`、`@plugin`、`@config` でほかのファイルやパッケージを指す行があれば、そのファイルを `.vue` や `.md` と同じくスキップしたファイルに数え、診断 `web.unsupported_file_kind` を出します（#750）。参照の先への辺は、これまでどおり出しません。これまでは、読んでいないことが結果から分かりませんでした。
-- 参照のないスタイルファイルは数えません。`https:` などの URL、`@use "sass:math"` のような Sass の組み込みモジュール、コメントの中も参照とみなしません。Tailwind CSS の `@source` は、クラス名を探す対象の指定なので含めません。
-- 引用符のない `.sass` の `@import theme` と、`.astro` や `.vue` の `<style>` の中は調べません。
+- 参照のないスタイルファイルは数えません。4 MiB を超えるファイルと読めないファイルは、参照があるものとして数えます。`https:` などの URL、`@use "sass:math"` のような Sass の組み込みモジュール、コメントの中も参照とみなしません。Tailwind CSS の `@source` は、クラス名を探す対象の指定なので含めません。
+- 引用符のない `.sass` の `@import theme` と、`.astro` や `.vue` の `<style>` の中、シンボリックリンクは調べません。ワークスペースの根に JavaScript や Markdown などのファイルがないときは、どのパッケージにも入らないスタイルも調べません。
+- 参照のあるスタイルファイルは、`.md` などと同じく、どこからも読み込まれていなければ `depgraph health` に `unused-file`（`indeterminate`）として出ます。ほかのスタイルから参照されていても、その辺がないためです。
 - `@import "tailwindcss"` のようなスタイルがあるリポジトリでは、`files_skipped` が増え、`completeness` が空になります。そのため、`scan --strict` が失敗したり、`depgraph health` の未使用の指摘に `incomplete-coverage` が付いて `indeterminate` になったりすることがあります。`strict.max_skipped` で許容する数を決められます。

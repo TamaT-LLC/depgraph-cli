@@ -1039,9 +1039,13 @@ fn collect_auxiliary_paths_by_unit<'a>(
             }
         }
     }
+    if adapter == AnalysisAdapter::Web {
+        for style in inventory.iter().filter(|path| is_web_style_path(path)) {
+            relevant_paths.entry(style.as_str()).or_default();
+        }
+    }
     for path in inventory {
-        let style = (adapter == AnalysisAdapter::Web && is_web_style_path(path)).then_some(&None);
-        let Some(reader) = relevant_paths.get(path.as_str()).or(style) else {
+        let Some(reader) = relevant_paths.get(path.as_str()) else {
             continue;
         };
         if let Some(owner) = owner_index.owner(path).or(*reader) {
@@ -1069,9 +1073,11 @@ fn is_web_route_config_path(path: &str) -> bool {
 
 /// Styles that the Web worker checks for references that it does not follow.
 fn is_web_style_path(path: &str) -> bool {
-    [".css", ".less", ".sass", ".scss"]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["css", "less", "sass", "scss"]
+            .iter()
+            .any(|style| extension.eq_ignore_ascii_case(style))
+    })
 }
 
 fn web_config_stem(path: &str) -> Option<&str> {
@@ -1097,13 +1103,11 @@ fn source_batch_auxiliary_paths(
     }
     // Static virtual-route declarations belong to semantic output. Assign
     // their already-fingerprinted config witnesses to the first semantic
-    // batch as well. The semantic stage decides which files count as skipped,
-    // so it also gets the styles; other auxiliary dependencies remain
-    // syntax-owned.
+    // batch as well; other auxiliary dependencies remain syntax-owned.
     context
         .auxiliary_paths
         .iter()
-        .filter(|path| is_web_route_config_path(path) || is_web_style_path(path))
+        .filter(|path| is_web_route_config_path(path))
         .cloned()
         .collect()
 }
@@ -2089,7 +2093,7 @@ mod tests {
     }
 
     #[test]
-    fn first_batch_of_each_web_stage_owns_the_styles() -> Result<()> {
+    fn first_syntax_batch_of_a_web_unit_owns_its_styles() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         for (path, text) in [
@@ -2129,9 +2133,11 @@ mod tests {
                     .collect(),
             )
         };
-        let expected = vec![vec!["app/a.css".to_owned()], Vec::new()];
-        assert_eq!(styles("syntax")?, expected);
-        assert_eq!(styles("semantic")?, expected);
+        assert_eq!(
+            styles("syntax")?,
+            [vec!["app/a.css".to_owned()], Vec::new()]
+        );
+        assert_eq!(styles("semantic")?, [Vec::<String>::new(), Vec::new()]);
         Ok(())
     }
 
