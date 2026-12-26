@@ -30,13 +30,13 @@ import {
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
   type FrameworkSemanticDelta,
-  hasModifier,
 } from "./framework-semantic";
 import { stableId } from "./ids";
 import type { RouteEntry } from "./routes";
 import { collectTanStackRouterSemanticDelta } from "./tanstack-router-semantic";
 import type { TypeScriptRawDefinition, TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
+import { hasModifier } from "./typescript-dependency-contract";
 import {
   compareUtf8,
   preferredWebEnvironment,

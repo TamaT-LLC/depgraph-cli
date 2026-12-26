@@ -688,6 +688,11 @@ export function callSpecifier(
   return (text.length === 0 ? "<call>" : text).slice(0, MAX_SPECIFIER_CHARS);
 }
 
+export function hasModifier(node: Node, kind: SyntaxKind): boolean {
+  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
+  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
+}
+
 export async function isModuleLoaderCall(
   node: CallExpression,
   checker: Checker,
