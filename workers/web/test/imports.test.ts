@@ -2383,6 +2383,27 @@ test("scanTypeScriptFileOnce matches skipTrivia token stream on shebangs, confli
   assert.deepEqual(conflictImport.parseErrors, []);
 });
 
+test("every module that the Cloudflare runtime supplies is an exact external", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-cloudflare-modules-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "index.ts"].map((relative) => path.join(root, relative));
+  await writeFile(files[0]!, JSON.stringify({ name: "worker", version: "1.0.0" }));
+  await writeFile(files[1]!, "export {};\n");
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const modules = ["durable-objects", "email", "node", "pipelines", "sockets", "test", "workers", "workflows"]
+    .map((name) => `cloudflare:${name}`);
+  const resolved = await Promise.all(modules.map(async (specifier) => {
+    const { status, precision, targets } = await resolver.resolve(rawDependency(specifier), files[1]!, workspace.packages[0]!);
+    return { status, precision, targets };
+  }));
+  assert.deepEqual(resolved, modules.map((locator) => ({
+    status: "external",
+    precision: "exact",
+    targets: [{ kind: "external_package", name: locator, version: "builtin", locator }],
+  })));
+});
+
 test("only the exact cloudflare:workers specifier resolves to the runtime, keeping path-alias declarations", async (context) => {
   const runtime = ["external_package:cloudflare:workers@builtin"];
   const workers = (targets: string[]) => ({ "cloudflare:workers": targets });

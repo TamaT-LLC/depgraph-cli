@@ -299,11 +299,23 @@ fn escaped(text: &str, at: &mut usize) -> Option<char> {
     }
 }
 
-/// Modules a host runtime supplies instead of a package installation. Only the
-/// exact specifier is recognized: a misspelling or another scheme stays an
-/// unknown dependency rather than being promoted to a runtime boundary.
+/// Modules a host runtime supplies instead of a package installation.
+/// The Web worker keeps the same list in `RUNTIME_PROVIDED_MODULES`.
+const RUNTIME_PROVIDED_MODULES: [&str; 8] = [
+    "cloudflare:durable-objects",
+    "cloudflare:email",
+    "cloudflare:node",
+    "cloudflare:pipelines",
+    "cloudflare:sockets",
+    "cloudflare:test",
+    "cloudflare:workers",
+    "cloudflare:workflows",
+];
+
+/// Only the exact specifier is recognized: a misspelling or another scheme
+/// stays an unknown dependency rather than being promoted to a runtime boundary.
 pub(super) fn runtime_provided_module(specifier: &str) -> bool {
-    specifier == "cloudflare:workers"
+    RUNTIME_PROVIDED_MODULES.contains(&specifier)
 }
 
 /// Builtins that Node resolves without the `node:` prefix, in Node 24 or 26.
@@ -388,18 +400,32 @@ pub(super) fn node_builtin(specifier: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn worker_list<'a>(worker: &'a str, name: &str) -> Vec<&'a str> {
+        let (_, list) = worker
+            .split_once(&format!("const {name} = ["))
+            .expect("worker list");
+        let (list, _) = list.split_once("] as const;").expect("end of worker list");
+        list.lines()
+            .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
+            .collect()
+    }
+
     #[test]
     fn unprefixed_node_builtins_match_the_web_worker() {
         let worker = include_str!("../../../../workers/web/src/node-builtins.ts");
-        let (_, list) = worker
-            .split_once("const UNPREFIXED_NODE_BUILTINS = [")
-            .expect("worker list");
-        let (list, _) = list.split_once("] as const;").expect("end of worker list");
-        let worker_names: Vec<_> = list
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
-            .collect();
-        assert_eq!(worker_names, UNPREFIXED_NODE_BUILTINS);
+        assert_eq!(
+            worker_list(worker, "UNPREFIXED_NODE_BUILTINS"),
+            UNPREFIXED_NODE_BUILTINS
+        );
+    }
+
+    #[test]
+    fn runtime_provided_modules_match_the_web_worker() {
+        let worker = include_str!("../../../../workers/web/src/runtime-modules.ts");
+        assert_eq!(
+            worker_list(worker, "RUNTIME_PROVIDED_MODULES"),
+            RUNTIME_PROVIDED_MODULES
+        );
     }
 
     #[test]

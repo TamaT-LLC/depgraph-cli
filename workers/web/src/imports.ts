@@ -5,6 +5,7 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
+import { isRuntimeProvidedModule } from "./runtime-modules";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -3501,14 +3502,6 @@ export const MAX_EXTERNAL_DECLARATION_ISSUES = 128;
  * a surrogate pair split by the cut becomes U+FFFD.
  */
 export const MAX_ISSUE_SPECIFIER_LENGTH = 512;
-
-/**
- * Modules a host runtime supplies, recognised by exact specifier only. A
- * misspelling or another scheme keeps the ordinary bare-specifier behaviour.
- */
-export function isRuntimeProvidedModule(specifier: string): boolean {
-  return specifier === "cloudflare:workers";
-}
 
 function repositoryPath(root: string, file: string): string {
   return normalizeRelative(path.relative(root, file));
