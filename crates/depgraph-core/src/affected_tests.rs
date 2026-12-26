@@ -708,16 +708,17 @@ mod tests {
             ("smoke-file", "file"),
         ] {
             let mut target = node(id, kind, None);
-            target.properties = serde_json::from_value(json!({
-                "language": "rust", "target_kind": "test", "target_name": "smoke",
-                "source_path": path
-            }))?;
-            if kind == "file" {
-                target.properties = serde_json::from_value(json!({
+            target.properties = if kind == "file" {
+                json!({
                     "language": "rust", "path": path, "package": "root",
                     "package_locator": "Cargo.toml"
-                }))?;
-            }
+                })
+            } else {
+                json!({
+                    "language": "rust", "target_kind": "test", "target_name": "smoke",
+                    "source_path": path
+                })
+            };
             graph.nodes.push(target);
         }
         for (id, source, target) in [

@@ -5172,6 +5172,26 @@ fn issue_795_a_shared_package_has_the_targets_that_cargo_finds() {
 }
 
 #[test]
+fn issue_795_a_member_below_another_workspace_stays_a_member() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[workspace]\nmembers = [\"nested/member\"]\nexclude = [\"nested\"]\n",
+    );
+    write_independent_package(&temp.path().join("nested"), "nested", "[workspace]\n");
+    write_independent_package(&temp.path().join("nested/member"), "member", "");
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from([
+            "nested/member/src/lib.rs",
+            "nested/src/lib.rs",
+            "src/lib.rs"
+        ])
+    );
+}
+
+#[test]
 fn issue_795_a_directory_of_vendored_packages_is_still_analyzed() {
     let temp = tempfile::tempdir().unwrap();
     for name in ["a", "b"] {

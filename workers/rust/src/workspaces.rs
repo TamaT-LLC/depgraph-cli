@@ -142,9 +142,11 @@ pub(crate) fn resolve_cargo_workspaces(
             .map(|package| (package, false));
         let patched_packages = patched_packages.into_iter().map(|package| (package, true));
         for (mut package, is_patched_in) in packages.chain(patched_packages) {
-            // Cargo has a package in one workspace at most, its own first.
+            // Without metadata, a package can seem to be in several workspaces.
+            // Cargo has it in one at most, its own first.
             let own_root = roots_by_manifest[package.manifest_path.as_str()];
-            package.workspace_member &= own_root.rel_path == workspace_root.rel_path
+            package.workspace_member &= workspace.metadata_succeeded
+                || own_root.rel_path == workspace_root.rel_path
                 || !root_paths.contains(own_root.rel_path.as_str());
             package.workspace_index = index;
             let resolved = resolved_packages

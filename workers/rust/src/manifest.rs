@@ -612,8 +612,6 @@ fn parse_package(
     targets.sort_by(|left, right| {
         (&left.kind, &left.name, &left.src_path).cmp(&(&right.kind, &right.name, &right.src_path))
     });
-    // The sort is stable, so an entry of the manifest stays before the target
-    // that was found on disk.
     targets.dedup_by(|left, right| {
         left.kind == right.kind && left.name == right.name && left.src_path == right.src_path
     });
@@ -1719,7 +1717,7 @@ mod tests {
             "[package]\nname='rlib'\nversion='1.0.0'\n\n[lib]\npath='src/lib.rs'\ncrate-type=['rlib']\n",
         )]);
         // The kind of the library, beside the binaries that Cargo also finds.
-        let library_kind = |package: &Package| {
+        let library_kind = |package: &crate::manifest::Package| {
             let library = package
                 .targets
                 .iter()

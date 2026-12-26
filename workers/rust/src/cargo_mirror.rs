@@ -471,40 +471,40 @@ fn add_reachable_manifest_paths(
         .value
         .get("package")
         .is_some_and(|package| package.get("workspace").is_some());
+    let mut own_workspace = None;
     if names_workspace || inherits_from_workspace(&document.value) {
         let workspace = workspace_document_for_entry(root, document, documents, index)?;
         selected.insert(document_position(index, workspace)?);
+        own_workspace = Some(workspace);
     }
 
-    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        add_dependency_paths(root, document, index, &document.value, key, selected)?;
-    }
+    let dependency_kinds = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let mut tables: Vec<_> = dependency_kinds
+        .iter()
+        .filter_map(|key| document.value.get(*key))
+        .collect();
     if let Some(targets) = document.value.get("target").and_then(Value::as_table) {
-        for target in targets.values() {
-            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                add_dependency_paths(root, document, index, target, key, selected)?;
-            }
-        }
+        tables.extend(
+            targets
+                .values()
+                .flat_map(|target| dependency_kinds.iter().filter_map(|key| target.get(*key))),
+        );
     }
-    if let Some(workspace) = document.value.get("workspace").and_then(Value::as_table) {
-        add_dependency_paths(
-            root,
-            document,
-            index,
-            &Value::Table(workspace.clone()),
-            "dependencies",
-            selected,
-        )?;
-    }
+    // Of the workspace of a dependency, Cargo only reads what is inherited.
     if cargo_root {
+        tables.extend(
+            document
+                .value
+                .get("workspace")
+                .and_then(|workspace| workspace.get("dependencies")),
+        );
         if let Some(patches) = document.value.get("patch").and_then(Value::as_table) {
-            for patch in patches.values() {
-                add_dependency_specs(root, document, index, patch, selected)?;
-            }
+            tables.extend(patches.values());
         }
-        if let Some(replacements) = document.value.get("replace") {
-            add_dependency_specs(root, document, index, replacements, selected)?;
-        }
+        tables.extend(document.value.get("replace"));
+    }
+    for table in tables {
+        add_dependency_specs(root, document, own_workspace, index, table, selected)?;
     }
     Ok(())
 }
@@ -520,23 +520,10 @@ fn inherits_from_workspace(value: &Value) -> bool {
     })
 }
 
-fn add_dependency_paths(
-    root: &Path,
-    document: &ManifestDocument,
-    index: &DocumentIndex,
-    parent: &Value,
-    key: &str,
-    selected: &mut BTreeSet<usize>,
-) -> MirrorResult<()> {
-    let Some(dependencies) = parent.get(key) else {
-        return Ok(());
-    };
-    add_dependency_specs(root, document, index, dependencies, selected)
-}
-
 fn add_dependency_specs(
     root: &Path,
     document: &ManifestDocument,
+    own_workspace: Option<&ManifestDocument>,
     index: &DocumentIndex,
     dependencies: &Value,
     selected: &mut BTreeSet<usize>,
@@ -547,9 +534,19 @@ fn add_dependency_specs(
             "Cargo dependency collection is not a table",
         )
     })?;
-    for dependency in dependencies.values() {
+    for (name, dependency) in dependencies {
+        let is_inherited = dependency.get("workspace").and_then(Value::as_bool) == Some(true);
+        let (document, dependency) = match own_workspace {
+            Some(workspace) if is_inherited => {
+                let inherited = workspace
+                    .value
+                    .get("workspace")
+                    .and_then(|table| table.get("dependencies")?.get(name));
+                (workspace, inherited)
+            }
+            _ => (document, Some(dependency)),
+        };
         let Some(raw) = dependency
-            .as_table()
             .and_then(|dependency| dependency.get("path"))
             .and_then(Value::as_str)
         else {
