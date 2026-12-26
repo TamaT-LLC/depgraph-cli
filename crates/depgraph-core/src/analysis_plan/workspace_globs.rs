@@ -5,7 +5,9 @@
 
 /// Each `{` and `[` may be read to the end of the pattern.
 const MAX_BRACKETS: usize = 32;
-/// The UTF-16 length that one pattern may grow to while its braces are expanded.
+/// In UTF-16, as the worker counts.
+const MAX_PATTERN_LENGTH: usize = 4_096;
+/// The UTF-16 length that expanding the braces of one workspace may write.
 const MAX_EXPANDED_LENGTH: usize = 131_072;
 
 /// The patterns of one workspace, with their braces expanded into the segments
@@ -23,6 +25,7 @@ pub(super) fn workspace_globs(patterns: &[String]) -> WorkspaceGlobs {
         excluded: Vec::new(),
         has_unsupported_inclusion: false,
     };
+    let mut budget = MAX_EXPANDED_LENGTH;
     for pattern in patterns {
         let exclusion = excluded_pattern(pattern);
         let is_exclusion = exclusion.is_some();
@@ -31,7 +34,7 @@ pub(super) fn workspace_globs(patterns: &[String]) -> WorkspaceGlobs {
         } else {
             &mut globs.included
         };
-        let expanded = expanded_paths(exclusion.unwrap_or(pattern));
+        let expanded = expanded_paths(exclusion.unwrap_or(pattern), &mut budget);
         globs.has_unsupported_inclusion |= !is_exclusion && expanded.contains(&None);
         paths.extend(expanded.into_iter().flatten());
     }
@@ -65,9 +68,9 @@ fn any_path_matches(patterns: &[Vec<String>], path: &str) -> bool {
 
 /// The paths of one pattern without its `!`, with `None` for each part that is
 /// not supported.
-fn expanded_paths(pattern: &str) -> Vec<Option<Vec<String>>> {
+fn expanded_paths(pattern: &str, budget: &mut usize) -> Vec<Option<Vec<String>>> {
     let expanded = (!is_unsupported(pattern))
-        .then(|| expand_braces(pattern))
+        .then(|| expand_braces(pattern, budget))
         .flatten();
     expanded.map_or_else(
         || vec![None],
@@ -87,7 +90,7 @@ fn is_unsupported(pattern: &str) -> bool {
         rest.split_once('}')
             .is_some_and(|(inner, _)| !inner.contains(',') && inner.contains(".."))
     });
-    pattern.encode_utf16().count() > MAX_EXPANDED_LENGTH
+    pattern.encode_utf16().count() > MAX_PATTERN_LENGTH
         || pattern.matches(['{', '[']).count() > MAX_BRACKETS
         || pattern.starts_with('/')
         || has_range
@@ -123,20 +126,16 @@ fn brace_group_at(pattern: &str, start: usize) -> Option<BraceGroup<'_>> {
     None
 }
 
-/// `None` when the pattern grows too long.
-fn expand_braces(pattern: &str) -> Option<Vec<String>> {
+/// `None` when the budget is spent.
+fn expand_braces(pattern: &str, budget: &mut usize) -> Option<Vec<String>> {
     let mut pending = vec![pattern.to_owned()];
     let mut expanded = Vec::new();
-    let mut length = pattern.encode_utf16().count();
     while let Some(current) = pending.pop() {
         let group = current
             .match_indices('{')
             .find_map(|(start, _)| brace_group_at(&current, start));
         if let Some((start, end, choices)) = group {
-            length += choices.len() * current.encode_utf16().count();
-            if length > MAX_EXPANDED_LENGTH {
-                return None;
-            }
+            *budget = budget.checked_sub(choices.len() * current.encode_utf16().count())?;
             let (before, after) = (&current[..start], &current[end + 1..]);
             pending.extend(
                 choices
@@ -282,7 +281,9 @@ fn segments_match(segments: &[String], path: &[&str]) -> bool {
 mod tests {
     use serde::Deserialize;
 
-    use super::{excluded_pattern, expanded_paths, workspace_globs, workspace_includes};
+    use super::{
+        MAX_EXPANDED_LENGTH, excluded_pattern, expanded_paths, workspace_globs, workspace_includes,
+    };
 
     #[derive(Deserialize)]
     struct Table {
@@ -320,7 +321,10 @@ mod tests {
             let ignored = patterns
                 .iter()
                 .filter(|pattern| {
-                    expanded_paths(excluded_pattern(pattern).unwrap_or(pattern)).contains(&None)
+                    expanded_paths(excluded_pattern(pattern).unwrap_or(pattern), &mut {
+                        MAX_EXPANDED_LENGTH
+                    })
+                    .contains(&None)
                 })
                 .collect::<Vec<_>>();
             assert_eq!(ignored, unsupported.iter().collect::<Vec<_>>());
@@ -337,15 +341,23 @@ mod tests {
             ("[".repeat(33), false),
             (format!("{}{}", "{".repeat(24), "{a,b}".repeat(8)), true),
             (
-                format!("{{{}}}{}", ",".repeat(9_000), "a".repeat(9_000)),
+                format!("{{{}}}{}", ",".repeat(3_000), "a".repeat(1_000)),
                 false,
             ),
             (format!("{}b", "*a".repeat(1_000)), true),
-            ("a".repeat(131_073), false),
+            ("a".repeat(4_097), false),
         ] {
-            assert_eq!(!expanded_paths(&pattern).contains(&None), is_supported);
+            assert_eq!(
+                !expanded_paths(&pattern, &mut { MAX_EXPANDED_LENGTH }).contains(&None),
+                is_supported
+            );
             let globs = workspace_globs(&[pattern]);
             assert!(!workspace_includes(&globs, &name));
         }
+        // The patterns of one workspace share the limit.
+        let many = (0..100)
+            .map(|index| format!("{}{index}", "{a,b}".repeat(8)))
+            .collect::<Vec<_>>();
+        assert!(workspace_globs(&many).has_unsupported_inclusion);
     }
 }

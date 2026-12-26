@@ -6,8 +6,13 @@
 
 /** Each `{` and `[` may be read to the end of the pattern. */
 const MAX_BRACKETS = 32;
-/** The characters that one pattern may grow to while its braces are expanded. */
+const MAX_PATTERN_LENGTH = 4_096;
+/** The characters that expanding the braces of one workspace may write. */
 const MAX_EXPANDED_LENGTH = 131_072;
+
+interface ExpansionBudget {
+  remaining: number;
+}
 
 /**
  * Package managers, or their versions, disagree on extglobs and other groups,
@@ -64,17 +69,16 @@ function chosenPatterns(pattern: string, { start, end, choices }: BraceGroup): s
   return choices.map((choice) => `${pattern.slice(0, start)}${choice}${pattern.slice(end + 1)}`);
 }
 
-/** `null` when the pattern grows too long. */
-function expandBraces(pattern: string): string[] | null {
+/** `null` when the budget is spent. */
+function expandBraces(pattern: string, budget: ExpansionBudget): string[] | null {
   const pending = [pattern];
   const expanded: string[] = [];
-  let length = pattern.length;
   for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
     const group = firstBraceGroup(current);
     if (group === null) expanded.push(current);
     else {
-      length += group.choices.length * current.length;
-      if (length > MAX_EXPANDED_LENGTH) return null;
+      budget.remaining -= group.choices.length * current.length;
+      if (budget.remaining < 0) return null;
       pending.push(...chosenPatterns(current, group));
     }
   }
@@ -139,16 +143,16 @@ function pathMatcher(segments: readonly string[]): (path: string) => boolean {
 }
 
 function isUnsupported(pattern: string): boolean {
-  return pattern.length > MAX_EXPANDED_LENGTH
+  return pattern.length > MAX_PATTERN_LENGTH
     || pattern.split(/[[{]/u).length > MAX_BRACKETS + 1
     || AMBIGUOUS.test(pattern)
     || hasRange(pattern);
 }
 
 /** The paths of one pattern without its `!`, with `null` for each part that is not supported. */
-function patternPaths(pattern: string): readonly (readonly string[] | null)[] {
+function patternPaths(pattern: string, budget: ExpansionBudget): readonly (readonly string[] | null)[] {
   if (isUnsupported(pattern)) return [null];
-  return expandBraces(pattern)?.map(patternSegments) ?? [null];
+  return expandBraces(pattern, budget)?.map(patternSegments) ?? [null];
 }
 
 export interface WorkspaceGlobs {
@@ -165,9 +169,10 @@ export interface WorkspaceGlobs {
  * re-admit a package that the workspace declaration excludes.
  */
 export function workspaceGlobs(patterns: readonly string[]): WorkspaceGlobs {
+  const budget = { remaining: MAX_EXPANDED_LENGTH };
   const rules = patterns.map((pattern) => {
     const isExclusion = pattern.startsWith("!") && !pattern.startsWith("!(");
-    return { pattern, isExclusion, paths: patternPaths(isExclusion ? pattern.slice(1) : pattern) };
+    return { pattern, isExclusion, paths: patternPaths(isExclusion ? pattern.slice(1) : pattern, budget) };
   });
   const matchersOf = (exclusion: boolean) => rules
     .filter(({ isExclusion }) => isExclusion === exclusion)

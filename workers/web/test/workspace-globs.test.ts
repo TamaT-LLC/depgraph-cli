@@ -27,16 +27,19 @@ test("hostile workspace patterns are bounded", () => {
     ["{a,b}".repeat(20), true],
     ["{".repeat(33), true],
     ["[".repeat(33), true],
-    [`{${".".repeat(131_000)}`, false],
+    [`{${".".repeat(4_000)}`, false],
     [`${"{".repeat(24)}${"{a,b}".repeat(8)}`, false],
-    [`{${",".repeat(9_000)}}${"a".repeat(9_000)}`, true],
+    [`{${",".repeat(3_000)}}${"a".repeat(1_000)}`, true],
     [`${"*a".repeat(1_000)}b`, false],
-    ["a".repeat(131_073), true],
+    ["a".repeat(4_097), true],
   ] as const) {
     const globs = workspaceGlobs([pattern]);
     assert.equal(globs.includes(name), false);
     assert.equal(globs.unsupported.length, isUnsupported ? 1 : 0);
   }
+  // The patterns of one workspace share the limit.
+  const many = Array.from({ length: 100 }, (_, index) => `${"{a,b}".repeat(8)}${index}`);
+  assert.ok(workspaceGlobs(many).unsupported.length > 0);
 });
 
 test("an ignored workspace pattern is reported with the file that declares it", async (context) => {

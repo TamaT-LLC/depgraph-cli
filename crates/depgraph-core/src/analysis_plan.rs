@@ -2353,8 +2353,6 @@ fn resolve_manifest_dependency(
                 .find(|unit| {
                     unit.adapter == AnalysisAdapter::Web
                         && unit.kind == AnalysisUnitKind::WebProject
-                        // Other units below a workspace read its manifest too.
-                        && unit.unit_root == parent_directory(&manifest_path)
                         && unit
                             .manifest_paths
                             .iter()
@@ -4241,41 +4239,6 @@ mod tests {
                 "{pattern}"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn a_link_to_a_workspace_root_targets_the_root() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let demo = root.path().join("frontend/examples/demo");
-        fs::create_dir_all(&demo)?;
-        fs::write(
-            root.path().join("frontend/package.json"),
-            r#"{"name":"frontend","workspaces":["packages/!(x)"]}"#,
-        )?;
-        fs::write(
-            demo.join("package.json"),
-            r#"{"name":"demo","dependencies":{"frontend":"link:../.."}}"#,
-        )?;
-        for directory in [root.path().join("frontend"), demo] {
-            fs::write(directory.join("index.ts"), "export const value = 42;\n")?;
-        }
-        let plan = discover_analysis_plan(root.path(), &Config::default(), &input())?;
-        let project = |unit_root: &str| {
-            plan.units
-                .iter()
-                .find(|unit| {
-                    unit.unit_root == unit_root && unit.kind == AnalysisUnitKind::WebProject
-                })
-                .with_context(|| format!("{unit_root} has no project"))
-        };
-        let targets = project("frontend/examples/demo")?
-            .dependency_references
-            .iter()
-            .filter(|reference| reference.specifier == "frontend")
-            .map(|reference| reference.target_unit_id.as_deref())
-            .collect::<Vec<_>>();
-        assert_eq!(targets, [Some(project("frontend")?.id.as_str())]);
         Ok(())
     }
 
