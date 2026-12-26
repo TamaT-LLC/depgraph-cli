@@ -18,7 +18,7 @@ use crate::{
     BuildAudit, BuildOutcomeKind, COMPILER_PACK_RUST_RELEASE, COMPILER_PACK_RUSTC_COMMIT,
     COMPILER_PACK_TOOLCHAIN_CHANNEL, COMPILER_PRECISE_CONTRACT_VERSION,
     COMPILER_PRECISE_INVOCATION_ADAPTER, COMPILER_PRECISE_INVOCATION_ADAPTER_VERSION,
-    CompilerPackAttestation, RustCargoUnitGraph, RustCompilerCallResolution,
+    CompilerPackAttestation, RustCargoTarget, RustCargoUnitGraph, RustCompilerCallResolution,
     RustCompilerInvocationLedger, RustCompilerMirDefinition, RustCompilerMirLedger,
     RustCompilerMirSpan, RustCompilerMirUnit, build::path_in_scan,
     compiler_invocation_attempt_digest, validate_compiler_invocation_ledger_identity,
@@ -164,12 +164,18 @@ struct EvidenceContext<'a> {
 impl EvidenceContext<'_> {
     /// The compiler records repository paths from the build root. The scanned
     /// graph has them from the scan root.
+    fn source_path_in_scan(&self, source_path: &str) -> String {
+        source_path.strip_prefix("repo://").map_or_else(
+            || source_path.to_owned(),
+            |path| format!("repo://{}", path_in_scan(self.root_in_scan, path)),
+        )
+    }
+
     fn span_in_scan(&self, span: &RustCompilerMirSpan) -> RustCompilerMirSpan {
-        let mut span = span.clone();
-        if let Some(path) = span.source_path.strip_prefix("repo://") {
-            span.source_path = format!("repo://{}", path_in_scan(self.root_in_scan, path));
+        RustCompilerMirSpan {
+            source_path: self.source_path_in_scan(&span.source_path),
+            ..span.clone()
         }
-        span
     }
 
     fn definition_in_scan(
@@ -607,7 +613,10 @@ pub fn compiler_precise_graph_events(
                 ("package_id".to_owned(), json!(unit.package_id)),
                 (
                     "cargo_target".to_owned(),
-                    serde_json::to_value(&unit.target)?,
+                    serde_json::to_value(RustCargoTarget {
+                        src_path: context.source_path_in_scan(&unit.target.src_path),
+                        ..unit.target.clone()
+                    })?,
                 ),
                 (
                     "cargo_profile".to_owned(),
