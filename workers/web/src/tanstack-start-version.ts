@@ -11,40 +11,37 @@ export interface StartVersion {
   support: "supported" | "unsupported" | "assumed";
 }
 
-const START_PACKAGES = ["@tanstack/react-start", "@tanstack/start"];
+/** The names of the package, the current one first. */
+export const START_PACKAGES = ["@tanstack/react-start", "@tanstack/start"];
 
 const VERSION = "v?\\d+(?:\\.(?:\\d+|x|\\*)){0,2}(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?";
 const HYPHEN_RANGE = new RegExp(`^(${VERSION})\\s+-\\s+(${VERSION})$`, "iu");
-const COMPARATOR = new RegExp(`^(>=|<=|>|<|[~^=])?(${VERSION})$`, "iu");
+const COMPARATOR = new RegExp(`^(?:[<>]=?|[~^=])?${VERSION}$`, "iu");
 
-interface VersionBound {
-  operator: string | null;
-  version: string;
+/** `1.170.3`, `^1`, `>=1.2`. */
+function isVersionOne(bound: string): boolean {
+  return /^(?:[<>]=?|[~^=])?v?0*1(?!\d)/iu.test(bound);
 }
 
-function isVersionOne({ version }: VersionBound): boolean {
-  return /^v?0*1(?!\d)/iu.test(version);
-}
-
-function isBelowVersionTwo({ operator, version }: VersionBound): boolean {
-  return operator === "<" && /^v?2(?:\.0){0,2}$/iu.test(version);
+function isBelowVersionTwo(bound: string): boolean {
+  return /^<v?2(?:\.0){0,2}$/iu.test(bound);
 }
 
 /** The bounds of a range without `||`. Null for text that states no version, such as `latest` or `catalog:`. */
-function rangeBounds(range: string): VersionBound[] | null {
+function rangeBounds(range: string): string[] | null {
   const hyphen = HYPHEN_RANGE.exec(range);
-  if (hyphen) return [hyphen[1]!, hyphen[2]!].map((version) => ({ operator: null, version }));
-  const comparators = range.replace(/([<>~^=])\s+/gu, "$1").split(/[\s,]+/u).map((part) => COMPARATOR.exec(part));
-  if (comparators.some((match) => match === null)) return null;
-  return comparators.map((match) => ({ operator: match![1] ?? null, version: match![2]! }));
+  if (hyphen) return [hyphen[1]!, hyphen[2]!];
+  const bounds = range.replace(/([<>~^=])\s+/gu, "$1").split(/[\s,]+/u);
+  return bounds.every((bound) => COMPARATOR.test(bound)) ? bounds : null;
 }
 
-function isVersionOneRange(bounds: readonly VersionBound[]): boolean {
+function isVersionOneRange(bounds: readonly string[]): boolean {
   return bounds.some(isVersionOne) && bounds.every((bound) => isVersionOne(bound) || isBelowVersionTwo(bound));
 }
 
 /** The support that all the parts share. */
 function sharedSupport(areVersionOne: readonly boolean[]): StartVersion["support"] {
+  if (areVersionOne.length === 0) return "assumed";
   if (areVersionOne.every(Boolean)) return "supported";
   return areVersionOne.some(Boolean) ? "assumed" : "unsupported";
 }
@@ -67,5 +64,5 @@ export function startVersion(owner: PackageRecord, packageVersions: PackageVersi
   if (support !== "assumed") return { declared, versions: [], support };
   // A locked URL or commit tells no version.
   const versions = packageVersions(owner, name).filter((version) => /^v?\d+\.\d/iu.test(version));
-  return { declared, versions, support: versions.length > 0 ? sharedSupport(versions.map((version) => isVersionOne({ operator: null, version }))) : support };
+  return { declared, versions, support: sharedSupport(versions.map(isVersionOne)) };
 }

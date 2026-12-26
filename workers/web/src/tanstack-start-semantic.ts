@@ -25,7 +25,7 @@ import { stableId } from "./ids";
 import { appendGroupedItem } from "./semantic-validation-utils";
 import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
-import { startVersion, type PackageVersions } from "./tanstack-start-version";
+import { START_PACKAGES, startVersion, type PackageVersions } from "./tanstack-start-version";
 import { declarationFinder, declaredValue, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import { asObject, chainDeclarations, isLocalName, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
@@ -54,7 +54,7 @@ const STARTED_CHAINS: ReadonlyMap<string | undefined, StartedChain> = new Map<st
   ["createMiddleware", { factory: "createMiddleware", defaultType: "function", steps: [] }],
   ["createCsrfMiddleware", { factory: "createMiddleware", defaultType: "request", steps: [] }],
 ]);
-const START_MODULES = new Set(["@tanstack/react-start", "@tanstack/start"]);
+const START_MODULES = new Set(START_PACKAGES);
 
 type Span = {
   start_line: number;
@@ -491,17 +491,18 @@ export function collectTanStackStartSemanticDelta(
     return definition ? input.definitionNode(definition.key) : null;
   };
 
-  const owners = new Map([...input.routeFiles].map((relativePath) => {
-    const owner = input.ownerForPath(relativePath);
-    return [owner.locator, owner];
-  }));
+  /** The packages with routes, each with its first route file. */
+  const owners = new Map<string, { owner: PackageRecord; routeFile: string }>();
+  for (const routeFile of input.routeFiles) {
+    const owner = input.ownerForPath(routeFile);
+    if (!owners.has(owner.locator)) owners.set(owner.locator, { owner, routeFile });
+  }
   const supportedOwners = new Set<string>();
-  for (const [locator, owner] of owners) {
+  for (const [locator, { owner, routeFile }] of owners) {
     const { declared, versions, support } = startVersion(owner, input.packageVersions);
     if (support !== "unsupported") supportedOwners.add(locator);
     if (support === "supported") continue;
     // The route file keeps the report in the analysis unit that has it. No unit has the manifest and the routes.
-    const routeFile = [...input.routeFiles].find((relativePath) => input.ownerForPath(relativePath).locator === locator)!;
     addDiagnostic({
       ...VERSION_REPORTS[support](declared, versions),
       path: owner.manifestPath,
