@@ -73,17 +73,13 @@ fn template_of(text: &str) -> &str {
 
 /// Reads each call such as `import("./a")` on its own, up to the next one.
 fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
-    for loader in ["import", "require"] {
+    for loader in ["import.meta.glob", "import", "require"] {
         let mut end = markup.len();
         for (start, _) in markup.rmatch_indices(loader) {
             let arguments = markup[start + loader.len()..].trim_start();
-            if arguments.starts_with('(') || arguments.starts_with(".meta.glob") {
+            if arguments.starts_with(['(', '<']) {
                 collect_code(&markup[start..end], imports)?;
-                // The type argument of `glob<typeof import("./page")>(…)` does not end the glob.
-                let before = markup[..start].trim_end();
-                if !(before.ends_with('<') || before.ends_with("typeof")) {
-                    end = start;
-                }
+                end = start;
             }
         }
     }
@@ -220,17 +216,25 @@ fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
     if !(dot.punct(b'.') && meta.word("meta") && second_dot.punct(b'.') && glob.word("glob")) {
         return Vec::new();
     }
+    let mut depth = 0_i32;
+    let mut before_arrow = false;
     // Type arguments, as in `glob<typeof import("./page")>("./*.ts")`, have calls too.
-    let open = if rest.first().is_some_and(|token| token.punct(b'<')) {
-        // An arrow, as in `glob<() => () => void>(…)`, does not close them.
-        rest.windows(3)
-            .position(|three| !three[0].punct(b'=') && three[1].punct(b'>') && three[2].punct(b'('))
-            .map_or(rest.len(), |before| before + 2)
-    } else {
-        0
+    let close = rest.iter().position(|token| {
+        // The `>` of an arrow, as in `glob<() => void>("./*.ts")`, does not close them.
+        let closes = token.punct(b'>') && !before_arrow;
+        before_arrow = token.punct(b'=');
+        depth += i32::from(token.punct(b'<')) - i32::from(closes);
+        depth == 0
+    });
+    let arguments = match close {
+        Some(0) | None => rest,
+        Some(close) => &rest[close + 1..],
     };
-    rest.iter()
-        .skip(open + 1)
+    if !arguments.first().is_some_and(|token| token.punct(b'(')) {
+        return Vec::new();
+    }
+    arguments[1..]
+        .iter()
         .skip_while(|token| token.punct(b'['))
         .take_while(|token| matches!(token, Token::Literal(_)) || token.punct(b','))
         .filter_map(|token| match token {
@@ -638,9 +642,10 @@ mod tests {
             const lazy = import('./lazy', { with: { type: 'json' } });
             const deferred = import.defer('./deferred');
             const source = import.source('./source.wasm', {});
+            const notCalled = import.meta.glob; notCalled('./not-a-glob/*.ts');
             const meta = import.meta('./meta-is-not-a-loader');
             const pages = import.meta.glob<typeof import('./glob-types')>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
-            const loaders = import.meta.glob<() => () => void>("./loaders/*.ts");
+            const loaders = import.meta.glob<(<T>(value: T) => () => void)>("./loaders/*.ts");
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -716,7 +721,7 @@ import Card from "./Card.astro";
 // Don't use import("./in-comment").
 ---
 <p>it's</p>
-{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}{import.meta.glob<typeof import("./glob-types")>("./globbed/*.astro")}
+{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}{import.meta.glob<{ default: import("./glob-types").Page }>("./globbed/*.astro")}
 <script src="./self-closing.ts" /><p>it's</p>{import("./after-script")}
 <script>import { track } from "./track"; import "./effect";</script>
 <script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>

@@ -1984,7 +1984,7 @@ test("import.meta.glob reads the literal patterns and whether they are eager", (
   };
   assert.equal(globOf('import.meta.glob("./a/*.ts")'), "dynamic_import lazy_imports ./a/*.ts");
   assert.equal(globOf("import.meta.glob(`./a/*.ts`,)"), "dynamic_import lazy_imports ./a/*.ts");
-  assert.equal(globOf('import.meta.glob<{ load: () => void }>(["./a/*.ts", "!./a/b.ts",], { eager: true })'), "import imports ./a/*.ts !./a/b.ts");
+  assert.equal(globOf('import.meta.glob<{ load: (<T>(value: T) => () => Set<Set<T>>) }>(["./a/*.ts", "!./a/b.ts",], { eager: true })'), "import imports ./a/*.ts !./a/b.ts");
   assert.equal(globOf('import.meta.glob("./a/*.md", { eager: false, query: "?raw" })'), "dynamic_import lazy_imports ./a/*.md");
   for (const call of [
     "import.meta.glob()",
@@ -2040,7 +2040,10 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   assert.deepEqual(await sitesOf("/src//docs/../pages/two.ts"), ["resolved ../pages/two.ts"]);
   assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
   assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
-  assert.deepEqual(await sitesOf("../\\[id\\]/*.(ts|js)"), ["resolved ./a.ts"]);
+  assert.deepEqual(await sitesOf("../\\[id\\]/*.ts"), ["resolved ./a.ts"]);
+  for (const pattern of ["../[id]/*.ts", "../[!a]*/*.ts", "./*.(ts|js)", "../\\!a/*.ts"]) {
+    assert.deepEqual(await sitesOf(pattern), ["unresolved glob_pattern_unsupported"], pattern);
+  }
   assert.deepEqual(await sitesOf("../../../shared/*.ts", "!**/*.test.ts"), ["resolved ../../../shared/one.ts"]);
   assert.deepEqual(await sitesOf("/shared/one.ts"), [], "a glob from the root of the package does not reach the repository root");
   assert.deepEqual(await sitesOf("./missing/*.ts"), []);

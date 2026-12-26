@@ -25,12 +25,16 @@ function hasKindAt(tokens: readonly GlobToken[], index: number, kind: SyntaxKind
   return kindAt(tokens, index) === kind;
 }
 
+const ANGLE_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([[SyntaxKind.LessThanToken, 1], [SyntaxKind.GreaterThanToken, -1]]);
+
 /** The index after `<Module>` when it starts at `index`, and otherwise the same index. */
 function afterTypeArguments(tokens: readonly GlobToken[], index: number): number {
-  if (!hasKindAt(tokens, index, SyntaxKind.LessThanToken)) return index;
-  return tokens.findIndex((_, at) => (
-    at > index && hasKindAt(tokens, at - 1, SyntaxKind.GreaterThanToken) && hasKindAt(tokens, at, SyntaxKind.OpenParenToken)
-  ));
+  let depth = 0;
+  const closeOffset = tokens.slice(index).findIndex(({ kind }) => {
+    depth += ANGLE_DEPTHS.get(kind) ?? 0;
+    return depth === 0;
+  });
+  return closeOffset > 0 ? index + closeOffset + 1 : index;
 }
 
 /** Index of the `(` that opens the arguments of `import.meta.glob<Module>(...)` when the call starts at `index`. */
@@ -117,9 +121,14 @@ interface GlobDirectories {
   readonly project: string;
 }
 
-/** Vite escapes with a backslash and reads `(a|b)` as `@(a|b)`. `matchesGlob` does neither. */
-function portablePattern(pattern: string): string {
-  return pattern.replace(/\\(.)/gu, "[$1]").replace(/(?<![@!+*?[])\(/gu, "@(");
+/** Whether Vite and `matchesGlob` agree on it. They read `[…]` and `(…)` differently, unless escaped as in `\[id\]`. */
+function isReadablePattern(pattern: string): boolean {
+  return /^(?:\\[[\]()]|[^\\[(])*$/u.test(pattern);
+}
+
+/** `matchesGlob` has no escapes with a backslash. */
+function withoutEscapes(pattern: string): string {
+  return pattern.replace(/\\(.)/gu, "[$1]");
 }
 
 function fixedPrefix(pattern: string): string {
@@ -141,7 +150,7 @@ function locateFromRoot(isNegated: boolean, pattern: string, { repository, proje
 
 function locatePattern(text: string, directories: GlobDirectories): LocatedPattern | null {
   const isNegated = text.startsWith("!");
-  const pattern = portablePattern(text.replace(/^!/u, ""));
+  const pattern = withoutEscapes(text.replace(/^!/u, ""));
   if (/^\.{1,2}\//u.test(pattern)) return locatedPattern(isNegated, directories.source, pattern);
   return /^(?:\/|\*\*)/u.test(pattern) ? locateFromRoot(isNegated, pattern, directories) : null;
 }
@@ -152,10 +161,11 @@ function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: st
   return relative.startsWith(prefix) && path.posix.matchesGlob(relative, pattern);
 }
 
-/** The places that the patterns name, or `null` when a pattern starts with an alias. */
-export function locatePatterns(patterns: readonly string[], directories: GlobDirectories): LocatedPattern[] | null {
+/** The places that the patterns name, or the reason why they are unknown. */
+export function locatePatterns(patterns: readonly string[], directories: GlobDirectories): LocatedPattern[] | string {
+  if (!patterns.every(isReadablePattern)) return "glob_pattern_unsupported";
   const located = patterns.map((pattern) => locatePattern(pattern, directories));
-  return located.every((item) => item !== null) ? located : null;
+  return located.every((item) => item !== null) ? located : "glob_alias_unsupported";
 }
 
 function isGlobbed(file: string, patterns: readonly LocatedPattern[]): boolean {

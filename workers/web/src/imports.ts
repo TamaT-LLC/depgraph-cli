@@ -3759,7 +3759,7 @@ export class ModuleResolver {
       repository: this.#root,
       project: this.#projectRootsOf(sourceFile)[0]!,
     });
-    if (located === null) return "glob_alias_unsupported";
+    if (typeof located === "string") return located;
     const key = JSON.stringify(located);
     const matched = this.#globbedFiles.get(key) ?? globbedFiles(this.#fileSet, located)?.sort(compareUtf8) ?? "glob_match_limit_exceeded";
     this.#globbedFiles.set(key, matched);
