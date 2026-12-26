@@ -195,7 +195,9 @@ function stringAt(tokens: Tokens, index: number): string | null {
 export function readStringSetting(source: string, name: string): string | null | undefined {
   if (!source.includes(name)) return undefined;
   const tokens = scanTypeScriptSyntaxTokens(source);
-  return propertyValues(tokens, importClauses(tokens), name).map((valueIndex) => stringAt(tokens, valueIndex))[0];
+  const values = propertyValues(tokens, importClauses(tokens), name).map((valueIndex) => stringAt(tokens, valueIndex));
+  // A parameter or a destructured variable can have the name too.
+  return values.find((value) => value !== null) ?? values[0];
 }
 
 /**

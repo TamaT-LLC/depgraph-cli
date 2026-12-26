@@ -41,7 +41,7 @@ function routeFiles(model: ScanModel): string[] {
 }
 
 const configDiagnostics = (model: ScanModel): string[] => model.diagnostics
-  .filter(({ code, message }) => (code === "web.static_config_unresolved" || code === "web.config_read_failed" || message.startsWith("Applied")))
+  .filter(({ code, message }) => (code === "web.static_config_unresolved" || code === "web.config_read_failed" || code === "web.tanstack_routes_outside_directory" || message.startsWith("Applied")))
   .map(({ path: file, message }) => `${file}: ${message}`).sort();
 
 const inDirectory = (directory: string): string[] => [`${directory}/__root.tsx`, `${directory}/page.tsx`];

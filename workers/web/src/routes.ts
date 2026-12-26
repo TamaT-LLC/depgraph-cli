@@ -1091,7 +1091,7 @@ async function misplacedFileRoute(record: PackageRecord, fileIndex: RouteFileInd
   const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
   for (const file of files.sort(compareUtf8)) if (await isFileRoute(workspace.root, file)) return [{
     severity: "warning",
-    code: "web.static_config_unresolved",
+    code: "web.tanstack_routes_outside_directory",
     message: `TanStack file routes were found outside the routes directory (${config.tanstackRouteRoots.map(relative).join(", ")}) and were not read as routes`,
     path: relative(file),
   }];
