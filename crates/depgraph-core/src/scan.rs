@@ -2335,33 +2335,35 @@ fn complete_scan_with_mode(
     if cancellation.is_cancelled() {
         return cancel_scan(store, scan_id);
     }
-    let validation = match store.validate_scan_for_completion(scan_id) {
-        Ok(validation) => validation,
-        Err(error) => {
-            add_core_diagnostic(
-                store,
-                scan_id,
-                "error",
-                "graph-validation-failed",
-                &format!("{error:#}"),
-                "graph-validation-failed",
-            )?;
-            return finish_non_promoted_scan(
-                store,
-                scan_id,
-                "failed",
-                Some(&error.to_string()),
-                3,
-                cancellation,
-            );
-        }
-    };
+    let fails_strict =
+        |coverage: &CoverageRecord| strict && violates_strict_policy(coverage, config);
+    let validation =
+        match store.validate_scan_for_promotion(scan_id, |coverage| !fails_strict(coverage)) {
+            Ok(validation) => validation,
+            Err(error) => {
+                add_core_diagnostic(
+                    store,
+                    scan_id,
+                    "error",
+                    "graph-validation-failed",
+                    &format!("{error:#}"),
+                    "graph-validation-failed",
+                )?;
+                return finish_non_promoted_scan(
+                    store,
+                    scan_id,
+                    "failed",
+                    Some(&error.to_string()),
+                    3,
+                    cancellation,
+                );
+            }
+        };
 
     let summary = store.load_validated_scan_summary(&validation)?;
     let coverage = &summary.coverage;
     let rust_hir_backend_failure = has_rust_hir_backend_failure(coverage);
-    let strict_failure = strict && violates_strict_policy(coverage, config);
-    if strict_failure {
+    if fails_strict(coverage) {
         let message = format!(
             "strict policy failed: unresolved={} (max {}), skipped={} (max {}), unsupported={} (max {}), rust_hir_backend_failure={rust_hir_backend_failure}",
             coverage.unresolved,

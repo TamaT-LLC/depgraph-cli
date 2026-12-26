@@ -42,7 +42,7 @@ use crate::{
     },
     read::{
         EDGES, EVIDENCE, EvidenceExtraFields, NODES, SITES, evidence_record, load_staging_coverage,
-        sort_evidence, visit_adapter_logs,
+        site_record, sort_evidence, visit_adapter_logs,
     },
     root_notation::RootNotations,
     row_scan::{
@@ -1308,13 +1308,30 @@ pub(crate) fn is_diagnostic_input(owner_type: &str, evidence_kind: &str) -> bool
 }
 
 fn load_diagnostic_inputs(connection: &Connection, scan_id: &str) -> Result<Vec<EvidenceRecord>> {
-    load_some_records(connection, &EVIDENCE, scan_id, |row| {
+    // The key of a row and what tells whether it is one, each in the place that
+    // it has in the whole row, which errors name.
+    const EVIDENCE_KINDS: RecordTable = RecordTable {
+        columns: &["owner_type", "owner_id", "ordinal", "kind", "raw_json"],
+        ..EVIDENCE
+    };
+    let keys = load_some_records(connection, &EVIDENCE_KINDS, scan_id, |row| {
         // Every record is decoded, as corrupt JSON must not go unnoticed.
-        row.json::<IgnoredAny>(11)?;
-        is_diagnostic_input(row.text(0)?, row.text(3)?)
-            .then(|| evidence_record(row))
+        row.json::<IgnoredAny>(4)?;
+        let owner_type = row.text(0)?;
+        is_diagnostic_input(owner_type, row.text(3)?)
+            .then(|| Ok((owner_type.to_owned(), row.get(1)?, row.get(2)?)))
             .transpose()
-    })
+    })?;
+    select_records(
+        connection,
+        &EVIDENCE,
+        "scan_id=?1 AND owner_type=?2 AND owner_id=?3 AND ordinal=?4",
+        keys.iter()
+            .map(|(owner_type, owner_id, ordinal): &(String, String, i64)| {
+                (scan_id, owner_type, owner_id, ordinal)
+            }),
+        evidence_record,
+    )
 }
 
 /// The sites that a build or runtime observation in `evidence` may conflict
@@ -1329,29 +1346,30 @@ fn add_correlated_sites(
         .iter()
         .filter(|evidence| evidence.owner_type == "site" && is_observation(&evidence.kind))
         .map(|evidence| evidence.owner_id.as_str())
-        .collect::<HashSet<_>>();
+        .collect::<BTreeSet<_>>();
     if observed.is_empty() {
         sort_evidence(&mut evidence);
         return Ok((Vec::new(), evidence));
     }
-    fn fields(site: &SiteRecord) -> (&str, &str, &str) {
-        correlated_fields(&site.source, &site.kind, site.specifier.as_deref())
-    }
-    let sites = load_sites(connection, scan_id)?;
-    let observed_fields = sites
+    let observed_sites = select_records(
+        connection,
+        &SITES,
+        "scan_id=?1 AND id=?2",
+        observed.into_iter().map(|site_id| [scan_id, site_id]),
+        site_record,
+    )?;
+    let observed_fields = observed_sites
         .iter()
-        .filter(|site| observed.contains(site.id.as_str()))
-        .map(fields)
+        .map(|site| correlated_fields(&site.source, &site.kind, site.specifier.as_deref()))
         .collect::<HashSet<_>>();
-    let is_correlated = sites
-        .iter()
-        .map(|site| observed_fields.contains(&fields(site)))
-        .collect::<Vec<_>>();
-    let sites = sites
-        .into_iter()
-        .zip(is_correlated)
-        .filter_map(|(site, is_correlated)| is_correlated.then_some(site))
-        .collect::<Vec<_>>();
+    let mut sites = load_some_records(connection, &SITES, scan_id, |row| {
+        let fields = correlated_fields(row.text(1)?, row.text(2)?, row.optional_text(3)?);
+        observed_fields
+            .contains(&fields)
+            .then(|| site_record(row))
+            .transpose()
+    })?;
+    sites.sort_unstable_by(|left, right| left.id.cmp(&right.id));
 
     // The other evidence of the correlated sites is still missing.
     evidence.retain(|evidence| {
@@ -2064,8 +2082,8 @@ enum Observations {
 
 /// Hashes the identity of the scan of `metadata`, which comes from
 /// [`load_identity_metadata`]. Fails with [`ObservedScanIdentity`] when there
-/// is build or runtime evidence that is not [`Observations::Loaded`], after the
-/// errors of the rows before it.
+/// is build or runtime evidence that is not [`Observations::Loaded`]: before any
+/// row when it was found, else after the errors of the rows before it.
 fn hash_scan_identity(
     connection: &Connection,
     metadata: &GraphSnapshot,
@@ -2099,6 +2117,7 @@ fn hash_scan_identity(
         parent_snapshot_id,
         source_revision,
         |hash, array| {
+            ensure!(observations != Observations::Found, ObservedScanIdentity);
             let mut array_hash = IdentityArrayHash::start(hash);
             let mut rows = |table, filter, write: WriteRowIdentity<'_>| {
                 array_hash.rows(connection, table, scan_id, filter, write)
@@ -2107,7 +2126,6 @@ fn hash_scan_identity(
                 IdentityArray::Edges => rows(&EDGES, "", &write_edge_identity)?,
                 IdentityArray::Evidence => {
                     rows(&EVIDENCE, "AND owner_type<'diagnostic'", &write_evidence)?;
-                    ensure!(observations != Observations::Found, ObservedScanIdentity);
                     metadata
                         .evidence
                         .iter()
@@ -3241,7 +3259,7 @@ pub(crate) fn backfill_completed_snapshots(connection: &Connection) -> Result<()
 }
 
 #[cfg(test)]
-mod identity_tests {
+pub(crate) mod identity_tests {
     use super::*;
     use crate::Store;
     use serde_json::Value;
@@ -3259,7 +3277,7 @@ mod identity_tests {
         });
     }
 
-    fn stage_fixture(store: &mut Store, scan_id: &str) -> Result<()> {
+    pub(crate) fn stage_fixture(store: &mut Store, scan_id: &str) -> Result<()> {
         store.start_scan(scan_id, Path::new("/fixture"), false)?;
         let mut events =
             include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson")
