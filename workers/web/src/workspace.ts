@@ -1177,12 +1177,26 @@ function hasEmptyYamlValue(line: string): boolean {
   return key !== undefined && /^(?:\s*\{\})?(?:\s*$|\s+#)/u.test(line.slice(key.length));
 }
 
-/** The lines below `importers:`, without blank lines and comment lines. */
-function pnpmImporterLines(lines: readonly string[]): readonly string[] {
-  const importers = lines.findIndex((line) => line.startsWith("importers:") && hasEmptyYamlValue(line));
-  if (importers < 0) return [];
-  const next = lines.findIndex((line, index) => index > importers && /^[^\s#]/u.test(line));
-  return lines.slice(importers + 1, next < 0 ? undefined : next).filter((line) => !pnpmIgnorableLine(line));
+/** The lines below each top-level `section:`, without blank lines and comment lines. */
+function pnpmSectionLines(lines: readonly string[], section: string): readonly string[] {
+  const kept = lines.filter((line) => !pnpmIgnorableLine(line));
+  const starts = kept.flatMap((line, index) => /^\S/u.test(line) ? [index] : []);
+  return starts
+    .map((start, position) => kept.slice(start, starts[position + 1]))
+    .filter(([key = ""]) => key.startsWith(`${section}:`) && hasEmptyYamlValue(key))
+    .flatMap(([, ...below]) => below);
+}
+
+/**
+ * The keys that can name an installed instance. Since lockfile v9, `packages`
+ * describes what the registry has, and only `snapshots` lists the installs with
+ * their peers.
+ */
+function pnpmInstanceKeys(lines: readonly string[]): string[] {
+  const snapshots = pnpmSectionLines(lines, "snapshots");
+  return (snapshots.length > 0 ? snapshots : lines)
+    .filter((line) => /^\s{2,}/u.test(line) && hasEmptyYamlValue(line))
+    .map((line) => line.match(YAML_KEY)![0].replace(/\s*:$/u, ""));
 }
 
 function indentOf(line: string): number {
@@ -1191,7 +1205,7 @@ function indentOf(line: string): number {
 
 /** The lines of each importer: its own key, then everything below it. */
 function pnpmImporterBlocks(lines: readonly string[]): readonly (readonly string[])[] {
-  const importerLines = pnpmImporterLines(lines);
+  const importerLines = pnpmSectionLines(lines, "importers");
   const importerIndent = indentOf(importerLines[0] ?? "");
   const starts = importerLines.flatMap((line, index) => indentOf(line) <= importerIndent ? [index] : []);
   return starts.map((start, position) => importerLines.slice(start, starts[position + 1]));
@@ -1273,9 +1287,8 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
     const sourceLines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
     pnpmLines = pnpmApplicationLines(sourceLines);
     structurallyRecognized ||= pnpmLockIsRecognized(sourceLines, pnpmLines);
-    for (const line of pnpmLines) {
-      if (!/^\s{2,}\S/u.test(line) || !/:\s*$/u.test(line)) continue;
-      const nativeLocator = unquoteLockScalar(line.trim().slice(0, -1)).replace(/^\//u, "");
+    for (const key of pnpmInstanceKeys(pnpmLines)) {
+      const nativeLocator = unquoteLockScalar(key).replace(/^\//u, "");
       const parsed = nativeLocator.match(/^((?:@[^/()\s]+\/)?[^@()\s]+)@([^()\s]+)(?:\(.*\))?$/u);
       if (parsed?.[1] && parsed[2]) addLockInstance(result, parsed[1], parsed[2], `pnpm:${nativeLocator}`);
     }
