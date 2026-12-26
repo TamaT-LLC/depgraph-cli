@@ -4,11 +4,11 @@ use crate::{
     RUST_SYSROOT_COMPONENT_VERSION, RUST_SYSROOT_CONTRACT_VERSION, RUST_SYSROOT_SOURCE_LAYOUT,
     RUST_TOOLCHAIN_BASELINE, RUSTC_BASELINE_COMMIT,
     hir_project::{
-        COMPILER_CFG_ASSUMED, CUSTOM_CFG_UNSET, CfgPredicate, HirProjectMode, HirProjectProfile,
-        HirSyntaxFacts, InventorySource, PACKAGE_CFG_UNDETERMINED, ProjectModelError,
-        ProjectModelErrorKind, ProjectModelIssue, ReferencedFile, SafeProjectModel,
-        TARGET_KIND_UNSUPPORTED, build_safe_project_model_with_sysroot_owned,
-        declares_requested_feature, package_index_of_crate,
+        CUSTOM_CFG_UNSET, CfgPredicate, HirProjectMode, HirProjectProfile, HirSyntaxFacts,
+        InventorySource, PACKAGE_CFG_UNDETERMINED, ProjectModelError, ProjectModelErrorKind,
+        ProjectModelIssue, ReferencedFile, SafeProjectModel, TARGET_KIND_UNSUPPORTED,
+        build_safe_project_model_with_sysroot_owned, declares_requested_feature,
+        package_index_of_crate,
     },
     hir_semantic::{
         SemanticCrateContext, SemanticDelta, extract_semantic_delta, hir_evidence_property_defaults,
@@ -2115,7 +2115,7 @@ impl State {
                         .insert("rust-hir-project-model-incomplete".into());
                     DiagnosticSeverity::Warning
                 }
-                CUSTOM_CFG_UNSET | COMPILER_CFG_ASSUMED => {
+                CUSTOM_CFG_UNSET => {
                     self.reasons.insert("rust-hir-cfg-assumed".into());
                     DiagnosticSeverity::Info
                 }

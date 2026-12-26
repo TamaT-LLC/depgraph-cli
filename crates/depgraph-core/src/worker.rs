@@ -84,9 +84,9 @@ use crate::worker_web_semantic::{
 };
 
 pub(crate) const RUST_BACKEND_KIND: &str = "rust-analyzer-library";
-pub(crate) const RUST_BACKEND_VERSION: &str = "0.0.330";
-pub(crate) const RUST_BACKEND_REVISION: &str = "8954b66d43225e62c92e8bbcc8500191b5cceb1e";
-pub(crate) const RUST_BACKEND_SALSA_VERSION: &str = "0.26.1";
+pub(crate) const RUST_BACKEND_VERSION: &str = "0.0.373";
+pub(crate) const RUST_BACKEND_REVISION: &str = "93f48034d8e96a3428438ad77da548025550bf84";
+pub(crate) const RUST_BACKEND_SALSA_VERSION: &str = "0.28.7";
 const RUST_RELEASE_GATE_ENV: &str = "DEPGRAPH_RUST_RELEASE_GATE";
 const RUST_SYSROOT_ROOT_ENV: &str = "DEPGRAPH_RUST_SYSROOT_ROOT";
 const RUST_RELEASE_GATE_PENDING: &str = "release-gate-pending";

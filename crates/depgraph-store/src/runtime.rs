@@ -1531,8 +1531,8 @@ pub(super) fn merge_runtime_sessions(
         .drain(..)
         .map(|edge| (edge.id.clone(), edge))
         .collect::<BTreeMap<_, _>>();
-    let mut evidence = snapshot.evidence.drain(..).collect::<Vec<_>>();
-    let mut diagnostics = snapshot.diagnostics.drain(..).collect::<Vec<_>>();
+    let mut evidence = std::mem::take(&mut snapshot.evidence);
+    let mut diagnostics = std::mem::take(&mut snapshot.diagnostics);
     let mut diagnostic_indexes = diagnostics
         .iter()
         .enumerate()

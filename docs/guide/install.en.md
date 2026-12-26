@@ -119,7 +119,7 @@ through `depgraph mcp setup`. To download and verify it by hand, see
 
 ## Build from source
 
-The pinned development toolchains are Rust 1.93.1, Go 1.27.5, Node.js 24.18.0, and pnpm 10.33.0.
+The pinned development toolchains are Rust 1.101.0, Go 1.27.5, Node.js 24.18.0, and pnpm 10.33.0.
 From the repository root, build the CLI and the Rust, Go, and Web workers with:
 
 ```sh

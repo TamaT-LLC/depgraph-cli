@@ -231,7 +231,7 @@ channel documented in [SECURITY.md](SECURITY.md).
 
 ## Contributing
 
-The pinned development toolchains are Rust 1.93.1, Go 1.27.5, Node.js 24.18.0, and pnpm 10.33.0.
+The pinned development toolchains are Rust 1.101.0, Go 1.27.5, Node.js 24.18.0, and pnpm 10.33.0.
 Build the CLI and workers with `cargo xtask build`, and run every check with
 `cargo xtask test`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full
 workflow.

@@ -116,7 +116,7 @@ impl<'a> Sha256BufferedWriter<'a> {
                     }
                 } else {
                     let mut entries = map.iter().collect::<Vec<_>>();
-                    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                    entries.sort_unstable_by_key(|(key, _)| *key);
                     for (index, (key, entry)) in entries.into_iter().enumerate() {
                         if index > 0 {
                             self.write_bytes(b",");

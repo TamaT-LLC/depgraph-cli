@@ -30,15 +30,15 @@ pub use scanner::{
 pub const ADAPTER: &str = "rust";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const EXTRACTOR: &str = "rust-static";
-pub const RUST_TOOLCHAIN_BASELINE: &str = "1.93.1";
-pub const RUSTC_BASELINE_COMMIT: &str = "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf";
-pub const CARGO_BASELINE_COMMIT: &str = "083ac5135f967fd9dc906ab057a2315861c7a80d";
+pub const RUST_TOOLCHAIN_BASELINE: &str = "1.101.0";
+pub const RUSTC_BASELINE_COMMIT: &str = "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25";
+pub const CARGO_BASELINE_COMMIT: &str = "6b5fa4792519f6f5da5af5cc67d7f00ae8170532";
 pub const RUST_HIR_INTEGRATION_POLICY: &str = "pinned-rust-analyzer-library";
 pub const RUST_SYSROOT_CONTRACT_VERSION: &str = "rust-src-data-tree-v1";
 pub const RUST_SYSROOT_COMPONENT_VERSION: &str =
-    "1.93.1+rustc.01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf";
+    "1.101.0+rustc.4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25";
 pub const RUST_SYSROOT_SOURCE_LAYOUT: &str = "rustup-rust-src-library-v1";
 pub const RUST_SYSROOT_LICENSE_EXPRESSION: &str = "MIT OR Apache-2.0";
-pub const RUST_ANALYZER_CRATE_VERSION: &str = "0.0.330";
-pub const RUST_ANALYZER_REVISION: &str = "8954b66d43225e62c92e8bbcc8500191b5cceb1e";
-pub const RUST_ANALYZER_SALSA_VERSION: &str = "0.26.1";
+pub const RUST_ANALYZER_CRATE_VERSION: &str = "0.0.373";
+pub const RUST_ANALYZER_REVISION: &str = "93f48034d8e96a3428438ad77da548025550bf84";
+pub const RUST_ANALYZER_SALSA_VERSION: &str = "0.28.7";

@@ -2014,7 +2014,7 @@ pub(crate) fn verify_japanese_documentation_contract(docs: &JapaneseDocumentatio
         &docs.readme,
         &[
             "日本語 | [English](README.en.md)",
-            "Rust 1.93.1、Go 1.27.5、Node.js 24.18.0、pnpm 10.33.0",
+            "Rust 1.101.0、Go 1.27.5、Node.js 24.18.0、pnpm 10.33.0",
             release_note.as_str(),
             release_package.as_str(),
             "`npm i -g @tamat-llc/depgraph`",
@@ -2027,7 +2027,7 @@ pub(crate) fn verify_japanese_documentation_contract(docs: &JapaneseDocumentatio
         &docs.install,
         &[
             "日本語 | [English](install.en.md)",
-            "Rust 1.93.1、Go 1.27.5、Node.js 24.18.0、pnpm 10.33.0",
+            "Rust 1.101.0、Go 1.27.5、Node.js 24.18.0、pnpm 10.33.0",
             published_version_assignment.as_str(),
             "`npm i -g @tamat-llc/depgraph`",
             "[コンパイラーパックとリリース検証](../reference/compiler-pack-and-release-verification.md)",
@@ -2342,7 +2342,7 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
         ENGLISH_README_PATH,
         english_readme,
         &[
-            "Rust 1.93.1, Go 1.27.5, Node.js 24.18.0, and pnpm 10.33.0",
+            "Rust 1.101.0, Go 1.27.5, Node.js 24.18.0, and pnpm 10.33.0",
             "TypeScript/JavaScript symbol/type/import/re-export/type-use",
             "[the system design](docs/40_arch_design/arch-dependency-graph-cli-system-design.md)",
             "[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)",
@@ -2379,7 +2379,7 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
         &compiler_pack_reference,
         &[
             "# Compiler pack and release verification",
-            "rust-stdlib-source@1.93.1+rustc.01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf",
+            "rust-stdlib-source@1.101.0+rustc.4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
             "gh release download \"$release_tag\" \\\n  --repo TamaT-LLC/depgraph-cli",
             english_runner_contract.as_str(),
         ],
@@ -2405,7 +2405,7 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
         "`maintenance-ref-pinned`",
         "Issue #55ではこのWeb semantic compatibility unitをrelease manifest",
         "Issue #145のrelease gate contractは`dynamic-framework-evidence-release-gate-v1`",
-        "Issue #146でRust `1.93.1`",
+        "Issue #146の`rust-src-data-tree-v1`として、Rust `1.101.0`",
         "`PROJ-ARC-001-ADR-002`",
         "`compiler-precise-rust-v1`",
         "Issue #149として`compiler-precise-rust-v1`",

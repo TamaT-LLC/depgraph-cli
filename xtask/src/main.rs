@@ -199,8 +199,9 @@ struct TargetNativeSmokeExpectation {
     profile_plan_output_sha256: &'static str,
 }
 
-// These outputs bind the core/adapter versions as well as native target context.
-// Refresh them from native gates after a version bump, preserving semantic checks.
+// These outputs bind the core/adapter versions, the Rust baseline, and the native
+// target context. Refresh them from native gates after a version or Rust baseline
+// bump, preserving semantic checks.
 const TARGET_NATIVE_SMOKE_EXPECTATION_VERSION: &str = "0.8.0";
 const TARGET_NATIVE_SMOKE_EXPECTATIONS: &[TargetNativeSmokeExpectation] = &[
     TargetNativeSmokeExpectation {
@@ -209,7 +210,7 @@ const TARGET_NATIVE_SMOKE_EXPECTATIONS: &[TargetNativeSmokeExpectation] = &[
         query_result_digest: "bounded-query-result:sha256:c76de9a2862aa9c21b179c397964eef7a4c2e18d8cd5eb6ea920a9379e18ed86",
         query_output_sha256: "b3fc45f0a3755e99faaa7daa63bba41b6843446f368e4507cb53eccc3dca13dc",
         profile_plan_digest: "profile-selection-plan:sha256:76b8f1e93bfda84b2f6c15c7dc5cd28f15897501941feb848f90b6ad7cc71dbc",
-        profile_plan_output_sha256: "375e7698b10e256cc144f804ec9477e76b6dd2f238dcd3edb37f168b2154b4bc",
+        profile_plan_output_sha256: "274beb22968a0b16f4ad4f493cd8f5ec656bf900f218cfdad47996895ca28dea",
     },
     TargetNativeSmokeExpectation {
         target: "aarch64-unknown-linux-gnu",
@@ -217,7 +218,7 @@ const TARGET_NATIVE_SMOKE_EXPECTATIONS: &[TargetNativeSmokeExpectation] = &[
         query_result_digest: "bounded-query-result:sha256:cd7752e7a1b5ca7f8eb68bd72677dd6f1e62f2e1de625ee85205c510e30332a5",
         query_output_sha256: "dfe7655c1af242eaecb5efb5c0fe4cc93e77145ddc280dc3da256ed34792351f",
         profile_plan_digest: "profile-selection-plan:sha256:26e7003582d729d1f0b606f2c06007962405ac4eeb9b0254f87ad0128cb04272",
-        profile_plan_output_sha256: "3d9d338d089394d4661e102ec81b6e074230a7dbb831be07f584ded116595f5a",
+        profile_plan_output_sha256: "1ce907c5ee5d563065468cf475f171055bde01e71e424ea06fc4912921beac81",
     },
     TargetNativeSmokeExpectation {
         target: "aarch64-apple-darwin",
@@ -225,7 +226,7 @@ const TARGET_NATIVE_SMOKE_EXPECTATIONS: &[TargetNativeSmokeExpectation] = &[
         query_result_digest: "bounded-query-result:sha256:cb1a137e63500bb544ca5def5e15c083852e9eada4152a1bf0dbe9b17cf62a96",
         query_output_sha256: "fd815464322e09b3589fc42d961ef294ba48ef9a461414aea4327930d33e44c5",
         profile_plan_digest: "profile-selection-plan:sha256:25b267b484251b42c176853521ba06927d31924e6c69b0493a438a23207dba03",
-        profile_plan_output_sha256: "46f806710be5d149765f0afc13110a40ad508ba0a58ea962ca23786aff6901ad",
+        profile_plan_output_sha256: "5907da177bb41a4ed977a947f188c2eebe976d7a5db15106a9efbf407d7b56c8",
     },
     TargetNativeSmokeExpectation {
         target: "x86_64-pc-windows-msvc",
@@ -233,13 +234,13 @@ const TARGET_NATIVE_SMOKE_EXPECTATIONS: &[TargetNativeSmokeExpectation] = &[
         query_result_digest: "bounded-query-result:sha256:ea2cb06ef4e2b8253eb903f2a77a413a281113eb64678e09b8557e02197059e4",
         query_output_sha256: "74f203180c09ae40e54e38df50604327e126eb441c360f247bcbde429935467b",
         profile_plan_digest: "profile-selection-plan:sha256:99fbdd1071a448c327fb2c4ddf044706fc8c614b7f9b56c5f64c70fa8639633a",
-        profile_plan_output_sha256: "d7fa26a5c7c25d8b9490563df8cf8bb35ad50defa424455ad33b4423aff018d8",
+        profile_plan_output_sha256: "20d391a7b7ad127a734d06acec8a968f6a78da4c278ca9377ed4739ff3319237",
     },
 ];
 const SBOM_SCOPE: &str = "Scope: package-manager component boundary; system runtimes/toolchains and dependencies embedded inside upstream prebuilt packages are not recursively enumerated.";
-const RUST_ANALYZER_CRATE_VERSION: &str = "0.0.330";
-const RUST_ANALYZER_REVISION: &str = "8954b66d43225e62c92e8bbcc8500191b5cceb1e";
-const SALSA_VERSION: &str = "0.26.1";
+const RUST_ANALYZER_CRATE_VERSION: &str = "0.0.373";
+const RUST_ANALYZER_REVISION: &str = "93f48034d8e96a3428438ad77da548025550bf84";
+const SALSA_VERSION: &str = "0.28.7";
 const RUST_ANALYZER_DIRECT_DEPENDENCIES: &[&str] =
     &["ra_ap_hir", "ra_ap_ide_db", "ra_ap_syntax", "ra_ap_vfs"];
 const SALSA_DIRECT_DEPENDENCIES: &[&str] = &["salsa", "salsa-macro-rules", "salsa-macros"];
@@ -260,7 +261,7 @@ const RUST_SOURCE_COPYRIGHT_SHA256: &str =
 const RUST_SOURCE_LICENSE_MIT_SHA256: &str =
     "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1";
 const RUST_SYSROOT_COMPONENT_SHA256: &str =
-    "cc5465ef70b933d2a80c30472468abb9f8ab297fc767bd6433b2f6f554f4f0e7";
+    "b784c134147f148c68e582dbbca276b06abac01c8c507ec0392064222d6d6134";
 const RUNTIME_COLLECTOR_CONTRACT_VERSION: &str = depgraph_core::RUNTIME_COLLECTOR_CONTRACT_VERSION;
 const RUNTIME_COLLECTOR_ARTIFACT: &str = "depgraph-runtime-collector.mjs";
 const WEB_SEMANTIC_CAPABILITIES: &[&str] = &[
@@ -3886,7 +3887,7 @@ fn release_asset_set_sha256(assets: &[ReleaseAssetEvidence]) -> String {
         hasher.update(asset.bytes.to_string().as_bytes());
         hasher.update([0]);
         hasher.update(asset.sha256.as_bytes());
-        hasher.update([b'\n']);
+        hasher.update(b"\n");
     }
     hex::encode(hasher.finalize())
 }
@@ -7805,7 +7806,7 @@ jobs:
     #[test]
     fn native_smoke_pins_match_recorded_native_observations() {
         let evidence: Value = serde_json::from_str(include_str!(
-            "../fixtures/native-smoke-v0.8.0-observations.json"
+            "../fixtures/native-smoke-v0.8.0-rust-1.101.0-observations.json"
         ))
         .unwrap();
         assert_eq!(evidence["version"], VERSION);
@@ -7820,24 +7821,24 @@ jobs:
             let observed = observations[0];
             let (run, job, source_commit) = match *target {
                 "aarch64-apple-darwin" => (
-                    51824086331_u64,
-                    160217527737_u64,
-                    "fbb7420eb702df1f0e60d065867fdb49cf4dc830",
+                    51846103280_u64,
+                    160292557855_u64,
+                    "ca1031d62fbddc9211953903690abb2674beda57",
                 ),
                 "aarch64-unknown-linux-gnu" => (
-                    51824086331_u64,
-                    160217527631_u64,
-                    "fbb7420eb702df1f0e60d065867fdb49cf4dc830",
+                    51846103280_u64,
+                    160287891244_u64,
+                    "ca1031d62fbddc9211953903690abb2674beda57",
                 ),
                 "x86_64-pc-windows-msvc" => (
-                    51824086331_u64,
-                    160217527519_u64,
-                    "fbb7420eb702df1f0e60d065867fdb49cf4dc830",
+                    51846103280_u64,
+                    160292557923_u64,
+                    "ca1031d62fbddc9211953903690abb2674beda57",
                 ),
                 "x86_64-unknown-linux-gnu" => (
-                    51824086331_u64,
-                    160217527526_u64,
-                    "fbb7420eb702df1f0e60d065867fdb49cf4dc830",
+                    51846103280_u64,
+                    160292557832_u64,
+                    "ca1031d62fbddc9211953903690abb2674beda57",
                 ),
                 _ => panic!("missing recorded native job for {target}"),
             };
@@ -8285,7 +8286,7 @@ jobs:
     #[test]
     fn rust_worker_handshake_captures_the_exact_backend_compatibility_unit() -> Result<()> {
         let parsed = parse_worker_handshake(
-            "depgraph-rust-worker 0.5.0 (protocol 1.0; rust-analyzer 0.0.330; rust-analyzer-revision 8954b66d43225e62c92e8bbcc8500191b5cceb1e; salsa 0.26.1)",
+            "depgraph-rust-worker 0.5.0 (protocol 1.0; rust-analyzer 0.0.373; rust-analyzer-revision 93f48034d8e96a3428438ad77da548025550bf84; salsa 0.28.7)",
         )
         .expect("valid Rust worker handshake");
         assert_eq!(parsed.name, "depgraph-rust-worker");
@@ -8294,19 +8295,19 @@ jobs:
         let backend = rust_backend_from_handshake(&parsed)?;
         verify_rust_backend(&backend)?;
         assert_eq!(backend.kind, "rust-analyzer-library");
-        assert_eq!(backend.version, "0.0.330");
-        assert_eq!(backend.revision, "8954b66d43225e62c92e8bbcc8500191b5cceb1e");
-        assert_eq!(backend.salsa_version, "0.26.1");
+        assert_eq!(backend.version, "0.0.373");
+        assert_eq!(backend.revision, "93f48034d8e96a3428438ad77da548025550bf84");
+        assert_eq!(backend.salsa_version, "0.28.7");
         Ok(())
     }
 
     #[test]
     fn rust_worker_handshake_rejects_missing_duplicate_or_unknown_backend_fields() {
         for handshake in [
-            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.330; salsa 0.26.1)",
-            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.330; rust-analyzer 0.0.330; rust-analyzer-revision rev; salsa 0.26.1)",
-            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.330; rust-analyzer-revision rev; salsa 0.26.1; sysroot system)",
-            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.330; salsa 0.26.1; rust-analyzer-revision rev)",
+            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.373; salsa 0.28.7)",
+            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.373; rust-analyzer 0.0.373; rust-analyzer-revision rev; salsa 0.28.7)",
+            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.373; rust-analyzer-revision rev; salsa 0.28.7; sysroot system)",
+            "depgraph-rust-worker 0.1.0 (protocol 1.0; rust-analyzer 0.0.373; salsa 0.28.7; rust-analyzer-revision rev)",
         ] {
             let parsed = parse_worker_handshake(handshake);
             assert!(
@@ -8373,9 +8374,9 @@ jobs:
     fn rust_backend_manifest_rejects_unknown_compatibility_fields() {
         let result = serde_json::from_value::<WorkerBackend>(json!({
             "kind": "rust-analyzer-library",
-            "version": "0.0.330",
-            "revision": "8954b66d43225e62c92e8bbcc8500191b5cceb1e",
-            "salsa_version": "0.26.1",
+            "version": "0.0.373",
+            "revision": "93f48034d8e96a3428438ad77da548025550bf84",
+            "salsa_version": "0.28.7",
             "undeclared_backend_input": "system"
         }));
         assert!(result.is_err());
@@ -8384,31 +8385,31 @@ jobs:
     fn rust_analyzer_metadata() -> serde_json::Value {
         json!({
             "metadata": {"depgraph": {"rust-analyzer": {
-                "crate-version": "0.0.330",
-                "revision": "8954b66d43225e62c92e8bbcc8500191b5cceb1e",
-                "salsa-version": "0.26.1"
+                "crate-version": "0.0.373",
+                "revision": "93f48034d8e96a3428438ad77da548025550bf84",
+                "salsa-version": "0.28.7"
             }}},
             "packages": [
                 {
                     "name": "depgraph-rust-worker",
                     "source": null,
                     "dependencies": [
-                        {"name":"ra_ap_hir","req":"=0.0.330","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"ra_ap_ide_db","req":"=0.0.330","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"ra_ap_syntax","req":"=0.0.330","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"ra_ap_vfs","req":"=0.0.330","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"salsa","req":"=0.26.1","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"salsa-macro-rules","req":"=0.26.1","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
-                        {"name":"salsa-macros","req":"=0.26.1","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]}
+                        {"name":"ra_ap_hir","req":"=0.0.373","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"ra_ap_ide_db","req":"=0.0.373","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"ra_ap_syntax","req":"=0.0.373","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"ra_ap_vfs","req":"=0.0.373","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"salsa","req":"=0.28.7","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"salsa-macro-rules","req":"=0.28.7","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]},
+                        {"name":"salsa-macros","req":"=0.28.7","kind":null,"source":"registry+test","optional":false,"uses_default_features":true,"features":[]}
                     ]
                 },
-                {"name":"ra_ap_hir","version":"0.0.330","source":"registry+test"},
-                {"name":"ra_ap_ide_db","version":"0.0.330","source":"registry+test"},
-                {"name":"ra_ap_syntax","version":"0.0.330","source":"registry+test"},
-                {"name":"ra_ap_vfs","version":"0.0.330","source":"registry+test"},
-                {"name":"salsa","version":"0.26.1","source":"registry+test"},
-                {"name":"salsa-macro-rules","version":"0.26.1","source":"registry+test"},
-                {"name":"salsa-macros","version":"0.26.1","source":"registry+test"}
+                {"name":"ra_ap_hir","version":"0.0.373","source":"registry+test"},
+                {"name":"ra_ap_ide_db","version":"0.0.373","source":"registry+test"},
+                {"name":"ra_ap_syntax","version":"0.0.373","source":"registry+test"},
+                {"name":"ra_ap_vfs","version":"0.0.373","source":"registry+test"},
+                {"name":"salsa","version":"0.28.7","source":"registry+test"},
+                {"name":"salsa-macro-rules","version":"0.28.7","source":"registry+test"},
+                {"name":"salsa-macros","version":"0.28.7","source":"registry+test"}
             ]
         })
     }
@@ -8590,11 +8591,11 @@ jobs:
     #[test]
     fn rust_analyzer_dependency_gate_rejects_non_exact_direct_requirements() {
         let mut metadata = rust_analyzer_metadata();
-        metadata["packages"][0]["dependencies"][0]["req"] = json!("^0.0.330");
+        metadata["packages"][0]["dependencies"][0]["req"] = json!("^0.0.373");
         let error = verify_rust_analyzer_dependencies(&metadata)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("pinned to =0.0.330"), "{error}");
+        assert!(error.contains("pinned to =0.0.373"), "{error}");
     }
 
     #[test]
@@ -8605,7 +8606,7 @@ jobs:
             .unwrap()
             .push(json!({
                 "name": "ra_ap_base_db",
-                "req": "=0.0.330",
+                "req": "=0.0.373",
                 "kind": null,
                 "source": "registry+test",
                 "optional": false,
@@ -8625,7 +8626,7 @@ jobs:
         let error = verify_rust_analyzer_dependencies(&metadata)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("registry version 0.0.330"), "{error}");
+        assert!(error.contains("registry version 0.0.373"), "{error}");
     }
 
     #[test]
@@ -8643,7 +8644,7 @@ jobs:
         let mut metadata = rust_analyzer_metadata();
         metadata["packages"].as_array_mut().unwrap().push(json!({
             "name": "ra_ap_project_model",
-            "version": "0.0.330",
+            "version": "0.0.373",
             "source": "registry+test"
         }));
         let error = verify_rust_analyzer_dependencies(&metadata)

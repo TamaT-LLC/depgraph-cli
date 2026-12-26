@@ -38,8 +38,8 @@ jobs:
         with:
           node-version: 24.18.0
       - run: node --test npm/test/*.test.mjs scripts/tests/agent-dogfood.test.mjs scripts/tests/release-post-publish-canary.test.mjs scripts/tests/homebrew-tap.test.mjs scripts/tests/ci-affected-scope.test.mjs scripts/tests/pr-impact.test.mjs
-      - run: rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy
-      - run: rustup default 1.93.1
+      - run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy
+      - run: rustup default 1.101.0
       # rust-cache hashes every installed toolchain into its restore key, so the
       # runner image's preinstalled stable would change the key on each image
       # update even though the build only uses the pinned toolchain.
@@ -275,9 +275,9 @@ jobs:
       # job's wall clock, while this job finishes early; keeping it inside an
       # existing job keeps these integration checks inside the Web job.
       - if: steps.decide.outputs.run == 'true'
-        run: rustup toolchain install 1.93.1 --profile minimal
+        run: rustup toolchain install 1.101.0 --profile minimal
       - if: steps.decide.outputs.run == 'true'
-        run: rustup default 1.93.1
+        run: rustup default 1.101.0
       # See the `rust` job for why the image's stable toolchain is removed.
       - if: steps.decide.outputs.run == 'true'
         run: rustup toolchain uninstall stable
@@ -353,9 +353,9 @@ jobs:
         if: steps.decide.outputs.run != 'true'
         run: echo "Skipping compiler-precise-hostile (no relevant path changes)"
       - if: steps.decide.outputs.run == 'true'
-        run: rustup toolchain install 1.93.1 --profile minimal
+        run: rustup toolchain install 1.101.0 --profile minimal
       - if: steps.decide.outputs.run == 'true'
-        run: rustup default 1.93.1
+        run: rustup default 1.101.0
       # See the `rust` job for why the image's stable toolchain is removed.
       - if: steps.decide.outputs.run == 'true'
         run: rustup toolchain uninstall stable
@@ -486,8 +486,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install 1.93.1 --profile minimal
-      - run: rustup default 1.93.1
+      - run: rustup toolchain install 1.101.0 --profile minimal
+      - run: rustup default 1.101.0
       # See the `rust` job for why the image's stable toolchain is removed.
       - run: rustup toolchain uninstall stable
       # See the `rust` job for why only the profile tables are hashed.
@@ -539,9 +539,9 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            # Rust 1.93 enables its self-contained rust-lld by default on this
-            # target. Repeated large debug relinks crash that linker with
-            # SIGBUS on ubuntu-24.04, so use rustc's stable opt-out and the
+            # Rust enables its self-contained rust-lld by default on this target.
+            # Repeated large debug relinks crashed the one in 1.93 with SIGBUS
+            # on ubuntu-24.04 (not re-checked on later versions), so use rustc's stable opt-out and the
             # runner's system linker for the entire job/fingerprint.
             rustflags: -C linker-features=-lld
           - os: macos-15
@@ -560,8 +560,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install 1.93.1 --profile minimal --component rust-src
-      - run: rustup default 1.93.1
+      - run: rustup toolchain install 1.101.0 --profile minimal --component rust-src
+      - run: rustup default 1.101.0
       # See the `rust` job for why the image's stable toolchain is removed.
       - run: rustup toolchain uninstall stable
       # See the `rust` job for why only the profile tables are hashed.
@@ -1067,8 +1067,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install 1.93.1 --profile minimal --component rust-src
-      - run: rustup default 1.93.1
+      - run: rustup toolchain install 1.101.0 --profile minimal --component rust-src
+      - run: rustup default 1.101.0
       # See the `rust` job for why the image's stable toolchain is removed.
       - run: rustup toolchain uninstall stable
       # See the `rust` job for why only the profile tables are hashed.
@@ -1569,8 +1569,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install 1.93.1 --profile minimal --component rust-src
-      - run: rustup default 1.93.1
+      - run: rustup toolchain install 1.101.0 --profile minimal --component rust-src
+      - run: rustup default 1.101.0
       # See the `rust` job for why the image's stable toolchain is removed.
       - run: rustup toolchain uninstall stable
       # See the `rust` job for why only the profile tables are hashed.
@@ -1644,9 +1644,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: workers/web/pnpm-lock.yaml
       - if: steps.decide.outputs.run == 'true'
-        run: rustup toolchain install 1.93.1 --profile minimal
+        run: rustup toolchain install 1.101.0 --profile minimal
       - if: steps.decide.outputs.run == 'true'
-        run: rustup default 1.93.1
+        run: rustup default 1.101.0
       # See the `rust` job for why the image's stable toolchain is removed.
       - if: steps.decide.outputs.run == 'true'
         run: rustup toolchain uninstall stable

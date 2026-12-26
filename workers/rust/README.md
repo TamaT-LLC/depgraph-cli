@@ -108,11 +108,10 @@ no-download/no-project-write boundary with timeout and output limits.
 ## Selected semantic backend
 
 The selected semantic backend is an exact-pinned set of rust-analyzer library
-crates linked into `depgraph-rust-worker`: `ra_ap_* = 0.0.330`, from upstream
-revision `8954b66d43225e62c92e8bbcc8500191b5cceb1e`, with the Salsa dependency
-set pinned to `0.26.1`. Version `0.0.331` was evaluated and rejected because
-its HIR type crate uses unstable if-let guards and does not compile with the
-verified Rust `1.93.1` baseline.
+crates linked into `depgraph-rust-worker`: `ra_ap_* = 0.0.373`, from upstream
+revision `93f48034d8e96a3428438ad77da548025550bf84`, with the Salsa dependency
+set pinned to `0.28.7`. Building it needs Rust `1.98` or newer, which the
+verified Rust `1.101.0` baseline satisfies.
 
 The original smoke scaffold lowers only caller-supplied bytes through virtual
 `/lib.rs`. The completed safe project-model slice generalizes that boundary to
@@ -135,8 +134,12 @@ Neither path discovers a Cargo workspace or reads a repository file on demand.
 The project model does not load `rust-project.json`, `.cargo/config*`, project
 or system sysroot/registry source, build output, or proc-macro libraries, and
 it does not run build scripts or child processes. The only admitted
-non-repository source is the core-verified bundled sysroot data tree. The
-implemented semantic pass emits stable named/local and bundled-sysroot symbol
+non-repository source is the core-verified bundled sysroot data tree. When it is
+unavailable, the worker adds the lang item declarations compiled into it
+(`src/hir_desugar_items.rs`), because rust-analyzer otherwise drops `for`, `?`,
+and most range expressions together with the calls inside.
+
+The implemented semantic pass emits stable named/local and bundled-sysroot symbol
 and type identities, definition relations, HIR-resolved import/re-export and
 `extern crate` sites, signature/field/bound/type-alias/body `type_uses`, and
 exact/candidate call sites into an isolated delta. Each HIR-refined dependency
@@ -179,10 +182,7 @@ rust-analyzer finds in a loaded crate, and the files that these name in a litera
 code that another cfg disables is ignored. Uses
 of a package that was left out stay unresolved, except that a name imported from
 it can resolve to a std prelude item or a dependency of the same name, as it can
-for any crate outside the model. The value of
-`target_has_atomic_primitive_alignment`, which Rust `1.93.1` does not set yet,
-comes from the target table and is listed in `RUST_HIR_COMPILER_CFG_ASSUMED`
-with the same reason.
+for any crate outside the model.
 Other built-in attributes remain explicit `unsupported_attribute` boundaries
 until their shape, value, and placement have an attribute-specific validator;
 generic `syn::Meta` parse success alone never permits `semantic-complete`. A
@@ -279,10 +279,10 @@ a malformed worker result, or a failed retry is a worker failure; the core
 preserves other adapter results and records the overall scan as partial with
 exit code `3`.
 
-Issue #146 ships the Rust `1.93.1` standard-library source from the pinned
+Issue #146 ships the Rust `1.101.0` standard-library source from the pinned
 `rust-src` component as the whole-tree-checked `rust-stdlib-source` `data-tree`.
 Its release identity includes rustc commit
-`01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf`, normalized layout, root, license,
+`4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25`, normalized layout, root, license,
 SBOM package, and complete-tree digest. Missing, added, modified, symlinked, or
 toolchain-mismatched content fails closed. Issue #147 consumes that tree only
 after core attestation, rechecks its pinned `SOURCE.json`, maps `core`, `alloc`,
@@ -309,11 +309,11 @@ Their side effects are covered by the armed fixture under
 
 ## Toolchain compatibility
 
-The current verified Rust baseline is `1.93.1`. Syntax inventory remains
+The current verified Rust baseline is `1.101.0`. Syntax inventory remains
 best-effort outside that baseline. The worker records the neutral host-default
 `rustc` and Cargo observation, but HIR eligibility does not depend on that
 default remaining pinned. It first asks Rustup for the already-installed exact
-`1.93.1` pair with `RUSTUP_AUTO_INSTALL=0`, confines both paths to the external
+`1.101.0` pair with `RUSTUP_AUTO_INSTALL=0`, confines both paths to the external
 Rustup toolchain store, and verifies release, commit, host, and executable
 SHA-256 before and after confined Cargo metadata. It falls back to the neutral
 host pair only when that pair itself is the exact baseline. No toolchain is
@@ -325,10 +325,10 @@ tree is additionally required for exact standard-library resolution and
 
 | Project/toolchain state | Current result | Semantic completeness / release status |
 | --- | --- | --- |
-| Exact `1.93.1`, supported target, complete confined crate graph, and core-attested bundled sysroot | Static syntax graph plus HIR definitions, refined imports/re-exports/`extern crate`, `type_uses`, exact/candidate calls, and exact `std` / `core` / `alloc` targets | `semantic-complete` only with `syntax-complete`, exact compatible HIR, confined metadata, attested sysroot, `ready` / `emitted`, issue count `0`, and skipped / unsupported / candidates / external / unresolved all `0`; source/development runs retain syntax/local HIR but never promote an unattested sysroot |
+| Exact `1.101.0`, supported target, complete confined crate graph, and core-attested bundled sysroot | Static syntax graph plus HIR definitions, refined imports/re-exports/`extern crate`, `type_uses`, exact/candidate calls, and exact `std` / `core` / `alloc` targets | `semantic-complete` only with `syntax-complete`, exact compatible HIR, confined metadata, attested sysroot, `ready` / `emitted`, issue count `0`, and skipped / unsupported / candidates / external / unresolved all `0`; source/development runs retain syntax/local HIR but never promote an unattested sysroot |
 | No project toolchain declaration, newer host default, exact baseline already installed | The raw host observation remains visible, while the installed verified pair emits the import/type/call graph | Eligible when the effective pair and every other completeness input are verified |
-| No compatible installed or host-default pair | Static syntax graph with `RUST_HIR_TOOLCHAIN_UNSUPPORTED` and the exact `rustup toolchain install 1.93.1 --profile minimal --component rust-src` remediation | Syntax fallback; Rustup auto-install remains disabled |
-| Another Rust release declared (`stable`, `beta`, `nightly`, `1.93`, `1.101.0`, optionally with a date), exact baseline already installed | The installed verified pair emits the import/type/call graph; `RUST_TOOLCHAIN_BEST_EFFORT` names the declared channel | Never `semantic-complete`: coverage records `rust-toolchain-differs-from-baseline`, because the declared release and its standard library can differ from the baseline |
+| No compatible installed or host-default pair | Static syntax graph with `RUST_HIR_TOOLCHAIN_UNSUPPORTED` and the exact `rustup toolchain install 1.101.0 --profile minimal --component rust-src` remediation | Syntax fallback; Rustup auto-install remains disabled |
+| Another Rust release declared (`stable`, `beta`, `nightly`, `1.101`, `1.93.1`, optionally with a date), exact baseline already installed | The installed verified pair emits the import/type/call graph; `RUST_TOOLCHAIN_BEST_EFFORT` names the declared channel | Never `semantic-complete`: coverage records `rust-toolchain-differs-from-baseline`, because the declared release and its standard library can differ from the baseline |
 | Any other channel name declared, such as a custom toolchain | `RUST_TOOLCHAIN_BEST_EFFORT` and `RUST_HIR_TOOLCHAIN_UNSUPPORTED`; static syntax graph | Syntax fallback; never HIR-eligible, because the language and standard library behind the name are unknown |
 | Malformed declaration, unreadable file, or external symlink | Static syntax graph with `RUST_TOOLCHAIN_INVALID` and `RUST_HIR_TOOLCHAIN_UNSUPPORTED` | Fail-closed syntax fallback; never HIR-eligible |
 | Cargo preflight rejects the input, mirror/DTO validation fails, or frozen/offline Cargo is unavailable | `CARGO_METADATA_FALLBACK`; static manifest, syntax graph, and file ledger are retained | Syntax fallback for the packages of that workspace only, with a stable coverage reason; raw Cargo stderr and temporary paths are not exposed |
@@ -379,7 +379,7 @@ values are outcome-dependent; fallback paths retain the syntax-only values.
 | `rust_hir_sysroot_file_count` | Number of bounded UTF-8 `.rs` files in the admitted `core` / `alloc` / `std` inventory |
 | `rust_hir_sysroot_crate_count` | `3` for the admitted `core` / `alloc` / `std` crate graph; otherwise `0` |
 | `rust_hir_sysroot_contract_version` | `rust-src-data-tree-v1` |
-| `rust_hir_sysroot_component_version` | `1.93.1+rustc.01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf` |
+| `rust_hir_sysroot_component_version` | `1.101.0+rustc.4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25` |
 | `rust_hir_sysroot_source_layout` | `rustup-rust-src-library-v1` |
 | `rust_hir_semantic_node_count` | Number of HIR nodes emitted by the current slice, including deterministic external/unresolved sentinels |
 | `rust_hir_semantic_relation_count` | Number of semantic structural and dependency edges emitted by the current slice |
@@ -411,10 +411,10 @@ remain equal.
 | `rust_hir_cfg_profile` | `debug-unwind`; cfg-affecting custom Cargo profile overrides are typed unsupported input |
 | `rust_mode` | Selected safe project mode: `check`, `build`, or `test` |
 | `rust_hir_integration_policy` | `pinned-rust-analyzer-library` |
-| `rust_analyzer_version` | `0.0.330` |
-| `rust_analyzer_revision` | `8954b66d43225e62c92e8bbcc8500191b5cceb1e` |
-| `rust_analyzer_salsa_version` | `0.26.1` |
-| `rust_toolchain_baseline` | `1.93.1` |
+| `rust_analyzer_version` | `0.0.373` |
+| `rust_analyzer_revision` | `93f48034d8e96a3428438ad77da548025550bf84` |
+| `rust_analyzer_salsa_version` | `0.28.7` |
+| `rust_toolchain_baseline` | `1.101.0` |
 | `rust_toolchain_probe_status` | Raw neutral system probe: `compatible`, `unsupported`, or `unavailable` |
 | `rust_hir_toolchain_status` | Effective HIR gate after combining the raw probe and project declaration |
 | `rust_hir_toolchain_selection` | `installed-verified-baseline`, `host-default`, or fail-closed `unavailable` |
@@ -508,7 +508,7 @@ missing, added, modified, or symlinked content must be rejected before the
 worker starts. The implemented runtime-component schema distinguishes an
 `executable-tree`, which requires an executable entrypoint, from a `data-tree`,
 whose entrypoint is optional. The current archive includes the pinned Rust
-`1.93.1` `rust-src` library tree at `libexec/rust-sysroot`, records its complete
+`1.101.0` `rust-src` library tree at `libexec/rust-sysroot`, records its complete
 license/SBOM identity, and never searches for project or system replacements.
 
 An upgrade changes the Rust baseline, rustc/Cargo commit matrix,
@@ -580,7 +580,7 @@ scan boundary:
    builds remain `release-gate-pending`; only core-attested archives emit
    `release-gate-verified`.
 9. **Completed 2026-07-25 — package the Rust sysroot (Issue #146):** normalize
-   the exact Rust `1.93.1` `rust-src` library tree into a licensed/SBOM-recorded
+   the exact baseline `rust-src` library tree into a licensed/SBOM-recorded
    data-tree compatibility unit, pin its source identity and complete-tree
    digest, and reject missing, added, tampered, symlinked, or cross-target
    inconsistent inputs before worker launch.

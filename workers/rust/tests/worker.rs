@@ -1545,6 +1545,77 @@ pub fn borrowed<'a>(value: &'a u8) -> Borrowed<'a, u8> {
 }
 
 #[test]
+fn only_calls_dispatched_by_a_trait_object_skip_generic_instances() {
+    const TRAITS: &str = concat!(
+        "pub trait Base { fn base<'a>(&'a self) -> &'a u8; }\n",
+        "pub trait Derived: Base { fn derived(&self); }\n",
+        "pub trait Extension { fn extend(&self) {} }\n",
+        "impl<T: ?Sized> Extension for T {}\n",
+    );
+    for (call, reported) in [
+        ("value.derived();", false),
+        ("value.base();", false),
+        ("value.extend();", true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("trait-objects");
+        write_minimal_crate(
+            &root,
+            "trait-objects",
+            &format!("{TRAITS}pub fn run(value: &dyn Derived) {{ {call} }}\n"),
+        );
+
+        let result = scan(&root).unwrap();
+        // An instance on a trait object cannot be represented, so it is reported.
+        assert_eq!(
+            result.diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    diagnostic.code.as_str(),
+                    "RUST_HIR_GENERIC_INSTANCE_UNREPRESENTABLE"
+                        | "RUST_HIR_LIFETIME_GENERIC_INSTANCE_SKIPPED"
+                )
+            }),
+            reported,
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn calls_inside_desugared_expressions_resolve_without_a_sysroot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("desugared-calls");
+    let body = concat!(
+        "for _ in callee() { callee(); }\n",
+        "callee()?;\n",
+        "callee()..callee();\n",
+        "callee()..;\n",
+        "..callee();\n",
+        "..=callee();\n",
+        "callee()..=callee();\n",
+    );
+    for crate_attribute in ["", "#![feature(new_range)]\n"] {
+        write_minimal_crate(
+            &root,
+            "desugared-calls",
+            &format!("{crate_attribute}fn callee() -> u8 {{ 0 }}\npub fn run() {{\n{body}}}\n"),
+        );
+
+        let result = scan(&root).unwrap();
+        let exact_calls = result
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls" && edge.precision == Precision::Exact)
+            .count();
+        assert_eq!(
+            exact_calls,
+            body.matches("callee()").count(),
+            "crate attribute: {crate_attribute:?}"
+        );
+    }
+}
+
+#[test]
 fn extracts_cargo_targets_conditions_modules_and_safe_mode_sites() {
     let result = scan(&fixture()).unwrap();
     assert!(
@@ -1912,7 +1983,7 @@ fn armed_security_fixture_proves_safe_scan_does_not_execute_project_code() {
         .args(["check", "--offline", "--locked"])
         .current_dir(&armed_copy)
         .env_remove("RUSTC_WRAPPER")
-        .env("RUSTUP_TOOLCHAIN", "1.93.1")
+        .env("RUSTUP_TOOLCHAIN", "1.101.0")
         .env("CARGO_TARGET_DIR", temp.path().join("armed-target"))
         .status()
         .unwrap();
@@ -1997,13 +2068,13 @@ fn missing_cargo_preserves_static_syntax_graph_without_semantic_completeness() {
     );
     assert_eq!(
         profile.properties["rust_hir_toolchain_remediation"],
-        "rustup toolchain install 1.93.1 --profile minimal --component rust-src"
+        "rustup toolchain install 1.101.0 --profile minimal --component rust-src"
     );
     assert!(validated.diagnostics.values().any(|diagnostic| {
         diagnostic.code == "RUST_HIR_TOOLCHAIN_UNSUPPORTED"
             && diagnostic
                 .message
-                .contains("rustup toolchain install 1.93.1 --profile minimal --component rust-src")
+                .contains("rustup toolchain install 1.101.0 --profile minimal --component rust-src")
     }));
     assert_eq!(profile.properties["syntax_fallback"], "enabled");
     assert!(validated.nodes.values().any(|node| node.kind == "module"));
@@ -2518,7 +2589,7 @@ fn default_rust_profile_has_stable_hashed_host_identity() {
         for tool in ["rustc", "cargo"] {
             assert_eq!(
                 first.properties["rust_hir_toolchain_attestation"][tool]["release"],
-                "1.93.1"
+                "1.101.0"
             );
             assert!(
                 first.properties["rust_hir_toolchain_attestation"][tool]["sha256"]
@@ -2564,7 +2635,7 @@ fn default_rust_profile_has_stable_hashed_host_identity() {
         "absent"
     );
     assert_eq!(first.properties["rust_hir_scaffold"], "available");
-    assert_eq!(first.properties["rust_toolchain_baseline"], "1.93.1");
+    assert_eq!(first.properties["rust_toolchain_baseline"], "1.101.0");
     assert_eq!(
         first.properties["crate_graph_source_policy"],
         "confined-cargo-metadata-or-static-manifest"
@@ -3227,11 +3298,11 @@ fn hir_analyzes_a_repository_that_declares_another_rust_release_without_claiming
 
     // The first case shows whether this host has the verified toolchain.
     for (channel, semantic_complete) in [
-        ("1.93.1", true),
+        ("1.101.0", true),
         ("stable", false),
-        ("1.93", false),
-        ("1.94.0", false),
-        ("1.101.0", false),
+        ("1.101", false),
+        ("1.93.1", false),
+        ("1.102.0", false),
         ("nightly-2026-12-01", false),
     ] {
         // Rustup reads the same TOML from either file name.
@@ -3258,7 +3329,7 @@ fn hir_analyzes_a_repository_that_declares_another_rust_release_without_claiming
         let validated = validate_safe_semantic_ndjson(Cursor::new(output.stdout))
             .unwrap_or_else(|error| panic!("{channel} stream must validate: {error}"));
         let profile = validated.profiles.values().next().unwrap();
-        if channel == "1.93.1" && profile.properties["rust_hir_toolchain_status"] != "compatible" {
+        if channel == "1.101.0" && profile.properties["rust_hir_toolchain_status"] != "compatible" {
             // Hosts without the verified toolchain never reach the HIR backend.
             return;
         }
@@ -4735,7 +4806,6 @@ fn cfg_diagnostics(result: &depgraph_rust_worker::ScanResult) -> Vec<String> {
             matches!(
                 diagnostic.code.as_str(),
                 "RUST_HIR_CUSTOM_CFG_UNSET"
-                    | "RUST_HIR_COMPILER_CFG_ASSUMED"
                     | "RUST_HIR_PACKAGE_CFG_UNDETERMINED"
                     | "RUST_HIR_INPUT_UNSUPPORTED"
                     | "RUST_HIR_CRATE_GRAPH_UNAVAILABLE"
@@ -5163,24 +5233,27 @@ fn issue_797_uses_of_a_left_out_package_are_unresolved() {
 }
 
 #[test]
-fn issue_797_a_cfg_newer_than_the_baseline_compiler_is_reported() {
-    for (key, expected) in [
-        (
-            "target_has_atomic_primitive_alignment",
-            vec!["RUST_HIR_COMPILER_CFG_ASSUMED b/Cargo.toml"],
-        ),
-        ("target_has_atomic_equal_alignment", Vec::new()),
+fn issue_797_atomic_alignment_cfgs_need_no_assumption() {
+    // Rust 1.93.1 set `equal`. The pinned compiler sets only `primitive`.
+    for (key, called) in [
+        ("target_has_atomic_primitive_alignment", "set"),
+        ("target_has_atomic_equal_alignment", "unset"),
     ] {
         let temp = tempfile::tempdir().unwrap();
         write_workspace_with_sibling(
             temp.path(),
             SIBLING_MANIFEST,
-            &format!("#[cfg({key} = \"64\")] pub fn g() {{}}\n"),
+            &format!(
+                "fn set() {{}}\nfn unset() {{}}\n\
+                 #[cfg({key} = \"64\")] pub fn g() {{ set(); }}\n\
+                 #[cfg(not({key} = \"64\"))] pub fn g() {{ unset(); }}\n"
+            ),
         );
         let result = scan(temp.path()).unwrap();
-        assert_eq!(cfg_diagnostics(&result), expected, "{key}");
+        assert_eq!(cfg_diagnostics(&result), Vec::<String>::new(), "{key}");
         assert_eq!(
-            result.profile.properties["rust_hir_project_crate_count"], 2,
+            resolved_calls(&result),
+            [("a/src/lib.rs", "dep::f"), ("b/src/lib.rs", called)],
             "{key}"
         );
     }

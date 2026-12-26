@@ -1476,21 +1476,18 @@ fn validate_unit_output(
                     }
                 }
             }
-            Some("file_completed") => {
-                if !event["path"].as_str().is_some_and(owns) {
-                    anyhow::bail!("worker file coverage escapes the requested analysis unit");
-                }
+            Some("file_completed") if !event["path"].as_str().is_some_and(owns) => {
+                anyhow::bail!("worker file coverage escapes the requested analysis unit");
             }
-            Some("dependency_site") => {
+            Some("dependency_site")
                 if event["site"]["evidence"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|evidence| evidence["path"].as_str())
-                    .any(|path| !owns(path))
-                {
-                    anyhow::bail!("worker dependency source escapes the requested analysis unit");
-                }
+                    .any(|path| !owns(path)) =>
+            {
+                anyhow::bail!("worker dependency source escapes the requested analysis unit");
             }
             _ => {}
         }

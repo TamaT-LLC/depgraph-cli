@@ -458,18 +458,26 @@ fn development_executable(
     basename: &str,
 ) -> Result<VerifiedRunnerExecutable, RunnerLaunchError> {
     let file_name = executable_name(basename);
-    let mut candidates = vec![executable_dir.join(&file_name)];
-    if executable_dir
-        .file_name()
-        .is_some_and(|name| name == "deps")
-        && let Some(parent) = executable_dir.parent()
-    {
-        candidates.push(parent.join(&file_name));
-    }
-    candidates
+    [Some(executable_dir), cargo_profile_dir(executable_dir)]
         .into_iter()
-        .find_map(|candidate| verify_runner_file(&candidate, None).ok())
+        .flatten()
+        .find_map(|dir| verify_runner_file(&dir.join(&file_name), None).ok())
         .ok_or(RunnerLaunchError::Resolution)
+}
+
+/// Directory that holds the workspace binaries, seen from the directory of a
+/// test executable. Cargo puts test executables in `<profile>/deps`, and since
+/// 1.100 in `<profile>/build/<package>/<hash>/out`.
+fn cargo_profile_dir(executable_dir: &Path) -> Option<&Path> {
+    match executable_dir.file_name()?.to_str()? {
+        "deps" => executable_dir.parent(),
+        "out" => executable_dir
+            .ancestors()
+            .nth(3)
+            .filter(|dir| dir.ends_with("build"))?
+            .parent(),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -973,6 +981,30 @@ mod tests {
             resolve_for_executable(&current),
             Err(RunnerLaunchError::Resolution)
         ));
+    }
+
+    #[test]
+    fn development_resolution_finds_the_runner_from_the_cargo_1_100_test_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = root.path().join(executable_name(RUNNER_BASENAME));
+        write_test_executable(&runner);
+
+        for (test_dir, found) in [
+            ("build/depgraph-operation/0123456789abcdef/out", true),
+            ("other/depgraph-operation/0123456789abcdef/out", false),
+            ("build/depgraph-operation/out", false),
+        ] {
+            let test_dir = root.path().join(test_dir);
+            std::fs::create_dir_all(&test_dir).unwrap();
+            let current = test_dir.join("operation-tests");
+            write_test_executable(&current);
+            assert_eq!(
+                resolve_for_executable(&current).is_ok(),
+                found,
+                "{}",
+                test_dir.display()
+            );
+        }
     }
 
     #[cfg(unix)]

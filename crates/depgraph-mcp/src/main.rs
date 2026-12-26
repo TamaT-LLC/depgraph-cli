@@ -2987,27 +2987,27 @@ fn execute_operation_tool(
 
     match tool {
         "operation_get" => {
-            let manager = OperationManager::open(config).map_err(&journal_failure)?;
+            let manager = OperationManager::open(config).map_err(journal_failure)?;
             let operation = manager
                 .get_with_clock(&operation_id, || system_now_ms().unwrap_or(now_ms))
-                .map_err(&journal_failure)?;
+                .map_err(journal_failure)?;
             map_operation_success(repository_id, &operation)
         }
         "operation_result" => {
-            let manager = OperationManager::open(config).map_err(&journal_failure)?;
+            let manager = OperationManager::open(config).map_err(journal_failure)?;
             let result = manager
                 .result_with_clock(&operation_id, || system_now_ms().unwrap_or(now_ms))
-                .map_err(&journal_failure)?;
+                .map_err(journal_failure)?;
             map_terminal_operation_result(repository_id, &result)
         }
         "operation_cancel" => {
-            let mut manager = OperationManager::open(config).map_err(&journal_failure)?;
+            let mut manager = OperationManager::open(config).map_err(journal_failure)?;
             manager
                 .cancel_with_clock(&operation_id, || system_now_ms().unwrap_or(now_ms))
-                .map_err(&journal_failure)?;
+                .map_err(journal_failure)?;
             let operation = manager
                 .get_with_clock(&operation_id, || system_now_ms().unwrap_or(now_ms))
-                .map_err(&journal_failure)?;
+                .map_err(journal_failure)?;
             map_operation_success(repository_id, &operation)
         }
         _ => Err(ToolExecutionFailure::Service(
@@ -3030,7 +3030,7 @@ fn map_terminal_operation_result(
             let contract = PortableTerminalOutputContract::for_originating_tool(
                 result.operation_kind().as_str(),
             )
-            .ok_or_else(&journal_failure)?;
+            .ok_or_else(journal_failure)?;
             let output = contract
                 .deserialize(payload.value().clone())
                 .map_err(|_| journal_failure())?;
