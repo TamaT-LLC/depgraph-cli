@@ -3030,17 +3030,19 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
             return vec![module];
         }
         let without_query = module.split(['?', '#']).next().unwrap_or(&module);
-        // A `#` or `?` can also belong to the name.
-        let files = [module.as_str(), without_query]
-            .into_iter()
-            .map(|named| module_files(root, path, named))
-            .find(|files| !files.is_empty());
         // A directory can have an entry or an index file. Nothing else is named until
         // it is there, so that the unit runs again when it appears.
-        files.unwrap_or_else(|| {
-            let directory = metadata_beside(root, path, without_query);
-            directory.map(|_| module.clone()).into_iter().collect()
-        })
+        let is_directory =
+            metadata_beside(root, path, without_query).is_some_and(|metadata| !metadata.is_file());
+        // A `#` or `?` can also belong to the name.
+        [module.as_str(), without_query]
+            .into_iter()
+            .map(|named| module_files(root, path, named))
+            .find(|files| !files.is_empty())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(is_directory.then(|| module.clone()))
+            .collect()
     });
     let files = urls.iter().flat_map(|url| module_files(root, path, url));
     let references_only = modules.chain(files).collect();

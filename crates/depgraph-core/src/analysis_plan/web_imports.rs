@@ -108,13 +108,12 @@ fn calls<'a>(markup: &'a str, callee: &[&str]) -> Vec<&'a str> {
     let mut end = markup.len();
     let mut calls = Vec::new();
     for (start, _) in markup.rmatch_indices(callee[0]) {
-        let is_call = callee
-            .iter()
-            .try_fold(&markup[start..], |rest, part| {
-                rest.trim_start().strip_prefix(part)
-            })
-            .is_some();
-        if is_call {
+        let (before, from_callee) = markup.split_at(start);
+        let is_member = before.ends_with('.') && !before.ends_with("...");
+        let arguments = callee.iter().try_fold(from_callee, |rest, part| {
+            rest.trim_start().strip_prefix(part)
+        });
+        if arguments.is_some() && !is_member {
             calls.push(&markup[start..end]);
             end = start;
         }
@@ -783,6 +782,7 @@ import Card from "./Card.astro";
 const worker = new URL("./frontmatter.ts", import.meta.url);
 ---
 <p>it's `</p>
+{loader.require.resolve("member")}{[...require.resolve("spread")]}
 <img src={new URL("./new URL.png", import.meta.url).href} alt={new URL("/x", Astro.url)} />
 {import.meta.resolve("./import.ts")}{require . resolve("required")}{import.meta
   .resolve("resolved")}
@@ -793,7 +793,7 @@ const worker = new URL("./frontmatter.ts", import.meta.url);
         )?;
         assert_eq!(
             modules.iter().collect::<Vec<_>>(),
-            ["./import.ts", "required", "resolved"]
+            ["./import.ts", "required", "resolved", "spread"]
         );
         assert_eq!(
             urls.iter().collect::<Vec<_>>(),

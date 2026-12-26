@@ -1373,6 +1373,8 @@ fn the_plan_changes_when_a_file_that_a_resolve_call_names_appears() -> Result<()
             "fixtures/logo.png",
         ),
         ("./tools?x", "web/other.txt", "web/tools/index.txt"),
+        // Only a URL takes `tools.mjs` before the directory.
+        ("./tools", "web/tools.mjs", "web/tools/index.ts"),
     ] {
         let temp = tempfile::tempdir()?;
         write(
