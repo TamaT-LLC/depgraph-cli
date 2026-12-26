@@ -66,6 +66,8 @@ export const LOCKFILE_IMPORTER_REASONS: ReadonlySet<string | null> = new Set([
 
 export interface LockInstance {
   readonly version: string;
+  /** The package's own name, when the importer installs it under another one. */
+  readonly name?: string;
   /** A manager-native, repository-relative identity for this exact install instance. */
   readonly locator: string;
 }
@@ -283,7 +285,7 @@ export function selectPackageInstallCandidates(
   if (declared !== null) {
     const installRange = owner.dependencies.get(name)?.installRange ?? declared;
     const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importer, name));
-    const imported = importerSelection(locked, { owner, name, installRange }, lockedImport, scoped?.overrides);
+    const imported = importerSelection(scoped?.lockInstances, { owner, name, installRange }, lockedImport, scoped?.overrides);
     if (imported !== null) return imported;
   }
   const localMatches = declared === null
@@ -390,22 +392,59 @@ function importerSelectionReason(specifier: string, request: InstallRequest, ove
 }
 
 /**
+ * The package behind an importer's `version`, which pnpm writes as `name@version`
+ * for an alias. The part before `@` in `git@host+org/repo/commit` is no package.
+ */
+function lockedPackage(alias: string, version: string): { name: string; version: string } {
+  const [, name = alias, own = version] = version.match(/^\/?((?:@[^@/()\s:]+\/)?[^@/()\s:]+)@(\d[^/(]*(?:\(.*)?|[A-Za-z][A-Za-z0-9+.-]*:.+)$/u) ?? [];
+  return { name, version: own };
+}
+
+/** The range in `npm:name@range`, `npm:range`, or either with `jsr:`. */
+function rangeOfSpecifier(specifier: string): string {
+  return specifier.replace(/^(?:npm|jsr):(?:@?[^@]+@)?/u, "");
+}
+
+/** Spells out a partial `<=2` or `>2.1`, which means `<3.0.0` or `>=2.2.0`. */
+function expandPartialBounds(range: string): string {
+  return range.replace(/(>(?!=)|<=)\s*v?(\d+)(?:\.(\d+))?(?![\d.])/gu, (_, operator: string, major: string, minor?: string) => {
+    const next = minor === undefined ? `${Number(major) + 1}.0.0` : `${major}.${Number(minor) + 1}.0`;
+    return `${operator === ">" ? ">=" : "<"}${next}`;
+  });
+}
+
+function contradictsRange(version: string, range: string): boolean {
+  return semverSatisfies(version, expandPartialBounds(expandPartialCaretsAndTildes(range))) === false;
+}
+
+/** The instances that the entry's version means, unless the version contradicts its specifier. */
+function importedInstances(
+  lockInstances: WorkspaceScope["lockInstances"],
+  alias: string,
+  imported: PnpmImporterResolution,
+): LockInstance[] {
+  const { name, version } = lockedPackage(alias, imported.version);
+  const range = rangeOfSpecifier(imported.specifier);
+  const instances = (lockInstances.get(name) ?? [])
+    .filter((instance) => instance.locator === `pnpm:${name}@${version}` && !contradictsRange(instance.version, range));
+  return name === alias ? instances : instances.map((instance) => ({ ...instance, name }));
+}
+
+/**
  * The instance that the importer's own lock entry names. The entry counts only
  * while it still describes the manifest: its specifier is the declared range or
  * an override of it. A specifier semver cannot read (`catalog:`, a dist-tag)
  * is still proof; a version that contradicts its specifier marks a stale lock.
  */
 function importerSelection(
-  locked: readonly LockInstance[],
+  lockInstances: WorkspaceScope["lockInstances"] = new Map(),
   request: InstallRequest,
   imported: PnpmImporterResolution | undefined,
   overrides: PnpmOverrides | undefined,
 ): PackageInstallSelection | null {
   if (imported === undefined) return null;
   const reason = importerSelectionReason(imported.specifier, request, overrides);
-  const externalInstances = locked.filter((instance) => (
-    instance.locator === `pnpm:${request.name}@${imported.version}` && semverSatisfies(instance.version, expandPartialCaretsAndTildes(imported.specifier)) !== false
-  ));
+  const externalInstances = importedInstances(lockInstances, request.name, imported);
   if (reason === null || externalInstances.length !== 1) return null;
   return { workspacePackages: [], externalInstances, declaredLocal: false, precision: "exact", reason };
 }
