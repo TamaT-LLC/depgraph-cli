@@ -1475,6 +1475,21 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
+/**
+ * A semantic site cannot have files and packages as its candidates. When projects
+ * disagree, the files stay, and the site stays open for the packages.
+ */
+function withoutPackagesBesideFiles(resolution: Resolution): Resolution {
+  const kept = [...resolution.targets.keys()].filter((index) => resolution.targets[index]!.kind === "file");
+  const { targetConditions } = resolution;
+  if (!resolution.mayHaveOtherTargets || targetConditions === undefined || kept.length === 0) return resolution;
+  return {
+    ...resolution,
+    targets: kept.map((index) => resolution.targets[index]!),
+    targetConditions: kept.map((index) => targetConditions[index]!),
+  };
+}
+
 /** Whether the target is one that the compiler proved, such as a method of the standard library. */
 function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
   return target.kind === "external" && canonicalExternalLocator(target.locator);
@@ -1486,19 +1501,24 @@ function isCallToImpossiblePackage({ status, moduleSpecifier, targets }: TypeScr
   return moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
 }
 
-/** When no import of such a specifier is resolved, a call through its binding leads to no package either. */
+/** Whether the import leads to no target that is certain, and to no package. */
+function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencySite): boolean {
+  return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
+}
+
+/** When no import of such a specifier is certain, a call through its binding leads to no package either. */
 function withoutCallsToImpossiblePackages(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
   const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
   const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
-  // Only the modules that no import resolves, with the reason of the first one.
-  const unresolved = new Map([...imports]
-    .filter(([, ofModule]) => ofModule.every(({ status }) => status === "unresolved"))
+  // Only the modules that no import settles, with the reason of the first one.
+  const uncertain = new Map([...imports]
+    .filter(([, ofModule]) => ofModule.every(isUncertainWithoutPackage))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const reason = isCallToImpossiblePackage(call) ? unresolved.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
+    const reason = isCallToImpossiblePackage(call) ? uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
     if (reason === undefined) return call;
     return {
       ...call,
@@ -1571,7 +1591,7 @@ async function refineTypeScriptDependencyDelta(
     }
     const absoluteSource = path.join(root, ...site.evidence.relativePath.split("/"));
     const owner = owningPackage(workspace, absoluteSource);
-    const resolution = await resolver.resolve({
+    const resolution = withoutPackagesBesideFiles(await resolver.resolve({
       kind: site.evidence.occurrenceKind,
       edgeKind: site.kind === "web_reexport" ? "reexports" : "imports",
       specifier: moduleSpecifier,
@@ -1582,7 +1602,7 @@ async function refineTypeScriptDependencyDelta(
       useTypesCondition: true,
       ...(effectiveResolutionMode === null ? {} : { resolutionMode: effectiveResolutionMode }),
       evidence: syntaxEvidence(source, site.evidence.relativePath, site.evidence.startOffset, site.evidence.endOffset),
-    }, absoluteSource, owner);
+    }, absoluteSource, owner));
     if (resolution.targetConditions !== undefined && resolution.targetConditions.length !== resolution.targets.length) {
       throw new Error("TypeScript module resolution target conditions do not align with targets");
     }
@@ -1769,10 +1789,11 @@ async function refineTypeScriptDependencyDelta(
       continue;
     }
     const condition = aggregateConditions(targetConditions);
-    const status = hasExternal ? "external" : targets.length > 1 ? "candidates" : "resolved";
+    const isCandidate = targets.length > 1 || resolution.mayHaveOtherTargets === true;
+    const status = hasExternal ? "external" : isCandidate ? "candidates" : "resolved";
     const precision = hasExternal
       ? resolution.precision === "exact" ? "exact" : "heuristic"
-      : targets.length > 1 ? "overapprox" : "exact";
+      : isCandidate ? "overapprox" : "exact";
     refined.push({
       ...site,
       status,

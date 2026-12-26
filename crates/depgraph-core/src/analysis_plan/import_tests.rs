@@ -557,3 +557,401 @@ fn cloudflare_workers_falls_back_to_the_runtime_only_when_an_alias_names_no_file
     );
     Ok(())
 }
+
+#[test]
+fn aliases_come_from_the_referenced_project_that_contains_the_source() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write_web_workspace(
+        temp.path(),
+        &[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./configs/app.json"},{"path":"./tests"},{"path":"./missing.json"}]}"#,
+            ),
+            (
+                "apps/web/configs/app.json",
+                r#"{"extends":"./shared.json","include":["../src"]}"#,
+            ),
+            (
+                "apps/web/configs/shared.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../../packages/one/*"]}}}"#,
+            ),
+            (
+                "apps/web/tests/tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../../packages/two/*"]}},"include":["../src/both.ts"]}"#,
+            ),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+            ("apps/web/other.ts", ""),
+        ],
+    )?;
+    let target_of = |plan: &AnalysisPlan, path: &str| {
+        let references = &executable(plan, "apps/web").dependency_references;
+        let reference = references
+            .iter()
+            .find(|reference| reference.evidence_path.as_deref() == Some(path))
+            .expect("the import of the source");
+        (reference.target_unit_id.clone(), reference.resolution)
+    };
+    let referenced = plan(temp.path())?;
+    let one = executable(&referenced, "packages/one").id.clone();
+    assert_eq!(
+        target_of(&referenced, "apps/web/src/main.ts"),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    let config_paths = &executable(&referenced, "apps/web").config_paths;
+    for path in [
+        "configs/app.json",
+        "configs/shared.json",
+        "tests/tsconfig.json",
+    ] {
+        assert!(config_paths.contains(&format!("apps/web/{path}")), "{path}");
+    }
+
+    // The projects disagree about this file, and none contains the other one.
+    write_web_workspace(
+        temp.path(),
+        &[
+            ("apps/web/src/both.ts", "import { value } from '@/value';"),
+            ("apps/web/other.ts", "import { value } from '@/value';"),
+        ],
+    )?;
+    let ambiguous = plan(temp.path())?;
+    for path in ["apps/web/src/both.ts", "apps/web/other.ts"] {
+        assert_eq!(
+            target_of(&ambiguous, path),
+            (None, AnalysisDependencyResolution::Unknown),
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+/// A workspace whose `apps/web` holds the given files, and where `@/value`
+/// can name a file of `packages/one` or `packages/two`.
+fn write_web_workspace(root: &Path, files: &[(&str, &str)]) -> Result<()> {
+    for (path, content) in [
+        (
+            "package.json",
+            r#"{"name":"workspace","workspaces":["apps/*","packages/*"]}"#,
+        ),
+        ("apps/web/package.json", r#"{"name":"web"}"#),
+        ("packages/one/package.json", r#"{"name":"one"}"#),
+        ("packages/one/value.ts", "export const value = 1;"),
+        ("packages/two/package.json", r#"{"name":"two"}"#),
+        ("packages/two/value.ts", "export const value = 2;"),
+    ]
+    .iter()
+    .chain(files)
+    {
+        write(root, path, content)?;
+    }
+    Ok(())
+}
+
+fn plan_with_web_configs(files: &[(&str, &str)]) -> Result<AnalysisPlan> {
+    let temp = tempfile::tempdir()?;
+    write_web_workspace(temp.path(), files)?;
+    plan(temp.path())
+}
+
+fn only_web_import(plan: &AnalysisPlan) -> (Option<String>, AnalysisDependencyResolution) {
+    let references = &executable(plan, "apps/web").dependency_references;
+    let imports = references
+        .iter()
+        .filter(|reference| reference.kind == AnalysisDependencyKind::SourceImport)
+        .collect::<Vec<_>>();
+    let [import] = imports.as_slice() else {
+        panic!("expected one import: {imports:?}");
+    };
+    (import.target_unit_id.clone(), import.resolution)
+}
+
+#[test]
+fn a_referenced_project_keeps_its_own_aliases_when_a_parent_is_a_package() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#,
+        ),
+        (
+            "apps/web/tsconfig.app.json",
+            r#"{"extends":"@vue/tsconfig/tsconfig.dom.json","include":["src"],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+        ),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_containing_project_with_unknown_aliases_leaves_the_target_open() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./tsconfig.client.json"},{"path":"./tsconfig.server.json"}]}"#,
+        ),
+        (
+            "apps/web/tsconfig.client.json",
+            r#"{"include":["src"],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+        ),
+        (
+            "apps/web/tsconfig.server.json",
+            r#"{"extends":"@example/tsconfig/server.json","include":["src"]}"#,
+        ),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    assert_eq!(
+        only_web_import(&plan),
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_project_without_the_alias_uses_the_package_name() -> Result<()> {
+    for (target, expected) in [
+        ("one", AnalysisDependencyResolution::Resolved),
+        ("two", AnalysisDependencyResolution::Unknown),
+    ] {
+        let client = format!(
+            r#"{{"include":["src"],"compilerOptions":{{"paths":{{"one":["../../packages/{target}/value.ts"]}}}}}}"#
+        );
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.client.json"},{"path":"./tsconfig.server.json"}]}"#,
+            ),
+            ("apps/web/tsconfig.client.json", &client),
+            ("apps/web/tsconfig.server.json", r#"{"include":["src"]}"#),
+            ("apps/web/src/main.ts", "import { value } from 'one';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        let owner = (expected == AnalysisDependencyResolution::Resolved).then_some(one);
+        assert_eq!(only_web_import(&plan), (owner, expected), "{target}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_config_is_skipped_when_another_names_it() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write_web_workspace(
+        temp.path(),
+        &[
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+            (
+                "apps/web/tsconfig.json",
+                r#"{"extends":"./tsconfig.base.json","references":[{"path":"./tsconfig.app.json"}],"include":["src"],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+            ),
+            (
+                "shared/app.json",
+                r#"{"include":["src"],"compilerOptions":{"paths":{"@/*":["../../packages/two/*"]}}}"#,
+            ),
+        ],
+    )?;
+    for name in ["tsconfig.app.json", "tsconfig.base.json"] {
+        std::os::unix::fs::symlink(
+            "../../shared/app.json",
+            temp.path().join("apps/web").join(name),
+        )?;
+    }
+    let plan = plan(temp.path())?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_malformed_referenced_config_contains_no_source() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"include":["src"],"references":[{"path":"./tsconfig.node.json"}],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+        ),
+        ("apps/web/tsconfig.node.json", "{"),
+        ("apps/web/test/main.ts", "import { value } from '@/value';"),
+    ])?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    let config_paths = &executable(&plan, "apps/web").config_paths;
+    assert!(config_paths.contains(&"apps/web/tsconfig.node.json".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn a_referenced_config_that_is_not_an_object_contains_no_source() -> Result<()> {
+    for broken in ["[]", "null", "1"] {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.broken.json"}]}"#,
+            ),
+            (
+                "apps/web/tsconfig.app.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+            ),
+            ("apps/web/tsconfig.broken.json", broken),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        assert_eq!(
+            only_web_import(&plan),
+            (Some(one), AnalysisDependencyResolution::Resolved),
+            "{broken}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn path_aliases_start_from_the_config_and_not_from_its_base_url() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#,
+        ),
+        // From `baseUrl` the alias would name `packages/two`, which the worker does not read.
+        (
+            "apps/web/tsconfig.app.json",
+            r#"{"compilerOptions":{"baseUrl":"../../packages/two/a/b","paths":{"@/*":["../../packages/one/*","../../*"]}}}"#,
+        ),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+        ),
+        (
+            "apps/web/e2e/tsconfig.json",
+            r#"{"extends":"@example/tsconfig/tsconfig.json"}"#,
+        ),
+        ("apps/web/e2e/main.ts", "import { value } from '@/value';"),
+    ])?;
+    assert_eq!(
+        only_web_import(&plan),
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    Ok(())
+}
+
+#[test]
+fn file_lists_are_inherited_only_from_parents_that_the_worker_reads() -> Result<()> {
+    for (parent, target) in [
+        ("./base/tsconfig.json", "two"),
+        (r"./base\\tsconfig.json", "two"),
+        ("./base", "one"),
+    ] {
+        let app = format!(
+            r#"{{"extends":"{parent}","compilerOptions":{{"paths":{{"@/*":["../../packages/one/*"]}}}}}}"#
+        );
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}],"compilerOptions":{"paths":{"@/*":["../../packages/two/*"]}}}"#,
+            ),
+            ("apps/web/tsconfig.app.json", &app),
+            ("apps/web/base/tsconfig.json", r#"{"include":["../src"]}"#),
+            ("apps/web/tools.ts", "import { value } from '@/value';"),
+        ])?;
+        let expected = executable(&plan, &format!("packages/{target}")).id.clone();
+        assert_eq!(
+            only_web_import(&plan),
+            (Some(expected), AnalysisDependencyResolution::Resolved),
+            "{parent}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn referenced_configs_can_be_empty_or_start_with_a_byte_order_mark() -> Result<()> {
+    const ROOT: &str = r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#;
+    let with_mark = "\u{feff}{\"include\":[\"src\"],\"compilerOptions\":{\"paths\":{\"@/*\":[\"../../packages/two/*\"]}}}";
+    for (app, target) in [(with_mark, Some("packages/two")), ("// empty\n", None)] {
+        let plan = plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", ROOT),
+            ("apps/web/tsconfig.app.json", app),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let expected = match target {
+            Some(unit) => (
+                Some(executable(&plan, unit).id.clone()),
+                AnalysisDependencyResolution::Resolved,
+            ),
+            None => (None, AnalysisDependencyResolution::Unknown),
+        };
+        assert_eq!(only_web_import(&plan), expected, "{app}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_alias_that_only_one_containing_project_has_leaves_the_target_open() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        (
+            "apps/web/tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./tsconfig.client.json"},{"path":"./tsconfig.server.json"}]}"#,
+        ),
+        (
+            "apps/web/tsconfig.client.json",
+            r#"{"include":["src"],"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+        ),
+        ("apps/web/tsconfig.server.json", r#"{"include":["src"]}"#),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    assert_eq!(
+        only_web_import(&plan),
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_parent_after_the_one_with_the_aliases_can_replace_them() -> Result<()> {
+    for (parents, is_known) in [
+        (r#"["@example/base.json","./paths.json"]"#, true),
+        (r#"["./paths.json","@example/base.json"]"#, false),
+    ] {
+        let config = format!(r#"{{"extends":{parents}}}"#);
+        let plan = plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", config.as_str()),
+            (
+                "apps/web/paths.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["../../packages/one/*"]}}}"#,
+            ),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let expected = if is_known {
+            (
+                Some(executable(&plan, "packages/one").id.clone()),
+                AnalysisDependencyResolution::Resolved,
+            )
+        } else {
+            (None, AnalysisDependencyResolution::Unknown)
+        };
+        assert_eq!(only_web_import(&plan), expected, "{parents}");
+    }
+    Ok(())
+}

@@ -1,20 +1,24 @@
 //! Repository-confined TypeScript configuration and locked package witnesses.
 
+use super::web_project_files::{FileLists, ProjectFiles, referenced_configs};
 use super::{
     AnalysisAdapter, AnalysisDependencyResolution, AnalysisUnit, FileKind, MAX_MANIFEST_BYTES,
-    WebResolutionContext, is_within, join_relative, most_specific_executable, parent_directory,
-    read_bounded, web_import_package_name,
+    REPOSITORY_ROOT, WebResolutionContext, is_within, join_relative, most_specific_executable,
+    parent_directory, read_bounded, web_import_package_name,
 };
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Clone, Default)]
-struct Paths {
-    base_url: Option<String>,
+pub(super) struct PathOptions {
+    /// The directory of the config that sets `paths`. As in TypeScript 7 and the
+    /// worker, the targets start from it, and `baseUrl` has no effect.
     origin: String,
-    patterns: BTreeMap<String, Vec<String>>,
+    /// Shared by every config that inherits it.
+    patterns: Rc<BTreeMap<String, Vec<String>>>,
     patterns_defined: bool,
 }
 
@@ -23,12 +27,56 @@ struct Paths {
 struct ConfigChain {
     /// Every file read, including the ones that could not be interpreted.
     sources: BTreeSet<String>,
-    /// `None` when a part of the chain could not be interpreted.
-    paths: Option<Paths>,
+    /// Whether the config itself is valid. Its parents may still be missing.
+    is_readable: bool,
+    /// Whether the walk through the parents stopped at a cycle or at the depth limit.
+    is_cut_short: bool,
+    /// `None` when a part of the chain that can decide them could not be interpreted.
+    paths: Option<PathOptions>,
+    file_lists: FileLists,
+    /// What the config itself references. A child does not inherit it.
+    references: Vec<String>,
+}
+
+struct Project {
+    chain: ConfigChain,
+    files: ProjectFiles,
+}
+
+/// A `tsconfig.json` or `jsconfig.json` and the projects that it references.
+struct ProjectGroup {
+    root: Rc<Project>,
+    references: Vec<Rc<Project>>,
+}
+
+impl ProjectGroup {
+    fn projects(&self) -> impl Iterator<Item = &Project> {
+        std::iter::once(&self.root)
+            .chain(&self.references)
+            .map(Rc::as_ref)
+    }
+
+    /// The projects that contain `source`, or the root when none does. The
+    /// worker selects the projects of a file in the same way.
+    fn projects_of(&self, source: &str) -> Vec<&Project> {
+        if self.references.is_empty() {
+            return vec![&self.root];
+        }
+        let containing = self
+            .projects()
+            .filter(|project| project.chain.is_readable && project.files.contains(source))
+            .collect::<Vec<_>>();
+        if containing.is_empty() {
+            vec![&self.root]
+        } else {
+            containing
+        }
+    }
 }
 
 pub(super) struct WebInputs {
-    configs: BTreeMap<String, ConfigChain>,
+    /// By the path of the root config.
+    project_groups: BTreeMap<String, ProjectGroup>,
     locked: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -39,22 +87,20 @@ impl WebInputs {
         units: &[AnalysisUnit],
         web: &WebResolutionContext<'_>,
     ) -> Result<Self> {
-        let mut configs = BTreeMap::new();
-        let mut cache = BTreeMap::new();
+        let mut project_groups = BTreeMap::new();
+        let mut projects = ProjectLoader {
+            root,
+            files,
+            units,
+            web,
+            chains: BTreeMap::new(),
+            projects: BTreeMap::new(),
+        };
         let mut locked = BTreeMap::new();
         for path in files.keys() {
             let name = path.rsplit('/').next().unwrap_or(path);
             if matches!(name, "tsconfig.json" | "jsconfig.json") {
-                let chain = load_config_chain(
-                    root,
-                    path,
-                    files,
-                    units,
-                    web,
-                    &mut cache,
-                    &mut BTreeSet::new(),
-                )?;
-                configs.insert(path.clone(), chain);
+                project_groups.insert(path.clone(), projects.load_group(path)?);
             }
             if name == "pnpm-lock.yaml" || name == "pnpm-lock.yml" {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
@@ -83,49 +129,60 @@ impl WebInputs {
                 }
             }
         }
-        Ok(Self { configs, locked })
+        Ok(Self {
+            project_groups,
+            locked,
+        })
     }
 
-    /// The nearest config that encloses `source` and passes `accepts`.
-    fn nearest(
-        &self,
-        source: &str,
-        accepts: impl Fn(&ConfigChain) -> bool,
-    ) -> Option<&ConfigChain> {
-        self.configs
-            .iter()
-            .filter(|(path, chain)| is_within(source, parent_directory(path)) && accepts(chain))
-            .max_by_key(|(path, _)| {
-                (
-                    parent_directory(path).len(),
-                    path.ends_with("tsconfig.json"),
-                )
-            })
-            .map(|(_, chain)| chain)
+    /// The nearest config that encloses `source`, with `tsconfig.json` before
+    /// `jsconfig.json` in one directory. As in the worker, one that could not
+    /// be interpreted still hides the ones further out.
+    fn nearest(&self, source: &str) -> Option<(&str, &ProjectGroup)> {
+        std::iter::successors(Some(parent_directory(source)), |directory| {
+            (*directory != REPOSITORY_ROOT).then(|| parent_directory(directory))
+        })
+        .find_map(|directory| self.configs_in(directory).next())
     }
 
-    /// Path options come from the nearest config that could be interpreted.
-    fn paths(&self, source: &str) -> Option<&Paths> {
-        self.nearest(source, |chain| chain.paths.is_some())?
-            .paths
-            .as_ref()
-    }
-
-    /// Files of the nearest config, and of the one that `paths` falls back to.
-    pub(super) fn config_sources(&self, source: &str) -> impl Iterator<Item = &String> {
-        self.nearest(source, |_| true)
-            .into_iter()
-            .chain(self.nearest(source, |chain| chain.paths.is_some()))
-            .flat_map(|chain| &chain.sources)
-    }
-
-    /// Files of the package's own configs. The worker reads these for every
-    /// package, also when a nested config is nearer to all of its sources.
-    pub(super) fn package_config_sources(&self, unit_root: &str) -> impl Iterator<Item = &String> {
+    fn configs_in(&self, directory: &str) -> impl Iterator<Item = (&str, &ProjectGroup)> {
         ["tsconfig.json", "jsconfig.json"]
             .into_iter()
-            .filter_map(move |name| self.configs.get(&join_relative(unit_root, name)?))
-            .flat_map(|chain| &chain.sources)
+            .filter_map(move |name| {
+                self.project_groups
+                    .get_key_value(&join_relative(directory, name)?)
+            })
+            .map(|(path, group)| (path.as_str(), group))
+    }
+
+    /// Path options for the imports of `source`, from the nearest config and
+    /// the projects that it references. `None` stands for a project whose
+    /// options are not known.
+    pub(super) fn path_options(&self, source: &str) -> Vec<Option<&PathOptions>> {
+        self.nearest(source)
+            .into_iter()
+            .flat_map(|(_, group)| group.projects_of(source))
+            .map(|project| project.chain.paths.as_ref())
+            .collect()
+    }
+
+    pub(super) fn source_config(&self, source: &str) -> Option<&str> {
+        self.nearest(source).map(|(path, _)| path)
+    }
+
+    /// The package's own configs. The worker reads these for every package,
+    /// also when a nested config is nearer to all of its sources.
+    pub(super) fn package_configs(&self, unit_root: &str) -> impl Iterator<Item = &str> {
+        self.configs_in(unit_root).map(|(path, _)| path)
+    }
+
+    /// Every file that decides which options a source of the config gets.
+    pub(super) fn files_read_for(&self, config: &str) -> impl Iterator<Item = &String> {
+        self.project_groups
+            .get(config)
+            .into_iter()
+            .flat_map(ProjectGroup::projects)
+            .flat_map(|project| &project.chain.sources)
     }
 
     pub(super) fn external(&self, owner: &str, package: &str) -> bool {
@@ -140,16 +197,48 @@ impl WebInputs {
             .max_by_key(|(directory, _)| directory.len())
             .is_some_and(|(_, packages)| packages.contains(package) || packages.contains(&types))
     }
+}
 
-    pub(super) fn resolve_alias(
+/// Every project of the source counts, and one without the alias means the unit
+/// that `named` finds for the package name. When they do not all name one
+/// owner, or one has unknown options, no single unit is the target.
+pub(super) fn resolve_alias(
+    path_options: &[Option<&PathOptions>],
+    specifier: &str,
+    files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
+    named: impl Fn() -> Option<String>,
+) -> Option<AliasTarget> {
+    let targets = path_options
+        .iter()
+        .map(|paths| paths.map(|paths| paths.resolve(specifier, files, units)))
+        .collect::<Vec<_>>();
+    let mut found = targets.iter().flatten().flatten();
+    if !found.clone().any(|(owner, _)| owner.is_some()) {
+        return found.next().cloned();
+    }
+    let owners = targets
+        .into_iter()
+        .map(|target| target?.map_or_else(&named, |(owner, _)| owner))
+        .collect::<BTreeSet<_>>();
+    let mut owners = owners.into_iter();
+    match (owners.next(), owners.next()) {
+        (Some(Some(owner)), None) => Some((Some(owner), AnalysisDependencyResolution::Resolved)),
+        _ => Some((None, AnalysisDependencyResolution::Unknown)),
+    }
+}
+
+/// The unit that owns what an alias names, when the alias has a target.
+type AliasTarget = (Option<String>, AnalysisDependencyResolution);
+
+impl PathOptions {
+    fn resolve(
         &self,
-        source: &str,
         specifier: &str,
         files: &BTreeMap<String, FileKind>,
         units: &[AnalysisUnit],
-    ) -> Option<(Option<String>, AnalysisDependencyResolution)> {
-        let config = self.paths(source)?;
-        let mut matches = config
+    ) -> Option<AliasTarget> {
+        let mut matches = self
             .patterns
             .iter()
             .filter_map(|(pattern, targets)| {
@@ -165,14 +254,13 @@ impl WebInputs {
             })
             .collect::<Vec<_>>();
         matches.sort_by_key(|(length, _, _)| std::cmp::Reverse(*length));
-        let base = config.base_url.as_deref().unwrap_or(&config.origin);
         if let Some((length, wildcard, targets)) = matches.first() {
             if matches.get(1).is_some_and(|(other, _, _)| other == length) {
                 return Some((None, AnalysisDependencyResolution::Unknown));
             }
             let paths = targets
                 .iter()
-                .filter_map(|target| join_relative(base, &target.replace('*', wildcard)));
+                .filter_map(|target| join_relative(&self.origin, &target.replace('*', wildcard)));
             for path in paths.clone() {
                 if let Some(owner) = source_owner(&path, files, units) {
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
@@ -188,12 +276,6 @@ impl WebInputs {
                 return None;
             }
             return Some((None, AnalysisDependencyResolution::Unknown));
-        }
-        if let Some(base) = &config.base_url
-            && let Some(path) = join_relative(base, specifier)
-            && let Some(owner) = source_owner(&path, files, units)
-        {
-            return Some((Some(owner), AnalysisDependencyResolution::Resolved));
         }
         None
     }
@@ -250,141 +332,182 @@ fn source_candidates(path: &str) -> Vec<String> {
     candidates
 }
 
-fn load_config_chain(
-    root: &Path,
-    path: &str,
-    files: &BTreeMap<String, FileKind>,
-    units: &[AnalysisUnit],
-    web: &WebResolutionContext<'_>,
-    cache: &mut BTreeMap<String, ConfigChain>,
-    visiting: &mut BTreeSet<String>,
-) -> Result<ConfigChain> {
-    if let Some(cached) = cache.get(path) {
-        return Ok(cached.clone());
-    }
-    if visiting.len() >= 32 || !visiting.insert(path.to_owned()) {
-        return Ok(ConfigChain::default());
-    }
-    let chain = read_config_chain(root, path, files, units, web, cache, visiting)?;
-    visiting.remove(path);
-    cache.insert(path.to_owned(), chain.clone());
-    Ok(chain)
+/// The inventory also has symlinks, which neither the planner nor the worker reads.
+fn is_regular_file(root: &Path, files: &BTreeMap<String, FileKind>, path: &str) -> bool {
+    files.contains_key(path)
+        && std::fs::symlink_metadata(root.join(path)).is_ok_and(|metadata| metadata.is_file())
 }
 
-fn read_config_chain(
-    root: &Path,
-    path: &str,
-    files: &BTreeMap<String, FileKind>,
-    units: &[AnalysisUnit],
-    web: &WebResolutionContext<'_>,
-    cache: &mut BTreeMap<String, ConfigChain>,
-    visiting: &mut BTreeSet<String>,
-) -> Result<ConfigChain> {
-    let mut sources = BTreeSet::from([path.to_owned()]);
-    let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
-    let Some(value) = jsonc(&bytes) else {
-        return Ok(ConfigChain {
-            sources,
-            paths: None,
-        });
-    };
-    let directory = parent_directory(path);
-    let mut config = Paths {
-        origin: directory.to_owned(),
-        ..Paths::default()
-    };
-    let parents = value["extends"]
-        .as_str()
-        .map(|parent| vec![parent])
-        .unwrap_or_else(|| {
-            value["extends"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect()
-        });
-    // An unreadable parent does not end the walk: the worker reads every one.
-    let mut interpreted = true;
-    for parent in parents {
-        let candidate = if parent.starts_with('.') {
-            join_relative(directory, parent)
-        } else {
-            let owner = most_specific_executable(path, AnalysisAdapter::Web, units);
-            let package = web_import_package_name(parent);
-            let ids = owner
-                .and_then(|owner| web.scopes.get(&owner.id))
-                .and_then(|scope| web.name_index.get(&(scope.clone(), package.to_owned())));
-            ids.filter(|ids| ids.len() == 1)
-                .and_then(|ids| units.iter().find(|unit| unit.id == ids[0]))
-                .and_then(|unit| {
-                    let suffix = parent.strip_prefix(package)?.trim_start_matches('/');
-                    join_relative(
-                        &unit.unit_root,
-                        if suffix.is_empty() {
-                            "tsconfig.json"
-                        } else {
-                            suffix
-                        },
-                    )
-                })
-        };
-        let parent_path = candidate.and_then(|candidate| {
-            [
-                candidate.clone(),
-                format!("{candidate}.json"),
-                format!("{candidate}/tsconfig.json"),
-            ]
-            .into_iter()
-            .find(|path| files.contains_key(path))
-        });
-        let Some(parent_path) = parent_path else {
-            interpreted = false;
-            continue;
-        };
-        let parent_chain =
-            load_config_chain(root, &parent_path, files, units, web, cache, visiting)?;
-        sources.extend(parent_chain.sources);
-        let Some(parent_config) = parent_chain.paths else {
-            interpreted = false;
-            continue;
-        };
-        if parent_config.base_url.is_some() {
-            config.base_url = parent_config.base_url;
-        }
-        if parent_config.patterns_defined {
-            config.patterns_defined = true;
-            config.patterns = parent_config.patterns;
-            config.origin = parent_config.origin;
-        }
-    }
-    if let Some(base) = value["compilerOptions"]["baseUrl"].as_str() {
-        config.base_url = join_relative(directory, base);
-        interpreted &= config.base_url.is_some();
-    }
-    if let Some(patterns) = value["compilerOptions"]["paths"].as_object() {
-        config.patterns_defined = true;
-        config.patterns = patterns
+/// Reads configs, each once.
+struct ProjectLoader<'a> {
+    root: &'a Path,
+    files: &'a BTreeMap<String, FileKind>,
+    units: &'a [AnalysisUnit],
+    web: &'a WebResolutionContext<'a>,
+    chains: BTreeMap<String, ConfigChain>,
+    projects: BTreeMap<String, Rc<Project>>,
+}
+
+impl ProjectLoader<'_> {
+    fn load_group(&mut self, path: &str) -> Result<ProjectGroup> {
+        let root = self.load_project(path)?;
+        let references = root
+            .chain
+            .references
             .iter()
-            .map(|(pattern, values)| {
-                (
-                    pattern.clone(),
-                    values
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect(),
-                )
-            })
-            .collect();
-        config.origin = directory.to_owned();
+            .filter(|reference| is_regular_file(self.root, self.files, reference))
+            .collect::<Vec<_>>();
+        let references = references
+            .into_iter()
+            .map(|reference| self.load_project(reference))
+            .collect::<Result<_>>()?;
+        Ok(ProjectGroup { root, references })
     }
-    Ok(ConfigChain {
-        sources,
-        paths: interpreted.then_some(config),
-    })
+
+    fn load_project(&mut self, path: &str) -> Result<Rc<Project>> {
+        if let Some(project) = self.projects.get(path) {
+            return Ok(Rc::clone(project));
+        }
+        let chain = self.load_chain(path, &mut BTreeSet::new())?;
+        let files = chain.file_lists.project_files(parent_directory(path));
+        let project = Rc::new(Project { chain, files });
+        self.projects.insert(path.to_owned(), Rc::clone(&project));
+        Ok(project)
+    }
+
+    fn load_chain(&mut self, path: &str, visiting: &mut BTreeSet<String>) -> Result<ConfigChain> {
+        if let Some(cached) = self.chains.get(path) {
+            return Ok(cached.clone());
+        }
+        if visiting.len() >= 32 || !visiting.insert(path.to_owned()) {
+            return Ok(ConfigChain {
+                is_cut_short: true,
+                ..ConfigChain::default()
+            });
+        }
+        let chain = self.read_chain(path, visiting)?;
+        visiting.remove(path);
+        self.chains.insert(path.to_owned(), chain.clone());
+        Ok(chain)
+    }
+
+    /// The repository path of a parent that the config at `path` extends.
+    fn parent_config(&self, path: &str, parent: &str) -> Option<String> {
+        if parent.starts_with('.') {
+            let named = join_relative(parent_directory(path), &parent.replace('\\', "/"))?;
+            return self.first_file([named.clone(), format!("{named}.json")]);
+        }
+        let owner = most_specific_executable(path, AnalysisAdapter::Web, self.units)?;
+        let package = web_import_package_name(parent);
+        let scope = self.web.scopes.get(&owner.id)?;
+        let ids = self
+            .web
+            .name_index
+            .get(&(scope.clone(), package.to_owned()))?;
+        let [id] = ids.as_slice() else {
+            return None;
+        };
+        let unit = self.units.iter().find(|unit| unit.id == *id)?;
+        let subpath = match parent.strip_prefix(package)?.trim_start_matches('/') {
+            "" => "tsconfig.json",
+            subpath => subpath,
+        };
+        let named = join_relative(&unit.unit_root, subpath)?;
+        self.first_file([
+            named.clone(),
+            format!("{named}.json"),
+            format!("{named}/tsconfig.json"),
+        ])
+    }
+
+    fn first_file(&self, paths: impl IntoIterator<Item = String>) -> Option<String> {
+        paths
+            .into_iter()
+            .find(|path| is_regular_file(self.root, self.files, path))
+    }
+
+    fn read_chain(&mut self, path: &str, visiting: &mut BTreeSet<String>) -> Result<ConfigChain> {
+        let mut sources = BTreeSet::from([path.to_owned()]);
+        let bytes = read_bounded(self.root, path, MAX_MANIFEST_BYTES)?;
+        let Some(value) = jsonc(&bytes) else {
+            return Ok(ConfigChain {
+                sources,
+                ..ConfigChain::default()
+            });
+        };
+        let directory = parent_directory(path);
+        let mut config = PathOptions {
+            origin: directory.to_owned(),
+            ..PathOptions::default()
+        };
+        let parents = value["extends"]
+            .as_str()
+            .map(|parent| vec![parent])
+            .unwrap_or_else(|| {
+                value["extends"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect()
+            });
+        // An unreadable parent does not end the walk: the worker reads every one.
+        let mut interpreted = true;
+        let mut is_cut_short = false;
+        let mut inherited_lists = FileLists::default();
+        for parent in parents {
+            let Some(parent_path) = self.parent_config(path, parent) else {
+                interpreted = false;
+                continue;
+            };
+            let parent_chain = self.load_chain(&parent_path, visiting)?;
+            sources.extend(parent_chain.sources);
+            is_cut_short |= parent_chain.is_cut_short;
+            // The worker does not read a parent from a package, and the file
+            // lists must select the same projects on both sides.
+            if parent.starts_with('.') {
+                inherited_lists = inherited_lists.overridden_by(parent_chain.file_lists);
+            }
+            let Some(parent_config) = parent_chain.paths else {
+                interpreted = false;
+                continue;
+            };
+            if parent_config.patterns_defined {
+                // These replace whatever an earlier parent sets, read or not.
+                interpreted = true;
+                config.patterns_defined = true;
+                config.patterns = parent_config.patterns;
+                config.origin = parent_config.origin;
+            }
+        }
+        if let Some(patterns) = declared_patterns(&value) {
+            // These replace whatever a parent sets, read or not.
+            interpreted = true;
+            config.patterns_defined = true;
+            config.patterns = Rc::new(patterns);
+            config.origin = directory.to_owned();
+        }
+        Ok(ConfigChain {
+            sources,
+            is_readable: true,
+            is_cut_short,
+            // TypeScript rejects a config that extends itself, so its options stay unknown.
+            paths: (interpreted && !is_cut_short).then_some(config),
+            file_lists: inherited_lists.overridden_by(FileLists::read(directory, &value)),
+            references: referenced_configs(directory, &value),
+        })
+    }
+}
+
+/// The `paths` that the config itself sets.
+fn declared_patterns(config: &Value) -> Option<BTreeMap<String, Vec<String>>> {
+    let paths = config["compilerOptions"]["paths"].as_object()?;
+    let patterns = paths.iter().map(|(pattern, values)| {
+        let targets = values.as_array().into_iter().flatten();
+        let targets = targets.filter_map(Value::as_str).map(str::to_owned);
+        (pattern.clone(), targets.collect())
+    });
+    Some(patterns.collect())
 }
 
 fn local_version(version: &str) -> bool {
@@ -521,7 +644,10 @@ fn yaml_key(line: &str) -> Option<&str> {
 }
 
 fn jsonc(bytes: &[u8]) -> Option<Value> {
-    let mut clean = bytes.to_vec();
+    let mut clean = bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(bytes)
+        .to_vec();
     let mut at = 0;
     let mut quoted = false;
     while at < clean.len() {
@@ -582,5 +708,10 @@ fn jsonc(bytes: &[u8]) -> Option<Value> {
         }
         at += 1;
     }
-    serde_json::from_slice(&clean).ok()
+    // As in TypeScript and the worker, a config without any token sets nothing.
+    if clean.trim_ascii().is_empty() {
+        return Some(Value::Object(serde_json::Map::new()));
+    }
+    // Like the worker, reject `[]` and `null`, which would contain every file by default.
+    serde_json::from_slice(&clean).ok().filter(Value::is_object)
 }
