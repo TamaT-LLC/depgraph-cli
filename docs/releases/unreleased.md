@@ -7,7 +7,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `scan` は、ワーカーの出力の読み取り、検査、保存、スナップショット ID の計算を、行の並びと CPU の数に合わせて行います。CLI の `deps`、`dependents`、`why`、`impact`、`affected-tests`、`cycles`、`unresolved`、`hotspots`、`deleted-impact` は、スナップショット全体ではなく、答えに要る行だけを読みます。`diff` は、2つのスナップショットの行を順に比べ、違う行だけを読み込みます。行の数が上限を超えるときは、ノードと辺を読む前に失敗します。`policy` は、ルールが使わない側のスナップショットを読みません。`export` は、絞り込みがなく `--max-nodes` か `--max-edges` を超えるとき、全体を読む前に失敗します。build や runtime の観測を重ねたスナップショット、作業量の上限に達しうる大きさのスナップショット、`--session` か `--environment` で絞る問い合わせなどでは、これまでどおり全体を読みます。読んだスナップショットを使い回す `depgraph-mcp` も同じです。
 - `health`、`health list`、`health show`、`cleanup` は、対象の範囲ごとに Store の表を読み直さず、いくつかの範囲の行を1回の通し読みで集めます。上限を超えて分割した範囲も覚えておき、次からは解析し直しません。`depgraph-mcp` の `health_summary_get`、`health_findings_list`、`health_finding_get` も同じです。build や runtime の観測を重ねたスナップショットは、これまでどおり全体を読みます。
 - Rust ワーカーは、ソースの解析、グラフの検査、結果の書き出しを、CPU の数に合わせて並行に行います。同時に持つ構文木は 4 つまでです。
-- 結果、並び順、診断、作業量の上限、Store の形式、スナップショット ID は変わりません。既存の Store とチェックポイントをそのまま使えます。
+- 結果、並び順、診断、作業量の上限、Store の形式、スナップショット ID は変わりません。既存の Store と、解析の単位ごとのチェックポイントをそのまま使えます。`health` の範囲別チェックポイントは、health analyzer の版が上がるため作り直します。
 - 全体を読まない問い合わせは、答えに要らない行の JSON が壊れていても失敗しなくなります。
 
 ## pnpm の別名の依存を、実際のパッケージに結び付ける
@@ -16,12 +16,13 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - ノードの名前も実際のパッケージの名前です。`package.json` の依存や import に書いた別名は、サイトの `specifier` に残ります。`depgraph dependents package:semver@6.3.2` は、別名で import したファイルも返します。`node_modules` にあるパッケージの版が lockfile の記録と違うとき（URL や名前付きのレジストリで記録した依存を含む）の import は、これまでどおり別名と `node_modules` の版で出します。
 - 別名の依存のパッケージのノードが変わるので、そのノードを指す辺の ID も変わります。別名をポリシーのパターンや `package:semver6` のような selector に書いているときは、実際のパッケージの名前に直してください。同じパッケージの版が複数あるときは、`package:semver@6.3.2` のように版も書きます。
 - 同じパッケージを `semver` と `semver6` のように複数の名前で宣言しているとき、`unused-dependency` と `test-only-dependency` は、import に書いた名前の依存だけを使用中とします。外部のパッケージでは、`package.json` の `imports` を通した `#name` の import は、どの名前か決められないので、そのすべてを使用中とします。
-- lockfile に importer の記録がない別名の扱いは変わりません。`npm:kleur@^4` や `jsr:^1.0.8` の範囲も importer の版と照合し、`3.0.3` のように範囲の外の版の記録は `exact` の根拠にしません。
+- lockfile に importer の記録がない別名の扱いは変わりません。`npm:kleur@^4` や `jsr:^1.0.8` は、importer の名前と版の両方と照合します。`kleur@3.0.3` のように範囲の外の版や、`other@4.1.5` のように別のパッケージを指す記録は、`exact` の根拠にしません。
 - importer の記録が範囲と食い違うかどうかを調べるとき、`<=2` を `<3.0.0`、`>2` を `>=3.0.0` と読みます。これまでは `<=2` に対する `2.5.0` を古い記録とみなし、使わないことがありました。
 
 ## グラフに記録しない依存を `health` と `cleanup` が指摘しない
 
 - `package.json` の `devDependencies` だけに書いた依存を、使っていてもいなくても `manifest-mismatch` と報告していた誤りを直しました。Web ワーカーは `devDependencies` をグラフに記録しないので、比べる対象から外します。`Cargo.toml` の `[workspace.dependencies]` だけに書いた依存も同じです。ほかの欄から消えた依存と、ほかの欄に増えてまだスキャンしていない依存は、これまでどおり報告します。スキャンの後に `dependencies` から `devDependencies` へ移した依存も、次のスキャンまで報告するようになります。
+- health analyzer を `1.0.5` に上げました。以前の範囲別チェックポイントは再利用しません。版を上げても finding ID は変わりませんが、fingerprint が変わるので、`cleanup --baseline` は既存の指摘を `changed` と表示します。以前の版で取った比較元のスナップショットは `audit` で比べられず、`incomparable-contract` になります。比較元を再スキャンし、できたスナップショットを `--base-snapshot` で指定してください。
 
 ## 使っている外部の Cargo の依存を `health` と `cleanup` が指摘しない
 
