@@ -81,7 +81,8 @@ test("observes a build of TanStack Router with Vite 8, given the plugins as the 
     "build.mjs": `
       import { build } from "vite";
       import { tanstackRouter } from "@tanstack/router-plugin/vite";
-      const existingVitePlugins = tanstackRouter({ target: "react", autoCodeSplitting: true });
+      const serverOnly = { name: "project:server-only", apply: "serve" };
+      const existingVitePlugins = [false, tanstackRouter({ target: "react", autoCodeSplitting: true }), serverOnly];
       const observer = await import(process.env.DEPGRAPH_OBSERVER);
       const options = { configFile: false, logLevel: "error" };
       // The first build writes src/routeTree.gen.ts, which a project has under version control.

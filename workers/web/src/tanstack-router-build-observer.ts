@@ -18,7 +18,17 @@ import {
   validateFrameworkBuildProvenance,
   type FrameworkBuildDescriptor,
 } from "./framework-build-contract";
-import { areBeforeObserver, buildModules, chunkImports, isVirtualModuleId, observedOutputs, withFirstFailure } from "./vite-build-hooks";
+import {
+  areBeforeObserver,
+  buildModules,
+  chunkImports,
+  isVirtualModuleId,
+  observedOutputs,
+  pluginNames,
+  portableVirtualModuleId,
+  statedPluginNames,
+  withFirstFailure,
+} from "./vite-build-hooks";
 import {
   compareUtf8,
   type Condition,
@@ -278,19 +288,9 @@ function outputPath(value: unknown): string {
   return result;
 }
 
-function pluginName(value: unknown, code: string): string {
-  const name = boundedString(record(value)?.name);
-  if (name === null) fail(code);
-  return name;
-}
-
 function validatePluginNames(values: readonly unknown[]): string[] {
-  if (values.length > MAX_PLUGINS) fail("web.tanstack_router_build_plugin_chain_invalid");
-  const names = values.map((value) => pluginName(value, "web.tanstack_router_build_plugin_chain_invalid"));
-  if (new Set(names).size !== names.length || names.includes(TANSTACK_ROUTER_BUILD_OBSERVER)) {
-    fail("web.tanstack_router_build_plugin_chain_invalid");
-  }
-  return names;
+  return statedPluginNames(values, TANSTACK_ROUTER_BUILD_OBSERVER, MAX_PLUGINS)
+    ?? fail("web.tanstack_router_build_plugin_chain_invalid");
 }
 
 function timeoutValue(value: number | undefined): number {
@@ -753,7 +753,7 @@ function logicalModule(rawValue: unknown, repoRoot: string): LogicalModule {
   const raw = boundedModuleId(rawValue);
   if (raw === null) fail("web.tanstack_router_build_module_id_unsafe");
   if (isVirtualModuleId(raw)) {
-    return { module_id: `virtual:${sha256(raw)}`, source_path: null, module_kind: "virtual" };
+    return { module_id: `virtual:${sha256(portableVirtualModuleId(raw, repoRoot))}`, source_path: null, module_kind: "virtual" };
   }
   const [rawPath, rawQuery = ""] = raw.split(/[?#]/u, 2);
   let absolute = rawPath!;
@@ -966,7 +966,7 @@ function validateFinalPluginChain(config: UnknownRecord, state: MutableState): T
   if (!Array.isArray(plugins) || plugins.length > MAX_PLUGINS) {
     fail("web.tanstack_router_build_plugin_chain_invalid");
   }
-  const names = plugins.map((value) => pluginName(value, "web.tanstack_router_build_plugin_chain_invalid"));
+  const names = pluginNames(plugins) ?? fail("web.tanstack_router_build_plugin_chain_invalid");
   const ownIndexes = names.flatMap((name, index) => name === TANSTACK_ROUTER_BUILD_OBSERVER ? [index] : []);
   if (ownIndexes.length !== 1) fail("web.tanstack_router_build_plugin_chain_invalid");
   const observerIndex = ownIndexes[0]!;

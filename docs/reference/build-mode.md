@@ -88,10 +88,11 @@ await build({
 });
 ```
 
-`existingVitePlugins` is a flat list of plugins, of which only the names are
-read. Each listed plugin must come before the observer in the resolved Vite
-configuration. The order among them is free, because Vite sorts plugins by
-`enforce`. `tanstack-router` needs `tanstack:router-generator` in this list, and
+`existingVitePlugins` takes the plugins as a Vite configuration lists them, and
+only their names, which must be unique, are read. Each listed plugin must come before the observer in
+the resolved Vite configuration. Plugins that `apply` limits to the development
+server, or that decide with an `apply` function, are not checked. The order in
+the list is free, because Vite sorts plugins by `enforce`. `tanstack-router` needs `tanstack:router-generator` in this list, and
 stops with `web.tanstack_router_build_generator_plugin_missing` without it. It
 also reads `src/routeTree.gen.ts` before the build, so the file must be in the
 repository. `tanstack-start` works without the list, as `observer.default()`.

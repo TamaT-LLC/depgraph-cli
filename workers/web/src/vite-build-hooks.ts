@@ -4,10 +4,6 @@ import { compareUtf8 } from "./types";
 
 type UnknownRecord = Record<string, unknown>;
 
-function chunksOf(bundle: UnknownRecord): UnknownRecord[] {
-  return (Object.values(bundle) as Array<UnknownRecord | null>).filter((output) => output?.type === "chunk") as UnknownRecord[];
-}
-
 /** The files and the external modules that a chunk imports, as the bundler names them. */
 export function chunkImports({ imports, dynamicImports }: UnknownRecord): unknown[] {
   return [imports, dynamicImports].flatMap((names) => (Array.isArray(names) ? names : []));
@@ -34,21 +30,53 @@ export function observedOutputs<Output extends { file_name: string }>(
 export const isVirtualModuleId = (id: string): boolean => id.startsWith("\0") || id.startsWith("virtual:");
 
 /**
+ * A virtual module ID without the place of the checkout, which changes with each
+ * build. The CommonJS plugin of Rollup makes `\0/repo/node_modules/react/index.js?commonjs-module`.
+ */
+export function portableVirtualModuleId(id: string, repoRoot: string): string {
+  return id.replaceAll(repoRoot, "<repo>");
+}
+
+/**
  * The modules of a build, and what the bundler tells about each. The bundle adds
- * those that `getModuleIds()` can leave out: the external modules that chunks
- * import, and the virtual modules that Rolldown makes while it writes chunks.
+ * the virtual modules that Rolldown makes while it writes chunks, which
+ * `getModuleIds()` leaves out.
  */
 export function buildModules(
   ids: readonly unknown[],
   moduleInfo: (id: unknown) => unknown,
   bundle: UnknownRecord,
 ): Array<[id: unknown, info: unknown]> {
-  const isFile = isBundleFile(bundle);
-  const added = chunksOf(bundle).flatMap((chunk) => [
-    ...Object.keys((chunk.modules ?? {}) as UnknownRecord).filter(isVirtualModuleId),
-    ...chunkImports(chunk).filter((name) => !isFile(name)),
-  ]);
+  const added = Object.values(bundle)
+    .flatMap((output) => Object.keys(((output as UnknownRecord | null)?.modules ?? {}) as UnknownRecord))
+    .filter(isVirtualModuleId);
   return [...ids.map((id): [unknown, unknown] => [id, moduleInfo(id)]), ...added.map((id): [unknown, unknown] => [id, {}])];
+}
+
+/**
+ * The plugins that a build keeps from a list written as in a Vite configuration.
+ * Vite accepts nested lists and falsy values, and leaves out of a build the plugins
+ * that `apply` limits to the development server. An `apply` function can do so too.
+ */
+function buildPlugins(plugins: readonly unknown[]): unknown[] {
+  return plugins.flat(Number.POSITIVE_INFINITY).filter(Boolean).filter((plugin) => {
+    const { apply } = plugin as UnknownRecord;
+    return apply !== "serve" && typeof apply !== "function";
+  });
+}
+
+/** The names of plugins, or `null` when one has no usable name. */
+export function pluginNames(plugins: readonly unknown[]): string[] | null {
+  const names = plugins.map((plugin) => (plugin as UnknownRecord | null)?.name);
+  const isName = (name: unknown): name is string => typeof name === "string" && /^[^\0-\x1f\x7f]{1,4096}$/u.test(name);
+  return names.every(isName) ? names : null;
+}
+
+/** The names of the plugins that the project states next to the observer, or `null` when the list is not valid. */
+export function statedPluginNames(plugins: readonly unknown[], observer: string, limit: number): string[] | null {
+  const names = pluginNames(buildPlugins(plugins));
+  if (names === null || names.length > limit) return null;
+  return new Set([...names, observer]).size === names.length + 1 ? names : null;
 }
 
 /**

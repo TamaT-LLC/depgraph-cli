@@ -486,7 +486,7 @@ test("bundled observer writes one confined deterministic observation", async () 
   }
 });
 
-test("records the imports from outside the bundle and the modules that only the bundle has", async () => {
+test("accepts the imports from outside the bundle, and records the modules that only the bundle has", async () => {
   const observations: TanStackStartBuildObservation[] = [];
   const plugin = createTanStackStartBuildObserverPlugin({
     startVersion: "1.170.3", repoRoot: "/repo", sink: { write(value) { observations.push(value); } },
@@ -495,7 +495,7 @@ test("records the imports from outside the bundle and the modules that only the 
   for (const environment of ["client", "ssr"]) {
     const resolver = "\0virtual:tanstack-start-server-fn-resolver";
     const current = {
-      ...context(environment, { [resolver]: { importedIds: ["react"], isEntry: true } }),
+      ...context(environment, { [resolver]: { importedIds: ["react"], isEntry: true }, react: {} }),
       meta: { viteVersion: "8.4.6" },
     };
     plugin.buildStart.call(current);
@@ -504,7 +504,7 @@ test("records the imports from outside the bundle and the modules that only the 
       type: "chunk", fileName, code: "", isEntry: false, modules: Object.fromEntries(modules.map((id) => [id, {}])), imports, dynamicImports,
     });
     plugin.generateBundle.call(current, {}, {
-      "entry.js": chunk("entry.js", [resolver], ["runtime.js", "react"], ["node:async_hooks"]),
+      "entry.js": chunk("entry.js", [resolver], ["runtime.js", "react"], ["style-that-vite-removed.js"]),
       "runtime.js": chunk("runtime.js", ["\0rolldown/runtime.js"], [], []),
     });
     await plugin.closeBundle.call(current);
@@ -513,7 +513,7 @@ test("records the imports from outside the bundle and the modules that only the 
   assert.ok(observation);
   assert.equal(observation.builds.length, 2);
   for (const build of observation.builds) {
-    assert.deepEqual(build.modules.map((module) => module.module_kind).sort(), ["external", "external", "virtual", "virtual"]);
+    assert.deepEqual(build.modules.map((module) => module.module_kind).sort(), ["external", "virtual", "virtual"]);
     assert.deepEqual(build.outputs.map((output) => [output.file_name, output.imported_outputs]), [["entry.js", ["runtime.js"]], ["runtime.js", []]]);
   }
 });

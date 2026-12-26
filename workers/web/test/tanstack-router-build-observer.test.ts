@@ -433,22 +433,20 @@ test("bundled observer writes one confined observation", async () => {
   }
 });
 
+const CODE_ROUTES = "const root = createRootRoute({}); const home = createRoute({ getParentRoute: () => root, path: '/' }); root.addChildren([home])";
+
 test("reads the modules that Vite adds with a null character", async () => {
   const observations: TanStackRouterBuildObservation[] = [];
   const plugin = createTanStackRouterBuildObserverPlugin({
     routerVersion: "1.172.1", repoRoot: "/repo", generatedRouteTree: null, sink: { write(value) { observations.push(value); } },
   });
   const polyfill = "\0vite/modulepreload-polyfill.js";
-  const source = "/repo/src/main.tsx";
   await plugin.configResolved({ root: "/repo", mode: "production", base: "/", plugins: [plugin] });
+  const source = "/repo/src/main.tsx";
   const current = { ...clientContext({ [polyfill]: {}, [source]: { importedIds: [polyfill], isEntry: true } }), meta: { viteVersion: "8.4.6" } };
   plugin.buildStart.call(current);
   plugin.transform.call(current, "", polyfill);
-  plugin.transform.call(
-    current,
-    "const root = createRootRoute({}); const home = createRoute({ getParentRoute: () => root, path: '/' }); root.addChildren([home])",
-    source,
-  );
+  plugin.transform.call(current, CODE_ROUTES, source);
   plugin.generateBundle.call(current, {}, {
     "main.js": {
       type: "chunk", fileName: "main.js", code: "", isEntry: true, modules: { [polyfill]: {}, [source]: {}, "\0rolldown/runtime.js": {} },
@@ -460,7 +458,7 @@ test("reads the modules that Vite adds with a null character", async () => {
   assert.ok(observation);
   const [build] = observation.builds;
   assert.ok(build);
-  assert.deepEqual(build.modules.map((module) => module.module_kind).sort(), ["external", "project", "virtual", "virtual"]);
+  assert.deepEqual(build.modules.map((module) => module.module_kind).sort(), ["project", "virtual", "virtual"]);
   assert.deepEqual(build.outputs[0]?.imported_outputs, []);
 });
 
@@ -477,4 +475,24 @@ test("shows the first failure of the hooks, and keeps the error of a build that 
   const stopped = create();
   stopped.buildEnd.call(current, new Error("a syntax error of the project"));
   await stopped.closeBundle.call(current);
+});
+
+test("gives a virtual module the same ID in every checkout", async () => {
+  const modulesIn = async (repoRoot: string) => {
+    const observations: TanStackRouterBuildObservation[] = [];
+    const plugin = createTanStackRouterBuildObserverPlugin({
+      routerVersion: "1.172.1", repoRoot, generatedRouteTree: null, sink: { write(value) { observations.push(value); } },
+    });
+    const source = `${repoRoot}/src/main.tsx`;
+    const current = clientContext({ [`\0${repoRoot}/node_modules/react/index.js?commonjs-module`]: {}, [source]: { isEntry: true } });
+    await plugin.configResolved({ root: repoRoot, mode: "production", base: "/", plugins: [plugin] });
+    plugin.buildStart.call(current);
+    plugin.transform.call(current, CODE_ROUTES, source);
+    plugin.generateBundle.call(current, {}, {});
+    await plugin.closeBundle.call(current);
+    return observations[0]?.builds[0]?.modules;
+  };
+  const modules = await modulesIn("/tmp/first");
+  assert.equal(modules?.length, 2);
+  assert.deepEqual(modules, await modulesIn("/tmp/second"));
 });
