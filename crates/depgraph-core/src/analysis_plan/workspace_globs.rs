@@ -1,10 +1,12 @@
 //! The patterns of `workspaces` and of pnpm-workspace.yaml. The Web worker
 //! applies the same rules in `workspace-globs.ts`, and both are tested with
 //! `fixtures/web-workspace-globs-v1.json`. The worker reports the patterns that
-//! are ignored here because their meaning is not certain.
+//! are not supported and are ignored here.
 
-const MAX_PATTERN_LENGTH: usize = 4_096;
-const MAX_EXPANDED_PATTERNS: usize = 1_024;
+/// Each brace may be read to the end of the pattern.
+const MAX_BRACES: usize = 32;
+/// The UTF-16 length that one pattern may grow to while its braces are expanded.
+const MAX_EXPANDED_LENGTH: usize = 131_072;
 
 /// The patterns of one workspace, with their braces expanded into the segments
 /// of each path.
@@ -14,19 +16,25 @@ pub(super) struct WorkspaceGlobs {
 }
 
 pub(super) fn workspace_globs(patterns: &[String]) -> WorkspaceGlobs {
-    let (excluded, included) = patterns
-        .iter()
-        .partition::<Vec<_>, _>(|pattern| pattern.starts_with('!') && !pattern.starts_with("!("));
-    WorkspaceGlobs {
-        included: included
-            .into_iter()
-            .flat_map(|pattern| expanded_paths(pattern))
-            .collect(),
-        excluded: excluded
-            .into_iter()
-            .flat_map(|pattern| expanded_paths(&pattern[1..]))
-            .collect(),
+    let mut globs = WorkspaceGlobs {
+        included: Vec::new(),
+        excluded: Vec::new(),
+    };
+    for pattern in patterns {
+        let (paths, pattern) = match excluded_pattern(pattern) {
+            Some(pattern) => (&mut globs.excluded, pattern),
+            None => (&mut globs.included, pattern.as_str()),
+        };
+        paths.extend(expanded_paths(pattern).into_iter().flatten());
     }
+    globs
+}
+
+/// The pattern after the `!` of an exclusion. `!(a)` is an extglob.
+fn excluded_pattern(pattern: &str) -> Option<&str> {
+    pattern
+        .strip_prefix('!')
+        .filter(|pattern| !pattern.starts_with('('))
 }
 
 /// Exclusions are absolute for ownership: a later positive pattern does not
@@ -38,14 +46,14 @@ pub(super) fn workspace_includes(globs: &WorkspaceGlobs, path: &str) -> bool {
     matches(&globs.included) && !matches(&globs.excluded)
 }
 
-fn expanded_paths(pattern: &str) -> Vec<Vec<String>> {
-    if pattern.encode_utf16().count() > MAX_PATTERN_LENGTH || is_unsupported(pattern) {
-        return Vec::new();
+/// `None` when the pattern, without its `!`, is not supported.
+fn expanded_paths(pattern: &str) -> Option<Vec<Vec<String>>> {
+    if is_unsupported(pattern) {
+        return None;
     }
-    expand_braces(pattern)
+    expand_braces(pattern)?
         .iter()
-        .flatten()
-        .filter_map(|pattern| pattern_segments(pattern))
+        .map(|pattern| pattern_segments(pattern))
         .collect()
 }
 
@@ -56,7 +64,9 @@ fn is_unsupported(pattern: &str) -> bool {
         rest.split_once('}')
             .is_some_and(|(inner, _)| !inner.contains(',') && inner.contains(".."))
     });
-    has_range
+    pattern.encode_utf16().count() > MAX_EXPANDED_LENGTH
+        || pattern.matches('{').count() > MAX_BRACES
+        || has_range
         || [
             "\\", "!(", "@(", "+(", "*(", "?(", "[!", "[[:", "[[.", "[[=",
         ]
@@ -91,15 +101,20 @@ fn brace_group_at(pattern: &str, start: usize) -> Option<BraceGroup<'_>> {
     None
 }
 
-/// `None` when the pattern stands for too many others.
+/// `None` when the pattern grows too long.
 fn expand_braces(pattern: &str) -> Option<Vec<String>> {
     let mut pending = vec![pattern.to_owned()];
     let mut expanded = Vec::new();
+    let mut length = pattern.encode_utf16().count();
     while let Some(current) = pending.pop() {
         let group = current
             .match_indices('{')
             .find_map(|(start, _)| brace_group_at(&current, start));
         if let Some((start, end, choices)) = group {
+            length += choices.len() * current.encode_utf16().count();
+            if length > MAX_EXPANDED_LENGTH {
+                return None;
+            }
             let (before, after) = (&current[..start], &current[end + 1..]);
             pending.extend(
                 choices
@@ -108,9 +123,6 @@ fn expand_braces(pattern: &str) -> Option<Vec<String>> {
             );
         } else {
             expanded.push(current);
-        }
-        if pending.len() + expanded.len() > MAX_EXPANDED_PATTERNS {
-            return None;
         }
     }
     Some(expanded)
@@ -161,13 +173,12 @@ fn character_class(members: &[char]) -> Token {
     let mut rest = &members[usize::from(negated)..];
     let mut ranges = Vec::new();
     while let [first, tail @ ..] = rest {
-        if let ['-', last, tail @ ..] = tail {
-            ranges.push((*first, *last));
-            rest = tail;
-        } else {
-            ranges.push((*first, *first));
-            rest = tail;
-        }
+        let (last, after) = match tail {
+            ['-', last, after @ ..] => (last, after),
+            _ => (first, tail),
+        };
+        ranges.push((*first, *last));
+        rest = after;
     }
     Token::Class { negated, ranges }
 }
@@ -175,12 +186,7 @@ fn character_class(members: &[char]) -> Token {
 /// Where the class that `[` at `start` opens ends. `]` as the first member is
 /// plain text.
 fn class_end(characters: &[char], start: usize) -> Option<usize> {
-    let from = start
-        + if characters.get(start + 1) == Some(&'^') {
-            3
-        } else {
-            2
-        };
+    let from = start + 2 + usize::from(characters.get(start + 1) == Some(&'^'));
     let offset = characters.get(from..)?.iter().position(|ch| *ch == ']')?;
     Some(from + offset)
 }
@@ -254,7 +260,7 @@ fn segments_match(segments: &[String], path: &[&str]) -> bool {
 mod tests {
     use serde::Deserialize;
 
-    use super::{workspace_globs, workspace_includes};
+    use super::{excluded_pattern, expanded_paths, workspace_globs, workspace_includes};
 
     #[derive(Deserialize)]
     struct Table {
@@ -266,6 +272,8 @@ mod tests {
     struct Case {
         patterns: Vec<String>,
         members: Vec<String>,
+        #[serde(default)]
+        unsupported: Vec<String>,
     }
 
     #[test]
@@ -274,7 +282,12 @@ mod tests {
             "../../../../fixtures/web-workspace-globs-v1.json"
         ))?;
         assert!(!table.cases.is_empty());
-        for Case { patterns, members } in &table.cases {
+        for Case {
+            patterns,
+            members,
+            unsupported,
+        } in &table.cases
+        {
             let globs = workspace_globs(patterns);
             let selected = table
                 .directories
@@ -282,17 +295,32 @@ mod tests {
                 .filter(|directory| workspace_includes(&globs, directory))
                 .collect::<Vec<_>>();
             assert_eq!(selected, members.iter().collect::<Vec<_>>(), "{patterns:?}");
+            let ignored = patterns
+                .iter()
+                .filter(|pattern| {
+                    expanded_paths(excluded_pattern(pattern).unwrap_or(pattern)).is_none()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ignored, unsupported.iter().collect::<Vec<_>>());
         }
         Ok(())
     }
 
     #[test]
     fn hostile_workspace_patterns_are_bounded() {
-        let braces = "{a,b}".repeat(400);
-        let stars = format!("{}b", "*a".repeat(1_000));
-        let nested = "{".repeat(4_000);
         let name = "a".repeat(255);
-        for pattern in [braces, stars, nested, "a".repeat(5_000)] {
+        for (pattern, is_supported) in [
+            ("{a,b}".repeat(20), false),
+            ("{".repeat(33), false),
+            (format!("{}{}", "{".repeat(24), "{a,b}".repeat(8)), true),
+            (
+                format!("{{{}}}{}", ",".repeat(9_000), "a".repeat(9_000)),
+                false,
+            ),
+            (format!("{}b", "*a".repeat(1_000)), true),
+            ("a".repeat(131_073), false),
+        ] {
+            assert_eq!(expanded_paths(&pattern).is_some(), is_supported);
             assert!(!workspace_includes(&workspace_globs(&[pattern]), &name));
         }
     }

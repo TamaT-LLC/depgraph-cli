@@ -24,10 +24,12 @@ test("workspace patterns select the members of the shared table", async () => {
 test("hostile workspace patterns are bounded", () => {
   const name = "a".repeat(255);
   for (const [pattern, isUnsupported] of [
-    ["{a,b}".repeat(400), true],
+    ["{a,b}".repeat(20), true],
+    ["{".repeat(33), true],
+    [`${"{".repeat(24)}${"{a,b}".repeat(8)}`, false],
+    [`{${",".repeat(9_000)}}${"a".repeat(9_000)}`, true],
     [`${"*a".repeat(1_000)}b`, false],
-    ["{".repeat(4_000), false],
-    ["a".repeat(5_000), true],
+    ["a".repeat(131_073), true],
   ] as const) {
     const globs = workspaceGlobs([pattern]);
     assert.equal(globs.includes(name), false);

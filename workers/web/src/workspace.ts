@@ -694,22 +694,15 @@ function parsePnpmWorkspacePatterns(source: string): string[] {
 }
 
 function workspacePatterns(manifest: Record<string, unknown> | null, pnpmSource: string | null): string[] {
-  const result: string[] = [];
   // pnpm treats pnpm-workspace.yaml as the workspace declaration for that
   // root. Do not merge package.json workspaces into it: doing so can make a
   // package selected by one declaration appear in the other manager's scope.
-  if (pnpmSource === null) {
-    const workspaces = manifest?.workspaces;
-    if (Array.isArray(workspaces)) {
-      result.push(...workspaces.filter((item): item is string => typeof item === "string"));
-    } else if (workspaces !== null && typeof workspaces === "object") {
-      const packages = (workspaces as Record<string, unknown>).packages;
-      if (Array.isArray(packages)) result.push(...packages.filter((item): item is string => typeof item === "string"));
-    }
-  } else {
-    result.push(...parsePnpmWorkspacePatterns(pnpmSource));
-  }
-  return result;
+  if (pnpmSource !== null) return parsePnpmWorkspacePatterns(pnpmSource);
+  const workspaces = manifest?.workspaces;
+  const patterns = Array.isArray(workspaces)
+    ? workspaces
+    : (workspaces as Record<string, unknown> | null | undefined)?.packages;
+  return Array.isArray(patterns) ? patterns.filter((item): item is string => typeof item === "string") : [];
 }
 
 function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>): string | null {
@@ -1334,7 +1327,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
       code: "web.workspace_pattern_unsupported",
       path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),
-      reason: `workspace pattern ${JSON.stringify(pattern.slice(0, 256))} was ignored because its meaning is not certain`,
+      reason: `workspace pattern ${JSON.stringify(pattern.slice(0, 256))} was ignored: it is too large, leaves the workspace, or is read differently by package managers`,
     })));
   }
   const containingWorkspaceRule = (relative: string): WorkspaceRule | undefined => workspaceRules

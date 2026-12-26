@@ -4,18 +4,22 @@
  * `fixtures/web-workspace-globs-v1.json`.
  */
 
-const MAX_PATTERN_LENGTH = 4_096;
-const MAX_EXPANDED_PATTERNS = 1_024;
+/** Each brace may be read to the end of the pattern. */
+const MAX_BRACES = 32;
+/** The characters that one pattern may grow to while its braces are expanded. */
+const MAX_EXPANDED_LENGTH = 131_072;
 
 /**
  * Package managers, or their versions, disagree on extglobs, ranges such as
  * `{1..3}`, `[!a]`, `[[:alpha:]]`, and escapes.
  */
-const UNSUPPORTED = /\\|[!@+*?]\(|\{[^{},]*\.\.[^{},]*\}|\[(?:!|\[[:.=])/u;
+const AMBIGUOUS = /\\|[!@+*?]\(|\{[^{},]*\.\.[^{},]*\}|\[(?:!|\[[:.=])/u;
 
-type CharacterTest = (character: string) => boolean;
-/** `null` is `*`, any run of characters. */
-type Token = CharacterTest | null;
+/** One part of a pattern. A repeating step matches any run of the values that it accepts. */
+interface Step<Value> {
+  readonly repeats: boolean;
+  readonly accepts: (value: Value) => boolean;
+}
 
 interface BraceGroup {
   readonly start: number;
@@ -23,9 +27,9 @@ interface BraceGroup {
   readonly choices: readonly string[];
 }
 
-/** Where `{` at `start`, its own commas, and its `}` are. */
+/** Where the commas and the `}` of `{` at `start` are. */
 function braceBoundaries(pattern: string, start: number): number[] {
-  const boundaries = [start];
+  const boundaries: number[] = [];
   let depth = 0;
   for (const { 0: mark, index } of pattern.slice(start).matchAll(/[{},]/gu)) {
     depth += { "{": 1, ",": 0, "}": -1 }[mark]!;
@@ -37,7 +41,7 @@ function braceBoundaries(pattern: string, start: number): number[] {
 
 /** The group that `{` at `start` opens. Braces without a comma are plain text. */
 function braceGroupAt(pattern: string, start: number): BraceGroup | null {
-  const [, ...ends] = braceBoundaries(pattern, start);
+  const ends = braceBoundaries(pattern, start);
   if (ends.length < 2) return null;
   const choices = ends.map((end, index) => pattern.slice((ends[index - 1] ?? start) + 1, end));
   return { start, end: ends.at(-1)!, choices };
@@ -51,18 +55,23 @@ function firstBraceGroup(pattern: string): BraceGroup | null {
   return null;
 }
 
-/** `null` when the pattern stands for too many others. */
+function chosenPatterns(pattern: string, { start, end, choices }: BraceGroup): string[] {
+  return choices.map((choice) => `${pattern.slice(0, start)}${choice}${pattern.slice(end + 1)}`);
+}
+
+/** `null` when the pattern grows too long. */
 function expandBraces(pattern: string): string[] | null {
   const pending = [pattern];
   const expanded: string[] = [];
+  let length = pattern.length;
   for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
     const group = firstBraceGroup(current);
     if (group === null) expanded.push(current);
     else {
-      const [before, after] = [current.slice(0, group.start), current.slice(group.end + 1)];
-      pending.push(...group.choices.map((choice) => `${before}${choice}${after}`));
+      length += group.choices.length * current.length;
+      if (length > MAX_EXPANDED_LENGTH) return null;
+      pending.push(...chosenPatterns(current, group));
     }
-    if (pending.length + expanded.length > MAX_EXPANDED_PATTERNS) return null;
   }
   return expanded;
 }
@@ -78,7 +87,7 @@ function patternSegments(pattern: string): string[] | null {
 }
 
 /** Tests the members of a class, such as `ab`, `a-z`, or `^a`. */
-function characterClass(members: string): CharacterTest {
+function characterClass(members: string): (character: string) => boolean {
   const isNegated = members.startsWith("^");
   const ranges = [...members.slice(isNegated ? 1 : 0).matchAll(/(.)(?:-(.))?/gsu)]
     .map(([, first, last = first]) => [first!.codePointAt(0)!, last!.codePointAt(0)!] as const);
@@ -91,21 +100,14 @@ function characterClass(members: string): CharacterTest {
 /** A class in brackets, where `]` as the first member is plain text, or one character. */
 const TOKEN = /\[(?:\^.|[^^])[^\]]*\]|./gsu;
 
-function tokenOf(text: string): Token {
-  if (text === "*") return null;
-  if (text === "?") return () => true;
-  if (text.length > 2) return characterClass(text.slice(1, -1));
-  return (character) => character === text;
+function characterStep(token: string): Step<string> {
+  if (token === "*" || token === "?") return { repeats: token === "*", accepts: () => true };
+  if (token.length > 2) return { repeats: false, accepts: characterClass(token.slice(1, -1)) };
+  return { repeats: false, accepts: (character) => character === token };
 }
 
-/**
- * Whether the steps match all values. A repeating step matches any run of the
- * values that it accepts. The table keeps this from backtracking.
- */
-function matchesInOrder<Value>(
-  steps: readonly { readonly repeats: boolean; readonly accepts: (value: Value) => boolean }[],
-  values: readonly Value[],
-): boolean {
+/** Whether the steps match all values. The table keeps this from backtracking. */
+function matchesInOrder<Value>(steps: readonly Step<Value>[], values: readonly Value[]): boolean {
   let matched = [true, ...values.map(() => false)];
   for (const { repeats, accepts } of steps) {
     const next = [repeats && matched[0]!];
@@ -120,7 +122,7 @@ function matchesInOrder<Value>(
 }
 
 function segmentMatcher(segment: string): (name: string) => boolean {
-  const steps = (segment.match(TOKEN) ?? []).map(tokenOf).map((token) => ({ repeats: token === null, accepts: token ?? (() => true) }));
+  const steps = (segment.match(TOKEN) ?? []).map(characterStep);
   return (name) => (!name.startsWith(".") || segment.startsWith(".")) && matchesInOrder(steps, [...name]);
 }
 
@@ -131,19 +133,24 @@ function pathMatcher(segments: readonly string[]): (path: string) => boolean {
   return (path) => matchesInOrder(steps, path.split("/"));
 }
 
-/** Matches one pattern without its `!`, or `null` when its meaning is not certain. */
+function isUnsupported(pattern: string): boolean {
+  return pattern.length > MAX_EXPANDED_LENGTH
+    || pattern.split("{").length > MAX_BRACES + 1
+    || AMBIGUOUS.test(pattern);
+}
+
+/** Matches one pattern without its `!`, or `null` when the pattern is not supported. */
 function patternMatcher(pattern: string): ((path: string) => boolean) | null {
-  if (pattern.length > MAX_PATTERN_LENGTH || UNSUPPORTED.test(pattern)) return null;
-  const matchers = expandBraces(pattern)
-    ?.map(patternSegments)
-    .flatMap((segments) => segments === null ? [] : [pathMatcher(segments)]);
-  return matchers === undefined ? null : (path) => matchers.some((matches) => matches(path));
+  if (isUnsupported(pattern)) return null;
+  const paths = expandBraces(pattern)?.map(patternSegments) ?? [null];
+  const matchers = paths.flatMap((segments) => segments === null ? [] : [pathMatcher(segments)]);
+  return matchers.length < paths.length ? null : (path) => matchers.some((matches) => matches(path));
 }
 
 export interface WorkspaceGlobs {
   /** Whether a directory, relative to the workspace root, is a member. */
   readonly includes: (path: string) => boolean;
-  /** Patterns that were ignored because their meaning is not certain. */
+  /** Patterns that were ignored: too large, outside the workspace, or read differently by package managers. */
   readonly unsupported: readonly string[];
 }
 
