@@ -790,7 +790,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   for (const site of input.dependencies.sites) {
     const context = routeContextByPath.get(site.evidence.relativePath);
     if (context?.components.length !== 1 || !context.metadata) continue;
-    if (site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToUnlinkedDefinition(site)) continue;
+    if (site.localName === null || site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToUnlinkedDefinition(site)) continue;
     const { relativePath, startOffset, endOffset } = site.evidence;
     const source = input.sources.get(relativePath) ?? "";
     const renderedNames = renderedNamesByPath.get(relativePath) ?? renderedComponentNames(context.metadata.sourceFile);

@@ -653,9 +653,9 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
     "pages/api/mail.tsx": 'import Welcome from "@/server/welcome";\nexport default function mail() { return <Welcome />; }\n',
     // This page uses the component of the other batch, but does not render it.
     "pages/member.tsx": 'import ui from "@/server/welcome";\nexport default function Member() { return <ui.Card />; }\n',
-    "pages/label.tsx": 'import Welcome, { label } from "@/server/welcome";\nexport default function Label() { return <label>{Welcome.name}{label()}</label>; }\n',
+    "pages/label.tsx": 'import Welcome, { label, type Text } from "@/server/welcome";\nexport default function Label() { const text: Text = label(); return <label>{Welcome.name}{text}<svg:rect /></label>; }\n',
     "server/shared.ts": "export default function shared() {}\nexport function GET() {}\n",
-    "server/welcome.tsx": "export default function Welcome() { return null; }\nWelcome.Card = Welcome;\nexport function label() { return 1; }\n",
+    "server/welcome.tsx": "export default function Welcome() { return null; }\nWelcome.Card = Welcome;\nexport interface Text {}\nexport function label() { return 1; }\n",
   };
   for (const [relative, content] of Object.entries(contents)) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
