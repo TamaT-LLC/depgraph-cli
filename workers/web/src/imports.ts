@@ -336,10 +336,6 @@ const GENERIC_TSX_CALL_PREDECESSORS = new Set([
 ]);
 
 const GENERIC_TSX_PROPERTY_ACCESS = new Set([SyntaxKind.DotToken, SyntaxKind.QuestionDotToken]);
-const LOOP_BINDING_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
-  SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword, SyntaxKind.OpenParenToken,
-]);
-const BINDING_PATTERN_ENDS: ReadonlySet<SyntaxKind | undefined> = new Set([SyntaxKind.CloseBracketToken, SyntaxKind.CloseBraceToken]);
 const JSX_CONTEXTUAL_EXPRESSION_PREFIXES = new Set([SyntaxKind.AwaitKeyword, SyntaxKind.OfKeyword]);
 
 function followsPropertyAccess(previous: Token | undefined): boolean {
@@ -363,14 +359,9 @@ function isNameToken({ kind }: Token, before: Token | undefined): boolean {
   return isContextualGenericCallee(kind) || (isKeyword && followsPropertyAccess(before));
 }
 
-/** `of` is also a name, except between the binding and the values of a `for` loop. */
-function endsWithLoopOperator(tokens: readonly Token[]): boolean {
-  const [declaration, binding] = tokens.slice(-3).map(({ kind }) => kind);
-  return LOOP_BINDING_PREFIXES.has(declaration) || BINDING_PATTERN_ENDS.has(binding);
-}
-
+/** `of` is an operator only in a `for` loop, where a binding or a member comes before it. */
 function endsWithName(tokens: readonly Token[], last: Token): boolean {
-  return last.kind === SyntaxKind.OfKeyword ? !endsWithLoopOperator(tokens) : isNameToken(last, tokens.at(-2));
+  return last.kind === SyntaxKind.OfKeyword ? !endsValue(tokens.slice(0, -1)) : isNameToken(last, tokens.at(-2));
 }
 
 function endsValue(tokens: readonly Token[]): boolean {

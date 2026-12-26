@@ -682,16 +682,10 @@ fn regex_can_start(tokens: &[Token<'_>], before: &str, after: &str, elements: El
         Some(Token::Word(_)) if matches!(tokens, [.., Token::Punct(b'.'), _]) => false,
         // An operator, unless it is the last property of a tag such as `<Fade in />`.
         Some(Token::Word("in" | "instanceof")) => !after.starts_with(['>', ' ']),
-        // Also a name, except between the binding and the values of a `for` loop.
-        Some(Token::Word("of")) => matches!(
-            tokens,
-            [
-                ..,
-                Token::Word("const" | "let" | "var") | Token::Punct(b'('),
-                Token::Word(_),
-                _
-            ] | [.., Token::Punct(b']' | b'}'), _]
-        ),
+        // An operator only in a `for` loop, where a binding or a member comes before it.
+        Some(Token::Word("of")) => {
+            !regex_can_start(&tokens[..tokens.len() - 1], before, after, elements)
+        }
         Some(Token::Punct(b')')) => ends_statement_head(tokens),
         // A statement after a block, but not the end of a tag such as `<a b={c} />`.
         Some(Token::Punct(b'}')) => {
@@ -1001,7 +995,7 @@ start()
 !/'/.test(a) && import("./after-line");
 if (ready) !/'/.test(a) && import("./after-negation");
 const html = "</SCRIPTING>"; import "./after-closing-text";
-for (const c of /'/.exec(d)) f(c); const half = of/2; const has = "a" in /'/; import("./after-operator");
+for (const c of /'/.exec(d)) f(c); for (e.f of /'/.exec(d)) f(e); const half = of/2; const has = "a" in /'/; import("./after-operator");
 const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./after-member");
 </script>
 <style>a { content: "{" }</STYLE>

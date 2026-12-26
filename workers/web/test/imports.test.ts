@@ -1931,7 +1931,7 @@ test("Astro extraction reads valid scripts without parse errors", () => {
     "a()\n!/'/.test(b) && c(); import './a';",
     "if (a) !/'/.test(b) && c(); import './a';",
     "if (!/'/.test(b)) for (const c of /'/.exec(d)) f(c); import './a';",
-    "for (const [c] of /'/.exec(d)) f(c); for (e of /'/.exec(d)) f(e); import './a';",
+    "for (const [c] of /'/.exec(d)) f(c); for (e.f of /'/.exec(d)) f(e); for (e of /'/.exec(d)) f(e); import './a';",
     "const half = of/2; import './a'; const third = of/3;",
     "const names = { import: 'Import', export: 'Export' }.import; import './a';",
   ];
