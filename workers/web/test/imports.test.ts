@@ -2684,14 +2684,14 @@ test("a module that Astro, Bun or a plugin supplies is not a package of npm", as
   const workspace = await discoverWorkspace(root, files);
   const resolver = await ModuleResolver.create(workspace, files);
   const outcomeOf = async (specifier: string): Promise<unknown> => {
-    const { status, precision, reason, targets } = await resolver.resolve(rawDependency(specifier), files[1]!, workspace.packages[0]!);
-    return [status, precision, reason, targets];
+    const { status, precision, reason, targets, unlocated } = await resolver.resolve(rawDependency(specifier), files[1]!, workspace.packages[0]!);
+    return [status, precision, reason, targets, unlocated?.complete];
   };
-  for (const locator of ["astro:content", "astro:env/server", "bun:sqlite"]) {
-    assert.deepEqual(await outcomeOf(locator), ["external", "exact", null, [{ kind: "external_package", name: locator, version: "builtin", locator }]]);
+  for (const locator of ["astro:content", "astro:db", "astro:env/server", "bun:sqlite"]) {
+    assert.deepEqual(await outcomeOf(locator), ["external", "exact", null, [{ kind: "external_package", name: locator, version: "builtin", locator }], undefined]);
   }
   for (const specifier of ["virtual:pwa-register", "astro:missing", "bun:missing", "cloudflare:worker"]) {
-    assert.deepEqual(await outcomeOf(specifier), ["unresolved", "heuristic", "virtual_module_unresolved", []], specifier);
+    assert.deepEqual(await outcomeOf(specifier), ["unresolved", "heuristic", "virtual_module_unresolved", [], false], specifier);
   }
   for (const address of ["npm:chalk", "https://example.com/x.js", "gi://Gtk"]) {
     assert.equal(((await outcomeOf(address)) as unknown[])[0], "external", address);

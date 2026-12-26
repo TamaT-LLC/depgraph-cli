@@ -301,7 +301,7 @@ fn escaped(text: &str, at: &mut usize) -> Option<char> {
 
 /// Modules a host runtime or a framework supplies instead of a package installation.
 /// The Web worker keeps the same list in `RUNTIME_PROVIDED_MODULES`.
-const RUNTIME_PROVIDED_MODULES: [&str; 29] = [
+const RUNTIME_PROVIDED_MODULES: [&str; 30] = [
     "astro:actions",
     "astro:assets",
     "astro:components",
@@ -309,6 +309,7 @@ const RUNTIME_PROVIDED_MODULES: [&str; 29] = [
     "astro:config/server",
     "astro:container",
     "astro:content",
+    "astro:db",
     "astro:env/client",
     "astro:env/server",
     "astro:i18n",

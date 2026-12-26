@@ -1,6 +1,7 @@
 /**
  * Modules a host runtime or a framework supplies instead of a package installation:
- * every `astro:` module that `astro` 7.5.3 declares, every `bun:` module that
+ * every `astro:` module that `astro` 7.5.3 declares, the `astro:db` that
+ * `@astrojs/db` 0.21.3 adds, every `bun:` module that
  * `bun-types` 1.5.0 declares, every `cloudflare:` module that
  * `@cloudflare/workers-types` 5.20261223.1 declares, and the `cloudflare:test`
  * that `@cloudflare/vitest-pool-workers` 0.23.0 adds.
@@ -15,6 +16,7 @@ const RUNTIME_PROVIDED_MODULES = [
   "astro:config/server",
   "astro:container",
   "astro:content",
+  "astro:db",
   "astro:env/client",
   "astro:env/server",
   "astro:i18n",
@@ -52,9 +54,6 @@ export function hasScheme(specifier: string): boolean {
 }
 
 /** `https://host/x` and `npm:x` name what a host or Deno loads, and depgraph does not judge them. */
-const ADDRESS = /^(?:(?:blob|data|file|jsr|npm):|[^:]+:\/\/)/iu;
-
-/** `virtual:x` names a module that a bundler plugin, a framework or a runtime makes. npm accepts no `:` in a name. */
-export function hasModuleScheme(specifier: string): boolean {
-  return hasScheme(specifier) && !ADDRESS.test(specifier);
+export function isAddress(specifier: string): boolean {
+  return /^(?:(?:blob|data|file|jsr|npm):|[^:]+:\/\/)/iu.test(specifier);
 }
