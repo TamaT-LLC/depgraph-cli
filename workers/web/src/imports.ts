@@ -358,16 +358,27 @@ function isNameToken(token: Token, before: Token | undefined): boolean {
   return isContextualGenericCallee(token.kind) || followsPropertyAccess(before);
 }
 
-function endsExpression(tokens: readonly Token[]): boolean {
+function endsValue(tokens: readonly Token[]): boolean {
   const last = tokens.at(-1);
   if (last === undefined) return false;
-  // After a value, `!` asserts that the value is not null.
-  if (last.kind === SyntaxKind.ExclamationToken) return endsExpression(tokens.slice(-3, -1));
-  return EXPRESSION_END_TOKENS.has(last.kind) || isNameToken(last, tokens.at(-2));
+  return (EXPRESSION_END_TOKENS.has(last.kind) || isNameToken(last, tokens.at(-2))) && !endsStatementHead(tokens);
 }
 
-function slashStartsRegularExpression(tokens: readonly Token[]): boolean {
-  return !endsExpression(tokens) || endsStatementHead(tokens);
+function isLineBreakBetween(source: string, left: Token, right: Token): boolean {
+  return /[\r\n]/u.test(source.slice(left.end, right.start));
+}
+
+/** Whether a `!` belongs to the value before it, as in `total! / count`, and does not negate what follows. */
+function assertsNotNull(source: string, tokens: readonly Token[], mark: Token): boolean {
+  const value = tokens.at(-1);
+  if (value === undefined || value.kind === SyntaxKind.CloseBraceToken) return false;
+  return !isLineBreakBetween(source, value, mark) && endsValue(tokens);
+}
+
+function slashStartsRegularExpression(source: string, tokens: readonly Token[]): boolean {
+  const last = tokens.at(-1);
+  if (last?.kind === SyntaxKind.ExclamationToken) return !assertsNotNull(source, tokens.slice(0, -1), last);
+  return !endsValue(tokens);
 }
 
 const GENERIC_ARROW_PARAMETER_DELIMITERS = new Set([SyntaxKind.CommaToken, SyntaxKind.EqualsToken]);
@@ -475,7 +486,7 @@ function scanTokens(
     if (
       modeAtScan === "code"
       && (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken)
-      && slashStartsRegularExpression(codeTokens)
+      && slashStartsRegularExpression(source, codeTokens)
     ) {
       kind = scanner.reScanSlashToken();
     }

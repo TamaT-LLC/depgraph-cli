@@ -81,7 +81,7 @@ fn markup(
 ) -> Result<()> {
     let bytes = text.as_bytes();
     let mut open_elements = 0_usize;
-    let mut unprocessed_ancestor = None;
+    let mut unprocessed_ancestors = Vec::new();
     while *at < bytes.len() {
         match bytes[*at] {
             b'{' => {
@@ -98,18 +98,20 @@ fn markup(
                 let name = take_until(text, at, ends_name);
                 skip_past(text, at, ">");
                 open_elements = open_elements.saturating_sub(usize::from(!is_void(name)));
-                unprocessed_ancestor = unprocessed_ancestor.filter(|ancestor| *ancestor != name);
+                if let Some(closed) = unprocessed_ancestors.iter().rposition(|open| *open == name) {
+                    unprocessed_ancestors.truncate(closed);
+                }
             }
             b'<' if starts_element(&text[*at..]) => {
                 let element = opening_tag(text, at, depth, imports)?;
                 let start = *at;
                 if element.has_raw_text() {
-                    skip_to(text, at, &format!("</{}", element.name));
+                    skip_to_closing_tag(text, at, element.name);
                 }
                 if leaves_scripts_unprocessed(&element) {
-                    unprocessed_ancestor = unprocessed_ancestor.or(Some(element.name));
+                    unprocessed_ancestors.push(element.name);
                 }
-                if element.name == "script" && unprocessed_ancestor.is_none() {
+                if element.name == "script" && unprocessed_ancestors.is_empty() {
                     imports.extend(bundled_script_loads(&element, &text[start..*at])?);
                 }
                 open_elements += usize::from(element.has_content());
@@ -334,6 +336,16 @@ fn skip_white_space(text: &str, at: &mut usize) {
     take_until(text, at, |character| !character.is_ascii_whitespace());
 }
 
+/// The Astro compiler ignores the case of the name here.
+fn skip_to_closing_tag(text: &str, at: &mut usize, name: &str) {
+    let rest = &text[*at..];
+    let end = rest.match_indices("</").find(|(start, _)| {
+        rest.get(start + 2..start + 2 + name.len())
+            .is_some_and(|closed| closed.eq_ignore_ascii_case(name))
+    });
+    *at = end.map_or(text.len(), |(start, _)| *at + start);
+}
+
 fn skip_to(text: &str, at: &mut usize, end: &str) {
     *at = text[*at..]
         .find(end)
@@ -549,7 +561,7 @@ fn code_tokens<'a>(
                 *at = start + 3;
                 return Ok(());
             }
-            b'/' if regex_can_start(&tokens[first..], elements) => {
+            b'/' if regex_can_start(&tokens[first..], &text[..start], elements) => {
                 let mut class = false;
                 while *at < bytes.len() {
                     let ch = bytes[*at];
@@ -651,16 +663,19 @@ fn template_literal<'a>(
     Ok(())
 }
 
-/// Whether a `/` after these tokens starts a regular expression. Where elements
-/// are read as code, a `>` also ends a tag, whose text can start with a slash.
-fn regex_can_start(tokens: &[Token<'_>], elements: Elements) -> bool {
+/// Whether a `/` after `before`, whose last tokens these are, starts a regular
+/// expression. Where elements are read as code, a `>` also ends a tag, whose text
+/// can start with a slash, so only a `>` between spaces compares there.
+fn regex_can_start(tokens: &[Token<'_>], before: &str, elements: Elements) -> bool {
     match tokens.last() {
         None => true,
+        Some(Token::Word(_)) if matches!(tokens, [.., Token::Punct(b'.'), _]) => false,
         Some(Token::Punct(b')')) => ends_statement_head(tokens),
-        // After a value, this asserts in TypeScript that the value is not null.
-        Some(Token::Punct(b'!')) => regex_can_start(&tokens[..tokens.len() - 1], elements),
+        Some(Token::Punct(b'!')) => !asserts_not_null(tokens, before, elements),
         Some(Token::Punct(b'>')) => {
-            elements != Elements::Nowhere || matches!(tokens, [.., Token::Punct(b'='), _])
+            elements != Elements::Nowhere
+                || matches!(tokens, [.., Token::Punct(b'='), _])
+                || before.ends_with(" > ")
         }
         Some(Token::Punct(byte)) => matches!(
             byte,
@@ -687,7 +702,6 @@ fn regex_can_start(tokens: &[Token<'_>], elements: Elements) -> bool {
                 | "else"
                 | "in"
                 | "instanceof"
-                | "of"
                 | "return"
                 | "throw"
                 | "typeof"
@@ -696,6 +710,20 @@ fn regex_can_start(tokens: &[Token<'_>], elements: Elements) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether the `!` at the end of `before` belongs to a value on the same line, as
+/// in the TypeScript `total! / count`, and does not negate what follows.
+fn asserts_not_null(tokens: &[Token<'_>], before: &str, elements: Elements) -> bool {
+    let value = before.trim_end().trim_end_matches('!');
+    let value_tokens = tokens
+        .iter()
+        .rposition(|token| !token.punct(b'!'))
+        .map_or(&[][..], |last| &tokens[..=last]);
+    let is_on_line = value.trim_end_matches([' ', '\t']) == value.trim_end();
+    is_on_line
+        && !value.trim_end().ends_with('}')
+        && !regex_can_start(value_tokens, value, elements)
 }
 
 /// Whether the last token closes the parentheses of a statement such as `if (a)`.
@@ -926,6 +954,15 @@ mod tests {
 <script src=./unquoted.ts></script>
 <script src="./self-closing.ts" />
 <script src="./r&amp;d.ts"></script>
+<script>
+if (ready) { start() }!/'/.test(a) && import("./after-block");
+start()
+!/'/.test(a) && import("./after-line");
+if (ready) !/'/.test(a) && import("./after-negation");
+const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./after-member");
+</script>
+<style>a { content: "{" }</STYLE>
+<template><template></template><script src="./in-nested-template.js"></script></template>
 {total! / count + (from / to)}{!/'/.test(a) && import("./after-assertion")}
 <script src=./unquoted-directory/>
 <script src="./after-directory.ts"></script>
@@ -977,12 +1014,16 @@ mod tests {
             [
                 "./after-assertion",
                 "./after-await",
+                "./after-block",
                 "./after-brace",
                 "./after-comment",
                 "./after-condition",
                 "./after-directory.ts",
                 "./after-interpolation",
                 "./after-less",
+                "./after-line",
+                "./after-member",
+                "./after-negation",
                 "./after-parameter",
                 "./after-pattern",
                 "./after-regex",

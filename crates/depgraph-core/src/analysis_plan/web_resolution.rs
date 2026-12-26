@@ -219,14 +219,18 @@ pub(super) fn source_owner(
 /// The files an import of `path` may name, in TypeScript's lookup order.
 fn source_candidates(path: &str) -> Vec<String> {
     let mut candidates = vec![path.to_owned()];
-    for (extension, typescript) in [
+    for (extension, source) in [
         (".js", ".ts"),
+        (".js", ".tsx"),
+        (".js", ".jsx"),
         (".jsx", ".tsx"),
+        (".jsx", ".ts"),
+        (".jsx", ".js"),
         (".mjs", ".mts"),
         (".cjs", ".cts"),
     ] {
         if let Some(base) = path.strip_suffix(extension) {
-            candidates.push(format!("{base}{typescript}"));
+            candidates.push(format!("{base}{source}"));
         }
     }
     for suffix in [
@@ -240,11 +244,13 @@ fn source_candidates(path: &str) -> Vec<String> {
         ".mjs",
         ".cjs",
         ".json",
+        ".astro",
         "/index.ts",
         "/index.tsx",
         "/index.d.ts",
         "/index.js",
         "/index.jsx",
+        "/index.astro",
     ] {
         candidates.push(format!("{path}{suffix}"));
     }
