@@ -72,6 +72,7 @@ test("the paths of Start are relative to its source directory", async (context) 
     ['{ router: { routesDirectory: "pages" } }', "src/pages"],
     ['{ srcDirectory: "./web", router: { routesDirectory: "./pages" } }', "web/pages"],
     ["", "src/routes"],
+    ['{ pages: [...pages], router: { routesDirectory: "pages" } }', "src/pages"],
     // The first releases of the plugin.
     ['{ tsr: { routesDirectory: "web/pages" } }', "web/pages"],
     ['{ tsr: { srcDirectory: "web" } }', "web/routes"],

@@ -1,12 +1,13 @@
 import { SyntaxKind } from "typescript/unstable/ast";
 import { scanTypeScriptSyntaxTokens } from "./imports";
-import { kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
+import { importClauses, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
 
 /** What the TanStack plugin in a config module gets. */
 export interface PluginSettings {
   isStart: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
   stringOf: (name: string) => string | null | undefined;
+  /** Whether the call of the plugin itself has the property. */
   has: (name: string) => boolean;
 }
 
@@ -68,6 +69,11 @@ function hasShorthand(tokens: Tokens, name: string): boolean {
   ));
 }
 
+function usesImport(tokens: Tokens, { options }: PluginCall): boolean {
+  const imported = new Set(importClauses(tokens).flatMap(({ start, end }) => tokens.slice(start, end - 1).map(({ text }) => text)));
+  return options.some(({ kind, text }) => kind === SyntaxKind.Identifier && imported.has(text));
+}
+
 /** Whether `{ router }` or `{ router: options }` names an object of the file. */
 function hasNamedObject(tokens: Tokens, name: string): boolean {
   return hasShorthand(tokens, name) || valueIndexes(tokens, name).some((index) => kindAt(tokens, index) !== SyntaxKind.OpenBraceToken);
@@ -89,13 +95,15 @@ export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
   const calls = pluginCalls(tokens);
   const isScoped = calls.length > 0 && calls.every(isInPlace);
+  // The options can then state any setting in the other module.
+  const isHidden = !isScoped && calls.some((call) => usesImport(tokens, call));
   const options = isScoped ? calls.flatMap((call) => call.options) : tokens;
   return {
     isStart: calls.some(({ name }) => /start/iu.test(name)),
-    has: (name) => valueIndexes(options, name).length > 0,
+    has: (name) => calls.some((call) => valueIndexes(call.options, name).length > 0),
     stringOf: (name) => {
       const values = valueIndexes(options, name).map((index) => stringAt(options, index));
-      const [value = calls.length > 0 && hasShorthand(options, name) ? null : undefined] = values;
+      const [value = isHidden || (calls.length > 0 && hasShorthand(options, name)) ? null : undefined] = values;
       // A type or another object can have the name too.
       return values.find((string) => string !== null) ?? value;
     },
