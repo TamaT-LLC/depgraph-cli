@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { parseAnalysisUnitRequest } from "../src/analysis-unit";
 import { walkFiles } from "../src/fs";
 import { tanStackRouteUrl } from "../src/routes";
 import { scan } from "../src/scanner";
@@ -22,13 +23,18 @@ const generatedTree = (urls: readonly string[]): string => (
   `declare module "@tanstack/react-router" { interface FileRoutesByPath { ${urls.map((url) => `"${url}": { id: "${url}"; fullPath: "${url}" }`).join("; ")} } }`
 );
 
-async function scanFiles(context: TestContext, files: Files): Promise<ScanModel> {
+async function writeFiles(context: TestContext, files: Files): Promise<string> {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-tanstack-route-files-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   for (const [relative, source] of Object.entries(files)) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
     await writeFile(path.join(root, relative), source);
   }
+  return root;
+}
+
+async function scanFiles(context: TestContext, files: Files): Promise<ScanModel> {
+  const root = await writeFiles(context, files);
   return scan(root, await walkFiles(root));
 }
 
@@ -82,17 +88,72 @@ test("the settings for file names decide which files are read", async (context) 
   }
 });
 
-test("a pattern that is no regular expression is reported and ignores nothing", async (context) => {
-  const model = await scanFiles(context, { ...router, "src/routes/page.tsx": fileRoute("/page"), "tsr.config.json": '{"routeFileIgnorePattern":"("}' });
-  assert.deepEqual(routeUrls(model), ["src/routes/page.tsx -> /page"]);
-  assert.deepEqual(model.diagnostics.filter(({ code }) => code === "web.static_config_unresolved").map(({ message, path: file }) => [file, message]), [
-    ["tsr.config.json", "TanStack routeFileIgnorePattern is no regular expression"],
-  ]);
+test("a pattern that is no regular expression or could take too long is reported and ignores nothing", async (context) => {
+  for (const pattern of ["(", "^(p+)+$", "^(a|b)*page", "a*b*c*d*e*page"]) {
+    const model = await scanFiles(context, { ...router, "src/routes/page.tsx": fileRoute("/page"), "tsr.config.json": JSON.stringify({ routeFileIgnorePattern: pattern }) });
+    assert.deepEqual(routeUrls(model), ["src/routes/page.tsx -> /page"], pattern);
+    assert.deepEqual(model.diagnostics.filter(({ code }) => code === "web.static_config_unresolved").map(({ message, path: file }) => [file, message]), [
+      ["tsr.config.json", "TanStack routeFileIgnorePattern is no regular expression, or could take too long"],
+    ], pattern);
+  }
+});
+
+test("the prefix of route files does not hide what a name means", async (context) => {
+  const parentsWith = async (prefix: string): Promise<string[]> => {
+    const file = (name: string): string => `src/routes/${name.split("/").map((part) => prefix + part).join("/")}.tsx`;
+    const model = await scanFiles(context, {
+      "package.json": router["package.json"]!, "tsr.config.json": JSON.stringify({ routeFilePrefix: prefix }),
+      [file("__root")]: "export const Route = wrap(createRootRoute());",
+      [file("posts/component")]: "export const component = () => null;",
+      [file("posts/lazy")]: 'import { createLazyFileRoute } from "@tanstack/react-router"; export const Route = createLazyFileRoute("/posts")({});',
+      [file("posts/route")]: fileRoute("/posts"),
+      [file("posts/$id")]: fileRoute("/posts/$id"),
+    });
+    const nodes = new Map(model.nodes.map((node) => [node.id, String(node.properties.source_path).replaceAll(prefix, "")]));
+    return model.edges.filter(({ kind }) => kind === "parent_route").map(({ source, target, phase }) => `${phase}: ${nodes.get(source)} -> ${nodes.get(target)}`).sort();
+  };
+  const parents = await parentsWith("~");
+  assert.ok(parents.includes("semantic: src/routes/posts/$id.tsx -> src/routes/posts/route.tsx"));
+  assert.deepEqual(parents, await parentsWith(""));
+});
+
+test("a virtual tree can name a file without the prefix", async (context) => {
+  const model = await scanFiles(context, {
+    ...router, "tsr.config.json": '{"routeFilePrefix":"~","virtualRouteConfig":"./routes.ts"}',
+    "routes.ts": 'import { physical, rootRoute } from "@tanstack/virtual-file-routes"; export const routes = rootRoute("__root.tsx", [physical("/posts", "features/posts")]);',
+    "src/routes/features/posts/~detail.tsx": fileRoute("/posts/detail"),
+  });
+  assert.deepEqual(routeUrls(model).filter((entry) => !entry.startsWith("routes.ts")), ["src/routes/features/posts/~detail.tsx -> /posts/detail"]);
+});
+
+test("an API route of an earlier TanStack Start is a route", async (context) => {
+  const model = await scanFiles(context, {
+    "package.json": manifest({ "@tanstack/react-router": "1.90.0", "@tanstack/start": "1.90.0" }),
+    "app/routes/api/hello.ts": 'import { createAPIFileRoute } from "@tanstack/start/api"; export const APIRoute = createAPIFileRoute("/api/hello")({ GET: () => new Response() });',
+  });
+  assert.deepEqual(routeUrls(model), ["app/routes/api/hello.ts -> /api/hello"]);
+});
+
+test("a unit with only a helper of the routes keeps its navigations", async (context) => {
+  const root = await writeFiles(context, { ...router, "src/routes/about.tsx": fileRoute("/about"), "src/routes/Links.tsx": 'import { Link } from "@tanstack/react-router"; export const Links = () => <Link to="/about" />;' });
+  const helper = ["src/routes/Links.tsx"];
+  const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:helper", adapter: "web", unit_root: ".",
+    source_paths: helper, context_paths: [...helper, "src/routes/__root.tsx", "src/routes/about.tsx"], auxiliary_paths: [],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2, context_fingerprint: "a".repeat(64),
+  }));
+  assert.equal(model.edges.filter(({ kind }) => kind === "navigates_to").length, 1);
 });
 
 test("an empty file is a route by its path, but not for certain", async (context) => {
-  const model = await scanFiles(context, { ...router, "src/routes/posts.$id.tsx": "", "src/routes/page.tsx": fileRoute("/page") });
-  assert.deepEqual(routeUrls(model), ["src/routes/page.tsx -> /page", "src/routes/posts.$id.tsx -> /posts/$id"]);
+  const model = await scanFiles(context, {
+    ...router, "src/routes/posts.$id.tsx": "", "src/routes/page.tsx": fileRoute("/page"), "src/routes/posts.$id.edit.tsx": fileRoute("/posts/$id/edit"),
+  });
+  assert.deepEqual(routeUrls(model), ["src/routes/page.tsx -> /page", "src/routes/posts.$id.edit.tsx -> /posts/$id/edit", "src/routes/posts.$id.tsx -> /posts/$id"]);
+  // It is the parent of other routes all the same.
+  const parents = model.edges.filter(({ kind }) => kind === "parent_route");
+  assert.ok(parents.length > 0);
+  assert.deepEqual(parents.filter(({ resolution_status }) => resolution_status !== "resolved"), []);
   const precisions = (file: string): string[] => {
     const source = model.nodes.find(({ kind, properties }) => kind === "file" && properties.path === file)!.id;
     return model.edges.filter((edge) => edge.kind === "route_entry" && edge.source === source).map(({ precision }) => precision).sort();

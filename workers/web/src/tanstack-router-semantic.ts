@@ -45,6 +45,7 @@ import {
   tanStackDependency,
   tanStackRouteUrl,
   type RouteEntry,
+  type RouteFile,
   type RouteTree,
   type TanStackFramework,
 } from "./routes";
@@ -442,7 +443,7 @@ function declaresCodeRoutes(relativePath: string, sourceFile: SourceFile): boole
  * core rejects a scan in which they differ.
  */
 export function tanStackRouteFiles(
-  entries: readonly RouteEntry[],
+  entries: readonly RouteFile[],
   virtualRouteSources: readonly VirtualRouteSource[],
   sourceFiles: ReadonlyMap<string, SourceFile>,
   ownerForPath: (relativePath: string) => PackageRecord,
@@ -451,7 +452,7 @@ export function tanStackRouteFiles(
   const add = (framework: string, relativePath: string): void => {
     files.set(framework, (files.get(framework) ?? new Set<string>()).add(relativePath));
   };
-  for (const { framework, relativeFile } of entries.filter(isTanStackEntry)) add(framework, relativeFile);
+  for (const { framework, relativeFile } of entries.filter(({ framework }) => framework.startsWith("tanstack-"))) add(framework, relativeFile);
   const virtualRouteFiles = new Set(virtualRouteSources.map(({ relativePath }) => relativePath));
   const declaring = [...sourceFiles].filter(([relativePath, sourceFile]) => (
     virtualRouteFiles.has(relativePath) || declaresCodeRoutes(relativePath, sourceFile)
@@ -748,9 +749,8 @@ export function collectTanStackRouterSemanticDelta(
 
   // As for the parents in `discoverTanStack`, only the route files and the generated tree of one package corroborate
   // each other. The tree of the package around it also lists the routes of a nested package.
-  const isStatedRoute = (entry: RouteEntry): boolean => isTanStackFileRoute(entry) && !entry.isGuess;
   const packagePattern = (entry: RouteEntry): string => `${input.ownerForPath(entry.relativeFile).id}\0${entry.pattern}`;
-  const sourcePatterns = new Set(input.repositoryEntries.filter(isStatedRoute).map(packagePattern));
+  const sourcePatterns = new Set(input.repositoryEntries.filter(isTanStackFileRoute).map(packagePattern));
   const generatedPatterns = new Set(input.repositoryEntries.filter(({ generated }) => generated).map(packagePattern));
   const fileRouteNode = (entry: RouteEntry, declaration: RouteDeclaration | null): GraphNode => {
     const owner = input.ownerForPath(entry.relativeFile);
@@ -769,8 +769,7 @@ export function collectTanStackRouterSemanticDelta(
     );
   };
   const fileRoutes = new Map<RouteEntry, SemanticRoute>();
-  // The semantic layer has no way to say that a route is only likely.
-  for (const entry of input.entries.filter(isStatedRoute)) {
+  for (const entry of input.entries.filter(isTanStackFileRoute)) {
     const declaration = fileRouteDeclaration(entry, declarationsByPath.get(entry.relativeFile) ?? []);
     const node = addNode(fileRouteNode(entry, declaration));
     const semantic = { node, relativePath: entry.relativeFile, declaration, entry, pattern: entry.pattern };
@@ -778,7 +777,8 @@ export function collectTanStackRouterSemanticDelta(
     appendRoute(semantic);
     if (declaration) routeForDeclaration.set(declaration, semantic);
     const file = input.fileNode(entry.relativeFile);
-    if (file) addRelation(
+    // A resolved relation is exact here, which says too much about an empty file.
+    if (file && !entry.isGuess) addRelation(
       file,
       [node],
       "route_entry",

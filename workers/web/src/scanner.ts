@@ -3100,6 +3100,8 @@ export async function scan(
   const outputRouteEntries = analysisUnit === null
     ? routeDiscovery.entries
     : routeDiscovery.entries.filter((entry) => analysisSourcePaths?.has(entry.relativeFile) === true);
+  // Files among the routes can navigate and declare server functions without being routes.
+  const routeHelpers = routeDiscovery.helpers.filter(({ relativeFile }) => analysisSourcePaths === null || analysisSourcePaths.has(relativeFile));
   const routeTree = buildRouteTree(routeDiscovery.entries, (entry) => owningPackage(workspace, entry.absoluteFile).id);
   // A framework route's identity includes the factory that declares it, so a
   // parent that another unit owns is read as context.
@@ -3579,7 +3581,7 @@ export async function scan(
     ...nativeTypeScript.semanticSourceFiles,
     ...[...nativeTypeScript.frameworkContextSourceFiles].filter(([relativePath]) => frameworkConfigPaths.has(relativePath)),
   ]);
-  const tanstackRouteFiles = tanStackRouteFiles(outputRouteEntries, routeDiscovery.virtualRouteSources, frameworkSourceFiles, ownerForPath);
+  const tanstackRouteFiles = tanStackRouteFiles([...outputRouteEntries, ...routeHelpers], routeDiscovery.virtualRouteSources, frameworkSourceFiles, ownerForPath);
   // What this scan or unit emits, and what the repository as a whole uses.
   const outputFrameworks = new Set([...outputRouteEntries.map((entry) => entry.framework), ...tanstackRouteFiles.keys()]);
   const detectedFrameworks = [...new Set([...routeDiscovery.frameworks, ...outputFrameworks])].sort(compareUtf8);
