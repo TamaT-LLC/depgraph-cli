@@ -198,6 +198,234 @@ fn web_import_planning_keeps_real_alias_and_type_dependencies_without_documentat
 }
 
 #[test]
+fn astro_script_sources_tie_the_page_to_the_package_they_load() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"workspace","workspaces":["apps/*","packages/*"]}"#,
+    )?;
+    write(temp.path(), "apps/site/package.json", r#"{"name":"site"}"#)?;
+    write(temp.path(), "packages/ui/package.json", r#"{"name":"ui"}"#)?;
+    let script = "../../../../packages/ui/src/client.ts";
+    write(
+        temp.path(),
+        "apps/site/src/pages/index.astro",
+        &format!("<script src=\"{script}\"></script>\n"),
+    )?;
+    write(temp.path(), "packages/ui/src/client.ts", "export {};\n")?;
+    let before = plan(temp.path())?;
+    let site = executable(&before, "apps/site").id.clone();
+    let ui = executable(&before, "packages/ui").id.clone();
+    let imports = references(executable(&before, "apps/site"), script);
+    assert_eq!(imports.len(), 1);
+    assert_eq!(imports[0].target_unit_id.as_ref(), Some(&ui));
+
+    write(
+        temp.path(),
+        "packages/ui/src/client.ts",
+        "export const changed = 1;\n",
+    )?;
+    let invalidation = plan(temp.path())?.invalidation_from(&before)?;
+    assert!(
+        invalidation.invalidated_unit_ids.contains(&site),
+        "{invalidation:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"workspace","workspaces":["packages/*"]}"#,
+    )?;
+    write(
+        temp.path(),
+        "packages/docs/package.json",
+        r#"{"name":"docs"}"#,
+    )?;
+    // This manifest makes a unit of its own, but the project root stays above it.
+    write(
+        temp.path(),
+        "packages/docs/src/pages/package.json",
+        r#"{"type":"module"}"#,
+    )?;
+    write(
+        temp.path(),
+        "packages/docs/src/scripts/entry.ts",
+        "export {};\n",
+    )?;
+    // The worker takes the file of the package, so the root is not certain.
+    write(
+        temp.path(),
+        "packages/docs/src/scripts/shared.tsx",
+        "export {};\n",
+    )?;
+    write(temp.path(), "src/scripts/shared.js", "export {};\n")?;
+    write(
+        temp.path(),
+        "packages/docs/src/panel/package.json",
+        r#"{"name":"@site/panel","main":"lib/panel.ts"}"#,
+    )?;
+    write(temp.path(), "src/panel.ts", "export {};\n")?;
+    write(
+        temp.path(),
+        "packages/docs/src/pages/index.astro",
+        "<p>Don't</p>\n<script src=\"/src/scripts/entry.js?v=1\"></script>\n<script src=\"/src/scripts/shared.js\"></script>\n<script>import \"/src/panel\";</script>\n",
+    )?;
+    write(
+        temp.path(),
+        "packages/docs/src/components/Card.astro",
+        "<p>Don't</p>\n<script>import \"@site/duplicate\";</script>\n",
+    )?;
+    for name in ["duplicate-a", "duplicate-b"] {
+        write(
+            temp.path(),
+            &format!("packages/{name}/package.json"),
+            r#"{"name":"@site/duplicate"}"#,
+        )?;
+    }
+    write(
+        temp.path(),
+        "examples/basic/astro.config.mjs",
+        "export default {};\n",
+    )?;
+    write(
+        temp.path(),
+        "examples/basic/src/entry/package.json",
+        r#"{"name":"@site/entry"}"#,
+    )?;
+    write(
+        temp.path(),
+        "examples/basic/src/entry/index.ts",
+        "export {};\n",
+    )?;
+    write(
+        temp.path(),
+        "examples/basic/src/pages/index.astro",
+        "<script src=\"/src/entry/index.ts\"></script>\n",
+    )?;
+    let plan = plan(temp.path())?;
+    let example = plan
+        .units
+        .iter()
+        .flat_map(|unit| references(unit, "/src/entry/index.ts"))
+        .collect::<Vec<_>>();
+    assert_eq!(example.len(), 1);
+    assert_eq!(
+        example[0].target_unit_id.as_ref(),
+        Some(&executable(&plan, "examples/basic/src/entry").id)
+    );
+    let docs = executable(&plan, "packages/docs").id.clone();
+    let pages = executable(&plan, "packages/docs/src/pages");
+    let entry = references(pages, "/src/scripts/entry.js?v=1");
+    assert_eq!(entry.len(), 1);
+    assert_eq!(entry[0].target_unit_id.as_ref(), Some(&docs));
+    for specifier in ["/src/scripts/shared.js", "/src/panel"] {
+        let uncertain = references(pages, specifier);
+        assert_eq!(uncertain.len(), 1, "{specifier}");
+        assert_eq!(
+            uncertain[0].resolution,
+            AnalysisDependencyResolution::Unknown,
+            "{specifier}"
+        );
+    }
+    let duplicate = references(executable(&plan, "packages/docs"), "@site/duplicate");
+    assert_eq!(duplicate.len(), 1);
+    assert_eq!(
+        duplicate[0].resolution,
+        AnalysisDependencyResolution::Unknown
+    );
+    Ok(())
+}
+
+#[test]
+fn astro_imports_that_the_plan_cannot_follow_stay_unknown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(temp.path(), "package.json", r#"{"name":"site"}"#)?;
+    write(
+        temp.path(),
+        "tsconfig.json",
+        r#"{"extends":"astro/tsconfigs/strict"}"#,
+    )?;
+    for template in [
+        "<script src=\"@ui/client.ts\"></script>",
+        "<script>import \"@ui/client\";</script>",
+        "<script>import \"/packages/ui\";</script>",
+        "{(await import(\"@ui/client\")).value}",
+    ] {
+        write(
+            temp.path(),
+            "src/pages/index.astro",
+            &format!("<p>Don't</p>\n{template}\n"),
+        )?;
+        let plan = plan(temp.path())?;
+        assert!(executable(&plan, ".").unknown_dependencies, "{template}");
+    }
+    Ok(())
+}
+
+#[test]
+fn project_root_paths_ignore_directories_that_are_not_a_package() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"workspace","workspaces":["apps/*"]}"#,
+    )?;
+    write(temp.path(), "apps/site/package.json", r#"{"name":"site"}"#)?;
+    write(
+        temp.path(),
+        "apps/site/src/pages/index.astro",
+        "<script>import \"/shared/setup\";</script>\n",
+    )?;
+    write(temp.path(), "apps/site/src/shared/setup.ts", "export {};\n")?;
+    write(temp.path(), "shared/setup.ts", "export {};\n")?;
+    let plan = plan(temp.path())?;
+    let root = executable(&plan, ".").id.clone();
+    let setup = references(executable(&plan, "apps/site"), "/shared/setup");
+    assert_eq!(setup.len(), 1);
+    assert_eq!(setup[0].target_unit_id.as_ref(), Some(&root));
+
+    // Two packages above the page have the file, and the plan cannot tell which one the worker takes.
+    write(temp.path(), "apps/site/shared/setup.ts", "export {};\n")?;
+    let plan = self::plan(temp.path())?;
+    let setup = references(executable(&plan, "apps/site"), "/shared/setup");
+    assert_eq!(setup.len(), 1);
+    assert_eq!(setup[0].resolution, AnalysisDependencyResolution::Unknown);
+    Ok(())
+}
+
+#[test]
+fn astro_scripts_that_are_not_bundled_are_not_unknown_dependencies() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(temp.path(), "package.json", r#"{"name":"site"}"#)?;
+    write(
+        temp.path(),
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"*":["./types/*"]}}}"#,
+    )?;
+    write(
+        temp.path(),
+        "src/pages/index.astro",
+        "<p>it's</p>\n\
+         <script src=\"analytics.js\" defer></script>\n\
+         <script src=\"https://example.com/remote.js\"></script>\n",
+    )?;
+    let plan = plan(temp.path())?;
+    let site = executable(&plan, ".");
+    assert!(
+        !site.unknown_dependencies,
+        "{:?}",
+        site.dependency_references
+    );
+    Ok(())
+}
+
+#[test]
 fn alias_inheritance_preserves_definition_origin_and_does_not_hide_missing_targets() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(

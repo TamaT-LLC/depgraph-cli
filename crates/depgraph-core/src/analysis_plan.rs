@@ -2730,6 +2730,11 @@ fn add_static_source_imports(
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
+            } else if let Some(owner) = (adapter == AnalysisAdapter::Web)
+                .then(|| project_root_import_owner(path, &specifier, files, units))
+                .flatten()
+            {
+                owner
             } else if adapter == AnalysisAdapter::Web
                 && (web_imports::node_builtin(&specifier)
                     || web_imports::runtime_provided_module(&specifier))
@@ -2948,7 +2953,12 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
-    web_imports::extract(&String::from_utf8_lossy(&bytes))
+    let text = String::from_utf8_lossy(&bytes);
+    if path.ends_with(".astro") {
+        web_imports::extract_astro(&text)
+    } else {
+        web_imports::extract(&text)
+    }
 }
 
 fn web_import_package_name(specifier: &str) -> &str {
@@ -2967,6 +2977,49 @@ fn quoted_value(value: &str) -> Option<String> {
     let value = &value[first + 1..];
     let end = value.find(quote)?;
     Some(value[..end].to_owned())
+}
+
+/// The unit of the file that a path from the project root, such as `/src/a.ts`,
+/// names. The worker looks in the directory of the Astro config and in the package
+/// of the source, the closer one first, then in the repository root. The plan does
+/// not know which of them the worker takes, so the unit is unknown when they lead
+/// to different ones.
+fn project_root_import_owner(
+    source_path: &str,
+    specifier: &str,
+    files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
+) -> Option<(Option<String>, AnalysisDependencyResolution)> {
+    let relative = specifier.strip_prefix('/')?.split(['?', '#']).next()?;
+    let mut owners = source_path
+        .rmatch_indices('/')
+        .map(|(slash, _)| &source_path[..slash])
+        .filter(|directory| {
+            files.contains_key(&format!("{directory}/package.json"))
+                || has_astro_config(directory, files)
+        })
+        .chain([REPOSITORY_ROOT])
+        .filter_map(|directory| join_relative(directory, relative))
+        .filter_map(|candidate| {
+            let owner = web_resolution::source_owner(&candidate, files, units);
+            // The manifest of a directory names its entry, which the plan does not read.
+            let has_manifest = files.contains_key(&format!("{candidate}/package.json"));
+            (owner.is_some() || has_manifest).then_some(owner)
+        });
+    let owner = owners.next()?;
+    Some(if owner.is_some() && owners.all(|other| other == owner) {
+        (owner, AnalysisDependencyResolution::Resolved)
+    } else {
+        (None, AnalysisDependencyResolution::Unknown)
+    })
+}
+
+fn has_astro_config(directory: &str, files: &BTreeMap<String, FileKind>) -> bool {
+    let prefix = format!("{directory}/astro.config.");
+    files
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(path, _)| path.starts_with(&prefix))
 }
 
 fn resolve_source_import(

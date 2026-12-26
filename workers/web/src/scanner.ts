@@ -143,6 +143,10 @@ function withNodeCliFlag(evidence: Evidence, target: ResolvedTarget): Evidence {
   return flag === null ? evidence : { ...evidence, properties: { ...evidence.properties, node_cli_flag: flag } };
 }
 
+function defaultDependencyEnvironment(edgeKind: RawDependency["edgeKind"]): string {
+  return edgeKind === "imports" || edgeKind === "reexports" ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser");
+}
+
 function appendTargetCondition(map: Map<string, Condition[]>, key: string, condition: Condition): void {
   const values = map.get(key) ?? [];
   values.push(canonicalizeCondition(condition));
@@ -1310,7 +1314,7 @@ class GraphBuilder {
 
   dependency(
     source: GraphNode,
-    raw: Pick<RawDependency, "kind" | "edgeKind" | "specifier" | "evidence">,
+    raw: Pick<RawDependency, "kind" | "edgeKind" | "specifier" | "evidence" | "environment">,
     resolution: Resolution,
     generated = false,
   ): void {
@@ -1361,7 +1365,7 @@ class GraphBuilder {
         kind: raw.edgeKind,
         site_id: siteId,
         phase: "source",
-        environment: raw.edgeKind === "imports" || raw.edgeKind === "reexports" ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser"),
+        environment: raw.environment ?? defaultDependencyEnvironment(raw.edgeKind),
         profile_id: PROFILE_ID,
         condition: target.condition,
         resolution_status: resolution.status,

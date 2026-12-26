@@ -281,7 +281,8 @@ impl PathOptions {
     }
 }
 
-fn source_owner(
+/// The unit of the file that an import of `path` names.
+pub(super) fn source_owner(
     path: &str,
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],
@@ -298,16 +299,25 @@ fn source_owner(
 }
 
 /// The files an import of `path` may name, in TypeScript's lookup order.
+/// The worker also looks for `.astro` files.
 fn source_candidates(path: &str) -> Vec<String> {
     let mut candidates = vec![path.to_owned()];
-    for (extension, typescript) in [
+    for (extension, source) in [
         (".js", ".ts"),
+        (".js", ".tsx"),
+        (".js", ".d.ts"),
+        (".js", ".jsx"),
         (".jsx", ".tsx"),
+        (".jsx", ".ts"),
+        (".jsx", ".d.ts"),
+        (".jsx", ".js"),
         (".mjs", ".mts"),
+        (".mjs", ".d.mts"),
         (".cjs", ".cts"),
+        (".cjs", ".d.cts"),
     ] {
         if let Some(base) = path.strip_suffix(extension) {
-            candidates.push(format!("{base}{typescript}"));
+            candidates.push(format!("{base}{source}"));
         }
     }
     for suffix in [
@@ -321,11 +331,13 @@ fn source_candidates(path: &str) -> Vec<String> {
         ".mjs",
         ".cjs",
         ".json",
+        ".astro",
         "/index.ts",
         "/index.tsx",
         "/index.d.ts",
         "/index.js",
         "/index.jsx",
+        "/index.astro",
     ] {
         candidates.push(format!("{path}{suffix}"));
     }
