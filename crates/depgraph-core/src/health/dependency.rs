@@ -174,9 +174,11 @@ pub(crate) fn analyze_dependencies_with_budget(
         } else if is_python_node(source) {
             site.target_ids.clone()
         } else if is_package_declaration(site) {
-            let mut paths = site.target_ids.clone();
-            paths.push(specifier.to_owned());
-            paths
+            let targets = site.target_ids.iter();
+            targets
+                .flat_map(|id| [id.clone(), workspace_usage_key(specifier, id)])
+                .chain([specifier.to_owned()])
+                .collect()
         } else if cargo_targets.is_empty() {
             vec![specifier.to_owned()]
         } else {
@@ -666,8 +668,8 @@ type UsageOwners = BTreeSet<UsageOwner>;
 
 #[derive(Default)]
 struct PackageUsage<'a> {
-    /// Keyed by the package name, or by the node ID of a Python distribution, of a
-    /// workspace package that a Web import names, and of a package with an alias.
+    /// Keyed by the package name, by the node ID of a Python distribution or of a
+    /// package with an alias, or by [`workspace_usage_key`].
     by_name: BTreeMap<String, UsageOwners>,
     /// The external nodes that Cargo dependencies resolve to and code uses. They
     /// carry no package name.
@@ -738,15 +740,14 @@ fn package_usage<'a>(
                 .unwrap_or(ManifestScope::Unknown),
         };
         let Some(package) = usage_key(target) else {
-            if let Some(dependency) = site
-                .and_then(|site| imported_package_name(site, source))
-                .and_then(|name| workspace.get(name))
+            if let Some(name) = site.and_then(|site| imported_package_name(site, source))
+                && let Some(dependency) = workspace.get(name)
             {
                 for (id, directory) in &dependency.directories {
                     budget.step(is_cancelled)?;
                     if uses_workspace_dependency(dependency, directory, source, target) {
-                        let owners = usage.by_name.entry((*id).to_owned()).or_default();
-                        owners.insert(owner());
+                        let owners = usage.by_name.entry(workspace_usage_key(name, id));
+                        owners.or_default().insert(owner());
                     }
                 }
             }
@@ -777,6 +778,12 @@ fn package_usage<'a>(
         }
     }
     Ok(usage)
+}
+
+/// The usage of a package of the repository through the dependency `name`. Another
+/// dependency can have the same package under its own name.
+fn workspace_usage_key(name: &str, package_id: &str) -> String {
+    format!("{name}\0{package_id}")
 }
 
 /// The packages of the repository that `package.json` files declare, by the declared
@@ -3398,10 +3405,10 @@ mod tests {
             file_of_package("tool.py", "python", "scripts"),
         ];
         let workspace = ["@demo/kit", "unbuilt", "nested", "tested", "idle", "outer"];
-        // The declared name is not the name of the package.
+        // Other names of a package that is declared under its own name too.
         let mut sites: Vec<_> = [
+            ("kit", "package:@demo/kit"),
             ("old-kit", "package:@demo/kit"),
-            ("old-idle", "package:idle"),
         ]
         .map(|(name, target)| {
             let id = format!("declares-{name}");
@@ -3467,7 +3474,7 @@ mod tests {
                 "tested",
                 "tested/index.ts",
             ),
-            ("import", "app/main.ts", "old-kit", "@demo/kit/index.ts"),
+            ("import", "app/main.ts", "kit", "@demo/kit/index.ts"),
             // Path aliases that look like a package.
             (
                 "import",
@@ -3506,7 +3513,7 @@ mod tests {
                 BTreeSet::from([
                     finding(FindingKind::TestOnlyDependency, "tested"),
                     finding(FindingKind::UnusedDependency, "idle"),
-                    finding(FindingKind::UnusedDependency, "old-idle"),
+                    finding(FindingKind::UnusedDependency, "old-kit"),
                     finding(FindingKind::UnusedDependency, "utils"),
                 ])
             );
