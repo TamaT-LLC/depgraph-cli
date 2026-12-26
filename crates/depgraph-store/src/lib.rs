@@ -59,7 +59,8 @@ pub use diff::{
 pub use graph_rows::GraphRecordIdentity;
 pub use health_dependency::{
     DEFAULT_MANIFEST_PATHS, HealthDependencyUsage, RUST_MACRO_SITE_KINDS, WEB_IMPORT_SITE_KINDS,
-    health_package_name, is_health_go_node, web_import_package_name,
+    external_crate_name, health_package_name, is_health_go_node, macro_crate_name, rust_crate_name,
+    web_import_package_name,
 };
 pub use health_range::{
     CountingHealthWorkBudget, HEALTH_RANGE_ESTIMATE_PER_EDGE, HEALTH_RANGE_ESTIMATE_PER_GO_PROFILE,
@@ -87,7 +88,7 @@ pub use profile_matrix::{
 };
 pub use query_graph::{
     EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, NodeCandidates, NodeColumns,
-    QueryGraphSource,
+    QueryGraphSource, merge_nodes,
 };
 use read::{
     load_adapter_logs, load_diagnostics, load_edges, load_evidence, load_file_coverage, load_nodes,

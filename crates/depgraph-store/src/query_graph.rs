@@ -364,8 +364,12 @@ fn may_name(properties: &str, paths: &BTreeSet<&str>) -> bool {
             .any(|string| paths.contains(string))
 }
 
-/// Adds `added` to the nodes of `graph`, unless it has them.
-fn merge_nodes(graph: &mut GraphSnapshot, mut added: Vec<NodeRecord>) {
+/// Adds `added` to the nodes of `graph`, which are in the order of their IDs,
+/// unless it has them.
+pub fn merge_nodes(graph: &mut GraphSnapshot, mut added: Vec<NodeRecord>) {
+    if added.is_empty() {
+        return;
+    }
     graph.nodes.append(&mut added);
     graph.nodes.sort_by(|left, right| left.id.cmp(&right.id));
     graph.nodes.dedup_by(|left, right| left.id == right.id);
@@ -510,10 +514,28 @@ impl QueryGraphSource<'_> {
         Ok(nodes)
     }
 
-    /// The part of the graph that names `paths`: the nodes that hold one of them
-    /// as a string in their properties and whose properties `is_named` accepts,
-    /// and the evidence at these paths with the sites and edges that it belongs
-    /// to.
+    /// The nodes that hold one of `paths` as a string in their properties and that
+    /// `is_named` accepts.
+    pub fn nodes_naming(
+        &self,
+        paths: &BTreeSet<&str>,
+        is_named: impl Fn(&NodeRecord) -> bool + Sync,
+    ) -> Result<Vec<NodeRecord>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        load_some_records(self.connection, &NODES, &self.scan_id, |row| {
+            // Decoding every node takes far longer than searching its text.
+            if !may_name(row.text(4)?, paths) {
+                return Ok(None);
+            }
+            Ok(Some(node_record(row)?).filter(&is_named))
+        })
+    }
+
+    /// The part of the graph that names `paths`: their [`Self::nodes_naming`] whose
+    /// properties `is_named` accepts, and the evidence at these paths with the
+    /// sites and edges that it belongs to.
     pub fn graph_of_paths(
         &self,
         paths: &BTreeSet<&str>,
@@ -522,13 +544,7 @@ impl QueryGraphSource<'_> {
         if paths.is_empty() {
             return self.graph_of_nodes(Vec::new());
         }
-        let nodes = load_some_records(self.connection, &NODES, &self.scan_id, |row| {
-            // Decoding every node takes far longer than searching its text.
-            if !may_name(row.text(4)?, paths) {
-                return Ok(None);
-            }
-            Ok(Some(node_record(row)?).filter(|node| is_named(&node.properties)))
-        })?;
+        let nodes = self.nodes_naming(paths, |node| is_named(&node.properties))?;
         let mut graph = self.graph_of_nodes(nodes)?;
         graph.evidence =
             self.records_with(&EVIDENCE, "path", paths.iter().copied(), evidence_record)?;
@@ -799,25 +815,8 @@ impl QueryGraphSource<'_> {
         Ok(())
     }
 
-    /// Adds to `graph` the nodes that `is_read` accepts among those with a string
-    /// in their properties that ends with `suffix`, and the coverage of every
-    /// file.
-    pub fn add_files_ending_with(
-        &self,
-        graph: &mut GraphSnapshot,
-        suffix: &str,
-        is_read: impl Fn(&NodeRecord) -> bool + Sync,
-    ) -> Result<()> {
-        let end = format!("{suffix}\"");
-        let added = load_some_records(self.connection, &NODES, &self.scan_id, |row| {
-            // As in `may_name`.
-            let properties = row.text(4)?;
-            if !properties.contains(&end) && !properties.contains('\\') {
-                return Ok(None);
-            }
-            Ok(Some(node_record(row)?).filter(&is_read))
-        })?;
-        merge_nodes(graph, added);
+    /// Adds to `graph` the coverage of every file.
+    pub fn add_file_coverage(&self, graph: &mut GraphSnapshot) -> Result<()> {
         graph.file_coverage = load_file_coverage(self.connection, &self.scan_id)?;
         Ok(())
     }

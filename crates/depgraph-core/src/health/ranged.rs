@@ -743,7 +743,7 @@ mod tests {
     const MAXIMUM_FINDINGS: usize = 10_000;
 
     /// A random graph whose nodes, sites, and evidence say what health findings
-    /// depend on: languages, manifests, declarations, and dynamic imports.
+    /// depend on: languages, manifests, declarations, imports, and crates.
     fn random_health_graph(random: &mut Choices) -> Vec<Value> {
         let mut events = random_graph(random);
         for event in &mut events {
@@ -754,6 +754,10 @@ mod tests {
                 let properties = &mut node["properties"];
                 for (key, values) in [
                     ("language", ["", "go", "rust", "typescript"]),
+                    ("ecosystem", ["", "", "", "cargo"]),
+                    ("external_name", ["", "", "name1", "name-2"]),
+                    ("target_kind", ["", "", "", "call"]),
+                    ("specifier", ["", "", "name1", "name1::call"]),
                     ("manifest_path", ["", "Cargo.toml", "go.mod", "sub/go.mod"]),
                     ("path", ["", "", "go.mod", "sub/go.mod"]),
                     ("content_hash", ["", "", "sha256:1", "sha256:2"]),
@@ -776,8 +780,18 @@ mod tests {
                     ]));
                 }
                 if random.chance(60) {
+                    site["specifier"] = json!(random.pick(&[
+                        "example.com/a",
+                        "example.com/a/b",
+                        "name1",
+                        "name-2",
+                        "name1/sub",
+                    ]));
+                }
+                if random.chance(20) {
+                    site["kind"] = json!(random.pick(&["macro_expansion", "proc_macro_expansion"]));
                     site["specifier"] =
-                        json!(random.pick(&["example.com/a", "example.com/a/b", "name1", "name2"]));
+                        json!(random.pick(&["name1::info", "::r#name_2::Derive", "name1", "a::b"]));
                 }
                 if random.chance(20) {
                     site["evidence"][0]["properties"] = json!({"occurrence_kind":"dynamic_import"});
