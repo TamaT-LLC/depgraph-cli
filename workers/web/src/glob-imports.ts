@@ -97,8 +97,8 @@ export interface LocatedPattern {
 interface GlobDirectories {
   readonly source: string;
   readonly repository: string;
-  /** The project root to use for matches that start with the text. */
-  readonly projectRootOf: (prefix: string) => string;
+  /** Vite's root, taken as the closest directory with an Astro config or a package. */
+  readonly project: string;
 }
 
 /** Vite escapes with a backslash and reads `(a|b)` as `@(a|b)`. `matchesGlob` does neither. */
@@ -116,11 +116,10 @@ function locatedPattern(isNegated: boolean, from: string, relative: string): Loc
   return { isNegated, directory: path.resolve(from, climbs), pattern, prefix: fixedPrefix(pattern) };
 }
 
-function locateFromRoot(isNegated: boolean, pattern: string, { repository, projectRootOf }: GlobDirectories): LocatedPattern {
+function locateFromRoot(isNegated: boolean, pattern: string, { repository, project }: GlobDirectories): LocatedPattern {
   // An exclusion that starts with `**` applies everywhere, also outside the project.
   if (isNegated && pattern.startsWith("**")) return locatedPattern(isNegated, repository, pattern);
-  const fromRoot = pattern.replace(/^\/+/u, "");
-  return locatedPattern(isNegated, projectRootOf(fixedPrefix(fromRoot)), fromRoot);
+  return locatedPattern(isNegated, project, pattern.replace(/^\/+/u, ""));
 }
 
 function locatePattern(text: string, directories: GlobDirectories): LocatedPattern | null {

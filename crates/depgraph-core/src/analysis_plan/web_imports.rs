@@ -207,8 +207,8 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
 }
 
 /// The directories, up to the first special character, that hold the files of
-/// `import.meta.glob`. Each ends with `/`, and starts with `/` when it is
-/// relative to the project root.
+/// `import.meta.glob`. Each ends with `/*`, which no module name does, and starts
+/// with `/` when it is relative to the project root.
 fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
     let [dot, meta, second_dot, glob, rest @ ..] = after_import else {
         return Vec::new();
@@ -216,14 +216,16 @@ fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
     if !(dot.punct(b'.') && meta.word("meta") && second_dot.punct(b'.') && glob.word("glob")) {
         return Vec::new();
     }
-    // Type arguments, as in `glob<Page>("./*.ts")`, can hold strings too.
-    let Some(open) = rest.windows(2).position(|pair| {
-        pair[0].punct(b'(') && (matches!(pair[1], Token::Literal(_)) || pair[1].punct(b'['))
-    }) else {
-        return Vec::new();
+    // Type arguments, as in `glob<typeof import("./page")>("./*.ts")`, have calls too.
+    let open = if rest.first().is_some_and(|token| token.punct(b'<')) {
+        rest.windows(2)
+            .position(|pair| pair[0].punct(b'>') && pair[1].punct(b'('))
+            .map_or(rest.len(), |close| close + 1)
+    } else {
+        0
     };
-    rest[open + 1..]
-        .iter()
+    rest.iter()
+        .skip(open + 1)
         .skip_while(|token| token.punct(b'['))
         .take_while(|token| matches!(token, Token::Literal(_)) || token.punct(b','))
         .filter_map(|token| match token {
@@ -235,14 +237,14 @@ fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
 
 fn glob_directory(pattern: &str) -> Option<String> {
     if pattern.starts_with("**") {
-        return Some("/".to_owned());
+        return Some("/*".to_owned());
     }
     if !pattern.starts_with(['.', '/']) {
         return None;
     }
     let fixed = pattern.split(['*', '?', '[', '{', '(', '\\']).next()?;
     let (directory, _) = fixed.rsplit_once('/')?;
-    Some(format!("{directory}/"))
+    Some(format!("{directory}/*"))
 }
 
 /// The module that the clause after `import` or `export` names.
@@ -632,7 +634,7 @@ mod tests {
             const deferred = import.defer('./deferred');
             const source = import.source('./source.wasm', {});
             const meta = import.meta('./meta-is-not-a-loader');
-            const pages = import.meta.glob<Pick<Page, "default">>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
+            const pages = import.meta.glob<typeof import('./glob-types')>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -650,9 +652,10 @@ mod tests {
         assert_eq!(
             imports,
             [
-                "../shared/pages/",
+                "../shared/pages/*",
                 "./commonjs",
                 "./deferred",
+                "./glob-types",
                 "./jsdoc-tag",
                 "./lazy",
                 "./re-export",
@@ -660,7 +663,7 @@ mod tests {
                 "./source.wasm",
                 "./static-template",
                 "./template-expression",
-                "/src/",
+                "/src/*",
                 "actual-package",
                 "type-package"
             ]
@@ -728,7 +731,7 @@ import Card from "./Card.astro";
                 "./compared",
                 "./double.ts",
                 "./effect",
-                "./globbed/",
+                "./globbed/*",
                 "./hoisted.ts",
                 "./import-map",
                 "./lazy",

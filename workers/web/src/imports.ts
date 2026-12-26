@@ -1137,7 +1137,10 @@ export function extractDependencies(
     return dependency;
   }
   let clauseEnd = 0;
+  /** The `)` of each glob, by its `(`. Type arguments before the `(` can name modules. */
+  const globCloseIndexes = new Map<number, number>();
   for (let index = 0; index < tokens.length; index += 1) {
+    index = globCloseIndexes.get(index) ?? index;
     const token = tokens[index]!;
     // An `import` or `export` in a clause is a listed name. Searching from it would read the clause again.
     const isInsideClause = index < clauseEnd;
@@ -1187,7 +1190,7 @@ export function extractDependencies(
       const { end } = tokens[globCloseIndex]!;
       const dependency = add(token.start, end, tokens[globOpenIndex]!.end, tokens[globCloseIndex]!.start, null, kinds.kind, kinds.edgeKind);
       if (glob !== null) dependency.globPatterns = glob.patterns;
-      index = globCloseIndex;
+      globCloseIndexes.set(globOpenIndex, globCloseIndex);
       continue;
     }
     // `import.meta` is a meta-property, not a declaration or dynamic import.
@@ -3751,16 +3754,14 @@ export class ModuleResolver {
 
   /** The files, or the reason why they are unknown. */
   #filesOfGlob(patterns: readonly string[], sourceFile: string): string[] | string {
-    const roots = this.#projectRootsOf(sourceFile);
-    const files = [...this.#fileSet];
     const located = locatePatterns(patterns, {
       source: path.dirname(sourceFile),
       repository: this.#root,
-      projectRootOf: (prefix) => roots.find((root) => files.some((file) => file.startsWith(path.join(root, prefix)))) ?? this.#root,
+      project: this.#projectRootsOf(sourceFile)[0]!,
     });
     if (located === null) return "glob_alias_unsupported";
     const key = JSON.stringify(located);
-    const matched = this.#globbedFiles.get(key) ?? globbedFiles(files, located)?.sort(compareUtf8) ?? "glob_match_limit_exceeded";
+    const matched = this.#globbedFiles.get(key) ?? globbedFiles(this.#fileSet, located)?.sort(compareUtf8) ?? "glob_match_limit_exceeded";
     this.#globbedFiles.set(key, matched);
     return matched;
   }

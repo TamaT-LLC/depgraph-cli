@@ -2708,7 +2708,7 @@ fn add_static_source_imports(
         };
         for specifier in imports {
             if adapter == AnalysisAdapter::Web
-                && let Some(directory) = globbed_directory(path, &owner.unit_root, &specifier)
+                && let Some(directory) = globbed_directory(path, &specifier, files)
             {
                 let mut targets: Vec<_> = web_units_of_directory(&directory, units)
                     .into_iter()
@@ -2836,16 +2836,20 @@ fn add_static_source_imports(
     Ok(())
 }
 
-/// The directory of a specifier that ends with `/`, as `import.meta.glob` gives.
-fn globbed_directory(source: &str, unit_root: &str, specifier: &str) -> Option<String> {
-    let directory = specifier.strip_suffix('/')?;
-    if let Some(from_root) = specifier.strip_prefix('/') {
-        return join_relative(unit_root, from_root.trim_end_matches('/'));
+/// The directory of a specifier that ends with `/*`, as `import.meta.glob` gives.
+fn globbed_directory(
+    source: &str,
+    specifier: &str,
+    files: &BTreeMap<String, FileKind>,
+) -> Option<String> {
+    let directory = specifier.strip_suffix("/*")?;
+    if specifier.starts_with('/') {
+        let root = web_project_roots(source, files).next()?;
+        return join_relative(root, directory.trim_start_matches('/'));
     }
-    let base = source.rsplit_once('/').map_or("", |(parent, _)| parent);
     directory
         .starts_with('.')
-        .then(|| join_relative(base, directory))
+        .then(|| join_relative(parent_directory(source), directory))
         .flatten()
 }
 
@@ -3046,14 +3050,7 @@ fn project_root_import_owner(
     units: &[AnalysisUnit],
 ) -> Option<(Option<String>, AnalysisDependencyResolution)> {
     let relative = specifier.strip_prefix('/')?.split(['?', '#']).next()?;
-    let mut owners = source_path
-        .rmatch_indices('/')
-        .map(|(slash, _)| &source_path[..slash])
-        .filter(|directory| {
-            files.contains_key(&format!("{directory}/package.json"))
-                || has_astro_config(directory, files)
-        })
-        .chain([REPOSITORY_ROOT])
+    let mut owners = web_project_roots(source_path, files)
         .filter_map(|directory| join_relative(directory, relative))
         .filter_map(|candidate| {
             let owner = web_resolution::source_owner(&candidate, files, units);
@@ -3067,6 +3064,22 @@ fn project_root_import_owner(
     } else {
         (None, AnalysisDependencyResolution::Unknown)
     })
+}
+
+/// The directories above the source with a package or an Astro config, the closest
+/// one first, and then the repository root.
+fn web_project_roots<'a>(
+    source_path: &'a str,
+    files: &'a BTreeMap<String, FileKind>,
+) -> impl Iterator<Item = &'a str> {
+    source_path
+        .rmatch_indices('/')
+        .map(|(slash, _)| &source_path[..slash])
+        .filter(|directory| {
+            files.contains_key(&format!("{directory}/package.json"))
+                || has_astro_config(directory, files)
+        })
+        .chain([REPOSITORY_ROOT])
 }
 
 fn has_astro_config(directory: &str, files: &BTreeMap<String, FileKind>) -> bool {

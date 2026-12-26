@@ -1179,15 +1179,15 @@ fn a_glob_depends_on_every_package_that_can_hold_its_files() -> Result<()> {
         roots.sort_unstable();
         roots
     };
-    let every = targets("../");
+    let every = targets("../*");
     assert!(
         ["packages/a", "packages/app", "packages/b"]
             .iter()
             .all(|root| every.contains(root)),
         "{every:?}"
     );
-    assert_eq!(targets("../a/pages/"), ["packages/a"]);
-    assert_eq!(targets("/pages/"), ["packages/app"]);
+    assert_eq!(targets("../a/pages/*"), ["packages/a"]);
+    assert_eq!(targets("/pages/*"), ["packages/app"]);
     assert!(!app.unknown_dependencies);
     Ok(())
 }
