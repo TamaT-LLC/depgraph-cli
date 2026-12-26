@@ -442,11 +442,8 @@ fn has_no_application_section(importer_lines: &[&str]) -> bool {
     let [key_line, below @ ..] = importer_lines else {
         return true;
     };
-    let key_line = key_line.trim_end();
-    let key = key_line.strip_suffix("{}").unwrap_or(key_line).trim_end();
     let section_indent = below.first().map(|line| indent_of(line));
-    key.ends_with(':')
-        && !key.contains('{')
+    has_empty_yaml_value(key_line.trim_start())
         && !below.iter().any(|line| {
             let section = line.trim_start();
             Some(indent_of(line)) == section_indent
@@ -458,12 +455,12 @@ fn has_no_application_section(importer_lines: &[&str]) -> bool {
         })
 }
 
-/// The lines below `importers:`, without blank lines and comments.
+/// The lines below `importers:`, without blank lines and comment lines.
 fn pnpm_importer_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     lines
         .iter()
         .copied()
-        .skip_while(|line| line.trim_end() != "importers:")
+        .skip_while(|line| !(line.starts_with("importers:") && has_empty_yaml_value(line)))
         .skip(1)
         .take_while(|line| line.is_empty() || line.starts_with([' ', '\t', '#']))
         .filter(|line| !is_pnpm_ignorable_line(line))
@@ -507,17 +504,50 @@ fn pnpm_packages(text: &str) -> BTreeSet<String> {
 }
 
 fn yaml_key(line: &str) -> Option<&str> {
-    if line.starts_with(['\'', '"']) {
-        let quote = line.as_bytes()[0] as char;
-        let end = line[1..].find(quote)? + 1;
-        return line[end + 1..].starts_with(':').then_some(&line[1..end]);
+    yaml_entry(line).map(|(key, _)| key)
+}
+
+/// The key of a mapping entry, without quotes, and everything after its `:`.
+fn yaml_entry(line: &str) -> Option<(&str, &str)> {
+    if let Some(quote @ ('\'' | '"')) = line.chars().next() {
+        let (key, rest) = split_quoted_scalar(&line[1..], quote)?;
+        return Some((key, rest.trim_start().strip_prefix(':')?));
     }
     line.match_indices(':').find_map(|(at, _)| {
-        line.as_bytes()
-            .get(at + 1)
+        let value = &line[at + 1..];
+        value
+            .as_bytes()
+            .first()
             .is_none_or(u8::is_ascii_whitespace)
-            .then_some(&line[..at])
+            .then_some((line[..at].trim_end(), value))
     })
+}
+
+/// Splits after an opening quote: the scalar, still escaped, and what follows it.
+fn split_quoted_scalar(text: &str, quote: char) -> Option<(&str, &str)> {
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, next)) = chars.next() {
+        let escapes_next = match quote {
+            '"' => next == '\\',
+            _ => next == quote && chars.peek().is_some_and(|&(_, after)| after == quote),
+        };
+        if escapes_next {
+            chars.next();
+        } else if next == quote {
+            return Some((&text[..at], &text[at + 1..]));
+        }
+    }
+    None
+}
+
+/// Whether a line is a key with no value on it, or with `{}`. A comment can follow.
+fn has_empty_yaml_value(line: &str) -> bool {
+    !line.starts_with('{')
+        && yaml_entry(line).is_some_and(|(_, value)| {
+            let rest = value.trim_start().strip_prefix("{}").unwrap_or(value);
+            // Without a space before it, a `#` is not a comment.
+            is_pnpm_ignorable_line(rest) && !rest.starts_with('#')
+        })
 }
 
 fn jsonc(bytes: &[u8]) -> Option<Value> {
