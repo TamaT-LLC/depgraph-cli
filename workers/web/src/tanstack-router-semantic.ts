@@ -36,10 +36,11 @@ import {
   frameworkEnvironmentCondition as condition,
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
+  frameworkSemanticResult,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { literal, namedImports, property, propertyExpression, propertyName, unwrap, visit } from "./tanstack-ast";
+import { literal, namedImports, property, propertyExpression, unwrap, visit } from "./tanstack-ast";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
   isGeneratedParent,
@@ -166,9 +167,19 @@ export interface TanStackRouterSemanticInput {
   unknownTarget(): GraphNode;
 }
 
+export interface DeclaredRoute {
+  /** Null for a route that is not registered, or whose place in the tree is not known. */
+  node: GraphNode | null;
+  relativePath: string;
+  declaration: Node;
+  options: ObjectLiteralExpression | null;
+}
+
 export interface TanStackRouterSemanticResult {
   delta: FrameworkSemanticDelta;
   diagnostics: Array<Omit<Diagnostic, "id">>;
+  /** The routes that a variable of a parsed file declares. */
+  declaredRoutes: readonly DeclaredRoute[];
 }
 
 function evidence(
@@ -1285,13 +1296,12 @@ export function collectTanStackRouterSemanticDelta(
     });
   }
 
-  diagnostics.sort((left, right) => compareUtf8(`${left.path ?? ""}\0${left.code}\0${left.message}`, `${right.path ?? ""}\0${right.code}\0${right.message}`));
-  return {
-    delta: {
-      nodes: [...nodes.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      sites: [...sites.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      edges: [...edges.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-    },
-    diagnostics,
-  };
+  // `createRoute` can make the exported route of a file, which no tree has to register.
+  const exportedFileRoute = (route: RouteDeclaration): SemanticRoute | undefined => (
+    [...fileRoutes.values()].find(({ entry, relativePath }) => relativePath === route.relativePath && entry?.routeVariable === route.name)
+  );
+  const declaredRoutes = [...declarations.values()].map((route) => ({
+    node: (routeForDeclaration.get(route) ?? exportedFileRoute(route))?.node ?? null, relativePath: route.relativePath, declaration: route.node, options: route.options,
+  }));
+  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes };
 }

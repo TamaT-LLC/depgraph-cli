@@ -2496,6 +2496,24 @@ function projectAnalysisUnitFrameworkSemantic(
   return projectAnalysisUnitFrameworkSemanticStage(model, ownedFrameworks, nodes, sites, edges);
 }
 
+/** The repository path of the file that a module resolves to, unless it depends on a condition. */
+function onlyFile(root: string, { targets: [target, ...others] }: Resolution): string | null {
+  return target?.kind === "file" && others.length === 0 ? normalizeRelative(path.relative(root, target.absolutePath)) : null;
+}
+
+/** The JavaScript file that a declaration file beside it describes, or the file itself. */
+function implementationFile(file: string, sources: ReadonlyMap<string, string>): string {
+  const script = file.replace(/\.d\.([cm]?)ts$/u, ".$1js");
+  return [script, `${script}x`].find((candidate) => sources.has(candidate)) ?? file;
+}
+
+/** TypeScript needs these extensions in an import, but Vite finds the file without them. */
+function viteOnlyFile(relativePath: string, specifier: string, sources: ReadonlyMap<string, string>): string | null {
+  if (!specifier.startsWith(".")) return null;
+  const target = path.posix.join(path.posix.dirname(relativePath), specifier);
+  return [".mts", ".mjs", ".cts", ".cjs"].map((extension) => `${target}${extension}`).find((file) => sources.has(file)) ?? null;
+}
+
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
   return new Set(unit.auxiliary_paths.filter((relative) => {
@@ -3337,6 +3355,8 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
+  /** By importing file and module specifier. */
+  const startModuleFiles = new Map<string, string | null>();
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
@@ -3434,6 +3454,7 @@ export async function scan(
         evidence: [syntaxEvidence(source, relative, diagnostic.startOffset, diagnostic.endOffset)],
       });
     }
+    const isStartFile = tanStackDependency(owner) === "tanstack-start";
     for (const dependency of extraction.dependencies) {
       const resolved = await resolver.resolve(dependency, file, owner);
       const resolution = dependency.precisionHint && resolved.precision === "exact"
@@ -3441,6 +3462,7 @@ export async function scan(
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
+      if (isStartFile && !dependency.typeOnly) startModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
@@ -3732,6 +3754,10 @@ export async function scan(
           entries: tanstackStartEntries,
           framework: "tanstack-start",
           routeFiles: tanstackStartFiles,
+          moduleFile: (relativePath, specifier) => {
+            const file = startModuleFiles.get(`${relativePath}\0${specifier}`);
+            return file ? implementationFile(file, compilerSources) : viteOnlyFile(relativePath, specifier, compilerSources);
+          },
           sourceFiles: nativeTypeScript.semanticSourceFiles,
         });
         mergeFrameworkResult("tanstack-start", result);

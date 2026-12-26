@@ -1,23 +1,18 @@
 import path from "node:path";
 import {
   isArrayLiteralExpression,
-  isAsExpression,
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
   isElementAccessExpression,
   isExportAssignment,
-  isExportDeclaration,
   isIdentifier,
   isImportDeclaration,
-  isNamedExports,
-  isNamedImports,
   isNonNullExpression,
   isObjectLiteralExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
   isSpreadAssignment,
-  isSatisfiesExpression,
   isSpreadElement,
   isVariableDeclaration,
   isVariableStatement,
@@ -33,12 +28,12 @@ import {
   type ParameterDeclaration,
   type PropertyAccessExpression,
   type SourceFile,
-  type Statement,
   type VariableDeclaration,
   NodeFlags,
   SyntaxKind,
 } from "typescript/unstable/ast";
-import { literal, namedImports, propertyExpression, unwrap, visit } from "./tanstack-ast";
+import { literal, namedImports, propertyExpression, visit, withoutTypes } from "./tanstack-ast";
+import { clauseNames, exportedNames, isStarExport } from "./tanstack-module-names";
 
 /** A segment such as `/(auth)`. */
 const ROUTE_GROUP = /(?:^|\/)\([^/]+\)(?=\/|$)/gu;
@@ -168,43 +163,20 @@ function topLevelConstants(sourceFile: SourceFile): Map<string, Expression> {
     .filter(([name]) => !ambiguous.has(name)));
 }
 
-/** `[exported name, local name]` of the constants that a statement exports. */
-function exportedConstants(statement: Statement): Array<[string, string]> {
-  if (!isVariableStatement(statement) || !statement.modifiers?.some(({ kind }) => kind === SyntaxKind.ExportKeyword)) return [];
-  return statement.declarationList.declarations.flatMap(({ name }) => (isIdentifier(name) ? [[name.text, name.text]] : []));
-}
-
-/** The same names for `export { a as b }`. A name that another module gives has no local one. */
-function listedExports(statement: Statement): Array<[string, string]> {
-  if (!isExportDeclaration(statement)) return [];
-  const { exportClause: clause, moduleSpecifier } = statement;
-  const localName = (name: string): string => (moduleSpecifier ? "" : name);
-  return clause && isNamedExports(clause)
-    ? clause.elements.map(({ name, propertyName: local }) => [name.text, localName((local ?? name).text)])
-    : [];
-}
-
-/** Whether a statement can export any name: `export * from "./tree"` or `export const { routes } = trees`. */
-function exportsUnknownNames(statement: Statement): boolean {
-  if (isExportDeclaration(statement)) return !statement.exportClause;
-  return isVariableStatement(statement) && statement.declarationList.declarations.some(({ name }) => !isIdentifier(name));
-}
-
 /** The expressions that a file exports, by exported name. It is undefined when the file does not state it. */
 function exportedExpressions({ statements }: SourceFile, { constants }: VirtualRouteReader): Map<string, Expression | undefined> {
   const defaults = statements.filter(isExportAssignment).map(({ expression }) => ["default", expression] as const);
   const named = statements
-    .flatMap((statement) => [...exportedConstants(statement), ...listedExports(statement)])
-    .map(([exportedName, localName]) => [exportedName, constants.get(localName)] as const);
+    .flatMap(exportedNames)
+    .map(([exportedName, source]) => [exportedName, typeof source === "string" ? constants.get(source) : undefined] as const);
   // The generator prefers this name, so another export is not chosen in its place.
-  const unknown = statements.filter(exportsUnknownNames).map(() => ["routes", undefined] as const);
-  return new Map([...defaults, ...unknown, ...named]);
+  const unknown = statements.filter(isStarExport).map(() => ["routes", undefined] as const);
+  return new Map([...unknown, ...named, ...defaults]);
 }
 
-function importedVariables(sourceFile: SourceFile): Set<string> {
-  const clauses = sourceFile.statements.filter(isImportDeclaration).flatMap(({ importClause }) => importClause ?? []);
-  const named = clauses.flatMap(({ namedBindings }) => (namedBindings && isNamedImports(namedBindings) ? [...namedBindings.elements] : []));
-  return new Set([...clauses, ...named].flatMap(({ name }) => name?.text ?? []));
+function importedVariables({ statements }: SourceFile): Set<string> {
+  const clauses = statements.filter(isImportDeclaration).flatMap(({ importClause }) => importClause ?? []);
+  return new Set(clauses.flatMap(clauseNames).map(([local]) => local));
 }
 
 /** The trees in a config. A path or an import names another file, which is a source of its own. */
@@ -217,11 +189,6 @@ function configuredExpressions(sourceFile: SourceFile): Expression[] {
     if (value && !namesFile(value)) configured.push(value);
   });
   return configured;
-}
-
-function withoutTypes(expression: Expression): Expression {
-  const value = unwrap(expression);
-  return isAsExpression(value) || isSatisfiesExpression(value) ? withoutTypes(value.expression) : value;
 }
 
 /** Follows constants of the same file to the value of an expression. */

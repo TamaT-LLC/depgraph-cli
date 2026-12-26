@@ -1,10 +1,12 @@
 import {
+  isAsExpression,
   isIdentifier,
   isImportDeclaration,
   isNamedImports,
   isNoSubstitutionTemplateLiteral,
   isParenthesizedExpression,
   isPropertyAssignment,
+  isSatisfiesExpression,
   isShorthandPropertyAssignment,
   isStringLiteral,
   type Expression,
@@ -24,6 +26,12 @@ export function unwrap(expression: Expression): Expression {
   let current = expression;
   while (isParenthesizedExpression(current)) current = current.expression;
   return current;
+}
+
+/** Leaves out `as` and `satisfies` too. */
+export function withoutTypes(expression: Expression): Expression {
+  const value = unwrap(expression);
+  return isAsExpression(value) || isSatisfiesExpression(value) ? withoutTypes(value.expression) : value;
 }
 
 export function literal(expression: Expression | null | undefined): string | null {
