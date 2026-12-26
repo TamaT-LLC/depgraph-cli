@@ -70,14 +70,17 @@ test("a server function is found however a route takes it", async (context) => {
   assert.deepEqual(startWarnings(model), []);
 });
 
-test("a server function that a code route takes is found", async (context) => {
+test("each route of a file has its own server functions", async (context) => {
   const model = await scanApp(context, {
-    "src/router.ts": `import { createRootRoute, createRoute } from "@tanstack/react-router"; import { getPosts } from "./fn/posts";
+    "src/fn/two.ts": 'import { createServerFn } from "@tanstack/react-start"; export const getA = createServerFn().handler(async () => 1); export const getB = createServerFn().handler(async () => 2); export const getC = createServerFn().handler(async () => 3);',
+    "src/router.ts": `import { createRootRoute, createRoute } from "@tanstack/react-router"; import { getA, getB, getC } from "./fn/two";
       const rootRoute = createRootRoute();
-      export const postsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/posts", loader: getPosts });
-      rootRoute.addChildren([postsRoute]);`,
+      const aRoute = createRoute({ getParentRoute: () => rootRoute, path: "/a", loader: getA });
+      const bRoute = createRoute({ getParentRoute: () => rootRoute, path: "/b", loader: getB, beforeLoad: () => getA() });
+      export function refresh() { return getC(); }
+      rootRoute.addChildren([aRoute, bRoute]);`,
   });
-  assert.equal(relations(model, "rpc_call").length, 1);
+  assert.deepEqual(relations(model, "rpc_call").map((relation) => relation.replace(/^.*route:/u, "")).sort(), ["/a -> getA", "/b -> getA", "/b -> getB", "refresh -> getC"]);
 });
 
 test("a server function is found through the files that export it again", async (context) => {

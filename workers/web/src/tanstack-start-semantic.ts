@@ -22,6 +22,7 @@ import {
   frameworkEnvironmentCondition as condition,
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
+  frameworkSemanticResult,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
@@ -46,8 +47,6 @@ import type { PackageRecord } from "./workspace";
 const FRAMEWORK = "tanstack-start" as const;
 const EXTRACTOR = "tanstack-start-static-adapter";
 const START_MODULES = new Set(["@tanstack/react-start", "@tanstack/start"]);
-const ROUTE_FACTORIES = new Set(["createFileRoute", "createRootRoute", "createRootRouteWithContext", "createRoute"]);
-const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
 
 type Span = {
   start_line: number;
@@ -64,19 +63,20 @@ interface ChainDeclaration extends FileName, CallChain {
 
 interface ServerFunctionStep extends ChainStep {
   relativePath: string;
+  /** Whether the step is one of the factory that made the function. */
+  isInherited: boolean;
 }
 
 interface MiddlewareReference extends FileName {
   node: Node;
-  /** Whether the function got it from the factory that made it. */
   isInherited: boolean;
 }
 
 interface ServerFunctionDeclaration extends FileName {
   factoryCall: CallExpression;
-  symbol: GraphNode | null;
   sourceSymbol: GraphNode | null;
   handler: Expression;
+  handlerNode: GraphNode | null;
   middleware: MiddlewareReference[];
   node: GraphNode;
 }
@@ -173,12 +173,11 @@ function httpMethod(steps: readonly ChainStep[]): string | null {
 }
 
 /** Each `middleware()` of a chain adds to those before it. */
-function middlewareReferences(steps: readonly ServerFunctionStep[], ownSteps: readonly ChainStep[]): MiddlewareReference[] {
-  const ownCalls = new Set(ownSteps.map(({ call }) => call));
-  return steps.filter(({ name }) => name === "middleware").flatMap(({ call, relativePath }) => {
+function middlewareReferences(steps: readonly ServerFunctionStep[]): MiddlewareReference[] {
+  return steps.filter(({ name }) => name === "middleware").flatMap(({ call, relativePath, isInherited }) => {
     const list = call.arguments[0];
     const items = list && isArrayLiteralExpression(list) ? [...list.elements] : [];
-    return items.filter(isIdentifier).map((node) => ({ relativePath, name: node.text, node, isInherited: !ownCalls.has(call) }));
+    return items.filter(isIdentifier).map((node) => ({ relativePath, name: node.text, node, isInherited }));
   });
 }
 
@@ -473,24 +472,21 @@ export function collectTanStackStartSemanticDelta(
   const startFactory = ({ relativePath, root }: ChainDeclaration): string | undefined => startImports.get(relativePath)?.get(root);
   /** The steps of a server function or of a factory for them, after those of the factory that it starts from. */
   const serverFunctionSteps = (chain: ChainDeclaration, visited: readonly ChainDeclaration[] = []): ServerFunctionStep[] | null => {
-    const steps = chain.steps.map((step) => ({ ...step, relativePath: chain.relativePath }));
-    if (startFactory(chain) === "createServerFn") return steps;
-    const inherited = inheritedSteps(chain, visited);
-    return inherited && [...inherited, ...steps];
+    const inherited = startFactory(chain) === "createServerFn" ? [] : inheritedSteps(chain, visited);
+    return inherited && [...inherited, ...chain.steps.map((step) => ({ ...step, relativePath: chain.relativePath, isInherited: false }))];
   };
   const inheritedSteps = (chain: ChainDeclaration, visited: readonly ChainDeclaration[]): ServerFunctionStep[] | null => {
     const factory = visited.includes(chain) ? null : factoryOf(chain);
-    return factory && serverFunctionSteps(factory, [...visited, chain]);
+    const steps = factory && serverFunctionSteps(factory, [...visited, chain]);
+    return steps && steps.map((step) => ({ ...step, isInherited: true }));
   };
-  const definitionOf = (relativePath: string, expression: Expression | undefined): TypeScriptRawDefinition | null => {
+  const spanIn = (relativePath: string, node: Node): Span => spanFor(input.sources.get(relativePath) ?? "", node);
+  const definitionNode = (definition: TypeScriptRawDefinition | null): GraphNode | null => (definition ? input.definitionNode(definition.key) : null);
+  const definitionNodeOf = (relativePath: string, expression: Expression | undefined): GraphNode | null => {
     if (!expression) return null;
     const name = identifierText(expression);
-    return name ? definitionNamed(relativePath, name) : containingDefinition(relativePath, expression);
+    return definitionNode(name ? definitionNamed(relativePath, name) : containingDefinition(relativePath, expression));
   };
-  const definitionNode = (definition: TypeScriptRawDefinition | null): GraphNode | null => (definition ? input.definitionNode(definition.key) : null);
-  const definitionNodeOf = (relativePath: string, expression: Expression | undefined): GraphNode | null => (
-    definitionNode(definitionOf(relativePath, expression))
-  );
   const addMiddleware = (chain: ChainDeclaration, symbol: GraphNode | null): void => {
     const { relativePath, name, steps } = chain;
     const handler = definitionNodeOf(relativePath, stepNamed(steps, "server")?.call.arguments[0]);
@@ -501,25 +497,26 @@ export function collectTanStackStartSemanticDelta(
   const addServerFunction = (chain: ChainDeclaration, steps: readonly ServerFunctionStep[], handler: Expression, symbol: GraphNode | null): void => {
     const { relativePath, name, declaration } = chain;
     const validator = stepNamed(steps, "validator", "inputValidator");
+    const handlerNode = definitionNodeOf(relativePath, handler);
     const node = addNode(serverFunctionNode(
       input.ownerForPath(relativePath),
       symbol,
       relativePath,
       name,
       httpMethod(steps),
-      definitionNodeOf(relativePath, handler),
+      handlerNode,
       validator ? definitionNodeOf(validator.relativePath, validator.call.arguments[0]) : null,
-      spanFor(input.sources.get(relativePath) ?? "", declaration),
+      spanIn(relativePath, declaration),
     ));
     emitFrameworkCodeLinks(codeLinks, node, symbol);
     serverFunctions.set(fileNameKey(chain), {
       relativePath,
       name,
       factoryCall: chain.steps[0]!.call,
-      symbol,
       sourceSymbol: symbol ?? moduleInitializerFor(relativePath),
       handler,
-      middleware: middlewareReferences(steps, chain.steps),
+      handlerNode,
+      middleware: middlewareReferences(steps),
       node,
     });
   };
@@ -536,7 +533,7 @@ export function collectTanStackStartSemanticDelta(
         message: `TanStack Start ${factory} declaration ${name} is mutable and was not promoted to a canonical semantic node`,
         path: relativePath,
         profile_id: PROFILE_ID,
-        evidence: evidence(relativePath, spanFor(input.sources.get(relativePath) ?? "", declaration), "tanstack_start_mutable_declaration_unsupported"),
+        evidence: evidence(relativePath, spanIn(relativePath, declaration), "tanstack_start_mutable_declaration_unsupported"),
         properties: { framework_semantic_issue: true },
       });
       continue;
@@ -550,7 +547,7 @@ export function collectTanStackStartSemanticDelta(
 
   for (const serverFunction of serverFunctions.values()) {
     const source = input.sources.get(serverFunction.relativePath) ?? "";
-    const handler = definitionNodeOf(serverFunction.relativePath, serverFunction.handler);
+    const handler = serverFunction.handlerNode;
     addRelation(
       serverFunction.node,
       [handler ?? input.unknownTarget()],
@@ -566,7 +563,7 @@ export function collectTanStackStartSemanticDelta(
     );
     for (const reference of serverFunction.middleware) {
       const target = declared(middleware, reference);
-      const span = spanFor(input.sources.get(reference.relativePath) ?? "", reference.node);
+      const span = spanIn(reference.relativePath, reference.node);
       if (!target) {
         addDiagnostic({
           severity: "warning",
@@ -630,29 +627,32 @@ export function collectTanStackStartSemanticDelta(
     }
   }
 
-  const routeInFile = (relativePath: string): GraphNode | undefined => (
-    routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0]
-  );
+  const { declaredRoutes } = routeResult;
+  const routeAt = (relativePath: string, node: Node): GraphNode | undefined => {
+    const routes = declaredRoutes.filter((route) => route.relativePath === relativePath);
+    const containing = routes.find(({ declaration }) => declaration.pos <= node.pos && declaration.end >= node.end);
+    if (containing) return containing.node;
+    // Code beside several routes belongs to none of them.
+    return routes.length > 1 ? undefined : routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0];
+  };
   const componentOf = (symbol: GraphNode | null): GraphNode | undefined => (symbol ? componentsByDefinitionId.get(symbol.id) : undefined);
   const callerOf = (relativePath: string, node: Node): GraphNode | null => {
     const symbol = definitionNode(containingDefinition(relativePath, node));
-    return componentOf(symbol) ?? routeInFile(relativePath) ?? symbol;
+    return componentOf(symbol) ?? routeAt(relativePath, node) ?? symbol;
   };
-  const serverFunctionNamed = (relativePath: string, name: string | null): ServerFunctionDeclaration | undefined => (
-    name === null ? undefined : declared(serverFunctions, { relativePath, name })
-  );
   /** Adds the call of a server function at `node`, if the expression names one. */
   const addRpcCall = (relativePath: string, expression: Expression | undefined, node: Node): void => {
     const name = identifierText(expression);
-    const target = serverFunctionNamed(relativePath, name);
+    if (name === null) return;
+    const target = declared(serverFunctions, { relativePath, name });
     const caller = target && callerOf(relativePath, node);
     if (caller) addRelation(
       caller,
       [target.node],
       "rpc_call",
-      name!,
+      name,
       relativePath,
-      spanFor(input.sources.get(relativePath) ?? "", node),
+      spanIn(relativePath, node),
       condition("browser", { "tanstack.start.rpc": "client-call" }),
       "browser",
       "tanstack_start_client_rpc_call",
@@ -667,23 +667,17 @@ export function collectTanStackStartSemanticDelta(
     });
   }
 
-  const routerImports = new Map([...supportedSourceFiles].map(([relativePath, sourceFile]) => [relativePath, namedImports(sourceFile, ROUTER_MODULES)]));
-  for (const { relativePath, root, steps } of chains) {
-    const factory = routerImports.get(relativePath)?.get(root) ?? "";
-    if (!ROUTE_FACTORIES.has(factory)) continue;
-    const options = optionsOf(stepNamed(steps, CALLED));
+  for (const { node: route, relativePath, options } of declaredRoutes) {
+    if (!supportedSourceFiles.has(relativePath)) continue;
     for (const value of routeHooks(options)) addRpcCall(relativePath, value, value);
-    if (factory === "createRoute") continue;
     const server = propertyExpression(options, "server");
     const serverOptions = server && isObjectLiteralExpression(server) ? server : null;
     const middlewareExpression = propertyExpression(serverOptions, "middleware");
     if (!middlewareExpression || !isArrayLiteralExpression(middlewareExpression)) continue;
-    const route = routeInFile(relativePath);
-    if (!route) continue;
     for (const item of middlewareExpression.elements) {
       if (!isIdentifier(item)) continue;
       const target = declared(middleware, { relativePath, name: item.text });
-      const span = spanFor(input.sources.get(relativePath) ?? "", item);
+      const span = spanIn(relativePath, item);
       if (!target) {
         addDiagnostic({
           severity: "warning",
@@ -797,13 +791,5 @@ export function collectTanStackStartSemanticDelta(
     }
   }
 
-  diagnostics.sort((left, right) => compareUtf8(`${left.path ?? ""}\0${left.code}\0${left.message}`, `${right.path ?? ""}\0${right.code}\0${right.message}`));
-  return {
-    delta: {
-      nodes: [...nodes.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      sites: [...sites.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      edges: [...edges.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-    },
-    diagnostics,
-  };
+  return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
 }

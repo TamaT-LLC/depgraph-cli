@@ -6,10 +6,8 @@ import {
   isCallExpression,
   isElementAccessExpression,
   isExportAssignment,
-  isExportDeclaration,
   isIdentifier,
   isImportDeclaration,
-  isNamedImports,
   isNonNullExpression,
   isObjectLiteralExpression,
   isParameterDeclaration,
@@ -30,13 +28,12 @@ import {
   type ParameterDeclaration,
   type PropertyAccessExpression,
   type SourceFile,
-  type Statement,
   type VariableDeclaration,
   NodeFlags,
   SyntaxKind,
 } from "typescript/unstable/ast";
-import { literal, namedImports, propertyExpression, unwrap, visit, withoutTypes } from "./tanstack-ast";
-import { exportedNames, isStarExport } from "./tanstack-module-names";
+import { literal, namedImports, propertyExpression, visit, withoutTypes } from "./tanstack-ast";
+import { clauseNames, exportedNames, isStarExport } from "./tanstack-module-names";
 
 /** A segment such as `/(auth)`. */
 const ROUTE_GROUP = /(?:^|\/)\([^/]+\)(?=\/|$)/gu;
@@ -177,10 +174,9 @@ function exportedExpressions({ statements }: SourceFile, { constants }: VirtualR
   return new Map([...unknown, ...named, ...defaults]);
 }
 
-function importedVariables(sourceFile: SourceFile): Set<string> {
-  const clauses = sourceFile.statements.filter(isImportDeclaration).flatMap(({ importClause }) => importClause ?? []);
-  const named = clauses.flatMap(({ namedBindings }) => (namedBindings && isNamedImports(namedBindings) ? [...namedBindings.elements] : []));
-  return new Set([...clauses, ...named].flatMap(({ name }) => name?.text ?? []));
+function importedVariables({ statements }: SourceFile): Set<string> {
+  const clauses = statements.filter(isImportDeclaration).flatMap(({ importClause }) => importClause ?? []);
+  return new Set(clauses.flatMap(clauseNames).map(([local]) => local));
 }
 
 /** The trees in a config. A path or an import names another file, which is a source of its own. */

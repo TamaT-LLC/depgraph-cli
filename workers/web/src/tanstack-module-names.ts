@@ -19,10 +19,10 @@ import {
   type Expression,
   type FunctionDeclaration,
   type ImportClause,
-  type Node,
   type SourceFile,
   type Statement,
 } from "typescript/unstable/ast";
+import { hasModifier } from "./typescript-dependency-contract";
 
 /** A top-level name of a file. */
 export interface FileName {
@@ -56,7 +56,8 @@ function specifierOf(moduleSpecifier: Expression | undefined): string {
   return moduleSpecifier && isStringLiteral(moduleSpecifier) ? moduleSpecifier.text : "";
 }
 
-function clauseNames({ name, namedBindings }: ImportClause): Array<[string, string]> {
+/** `[local name, imported name]` */
+export function clauseNames({ name, namedBindings }: ImportClause): Array<[string, string]> {
   const named = namedBindings && isNamedImports(namedBindings) ? [...namedBindings.elements] : [];
   return [
     ...(name ? [[name.text, "default"] as [string, string]] : []),
@@ -94,10 +95,8 @@ function declaredNames(statement: Statement): string[] {
 }
 
 function exportedDeclarations(statement: Statement): Array<[string, string]> {
-  const { modifiers = [] } = statement as Statement & { readonly modifiers?: readonly Node[] };
-  const hasModifier = (kind: SyntaxKind): boolean => modifiers.some((modifier) => modifier.kind === kind);
   // A default export has a local name that other files cannot use.
-  if (!hasModifier(SyntaxKind.ExportKeyword) || hasModifier(SyntaxKind.DefaultKeyword)) return [];
+  if (!hasModifier(statement, SyntaxKind.ExportKeyword) || hasModifier(statement, SyntaxKind.DefaultKeyword)) return [];
   return declaredNames(statement).map((name) => [name, name]);
 }
 
@@ -166,13 +165,20 @@ export function declarationFinder(
     const imported = namesOf(used.relativePath)?.imports.get(used.name);
     return imported ? inModule(used.relativePath, imported, visited) : used;
   };
-  const found = new Map<string, FileName | null>();
-  return (used) => {
-    const key = fileNameKey(used);
-    const known = found.get(key);
+  /** By module file and exported name. Inside a search the visited names can hide an answer, so only whole searches are kept. */
+  const foundByExport = new Map<string, FileName | null>();
+  const searched = (target: FileName): FileName | null => {
+    const key = fileNameKey(target);
+    const known = foundByExport.get(key);
     if (known !== undefined) return known;
-    const declaration = local(used, new Set());
-    found.set(key, declaration);
+    const declaration = exported(target, new Set());
+    foundByExport.set(key, declaration);
     return declaration;
+  };
+  return (used) => {
+    const imported = namesOf(used.relativePath)?.imports.get(used.name);
+    if (!imported) return used;
+    const relativePath = moduleFile(used.relativePath, imported.specifier);
+    return relativePath === null ? null : searched({ relativePath, name: imported.name });
   };
 }

@@ -3441,6 +3441,7 @@ export async function scan(
         evidence: [syntaxEvidence(source, relative, diagnostic.startOffset, diagnostic.endOffset)],
       });
     }
+    const isStartFile = tanStackDependency(owner) === "tanstack-start";
     for (const dependency of extraction.dependencies) {
       const resolved = await resolver.resolve(dependency, file, owner);
       const resolution = dependency.precisionHint && resolved.precision === "exact"
@@ -3448,7 +3449,7 @@ export async function scan(
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
-      if (!dependency.typeOnly && tanStackDependency(owner) === "tanstack-start") startModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
+      if (isStartFile && !dependency.typeOnly) startModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
