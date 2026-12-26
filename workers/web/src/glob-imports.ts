@@ -25,7 +25,11 @@ function hasKindAt(tokens: readonly GlobToken[], index: number, kind: SyntaxKind
   return kindAt(tokens, index) === kind;
 }
 
-const ANGLE_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([[SyntaxKind.LessThanToken, 1], [SyntaxKind.GreaterThanToken, -1]]);
+const ANGLE_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([
+  [SyntaxKind.LessThanToken, 1],
+  [SyntaxKind.LessThanLessThanToken, 2],
+  [SyntaxKind.GreaterThanToken, -1],
+]);
 
 /** The index after `<Module>` when it starts at `index`, and otherwise the same index. */
 function afterTypeArguments(tokens: readonly GlobToken[], index: number): number {
@@ -55,7 +59,7 @@ function literalPatterns(tokens: readonly GlobToken[]): string[] | null {
   return items.length > 0 && items.every(({ kind }) => STRING_KINDS.has(kind)) ? items.map(({ value }) => value) : null;
 }
 
-const FILE_OPTIONS: ReadonlySet<string> = new Set(["base", "exhaustive"]);
+const FILE_OPTIONS: ReadonlySet<string> = new Set(["base", "caseSensitive", "exhaustive"]);
 const PROPERTY_SEPARATORS: ReadonlySet<SyntaxKind | undefined> = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
 const BRACE_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([[SyntaxKind.OpenBraceToken, 1], [SyntaxKind.CloseBraceToken, -1]]);
 const EAGER_VALUES: ReadonlyMap<SyntaxKind | undefined, boolean> = new Map([
@@ -73,9 +77,9 @@ function propertyIndexes(object: readonly GlobToken[]): number[] {
   });
 }
 
-/** `base` and `exhaustive` change the files, and a spread can hold any option. */
-function changesFiles({ kind, value }: GlobToken): boolean {
-  return kind === SyntaxKind.DotDotDotToken || FILE_OPTIONS.has(value);
+/** Some options change the files, and a spread or a computed name can hold any of them. */
+function canChangeFiles({ kind, value }: GlobToken): boolean {
+  return kind === SyntaxKind.DotDotDotToken || kind === SyntaxKind.OpenBracketToken || FILE_OPTIONS.has(value);
 }
 
 function eagerValue(options: readonly GlobToken[], eagerIndex: number | undefined): boolean | null {
@@ -86,7 +90,7 @@ function eagerValue(options: readonly GlobToken[], eagerIndex: number | undefine
 function eagerOption(options: readonly GlobToken[]): boolean | null {
   if (!hasKindAt(options, 0, SyntaxKind.OpenBraceToken)) return null;
   const properties = propertyIndexes(options);
-  if (properties.some((index) => changesFiles(options[index]!))) return null;
+  if (properties.some((index) => canChangeFiles(options[index]!))) return null;
   return eagerValue(options, properties.find((index) => options[index]!.value === "eager"));
 }
 
@@ -125,7 +129,7 @@ interface GlobDirectories {
 }
 
 /** `matchesGlob` expands braces for each file, so a pattern that has more alternatives is not read. */
-const MAX_ALTERNATIVES = 256;
+const MAX_ALTERNATIVES = 32;
 
 function alternativesOf(pattern: string): number {
   return pattern.split("{").slice(1).reduce((count, group) => count * group.split(",").length, 1);
@@ -163,20 +167,25 @@ function locatePattern(text: string, { source, project }: GlobDirectories, anywh
   return pattern.startsWith("**") ? locatedPattern(anywhere, pattern) : null;
 }
 
-/** An excluded directory excludes everything in it. */
-function withContents({ directory, pattern, prefix }: LocatedPattern): LocatedPattern {
+/** The pattern, and one for the contents: an excluded directory excludes everything in it. */
+function exclusionsOf({ directory, pattern, prefix }: LocatedPattern): LocatedPattern[] {
   const itself = pattern.replace(/\/$/u, "");
-  return { directory, pattern: `{${itself},${itself}/**}`, prefix: prefix.replace(/\/$/u, "") };
+  return [itself, `${itself}/**`].map((excluded) => ({ directory, pattern: excluded, prefix: prefix.replace(/\/$/u, "") }));
 }
 
 function commonDirectory(left: string, right: string): string {
   return `${right}${path.sep}`.startsWith(`${left}${path.sep}`) ? left : commonDirectory(path.dirname(left), right);
 }
 
+/** The fixed directory of the pattern. Vite takes the parent when the name has a dot. */
+function fixedDirectory({ directory, prefix }: LocatedPattern): string {
+  const fixed = path.join(directory, prefix.slice(0, prefix.lastIndexOf("/") + 1), ".");
+  return path.basename(fixed).includes(".") ? path.dirname(fixed) : fixed;
+}
+
 /** The deepest directory that holds every match. Vite starts from it. */
 function baseOf(included: readonly LocatedPattern[], project: string): string {
-  const directories = included.map(({ directory, prefix }) => path.join(directory, prefix.slice(0, prefix.lastIndexOf("/") + 1), "."));
-  return directories.length === 0 ? project : directories.reduce(commonDirectory);
+  return included.length === 0 ? project : included.map(fixedDirectory).reduce(commonDirectory);
 }
 
 function locatePatterns(patterns: readonly string[], directories: GlobDirectories, anywhere: string): LocatedPattern[] | null {
@@ -191,7 +200,7 @@ export function locateGlob(patterns: readonly string[], directories: GlobDirecto
   const included = locatePatterns(patterns.filter((pattern) => !exclusions.includes(pattern)), directories, directories.project);
   if (included === null) return "glob_alias_unsupported";
   const excluded = locatePatterns(exclusions.map((pattern) => pattern.slice(1)), directories, baseOf(included, directories.project));
-  return excluded === null ? "glob_alias_unsupported" : { included, excluded: excluded.map(withContents) };
+  return excluded === null ? "glob_alias_unsupported" : { included, excluded: excluded.flatMap(exclusionsOf) };
 }
 
 function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: string): boolean {

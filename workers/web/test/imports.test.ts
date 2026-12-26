@@ -1997,10 +1997,13 @@ test("import.meta.glob reads the literal patterns and whether they are eager", (
     'import.meta.glob("./*.ts", { ...options })',
     'import.meta.glob("./*.ts", { base: "./a" })',
     'import.meta.glob("./*.ts", { exhaustive: true })',
+    'import.meta.glob("./*.ts", { caseSensitive: false })',
+    'import.meta.glob("./*.ts", { ["base"]: "./a" })',
     'import.meta.glob("./*.ts", { eager })',
   ]) assert.equal(globOf(call), "dynamic_import lazy_imports computed", call);
   assert.equal(globOf('import.meta.glob("./*.ts", { import: "base", query: { eager: true } })'), "dynamic_import lazy_imports ./*.ts");
   assert.equal(globOf('import.meta.glob("./*.ts", { import: "eager", "eager": true })'), "import imports ./*.ts");
+  assert.equal(globOf('import.meta.glob<<T>() => T>("./*.ts")'), "dynamic_import lazy_imports ./*.ts");
   const typed = extractDependencies("/repo/main.ts", "main.ts", 'import.meta.glob<typeof import("./types")>("./a/*.ts", { import: "default" }); import("./next");');
   assert.deepEqual(typed.dependencies.map(({ specifier, globPatterns }) => globPatterns?.join() ?? specifier), ["./a/*.ts", "./types", "./next"]);
   const other = extractDependencies("/repo/main.ts", "main.ts", "import.meta.glob; import.meta.globs('./*.ts'); vite.import.meta.glob('./*.ts');");
@@ -2012,7 +2015,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   context.after(() => rm(root, { recursive: true, force: true }));
   const main = "app/src/[id]/main.ts";
   const relatives = [
-    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts", "app/.config/a.ts", "app/.config/a.test.ts",
+    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts", "app/src/x,y.ts", "app/.config/pages/a.ts", "app/.config/pages/a.test.ts",
     "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "app/src/docs/LICENSE", "src/pages/outside.ts",
     "shared/one.ts", "shared/one.test.ts",
   ];
@@ -2046,7 +2049,8 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   }
   assert.deepEqual(await sitesOf("../../../shared/*.ts", "!**/*.test.ts"), ["resolved ../../../shared/one.ts"]);
   assert.deepEqual(await sitesOf("/shared/one.ts"), [], "a glob from the root of the package does not reach the repository root");
-  assert.deepEqual(await sitesOf("../../.config/*.ts", "!**/*.test.ts"), ["resolved ../../.config/a.ts"]);
+  assert.deepEqual(await sitesOf("../../.config/pages/*.ts", "!**/*.test.ts"), ["resolved ../../.config/pages/a.ts"]);
+  assert.deepEqual(await sitesOf("../*.ts", "!../x,y.ts"), []);
   for (const exclusion of ["!./deep", "!./deep/", "!**/deep"]) {
     assert.deepEqual(await sitesOf("./**/*.ts", exclusion), ["resolved ./a.ts"], exclusion);
   }
