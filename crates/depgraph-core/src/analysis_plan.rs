@@ -22,11 +22,15 @@ use crate::{config::Config, repository_inventory::build_repository_file_inventor
 
 #[cfg(test)]
 mod import_tests;
+mod pnpm_workspace;
 mod web_imports;
 mod web_resolution;
 mod workspace_globs;
 
-use workspace_globs::{workspace_globs, workspace_includes, workspace_may_include};
+use pnpm_workspace::pnpm_workspace_packages;
+use workspace_globs::{
+    UNREAD_WORKSPACE, workspace_globs, workspace_includes, workspace_may_include,
+};
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
 pub const ANALYSIS_UNIT_WORKER_CONTRACT_VERSION: &str = "depgraph-analysis-unit-v1";
@@ -1550,7 +1554,8 @@ fn parse_manifests(root: &Path, paths: &[String]) -> Result<Vec<ParsedManifest>>
                 locator: path.clone(),
                 dependencies: Vec::new(),
                 go_replacements: Vec::new(),
-                workspace_members: parse_pnpm_workspace_members(&text)?,
+                workspace_members: pnpm_workspace_packages(&text)
+                    .unwrap_or_else(|| vec![UNREAD_WORKSPACE.to_owned()]),
                 workspace: true,
             },
             _ => continue,
@@ -1797,187 +1802,6 @@ fn parse_go_work_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
 pub(crate) fn parent_directory(path: &str) -> &str {
     path.rsplit_once('/')
         .map_or(REPOSITORY_ROOT, |(parent, _)| parent)
-}
-
-#[derive(Clone, Copy)]
-enum PnpmQuote {
-    Single,
-    Double,
-}
-
-/// Read only the static packages list. YAML aliases, tags and executable
-/// configuration are deliberately unsupported; they must not widen scope.
-fn parse_pnpm_workspace_members(text: &str) -> Result<Vec<String>> {
-    let mut members = Vec::new();
-    let mut in_packages = false;
-    for line in text.lines() {
-        let line = line.trim_end();
-        if let Some(rest) = line.strip_prefix("packages:") {
-            if in_packages {
-                bail!("duplicate pnpm packages declaration");
-            }
-            in_packages = true;
-            let rest = rest.trim();
-            if rest.is_empty() || rest.starts_with('#') {
-                continue;
-            }
-            if !rest.starts_with('[') {
-                bail!("pnpm packages must be a static list");
-            }
-            let mut quote = None;
-            let mut escaped = false;
-            let mut end = None;
-            let mut chars = rest.char_indices().peekable();
-            let _ = chars.next();
-            while let Some((index, ch)) = chars.next() {
-                match quote {
-                    Some(PnpmQuote::Double) => {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            quote = None;
-                        }
-                    }
-                    Some(PnpmQuote::Single) => {
-                        if ch == '\'' {
-                            if chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                                let _ = chars.next();
-                            } else {
-                                quote = None;
-                            }
-                        }
-                    }
-                    None => match ch {
-                        '\'' => quote = Some(PnpmQuote::Single),
-                        '"' => quote = Some(PnpmQuote::Double),
-                        ']' => {
-                            end = Some(index);
-                            break;
-                        }
-                        _ => {}
-                    },
-                }
-            }
-            let end = end.context("pnpm packages must be a static list")?;
-            if quote.is_some() || escaped {
-                bail!("pnpm packages must be a static list");
-            }
-            let suffix = rest[end + 1..].trim();
-            if !suffix.is_empty() && !suffix.starts_with('#') {
-                bail!("pnpm packages must be a static list");
-            }
-
-            let values = &rest[1..end];
-            quote = None;
-            escaped = false;
-            let mut start = 0;
-            let mut chars = values.char_indices().peekable();
-            while let Some((index, ch)) = chars.next() {
-                match quote {
-                    Some(PnpmQuote::Double) => {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            quote = None;
-                        }
-                    }
-                    Some(PnpmQuote::Single) => {
-                        if ch == '\'' {
-                            if chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                                let _ = chars.next();
-                            } else {
-                                quote = None;
-                            }
-                        }
-                    }
-                    None => match ch {
-                        '\'' => quote = Some(PnpmQuote::Single),
-                        '"' => quote = Some(PnpmQuote::Double),
-                        ',' => {
-                            members.push(pnpm_pattern(&values[start..index])?);
-                            start = index + 1;
-                        }
-                        _ => {}
-                    },
-                }
-            }
-            if quote.is_some() || escaped {
-                bail!("pnpm packages must be a static list");
-            }
-            if !values[start..].trim().is_empty() {
-                members.push(pnpm_pattern(&values[start..])?);
-            }
-            continue;
-        }
-        if !in_packages || line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            members.push(pnpm_pattern(item)?);
-        } else if !line.starts_with(char::is_whitespace) {
-            break;
-        } else {
-            bail!("pnpm packages contains an unsupported static pattern");
-        }
-    }
-    Ok(members)
-}
-
-fn pnpm_pattern(text: &str) -> Result<String> {
-    let text = text.trim();
-    let value = if text.starts_with('"') {
-        // The deserializer also handles escaped characters without evaluating
-        // YAML tags or interpolation. Trailing comments are outside the scalar.
-        let mut stream = serde_json::Deserializer::from_str(text).into_iter::<String>();
-        let value = stream.next().context("empty pnpm pattern")??;
-        let tail = text[stream.byte_offset()..].trim();
-        if !tail.is_empty() && !tail.starts_with('#') {
-            bail!("invalid pnpm pattern suffix");
-        }
-        value
-    } else if let Some(tail) = text.strip_prefix('\'') {
-        let mut chars = tail.char_indices().peekable();
-        let mut end = None;
-        while let Some((index, ch)) = chars.next() {
-            if ch == '\'' {
-                if chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                    let _ = chars.next();
-                } else {
-                    end = Some(index);
-                    break;
-                }
-            }
-        }
-        let end = end.context("unterminated pnpm pattern")?;
-        let suffix = tail[end + 1..].trim();
-        if !suffix.is_empty() && !suffix.starts_with('#') {
-            bail!("invalid pnpm pattern suffix");
-        }
-        tail[..end].replace("''", "'")
-    } else {
-        text.split(" #")
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    };
-    if value.starts_with(['&', '*', '[', '{']) {
-        // A leading '*' without a slash is ambiguous with a YAML alias. A
-        // quoted glob is always accepted by the branches above.
-        if !text.starts_with(['\'', '"']) {
-            bail!("pnpm pattern must be a plain or quoted path");
-        }
-    }
-    if value.is_empty() || value.len() > MAX_PLAN_PATH_CHARS || value.chars().any(char::is_control)
-    {
-        bail!("invalid pnpm pattern");
-    }
-    Ok(value)
 }
 
 /// A nearest workspace owns only its declared members. An excluded manifest
@@ -4226,6 +4050,7 @@ mod tests {
     #[test]
     fn an_ignored_workspace_pattern_keeps_the_declaration_as_an_input() -> Result<()> {
         for (pattern, reads_declaration) in [
+            ("a' *alias '", true),
             ("packages/@(a|b)", true),
             ("!packages/@(a|b)", false),
             ("apps/*", false),
@@ -4371,11 +4196,12 @@ mod tests {
 
     #[test]
     fn workspace_static_patterns_are_anchored_and_support_flow_lists() -> Result<()> {
-        let patterns = parse_pnpm_workspace_members(
+        let patterns = pnpm_workspace_packages(
             r#"packages: ["packages/*", "packages/with\"quote/*", 'packages/with,comma/*', "!packages/excluded"] # static [comment]
 catalog: {}
 "#,
-        )?;
+        )
+        .context("packages were not read")?;
         let globs = workspace_globs(&patterns);
         assert!(workspace_includes(&globs, "packages/shared"));
         assert!(workspace_includes(&globs, "packages/with\"quote/lib"));
@@ -4386,13 +4212,6 @@ catalog: {}
             "packages/**/src/*",
             "packages/a/b/src/index.ts"
         ));
-        assert!(parse_pnpm_workspace_members("packages: *dynamic\n").is_err());
-        assert_eq!(
-            parse_pnpm_workspace_members(
-                "packages:\n- 'apps/*' # don't change scope\n- 'packages/it''s/*' # quoted 'comment'\n"
-            )?,
-            ["apps/*", "packages/it's/*"]
-        );
         Ok(())
     }
 
