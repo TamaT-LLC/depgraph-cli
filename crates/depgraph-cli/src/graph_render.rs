@@ -361,7 +361,7 @@ pub(crate) fn print_affected_tests(result: &AffectedTestsResult) -> Result<()> {
         );
     }
     for path in &result.unmapped_test_files {
-        println!("unmapped test: {path}");
+        println!("unmapped file: {path}");
     }
     for hint in &result.run_hints {
         println!("run hint: {}", serde_json::to_string(hint)?);

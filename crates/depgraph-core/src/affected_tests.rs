@@ -1,14 +1,20 @@
 //! 逆方向の影響経路からテストを選ぶ。実行コマンドは生成しない。
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use depgraph_store::{EdgeAxes, EdgeIndex, EdgeReach, NodeRecord, QueryGraphSource};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     CancellationToken, ChangedNodeMapping, ChangedSetImpactResult, DeletedImpactResult,
-    DepgraphServiceError, DepgraphServiceResult, GraphSnapshot, ImpactResult,
-    RepositoryRelativePath, deleted_impact::deleted_path, query::PathStep,
+    DepgraphServiceError, DepgraphServiceResult, GitChange, GraphSnapshot, ImpactResult,
+    RepositoryRelativePath,
+    analysis_plan::{REPOSITORY_ROOT, parent_directory},
+    deleted_impact::deleted_path,
+    query::PathStep,
     service_graph::check_impact_cancellation,
+    service_limits::{
+        MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS, MAX_IMPACT_MATERIALIZED_PATH_STEPS,
+    },
 };
 
 const TEST_ENVIRONMENT: &str = "test";
@@ -22,6 +28,8 @@ pub enum TestMatchReason {
     TestTarget,
     TestPath,
     TestEnvironment,
+    /// 影響を受けた conftest.py の適用範囲にある。経路は conftest.py から始まる。
+    Conftest,
 }
 
 /// 値はリポジトリ由来のデータ。呼び出し側で検証し、シェルに展開しないこと。
@@ -52,7 +60,8 @@ pub struct AffectedTest {
     pub package_name: Option<String>,
     pub workspace: Option<String>,
     pub match_reason: TestMatchReason,
-    /// 実際の依存経路の長さ。直接変更されたテストは 0。
+    /// 変更からの距離。直接変更されたテストは 0。
+    /// conftest.py の適用は辺にないため、その分だけ dependency_path より 1 大きい。
     pub depth: usize,
     pub changed_node_id: String,
     /// 変更集合なら到達した変更パス、セレクター・削除影響なら起点のノード ID。
@@ -68,7 +77,9 @@ pub struct AffectedTestsResult {
     pub tests: Vec<AffectedTest>,
     /// 直接変更された未収録のテストも含む。
     pub file_paths: Vec<String>,
-    /// グラフのノードと対応しないため、経路を付けずにパス規約から選んだファイル。
+    /// 経路を付けずに選んだファイル。未収録のテストと、conftest.py の適用範囲にあるテストのうち、
+    /// conftest.py が未収録（削除や移動元を含む）か、経路の合計が上限を超えるもの。
+    /// 影響を受けた補助モジュールと、適用範囲にテストのない conftest.py も、実行はできないが含む。
     pub unmapped_test_files: Vec<String>,
     pub run_hints: Vec<TestRunHint>,
 }
@@ -103,17 +114,55 @@ fn fixture_path(path: &str) -> bool {
         .any(|part| matches!(part, "fixtures" | "testdata" | "__fixtures__"))
 }
 
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// pytest は conftest.py を、import がなくても同じディレクトリ以下のテストすべてに適用する。
+fn conftest_directory(path: &str) -> Option<&str> {
+    (file_name(path) == "conftest.py").then(|| parent_directory(path))
+}
+
+/// 近い順。リポジトリのルートで終わる。
+fn ancestor_directories(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(parent_directory(path)), |&directory| {
+        (directory != REPOSITORY_ROOT).then(|| parent_directory(directory))
+    })
+}
+
+/// pytest が既定でテストを集めるファイル名。
+fn pytest_file_name(path: &str) -> bool {
+    let name = file_name(path);
+    name.ends_with("_test.py") || (name.starts_with("test_") && name.ends_with(".py"))
+}
+
+/// python_files を変えて集めるファイルを落とさないよう、名前ではなく宣言からテストを見分ける。
+/// unittest.TestCase を継ぐクラスは名前では分からないため、クラスはすべて残す。
+fn may_declare_python_test(node: &NodeRecord) -> bool {
+    node.kind == "symbol"
+        && match property(node, "symbol_kind") {
+            Some("function") => node.display_name.starts_with("test"),
+            Some("class") => true,
+            _ => false,
+        }
+}
+
+/// tests 以下にあっても、単独ではテストとして実行できない。
+fn python_support_file(path: &str) -> bool {
+    file_name(path) == "conftest.py" || path.ends_with(".pyi")
+}
+
 fn test_path(path: &str) -> bool {
-    if fixture_path(path) {
+    if fixture_path(path) || python_support_file(path) {
         return false;
     }
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = file_name(path);
     path.split('/')
         .any(|part| matches!(part, "test" | "tests" | "__tests__"))
         || name.contains(".test.")
         || name.contains(".spec.")
         || name.contains("_test.")
-        || (name.starts_with("test_") && name.ends_with(".py"))
+        || pytest_file_name(path)
 }
 
 /// 環境による判定はテスト環境の辺の依存元だけに適用する。
@@ -122,7 +171,7 @@ pub fn test_match_reason(
     has_outgoing_test_edge: bool,
 ) -> Option<TestMatchReason> {
     let path = path_of(node);
-    if path.is_some_and(fixture_path) {
+    if path.is_some_and(|path| fixture_path(path) || python_support_file(path)) {
         return None;
     }
     // Cargo の test は通常の lib / bin でも有効なため、ターゲット種別で判定する。
@@ -222,11 +271,59 @@ fn hint(
     }
 }
 
+#[derive(Clone)]
 struct Candidate<'a> {
     node: &'a NodeRecord,
     changed: &'a str,
     path: &'a [PathStep],
     origins: BTreeSet<&'a str>,
+    /// path が node ではなく、node に適用される conftest.py から始まる。
+    via_conftest: bool,
+}
+
+fn changed_candidate(node: &NodeRecord) -> Candidate<'_> {
+    let changed = node.id.as_str();
+    Candidate {
+        node,
+        changed,
+        path: &[],
+        origins: BTreeSet::from([changed]),
+        via_conftest: false,
+    }
+}
+
+fn candidate_depth(candidate: &Candidate<'_>) -> usize {
+    candidate.path.len() + usize::from(candidate.via_conftest)
+}
+
+/// 到達元はすべて残し、経路は短いほうを残す。同じ長さなら辺だけでたどれる経路を優先する。
+fn merge_candidate<'a>(kept: &mut Candidate<'a>, other: Candidate<'a>) {
+    let rank = |candidate: &Candidate<'a>| {
+        (
+            candidate_depth(candidate),
+            candidate.via_conftest,
+            candidate.changed,
+        )
+    };
+    if rank(&other) < rank(kept) {
+        kept.changed = other.changed;
+        kept.path = other.path;
+        kept.via_conftest = other.via_conftest;
+    }
+    kept.origins.extend(other.origins);
+}
+
+fn insert_candidate<'a>(
+    candidates: &mut BTreeMap<&'a str, Candidate<'a>>,
+    key: &'a str,
+    candidate: Candidate<'a>,
+) {
+    match candidates.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(candidate);
+        }
+        Entry::Occupied(mut entry) => merge_candidate(entry.get_mut(), candidate),
+    }
 }
 
 fn collect_candidates<'a>(
@@ -247,22 +344,14 @@ fn collect_candidates<'a>(
                         changed,
                         path: &item.dependency_path,
                         origins: BTreeSet::from([changed]),
+                        via_conftest: false,
                     },
                 );
             }
             // セレクターを経由しない直接変更も、テストなら実行対象に残す。
             for node in &result.changed_nodes {
                 check_impact_cancellation(cancellation)?;
-                let changed = node.id.as_str();
-                candidates.insert(
-                    changed,
-                    Candidate {
-                        node,
-                        changed,
-                        path: &[],
-                        origins: BTreeSet::from([changed]),
-                    },
-                );
+                candidates.insert(node.id.as_str(), changed_candidate(node));
             }
         }
         TestImpact::ChangedSet(result) => {
@@ -275,6 +364,7 @@ fn collect_candidates<'a>(
                         changed: &item.changed_node_id,
                         path: &item.dependency_path,
                         origins: item.changed_paths.iter().map(String::as_str).collect(),
+                        via_conftest: false,
                     },
                 );
             }
@@ -296,25 +386,164 @@ fn collect_candidates<'a>(
                     continue;
                 }
                 let changed = item.deleted_node_id.as_str();
-                let candidate =
-                    candidates
-                        .entry(item.node.id.as_str())
-                        .or_insert_with(|| Candidate {
-                            node: &item.node,
-                            changed,
-                            path: &item.dependency_path,
-                            origins: BTreeSet::new(),
-                        });
-                candidate.origins.insert(changed);
-                if (item.dependency_path.len(), changed) < (candidate.path.len(), candidate.changed)
-                {
-                    candidate.path = &item.dependency_path;
-                    candidate.changed = changed;
-                }
+                insert_candidate(
+                    &mut candidates,
+                    item.node.id.as_str(),
+                    Candidate {
+                        node: &item.node,
+                        changed,
+                        path: &item.dependency_path,
+                        origins: BTreeSet::from([changed]),
+                        via_conftest: false,
+                    },
+                );
             }
         }
     };
     Ok(candidates)
+}
+
+#[derive(Default)]
+struct PytestFiles<'a> {
+    tests: BTreeMap<&'a str, &'a NodeRecord>,
+    /// tests 以下にあるが、テストを含まないファイル。
+    helpers: BTreeSet<&'a str>,
+}
+
+fn pytest_files<'a>(
+    snapshot: &'a GraphSnapshot,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<PytestFiles<'a>> {
+    let mut files = PytestFiles::default();
+    // 名前からも宣言からもテストと決められないファイル。
+    let mut undecided = BTreeMap::new();
+    let mut declared = BTreeSet::new();
+    for node in &snapshot.nodes {
+        check_impact_cancellation(cancellation)?;
+        let Some(path) = path_of(node).filter(|path| path.ends_with(".py")) else {
+            continue;
+        };
+        if may_declare_python_test(node) {
+            declared.insert(path);
+        } else if node.kind == "file" && test_match_reason(node, false).is_some() {
+            let tests = if pytest_file_name(path) {
+                &mut files.tests
+            } else {
+                &mut undecided
+            };
+            tests.insert(path, node);
+        }
+    }
+    // 読めなかったファイルや、中断したスキャンが読む前のファイルは、宣言がなくてもテストを含むかもしれない。
+    let mut read = BTreeSet::new();
+    for coverage in &snapshot.file_coverage {
+        check_impact_cancellation(cancellation)?;
+        if !coverage.skipped {
+            read.insert(coverage.path.as_str());
+        }
+    }
+    for (path, node) in undecided {
+        check_impact_cancellation(cancellation)?;
+        if declared.contains(path) || !read.contains(path) {
+            files.tests.insert(path, node);
+        } else {
+            files.helpers.insert(path);
+        }
+    }
+    Ok(files)
+}
+
+/// conftest.py に届いた影響を、その適用範囲のテストへ広げる。
+/// 経路と到達元はテストの数だけ複製するので、上限を超える分のテストは経路を付けずに返す。
+fn apply_conftests<'a>(
+    candidates: &mut BTreeMap<&'a str, Candidate<'a>>,
+    deleted_nodes: &'a [NodeRecord],
+    files: &PytestFiles<'a>,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<BTreeSet<&'a str>> {
+    // 同じ conftest.py のファイルとシンボルは、ディレクトリごとに 1 つにまとめる。
+    let mut conftests = BTreeMap::new();
+    for candidate in candidates.values() {
+        check_impact_cancellation(cancellation)?;
+        if let Some(directory) = path_of(candidate.node).and_then(conftest_directory) {
+            insert_candidate(&mut conftests, directory, candidate.clone());
+        }
+    }
+    let mut deleted = BTreeSet::new();
+    for node in deleted_nodes {
+        check_impact_cancellation(cancellation)?;
+        deleted.insert(node.id.as_str());
+        if let Some(directory) = path_of(node).and_then(conftest_directory) {
+            insert_candidate(&mut conftests, directory, changed_candidate(node));
+        }
+    }
+    let mut origins = 0;
+    let mut path_steps = 0;
+    let mut without_path = BTreeSet::new();
+    for (&path, &node) in &files.tests {
+        check_impact_cancellation(cancellation)?;
+        let id = node.id.as_str();
+        if deleted.contains(id) {
+            continue;
+        }
+        let applied: Vec<_> = ancestor_directories(path)
+            .filter_map(|directory| conftests.get(directory))
+            .collect();
+        if applied.is_empty() {
+            continue;
+        }
+        let test_origins = applied
+            .iter()
+            .map(|conftest| conftest.origins.len())
+            .sum::<usize>();
+        if origins + test_origins > MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS {
+            without_path.insert(path);
+            continue;
+        }
+        origins += test_origins;
+        let applied = applied.into_iter().map(|conftest| Candidate {
+            node,
+            via_conftest: true,
+            ..conftest.clone()
+        });
+        let merged = applied
+            .chain(candidates.get(id).cloned())
+            .reduce(|mut kept, other| {
+                merge_candidate(&mut kept, other);
+                kept
+            });
+        let Some(candidate) = merged else { continue };
+        if candidate.via_conftest {
+            if path_steps + candidate.path.len() > MAX_IMPACT_MATERIALIZED_PATH_STEPS {
+                without_path.insert(path);
+                continue;
+            }
+            path_steps += candidate.path.len();
+        }
+        candidates.insert(id, candidate);
+    }
+    Ok(without_path)
+}
+
+/// 変更された conftest.py のディレクトリ。移動は元と先の両方を含む。
+fn changed_conftest_directories<'a>(
+    mappings: &'a [ChangedNodeMapping],
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<BTreeSet<&'a str>> {
+    let mut directories = BTreeSet::new();
+    for mapping in mappings {
+        check_impact_cancellation(cancellation)?;
+        let paths = [
+            deleted_path(&mapping.change),
+            mapping.change.new_path.as_deref(),
+        ];
+        directories.extend(paths.into_iter().flatten().filter_map(conftest_directory));
+    }
+    Ok(directories)
+}
+
+fn is_worktree_change(change: &GitChange) -> bool {
+    change.sources.iter().any(|source| source == "worktree")
 }
 
 // Git の差分は基準→HEAD と HEAD→作業ツリーの二段階。後者で削除された
@@ -329,7 +558,7 @@ fn removed_test_paths<'a>(
         for mapping in mappings {
             check_impact_cancellation(cancellation)?;
             let change = &mapping.change;
-            if change.sources.iter().any(|source| source == "worktree") != worktree {
+            if is_worktree_change(change) != worktree {
                 continue;
             }
             removed.extend(deleted_path(change));
@@ -348,8 +577,25 @@ fn package_id(node: &NodeRecord) -> Option<&str> {
 }
 
 /// `graph` 上の影響から [`select_affected_tests`] が選ぶときに読む行を足す。
+/// `index` は、影響の経路がたどる辺があるときに渡す。
 /// 選び方を変えるときは、ここで読む行も合わせる。
 pub(crate) fn add_test_records(
+    source: &QueryGraphSource<'_>,
+    index: Option<&EdgeIndex>,
+    graph: &mut GraphSnapshot,
+    mappings: &[ChangedNodeMapping],
+    cancellation: &CancellationToken,
+) -> anyhow::Result<()> {
+    if let Some(index) = index {
+        add_test_edges(source, index, graph, mappings, cancellation)?;
+    }
+    add_pytest_files(source, graph, mappings, cancellation)?;
+    let packages = graph.nodes.iter().filter_map(package_id);
+    let packages = packages.map(str::to_owned).collect::<BTreeSet<_>>();
+    source.add_nodes(graph, packages.iter().map(String::as_str))
+}
+
+fn add_test_edges(
     source: &QueryGraphSource<'_>,
     index: &EdgeIndex,
     graph: &mut GraphSnapshot,
@@ -372,10 +618,40 @@ pub(crate) fn add_test_records(
     if !removed_test_paths(mappings, cancellation)?.is_empty() {
         edges.extend(edges_from(Some(BUILD_UNIT), |axes| axes.kind == CONTAINS));
     }
-    let packages = graph.nodes.iter().filter_map(package_id);
-    let packages = packages.map(str::to_owned).collect::<BTreeSet<_>>();
-    source.add_edges(graph, index, &edges)?;
-    source.add_nodes(graph, packages.iter().map(String::as_str))
+    source.add_edges(graph, index, &edges)
+}
+
+/// [`pytest_files`] が、影響または変更のあったファイルと、conftest.py の適用範囲について
+/// 全体と同じ答えを返すための行を足す。
+fn add_pytest_files(
+    source: &QueryGraphSource<'_>,
+    graph: &mut GraphSnapshot,
+    mappings: &[ChangedNodeMapping],
+    cancellation: &CancellationToken,
+) -> anyhow::Result<()> {
+    let changed = mappings
+        .iter()
+        .filter_map(|mapping| mapping.change.new_path.as_deref());
+    let paths = graph
+        .nodes
+        .iter()
+        .filter_map(path_of)
+        .chain(changed)
+        .filter(|path| path.ends_with(".py"))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    let mut directories = changed_conftest_directories(mappings, cancellation)?;
+    directories.extend(paths.iter().filter_map(|path| conftest_directory(path)));
+    if paths.is_empty() && directories.is_empty() {
+        return Ok(());
+    }
+    source.add_files_ending_with(graph, ".py", |node| {
+        (node.kind == "file" || may_declare_python_test(node))
+            && path_of(node).is_some_and(|path| {
+                paths.contains(path)
+                    || ancestor_directories(path).any(|directory| directories.contains(directory))
+            })
+    })
 }
 
 /// 同じノードへの複数経路は最短を残し、到達元はすべて保持する。
@@ -385,12 +661,23 @@ pub fn select_affected_tests(
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<AffectedTestsResult> {
     check_impact_cancellation(cancellation)?;
-    let candidates = collect_candidates(snapshot, impact, cancellation)?;
-    let (complete, mappings) = match impact {
-        TestImpact::Selector(result) => (result.complete, result.mappings.as_slice()),
-        TestImpact::ChangedSet(result) => (result.complete, result.mappings.as_slice()),
-        TestImpact::Deleted(_) => (true, &[][..]),
+    let mut candidates = collect_candidates(snapshot, impact, cancellation)?;
+    let mut pytest = pytest_files(snapshot, cancellation)?;
+    let (complete, mappings, deleted_nodes) = match impact {
+        TestImpact::Selector(result) => (result.complete, result.mappings.as_slice(), &[][..]),
+        TestImpact::ChangedSet(result) => (result.complete, result.mappings.as_slice(), &[][..]),
+        TestImpact::Deleted(result) => (true, &[][..], result.deleted_nodes.as_slice()),
     };
+    let without_path = apply_conftests(&mut candidates, deleted_nodes, &pytest, cancellation)?;
+    // コミットしていない編集はスキャンのあとかもしれない。テストを足した場合に備えて残す。
+    for mapping in mappings {
+        check_impact_cancellation(cancellation)?;
+        if is_worktree_change(&mapping.change)
+            && let Some(path) = mapping.change.new_path.as_deref()
+        {
+            pytest.helpers.remove(path);
+        }
+    }
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
@@ -425,11 +712,23 @@ pub fn select_affected_tests(
     let mut tests = BTreeMap::new();
     let mut files = BTreeSet::new();
     let mut hints = BTreeSet::new();
+    let mut reached_support = Vec::new();
     for (id, candidate) in candidates {
         check_impact_cancellation(cancellation)?;
         let node = candidate.node;
+        if let Some(path) = path_of(node)
+            && (pytest.helpers.contains(path) || conftest_directory(path).is_some())
+        {
+            reached_support.push(path);
+            continue;
+        }
         let Some(match_reason) = test_match_reason(node, test_sources.contains(id)) else {
             continue;
+        };
+        let match_reason = if candidate.via_conftest {
+            TestMatchReason::Conftest
+        } else {
+            match_reason
         };
         let path = path_of(node).filter(|p| RepositoryRelativePath::parse(p).is_ok());
         if path.is_some_and(|path| removed.contains(path))
@@ -455,7 +754,7 @@ pub fn select_affected_tests(
             workspace,
             file_path: path.map(str::to_owned),
             match_reason,
-            depth: candidate.path.len(),
+            depth: candidate_depth(&candidate),
             changed_node_id: candidate.changed.to_owned(),
             dependency_path: candidate.path.to_vec(),
             reached_from: candidate.origins.into_iter().map(str::to_owned).collect(),
@@ -470,8 +769,22 @@ pub fn select_affected_tests(
         ));
         tests.insert((test.depth, id), test);
     }
-    // 新規テストはまだスナップショットにないことがある。削除や移動元は選ばない。
     let mut unmapped = BTreeSet::new();
+    // グラフにない conftest.py の変更は候補にならないため、適用範囲のテストをここで足す。
+    let directories = changed_conftest_directories(mappings, cancellation)?;
+    for (&path, &node) in &pytest.tests {
+        check_impact_cancellation(cancellation)?;
+        if (without_path.contains(path)
+            || ancestor_directories(path).any(|directory| directories.contains(directory)))
+            && !removed.contains(path)
+            && RepositoryRelativePath::parse(path).is_ok()
+            && files.insert(path.to_owned())
+        {
+            unmapped.insert(path.to_owned());
+            hints.extend(hint(Some(node), "python", Some(path), None, None));
+        }
+    }
+    // 新規テストはまだスナップショットにないことがある。削除や移動元は選ばない。
     for mapping in mappings {
         check_impact_cancellation(cancellation)?;
         let Some(path) = mapping.change.new_path.as_deref() else {
@@ -481,6 +794,9 @@ pub fn select_affected_tests(
             || removed.contains(path)
             || files.contains(path)
             || !test_path(path)
+            // スキャンしていない __init__.py は、ふつう空なので選ばない。
+            || file_name(path) == "__init__.py"
+            || pytest.helpers.contains(path)
             || RepositoryRelativePath::parse(path).is_err()
         {
             continue;
@@ -492,6 +808,30 @@ pub fn select_affected_tests(
             hints.extend(hint(None, language, Some(path), None, None));
         }
     }
+    // 単独では実行できないファイルも、使う側のテストに届かないことがあるため、手がかりとして残す。
+    // conftest.py は、適用範囲のテストを選べたら要らない。
+    let tested_directories: BTreeSet<_> = files
+        .iter()
+        .filter(|path| path.ends_with(".py"))
+        .flat_map(|path| ancestor_directories(path))
+        .collect();
+    let changed_paths = mappings
+        .iter()
+        .filter_map(|mapping| mapping.change.new_path.as_deref());
+    let support: Vec<_> = reached_support
+        .into_iter()
+        .chain(changed_paths)
+        .filter(|path| {
+            let kept = match conftest_directory(path) {
+                Some(directory) => !tested_directories.contains(directory),
+                None => pytest.helpers.contains(path),
+            };
+            kept && !removed.contains(path) && RepositoryRelativePath::parse(path).is_ok()
+        })
+        .map(str::to_owned)
+        .collect();
+    files.extend(support.iter().cloned());
+    unmapped.extend(support);
     check_impact_cancellation(cancellation)?;
     Ok(AffectedTestsResult {
         scan_id: snapshot.scan.id.clone(),
@@ -505,6 +845,8 @@ pub fn select_affected_tests(
 
 #[cfg(test)]
 mod tests {
+    use depgraph_store::FileCoverageRecord;
+
     use super::*;
     use crate::{
         ImpactFilters, deleted_code_impact_between, impact,
@@ -898,6 +1240,557 @@ mod tests {
             select_affected_tests(&graph, TestImpact::Deleted(&result), &token),
             Err(DepgraphServiceError::Cancelled)
         ));
+        Ok(())
+    }
+
+    fn python_file(path: &str) -> NodeRecord {
+        // Python ワーカーは tests 以下のソースすべてに test を付ける。
+        NodeRecord {
+            properties: json!({
+                "language": "python",
+                "path": path,
+                "test": path.starts_with("tests/"),
+            }),
+            ..node(path, "file", None)
+        }
+    }
+
+    fn python_function(path: &str, name: &str) -> NodeRecord {
+        NodeRecord {
+            properties: json!({"language":"python","path":path,"symbol_kind":"function"}),
+            display_name: name.into(),
+            ..node(&format!("{path}#{name}"), "symbol", None)
+        }
+    }
+
+    fn pytest_fixture() -> GraphSnapshot {
+        let mut graph = graph();
+        graph.evidence.clear();
+        graph.nodes = [
+            "app/db.py",
+            "app/client.py",
+            "conftest.py",
+            "test_root.py",
+            "tests/__init__.py",
+            "tests/conftest.py",
+            "tests/util.py",
+            "tests/checks.py",
+            "tests/test_db.py",
+            "tests/api/conftest.py",
+            "tests/api/client_test.py",
+            "tests/apis/test_other.py",
+        ]
+        .map(python_file)
+        .to_vec();
+        graph.nodes.push(python_function(
+            "tests/checks.py",
+            "test_named_by_python_files",
+        ));
+        graph
+            .nodes
+            .push(python_function("tests/util.py", "make_database"));
+        graph.edges = [
+            ("tests/conftest.py", "app/db.py"),
+            ("tests/api/conftest.py", "app/client.py"),
+            ("tests/util.py", "app/client.py"),
+            ("tests/api/client_test.py", "tests/util.py"),
+        ]
+        .map(|(source, target)| edge(source, source, target, "prod"))
+        .to_vec();
+        graph.file_coverage = graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "file")
+            .map(|node| coverage(&node.id, false))
+            .collect();
+        graph
+    }
+
+    fn coverage(path: &str, skipped: bool) -> FileCoverageRecord {
+        FileCoverageRecord {
+            adapter: "python".into(),
+            path: path.into(),
+            discovered_sites: 0,
+            emitted_sites: 0,
+            skipped_sites: 0,
+            skipped,
+            reason: None,
+        }
+    }
+
+    fn select_changes(
+        graph: &GraphSnapshot,
+        changes: &crate::GitChangedSet,
+    ) -> anyhow::Result<AffectedTestsResult> {
+        let filters = ImpactFilters::new(None, vec![], vec![], 1_000, 1_000)?;
+        let result = crate::impact::impact_changed_set(graph, changes, filters)?;
+        Ok(select_affected_tests(
+            graph,
+            TestImpact::ChangedSet(&result),
+            &CancellationToken::new(),
+        )?)
+    }
+
+    fn select_paths(graph: &GraphSnapshot, paths: &[&str]) -> anyhow::Result<AffectedTestsResult> {
+        select_changes(graph, &crate::impact::paths_changed_set(paths, || false)?)
+    }
+
+    fn pytest_hints(paths: &[&str]) -> Vec<TestRunHint> {
+        paths
+            .iter()
+            .map(|path| TestRunHint::Pytest {
+                file_path: (*path).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_affected_conftest_selects_every_test_in_its_directory_tree() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        let selected = select_paths(&graph, &["app/db.py"])?;
+        assert!(selected.complete);
+        let expected = [
+            "tests/api/client_test.py",
+            "tests/apis/test_other.py",
+            "tests/checks.py",
+            "tests/test_db.py",
+        ];
+        assert_eq!(selected.file_paths, expected);
+        assert_eq!(selected.run_hints, pytest_hints(&expected));
+        assert!(selected.unmapped_test_files.is_empty());
+        assert_eq!(selected.tests.len(), expected.len());
+        for test in &selected.tests {
+            assert_eq!(test.match_reason, TestMatchReason::Conftest);
+            assert_eq!(test.depth, 2);
+            assert_eq!(test.changed_node_id, "app/db.py");
+            assert_eq!(test.reached_from, ["app/db.py"]);
+            assert_eq!(
+                test.dependency_path
+                    .iter()
+                    .map(|step| (step.edge.source.as_str(), step.edge.target.as_str()))
+                    .collect::<Vec<_>>(),
+                [("tests/conftest.py", "app/db.py")]
+            );
+        }
+        graph.nodes.reverse();
+        graph.edges.reverse();
+        assert_eq!(select_paths(&graph, &["app/db.py"])?, selected);
+
+        let nested = select_paths(&graph, &["tests/api/conftest.py"])?;
+        assert_eq!(nested.file_paths, ["tests/api/client_test.py"]);
+        assert_eq!(nested.tests[0].depth, 1);
+        assert!(nested.tests[0].dependency_path.is_empty());
+
+        // セレクターに関係なく、直接変更したテストと同じように選ぶ。
+        let filters = ImpactFilters::new(None, vec![], vec![], 1_000, 1_000)?;
+        let changes = crate::impact::paths_changed_set(["tests/api/conftest.py"], || false)?;
+        let result = impact(&graph, "file:app/db.py", Some(&changes), filters)?;
+        assert!(!result.root_impacted);
+        let unrelated = select_affected_tests(
+            &graph,
+            TestImpact::Selector(&result),
+            &CancellationToken::new(),
+        )?;
+        assert_eq!(unrelated.file_paths, ["tests/api/client_test.py"]);
+
+        let root = select_paths(&graph, &["conftest.py"])?;
+        assert_eq!(
+            root.file_paths,
+            [
+                "test_root.py",
+                "tests/api/client_test.py",
+                "tests/apis/test_other.py",
+                "tests/checks.py",
+                "tests/test_db.py",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conftest_scope_merges_with_imports_and_other_conftests() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        let both = select_paths(&graph, &["app/db.py", "app/client.py"])?;
+        let client = both
+            .tests
+            .iter()
+            .find(|test| test.node_id == "tests/api/client_test.py")
+            .expect("client test");
+        // 近い conftest.py と import の経路は同じ長さなので、辺だけの経路が残る。
+        assert_eq!(client.match_reason, TestMatchReason::TestProperty);
+        assert_eq!(client.depth, 2);
+        assert_eq!(client.changed_node_id, "app/client.py");
+        assert_eq!(client.dependency_path.len(), 2);
+        assert_eq!(client.reached_from, ["app/client.py", "app/db.py"]);
+
+        let direct = select_paths(&graph, &["tests/conftest.py", "tests/test_db.py"])?;
+        assert_eq!(direct.tests[0].node_id, "tests/test_db.py");
+        assert_eq!(direct.tests[0].match_reason, TestMatchReason::TestProperty);
+        assert_eq!(direct.tests[0].depth, 0);
+        assert_eq!(
+            direct.tests[0].reached_from,
+            ["tests/conftest.py", "tests/test_db.py"]
+        );
+
+        // 別の conftest.py を import する conftest.py にも、その適用範囲がある。
+        graph.nodes.push(python_file("other/conftest.py"));
+        graph.nodes.push(python_file("other/test_shared.py"));
+        graph
+            .edges
+            .push(edge("shared", "other/conftest.py", "conftest.py", "prod"));
+        let shared = select_paths(&graph, &["conftest.py"])?;
+        let other = shared
+            .tests
+            .iter()
+            .find(|test| test.node_id == "other/test_shared.py")
+            .expect("shared test");
+        assert_eq!(other.depth, 1);
+        graph
+            .nodes
+            .retain(|node| !matches!(node.id.as_str(), "tests/conftest.py"));
+        graph
+            .edges
+            .push(edge("client", "other/conftest.py", "app/db.py", "prod"));
+        let imported = select_paths(&graph, &["app/db.py"])?;
+        assert_eq!(imported.file_paths, ["other/test_shared.py"]);
+        Ok(())
+    }
+
+    #[test]
+    fn python_support_files_are_not_runnable_tests() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let graph = pytest_fixture();
+        let selected = select_paths(
+            &graph,
+            &[
+                "tests/__init__.py",
+                "tests/util.py",
+                "tests/checks.py",
+                "added/tests/__init__.py",
+                "added/tests/conftest.py",
+            ],
+        )?;
+        assert_eq!(
+            selected.run_hints,
+            pytest_hints(&["tests/api/client_test.py", "tests/checks.py"])
+        );
+        assert_eq!(
+            selected.unmapped_test_files,
+            [
+                "added/tests/conftest.py",
+                "tests/__init__.py",
+                "tests/util.py"
+            ]
+        );
+        for path in ["conftest.py", "tests/conftest.py"] {
+            assert_eq!(test_match_reason(&python_file(path), true), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn affected_support_files_are_reported_without_run_hints() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        // `from util import ...` が未解決でも、補助モジュールから気づける。
+        graph.edges.retain(|edge| edge.target != "tests/util.py");
+        for changed in ["tests/util.py", "app/client.py"] {
+            let selected = select_paths(&graph, &[changed, "tests/test_db.py"])?;
+            assert_eq!(selected.unmapped_test_files, ["tests/util.py"], "{changed}");
+            assert!(selected.file_paths.contains(&"tests/util.py".to_owned()));
+            assert!(!selected.run_hints.contains(&TestRunHint::Pytest {
+                file_path: "tests/util.py".to_owned()
+            }));
+        }
+
+        graph.nodes.push(python_file("tests/fixtures/conftest.py"));
+        graph.nodes.push(python_file("empty/conftest.py"));
+        let conftests = select_paths(
+            &graph,
+            &[
+                "added/conftest.py",
+                "empty/conftest.py",
+                "new/conftest.py",
+                "new/test_new.py",
+                "tests/api/conftest.py",
+                "tests/fixtures/conftest.py",
+            ],
+        )?;
+        assert_eq!(
+            conftests.unmapped_test_files,
+            [
+                "added/conftest.py",
+                "empty/conftest.py",
+                "new/test_new.py",
+                "tests/fixtures/conftest.py"
+            ]
+        );
+        assert_eq!(
+            conftests.run_hints,
+            pytest_hints(&["new/test_new.py", "tests/api/client_test.py"])
+        );
+
+        // 適用範囲のテストも削除されていれば、残った conftest.py を出す。
+        let mut target = graph.clone();
+        target.nodes.retain(|node| {
+            !matches!(
+                node.id.as_str(),
+                "app/client.py" | "tests/api/client_test.py"
+            )
+        });
+        let filters = ImpactFilters::new(None, vec![], vec![], 1_000, 1_000)?;
+        let token = CancellationToken::new();
+        let result = deleted_code_impact_between(&graph, &target, &filters, &token)?;
+        let selected = select_affected_tests(&graph, TestImpact::Deleted(&result), &token)?;
+        assert_eq!(
+            selected.file_paths,
+            ["tests/api/conftest.py", "tests/util.py"]
+        );
+        assert!(selected.run_hints.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn tests_beyond_the_origin_limit_are_selected_without_paths() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        graph.edges.clear();
+        let modules = (0..1_000)
+            .map(|index| format!("app/m{index}.py"))
+            .collect::<Vec<_>>();
+        for module in &modules {
+            graph.nodes.push(python_file(module));
+            graph
+                .edges
+                .push(edge(module, "tests/api/conftest.py", module, "prod"));
+        }
+        let within_limit = MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS / modules.len();
+        graph.nodes.extend(
+            (0..within_limit).map(|index| python_file(&format!("tests/api/test_{index}.py"))),
+        );
+        let paths = modules.iter().map(String::as_str).collect::<Vec<_>>();
+        let filters = ImpactFilters::new(None, vec![], vec![], 10_000, 10_000)?;
+        let result = impact_paths_set(&graph, &paths, filters)?;
+        let selected = select_affected_tests(
+            &graph,
+            TestImpact::ChangedSet(&result),
+            &CancellationToken::new(),
+        )?;
+        assert_eq!(selected.tests.len(), within_limit);
+        // client_test.py も適用範囲にある。
+        assert_eq!(selected.unmapped_test_files.len(), 1);
+        assert_eq!(selected.file_paths.len(), within_limit + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn modules_that_may_have_tests_stay_selected() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        graph.nodes.push(python_file("tests/cases.py"));
+        graph.file_coverage.push(coverage("tests/cases.py", false));
+        graph
+            .nodes
+            .push(python_function("tests/__init__.py", "test_in_package"));
+        graph.nodes.push(python_file("tests/util.pyi"));
+        let mut class = python_function("tests/cases.py", "LoginCase");
+        class.properties["symbol_kind"] = json!("class");
+        graph.nodes.push(class);
+        let mut changes = crate::impact::paths_changed_set(
+            [
+                "tests/__init__.py",
+                "tests/cases.py",
+                "tests/util.py",
+                "tests/util.pyi",
+            ],
+            || false,
+        )?;
+        let committed = select_changes(&graph, &changes)?;
+        assert_eq!(
+            committed.run_hints,
+            pytest_hints(&[
+                "tests/__init__.py",
+                "tests/api/client_test.py",
+                "tests/cases.py",
+            ])
+        );
+        for change in &mut changes.changes {
+            change.sources = vec!["worktree".to_owned()];
+        }
+        let edited = select_changes(&graph, &changes)?;
+        assert_eq!(
+            edited.run_hints,
+            pytest_hints(&[
+                "tests/__init__.py",
+                "tests/api/client_test.py",
+                "tests/cases.py",
+                "tests/util.py",
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_modules_below_tests_stay_selected() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        graph.nodes.push(python_file("tests/unreadable.py"));
+        graph.nodes.push(python_file("tests/not_scanned_yet.py"));
+        graph
+            .file_coverage
+            .push(coverage("tests/unreadable.py", true));
+        let files = ["tests/not_scanned_yet.py", "tests/unreadable.py"];
+        for changed in [&files[..], &["tests/conftest.py"]] {
+            let selected = select_paths(&graph, changed)?;
+            for file in files {
+                assert!(selected.file_paths.contains(&file.to_owned()), "{file}");
+            }
+            assert!(!selected.file_paths.contains(&"tests/util.py".to_owned()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conftests_missing_from_the_graph_select_tests_without_paths() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        graph.nodes.retain(|node| !node.id.ends_with("conftest.py"));
+        graph.edges.clear();
+        let mut changes = crate::impact::paths_changed_set(
+            ["tests/api/conftest.py", "tests/api/client_test.py"],
+            || false,
+        )?;
+        let added = select_changes(&graph, &changes)?;
+        assert_eq!(added.file_paths, ["tests/api/client_test.py"]);
+        assert_eq!(added.tests.len(), 1);
+        assert!(added.unmapped_test_files.is_empty());
+
+        changes = crate::impact::paths_changed_set(["tests/api/conftest.py"], || false)?;
+        changes.changes[0].status = "renamed".into();
+        changes.changes[0].old_path = Some("conftest.py".into());
+        let moved = select_changes(&graph, &changes)?;
+        assert!(moved.tests.is_empty());
+        assert_eq!(
+            moved.unmapped_test_files,
+            [
+                "test_root.py",
+                "tests/api/client_test.py",
+                "tests/apis/test_other.py",
+                "tests/checks.py",
+                "tests/test_db.py",
+            ]
+        );
+        assert_eq!(moved.file_paths, moved.unmapped_test_files);
+        assert_eq!(moved.run_hints.len(), 5);
+
+        changes.changes[0].status = "copied".into();
+        let copied = select_changes(&graph, &changes)?;
+        assert_eq!(copied.unmapped_test_files, ["tests/api/client_test.py"]);
+
+        changes.changes[0].status = "deleted".into();
+        changes.changes[0].old_path = changes.changes[0].new_path.take();
+        let deleted = select_changes(&graph, &changes)?;
+        assert_eq!(deleted.unmapped_test_files, ["tests/api/client_test.py"]);
+
+        // 同じ変更で消えたテストと補助モジュールは、グラフに残っていても選ばない。
+        let paths = [
+            "tests/api/conftest.py",
+            "tests/api/client_test.py",
+            "tests/util.py",
+        ];
+        changes = crate::impact::paths_changed_set(paths, || false)?;
+        for change in &mut changes.changes {
+            change.status = "deleted".into();
+            change.old_path = change.new_path.take();
+        }
+        let removed = select_changes(&graph, &changes)?;
+        assert!(removed.file_paths.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_conftests_select_surviving_tests_from_the_base_graph() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let graph = pytest_fixture();
+        let token = CancellationToken::new();
+        let filters = ImpactFilters::new(None, vec![], vec![], 1_000, 1_000)?;
+        let mut target = graph.clone();
+        target.nodes.retain(|node| {
+            !matches!(
+                node.id.as_str(),
+                "tests/conftest.py" | "tests/test_db.py" | "tests/apis/test_other.py"
+            )
+        });
+        target.edges.remove(0);
+        let result = deleted_code_impact_between(&graph, &target, &filters, &token)?;
+        let selected = select_affected_tests(&graph, TestImpact::Deleted(&result), &token)?;
+        assert_eq!(
+            selected.file_paths,
+            ["tests/api/client_test.py", "tests/checks.py"]
+        );
+        assert_eq!(selected.tests.len(), 2);
+        for test in &selected.tests {
+            assert_eq!(test.match_reason, TestMatchReason::Conftest);
+            assert_eq!(test.depth, 1);
+            assert_eq!(test.reached_from, ["tests/conftest.py"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conftest_selection_reports_incomplete_traversal_and_bounds_paths() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        let token = CancellationToken::new();
+        let limited = ImpactFilters::new(None, vec![], vec![], 1, 1_000)?;
+        let result = impact_paths_set(&graph, ["app/db.py"], limited)?;
+        let selected = select_affected_tests(&graph, TestImpact::ChangedSet(&result), &token)?;
+        assert!(!selected.complete);
+        assert!(selected.tests.is_empty());
+
+        // 経路の長さとテストの数はどちらも上限内でも、積が上限を超える。
+        let modules = (0..200)
+            .map(|index| format!("chain/m{index}.py"))
+            .collect::<Vec<_>>();
+        for pair in modules.windows(2) {
+            graph.edges.push(edge(&pair[0], &pair[0], &pair[1], "prod"));
+        }
+        graph
+            .edges
+            .push(edge("chain", "tests/conftest.py", &modules[0], "prod"));
+        graph
+            .nodes
+            .extend(modules.iter().map(|path| python_file(path)));
+        graph
+            .nodes
+            .extend((0..300).map(|index| python_file(&format!("tests/test_{index}.py"))));
+        let bounded = select_paths(&graph, &["chain/m199.py"])?;
+        assert!(bounded.complete);
+        assert_eq!(
+            bounded.tests.len(),
+            MAX_IMPACT_MATERIALIZED_PATH_STEPS / 200
+        );
+        let tests_in_scope = 300 + 4;
+        assert_eq!(
+            bounded.tests.len() + bounded.unmapped_test_files.len(),
+            tests_in_scope
+        );
+        assert_eq!(bounded.file_paths.len(), tests_in_scope);
+        assert_eq!(bounded.run_hints.len(), tests_in_scope);
+
+        // 上限に達したあとも、経路の要らないテストには到達元を付ける。
+        graph.nodes.push(python_file("tests/z/conftest.py"));
+        graph.nodes.push(python_file("tests/z/test_last.py"));
+        let direct = select_paths(&graph, &["chain/m199.py", "tests/z/conftest.py"])?;
+        let last = direct
+            .tests
+            .iter()
+            .find(|test| test.node_id == "tests/z/test_last.py")
+            .expect("test beside the changed conftest.py");
+        assert_eq!(last.depth, 1);
+        assert_eq!(last.reached_from, ["chain/m199.py", "tests/z/conftest.py"]);
         Ok(())
     }
 }

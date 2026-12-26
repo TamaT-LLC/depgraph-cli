@@ -14,20 +14,36 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::{
-    EdgeRecord, GraphSnapshot, HealthInputIdentity, HealthWorkBudget, NodeRecord, SiteRecord,
-    Store,
+    EdgeRecord, EvidenceRecord, GraphSnapshot, HealthInputIdentity, HealthWorkBudget, NodeRecord,
+    SiteRecord, Store,
     graph_rows::JsonView,
     health_range::{INBOUND_EDGES, MANIFEST_SITE_KINDS, SUBJECT_KINDS, WorkCounter},
     query_graph::IdTable,
     read::{
-        EDGES, NODES, SITES, edge_record, load_edges, load_nodes, load_sites,
-        load_staging_coverage, node_record, site_record,
+        EDGES, EVIDENCE, NODES, SITES, edge_record, evidence_record, load_edges, load_nodes,
+        load_sites, load_staging_coverage, node_record, site_record,
     },
     row_scan::{RecordTable, RowCells, map_rows, visit_rows},
     snapshot::load_empty_graph,
 };
 
 const IS_USAGE_SQL: &str = "kind NOT IN ('depends_on', 'build_depends_on', 'contains', 'declares')";
+/// Sites of Rust macros and derives, which the worker does not expand.
+pub const RUST_MACRO_SITE_KINDS: &[&str] = &["macro_expansion", "proc_macro_expansion"];
+
+/// Import sites of the Web worker. The specifier is the module string, or the source
+/// text of a computed one.
+pub const WEB_IMPORT_SITE_KINDS: &[&str] = &[
+    "import",
+    "side_effect_import",
+    "type_import",
+    "type_import_equals",
+    "dynamic_import",
+    "require",
+    "reexport",
+    "type_reexport",
+];
+
 const IS_STRUCTURAL_SQL: &str = "kind IN ('contains', 'declares')";
 
 /// Rows by the names they have, such as the package of a node.
@@ -44,23 +60,76 @@ impl NamedRows {
         Ok(())
     }
 
-    /// The rowids of the rows with a name that `matches`, once for each such
-    /// name.
-    pub(crate) fn matching(&self, matches: impl Fn(&str) -> bool) -> impl Iterator<Item = i64> {
+    /// The rows with a name that `matches`, once for each such name.
+    fn matching_names(&self, matches: impl Fn(&str) -> bool) -> impl Iterator<Item = (i64, &str)> {
         let matching = (0..self.names.len())
             .map(|name| matches(self.names.get(name)))
             .collect::<Vec<_>>();
         self.rows
             .iter()
             .filter(move |&&(_, name)| matching[name])
-            .map(|&(rowid, _)| rowid)
+            .map(|&(rowid, name)| (rowid, self.names.get(name)))
+    }
+
+    /// The rowids of [`Self::matching_names`].
+    pub(crate) fn matching(&self, matches: impl Fn(&str) -> bool) -> impl Iterator<Item = i64> {
+        self.matching_names(matches).map(|(rowid, _)| rowid)
+    }
+
+    /// The rows with one of `names` as a JSON array of rowids with their name.
+    fn named_json(&self, names: &BTreeSet<String>) -> Result<String> {
+        let named = self
+            .matching_names(|name| names.contains(name))
+            .collect::<Vec<_>>();
+        Ok(serde_json::to_string(&named)?)
     }
 }
 
 /// Where to find what uses the dependencies of a scan.
 pub struct HealthDependencyUsage {
     nodes: Arc<HealthNodeFacts>,
+    sites: SitesByName,
+}
+
+/// The sites that can use a dependency, by what their specifier names.
+#[derive(Default)]
+struct SitesByName {
+    /// Imports by the whole specifier, which names a Go package.
     imports: NamedRows,
+    /// Imports of the Web worker by npm package.
+    web_imports: NamedRows,
+    /// Rust macros by the crate that their path starts with.
+    macros: NamedRows,
+}
+
+/// The npm package that a specifier names: `name` or `@scope/name` without a
+/// subpath.
+#[must_use]
+pub fn web_import_package_name(specifier: &str) -> &str {
+    let mut boundaries = specifier.match_indices('/');
+    if specifier.starts_with('@') {
+        boundaries.next();
+    }
+    boundaries
+        .next()
+        .map_or(specifier, |(end, _)| &specifier[..end])
+}
+
+/// The crate that the qualified path of a macro starts with.
+fn macro_crate_name(path: &str) -> Option<String> {
+    let path = path.trim_start_matches(':').replace("r#", "");
+    let (crate_name, _) = path.split_once("::")?;
+    Some(crate_name.to_owned())
+}
+
+/// The crate, with `_` for `-`, that Rust HIR names on a node of its own. The
+/// name on the node of a call without a path is only a method name that equals
+/// a crate.
+fn external_crate_name<'a>(property: impl Fn(&str) -> Option<Cow<'a, str>>) -> Option<String> {
+    let is_method_name = property("target_kind").as_deref() == Some("call")
+        && !property("specifier").is_some_and(|specifier| specifier.contains("::"));
+    let name = property("external_name").filter(|_| !is_method_name)?;
+    Some(name.replace('-', "_"))
 }
 
 /// Whether a node with these properties belongs to Go.
@@ -102,6 +171,7 @@ struct NodeObservation {
     path: Option<String>,
     content_hash: Option<String>,
     package_name: Option<String>,
+    crate_name: Option<String>,
 }
 
 impl NodeObservation {
@@ -111,7 +181,12 @@ impl NodeObservation {
         let manifest_path = text("manifest_path");
         let content_hash = text("content_hash").or_else(|| text("content_digest"));
         let path = text("path").filter(|_| content_hash.is_some());
-        if package_name.is_none() && manifest_path.is_none() && path.is_none() {
+        let crate_name = external_crate_name(text);
+        if package_name.is_none()
+            && crate_name.is_none()
+            && manifest_path.is_none()
+            && path.is_none()
+        {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -121,6 +196,7 @@ impl NodeObservation {
             path: path.map(Into::into),
             content_hash: content_hash.map(Into::into),
             package_name: package_name.map(Into::into),
+            crate_name,
         }))
     }
 }
@@ -129,14 +205,15 @@ impl NodeObservation {
 pub const DEFAULT_MANIFEST_PATHS: [&str; 3] = ["Cargo.toml", "go.mod", "package.json"];
 
 /// What the nodes of a scan say as a whole.
+#[derive(Default)]
 pub(crate) struct HealthNodeFacts {
     /// The languages of the subjects; `None` for one without a language.
     pub(crate) subject_languages: Vec<Option<String>>,
     /// The nodes by the package they belong to.
     packages: NamedRows,
-    /// For everything that nodes say about manifests, the first node that says
-    /// it.
-    manifest_observers: BTreeSet<String>,
+    /// The nodes by the external crate that they stand for.
+    crates: NamedRows,
+    observers: FirstObservers,
 }
 
 /// The first node by its `manifest_path`, content hash, and `path`.
@@ -155,19 +232,24 @@ fn add_observer(observers: &mut FirstObservers, facts: [Option<String>; 3], id: 
     }
 }
 
-/// The first nodes with distinct facts, where a `path` counts only if it is
-/// that of a manifest.
-fn manifest_observers(observers: FirstObservers) -> BTreeSet<String> {
+/// The first nodes with distinct facts about manifests, where a `path` counts
+/// only if it is that of a manifest: one that a node names, one that made a
+/// declaration, or a default one.
+fn manifest_observers(observers: &FirstObservers, declared: Vec<String>) -> BTreeSet<String> {
     let manifest_paths = observers
         .keys()
-        .filter_map(|[manifest_path, ..]| manifest_path.clone())
-        .chain(DEFAULT_MANIFEST_PATHS.map(str::to_owned))
+        .filter_map(|[manifest_path, ..]| manifest_path.as_deref())
+        .chain(DEFAULT_MANIFEST_PATHS)
+        .chain(declared.iter().map(String::as_str))
         .collect::<HashSet<_>>();
     let mut of_manifests = FirstObservers::new();
     for ([manifest_path, content_hash, path], id) in observers {
-        let path = path.filter(|path| manifest_paths.contains(path));
+        let path = path
+            .as_ref()
+            .filter(|path| manifest_paths.contains(path.as_str()));
         if manifest_path.is_some() || path.is_some() {
-            add_observer(&mut of_manifests, [manifest_path, content_hash, path], id);
+            let facts = [manifest_path.clone(), content_hash.clone(), path.cloned()];
+            add_observer(&mut of_manifests, facts, id.clone());
         }
     }
     of_manifests.into_values().collect()
@@ -179,7 +261,7 @@ fn load_node_facts(connection: &Connection, scan_id: &str) -> Result<HealthNodeF
         columns: &["rowid", "id", "kind", "properties_json"],
         key: "id",
     };
-    let (subject_languages, packages, observers) = map_rows(
+    let (subject_languages, facts) = map_rows(
         connection,
         &NODE_PROPERTIES,
         scan_id,
@@ -198,16 +280,19 @@ fn load_node_facts(connection: &Connection, scan_id: &str) -> Result<HealthNodeF
             }
             Ok((subject_languages, observations))
         },
-        (BTreeSet::new(), NamedRows::default(), FirstObservers::new()),
-        |(languages, packages, observers), (mut found_languages, observations)| {
+        (BTreeSet::new(), HealthNodeFacts::default()),
+        |(languages, facts), (mut found_languages, observations)| {
             languages.append(&mut found_languages);
             for node in observations {
                 if let Some(name) = &node.package_name {
-                    packages.add(node.rowid, name)?;
+                    facts.packages.add(node.rowid, name)?;
+                }
+                if let Some(name) = &node.crate_name {
+                    facts.crates.add(node.rowid, name)?;
                 }
                 if node.manifest_path.is_some() || node.path.is_some() {
-                    let facts = [node.manifest_path, node.content_hash, node.path];
-                    add_observer(observers, facts, node.id);
+                    let observed = [node.manifest_path, node.content_hash, node.path];
+                    add_observer(&mut facts.observers, observed, node.id);
                 }
             }
             Ok(())
@@ -215,8 +300,7 @@ fn load_node_facts(connection: &Connection, scan_id: &str) -> Result<HealthNodeF
     )?;
     Ok(HealthNodeFacts {
         subject_languages: subject_languages.into_iter().collect(),
-        packages,
-        manifest_observers: manifest_observers(observers),
+        ..facts
     })
 }
 
@@ -228,11 +312,14 @@ pub(crate) struct CachedHealthNodeFacts {
     facts: Arc<HealthNodeFacts>,
 }
 
-/// The rowids of the sites that declare a dependency, and the import sites by
-/// their specifier.
-fn load_dependency_sites(connection: &Connection, scan_id: &str) -> Result<(Vec<i64>, NamedRows)> {
+/// The rowids of the sites that declare a dependency, and the sites that can
+/// use one.
+fn load_dependency_sites(
+    connection: &Connection,
+    scan_id: &str,
+) -> Result<(Vec<i64>, SitesByName)> {
     let mut declarations = Vec::new();
-    let mut imports = NamedRows::default();
+    let mut sites = SitesByName::default();
     visit_rows(
         connection,
         SITES.name,
@@ -240,17 +327,30 @@ fn load_dependency_sites(connection: &Connection, scan_id: &str) -> Result<(Vec<
         scan_id,
         &mut |row| {
             let kind = row.get_ref(1)?.as_str()?;
+            let is_web_import = WEB_IMPORT_SITE_KINDS.contains(&kind);
+            let is_macro = RUST_MACRO_SITE_KINDS.contains(&kind);
             if MANIFEST_SITE_KINDS.contains(&kind) {
                 declarations.push(row.get(0)?);
-            } else if matches!(kind, "import" | "side_effect_import")
+            } else if (is_web_import || is_macro)
                 && let Some(specifier) = row.get_ref(2)?.as_str_or_null()?
             {
-                imports.add(row.get(0)?, specifier)?;
+                let rowid = row.get(0)?;
+                if matches!(kind, "import" | "side_effect_import") {
+                    sites.imports.add(rowid, specifier)?;
+                }
+                if is_web_import {
+                    sites
+                        .web_imports
+                        .add(rowid, web_import_package_name(specifier))?;
+                }
+                if is_macro && let Some(crate_name) = macro_crate_name(specifier) {
+                    sites.macros.add(rowid, &crate_name)?;
+                }
             }
             Ok(())
         },
     )?;
-    Ok((declarations, imports))
+    Ok((declarations, sites))
 }
 
 /// The scan of a graph that still has no records.
@@ -283,6 +383,25 @@ fn nodes_by_id<'a>(
         ids.into_iter().map(|id| [scan_id, id]),
         node_record,
     )
+}
+
+/// The manifests that made declarations, by the evidence of the declarations.
+fn declaring_manifests(
+    connection: &Connection,
+    scan_id: &str,
+    declarations: &[SiteRecord],
+) -> Result<Vec<String>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT path FROM evidence WHERE scan_id=?1 AND owner_type='site' AND owner_id=?2",
+    )?;
+    let mut paths = Vec::new();
+    for site in declarations {
+        let mut rows = statement.query([scan_id, &site.id])?;
+        while let Some(row) = rows.next()? {
+            paths.push(row.get(0)?);
+        }
+    }
+    Ok(paths)
 }
 
 /// The sites with these rowids, in ID order.
@@ -335,9 +454,10 @@ impl Store {
         Ok(facts)
     }
 
-    /// Load the projection the dependency analyzer needs: every node, edge,
-    /// and site (manifest scopes are resolved over the structural forest), but
-    /// no evidence, diagnostics, file coverage, or adapter logs.
+    /// Load every node, edge, and site for the dependency analyzer (manifest scopes
+    /// are resolved over the structural forest), but no evidence, diagnostics, file
+    /// coverage, or adapter logs. The evidence of a declaration that names its
+    /// manifest is loaded by [`Self::load_health_dependency_site_evidence`].
     pub fn load_health_dependency_input(
         &self,
         identity: &HealthInputIdentity,
@@ -359,9 +479,9 @@ impl Store {
     /// selecting usage. Unrelated node and edge records are not materialized.
     ///
     /// Manifest discovery observes every `manifest_path`; drift only consults
-    /// hashes attached to those paths or the three default manifest names. So
-    /// the nodes are the first ones of distinct relevant observations, plus
-    /// every declaration source and target.
+    /// hashes attached to those paths, the manifests that made a declaration, or
+    /// the three default manifest names. So the nodes are the first ones of
+    /// distinct relevant observations, plus every declaration source and target.
     pub fn load_health_dependency_metadata(
         &self,
         identity: &HealthInputIdentity,
@@ -371,11 +491,12 @@ impl Store {
         let connection = &self.connection;
         let mut work = WorkCounter::new(budget);
         let mut snapshot = load_graph_without_records(connection, scan_id, &mut work)?;
-        let (declarations, imports) = load_dependency_sites(connection, scan_id)?;
+        let (declarations, sites) = load_dependency_sites(connection, scan_id)?;
         snapshot.sites = sites_by_rowid(connection, declarations, &mut work)?;
         let nodes = self.health_node_facts(scan_id)?;
-        let node_ids = nodes
-            .manifest_observers
+        let manifests = declaring_manifests(connection, scan_id, &snapshot.sites)?;
+        let observers = manifest_observers(&nodes.observers, manifests);
+        let node_ids = observers
             .iter()
             .chain(
                 snapshot
@@ -385,7 +506,7 @@ impl Store {
             )
             .collect::<BTreeSet<_>>();
         snapshot.nodes = nodes_by_id(connection, scan_id, node_ids, &mut work)?;
-        Ok((snapshot, HealthDependencyUsage { nodes, imports }))
+        Ok((snapshot, HealthDependencyUsage { nodes, sites }))
     }
 
     /// Target nodes whose package identity can satisfy a declaration and
@@ -431,6 +552,55 @@ impl Store {
         )
     }
 
+    /// Load the sites with these IDs.
+    pub fn load_health_dependency_sites(
+        &self,
+        identity: &HealthInputIdentity,
+        ids: &[String],
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<SiteRecord>> {
+        let scan_id = plain_scan_id(identity)?;
+        WorkCounter::new(budget).select(
+            &self.connection,
+            &SITES,
+            "scan_id=?1 AND id=?2",
+            ids.iter().map(|id| [scan_id, id]),
+            site_record,
+        )
+    }
+
+    /// Sites of the kinds that Web imports have whose specifier names one of `packages`.
+    pub fn load_health_dependency_web_imports(
+        &self,
+        usage: &HealthDependencyUsage,
+        packages: &BTreeSet<String>,
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<SiteRecord>> {
+        let rowids = usage
+            .sites
+            .web_imports
+            .matching(|name| packages.contains(name));
+        sites_by_rowid(&self.connection, rowids, &mut WorkCounter::new(budget))
+    }
+
+    /// Evidence of these declarations, which names the manifest that made each
+    /// one.
+    pub fn load_health_dependency_site_evidence(
+        &self,
+        identity: &HealthInputIdentity,
+        site_ids: &[String],
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<EvidenceRecord>> {
+        let scan_id = plain_scan_id(identity)?;
+        WorkCounter::new(budget).select(
+            &self.connection,
+            &EVIDENCE,
+            "scan_id=?1 AND owner_type='site' AND owner_id=?2 ORDER BY ordinal",
+            site_ids.iter().map(|id| [scan_id, id]),
+            evidence_record,
+        )
+    }
+
     /// Import sites whose specifiers can contribute requested Go module usage.
     /// Exact names include non-Go declarations because a Go usage may still
     /// satisfy an unscoped dependency declaration in a mixed-language graph.
@@ -440,11 +610,11 @@ impl Store {
         is_requested: impl Fn(&str) -> bool,
         budget: &mut dyn HealthWorkBudget,
     ) -> Result<Vec<SiteRecord>> {
-        let rowids = usage.imports.matching(is_requested);
+        let rowids = usage.sites.imports.matching(is_requested);
         sites_by_rowid(&self.connection, rowids, &mut WorkCounter::new(budget))
     }
 
-    /// Read, in no particular order, the usage edges by target (or Go alias site), or
+    /// Read, in no particular order, the usage edges by target (or by import site), or
     /// structural parents by child. Callers maintain the traversal frontier;
     /// the indexed queries never load unrelated edge records.
     pub fn load_health_dependency_edges(
@@ -481,5 +651,80 @@ impl Store {
             [[scan_id, &serde_json::to_string(ids)?]],
             edge_record,
         )
+    }
+    /// One usage edge for each external Cargo crate, because a crate can have very
+    /// many and only their presence counts. `targets` holds the IDs of the nodes that
+    /// declarations resolve to. `crate_names` holds the crates, with `_` for `-`,
+    /// that a node can stand for and that the qualified path of an unexpanded
+    /// macro can start with.
+    pub fn load_health_dependency_cargo_usage(
+        &self,
+        identity: &HealthInputIdentity,
+        usage: &HealthDependencyUsage,
+        targets: &BTreeSet<String>,
+        crate_names: &BTreeSet<String>,
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<(Vec<EdgeRecord>, Vec<SiteRecord>)> {
+        let scan_id = plain_scan_id(identity)?;
+        if targets.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // An unfinished scan can hold a site before its edge and an edge before its
+        // nodes. The analyzer ignores both, so they must not stand for a crate.
+        let has_node = |column: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM nodes WHERE nodes.scan_id=?1 AND nodes.id=edges.{column})"
+            )
+        };
+        let has_source = has_node("source");
+        let has_target = has_node("target");
+        let usage_of = |node: &str| {
+            format!(
+                "SELECT id FROM edges INDEXED BY edges_scan_target
+                  WHERE scan_id=?1 AND target={node} AND {IS_USAGE_SQL} AND {has_source} LIMIT 1"
+            )
+        };
+        let mut work = WorkCounter::new(budget);
+        let mut edges = work.select(
+            &self.connection,
+            &EDGES,
+            &format!(
+                "scan_id=?1 AND id IN (
+                     SELECT ({}) FROM json_each(?2) AS declared
+                     UNION SELECT MIN(({}))
+                       FROM json_each(?3) AS named
+                       CROSS JOIN nodes AS node ON node.rowid=json_extract(named.value, '$[0]')
+                      GROUP BY json_extract(named.value, '$[1]')
+                 )",
+                usage_of("declared.value"),
+                usage_of("node.id"),
+            ),
+            [[
+                scan_id,
+                &serde_json::to_string(targets)?,
+                &usage.nodes.crates.named_json(crate_names)?,
+            ]],
+            edge_record,
+        )?;
+        let sites = work.select(
+            &self.connection,
+            &SITES,
+            &format!(
+                "scan_id=?1 AND id IN (
+                     SELECT MIN(site.id)
+                       FROM json_each(?2) AS named
+                       CROSS JOIN sites AS site ON site.rowid=json_extract(named.value, '$[0]')
+                      WHERE EXISTS (SELECT 1 FROM edges INDEXED BY edges_scan_site
+                                     WHERE scan_id=?1 AND site_id=site.id AND {IS_USAGE_SQL}
+                                       AND {has_source} AND {has_target})
+                      GROUP BY json_extract(named.value, '$[1]')
+                 )"
+            ),
+            [[scan_id, &usage.sites.macros.named_json(crate_names)?]],
+            site_record,
+        )?;
+        let site_ids = sites.iter().map(|site| site.id.clone()).collect::<Vec<_>>();
+        edges.extend(self.load_health_dependency_edges(identity, &site_ids, true, false, budget)?);
+        Ok((edges, sites))
     }
 }
