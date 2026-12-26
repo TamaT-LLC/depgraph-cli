@@ -625,11 +625,10 @@ fn other_paths_and_archives_are_external_dependencies() -> Result<()> {
 
 #[test]
 fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
-    for (specifier, source) in [
-        ("../", "ext/index.ts"),
-        ("..", "ext/index.ts"),
-        // Without sources of its own, the root has only the workspace unit.
-        ("file:..", "ext/other/index.ts"),
+    for (specifier, source, expected) in [
+        ("../", "ext/index.ts", Some("ext")),
+        ("..", "ext/index.ts", Some("ext")),
+        ("file:..", "ext/other/index.ts", None),
     ] {
         let temp = tempfile::tempdir()?;
         let app = json!({"name": "app", "dependencies": {"shared": specifier}});
@@ -647,8 +646,8 @@ fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
             .target_unit_id
             .as_deref()
             .and_then(|id| plan.unit(id))
-            .with_context(|| format!("{specifier} has no target"))?;
-        assert_eq!(target.unit_root, "ext", "{specifier}");
+            .map(|unit| unit.unit_root.as_str());
+        assert_eq!(target, expected, "{specifier}");
     }
     Ok(())
 }
