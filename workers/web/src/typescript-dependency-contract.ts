@@ -718,6 +718,11 @@ export function lexicalModuleLoader(callee: Node): "import" | "require" | null {
   return isUnshadowedRequire(callee) ? "require" : null;
 }
 
+export function hasModifier(node: Node, kind: SyntaxKind): boolean {
+  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
+  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
+}
+
 export async function isModuleLoaderCall(
   node: CallExpression,
   checker: Checker,
