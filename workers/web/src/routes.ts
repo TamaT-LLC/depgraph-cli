@@ -442,11 +442,11 @@ async function readTsrConfig(file: string, workspaceRoot: string, diagnostics: R
     const value = settings[name];
     return value === undefined || typeof value === "string" ? value : null;
   };
-  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, hasImported: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
+  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, hasUnread: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
 }
 
-function importedOptions({ hasImported }: PluginSettings, relativeFile: string): RouteConfigDiagnostic[] {
-  return hasImported ? [{ severity: "warning", code: "web.static_config_unresolved", message: "TanStack plugin options from another module were not read", path: relativeFile }] : [];
+function unreadOptions({ hasUnread }: PluginSettings, relativeFile: string): RouteConfigDiagnostic[] {
+  return hasUnread ? [{ severity: "warning", code: "web.static_config_unresolved", message: "Some options of the TanStack plugin could not be read from this file", path: relativeFile }] : [];
 }
 
 /** The places from all configs of a package. A module that calls the plugin has the last word, and one that does not the first. */
@@ -548,7 +548,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
       } else if (hasProperty(source, "basepath") || hasProperty(source, "basePath")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack basepath is not a static string literal", path: relativeFile });
       const plugin = readPluginSettings(rawSource);
       placeConfigs.push(readPlaceConfig(relativeFile, plugin));
-      diagnostics.push(...importedOptions(plugin, relativeFile));
+      diagnostics.push(...unreadOptions(plugin, relativeFile));
     }
   }
   const places = configuredPlaces(tsr?.places, placeConfigs, record, workspaceRoot, diagnostics);

@@ -143,7 +143,7 @@ test("options from another module are reported, and tsr.config.json counts", asy
   const config = 'import { tanstackRouter } from "@tanstack/router-plugin/vite"; import { options } from "./options"; export default { plugins: [tanstackRouter(options), docs({ routesDirectory: "./docs" })] };';
   const model = await scanFiles(context, { ...router, ...routes("src/pages"), "tsr.config.json": '{"routesDirectory":"./src/pages"}', "vite.config.ts": config });
   assert.deepEqual(routeFiles(model), inDirectory("src/pages"));
-  assert.ok(configDiagnostics(model).includes("vite.config.ts: TanStack plugin options from another module were not read"));
+  assert.ok(configDiagnostics(model).includes("vite.config.ts: Some options of the TanStack plugin could not be read from this file"));
 });
 
 test("an unrelated object does not replace what tsr.config.json states", async (context) => {

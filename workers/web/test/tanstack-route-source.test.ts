@@ -87,9 +87,11 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`const shared = { dir: "b" }; ${plugin('{ dir: "a", ...shared }')}`, null], [`const shared = {}; ${plugin('{ dir: "a", ...shared }')}`, "a"], [plugin('test ? { dir: "a" } : { dir: "b" }'), null],
     [`import { base } from "./base"; const local = { dir: "a" }; ${plugin("{ ...base, ...local }")}`, "a"], [`import { merge } from "./merge"; const local = { dir: "a" }; ${plugin("merge(local)")}`, "a"],
     [`import { router } from "./options"; ${plugin("{ router }")}; docs({ dir: "b" })`, undefined], [`docs({ dir: "b" }); ${plugin('{ dir: "a", router: { ...shared } }')}`, "a"],
-    [`${plugin("{ ...(isTest ? { other: 1 } : {}) }")}; docs({ dir: "b" })`, undefined], [`const admin = { dir: "a" }; const web = { dir: "b" }; ${plugin("web")}`, "b"], [`const base = { dir: "a" }; const options = { ...base, dir: "b" }; ${plugin("options")}`, null],
+    [`${plugin("{ ...(isTest ? { other: 1 } : {}) }")}; docs({ dir: "b" })`, undefined], [`const shared = { dir: "a" }; ${plugin("{ ...(isApp && shared) }")}; docs({ dir: "b" })`, "a"], [`const shared = { dir: "a" }; ${plugin("{ ...(shared ?? {}) }")}`, "a"],
+    [`const shared = { router: { dir: "b" } }; ${plugin('{ router: { dir: "a" }, ...shared }')}`, null], [`import { load } from "./load"; ${plugin("load()")}; docs({ dir: "b" })`, undefined],
+    [`const admin = { dir: "a" }; const web = { dir: "b" }; ${plugin("web")}`, "b"], [`const base = { dir: "a" }; const options = { ...base, dir: "b" }; ${plugin("options")}`, null],
     [`const base = { dir: "a" }; const options: Options = { ...base }; ${plugin("{ router: options }")}; docs({ dir: "b" })`, "a"], [`const options = { target: "react" }; ${plugin("options")}; docs({ dir: "b" })`, undefined],
-    [`import { merge } from "./merge"; const local = { dir: "a" }; ${plugin("{ ...merge(local) }")}`, "a"], [`const options = () => ({ dir: "a" }); ${plugin("options()")}`, "a"], [`tanstackRouter(options); tanstackRouter({ dir: "b" });`, undefined],
+    [`import { merge } from "./merge"; const local = { dir: "a" }; ${plugin("{ ...merge(local) }")}`, "a"], [`const options = () => ({ dir: "a" }); ${plugin("options()")}`, undefined], [`tanstackRouter(options); tanstackRouter({ dir: "b" });`, undefined],
     ['[tanstackRouterCodeSplitter(), tanstackRouterGenerator({ dir: "a" })]', "a"],
     [`tanstackRouter({ dir: "a" }); tanstackRouter({ dir: "b" });`, "a"], [`tanstackRouter({ other: "a" }); tanstackRouter({ dir: "b" });`, undefined],
     [`const options = { dir }; ${plugin("options")}`, null], [`import { shared, dir } from "./paths"; ${plugin("shared")}`, undefined], ["import { tanstackStart as", undefined], [`const options = {}; ${plugin("options")}`, undefined],
@@ -97,10 +99,12 @@ test("reads a string setting only where the config gives it to the plugin", () =
   ] as const) assert.equal(readPluginSettings(source).stringOf("dir"), expected, source);
 });
 
-test("tells whether options come from another module", () => {
-  const hasImported = (call: string): boolean => readPluginSettings(`import { base } from "./base"; const local = { ...base }; const own = {}; ${call}`).hasImported;
-  for (const options of ["base", "{ ...base }", "{ router: base }", "local"]) assert.equal(hasImported(`tanstackRouter(${options})`), true, options);
-  for (const options of ["", "own", "{ target: base }"]) assert.equal(hasImported(`tanstackRouter(${options})`), false, options);
+test("tells whether a part of the options is not read", () => {
+  const hasUnread = (call: string): boolean => readPluginSettings(`import { base } from "./base"; const local = { ...base }; const own = {}; ${call}`).hasUnread;
+  for (const options of ["base", "{ ...base }", "{ router: base }", "local", "own.router", "load(own)", "{ ...(isTest ? { dir: 1 } : {}) }", "{ ...(own ?? {}) }"]) {
+    assert.equal(hasUnread(`tanstackRouter(${options})`), true, options);
+  }
+  for (const options of ["", "own", "own as Options", "{ ...own }", "{ router: own, target: base }", "{ target: base }"]) assert.equal(hasUnread(`tanstackRouter(${options})`), false, options);
 });
 
 test("knows a call of the plugin by the exported name or the import", () => {

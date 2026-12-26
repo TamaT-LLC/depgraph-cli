@@ -7,15 +7,16 @@ export interface PluginSettings {
   /** Whether the config calls the plugin. Without a call, a setting can belong to anything else. */
   isCalled: boolean;
   isStart: boolean;
-  /** Whether a part of the options comes from another module, which is not read. */
-  hasImported: boolean;
+  /** Whether a part of the options is not read, because it comes from another module or only running the config can tell it. */
+  hasUnread: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
   stringOf: (name: string) => string | null | undefined;
   /** Whether the plugin gets the property. */
   has: (name: string) => boolean;
 }
 
-const CHOICE_OPERATORS: Kinds = new Set([SyntaxKind.QuestionToken, SyntaxKind.ColonToken, SyntaxKind.AmpersandAmpersandToken]);
+/** What can follow the name of an object without changing it. */
+const NAME_ENDS: Kinds = new Set([undefined, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
 const OPENERS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken]);
 const CLOSERS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken]);
 /** A string before another token is a part of an expression. */
@@ -115,25 +116,21 @@ function settingSpreads(options: Tokens): number[] {
   return options.flatMap(({ kind }, index) => (kind === SyntaxKind.DotDotDotToken && addsSettings(options, index) ? [index] : []));
 }
 
-/** The name of an object that is stated elsewhere. That of the result of a call is empty. */
-function sourceName(tokens: Tokens, index: number): string {
-  return kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken ? "" : tokens[index]?.text ?? "";
+/** The tokens up to the comma or the bracket that ends an expression. */
+function expressionTokens(tokens: Tokens, start: number): Tokens {
+  const inner = argumentTokens(tokens, start - 1);
+  const end = inner.findIndex(({ kind }, index) => kind === SyntaxKind.CommaToken && enclosingIndex(inner, index) < 0);
+  return end < 0 ? inner : inner.slice(0, end);
 }
 
-/** The indexes of the values that `(isTest && options)` and `(isTest ? options : {})` choose from. */
-function choices(tokens: Tokens, openIndex: number): number[] {
-  if (kindAt(tokens, openIndex) !== SyntaxKind.OpenParenToken) return [openIndex];
-  return tokens.flatMap(({ kind }, index) => (CHOICE_OPERATORS.has(kind) && enclosingIndex(tokens, index) === openIndex ? [index + 1] : []));
-}
-
-/** The names of the objects that options take their settings from: `options`, `{ ...options }` and `{ router: options }`. */
-function optionSources(options: Tokens): string[] {
+/** The expressions that options take their settings from: `options`, `{ ...options }` and `{ router: options }`. */
+function optionSources(options: Tokens): Tokens[] {
   if (options.length === 0) return [];
-  const nested = NESTED_OPTIONS.filter((name) => hasShorthand(options, name));
   const indexes = [0, ...settingSpreads(options).map((index) => index + 1), ...NESTED_OPTIONS.flatMap((name) => valueIndexes(options, name))];
-  const values = indexes.flatMap((index) => choices(options, index));
-  // An object in the options, also in `...(isTest ? { ... } : {})`, is a part of them.
-  return [...nested, ...values.map((index) => sourceName(options, index))].filter((name) => name !== "{");
+  return [
+    ...NESTED_OPTIONS.filter((name) => hasShorthand(options, name)).map((name) => options.filter(({ text }) => text === name).slice(0, 1)),
+    ...indexes.filter((index) => kindAt(options, index) !== SyntaxKind.OpenBraceToken).map((index) => expressionTokens(options, index)),
+  ];
 }
 
 /** The tokens of the object in `const name = { ... }`. */
@@ -146,28 +143,30 @@ function declaredObject(tokens: Tokens, name: string): Tokens | null {
 
 interface NamedObjects {
   objects: Tokens[];
-  hasImported: boolean;
-  /** Whether a name is neither an object of the file nor an import. */
-  hasUnknown: boolean;
+  /** Whether an expression is more than the name of an object in the file, such as an import, a call or a condition. */
+  hasUnread: boolean;
+}
+
+/** The objects that an expression names, by name. */
+function objectsIn(tokens: Tokens, source: Tokens): Array<[string, Tokens]> {
+  return source.flatMap(({ text }) => {
+    const object = declaredObject(tokens, text);
+    return object ? [[text, object]] : [];
+  });
 }
 
 /** Follows the names in the options to the objects that the file states. */
 function namedObjects(tokens: Tokens, options: Tokens): NamedObjects {
-  const objects = new Map<string, Tokens | null>();
-  const names = new Set(optionSources(options));
-  // The loop also visits the names that it adds.
-  for (const name of names) {
-    const object = declaredObject(tokens, name);
-    objects.set(name, object);
-    for (const source of optionSources(object ?? [])) names.add(source);
+  const objects = new Map<string, Tokens>();
+  const sources = optionSources(options);
+  // The loop also visits the sources that it adds.
+  for (const source of sources) {
+    const added = objectsIn(tokens, source).filter(([name]) => !objects.has(name));
+    for (const [name, object] of added) objects.set(name, object);
+    sources.push(...added.flatMap(([, object]) => optionSources(object)));
   }
-  const imported = new Set(importClauses(tokens).flatMap(({ start, end }) => tokens.slice(start, end).map(({ text }) => text)));
-  const unread = [...names].filter((name) => objects.get(name) === null);
-  return {
-    objects: [...objects.values()].filter((object) => object !== null),
-    hasImported: unread.some((name) => imported.has(name)),
-    hasUnknown: unread.some((name) => !imported.has(name)),
-  };
+  const isRead = (source: Tokens): boolean => source.slice(0, 1).some(({ text }) => objects.has(text)) && NAME_ENDS.has(kindAt(source, 1));
+  return { objects: [...objects.values()], hasUnread: !sources.every(isRead) };
 }
 
 /** Whether a spread behind a property, in the same object or one around it, can replace its value. */
@@ -191,8 +190,8 @@ function stringsOf(tokens: Tokens, name: string): Array<string | null> {
 
 /**
  * Reads the settings of the plugin from the tokens of a config module. The options that the call states come first, and
- * then the objects that they name. A property anywhere in the file counts only when a name leads to no object, or when
- * the file has no call. Different values for one setting make it unknown.
+ * then the objects that they name. Without a call, a property anywhere in the file counts. Different values for one
+ * setting make it unknown.
  */
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
@@ -200,12 +199,12 @@ export function readPluginSettings(source: string): PluginSettings {
   // The settings of one router belong together, so those of a second one are left out. Start brings its own router.
   const calls = allCalls.toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left))).slice(0, 1);
   const options = calls.flatMap((call) => call.options);
-  const { objects, hasImported, hasUnknown } = namedObjects(tokens, options);
-  const others = calls.length === 0 || hasUnknown ? otherTokens(tokens, allCalls) : objects.flat();
+  const { objects, hasUnread } = namedObjects(tokens, options);
+  const others = calls.length === 0 ? otherTokens(tokens, allCalls) : objects.flat();
   return {
     isCalled: calls.length > 0,
     isStart: calls.some(isStartCall),
-    hasImported,
+    hasUnread,
     has: (name) => hasProperty(options, name) || hasObject(others, name),
     stringOf: (name) => {
       const stated = stringsOf(options, name);
