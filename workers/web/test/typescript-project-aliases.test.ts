@@ -123,14 +123,16 @@ test("a parent in a workspace package sets the aliases of the config that inheri
   }
 });
 
-test("a pattern without a slash before the star starts from the directory of its target", async (context) => {
+test("an alias target is normalized after the star is replaced", async (context) => {
   const { resolve } = await resolverFor(context, {
     "package.json": PACKAGE,
-    "tsconfig.json": { compilerOptions: { paths: { "~*": ["./*"] } } },
+    "tsconfig.json": { compilerOptions: { paths: { "~*": ["./*"], "up/*": ["./*/../x"] } } },
     "x.ts": "export {};",
+    "a/x.ts": "export {};",
     "src/main.ts": "export {};",
   });
   assert.deepEqual(await resolve("src/main.ts", "~/x"), ["resolved", "x.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "up/a/b"), ["resolved", "a/x.ts"]);
 });
 
 test("a parent that no workspace package has is reported", async (context) => {
@@ -153,12 +155,12 @@ test("a parent that no workspace package has is reported", async (context) => {
   assert.deepEqual(await reasonFor("@tsconfig/node24/tsconfig.json"), ["tsconfig.json: package-based config extends was not loaded in safe mode: @tsconfig/node24/tsconfig.json"]);
 });
 
-test("a published version of a workspace package is not read", async (context) => {
+for (const range of ["1.0.0", "npm:@acme/config@2.0.0"]) test(`a published version of a workspace package is not read: ${range}`, async (context) => {
   const { resolver } = await resolverFor(context, {
     "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
     "packages/config/package.json": { name: "@repo/config", version: "2.0.0" },
     "packages/config/app.json": { compilerOptions: aliasTo("${configDir}/src") },
-    "apps/legacy/package.json": { name: "legacy", version: "1.0.0", devDependencies: { "@repo/config": "1.0.0" } },
+    "apps/legacy/package.json": { name: "legacy", version: "1.0.0", devDependencies: { "@repo/config": range } },
     "apps/legacy/tsconfig.json": { extends: "@repo/config/app.json" },
     "apps/legacy/main.ts": "export {};",
   });

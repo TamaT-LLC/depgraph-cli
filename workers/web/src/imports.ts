@@ -11,7 +11,7 @@ import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
 import { parseStaticJsonc } from "./static-jsonc";
-import { declaredPath, packageConfigNames, projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
+import { declaredPath, declaredTemplate, packageConfigNames, projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
 import type { CommentDependency, TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   aggregateConditions,
@@ -159,7 +159,7 @@ interface ProjectAliasLookup extends AliasLookup {
 
 interface AliasRule {
   pattern: string;
-  /** Repository-relative. */
+  /** Relative to the repository, and normalized only once `*` is replaced, which a `..` after it depends on. */
   replacements: string[];
 }
 
@@ -2493,8 +2493,8 @@ function aliasRulesIn(chain: readonly ProjectConfig[], declaration: ProjectConfi
       continue;
     }
     const admitted = replacements
-      .map((replacement) => declaredPath(chain, declaration, replacement))
-      .filter((replacement) => replacement !== null);
+      .filter((replacement) => declaredPath(chain, declaration, replacement) !== null)
+      .map((replacement) => declaredTemplate(chain, declaration, replacement));
     if (admitted.length !== replacements.length) {
       reasons.push(`path alias replacement escapes the repository: ${pattern}`);
     }
@@ -2514,7 +2514,7 @@ function aliasRulesIn(chain: readonly ProjectConfig[], declaration: ProjectConfi
 function pathMappingsOf(rules: readonly AliasRule[]): Map<string, string[]> {
   const mappings = new Map<string, string[]>();
   for (const { pattern, replacements } of rules) {
-    mappings.set(pattern, [...new Set([...mappings.get(pattern) ?? [], ...replacements])]);
+    mappings.set(pattern, [...new Set([...mappings.get(pattern) ?? [], ...replacements.map((replacement) => path.posix.normalize(replacement))])]);
   }
   return mappings;
 }
@@ -2938,11 +2938,19 @@ export class ModuleResolver {
     return this.#extendedFile([named, `${named}.json`]);
   }
 
-  /** Only a package of the repository is read, not an installed one. */
+  /** The one package of the workspace that has the name, unless the owner declares a published one. */
+  #workspacePackageOf(owner: PackageRecord, name: string): PackageRecord | null {
+    const isRenamed = owner.dependencies.get(name)?.range.startsWith("npm:") === true;
+    const { workspacePackages } = selectPackageInstallCandidates(this.#workspace, owner, name);
+    const candidates = workspacePackages.filter((record) => record.workspaceRoot === owner.workspaceRoot && hasPackageName(record));
+    return candidates.length === 1 && !isRenamed ? candidates[0]! : null;
+  }
+
+  /** Only a package of the same workspace is read, not an installed one. */
   #packageConfigPath(owner: PackageRecord, parent: string): ExtendedConfig {
     const name = packageNameOf(parent);
-    const [record, ...others] = selectPackageInstallCandidates(this.#workspace, owner, name).workspacePackages.filter(hasPackageName);
-    if (record === undefined || others.length > 0) return { reason: "package-based config extends was not loaded in safe mode" };
+    const record = this.#workspacePackageOf(owner, name);
+    if (record === null) return { reason: "package-based config extends was not loaded in safe mode" };
     const names = packageConfigNames(record.manifest, parent.slice(name.length + 1));
     if (names.length === 0) return { reason: "extended config is not a static path in the package exports" };
     return this.#extendedFile(names.map((file) => resolvePortableRepositoryPath(record.relativePath, file)));

@@ -95,14 +95,22 @@ function inheritedPatterns(chain: readonly ProjectConfig[], option: "files" | "i
   return values.flatMap((value) => patternSegments(chain, declaring, value));
 }
 
-/**
- * The repository-relative path that one config of the chain declares, or `null`
- * for one outside the repository. `${configDir}` means the directory of the
- * config that the chain ends with, which inherits the path.
- */
+/** Splits a path that one config of the chain declares. `${configDir}` means the directory of the config that inherits it, which the chain ends with. */
+function declaredLocation(chain: readonly ProjectConfig[], declaring: ProjectConfig, value: string): { directory: string; relative: string } {
+  if (!value.startsWith(CONFIG_DIRECTORY_VARIABLE)) return { directory: declaring.directory, relative: value };
+  return { directory: chain.at(-1)!.directory, relative: `./${value.slice(CONFIG_DIRECTORY_VARIABLE.length).replace(/^[\\/]+/u, "")}` };
+}
+
+/** The repository-relative path that one config of the chain declares, or `null` for one outside the repository. */
 export function declaredPath(chain: readonly ProjectConfig[], declaring: ProjectConfig, value: string): string | null {
-  if (!value.startsWith(CONFIG_DIRECTORY_VARIABLE)) return resolvePortableRepositoryPath(declaring.directory, value);
-  return resolvePortableRepositoryPath(chain.at(-1)!.directory, `./${value.slice(CONFIG_DIRECTORY_VARIABLE.length).replace(/^[\\/]+/u, "")}`);
+  const { directory, relative } = declaredLocation(chain, declaring, value);
+  return resolvePortableRepositoryPath(directory, relative);
+}
+
+/** As `declaredPath`, before `.` and `..` are resolved. */
+export function declaredTemplate(chain: readonly ProjectConfig[], declaring: ProjectConfig, value: string): string {
+  const { directory, relative } = declaredLocation(chain, declaring, value);
+  return `${directory}/${relative.replaceAll("\\", "/")}`;
 }
 
 /** The segments of a declared path. Empty for one outside the repository. */
