@@ -4348,6 +4348,217 @@ fn repeated_sysroot_generic_function_calls_keep_identical_resolution() {
     assert_eq!(drop_calls[0].target_ids, drop_calls[1].target_ids);
 }
 
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (rel_path, text) in files {
+        let path = root.join(rel_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+fn node_locator<'a>(result: &'a depgraph_rust_worker::ScanResult, id: &str) -> &'a str {
+    let node = result.nodes.iter().find(|node| node.id == id);
+    node.expect("node").locator.as_str()
+}
+
+/// Every out-of-line `mod` declaration as `file: specifier -> targets`.
+fn module_declarations(result: &depgraph_rust_worker::ScanResult) -> Vec<String> {
+    let mut declarations: Vec<_> = result
+        .sites
+        .iter()
+        .filter(|site| site.kind == "module_declaration")
+        .map(|site| {
+            let mut targets: Vec<_> = site
+                .target_ids
+                .iter()
+                .map(|id| node_locator(result, id))
+                .collect();
+            targets.sort_unstable();
+            format!(
+                "{}: {} -> {}",
+                site.evidence[0].path.as_deref().expect("evidence path"),
+                site.specifier,
+                targets.join(" | ")
+            )
+        })
+        .collect();
+    declarations.sort();
+    declarations
+}
+
+#[test]
+fn issue_794_module_files_follow_how_rustc_loaded_the_declaring_file() {
+    let temp = tempfile::tempdir().unwrap();
+    // `cargo check --all-targets` accepts these files.
+    write_files(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/app.rs\"\n",
+            ),
+            (
+                "src/app.rs",
+                r##"pub mod r#type;
+pub mod a;
+#[path = "plat/unix.rs"] pub mod plat;
+pub mod inl { #[path = "p.rs"] pub mod p; pub mod r#plain; }
+#[path = "moved"] pub mod inline_dir { pub mod m; }
+pub mod deep;
+pub fn calls() { r#type::t(); plat::inner::i(); inl::p::p(); inline_dir::m::m(); deep::lib::leaf::leaf(); }
+"##,
+            ),
+            ("src/type.rs", "pub fn t() {}\n"),
+            (
+                "src/a.rs",
+                r##"pub mod inl { #[path = "q.rs"] pub mod q; }
+#[path = "beside_a.rs"] pub mod beside;
+#[path = "a_moved"] pub mod inline_dir { pub mod n; }
+"##,
+            ),
+            ("src/a/inl/q.rs", "pub fn q() {}\n"),
+            ("src/beside_a.rs", "pub fn b() {}\n"),
+            ("src/a_moved/n.rs", "pub fn n() {}\n"),
+            ("src/inl/p.rs", "pub fn p() {}\n"),
+            ("src/inl/plain.rs", "pub fn p() {}\n"),
+            ("src/moved/m.rs", "pub fn m() {}\n"),
+            ("src/plat/unix.rs", "pub mod inner;\n"),
+            ("src/plat/inner.rs", "pub fn i() {}\n"),
+            ("src/deep/mod.rs", "pub mod lib;\n"),
+            ("src/deep/lib.rs", "pub mod leaf;\n"),
+            ("src/deep/lib/leaf.rs", "pub fn leaf() {}\n"),
+            // The file that a rule based on the file name would choose.
+            ("src/deep/leaf.rs", "pub fn wrong() {}\n"),
+            (
+                "src/bin/tool.rs",
+                "mod helper;\nfn main() { helper::h(); }\n",
+            ),
+            ("src/bin/helper/mod.rs", "pub fn h() {}\n"),
+            (
+                "tests/api.rs",
+                "mod common;\n#[test] fn t() { common::setup(); }\n",
+            ),
+            (
+                "tests/common/mod.rs",
+                "pub fn setup() { app::r#type::t(); }\n",
+            ),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        module_declarations(&result),
+        [
+            "src/a.rs: beside_a.rs -> file:src/beside_a.rs",
+            "src/a.rs: n -> file:src/a_moved/n.rs",
+            "src/a.rs: q.rs -> file:src/a/inl/q.rs",
+            "src/app.rs: a -> file:src/a.rs",
+            "src/app.rs: deep -> file:src/deep/mod.rs",
+            "src/app.rs: m -> file:src/moved/m.rs",
+            "src/app.rs: p.rs -> file:src/inl/p.rs",
+            "src/app.rs: plain -> file:src/inl/plain.rs",
+            "src/app.rs: plat/unix.rs -> file:src/plat/unix.rs",
+            "src/app.rs: type -> file:src/type.rs",
+            "src/bin/tool.rs: helper -> file:src/bin/helper/mod.rs",
+            "src/deep/lib.rs: leaf -> file:src/deep/lib/leaf.rs",
+            "src/deep/mod.rs: lib -> file:src/deep/lib.rs",
+            "src/plat/unix.rs: inner -> file:src/plat/inner.rs",
+            "tests/api.rs: common -> file:tests/common/mod.rs",
+        ]
+    );
+    let missing_owners: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "RUST_HIR_SEMANTIC_MODULE_OWNER_MISSING")
+        .collect();
+    assert!(missing_owners.is_empty(), "{missing_owners:?}");
+    let resolved_calls = result
+        .sites
+        .iter()
+        .filter(|site| site.kind == "call" && site.resolution_status == ResolutionStatus::Resolved)
+        .fold(BTreeMap::new(), |mut counts, site| {
+            let path = site.evidence[0].path.as_deref().expect("evidence path");
+            *counts.entry(path).or_insert(0) += 1;
+            counts
+        });
+    assert_eq!(
+        resolved_calls,
+        BTreeMap::from([("src/app.rs", 5), ("src/bin/tool.rs", 1)])
+    );
+}
+
+#[test]
+fn issue_794_a_file_used_as_root_and_module_keeps_both_candidates() {
+    let temp = tempfile::tempdir().unwrap();
+    write_files(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/tool.rs\"\n",
+            ),
+            ("src/lib.rs", "pub mod tool;\n"),
+            ("src/tool.rs", "mod part;\npub fn main() {}\n"),
+            ("src/part.rs", "pub fn of_root() {}\n"),
+            ("src/tool/part.rs", "pub fn of_module() {}\n"),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        module_declarations(&result),
+        [
+            "src/lib.rs: tool -> file:src/tool.rs",
+            "src/tool.rs: part -> file:src/part.rs | file:src/tool/part.rs",
+        ]
+    );
+    let shared = result
+        .sites
+        .iter()
+        .find(|site| site.kind == "module_declaration" && site.specifier == "part")
+        .expect("shared declaration");
+    assert_eq!(shared.resolution_status, ResolutionStatus::Candidates);
+}
+
+#[test]
+fn issue_794_paths_through_a_raw_module_name_reach_its_file() {
+    let temp = tempfile::tempdir().unwrap();
+    write_files(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod r#type;\npub mod r#match { pub mod arm; }\npub mod user;\n",
+            ),
+            ("src/type.rs", "pub struct Foo;\n"),
+            ("src/match/arm.rs", "pub struct Arm;\n"),
+            (
+                "src/user.rs",
+                "use crate::r#type::Foo;\nuse crate::r#match::arm::Arm;\npub fn f(_: Foo, _: Arm) {}\n",
+            ),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    let imported_file = |specifier: &str| {
+        let site = result
+            .sites
+            .iter()
+            .find(|site| {
+                site.specifier == specifier && site.evidence[0].kind == EvidenceKind::Source
+            })
+            .unwrap_or_else(|| panic!("missing source import {specifier}"));
+        assert_eq!(site.resolution_status, ResolutionStatus::Resolved);
+        node_locator(&result, &site.target_ids[0])
+    };
+    assert_eq!(imported_file("crate::r#type::Foo"), "file:src/type.rs");
+    assert_eq!(
+        imported_file("crate::r#match::arm::Arm"),
+        "file:src/match/arm.rs"
+    );
+}
+
 /// Workspace of `a`, whose `u` calls `dep::f`, and `b`, whose manifest and
 /// root source the caller chooses.
 fn write_workspace_with_sibling(root: &Path, sibling_manifest: &str, sibling_source: &str) {
