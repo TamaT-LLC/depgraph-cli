@@ -45,6 +45,10 @@ import type { PackageRecord } from "./workspace";
 const FRAMEWORK = "tanstack-start" as const;
 const EXTRACTOR = "tanstack-start-static-adapter";
 const ROOT_ROUTE_KINDS: ReadonlySet<JsonValue | undefined> = new Set(["tanstack-file-root-route", "tanstack-code-root-route"]);
+/** The kind of chain that each function of Start begins. */
+const CHAIN_FACTORIES: ReadonlyMap<string | undefined, StartedChain["factory"]> = new Map([
+  ["createServerFn", "createServerFn"], ["createMiddleware", "createMiddleware"], ["createCsrfMiddleware", "createMiddleware"],
+]);
 const START_MODULES = new Set(["@tanstack/react-start", "@tanstack/start"]);
 
 type Span = {
@@ -538,8 +542,8 @@ export function collectTanStackStartSemanticDelta(
   const startFactory = ({ relativePath, root }: ChainDeclaration): string | undefined => startImports.get(relativePath)?.get(root);
   const makesServerFunctions = ({ isFunction }: ChainDeclaration, { factory }: StartedChain): boolean => isFunction && factory === "createServerFn";
   const importedStart = (chain: ChainDeclaration): StartedChain | null => {
-    const factory = startFactory(chain);
-    return factory === "createServerFn" || factory === "createMiddleware" ? { factory, steps: [] } : null;
+    const factory = CHAIN_FACTORIES.get(startFactory(chain));
+    return factory ? { factory, steps: [] } : null;
   };
   /** Reads a chain together with the declarations that it starts from. Null when it does not come from a Start API. */
   const startedChain = (chain: ChainDeclaration, visited: readonly ChainDeclaration[] = []): StartedChain | null => {
@@ -561,9 +565,10 @@ export function collectTanStackStartSemanticDelta(
     return found && definitionNamed(found.relativePath, found.name);
   };
   /** The definition that an expression names or that is around it. */
-  const definitionAt = (relativePath: string, node: Node): TypeScriptRawDefinition | null => (
-    isIdentifier(node) ? importedDefinition({ relativePath, name: node.text }) : containingDefinitions(relativePath, node)[0] ?? null
-  );
+  const definitionAt = (relativePath: string, node: Node): TypeScriptRawDefinition | null => {
+    if (!isIdentifier(node)) return containingDefinitions(relativePath, node)[0] ?? null;
+    return isLocalName(node, node.text) ? null : importedDefinition({ relativePath, name: node.text });
+  };
   const definitionNodeOf = (relativePath: string, expression: Expression | undefined): GraphNode | null => (
     expression ? definitionNode(definitionAt(relativePath, unwrap(expression))) : null
   );
@@ -785,10 +790,11 @@ export function collectTanStackStartSemanticDelta(
 
   const addRouteHandlers = (route: GraphNode, relativePath: string, server: Expression | null): void => {
     const { handlers, unread } = routeHandlers(server);
-    for (const { method, handler, middleware: list, node } of handlers) {
+    for (const { method, handler, middleware: list, node, spreads } of handlers) {
       const target = handler && functionNode(relativePath, handler);
       const methodCondition = { "tanstack.start.http_method": method };
-      addRelation(
+      // A method can state only middleware.
+      if (handler || spreads.length > 0) addRelation(
         route,
         [target ?? input.unknownTarget()],
         "handled_by",
@@ -876,8 +882,11 @@ export function collectTanStackStartSemanticDelta(
     startFactory(chain) === "createStart" && chain.name === "startInstance" && /(?:^|\/)start\.[^./]+$/u.test(chain.relativePath)
   )).map((chain) => ({ ...chain, directory: path.posix.dirname(chain.relativePath), owner: input.ownerForPath(chain.relativePath).locator }));
   const isBelow = (relativePath: string, directory: string): boolean => directory === "." || relativePath.startsWith(`${directory}/`);
-  // A start file has the routes of its app beside it. An example without routes has none.
-  const apps = startInstances.filter(({ directory }) => routeRecords.some(({ relativePath }) => isBelow(relativePath, directory)));
+  const isOnly = ({ owner }: (typeof startInstances)[number]): boolean => startInstances.filter((other) => other.owner === owner).length === 1;
+  // Of several start files, those of an app have its routes beside them. An example without routes has none.
+  const apps = startInstances.filter((instance) => (
+    isOnly(instance) || routeRecords.some(({ relativePath }) => isBelow(relativePath, instance.directory))
+  ));
   /** Whether a file belongs to the app: it is below the directory of the start file, or the package has no other app. */
   const isInApp = (app: (typeof apps)[number], relativePath: string): boolean => {
     const { locator } = input.ownerForPath(relativePath);

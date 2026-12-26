@@ -100,9 +100,10 @@ export function declaringStatement({ statements }: SourceFile, name: string): St
 }
 
 function exportedDeclarations(statement: Statement): Array<[string, string]> {
-  // A default export has a local name that other files cannot use.
-  if (!hasModifier(statement, SyntaxKind.ExportKeyword) || hasModifier(statement, SyntaxKind.DefaultKeyword)) return [];
-  return declaredNames(statement).map((name) => [name, name]);
+  if (!hasModifier(statement, SyntaxKind.ExportKeyword)) return [];
+  // Other files cannot use the local name of a default export.
+  const isDefault = hasModifier(statement, SyntaxKind.DefaultKeyword);
+  return declaredNames(statement).map((name) => [isDefault ? "default" : name, name]);
 }
 
 export function isStarExport(statement: Statement): statement is ExportDeclaration {

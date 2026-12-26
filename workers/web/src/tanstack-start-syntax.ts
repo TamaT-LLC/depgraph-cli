@@ -17,6 +17,7 @@ import {
   NodeFlags,
   type ArrowFunction,
   type Block,
+  type CallExpression,
   type Expression,
   type FunctionDeclaration,
   type FunctionExpression,
@@ -90,10 +91,16 @@ export function returnedObject(value: Node | undefined): ObjectLiteralExpression
   return asObject((value && returnedValue(value)) ?? value);
 }
 
+/** A chain from a top-level name. The argument of a function can hide one. */
+function topLevelChain(call: CallExpression): CallChain | null {
+  const chain = callChain(call);
+  return chain && !isLocalName(call, chain.root) ? chain : null;
+}
+
 function chainOf(value: Node): Pick<ChainDeclaration, "root" | "steps" | "isFunction"> | null {
   const returned = returnedValue(value);
   const call = returned ?? value;
-  const chain = isCallExpression(call) ? callChain(call) : null;
+  const chain = isCallExpression(call) ? topLevelChain(call) : null;
   return chain && { ...chain, isFunction: returned !== null };
 }
 
