@@ -15,6 +15,8 @@ interface WorkspaceFixture {
   /** Directory of the workspace root in the repository. */
   directory?: string;
   root?: Manifest;
+  /** The settings file of the package manager and its content. */
+  settings?: readonly [string, string];
 }
 
 /** The manifest of `@fx/app` when neither a test nor a lockfile says otherwise. */
@@ -28,7 +30,7 @@ const LINKED = {
   reason: null,
 };
 
-async function discoverFixture(context: TestContext, { lock, app, lib, root: rootManifest, directory = "." }: WorkspaceFixture) {
+async function discoverFixture(context: TestContext, { lock, app, lib, root: rootManifest, settings, directory = "." }: WorkspaceFixture) {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-linked-workspace-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const contents = new Map([
@@ -37,6 +39,7 @@ async function discoverFixture(context: TestContext, { lock, app, lib, root: roo
     ["packages/lib/package.json", JSON.stringify({ name: "@fx/lib", version: "1.0.0", ...lib })],
     ...(lock === undefined ? [] : [lock]),
   ]);
+  if (settings !== undefined) contents.set(...settings);
   const files = [...contents.keys()].map((relative) => path.join(root, directory, relative));
   for (const [index, content] of [...contents.values()].entries()) {
     await mkdir(path.dirname(files[index]!), { recursive: true });
@@ -358,6 +361,91 @@ test("Bun reads the forms of an override that npm, pnpm, and Yarn write", async 
   ]) {
     assert.deepEqual(await selectBun(context, { workspaces, ...root }, "@fx/app", "ms"), placed("bun:ms@2.0.0", OVERRIDDEN), JSON.stringify(root));
   }
+});
+
+/** Entries in the form that Yarn 4.19.0 writes, without the checksums and the entries of the workspace packages. */
+const YARN_4_LOCK = `__metadata:
+  version: 10
+
+${[
+  ["is-number@npm:^6.0.0, num6@npm:is-number@^6.0.0", "6.0.0", "is-number@npm:6.0.0"],
+  ["is-number@npm:^7.0.0", "7.0.0", "is-number@npm:7.0.0"],
+  ["is-odd@npm:3.0.0", "3.0.0", "is-odd@npm:3.0.0"],
+  ["ms@npm:2.1.3", "2.1.3", "ms@npm:2.1.3"],
+  ["ms@patch:ms@npm%3A2.1.3#~/.yarn/patches/ms.patch", "2.1.3", "ms@patch:ms@npm%3A2.1.3#~/.yarn/patches/ms.patch::version=2.1.3&hash=23e5e7"],
+  ["resolve@npm:^1.22.0", "1.22.14", "resolve@npm:1.22.14"],
+  ["resolve@patch:resolve@npm%3A^1.22.0#optional!builtin<compat/resolve>", "1.22.14", "resolve@patch:resolve@npm%3A1.22.14#optional!builtin<compat/resolve>::version=1.22.14&hash=9bd1a5"],
+  ["@luca/flag@jsr:^1.0.0", "1.0.1", "@luca/flag@jsr:1.0.1"],
+  ["@luca/flag@npm:@jsr/luca__flag@1.0.1", "1.0.1", "@jsr/luca__flag@npm:1.0.1"],
+].map(([key, version, resolution]) => `"${key}":\n  version: ${version}\n  resolution: "${resolution}"\n  languageName: node\n  linkType: hard\n`).join("\n")}`;
+const YARNRC = "nodeLinker: node-modules\ncatalog:\n  # The current one.\n  is-number: ^7.0.0 # stable\n\ncatalogs:\n  old:\n    \"is-number\": '^6.0.0'\n";
+const YARN_ROOT = { resolutions: { "ms@npm:^2.1.0": "patch:ms@npm%3A2.1.3#~/.yarn/patches/ms.patch", "is-odd": "3.0.0" } };
+const YARN_APP = {
+  dependencies: {
+    "is-number": "catalog:", "is-odd": "^3.0.1", ms: "^2.1.0", num6: "npm:is-number@^6.0.0", resolve: "^1.22.0", "@luca/flag": "jsr:^1.0.0",
+  },
+};
+
+interface YarnCase {
+  settings?: string;
+  root?: Manifest;
+  app?: Manifest;
+  lock?: string;
+}
+
+async function selectYarn(context: TestContext, name: string, { settings = YARNRC, root = YARN_ROOT, app = YARN_APP, lock = YARN_4_LOCK }: YarnCase = {}) {
+  const settingsFile = [".yarnrc.yml", settings] as const;
+  const workspace = await discoverFixture(context, { lock: ["yarn.lock", lock], root, app, settings: settingsFile });
+  const owner = workspace.packages.find((record) => record.name === "@fx/app")!;
+  const { externalInstances, ...selection } = selectPackageInstallCandidates(workspace, owner, name);
+  return { ...selection, externalInstances: externalInstances.map(({ locator }) => locator) };
+}
+
+test("Yarn takes the entry of yarn.lock that the range leads to", async (context) => {
+  const expected = [
+    ["is-number", placed("yarn:is-number@7.0.0#resolution:is-number@npm:7.0.0")],
+    ["is-odd", placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN)],
+    ["ms", placed("yarn:ms@2.1.3#resolution:ms@patch:ms@npm%3A2.1.3#~/.yarn/patches/ms.patch::version=2.1.3&hash=23e5e7")],
+    ["num6", placed("yarn:num6@6.0.0#resolution:is-number@npm:6.0.0")],
+    ["resolve", placed("yarn:resolve@1.22.14#resolution:resolve@patch:resolve@npm%3A1.22.14#optional!builtin<compat/resolve>::version=1.22.14&hash=9bd1a5")],
+    ["@luca/flag", placed("yarn:@luca/flag@1.0.1#resolution:@luca/flag@jsr:1.0.1")],
+  ] as const;
+  for (const [name, selection] of expected) assert.deepEqual(await selectYarn(context, name), selection, name);
+  const old = await selectYarn(context, "is-number", { app: { dependencies: { "is-number": "catalog:old" } } });
+  assert.deepEqual(old, placed("yarn:is-number@6.0.0#resolution:is-number@npm:6.0.0"));
+});
+
+test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lack the range", async (context) => {
+  const cases: [string, YarnCase][] = [
+    ["is-number", { settings: "" }],
+    ["is-number", { settings: "catalog:\n  is-number: ^8.0.0\n" }],
+    ["is-number", { settings: "catalog: { is-number: ^7.0.0 }\n" }],
+    ["is-odd", { root: {} }],
+    ["is-odd", { root: { resolutions: { "is-odd": "3.1.0" } } }],
+    // Only for the dependency of another package, or for another range.
+    ["is-odd", { root: { resolutions: { "other/is-odd": "3.0.0" } } }],
+    ["is-odd", { root: { resolutions: { "is-odd@npm:^2.0.0": "3.0.0" } } }],
+    // A form that is not read.
+    ["is-odd", { root: { resolutions: { "is-*/is-odd/is-odd": "3.0.0" } } }],
+  ];
+  for (const [name, change] of cases) {
+    assert.notEqual((await selectYarn(context, name, change)).precision, "exact", `${name} ${JSON.stringify(change)}`);
+  }
+});
+
+test("Yarn applies a resolution for the importer, and the first one that matches", async (context) => {
+  for (const resolutions of [
+    { "@fx/app/is-odd": "3.0.0" }, { "**/is-odd": "3.0.0" }, { "is-odd@^3.0.1": "npm:3.0.0" }, { "is-odd": "3.0.0", "@fx/app/is-odd": "3.1.0" },
+  ]) {
+    const selection = await selectYarn(context, "is-odd", { root: { resolutions } });
+    assert.deepEqual(selection, placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN), JSON.stringify(resolutions));
+  }
+});
+
+test("Yarn 1 takes the entry of the declared range", async (context) => {
+  const lock = '# yarn lockfile v1\n\n\n"@fx/ext@^1.0.0", "@fx/ext@~1.2.0":\n  version "1.2.0"\n  resolved "https://registry.example/ext-1.2.0.tgz"\n\n"@fx/ext@^1.1.0":\n  version "1.3.0"\n  resolved "https://registry.example/ext-1.3.0.tgz"\n';
+  const selection = await selectYarn(context, "@fx/ext", { lock, app: { dependencies: { "@fx/ext": "^1.0.0" } } });
+  assert.deepEqual(selection, placed("yarn:@fx/ext@1.2.0#resolved:https://registry.example/ext-1.2.0.tgz"));
 });
 
 test("a link from before a change of the declaration does not stand for the new one", async (context) => {

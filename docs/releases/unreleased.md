@@ -37,3 +37,10 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `overrides` の鍵 `"is-odd@^3"` を、版が `^3` のパッケージとして数えなくなりました。
 - `package.json` の範囲か `catalog` を変えたあとに `bun.lock` を更新していないときは、npm と同じく、この規則では決めません。範囲の外の版で、それを許す `overrides` か `resolutions` の値がないときも同じです。
 - JSON（コメントと末尾のカンマを許す）として読めない `bun.lock` は、`web.lockfile_invalid` として報告します。
+
+## Yarn の lockfile の項目を、宣言した範囲から 1 件に決める
+
+- `yarn.lock` の見出しにある `is-number@npm:^7.0.0` のような記述子を引き、宣言した範囲に当たる項目だけを `exact` にします（#730）。これまでは名前と版だけで選んでいたので、範囲に合う版が複数あるとすべて候補になりました。Yarn 1 の `yarn.lock` も同じです。
+- `catalog:` と `catalog:名前` は `.yarnrc.yml` の `catalog` と `catalogs` から範囲を読みます。そこにない名前と、`{ … }` のように 1 行に並べた書き方は読まず、これまでどおり候補を残します。
+- ルートの `resolutions` を当てます。範囲の外の版に固定した依存も lockfile の版に結び付け、理由は `package_instance_from_lockfile_override` です。鍵は `名前`、`名前@範囲`、`親/名前`、`**/名前` を読みます。
+- `yarn patch` で当てたパッチや、Yarn が `typescript` や `resolve` に自動で当てるパッチがあるときは、パッチ済みの項目だけを指します。
