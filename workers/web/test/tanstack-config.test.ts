@@ -67,6 +67,7 @@ test("reads the routes directory from every config that can state it", async (co
 });
 
 test("the paths of Start are relative to its source directory", async (context) => {
+  const named: Files = { "{ tsr }": 'const tsr = { routesDirectory: "web/pages" };', options: 'const options = { tsr: { routesDirectory: "web/pages" } };' };
   for (const [options, directory] of [
     ['{ srcDirectory: "web" }', "web/routes"],
     ['{ router: { routesDirectory: "pages" } }', "src/pages"],
@@ -79,8 +80,9 @@ test("the paths of Start are relative to its source directory", async (context) 
     ['{ "tsr": { routesDirectory: "web/pages" } }', "web/pages"],
     ['{ tsr: { srcDirectory: "web", routesDirectory: "app/pages" } }', "app/pages"],
     ["{ tsr }", "web/pages"],
+    ["options", "web/pages"],
   ] as const) {
-    const model = await scanFiles(context, { ...start, ...routes(directory), "vite.config.ts": `const alias = { tsr: "./tsr" }; ${options === "{ tsr }" ? 'const tsr = { routesDirectory: "web/pages" };' : ""} ${startPlugin(options)}`, "tsr.config.json": '{"routesDirectory":"ignored"}' });
+    const model = await scanFiles(context, { ...start, ...routes(directory), "vite.config.ts": `const alias = { tsr: "./tsr" }; ${named[options] ?? ""} ${startPlugin(options)}`, "tsr.config.json": '{"routesDirectory":"ignored"}' });
     assert.deepEqual(routeFiles(model), inDirectory(directory), options);
   }
 });
@@ -124,6 +126,15 @@ test("a setting that only running the config can tell is reported with the route
     assert.deepEqual(configDiagnostics(model), [hidden, message].sort());
   }
   assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...routes("src/pages"), "src/routes/helper.ts": "export {};" })), [hidden]);
+});
+
+test("no warning names a file that is no route on purpose, or that a virtual tree places", async (context) => {
+  const page = routes("src/pages")["src/pages/page.tsx"]!;
+  const tree = 'import { rootRoute, route } from "@tanstack/virtual-file-routes"; export const routes = rootRoute("../pages/root.tsx", [route("/about", "../pages/page.tsx")]);';
+  for (const files of [
+    { "src/routes/-drafts/page.tsx": page },
+    { "src/pages/page.tsx": page, "routes.ts": tree, "tsr.config.json": '{"virtualRouteConfig":"./routes.ts"}' },
+  ]) assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...files } as Files)), []);
 });
 
 test("tsr.config.json matters only to a package with TanStack", async (context) => {

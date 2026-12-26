@@ -1087,7 +1087,9 @@ async function isFileRoute(root: string, file: string): Promise<boolean> {
 async function misplacedFileRoute(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace, config: StaticRouteConfig): Promise<RouteConfigDiagnostic[]> {
   if (!tanStackDependency(record)) return [];
   const files = filesUnderDirectory(fileIndex, record.absolutePath)
-    .filter((file) => TANSTACK_EXTENSIONS.has(path.extname(file)) && owningPackage(workspace, file) === record);
+    .filter((file) => TANSTACK_EXTENSIONS.has(path.extname(file)) && owningPackage(workspace, file) === record)
+    // A file there is no route on purpose, such as one with the prefix `-`.
+    .filter((file) => !config.tanstackRouteRoots.some((routeRoot) => isWithinRoot(routeRoot, file)));
   const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
   for (const file of files.sort(compareUtf8)) if (await isFileRoute(workspace.root, file)) return [{
     severity: "warning",
@@ -1096,6 +1098,11 @@ async function misplacedFileRoute(record: PackageRecord, fileIndex: RouteFileInd
     path: relative(file),
   }];
   return [];
+}
+
+/** A virtual tree can place the files of any directory. */
+function hasVirtualRoutes({ virtualRouteConfigs }: StaticRouteConfig): boolean {
+  return virtualRouteConfigs.some(({ references }) => references.length > 0);
 }
 
 /** Whether a file among the routes creates one. A helper there has an entry too. */
@@ -1125,7 +1132,7 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[], u
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
-    if (!tanstack.entries.some(isStatedFileRoute)) unplacedPackages.set(record, config);
+    if (!tanstack.entries.some(isStatedFileRoute) && !hasVirtualRoutes(config)) unplacedPackages.set(record, config);
     const virtual = discoverVirtualRoutes(record, fileIndex, workspace, config);
     configDiagnostics.push(...virtual.diagnostics);
     virtualRouteSources.push(...virtual.sources);

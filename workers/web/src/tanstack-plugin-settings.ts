@@ -7,7 +7,7 @@ export interface PluginSettings {
   isStart: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
   stringOf: (name: string) => string | null | undefined;
-  /** Whether the call of the plugin itself has the property. */
+  /** Whether the plugin gets the property. */
   has: (name: string) => boolean;
 }
 
@@ -33,7 +33,7 @@ function argumentTokens(tokens: Tokens, openIndex: number): Tokens {
 /** The names behind `import { tanstackStart as start }`. */
 function importAliases(tokens: Tokens): ReadonlyMap<string, string> {
   return new Map(tokens.flatMap(({ text }, index) => (
-    PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.AsKeyword ? [[tokens[index + 2]!.text, text] as const] : []
+    PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.AsKeyword ? [[tokens[index + 2]?.text ?? "", text] as const] : []
   )));
 }
 
@@ -73,6 +73,10 @@ function hasProperty(tokens: Tokens, name: string): boolean {
   return valueIndexes(tokens, name).length > 0 || hasShorthand(tokens, name);
 }
 
+const hasObject = (tokens: Tokens, name: string): boolean => (
+  valueIndexes(tokens, name).some((index) => kindAt(tokens, index) === SyntaxKind.OpenBraceToken)
+);
+
 /** Whether `{ router }` or `{ router: options }` names an object of the file. */
 function hasNamedObject(tokens: Tokens, name: string): boolean {
   return hasShorthand(tokens, name) || valueIndexes(tokens, name).some((index) => kindAt(tokens, index) !== SyntaxKind.OpenBraceToken);
@@ -94,10 +98,10 @@ export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
   const calls = pluginCalls(tokens);
   const isScoped = calls.length > 0 && calls.every(isInPlace);
-  const options = isScoped ? calls.flatMap((call) => call.options) : tokens;
+  const options = isScoped ? calls.flatMap((call) => call.options) : tokens.slice(tokens.findLastIndex(({ kind }) => kind === SyntaxKind.FromKeyword) + 1);
   return {
     isStart: calls.some(({ name }) => /start/iu.test(name)),
-    has: (name) => calls.some((call) => hasProperty(call.options, name)),
+    has: (name) => calls.some((call) => hasProperty(call.options, name)) || (!isScoped && hasObject(tokens, name)),
     stringOf: (name) => {
       const values = valueIndexes(options, name).map((index) => stringAt(options, index));
       const [value = calls.length > 0 && hasShorthand(options, name) ? null : undefined] = values;
