@@ -68,7 +68,7 @@ interface YarnDependency {
   readonly declared: string;
 }
 
-/** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read, or the range is a directory. */
+/** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read. */
 export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions, dependency: YarnDependency): string | null {
   // Yarn ignores a pattern with a glob, such as `**/name`.
   const related = entries.filter(([pattern]) => pattern.includes(dependency.name) && !/(?:^|\/)\*+\//u.test(pattern));
@@ -76,11 +76,7 @@ export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions,
   const spelled = isRangeVerbatim ? (range: string) => range : withProtocol;
   // Yarn applies the first one that matches.
   const applied = related.find(([pattern]) => resolutionApplies(pattern, dependency, spelled));
-  return applied === undefined ? dependency.declared : publishedRange(String(applied[1]));
-}
-
-function publishedRange(range: string): string | null {
-  return /^(?:file|link|portal|workspace):/u.test(range) ? null : range;
+  return applied === undefined ? dependency.declared : String(applied[1]);
 }
 
 function resolutionApplies(pattern: string, { owner, name, declared }: YarnDependency, spelled: (range: string) => string): boolean {

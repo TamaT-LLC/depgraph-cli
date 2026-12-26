@@ -1355,7 +1355,9 @@ function yarnEntryDescriptors(entryKey: string): string[] {
   return unquoteLockScalar(entryKey).split(",").map((descriptor) => descriptor.replaceAll('"', "").trim());
 }
 
+/** An entry of a directory or a local archive holds no published package, whatever else its key lists. */
 function yarnEntryInstalls(entryKey: string, version: string, identity: string): [string, LockInstance][] {
+  if (/@(?:(?:file|link|portal|workspace):|\.{0,2}\/)/u.test(entryKey)) return [];
   return yarnEntryDescriptors(entryKey).map((key) => [key, { version, locator: yarnLocator(descriptorName(key), version, identity) }]);
 }
 
@@ -1803,7 +1805,7 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
         ? `resolution:${stableYarnIdentity(resolution, root)}`
         : resolved ? `resolved:${stableYarnIdentity(resolved, root)}` : `descriptor:${canonicalYarnDescriptor(descriptor, root)}`;
       for (const name of names) addLockInstance(result, name, version, yarnLocator(name, version, nativeIdentity));
-      if (names.length > 0) yarnEntries.push(...yarnEntryInstalls(descriptor, version, nativeIdentity));
+      yarnEntries.push(...yarnEntryInstalls(descriptor, version, nativeIdentity));
     };
     for (const line of source.split(/\r?\n/u)) {
       const entryKey = yarnEntryKey(line);

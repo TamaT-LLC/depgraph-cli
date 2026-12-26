@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
-import { resolvedYarnRange, yarnInstallsOf } from "../src/yarn-installs";
+import { yarnInstallsOf } from "../src/yarn-installs";
 
 type Manifest = Record<string, unknown>;
 
@@ -481,10 +481,19 @@ test("Yarn 1 takes the entry of the declared range", async (context) => {
   assert.notEqual((await selectYarn(context, "@fx/ext", { ...outside, root: {} })).precision, "exact");
 });
 
-test("a resolution to a directory leads to no published package", () => {
-  const dependency = { owner: "app", name: "lib", declared: "^1.0.0" };
-  const resolved = (range: string) => resolvedYarnRange({ entries: [["lib", range]], isRangeVerbatim: false }, dependency);
-  assert.deepEqual(["portal:./vendor/lib", "file:./vendor/lib", "2.0.0"].map(resolved), [null, null, "2.0.0"]);
+test("Yarn takes no entry of a directory", async (context) => {
+  // `resolved` and `resolution` name no path, because the worker cannot read one below a directory with a hyphen yet.
+  const classic = '# yarn lockfile v1\n\n\n"is-odd@^3.0.1", "is-odd@file:./vendor/is-odd":\n  version "3.0.1"\n  resolved "https://registry.example/is-odd-3.0.1.tgz"\n';
+  const portal = `${YARN_4_LOCK}\n"is-odd@portal:./vendor/is-odd::locator=root%40workspace%3A.":\n  version: 0.0.0-use.local\n  resolution: "is-odd@npm:0.0.0"\n`;
+  const cases: YarnCase[] = [
+    { lock: classic, root: { resolutions: { "is-odd": "file:./vendor/is-odd" } } },
+    { lock: portal, root: { resolutions: { "is-odd": "portal:./vendor/is-odd" } } },
+    { lock: portal, root: {}, app: { dependencies: { "is-odd": "catalog:" } }, settings: "catalog:\n  is-odd: portal:./vendor/is-odd\n" },
+  ];
+  for (const fixture of cases) {
+    const { reason } = await selectYarn(context, "is-odd", fixture);
+    assert.doesNotMatch(reason ?? "", /^package_instance_from_lockfile/u, JSON.stringify(fixture));
+  }
 });
 
 test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
