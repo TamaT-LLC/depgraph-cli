@@ -4,7 +4,11 @@
 //! comments out of the dependency plan while retaining multiline declarations,
 //! literal loader calls, template expressions, and JSDoc import types.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, bail};
+
+use crate::compiler_precise::percent_decode;
 
 #[derive(Debug)]
 enum Token<'a> {
@@ -18,7 +22,13 @@ impl Token<'_> {
         matches!(self, Self::Word(word) if *word == value)
     }
     fn punct(&self, value: u8) -> bool {
-        matches!(self, Self::Punct(punct) if *punct == value)
+        self.punctuation() == Some(value)
+    }
+    fn punctuation(&self) -> Option<u8> {
+        match self {
+            Self::Punct(punct) => Some(*punct),
+            _ => None,
+        }
     }
 }
 
@@ -41,27 +51,70 @@ fn without_prologue(text: &str) -> &str {
     text.split_once('\n').map_or("", |(_, code)| code)
 }
 
-/// What an Astro file may load. An apostrophe in the text of the page hides what
-/// follows from a scan of the whole file, so the scripts and the loader calls of
-/// the template are also read on their own.
+/// What an Astro file may load.
 pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
+    let template = astro_template(text);
     let mut imports = Vec::new();
-    collect_code(text, &mut imports)?;
+    for code in astro_code(text, &template, &LOADER_CALLEES) {
+        collect_code(code, &mut imports)?;
+    }
+    let sources = template.script_tags.iter();
+    imports.extend(sources.filter_map(|tag| bundled_script_source(&attributes(tag))));
+    finish(imports)
+}
+
+#[derive(Default)]
+struct AstroTemplate<'a> {
+    /// The page around the scripts, with its expressions.
+    markup: Vec<&'a str>,
+    script_tags: Vec<&'a str>,
+    script_bodies: Vec<&'a str>,
+}
+
+fn astro_template(text: &str) -> AstroTemplate<'_> {
+    let mut template = AstroTemplate::default();
     for part in template_of(text).split("</script") {
         let (markup, scripts) = part.split_once("<script").unwrap_or((part, ""));
-        collect_loader_calls(markup, &mut imports)?;
+        template.markup.push(markup);
         for script in scripts.split("<script") {
             let (tag, body) = script.split_once('>').unwrap_or((script, ""));
-            imports.extend(bundled_script_source(&attributes(tag)));
+            template.script_tags.push(tag);
             if tag.ends_with('/') {
-                collect_loader_calls(body, &mut imports)?;
+                template.markup.push(body);
             } else {
-                collect_code(body, &mut imports)?;
+                template.script_bodies.push(body);
             }
         }
     }
-    finish(imports)
+    template
 }
+
+/// The parts of an Astro file to scan for the calls. A quote in the text of the page
+/// can hide what follows from a scan of the whole file, so the scripts and the calls
+/// in the markup are also parts on their own.
+fn astro_code<'a>(
+    text: &'a str,
+    template: &AstroTemplate<'a>,
+    callees: &[&[&str]],
+) -> Vec<&'a str> {
+    let calls = template
+        .markup
+        .iter()
+        .flat_map(|markup| callees.iter().flat_map(|callee| calls(markup, callee)));
+    std::iter::once(text)
+        .chain(template.script_bodies.iter().copied())
+        .chain(calls)
+        .collect()
+}
+
+/// Type arguments can precede the `(` of `import.meta.glob`.
+const LOADER_CALLEES: [&[&str]; 5] = [
+    &["import", "("],
+    &["import", ".", "defer", "("],
+    &["import", ".", "source", "("],
+    &["import", ".", "meta", ".", "glob"],
+    &["require", "("],
+];
 
 /// The text after the frontmatter.
 fn template_of(text: &str) -> &str {
@@ -71,25 +124,25 @@ fn template_of(text: &str) -> &str {
         .map_or(text, |(_, template)| template)
 }
 
-/// Reads each call such as `import("./a")` on its own, up to the next one.
-fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
-    for loader in [
-        "import.meta.glob",
-        "import",
-        "import.defer",
-        "import.source",
-        "require",
-    ] {
-        let mut end = markup.len();
-        for (start, _) in markup.rmatch_indices(loader) {
-            let arguments = markup[start + loader.len()..].trim_start();
-            if arguments.starts_with(['(', '<']) {
-                collect_code(&markup[start..end], imports)?;
-                end = start;
-            }
+/// Each call such as `import("./a")`, up to the next one. The callee is given as
+/// the words and the punctuation that can have spaces in between.
+fn calls<'a>(markup: &'a str, callee: &[&str]) -> Vec<&'a str> {
+    let mut end = markup.len();
+    let mut calls = Vec::new();
+    for (start, _) in markup.rmatch_indices(callee[0]) {
+        let (before, from_callee) = markup.split_at(start);
+        let is_member = before.ends_with('.') && !before.ends_with("...");
+        let is_longer_name =
+            before.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$'));
+        let arguments = callee.iter().try_fold(from_callee, |rest, part| {
+            rest.trim_start().strip_prefix(part)
+        });
+        if arguments.is_some() && !is_member && !is_longer_name {
+            calls.push(&markup[start..end]);
+            end = start;
         }
     }
-    Ok(())
+    calls
 }
 
 /// The names and the values, without quotes, of the attributes in a tag.
@@ -155,6 +208,64 @@ fn finish(mut imports: Vec<String>) -> Result<Vec<String>> {
         bail!("source import count exceeds the analysis planning limit");
     }
     Ok(imports)
+}
+
+/// The targets of the expressions that name a module or a file without loading
+/// it. `extractModuleReferences` in the Web worker gives these an edge.
+#[derive(Debug, Default)]
+pub(super) struct ModuleReferences {
+    /// From `require.resolve(x)` and `import.meta.resolve(x)`.
+    pub(super) modules: BTreeSet<String>,
+    /// From `new URL(x, import.meta.url)`, as relative paths.
+    pub(super) urls: BTreeSet<String>,
+}
+
+pub(super) fn extract_module_references(text: &str) -> Result<ModuleReferences> {
+    module_references_in([text])
+}
+
+/// Text between JSX tags can have a quote, as Astro markup can.
+pub(super) fn extract_jsx_module_references(text: &str) -> Result<ModuleReferences> {
+    let calls = REFERENCE_CALLEES
+        .iter()
+        .flat_map(|callee| calls(text, callee));
+    module_references_in(std::iter::once(text).chain(calls))
+}
+
+pub(super) fn extract_astro_module_references(text: &str) -> Result<ModuleReferences> {
+    module_references_in(astro_code(text, &astro_template(text), &REFERENCE_CALLEES))
+}
+
+fn module_references_in<'a>(parts: impl IntoIterator<Item = &'a str>) -> Result<ModuleReferences> {
+    let mut references = ModuleReferences::default();
+    for part in parts {
+        collect_module_references(part, &mut references)?;
+    }
+    Ok(references)
+}
+
+const REFERENCE_CALLEES: [&[&str]; 3] = [&NEW_URL, &IMPORT_META_RESOLVE, &REQUIRE_RESOLVE];
+const NEW_URL: [&str; 3] = ["new", "URL", "("];
+const IMPORT_META_RESOLVE: [&str; 6] = ["import", ".", "meta", ".", "resolve", "("];
+const REQUIRE_RESOLVE: [&str; 4] = ["require", ".", "resolve", "("];
+
+fn collect_module_references(text: &str, references: &mut ModuleReferences) -> Result<()> {
+    // Few sources need the second pass.
+    if !text.contains("resolve") && !(text.contains("URL") && text.contains("import")) {
+        return Ok(());
+    }
+    let mut tokens = Vec::new();
+    code_tokens(text, &mut 0, false, 0, &mut tokens, &mut Vec::new())?;
+    let starts = || {
+        (0..tokens.len())
+            .filter(|&index| !is_member(&tokens[..index]))
+            .map(|index| &tokens[index..])
+    };
+    references
+        .modules
+        .extend(starts().filter_map(resolved_module));
+    references.urls.extend(starts().filter_map(module_url));
+    Ok(())
 }
 
 fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
@@ -304,6 +415,75 @@ fn jsdoc_tag_modules(text: &str) -> Result<Vec<String>> {
     Ok(modules)
 }
 
+/// Whether the name after the tokens is one of a member, unlike what `...` spreads.
+fn is_member(before: &[Token<'_>]) -> bool {
+    let dots = before.iter().rev().take_while(|token| token.punct(b'.'));
+    dots.count() == 1
+}
+
+/// The module that `require.resolve` or `import.meta.resolve` names.
+fn resolved_module(tokens: &[Token<'_>]) -> Option<String> {
+    if let Some(arguments) = after(tokens, &REQUIRE_RESOLVE) {
+        return only_literal(arguments).map(str::to_owned);
+    }
+    let arguments = after(tokens, &IMPORT_META_RESOLVE)?;
+    let specifier = only_literal(arguments)?;
+    if specifier.starts_with('.') {
+        return relative_url_path(specifier);
+    }
+    let is_url = specifier.starts_with("data:") || specifier.starts_with("blob:");
+    (!is_url && specifier != "/").then(|| specifier.to_owned())
+}
+
+/// The only argument of a call. A second one changes where the search starts.
+fn only_literal<'t>(arguments: &'t [Token<'_>]) -> Option<&'t str> {
+    let [Token::Literal(specifier), end @ ..] = arguments else {
+        return None;
+    };
+    ends_arguments(end).then_some(specifier)
+}
+
+fn ends_arguments(tokens: &[Token<'_>]) -> bool {
+    after(tokens, &[")"]).is_some() || after(tokens, &[",", ")"]).is_some()
+}
+
+fn names_directory(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("" | "." | ".."))
+}
+
+fn module_url(tokens: &[Token<'_>]) -> Option<String> {
+    let [Token::Literal(url), base @ ..] = after(tokens, &NEW_URL)? else {
+        return None;
+    };
+    let end = after(base, &[",", "import", ".", "meta", ".", "url"])?;
+    ends_arguments(end).then(|| relative_url_path(url))?
+}
+
+/// The tokens that follow the given words and punctuation.
+fn after<'t, 'a>(tokens: &'t [Token<'a>], expected: &[&str]) -> Option<&'t [Token<'a>]> {
+    let (head, rest) = tokens.split_at_checked(expected.len())?;
+    let matches = head
+        .iter()
+        .zip(expected)
+        .all(|(token, text)| token.word(text) || text.bytes().eq(token.punctuation()));
+    matches.then_some(rest)
+}
+
+/// The specifier that leads to the same file as a URL relative to the module. No
+/// file has the name that a URL with a scheme gives.
+fn relative_url_path(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next()?;
+    if path.starts_with('/') || names_directory(path) {
+        return None;
+    }
+    let path = percent_decode(path).unwrap_or_else(|_| path.to_owned());
+    Some(if path.starts_with('.') {
+        path
+    } else {
+        format!("./{path}")
+    })
+}
+
 fn code_tokens<'a>(
     text: &'a str,
     at: &mut usize,
@@ -317,6 +497,9 @@ fn code_tokens<'a>(
     }
     let bytes = text.as_bytes();
     let mut braces = 0_usize;
+    // An apostrophe in JSX text closes nowhere. In the rest of such a line, `src/*.ts`
+    // can also be text, and a comment from there would hide the rest of the file.
+    let mut text_until = 0_usize;
     while *at < bytes.len() {
         let start = *at;
         let byte = bytes[*at];
@@ -332,7 +515,7 @@ fn code_tokens<'a>(
                     imports.extend(referenced_path(&text[start..*at]));
                 }
             }
-            b'/' if bytes.get(*at) == Some(&b'*') => {
+            b'/' if bytes.get(*at) == Some(&b'*') && start >= text_until => {
                 *at += 1;
                 let end = text[*at..].find("*/").map_or(bytes.len(), |end| *at + end);
                 if bytes.get(*at) == Some(&b'*') {
@@ -351,8 +534,15 @@ fn code_tokens<'a>(
                 *at = (end + 2).min(bytes.len());
             }
             b'\'' | b'"' => {
-                if let Some(value) = literal(text, at, byte) {
-                    tokens.push(Token::Literal(value));
+                let is_jsx_value = tokens.last().is_some_and(|token| token.punct(b'='));
+                match literal(text, at, byte, is_jsx_value) {
+                    Some(value) => tokens.push(Token::Literal(value)),
+                    None => {
+                        *at = start + 1;
+                        text_until = text[start..]
+                            .find('\n')
+                            .map_or(text.len(), |length| start + length);
+                    }
                 }
             }
             b'`' => {
@@ -479,13 +669,19 @@ fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
     }
 }
 
-fn literal(text: &str, at: &mut usize, quote: u8) -> Option<String> {
+/// The value of a string whose opening quote is before `at`. A line break ends a
+/// string without a closing quote, such as an apostrophe in JSX text, unless the
+/// string is the value of a JSX attribute.
+fn literal(text: &str, at: &mut usize, quote: u8, is_jsx_value: bool) -> Option<String> {
     let mut value = String::new();
     while *at < text.len() {
         let ch = text[*at..].chars().next()?;
         *at += ch.len_utf8();
         if ch as u32 == quote as u32 {
             return Some(value);
+        }
+        if ch == '\n' && !is_jsx_value {
+            return None;
         }
         if ch == '\\' {
             if let Some(ch) = escaped(text, at) {
@@ -720,15 +916,15 @@ mod tests {
     }
 
     #[test]
-    fn finds_what_an_astro_file_loads_after_an_apostrophe() -> Result<()> {
+    fn finds_what_an_astro_file_loads_after_a_quote_in_the_text() -> Result<()> {
         let imports = extract_astro(
             r#"---
 import Card from "./Card.astro";
 // Don't use import("./in-comment").
 ---
-<p>it's</p>
+<p>it's `</p>
 {ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}{import.meta.glob<{ default: import("./glob-types").Page }>("./globbed/*.astro")}
-<script src="./self-closing.ts" /><p>it's</p>{import("./after-script")}
+<script src="./self-closing.ts" /><p>it's `</p>{import("./after-script")}
 <script>import { track } from "./track"; import "./effect";</script>
 <script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>
 <script src="/src/root.ts?a=1&amp;b=2"></script>
@@ -762,6 +958,48 @@ import Card from "./Card.astro";
                 "/src/root.ts?a=1&b=2"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn finds_what_an_astro_file_names_without_loading_it() -> Result<()> {
+        let ModuleReferences { modules, urls } = extract_astro_module_references(
+            r#"---
+const worker = new URL("./frontmatter.ts", import.meta.url);
+---
+<p>it's `</p>
+{loader.require.resolve("member")}{[...require.resolve("spread")]}
+<img src={new URL("./new URL.png", import.meta.url).href} alt={new URL("/x", Astro.url)} />
+{import.meta.resolve("./import.ts")}{require . resolve("required")}{import.meta
+  .resolve("resolved")}
+<script src="./self-closing.ts" />{new
+  URL("./after-script.ts", import.meta.url)}
+<script>const text = "don't"; new Worker(new URL("./worker.ts", import.meta.url));</script>
+"#,
+        )?;
+        assert_eq!(
+            modules.iter().collect::<Vec<_>>(),
+            ["./import.ts", "required", "resolved", "spread"]
+        );
+        assert_eq!(
+            urls.iter().collect::<Vec<_>>(),
+            [
+                "./after-script.ts",
+                "./frontmatter.ts",
+                "./new URL.png",
+                "./worker.ts"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_glob_after_an_apostrophe_in_jsx_text_opens_no_comment() -> Result<()> {
+        let imports = extract(
+            "const a = <p>Don't edit src/*.ts</p>;\nconst b = <p>it's generated</p>;\nimport('./lazy');\n/* import('./old'); */",
+            true,
+        )?;
+        assert_eq!(imports, ["./lazy"]);
         Ok(())
     }
 

@@ -203,6 +203,16 @@ impl WebInputs {
         root_dirs
     }
 
+    /// Whether `rootDirs` or `moduleSuffixes` can lead a relative path of `source`
+    /// to a file that it does not spell.
+    pub(super) fn tries_other_paths(&self, source: &str) -> bool {
+        self.nearest(source)
+            .into_iter()
+            .flat_map(|(_, group)| group.projects_of(source))
+            .map(|project| &project.root_dirs)
+            .any(|roots| roots.has_module_suffixes || !roots.directories.is_empty())
+    }
+
     pub(super) fn source_config(&self, source: &str) -> Option<&str> {
         self.nearest(source).map(|(path, _)| path)
     }
@@ -434,6 +444,15 @@ pub(super) fn source_owner(
 /// The files an import of `path` may name, in TypeScript's lookup order.
 /// The worker also looks for `.astro` files.
 fn source_candidates(path: &str) -> Vec<String> {
+    let mut candidates = file_candidates(path);
+    for extension in ["ts", "tsx", "d.ts", "js", "jsx", "astro"] {
+        candidates.push(format!("{path}/index.{extension}"));
+    }
+    candidates
+}
+
+/// `path`, its source when it names compiled output, and `path` with an extension.
+pub(super) fn file_candidates(path: &str) -> Vec<String> {
     let mut candidates = vec![path.to_owned()];
     for (extension, source) in [
         (".js", ".ts"),
@@ -453,26 +472,10 @@ fn source_candidates(path: &str) -> Vec<String> {
             candidates.push(format!("{base}{source}"));
         }
     }
-    for suffix in [
-        ".ts",
-        ".tsx",
-        ".d.ts",
-        ".mts",
-        ".cts",
-        ".js",
-        ".jsx",
-        ".mjs",
-        ".cjs",
-        ".json",
-        ".astro",
-        "/index.ts",
-        "/index.tsx",
-        "/index.d.ts",
-        "/index.js",
-        "/index.jsx",
-        "/index.astro",
+    for extension in [
+        ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".astro",
     ] {
-        candidates.push(format!("{path}{suffix}"));
+        candidates.push(format!("{path}{extension}"));
     }
     candidates
 }

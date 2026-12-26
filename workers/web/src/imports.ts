@@ -346,7 +346,7 @@ export interface TypeScriptSyntaxToken {
 
 type Token = TypeScriptSyntaxToken;
 
-function span(
+export function span(
   source: string,
   startOffset: number,
   endOffset: number,
@@ -743,7 +743,7 @@ export function extractPotentialTypeScriptModuleSpecifiers(
   source: string,
   preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
 ): string[] {
-  const languageVariant = canContainJsx(absoluteFile) ? LanguageVariant.JSX : LanguageVariant.Standard;
+  const languageVariant = languageVariantOf(absoluteFile);
   const specifiers = new Set<string>();
   const tokens = preScannedTokensWithTrivia ?? scanTokens(source, languageVariant, false);
   for (const token of tokens) {
@@ -756,11 +756,11 @@ export function extractPotentialTypeScriptModuleSpecifiers(
   return [...specifiers].sort(compareUtf8);
 }
 
-function isStringToken(token: Token | undefined): token is Token {
+export function isStringToken(token: Token | undefined): token is Token {
   return token?.kind === SyntaxKind.StringLiteral || token?.kind === SyntaxKind.NoSubstitutionTemplateLiteral;
 }
 
-function matchingParen(tokens: readonly Token[], openIndex: number): number | null {
+export function matchingParen(tokens: readonly Token[], openIndex: number): number | null {
   let depth = 0;
   for (let index = openIndex; index < tokens.length; index += 1) {
     if (tokens[index]!.kind === SyntaxKind.OpenParenToken) depth += 1;
@@ -772,7 +772,7 @@ function matchingParen(tokens: readonly Token[], openIndex: number): number | nu
   return null;
 }
 
-function isMemberName(tokens: readonly Token[], index: number): boolean {
+export function isMemberName(tokens: readonly Token[], index: number): boolean {
   const previous = tokens[index - 1]?.kind;
   return previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken;
 }
@@ -1065,6 +1065,31 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   )) === index);
 }
 
+interface TokenizedSource {
+  readonly prepared: PreparedSource;
+  readonly tokens: readonly Token[];
+}
+
+/**
+ * Astro input is a masked script frontmatter even when the component body
+ * contains JSX-like markup. Files that can contain JSX must use the JSX
+ * lexical variant so closing tags and JSX tokens are not reinterpreted as JS.
+ */
+function languageVariantOf(filePath: string): LanguageVariant {
+  return canContainJsx(filePath) ? LanguageVariant.JSX : LanguageVariant.Standard;
+}
+
+export function tokenizeSource(
+  absoluteFile: string,
+  source: string,
+  preScannedTokens?: readonly TypeScriptSyntaxToken[],
+): TokenizedSource {
+  const prepared = prepareSource(absoluteFile, source);
+  const isAstro = path.extname(absoluteFile).toLowerCase() === ".astro";
+  const scanned = isAstro ? undefined : preScannedTokens;
+  return { prepared, tokens: scanned ?? scanTokens(prepared.input, languageVariantOf(absoluteFile)) };
+}
+
 interface ExtractedDependencies {
   dependencies: RawDependency[];
   parseErrors: Array<{ message: string; evidence: Evidence }>;
@@ -1100,30 +1125,47 @@ function templateCodeTokens(source: string, { kind, parts }: AstroTemplateCode):
     .map((token) => ({ ...token, start: token.start + start, end: token.end + start }));
 }
 
-function templateCodeDependencies(source: string, relativePath: string, code: AstroTemplateCode): ExtractedDependencies {
-  // The compiler removes the types from scripts and expressions, so both are TypeScript.
-  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], templateCodeTokens(source, code));
-  const isScript = code.kind === "script";
-  const extractor = isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR;
-  // Astro evaluates the expressions while it renders the page on the server.
-  const environment = runsOnlyIn(isScript ? "browser" : "server");
+/** A dependency of template code, with the extractor that found the code and the environment that runs it. */
+export function inAstroTemplate(kind: AstroTemplateCode["kind"], dependency: RawDependency): RawDependency {
+  const isScript = kind === "script";
   return {
-    dependencies: dependencies.map((dependency) => ({
-      ...dependency,
-      ...environment,
-      evidence: { ...dependency.evidence, ...extractor },
-    })),
+    ...dependency,
+    // Astro evaluates the expressions while it renders the page on the server.
+    ...runsOnlyIn(isScript ? "browser" : "server"),
+    evidence: { ...dependency.evidence, ...(isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR) },
+  };
+}
+
+interface TokenizedTemplateCode extends Pick<AstroTemplateCode, "kind"> {
+  readonly tokens: readonly Token[];
+}
+
+interface TokenizedAstroTemplate {
+  readonly code: readonly TokenizedTemplateCode[];
+  readonly scriptSources: readonly AstroScriptSource[];
+}
+
+/** The code outside the frontmatter. Empty unless the Astro compiler could read the source. */
+export function tokenizeAstroTemplate(source: string, root: RootNode | undefined): TokenizedAstroTemplate {
+  if (root === undefined) return { code: [], scriptSources: [] };
+  const { code, scriptSources } = collectAstroTemplateSources(root, source);
+  return { code: code.map((item) => ({ kind: item.kind, tokens: templateCodeTokens(source, item) })), scriptSources };
+}
+
+function templateCodeDependencies(source: string, relativePath: string, { kind, tokens }: TokenizedTemplateCode): ExtractedDependencies {
+  // The compiler removes the types from scripts and expressions, so both are TypeScript.
+  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], tokens);
+  return {
+    dependencies: dependencies.map((dependency) => inAstroTemplate(kind, dependency)),
     // Astro markup is not quite JSX, so errors in an expression say nothing.
-    parseErrors: isScript
-      ? parseErrors.map((error) => ({ ...error, evidence: { ...error.evidence, ...extractor } }))
+    parseErrors: kind === "script"
+      ? parseErrors.map((error) => ({ ...error, evidence: { ...error.evidence, ...ASTRO_SCRIPT_EXTRACTOR } }))
       : [],
   };
 }
 
-/** What the source loads outside the frontmatter. Empty unless the Astro compiler could read it. */
 function extractAstroTemplate(source: string, relativePath: string, root: RootNode | undefined): ExtractedDependencies {
-  if (root === undefined) return { dependencies: [], parseErrors: [] };
-  const { code, scriptSources } = collectAstroTemplateSources(root, source);
+  const { code, scriptSources } = tokenizeAstroTemplate(source, root);
   const extracted = code.map((item) => templateCodeDependencies(source, relativePath, item));
   return {
     dependencies: [
@@ -1142,16 +1184,7 @@ export function extractDependencies(
   preScannedTokens?: readonly TypeScriptSyntaxToken[],
   commentDependencies: readonly CommentDependency[] = [],
 ): ExtractedDependencies & { fallbackReason?: string } {
-  const prepared = prepareSource(absoluteFile, source);
-  const input = prepared.input;
-  const extension = path.extname(absoluteFile).toLowerCase();
-  // Astro input is a masked script frontmatter even when the component body
-  // contains JSX-like markup. Files that can contain JSX must use the JSX
-  // lexical variant so closing tags and JSX tokens are not reinterpreted as JS.
-  const languageVariant = canContainJsx(absoluteFile) ? LanguageVariant.JSX : LanguageVariant.Standard;
-  const tokens = preScannedTokens !== undefined && extension !== ".astro"
-    ? preScannedTokens
-    : scanTokens(input, languageVariant);
+  const { prepared, tokens } = tokenizeSource(absoluteFile, source, preScannedTokens);
   const dependencies: RawDependency[] = [];
   const matchedTypeOnlyRanges = new Set<number>();
   function add(
@@ -1448,7 +1481,7 @@ interface PackageEntrySelection {
 type ModuleResolutionKind = "import" | "require";
 
 function moduleResolutionKind(dependencyKind: string): ModuleResolutionKind {
-  return ["require", "require_call", "import_equals", "type_import_equals"].includes(dependencyKind)
+  return ["require", "require_call", "require_resolve", "import_equals", "type_import_equals"].includes(dependencyKind)
     ? "require"
     : "import";
 }
@@ -2485,9 +2518,9 @@ function conditionInEnvironment(condition: Condition, environment: ExecutionEnvi
   return combineConditions(frameworkEnvironmentCondition(environment), condition === WEB_CONDITION ? undefined : condition);
 }
 
-/** Records that only this environment loads the targets. */
-function limitToEnvironment(resolution: Resolution, environment: ExecutionEnvironment): Resolution {
-  return {
+/** Records that only the environment of the dependency, if it has one, uses the targets. */
+export function limitToEnvironment(resolution: Resolution, { environment }: Pick<RawDependency, "environment">): Resolution {
+  return environment === undefined ? resolution : {
     ...resolution,
     condition: conditionInEnvironment(resolution.condition ?? WEB_CONDITION, environment),
     targetConditions: targetConditionsOf(resolution).map((condition) => conditionInEnvironment(condition, environment)),
@@ -2647,10 +2680,6 @@ function projectsContaining({ root, references }: ProjectGroup, relativePath: st
   if (references.length === 0) return [root];
   const containing = [root, ...references].filter((project) => project.containsFile(relativePath));
   return containing.length === 0 ? [root] : containing;
-}
-
-function inEnvironment(resolution: Resolution, environment: ExecutionEnvironment | undefined): Resolution {
-  return environment === undefined ? resolution : limitToEnvironment(resolution, environment);
 }
 
 export class ModuleResolver {
@@ -3983,8 +4012,7 @@ export class ModuleResolver {
   }
 
   async resolve(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
-    const resolution = await this.#resolveCached(dependency, sourceFile, owner);
-    return inEnvironment(resolution, dependency.environment);
+    return limitToEnvironment(await this.#resolveCached(dependency, sourceFile, owner), dependency);
   }
 
   /** The closest one is first. */
@@ -4021,7 +4049,7 @@ export class ModuleResolver {
       const relative = normalizeRelative(path.relative(path.dirname(sourceFile), file));
       const specifier = relative.startsWith("../") ? relative : `./${relative}`;
       const resolution: Resolution = { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: file }], reason: null };
-      return { dependency: { ...dependency, specifier, literal: true }, resolution: inEnvironment(resolution, dependency.environment) };
+      return { dependency: { ...dependency, specifier, literal: true }, resolution: limitToEnvironment(resolution, dependency) };
     });
   }
 
