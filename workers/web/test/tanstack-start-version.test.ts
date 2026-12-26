@@ -67,17 +67,20 @@ test("without a lockfile, an open version is read as v1 with a report", async (c
 });
 
 test("the range decides, and the locked versions where it is open", () => {
-  const support = (range: string, versions: string[]): string => {
-    const dependencies = new Map([["@tanstack/start", { range, section: "dependencies" as DependencySection, installRange: range }]]);
+  const support = (range: string, versions: string[], installRange = range): string => {
+    const dependencies = new Map([["@tanstack/start", { range, section: "dependencies" as DependencySection, installRange }]]);
     return startVersion({ dependencies } as PackageRecord, () => versions).support;
   };
   const cases: Array<[string, string[], string]> = [
     [">=1.0.0 <2", [], "supported"], ["1.x", [], "supported"], ["1.1.0 - 1.9.0", [], "supported"], ["^1.2 || ~1.5.1", [], "supported"], ["v1.0.0-beta.2", [], "supported"],
     ["^0.9.0", [], "unsupported"], ["^2", ["1.170.3", "2.0.0"], "unsupported"], ["^1", ["1.170.3", "2.0.0"], "supported"], ["^2.0.0 <2.5.0", [], "unsupported"],
-    ["npm:@tanstack/react-start@^2.0.0", [], "unsupported"], ["npm:@tanstack/react-start@^1.0.0", [], "supported"], ["workspace:~1.2.0", [], "supported"], ["1.170.3+build.2", [], "supported"], ["~ 1.2", [], "supported"], ["workspace:*", ["1.170.3"], "supported"],
+    ["npm:@tanstack/react-start@^2.0.0", [], "unsupported"], ["npm:@tanstack/react-start@^1.0.0", [], "supported"], ["npm:^2.0.0", [], "unsupported"], ["workspace:@tanstack/react-start@^2.0.0", [], "unsupported"], ["workspace:~1.2.0", [], "supported"], ["1.170.3+build.2", [], "supported"], ["~ 1.2", [], "supported"], ["workspace:*", ["1.170.3"], "supported"],
     ["^1.0.0 || ^2.0.0", [], "assumed"], [">=2", [], "unsupported"], ["10.0.0", [], "unsupported"],
     ["", [], "assumed"], ["^1.0.0 || *", [], "assumed"], ["beta", [], "assumed"], ["https://example.com/start.tgz", ["https://example.com/start.tgz"], "assumed"],
     ["^1.0.0 || ^2.0.0", ["1.170.3"], "supported"], ["^1.0.0 || ^2.0.0", ["2.1.0"], "unsupported"], ["latest", ["1.170.3", "2.1.0"], "assumed"],
   ];
   for (const [range, versions, expected] of cases) assert.equal(support(range, versions), expected, `${range} ${versions.join()}`);
+  // An open peer range beside the version for development.
+  assert.equal(support("^1.0.0 || ^2.0.0", [], "^2.0.0"), "unsupported");
+  assert.equal(support("*", [], "^1.170.0"), "supported");
 });

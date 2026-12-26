@@ -50,8 +50,8 @@ function sharedSupport(areVersionOne: readonly boolean[]): StartVersion["support
 }
 
 function rangeSupport(declared: string): StartVersion["support"] {
-  // `npm:@tanstack/react-start@^1.170.0` and `workspace:^1.170.0` state a range too.
-  const range = declared.replace(/^(?:npm:@?[^@]+@|workspace:)/u, "");
+  // `npm:@tanstack/react-start@^1.170.0`, `npm:^1.170.0` and `workspace:^1.170.0` state a range too.
+  const range = declared.replace(/^(?:npm|workspace):(?:@?[^@]+@)?/u, "");
   const alternatives = range.split("||").map((alternative) => rangeBounds(alternative.trim()));
   return alternatives.includes(null) ? "assumed" : sharedSupport(alternatives.map((bounds) => isVersionOneRange(bounds!)));
 }
@@ -60,7 +60,9 @@ function rangeSupport(declared: string): StartVersion["support"] {
 export function startVersion(owner: PackageRecord, packageVersions: PackageVersions): StartVersion {
   const name = START_PACKAGES.find((candidate) => owner.dependencies.has(candidate));
   if (name === undefined) return { declared: "unknown", versions: [], support: "unsupported" };
-  const declared = owner.dependencies.get(name)!.range;
+  const { range, installRange } = owner.dependencies.get(name)!;
+  // A library can accept more versions than the one that it installs for itself.
+  const declared = rangeSupport(range) === "assumed" ? installRange : range;
   const support = rangeSupport(declared);
   if (support !== "assumed") return { declared, versions: [], support };
   // A locked URL or commit tells no version.
