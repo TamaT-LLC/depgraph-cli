@@ -79,7 +79,7 @@ function listedNames({ exportClause, moduleSpecifier }: ExportDeclaration): Arra
   });
 }
 
-function boundNames(name: BindingName): string[] {
+export function boundNames(name: BindingName): string[] {
   if (isIdentifier(name)) return [name.text];
   return name.elements.flatMap((element) => (isBindingElement(element) && element.name ? boundNames(element.name) : []));
 }
@@ -89,15 +89,28 @@ const isNamedDeclaration = (statement: Statement): statement is FunctionDeclarat
 );
 
 /** The names that a declaration adds to its file. */
-function declaredNames(statement: Statement): string[] {
+export function declaredNames(statement: Statement): string[] {
   if (isVariableStatement(statement)) return statement.declarationList.declarations.flatMap(({ name }) => boundNames(name));
   return isNamedDeclaration(statement) && statement.name ? [statement.name.text] : [];
 }
 
+/** The top-level statement that declares a name of a file. */
+export function declaringStatement({ statements }: SourceFile, name: string): Statement | undefined {
+  return statements.find((statement) => declaredNames(statement).includes(name));
+}
+
+/** The value that a top-level variable of a file starts with. */
+export function declaredValue(sourceFile: SourceFile, name: string): Expression | undefined {
+  const statement = declaringStatement(sourceFile, name);
+  const declarations = statement && isVariableStatement(statement) ? [...statement.declarationList.declarations] : [];
+  return declarations.find((declaration) => isIdentifier(declaration.name) && declaration.name.text === name)?.initializer;
+}
+
 function exportedDeclarations(statement: Statement): Array<[string, string]> {
-  // A default export has a local name that other files cannot use.
-  if (!hasModifier(statement, SyntaxKind.ExportKeyword) || hasModifier(statement, SyntaxKind.DefaultKeyword)) return [];
-  return declaredNames(statement).map((name) => [name, name]);
+  if (!hasModifier(statement, SyntaxKind.ExportKeyword)) return [];
+  // Other files cannot use the local name of a default export.
+  const isDefault = hasModifier(statement, SyntaxKind.DefaultKeyword);
+  return declaredNames(statement).map((name) => [isDefault ? "default" : name, name]);
 }
 
 export function isStarExport(statement: Statement): statement is ExportDeclaration {

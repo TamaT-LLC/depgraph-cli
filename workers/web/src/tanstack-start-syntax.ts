@@ -1,0 +1,204 @@
+import {
+  isArrayLiteralExpression,
+  isArrowFunction,
+  isBlock,
+  isCallExpression,
+  isFunctionDeclaration,
+  isFunctionExpression,
+  isIdentifier,
+  isMethodDeclaration,
+  isObjectLiteralExpression,
+  isPropertyAccessExpression,
+  isPropertyAssignment,
+  isReturnStatement,
+  isShorthandPropertyAssignment,
+  isSpreadAssignment,
+  isVariableStatement,
+  NodeFlags,
+  type ArrowFunction,
+  type Block,
+  type CallExpression,
+  type Expression,
+  type FunctionDeclaration,
+  type FunctionExpression,
+  type MethodDeclaration,
+  type Node,
+  type ObjectLiteralElementLike,
+  type ObjectLiteralExpression,
+  type ReturnStatement,
+  type SourceFile,
+  type SpreadAssignment,
+  type Statement,
+  type VariableDeclaration,
+} from "typescript/unstable/ast";
+import { propertyExpression, propertyName, withoutTypes } from "./tanstack-ast";
+import { callChain, type CallChain } from "./tanstack-call-chain";
+import { boundNames, declaredNames, type FileName } from "./tanstack-module-names";
+
+/** A variable whose value is a chain of calls, or a function that returns one. */
+export interface ChainDeclaration extends FileName, CallChain {
+  declaration: VariableDeclaration | FunctionDeclaration;
+  isConstant: boolean;
+  /** `const allow = (role) => createMiddleware()` makes a chain for each call. */
+  isFunction: boolean;
+}
+
+/** One HTTP method in the `server.handlers` of a route. */
+export interface RouteHandler {
+  method: string;
+  /** Null where no function is stated. */
+  handler: Node | null;
+  middleware: Expression | null;
+  node: Node;
+  /** The spreads beside the handler. They can add middleware. */
+  spreads: Node[];
+}
+
+type FunctionNode = ArrowFunction | FunctionExpression | FunctionDeclaration | MethodDeclaration;
+
+const isFunctionNode = (node: Node): node is FunctionNode => (
+  isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node) || isMethodDeclaration(node)
+);
+
+/** The `return` statements of a function body, without those of the functions inside it. */
+function returnsIn(node: Node): ReturnStatement[] {
+  const returns: ReturnStatement[] = isReturnStatement(node) ? [node] : [];
+  node.forEachChild((child) => { if (!isFunctionNode(child)) returns.push(...returnsIn(child)); });
+  return returns;
+}
+
+/** The value of the only `return`. With another one, or below an `if`, the value depends on running the code. */
+function blockValue(block: Block): Expression | null {
+  const returns = returnsIn(block);
+  const value = returns.length === 1 && block.statements.includes(returns[0]!) ? returns[0]!.expression : undefined;
+  return value ? withoutTypes(value) : null;
+}
+
+/** The value that a function returns in its body or in its only `return`. */
+function returnedValue(node: Node): Expression | null {
+  const body = isFunctionNode(node) ? node.body : undefined;
+  if (!body) return null;
+  return isBlock(body) ? blockValue(body) : withoutTypes(body);
+}
+
+export function asObject(value: Node | null | undefined): ObjectLiteralExpression | null {
+  const object = value && withoutTypes(value as Expression);
+  return object && isObjectLiteralExpression(object) ? object : null;
+}
+
+/** An object that is written in place, or that a function written in place returns. */
+export function returnedObject(value: Node | undefined): ObjectLiteralExpression | null {
+  return asObject((value && returnedValue(value)) ?? value);
+}
+
+/** A chain from a top-level name. The argument of a function can hide one. */
+function topLevelChain(call: CallExpression): CallChain | null {
+  const chain = callChain(call);
+  return chain && !isLocalName(call, chain.root) ? chain : null;
+}
+
+function chainOf(value: Node): Pick<ChainDeclaration, "root" | "steps" | "isFunction"> | null {
+  const returned = returnedValue(value);
+  const call = returned ?? value;
+  const chain = isCallExpression(call) ? topLevelChain(call) : null;
+  return chain && { ...chain, isFunction: returned !== null };
+}
+
+function variableChains(relativePath: string, statement: Statement): ChainDeclaration[] {
+  if (!isVariableStatement(statement)) return [];
+  const { declarationList } = statement;
+  const isConstant = (declarationList.flags & NodeFlags.Const) !== 0;
+  return declarationList.declarations.flatMap((declaration) => {
+    const { name, initializer } = declaration;
+    const chain = initializer && chainOf(withoutTypes(initializer));
+    return chain && isIdentifier(name) ? [{ ...chain, relativePath, name: name.text, declaration, isConstant }] : [];
+  });
+}
+
+function functionChains(relativePath: string, statement: Statement): ChainDeclaration[] {
+  if (!isFunctionDeclaration(statement) || !statement.name) return [];
+  const chain = chainOf(statement);
+  return chain ? [{ ...chain, relativePath, name: statement.name.text, declaration: statement, isConstant: true }] : [];
+}
+
+function localNames(scope: Node): string[] {
+  if (isFunctionNode(scope)) return scope.parameters.flatMap(({ name }) => boundNames(name));
+  return isBlock(scope) ? scope.statements.flatMap(declaredNames) : [];
+}
+
+/** Whether a function around a node binds the name. */
+export function isLocalName(node: Node, name: string): boolean {
+  for (let scope = node.parent; scope; scope = scope.parent) if (localNames(scope).includes(name)) return true;
+  return false;
+}
+
+/** The top-level names of a file that stand for a chain of calls. */
+export function chainDeclarations(relativePath: string, { statements }: SourceFile): ChainDeclaration[] {
+  return statements.flatMap((statement) => [...variableChains(relativePath, statement), ...functionChains(relativePath, statement)]);
+}
+
+/** The items of a list. Another expression stands for itself, because only running the code tells its items. */
+export function listItems(expression: Expression | null | undefined): Expression[] {
+  if (!expression) return [];
+  const list = withoutTypes(expression);
+  return isArrayLiteralExpression(list) ? [...list.elements] : [expression];
+}
+
+/** The value of `{ name: value }`, or the method of `{ name() {} }`. */
+function member(object: ObjectLiteralExpression, name: string): Node | null {
+  const value = propertyExpression(object, name);
+  if (value) return withoutTypes(value);
+  return object.properties.find((item) => isMethodDeclaration(item) && propertyName(item.name) === name) ?? null;
+}
+
+function statedHandler(item: Exclude<ObjectLiteralElementLike, SpreadAssignment>): Omit<RouteHandler, "method" | "node"> {
+  if (isShorthandPropertyAssignment(item)) return { handler: item.name, middleware: null, spreads: [] };
+  if (!isPropertyAssignment(item)) return { handler: item, middleware: null, spreads: [] };
+  const value = withoutTypes(item.initializer);
+  return isObjectLiteralExpression(value)
+    ? { handler: member(value, "handler"), middleware: propertyExpression(value, "middleware"), spreads: value.properties.filter(isSpreadAssignment) }
+    : { handler: value, middleware: null, spreads: [] };
+}
+
+function routeHandler(item: ObjectLiteralElementLike): RouteHandler | null {
+  if (isSpreadAssignment(item)) return null;
+  const method = propertyName(item.name);
+  return method === null ? null : { ...statedHandler(item), method, node: item };
+}
+
+function isCreateHandlers(callee: Expression): boolean {
+  const name = isPropertyAccessExpression(callee) ? callee.name : callee;
+  return isIdentifier(name) && name.text === "createHandlers";
+}
+
+/** The object of `{ GET }` or of `({ createHandlers }) => createHandlers({ GET })`. */
+function handlersObject(value: Node): ObjectLiteralExpression | null {
+  const stated = returnedValue(value) ?? value;
+  if (!isCallExpression(stated)) return asObject(stated);
+  return isCreateHandlers(stated.expression) ? asObject(stated.arguments[0]) : null;
+}
+
+export interface RouteHandlers {
+  handlers: RouteHandler[];
+  /** The parts that only running the code tells. */
+  unread: Node[];
+}
+
+function handlersIn(value: Node): RouteHandlers {
+  const object = handlersObject(value);
+  if (!object) return { handlers: [], unread: [value] };
+  return {
+    handlers: object.properties.flatMap((item) => routeHandler(item) ?? []),
+    unread: object.properties.flatMap((item) => routeHandler(item)?.spreads ?? [item]),
+  };
+}
+
+/** Reads the `server` option of a route. */
+export function routeHandlers(server: Expression | null): RouteHandlers {
+  if (!server) return { handlers: [], unread: [] };
+  const object = asObject(server);
+  if (!object) return { handlers: [], unread: [server] };
+  const value = member(object, "handlers");
+  const { handlers, unread } = value ? handlersIn(value) : { handlers: [], unread: [] };
+  return { handlers, unread: [...object.properties.filter(isSpreadAssignment), ...unread] };
+}

@@ -3373,7 +3373,12 @@ fn validate_framework_site_endpoints(
         "rpc_call" => matches!(source.kind.as_str(), "component" | "route" | "symbol"),
         "client_stub_for" => source.kind == "symbol",
         "handled_by" => matches!(source.kind.as_str(), "route" | "server_function"),
-        "uses_middleware" => matches!(source.kind.as_str(), "route" | "server_function"),
+        "uses_middleware" => {
+            matches!(
+                source.kind.as_str(),
+                "route" | "server_function" | "middleware"
+            )
+        }
         "implemented_by" | "declared_in" => {
             matches!(source.kind.as_str(), "component" | "server_function")
         }
