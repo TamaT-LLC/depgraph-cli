@@ -246,11 +246,28 @@ function decodedReference(reference: string): string {
   }
 }
 
-/** The directory or archive that a `file:`, `link:`, or `portal:` dependency names, or a relative directory. */
+/**
+ * The directory or archive that a `file:`, `link:`, or `portal:` dependency names,
+ * or a relative directory, which can follow `workspace:`. Yarn uses `workspace:.`
+ * for the package of the same name.
+ */
 export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
   if (isRelativeDirectory(declared)) return path.resolve(owner.absolutePath, declared);
-  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
+  const reference = declared.match(/^(?:file:|link:|portal:|workspace:(?=\.\.(?:\/|$)|\.\/[^/]))(.+)$/u)?.[1];
   return reference === undefined ? undefined : path.resolve(owner.absolutePath, decodedReference(reference));
+}
+
+/** The packages that a `workspace:` dependency names: `lib` for `"alias": "workspace:lib@*"`, otherwise its own name. */
+function namedWorkspacePackages(
+  owner: PackageRecord,
+  declared: string,
+  namedLocal: PackageRecord[],
+  allPackages: PackageRecord[],
+): PackageRecord[] {
+  const alias = declared.match(/^workspace:((?:@[^/@]+\/)?[^._/@][^/@]*)@[^/]*$/u)?.[1];
+  return alias === undefined
+    ? namedLocal
+    : allPackages.filter((record) => record.name === alias && record.workspaceRoot === owner.workspaceRoot);
 }
 
 function explicitLocalPackages(
@@ -259,10 +276,11 @@ function explicitLocalPackages(
   namedLocal: PackageRecord[],
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
-  if (declared.startsWith("workspace:")) return namedLocal;
   const target = declaredLocalPath(owner, declared);
-  if (target === undefined) return null;
-  return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  const atPath = target === undefined ? [] : allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  if (!declared.startsWith("workspace:")) return target === undefined ? null : atPath;
+  // Yarn matches the name, and counts a path from the root of the workspace.
+  return atPath.length > 0 ? atPath : namedWorkspacePackages(owner, declared, namedLocal, allPackages);
 }
 
 export function selectPackageInstallCandidates(

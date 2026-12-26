@@ -315,7 +315,7 @@ fn cyclic_configs_and_local_lock_entries_do_not_certify_external_imports() -> Re
 
 #[test]
 fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
-    for protocol in ["file:", "link:", "portal:", ""] {
+    for protocol in ["file:", "link:", "portal:", "workspace:", ""] {
         let temp = tempfile::tempdir()?;
         let app = json!({"name": "app", "dependencies": {"ext": format!("{protocol}../../ext")}});
         write(
@@ -347,6 +347,69 @@ fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
         assert!(app.unknown_dependencies, "{protocol}");
         // A change in the package has to reach the units that depend on it.
         assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let declared = [
+        ("alias", "workspace:lib@*", Some("packages/lib")),
+        ("scoped", "workspace:@x/util@^1.0.0", Some("packages/util")),
+        ("lib", "workspace:packages/lib", Some("packages/lib")),
+        ("tool", "workspace:./packages/tool", Some("packages/tool")),
+        (
+            "versioned",
+            "workspace:lib@v2/versioned",
+            Some("lib@v2/versioned"),
+        ),
+        ("root", "workspace:./", Some(".")),
+        ("missing", "workspace:absent@*", None),
+        ("@x/util", "workspace:absent@*", None),
+    ];
+    let dependencies = BTreeMap::from(declared.map(|(name, specifier, _)| (name, specifier)));
+    let app = json!({"name": "app", "dependencies": dependencies});
+    let root = r#"{"name":"root","workspaces":["packages/*","lib@v2/*"]}"#;
+    let versioned = r#"{"name":"versioned"}"#;
+    write(temp.path(), "package.json", root)?;
+    write(temp.path(), "index.ts", "export {};\n")?;
+    write(temp.path(), "lib@v2/versioned/package.json", versioned)?;
+    write(temp.path(), "lib@v2/versioned/index.ts", "export {};\n")?;
+    for (directory, manifest) in [
+        ("app", app.to_string()),
+        ("lib", r#"{"name":"lib"}"#.to_owned()),
+        ("util", r#"{"name":"@x/util"}"#.to_owned()),
+        ("tool", r#"{"name":"tool"}"#.to_owned()),
+    ] {
+        write(
+            temp.path(),
+            &format!("packages/{directory}/package.json"),
+            &manifest,
+        )?;
+        write(
+            temp.path(),
+            &format!("packages/{directory}/index.ts"),
+            "export {};\n",
+        )?;
+    }
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, "packages/app");
+    for (name, specifier, expected) in declared {
+        // Every member also refers to the root of its workspace as its context.
+        let mut declarations = references(app, name);
+        declarations.retain(|reference| reference.kind != AnalysisDependencyKind::Context);
+        let [reference] = declarations[..] else {
+            panic!("{specifier} has not exactly one reference");
+        };
+        let target = reference
+            .target_unit_id
+            .as_deref()
+            .and_then(|id| plan.unit(id))
+            .map(|unit| unit.unit_root.as_str());
+        assert_eq!(target, expected, "{name}: {specifier}");
+        let unknown = reference.resolution == AnalysisDependencyResolution::Unknown;
+        assert_eq!(unknown, expected.is_none(), "{name}: {specifier}");
     }
     Ok(())
 }
@@ -384,6 +447,7 @@ fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
         ("../", "ext/index.ts", Some("ext")),
         ("..", "ext/index.ts", Some("ext")),
         ("file:..", "ext/other/index.ts", None),
+        ("workspace:..", "ext/other/index.ts", None),
     ] {
         let temp = tempfile::tempdir()?;
         let app = json!({"name": "app", "dependencies": {"shared": specifier}});
@@ -391,7 +455,11 @@ fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
         write(temp.path(), "ext/package.json", root)?;
         write(temp.path(), "ext/app/package.json", &app.to_string())?;
         write(temp.path(), "ext/app/index.ts", "export {};\n")?;
-        write(temp.path(), "ext/other/package.json", r#"{"name":"other"}"#)?;
+        write(
+            temp.path(),
+            "ext/other/package.json",
+            r#"{"name":"shared"}"#,
+        )?;
         write(temp.path(), source, "export {};\n")?;
         let plan = plan(temp.path())?;
         let [shared] = references(executable(&plan, "ext/app"), "shared")[..] else {

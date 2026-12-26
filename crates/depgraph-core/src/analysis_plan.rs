@@ -1106,6 +1106,9 @@ struct RawDependency {
     version: Option<String>,
     kind: AnalysisDependencyKind,
     local_path: Option<String>,
+    /// The package that a Web `workspace:` declaration names, for example `lib`
+    /// in `workspace:lib@*`. A path comes first when a package is there.
+    workspace_name: Option<String>,
     evidence_path: String,
     external_hint: bool,
 }
@@ -1606,6 +1609,7 @@ fn parse_cargo_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .map(|_| AnalysisDependencyKind::LocalPath)
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
                     local_path,
+                    workspace_name: None,
                     evidence_path: path.to_owned(),
                     external_hint,
                 });
@@ -1665,6 +1669,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         version: fields.get(1).map(|value| (*value).to_owned()),
                         kind: AnalysisDependencyKind::ManifestDependency,
                         local_path: None,
+                        workspace_name: None,
                         evidence_path: path.to_owned(),
                         external_hint: true,
                     });
@@ -1681,6 +1686,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                 version: fields.get(2).map(|value| (*value).to_owned()),
                 kind: AnalysisDependencyKind::ManifestDependency,
                 local_path: None,
+                workspace_name: None,
                 evidence_path: path.to_owned(),
                 external_hint: true,
             }),
@@ -2095,16 +2101,42 @@ fn is_package_archive(path: &str) -> bool {
         .any(|extension| path.ends_with(extension))
 }
 
+fn is_relative_path(path: &str) -> bool {
+    matches!(path.split('/').next(), Some("." | ".."))
+}
+
 /// The path in a declaration of a local directory or archive. Package managers
 /// read `../lib` as `file:../lib`, while a bare `./lib.tgz` stays external.
 /// `declaredLocalPath` in the Web worker applies the same rule.
 fn web_local_path(specifier: &str) -> Option<&str> {
-    if matches!(specifier.split('/').next(), Some("." | "..")) {
+    if let Some(path) = specifier.strip_prefix("workspace:") {
+        return (path.trim_end_matches('/') != "." && is_relative_path(path)).then_some(path);
+    }
+    if is_relative_path(specifier) {
         return (!is_package_archive(specifier)).then_some(specifier);
     }
     ["file:", "link:", "portal:"]
         .iter()
         .find_map(|protocol| specifier.strip_prefix(protocol))
+}
+
+fn web_workspace_name<'a>(name: &'a str, specifier: &'a str) -> Option<&'a str> {
+    let declared = specifier.strip_prefix("workspace:")?;
+    Some(workspace_alias_target(declared).unwrap_or(name))
+}
+
+/// `lib` in the declaration `"alias": "workspace:lib@*"`.
+/// `namedWorkspacePackages` in the Web worker applies the same rule.
+fn workspace_alias_target(declared: &str) -> Option<&str> {
+    let base = if declared.starts_with('@') {
+        declared.find('/')? + 1
+    } else {
+        0
+    };
+    let end = base + declared[base..].find('@')?;
+    let is_name =
+        end > base && !declared[base..].starts_with(['.', '_']) && !declared[base..].contains('/');
+    is_name.then_some(&declared[..end])
 }
 
 fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
@@ -2157,6 +2189,7 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
                     external_hint: local_path.is_none() && !specifier.starts_with("workspace:"),
                     local_path,
+                    workspace_name: web_workspace_name(name, specifier).map(str::to_owned),
                     evidence_path: path.to_owned(),
                 });
             }
@@ -2378,6 +2411,12 @@ fn resolve_manifest_dependency(
     if let Some(local_path) = raw.local_path.as_deref()
         && let Some(manifest_path) =
             relative_manifest_path(manifest.adapter, &manifest.path, local_path)
+        // Yarn matches the name, and counts a path from the workspace root.
+        && (raw.workspace_name.is_none()
+            || units.iter().any(|unit| {
+                unit.adapter == AnalysisAdapter::Web
+                    && unit.unit_root == parent_directory(&manifest_path)
+            }))
     {
         target = match manifest.adapter {
             AnalysisAdapter::Rust => manifest_to_package_id.get(&manifest_path).cloned(),
@@ -2402,10 +2441,8 @@ fn resolve_manifest_dependency(
         let scope = find_manifest_owner(manifest, units)
             .and_then(|id| web_resolution.scopes.get(&id).cloned())
             .unwrap_or_else(|| parent_directory(&manifest.path).to_owned());
-        if let Some(ids) = web_resolution
-            .name_index
-            .get(&(scope, raw.specifier.clone()))
-        {
+        let name = raw.workspace_name.as_ref().unwrap_or(&raw.specifier);
+        if let Some(ids) = web_resolution.name_index.get(&(scope, name.clone())) {
             if ids.len() == 1 {
                 target = ids.first().cloned();
                 resolution = AnalysisDependencyResolution::Resolved;
