@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 `depgraph`は、コードの依存関係をグラフにして、「この変更でどこが壊れうるか」「なぜこのファイルがあのファイルに依存しているか」を根拠付きで答えるCLIです。
-Rust・Go・TypeScript/JavaScriptと、Next.js・Astro・TanStackのルートを1つのグラフで扱います。
+Rust・Go・TypeScript/JavaScript・Pythonと、Next.js・Astro・TanStackのルートを1つのグラフで扱います。
 手元のマシンで動き、プロジェクトのコードは実行しません。
 
 ## こんなときに役立ちます
@@ -71,12 +71,15 @@ depgraph why path:src/app/checkout/page.tsx path:src/lib/cart.ts
 | このファイルを使っているもの | `depgraph dependents path:src/app.ts --transitive` |
 | AがBに依存している理由 | `depgraph why path:src/app.ts path:src/lib/db.ts` |
 | 変更の影響範囲 | `depgraph impact path:src/app.ts --changed origin/main` |
+| 削除前の依存元 | `depgraph deleted-impact --base-scan-id name:before --target-scan-id current` |
+| 変更で影響を受けるテスト | `depgraph affected-tests --changed origin/main` |
 | 解析できなかった箇所 | `depgraph unresolved` |
 | 解析の状態 | `depgraph doctor` |
 | グラフの共有 | `depgraph export --format mermaid > graph.mmd` |
 
 コマンドには、調べたい対象を指定する「セレクター」を渡します。
 
+- `file:src/app.ts`は、リポジトリ内の相対パスに完全一致するファイルを指定します。
 - `path:src/app.ts`は、リポジトリ内のパスでファイルを指定します。
 - `package:example`は、workspaceのパッケージを名前で指定します。
 - `id:<stable-id>`は、depgraphが表示したIDでそのまま指定します。名前が複数の対象に当てはまるときに使います。
@@ -136,6 +139,7 @@ v0.6.1で発生を確認し、v0.6.4では接続できることを確認して�
 | Rust | Cargoワークスペース、パッケージ、ターゲット、モジュール、インポート、再エクスポート、シンボル、型、型利用、確定呼び出し、呼び出し候補 |
 | Go | ワークスペース、モジュール、パッケージ派生形、ビルド条件、インポート、シンボル、型、ジェネリック実体、直接呼び出し、呼び出し候補、cgo境界 |
 | TypeScriptとJavaScript | npm、pnpm、Yarn、Bunワークスペース、パッケージ、ファイル、シンボル、型、インポート、再エクスポート、型利用、確定呼び出し、呼び出し候補 |
+| Python | パッケージ依存宣言（`pyproject.toml`・`setup.cfg`・`requirements*.txt`）、ファイル、トップレベルの関数とクラス、静的解析によるインポート（`python3` 3.11以上を使用、プロジェクトコードは実行・importしない、Windowsは非対応） |
 | Next.js | App RouterとPages Router、ルートコンポーネント、描画関係、親ルート、クライアント／サーバー境界、静的に解決できる動的コンポーネント |
 | Astro | ページ、エンドポイント、コンポーネント、ハイドレーション境界、フロントマターのインポート、コンテンツコレクション、アセット |
 | TanStack Router | ファイルルート、コードルート、仮想ルート、生成済みルートツリー、ローダー、`beforeLoad`、遅延ルート、コンテキスト、ルートマスク |
@@ -149,6 +153,7 @@ depgraphは依存先を推測で決めません。
 ## インストール
 
 `v0.8.0`は、Linux x86-64、Linux ARM64、macOS Apple Silicon、Windows x86-64向けの4ターゲットを提供します。
+macOSではGoワーカーをGo 1.27でビルドするため、macOS 13以降が必要です。
 Intel macOSには対応していません。
 
 - **Homebrew**（macOS Apple Silicon / Linux）：`brew install tamat-llc/tap/depgraph`
@@ -190,9 +195,9 @@ Intel macOSには対応していません。
 
 ## プロジェクトの状況と公開コラボレーション
 
-現在のサポート対象は、公開済み`v0.6.4`リリースです。
+現在のサポート対象は、公開済み`v0.8.0`リリースです。
 そのtagより後の`main`の変更は開発版として扱います。
-次のリリースの変更と移行手順は[`v0.8.0`リリースノート](docs/releases/v0.8.0.md)を参照してください。
+`v0.8.0`の変更内容と移行手順は[`v0.8.0`リリースノート](docs/releases/v0.8.0.md)を参照してください。
 製品サポートはベストエフォートであり、応答時間や解決時間のSLAは設けていません。
 
 利用上の質問と不具合報告は[SUPPORT.md](SUPPORT.md)の案内に従ってください。

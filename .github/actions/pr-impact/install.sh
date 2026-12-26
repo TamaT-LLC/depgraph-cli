@@ -3,7 +3,7 @@
 # the path of the extracted binary. Inputs arrive through the environment so
 # the composite action never interpolates workflow expressions into a script.
 #
-#   DEPGRAPH_VERSION  release version without the leading "v" (e.g. 0.6.4)
+#   DEPGRAPH_VERSION  release version without the leading "v" (e.g. 0.8.0)
 #   GH_TOKEN          token for `gh release download`
 #   RUNNER_TEMP       scratch root (falls back to TMPDIR)
 #   GITHUB_OUTPUT     optional; receives `depgraph-path=<binary>`
