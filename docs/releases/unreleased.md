@@ -23,3 +23,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 根拠は、npm の `package-lock.json` と `npm-shrinkwrap.json` の `link: true`、Yarn 2 以降の `yarn.lock` で宣言と同じ範囲を持つ項目の `workspace:`、Bun の `bun.lock` の `workspace:` です。npm と Bun では、import 元のパッケージに最も近いインストール先を見ます。
 - lockfile がないとき、最も近いインストール先が外部のパッケージのとき、`package.json` の範囲やパッケージの版を変えたあとに lockfile を更新していないときは、これまでどおり候補を残します。ルートの `overrides` か `resolutions` にあるパッケージ、範囲を `catalog:` と書いた依存、Yarn で `peerDependencies` だけに書いたパッケージも同じです。Yarn 1 の `yarn.lock` は workspace のパッケージを記録しないので、対象外です。
 - Bun の `workspace:` の項目を、外部パッケージとして扱わなくなりました。
+
+## npm の lockfile の置き場所から、使うパッケージを 1 件に決める
+
+- `package-lock.json` と `npm-shrinkwrap.json` の `packages` で、import 元のパッケージに最も近い `node_modules` にあるものだけを `exact` にします（#728）。これまでは、同じ版が 2 か所に入っていると、使わないほうの置き場所も候補に残していました。`npm:` の別名の依存も、同じ規則で `exact` になります。
+- ルートの `package.json` の `overrides` で、宣言した範囲の外の版に固定した依存も、lockfile にある版に結び付けます。理由は `package_instance_from_lockfile_override` です。これまでは `npm:ms@^2.1.0` のように、宣言の範囲を版にした、実在しないパッケージを出していました。範囲に合う版を選んだときの理由は `package_instance_from_lockfile_importer` です。
+- `package.json` の範囲を変えたあとに lockfile を更新していないとき、範囲に合う同じ名前のパッケージが workspace にあるとき、lockfileVersion 1 のときの扱いは変わりません。`overrides` にあるパッケージは、`overrides` のすべての値が lockfile の版と合わなければ、この規則を使いません。どの import 元のどの範囲に向けた値かは見分けません。`<=2` や `1.0.0 - 2.0.0` のように読めない範囲は、合うものとして扱います。
