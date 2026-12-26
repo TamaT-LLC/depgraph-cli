@@ -36,6 +36,7 @@ pub mod http_operation_correlation;
 pub mod impact;
 pub mod import_evidence;
 pub mod incremental;
+mod known_checkpoint;
 mod partial_snapshot;
 pub mod policy;
 mod policy_engine;

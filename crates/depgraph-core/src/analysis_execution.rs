@@ -36,8 +36,9 @@ use crate::{
     cache::ToolFingerprintMemo,
     cancellation::CancellationToken,
     config::{Config, ScanConfig},
+    known_checkpoint::{KnownCheckpoint, KnownCheckpoints, UnitOutput, UnreadResult},
     repository_inventory::{InventoryFilter, SCAN_FILTER},
-    rust_unit_inputs::include_targets_are_unchanged,
+    rust_unit_inputs::{include_targets, includes_are_unchanged},
     scan::ScanCacheMode,
     worker::{
         AdapterKind, GO_BUILD_CACHE_ENV, WEB_SCAN_CACHE_ENV, WorkerEvents, WorkerOutput,
@@ -599,6 +600,50 @@ where
         .await
 }
 
+/// Same as [`execute_analysis_units`], but a checkpoint in `known` that still
+/// holds the same bytes is not read. `consume` also gets what a later scan has
+/// to know of the checkpoint of each result. The caller prunes the checkpoints
+/// once it has read those that it needs.
+pub(crate) async fn execute_analysis_units_with_known<F, V>(
+    store: &mut Store,
+    context: &AnalysisExecutionContext<'_>,
+    work: Vec<AnalysisWorkItem>,
+    consume: F,
+    validate_inputs: V,
+    known: Option<&KnownCheckpoints>,
+) -> Result<AnalysisExecutionProgress>
+where
+    F: FnMut(&mut Store, &str, UnitOutput, Option<Arc<KnownCheckpoint>>) -> Result<bool>,
+    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool + Send + Sync,
+{
+    let options = ExecutionOptions {
+        verify_checkpoints: must_verify_checkpoints(),
+        known,
+        ..ExecutionOptions::default()
+    };
+    let clock = MonotonicAnalysisClock;
+    run_schedule(
+        store,
+        context,
+        work,
+        &clock,
+        consume,
+        validate_inputs,
+        options,
+    )
+    .await
+}
+
+/// Whether a checkpoint hit still runs, to compare both.
+fn must_verify_checkpoints() -> bool {
+    let is_requested = std::env::var("DEPGRAPH_VERIFY_CHECKPOINTS").as_deref() == Ok("1");
+    #[cfg(test)]
+    let is_requested = TEST_VERIFY_CHECKPOINTS
+        .try_with(|&v| v)
+        .unwrap_or(is_requested);
+    is_requested
+}
+
 #[cfg(test)]
 tokio::task_local! {
     // 並列テストのプロセス環境を変更せず、実スキャンで検証経路を通す。
@@ -621,11 +666,6 @@ where
     V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool + Send + Sync,
 {
     let clock = MonotonicAnalysisClock;
-    let verify_checkpoints = std::env::var("DEPGRAPH_VERIFY_CHECKPOINTS").as_deref() == Ok("1");
-    #[cfg(test)]
-    let verify_checkpoints = TEST_VERIFY_CHECKPOINTS
-        .try_with(|&v| v)
-        .unwrap_or(verify_checkpoints);
     execute_analysis_units_with_clock(
         store,
         context,
@@ -635,7 +675,8 @@ where
         validate_inputs,
         ExecutionOptions {
             retained_typed,
-            verify_checkpoints,
+            verify_checkpoints: must_verify_checkpoints(),
+            known: None,
         },
     )
     .await
@@ -678,42 +719,61 @@ enum UnitTaskResult {
 
 /// A stored result that takes the place of a run.
 struct UnitReplay {
-    output: WorkerOutput,
-    reusability: CheckpointReusability,
-    diagnosis: AnalysisUnitDiagnosis,
+    /// Without the events unless they had to be read.
+    output: Option<WorkerOutput>,
+    known: Arc<KnownCheckpoint>,
 }
 
 /// Reads the checkpoint of `item` and checks it like the output of a worker.
-fn replay_unit(
+/// The files that a Rust unit includes may have changed nevertheless.
+pub(crate) fn read_checkpoint(
     item: &AnalysisWorkItem,
     checkpoints: &UnitCheckpointStore,
     root: &Path,
     scan_id: &str,
     config: &ScanConfig,
-) -> Option<UnitReplay> {
-    let raw = checkpoints
-        .read_raw(item.checkpoint_key.as_ref()?)
+) -> Option<(WorkerOutput, KnownCheckpoint)> {
+    let (raw, payload_digest) = checkpoints
+        .read_raw_with_digest(item.checkpoint_key.as_ref()?)
         .ok()
         .flatten()?;
     let output = replay_analysis_checkpoint_raw(raw, &item.spec, root, scan_id, config).ok()?;
     validate_unit_output(item, &output, true).ok()?;
-    if item.spec.adapter == AdapterKind::Rust
-        && !include_targets_are_unchanged(root, &output.events)
-    {
+    let (reusability, diagnosis) = assess_output(item.request.as_ref(), &output);
+    if !reusability.reusable() {
         return None;
     }
-    let (reusability, diagnosis) = assess_output(item.request.as_ref(), &output);
-    reusability.reusable().then_some(UnitReplay {
-        output,
-        reusability,
-        diagnosis,
-    })
+    let known = known_checkpoint(&output, payload_digest, &reusability, &diagnosis);
+    Some((output, known))
+}
+
+/// What a later scan has to know of the output if its checkpoint is unchanged.
+fn known_checkpoint(
+    output: &WorkerOutput,
+    payload_digest: String,
+    reusability: &CheckpointReusability,
+    diagnosis: &AnalysisUnitDiagnosis,
+) -> KnownCheckpoint {
+    KnownCheckpoint {
+        payload_digest,
+        protocol_events: output.events.len() as u64,
+        loader: loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>()),
+        worker_facts: diagnosis.worker.clone(),
+        examples: diagnosis.examples.clone(),
+        is_partial: *reusability == CheckpointReusability::Partial,
+        include_targets: if output.adapter == AdapterKind::Rust {
+            include_targets(&output.events)
+        } else {
+            Vec::new()
+        },
+    }
 }
 
 #[derive(Default)]
 struct ExecutionOptions<'a> {
     retained_typed: &'a [TypedReferenceFingerprint],
     verify_checkpoints: bool,
+    known: Option<&'a KnownCheckpoints>,
 }
 
 async fn execute_analysis_units_with_clock<F, V>(
@@ -727,6 +787,34 @@ async fn execute_analysis_units_with_clock<F, V>(
 ) -> Result<AnalysisExecutionProgress>
 where
     F: FnMut(&mut Store, &str, WorkerOutput) -> Result<bool>,
+    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool + Send + Sync,
+{
+    let consume = |store: &mut Store, unit_id: &str, output: UnitOutput, _| {
+        consume(store, unit_id, output.read(context))
+    };
+    run_schedule(
+        store,
+        context,
+        work,
+        clock,
+        consume,
+        validate_inputs,
+        options,
+    )
+    .await
+}
+
+async fn run_schedule<F, V>(
+    store: &mut Store,
+    context: &AnalysisExecutionContext<'_>,
+    work: Vec<AnalysisWorkItem>,
+    clock: &dyn AnalysisClock,
+    mut consume: F,
+    validate_inputs: V,
+    options: ExecutionOptions<'_>,
+) -> Result<AnalysisExecutionProgress>
+where
+    F: FnMut(&mut Store, &str, UnitOutput, Option<Arc<KnownCheckpoint>>) -> Result<bool>,
     V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool + Send + Sync,
 {
     let AnalysisExecutionContext {
@@ -750,7 +838,7 @@ where
         None
     };
     let checkpoint_pruning = CheckpointPruneGuard {
-        checkpoints: checkpoints.clone(),
+        checkpoints: checkpoints.clone().filter(|_| options.known.is_none()),
         dirty: false,
     };
     let budget = AnalysisBudget::start(config.scan.total_budget_seconds, clock);
@@ -838,11 +926,12 @@ where
                 output,
                 reused,
                 staged,
+                known,
             }) = result
             {
-                schedule.note_output(index, reused, &output);
+                schedule.note_output(index, reused, &output, known.as_deref());
                 let (complete, advanced) =
-                    schedule.work_beside(|| consume(store, &unit_id, output));
+                    schedule.work_beside(|| consume(store, &unit_id, output, known));
                 schedule.finish_ingestion(index, &unit_id, reused, staged, complete?);
                 advanced?;
             } else {
@@ -901,9 +990,11 @@ impl Drop for CheckpointPruneGuard {
 /// What the Store takes of a unit.
 struct UnitResult {
     unit_id: String,
-    output: WorkerOutput,
+    output: UnitOutput,
     reused: bool,
     staged: Option<StagedUnitCheckpoint>,
+    /// What its checkpoint holds, unless it has none.
+    known: Option<Arc<KnownCheckpoint>>,
 }
 
 /// `None` for a unit that never started because the scan was cancelled first.
@@ -1013,12 +1104,28 @@ where
         tracing::info!(unit_id = unit.unit_id, "analysis unit started");
     }
 
-    fn note_output(&mut self, index: usize, reused: bool, output: &WorkerOutput) {
-        self.read_witness.record_answers(index, reused, output);
+    fn note_output(
+        &mut self,
+        index: usize,
+        reused: bool,
+        output: &UnitOutput,
+        known: Option<&KnownCheckpoint>,
+    ) {
         let unit = &mut self.progress.units[index];
-        unit.protocol_events = output.events.len() as u64;
-        unit.loader =
-            loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>());
+        if let Some(known) = known {
+            unit.protocol_events = known.protocol_events;
+            unit.loader.clone_from(&known.loader);
+        }
+        // Only a unit that ran can have answered queries.
+        let UnitOutput::Read(output) = output else {
+            return;
+        };
+        self.read_witness.record_answers(index, reused, output);
+        if known.is_none() {
+            let profiles = output.events.named("profile_declared").collect::<Vec<_>>();
+            unit.protocol_events = output.events.len() as u64;
+            unit.loader = loader_observations(&profiles);
+        }
         if let Some(bytes) = output.peak_memory_bytes {
             unit.loader
                 .insert(WORKER_PEAK_MEMORY_KEY.to_owned(), bytes.to_string());
@@ -1171,12 +1278,29 @@ where
         let scan_config = self.context.config.scan.clone();
         let cancellation = self.context.cancellation.clone();
         let verify_checkpoints = self.options.verify_checkpoints;
+        let known = (self.options.known.filter(|_| !verify_checkpoints))
+            .and_then(|known| known.of(&item.unit_id));
         let task = self.running.spawn(async move {
             if !slot.start(&cancellation).await {
                 return None;
             }
             let replay = tokio::task::spawn_blocking(move || {
-                let replay = replay_unit(&item, &checkpoints, &root, &scan_id, &scan_config);
+                let replay = known
+                    .filter(|known| known.is_unchanged(&item, &checkpoints, &root))
+                    .map(|known| UnitReplay {
+                        output: None,
+                        known,
+                    })
+                    .or_else(|| {
+                        read_checkpoint(&item, &checkpoints, &root, &scan_id, &scan_config)
+                            .filter(|(_, known)| {
+                                includes_are_unchanged(&root, &known.include_targets)
+                            })
+                            .map(|(output, known)| UnitReplay {
+                                output: Some(output),
+                                known: Arc::new(known),
+                            })
+                    });
                 (item, replay)
             });
             let (item, replay) = match replay.await {
@@ -1185,12 +1309,13 @@ where
             };
             let result = match replay {
                 Some(replay) if !verify_checkpoints => {
-                    slot.finish(replay.output.memory_bytes());
+                    slot.finish(replay.output.as_ref().map_or(0, WorkerOutput::memory_bytes));
                     UnitTaskResult::Replay(replay)
                 }
                 replay => UnitTaskResult::NotReplayed {
                     expected_digest: replay
-                        .map(|replay| verification_digest(&replay.output.events)),
+                        .and_then(|replay| replay.output)
+                        .map(|output| verification_digest(&output.events)),
                 },
             };
             Some((item, result))
@@ -1370,7 +1495,7 @@ where
                 return Ok(());
             }
             Ok(Some((item, UnitTaskResult::Replay(replay)))) => {
-                Some(self.finish_replay(index, item, replay))
+                Some(self.finish_replay(index, item, replay)?)
             }
             Ok(Some((
                 item,
@@ -1394,9 +1519,10 @@ where
                 });
                 Some(UnitResult {
                     unit_id,
-                    output: failed_task_output(adapter, &error),
+                    output: UnitOutput::Read(failed_task_output(adapter, &error)),
                     reused: false,
                     staged: None,
+                    known: None,
                 })
             }
         };
@@ -1413,21 +1539,40 @@ where
         index: usize,
         item: AnalysisWorkItem,
         replay: UnitReplay,
-    ) -> UnitResult {
+    ) -> Result<UnitResult> {
+        let UnitReplay { output, known } = replay;
+        let reusability = if known.is_partial {
+            CheckpointReusability::Partial
+        } else {
+            CheckpointReusability::Complete
+        };
         self.progress.units[index].diagnosis = Some(AnalysisUnitDiagnosis {
-            checkpoint: checkpoint_disposition(true, &replay.reusability),
-            ..replay.diagnosis
+            checkpoint: checkpoint_disposition(true, &reusability),
+            worker: known.worker_facts.clone(),
+            examples: known.examples.clone(),
+            ..AnalysisUnitDiagnosis::default()
         });
         refresh_index(&item, self.checkpoints.as_deref());
         if let Some(record) = key_record(&item) {
             self.key_records.insert(index, record);
         }
-        UnitResult {
-            unit_id: item.unit_id,
-            output: replay.output,
+        let unit_id = item.unit_id.clone();
+        let output = match output {
+            Some(output) => UnitOutput::Read(output),
+            None => UnitOutput::Unread(Box::new(UnreadResult {
+                item,
+                known: Arc::clone(&known),
+                checkpoints: (self.checkpoints.clone())
+                    .context("a unit was replayed without checkpoints")?,
+            })),
+        };
+        Ok(UnitResult {
+            unit_id,
+            output,
             reused: true,
             staged: None,
-        }
+            known: Some(known),
+        })
     }
 
     /// Checks the output of a worker, and prepares its checkpoint.
@@ -1518,12 +1663,20 @@ where
                 key_records.insert(index, record);
             }
         }
+        let known = staged
+            .as_ref()
+            .filter(|_| self.options.known.is_some())
+            .map(|staged| {
+                let digest = staged.payload_digest.clone();
+                Arc::new(known_checkpoint(&output, digest, &reusability, &diagnosis))
+            });
         progress.units[index].diagnosis = Some(diagnosis);
         Ok(UnitResult {
             unit_id: item.unit_id,
-            output,
+            output: UnitOutput::Read(output),
             reused: false,
             staged,
+            known,
         })
     }
 
@@ -1574,18 +1727,13 @@ where
 
 fn failed_task_output(adapter: AdapterKind, error: &JoinError) -> WorkerOutput {
     WorkerOutput {
-        adapter,
-        events: WorkerEvents::default(),
-        stderr: String::new(),
-        stderr_truncated: false,
         error: Some(format!("analysis unit task failed: {error}")),
         failure_kind: Some(if error.is_panic() {
             crate::worker::WorkerFailureKind::TaskPanic
         } else {
             crate::worker::WorkerFailureKind::Cancelled
         }),
-        security_violation: false,
-        peak_memory_bytes: None,
+        ..WorkerOutput::empty(adapter)
     }
 }
 

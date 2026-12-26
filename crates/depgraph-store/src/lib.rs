@@ -103,7 +103,7 @@ use read::{
 };
 pub use read_cache::enable_read_cache;
 pub use records::*;
-pub use repeated_scan::RepeatedSnapshot;
+pub use repeated_scan::{RepeatedSnapshot, SealCheck};
 pub use retention::inspect_store_metadata_read_only;
 use root_notation::RootNotations;
 pub use runtime::{

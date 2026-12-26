@@ -15,6 +15,7 @@ use std::{
 
 use anyhow::Result;
 use depgraph_protocol::{GraphEventKind, parallel::map_ahead};
+use depgraph_store::SealCheck;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,9 +26,11 @@ use crate::{
     analysis_checkpoint::UnitCheckpointStore,
     cache::ScanCachePlan,
     config::Config,
+    known_checkpoint::{CheckpointNotes, UnitOutput, UnreadResult},
     worker::{EncodedEvent, WorkerEvents, WorkerOutput},
 };
 
+/// Stands for the format of the record, and for what is noted of a result.
 const CONTRACT: &str = "depgraph-completed-scan-v1";
 /// Results held back may take this much memory. Further ones go to files.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
@@ -41,6 +44,9 @@ pub(crate) struct CompletedScanRecord {
     pub(crate) snapshot_id: String,
     /// The digest of the result of each unit, by unit ID.
     results: BTreeMap<String, String>,
+    /// What the checkpoints hold that gave these results, by unit ID.
+    #[serde(default)]
+    pub(crate) checkpoints: CheckpointNotes,
 }
 
 /// Everything that decides, besides the results of the units, which graph the
@@ -102,24 +108,72 @@ fn digest_without_scan_id(event: &str, scan_id: &str) -> sha2::digest::Output<Sh
     hasher.finalize()
 }
 
-struct HeldResult {
-    unit_id: String,
-    output: WorkerOutput,
-    /// The events of the output, if they are not in memory.
-    spilled_events: Option<NamedTempFile>,
+/// A result that is held back.
+enum HeldResult {
+    Memory(WorkerOutput),
+    /// The events are in the file, and not in the output.
+    File(WorkerOutput, NamedTempFile),
+    Checkpoint(Box<UnreadResult>),
+}
+
+impl HeldResult {
+    /// Holds `output`, or returns it when there is no room for its events.
+    fn of(
+        unit_id: &str,
+        mut output: WorkerOutput,
+        fits_memory: bool,
+    ) -> Result<Self, WorkerOutput> {
+        if fits_memory {
+            return Ok(Self::Memory(output));
+        }
+        match output.spill_events() {
+            Ok(events) => Ok(Self::File(output, events)),
+            Err(error) => {
+                tracing::warn!(unit_id, %error, "a repeated result cannot be held back");
+                Err(output)
+            }
+        }
+    }
+
+    fn restore(self) -> Result<UnitOutput> {
+        Ok(match self {
+            Self::Memory(output) => UnitOutput::Read(output),
+            Self::File(mut output, events) => {
+                output.restore_events(events)?;
+                UnitOutput::Read(output)
+            }
+            Self::Checkpoint(unread) => UnitOutput::Unread(unread),
+        })
+    }
+
+    /// The adapter with the log of its worker, and whether the log was cut.
+    fn into_log(self) -> (&'static str, (String, bool)) {
+        match self {
+            Self::Memory(output) | Self::File(output, _) => {
+                let log = (output.stderr, output.stderr_truncated);
+                (output.adapter.name(), log)
+            }
+            // No worker ran.
+            Self::Checkpoint(unread) => (unread.item.spec.adapter.name(), Default::default()),
+        }
+    }
 }
 
 /// A scan that so far gives the results of the scan before.
 pub(crate) struct RepeatedScan {
     record: CompletedScanRecord,
-    held: Vec<HeldResult>,
+    /// Runs while the scan does, and stops when the scan turns out to differ.
+    seal_check: Option<SealCheck>,
+    /// By unit ID, in the order in which they came.
+    held: Vec<(String, HeldResult)>,
     held_bytes: usize,
 }
 
 impl RepeatedScan {
-    pub(crate) fn new(record: CompletedScanRecord) -> Self {
+    pub(crate) fn new(record: CompletedScanRecord, seal_check: Option<SealCheck>) -> Self {
         Self {
             record,
+            seal_check,
             held: Vec::new(),
             held_bytes: 0,
         }
@@ -129,9 +183,18 @@ impl RepeatedScan {
         &self.record.snapshot_id
     }
 
+    pub(crate) fn take_seal_check(&mut self) -> Option<SealCheck> {
+        self.seal_check.take()
+    }
+
     /// Whether the unit returned what it returned in the scan before.
     pub(crate) fn repeats(&self, unit_id: &str, digest: Option<&str>) -> bool {
         digest.is_some() && self.record.results.get(unit_id).map(String::as_str) == digest
+    }
+
+    /// The digest of what the unit returned in the scan before.
+    pub(crate) fn digest_of(&self, unit_id: &str) -> Option<&String> {
+        self.record.results.get(unit_id)
     }
 
     /// Whether these are the results of the scan before, all of them.
@@ -140,25 +203,22 @@ impl RepeatedScan {
     }
 
     /// Holds a result back, or returns it when there is no room for it.
-    pub(crate) fn hold(&mut self, unit_id: &str, mut output: WorkerOutput) -> Option<WorkerOutput> {
-        let held_bytes = self.held_bytes.saturating_add(output.memory_bytes());
-        let spilled_events = if held_bytes <= MAX_HELD_BYTES {
-            self.held_bytes = held_bytes;
-            None
-        } else {
-            match output.spill_events() {
-                Ok(events) => Some(events),
-                Err(error) => {
-                    tracing::warn!(unit_id, %error, "a repeated result cannot be held back");
-                    return Some(output);
+    pub(crate) fn hold(&mut self, unit_id: &str, output: UnitOutput) -> Option<UnitOutput> {
+        let held = match output {
+            UnitOutput::Read(output) => {
+                let held_bytes = self.held_bytes.saturating_add(output.memory_bytes());
+                let fits_memory = held_bytes <= MAX_HELD_BYTES;
+                if fits_memory {
+                    self.held_bytes = held_bytes;
+                }
+                match HeldResult::of(unit_id, output, fits_memory) {
+                    Ok(held) => held,
+                    Err(output) => return Some(UnitOutput::Read(output)),
                 }
             }
+            UnitOutput::Unread(unread) => HeldResult::Checkpoint(unread),
         };
-        self.held.push(HeldResult {
-            unit_id: unit_id.to_owned(),
-            output,
-            spilled_events,
-        });
+        self.held.push((unit_id.to_owned(), held));
         None
     }
 
@@ -166,26 +226,20 @@ impl RepeatedScan {
     pub(crate) fn into_logs(self) -> BTreeMap<&'static str, (String, bool)> {
         self.held
             .into_iter()
-            .map(|HeldResult { output, .. }| {
-                let log = (output.stderr, output.stderr_truncated);
-                (output.adapter.name(), log)
-            })
+            .map(|(_, held)| held.into_log())
             .collect()
     }
 
     pub(crate) fn into_unit_ids(self) -> BTreeSet<String> {
-        self.held.into_iter().map(|held| held.unit_id).collect()
+        self.held.into_iter().map(|(unit_id, _)| unit_id).collect()
     }
 
     /// The results held back, in the order in which they came. One at a time is
     /// read back from its file.
-    pub(crate) fn into_held(self) -> impl Iterator<Item = Result<(String, WorkerOutput)>> {
-        self.held.into_iter().map(|mut held| {
-            if let Some(events) = held.spilled_events {
-                held.output.restore_events(events)?;
-            }
-            Ok((held.unit_id, held.output))
-        })
+    pub(crate) fn into_held(self) -> impl Iterator<Item = Result<(String, UnitOutput)>> {
+        self.held
+            .into_iter()
+            .map(|(unit_id, held)| Ok((unit_id, held.restore()?)))
     }
 }
 
@@ -212,6 +266,7 @@ pub(crate) fn write_record(
     inputs: String,
     snapshot_id: String,
     results: BTreeMap<String, String>,
+    checkpoints: CheckpointNotes,
 ) -> Result<()> {
     UnitCheckpointStore::open(store_path, config.scan.max_protocol_bytes)?.write_completed_scan(
         &CompletedScanRecord {
@@ -219,6 +274,7 @@ pub(crate) fn write_record(
             inputs,
             snapshot_id,
             results,
+            checkpoints,
         },
     )
 }
@@ -296,29 +352,40 @@ mod tests {
 
     #[test]
     fn results_held_back_come_out_unchanged_and_in_order() -> Result<()> {
-        let mut scan = RepeatedScan::new(CompletedScanRecord {
+        let record = CompletedScanRecord {
             contract: CONTRACT.into(),
             inputs: "inputs".into(),
             snapshot_id: "snapshot".into(),
             results: BTreeMap::from([("b".into(), "digest".into())]),
-        });
+            checkpoints: CheckpointNotes::new(),
+        };
+        let mut scan = RepeatedScan::new(record, None);
         assert!(scan.repeats("b", Some("digest")));
         assert!(!scan.repeats("b", Some("other")));
         assert!(!scan.repeats("a", None));
 
         let small = events("scan", "node", "3");
-        assert!(scan.hold("b", output(small.clone())).is_none());
+        assert!(
+            scan.hold("b", UnitOutput::Read(output(small.clone())))
+                .is_none()
+        );
         // The rest goes through a file.
         scan.held_bytes = MAX_HELD_BYTES;
-        assert!(scan.hold("a", output(small.clone())).is_none());
-        let is_spilled = |held: &HeldResult| held.spilled_events.is_some();
+        assert!(
+            scan.hold("a", UnitOutput::Read(output(small.clone())))
+                .is_none()
+        );
+        let is_spilled = |(_, held): &(String, HeldResult)| matches!(held, HeldResult::File(..));
         assert_eq!(
             scan.held.iter().map(is_spilled).collect::<Vec<_>>(),
             [false, true]
         );
         let held = scan
             .into_held()
-            .map(|held| held.map(|(unit_id, output)| (unit_id, output.events, output.stderr)))
+            .map(|held| match held? {
+                (unit_id, UnitOutput::Read(output)) => Ok((unit_id, output.events, output.stderr)),
+                (unit_id, UnitOutput::Unread(_)) => anyhow::bail!("{unit_id} is not read"),
+            })
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(
             held,

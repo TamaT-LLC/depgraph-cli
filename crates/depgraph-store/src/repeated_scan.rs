@@ -4,6 +4,15 @@
 //! as before; the caller has compared them. The Store checks the rest of what a
 //! snapshot is identified by, and that the stored graph is intact.
 
+use std::{
+    panic::resume_unwind,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
@@ -13,7 +22,10 @@ use super::{
     cache::{attach_scan_to_snapshot, complete_safe_scan, now, select_latest_successful},
     ensure_scan_staging,
     incremental::scan_is_semantic_noop_overlay,
-    load_adapter_logs, load_completed_snapshot_record, load_diagnostics, read,
+    load_adapter_logs, load_completed_snapshot_record, load_diagnostics,
+    parallel_scan::open_stoppable_reader,
+    read,
+    read_cache::open_same_file,
     snapshot::{promote_completed_snapshot_with_seal_state, verify_completed_snapshot_seal},
 };
 
@@ -27,6 +39,33 @@ pub struct RepeatedSnapshot {
     pub diagnostics: Vec<DiagnosticRecord>,
     /// What the units of its scan reached. Only its profiles tell.
     pub semantic_complete_units: u64,
+}
+
+/// A check of a stored graph that runs beside the scan which may repeat it.
+/// Dropping it stops the check.
+pub struct SealCheck {
+    /// The state of the database, as the connection of the scan sees it, when
+    /// the check started.
+    data_version: i64,
+    must_stop: Arc<AtomicBool>,
+    checking: Option<JoinHandle<Result<()>>>,
+}
+
+impl SealCheck {
+    fn finish(mut self) -> Result<()> {
+        let checking = self.checking.take().context("the check runs only once")?;
+        checking.join().unwrap_or_else(|panic| resume_unwind(panic))
+    }
+}
+
+impl Drop for SealCheck {
+    fn drop(&mut self) {
+        self.must_stop.store(true, Ordering::Relaxed);
+        if let Some(checking) = self.checking.take() {
+            // Nobody waits for its outcome any more.
+            let _ = checking.join();
+        }
+    }
 }
 
 impl Store {
@@ -50,17 +89,45 @@ impl Store {
         Ok(is_planned_again.then_some(snapshot_id))
     }
 
-    /// Checks that the stored graph of the snapshot is intact.
+    /// Starts to check, in another thread, that the stored graph of the snapshot
+    /// is intact. `None` when there can be no second connection to the Store.
+    pub fn start_seal_check(&self, snapshot_id: &str) -> Option<SealCheck> {
+        // Taken first, so a write of another connection in the meantime shows.
+        let data_version = data_version(&self.connection).ok()?;
+        let must_stop = Arc::new(AtomicBool::new(false));
+        let reader = open_same_file(&self.connection, |path| {
+            open_stoppable_reader(path, &must_stop)
+        })?;
+        let snapshot_id = snapshot_id.to_owned();
+        let checking = thread::Builder::new()
+            .name("seal-check".into())
+            .spawn(move || verify_completed_snapshot_seal(&reader, &snapshot_id))
+            .ok()?;
+        Some(SealCheck {
+            data_version,
+            must_stop,
+            checking: Some(checking),
+        })
+    }
+
+    /// Checks that the stored graph of the snapshot is intact, or takes the
+    /// outcome of the check that already runs.
     pub fn verify_repeated_snapshot(
         &self,
         scan_id: &str,
         snapshot_id: &str,
+        check: Option<SealCheck>,
     ) -> Result<RepeatedSnapshot> {
         let source_scan_id = source_if_still_current(&self.connection, scan_id, snapshot_id)?
             .context("the snapshot that the scan repeats is not the current one")?;
-        // Taken first, so a write of another connection in the meantime shows.
         let data_version = data_version(&self.connection)?;
-        verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
+        // A check of what another connection has changed since stops here.
+        let check = check.filter(|check| check.data_version == data_version);
+        let is_intact = check.is_some_and(|check| check.finish().is_ok());
+        if !is_intact {
+            // The check may have failed for a reason of its own connection.
+            verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
+        }
         Ok(RepeatedSnapshot {
             snapshot_id: snapshot_id.to_owned(),
             data_version,
@@ -302,7 +369,10 @@ mod tests {
 
     /// A store whose current snapshot came of the scan `first`.
     fn scanned_store() -> Result<(Store, String)> {
-        let mut store = Store::open_in_memory()?;
+        scan_into(Store::open_in_memory()?)
+    }
+
+    fn scan_into(mut store: Store) -> Result<(Store, String)> {
         start(&mut store, "first", &FIRST)?;
         ingest_graph(&mut store, "first")?;
         finish_unit(&mut store, "first", false)?;
@@ -327,7 +397,7 @@ mod tests {
             store.repeatable_snapshot("again")?.as_deref(),
             Some(snapshot.as_str())
         );
-        let repeated = store.verify_repeated_snapshot("again", &snapshot)?;
+        let repeated = store.verify_repeated_snapshot("again", &snapshot, None)?;
         finish_unit(&mut store, "again", true)?;
         store.save_adapter_log("again", "web", "own log", false)?;
         let completed = store.finish_repeated_scan("again", &repeated)?;
@@ -394,7 +464,11 @@ mod tests {
         }
         let (mut store, snapshot) = scanned_store()?;
         start(&mut store, "next", &attempts[1])?;
-        assert!(store.verify_repeated_snapshot("next", &snapshot).is_err());
+        assert!(
+            store
+                .verify_repeated_snapshot("next", &snapshot, None)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -403,7 +477,7 @@ mod tests {
         let (mut store, snapshot) = scanned_store()?;
         for scan_id in ["second", "third", "fourth", "fifth"] {
             start(&mut store, scan_id, &FIRST)?;
-            let repeated = store.verify_repeated_snapshot(scan_id, &snapshot)?;
+            let repeated = store.verify_repeated_snapshot(scan_id, &snapshot, None)?;
             finish_unit(&mut store, scan_id, true)?;
             store
                 .finish_repeated_scan(scan_id, &repeated)?
@@ -442,7 +516,51 @@ mod tests {
         store.connection.execute_batch(
             "UPDATE nodes SET raw_json=replace(raw_json, '\"kind\"', '\"kinds\"')",
         )?;
-        assert!(store.verify_repeated_snapshot("again", &snapshot).is_err());
+        assert!(
+            store
+                .verify_repeated_snapshot("again", &snapshot, None)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    // Only Unix can tell that the path still names the file of the connection.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_beside_the_scan_finds_the_same_as_one_after_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("store.db");
+        let (mut store, snapshot) = scan_into(Store::open(&path)?)?;
+        start(&mut store, "again", &FIRST)?;
+        let start_check = |store: &Store| store.start_seal_check(&snapshot).context("no check");
+        let verify = |store: &Store, check| {
+            store
+                .verify_repeated_snapshot("again", &snapshot, Some(check))
+                .map(|repeated| repeated.data_version)
+        };
+        // What the scan itself writes does not matter.
+        let check = start_check(&store)?;
+        store.save_adapter_log("again", "web", "log", false)?;
+        let verified_at = verify(&store, check)?;
+        drop(start_check(&store)?);
+
+        // Another connection writes after the check has started.
+        let other = Connection::open(&path)?;
+        let check = start_check(&store)?;
+        other.execute_batch("CREATE TABLE unrelated(id)")?;
+        assert_ne!(verify(&store, check)?, verified_at);
+        let check = start_check(&store)?;
+        other.execute_batch(
+            "UPDATE nodes SET raw_json=replace(raw_json, '\"kind\"', '\"kinds\"')",
+        )?;
+        assert!(verify(&store, check).is_err());
+        // The next check sees the damage itself.
+        assert!(verify(&store, start_check(&store)?).is_err());
+        assert!(
+            Store::open_in_memory()?
+                .start_seal_check(&snapshot)
+                .is_none()
+        );
         Ok(())
     }
 
@@ -453,7 +571,7 @@ mod tests {
             start(&mut store, "again", &FIRST)?;
             if is_restored {
                 store.save_adapter_log("again", "web", "log", false)?;
-                let repeated = store.verify_repeated_snapshot("again", &snapshot)?;
+                let repeated = store.verify_repeated_snapshot("again", &snapshot, None)?;
                 store.restore_repeated_graph("again", &repeated)?;
             } else {
                 ingest_graph(&mut store, "again")?;

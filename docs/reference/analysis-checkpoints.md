@@ -38,11 +38,11 @@ The directory holds one `<sha256 of the key>.json` file per checkpoint
 A checkpoint stores the unit's output without the lists and read marks the
 worker reported for these side files.
 
-A side file that is unreadable, larger than 4 MiB, not JSON or of another
-contract is treated as absent. After each commit, the oldest checkpoints are
-removed beyond 4,096 files, and the oldest side files beyond 16,384 files.
-Each group is also limited to 8 times the checkpoint size limit in bytes.
-Side files never take the place of a checkpoint.
+A side file that is unreadable, larger than 4 MiB (`completed-scan`: 64 MiB),
+not JSON or of another contract is treated as absent. At the end of a scan, the
+oldest checkpoints are removed beyond 4,096 files, and the oldest side files
+beyond 16,384 files. Each group is also limited to 8 times the checkpoint size
+limit in bytes. Side files never take the place of a checkpoint.
 
 ## What a checkpoint key binds
 
@@ -237,7 +237,14 @@ When every unit returns what it returned in the scan that the current snapshot
 came of, the Store does not take the graph again. The scan completes with that
 snapshot, and the snapshot ID stays the same. Units that ran count like those
 that were reused; the time and memory a loader reports do not. The scan still
-validates every checkpoint, and records its own unit ledger and logs.
+checks the digest of every checkpoint, and records its own unit ledger and logs.
+
+`completed-scan` also notes the payload digest of each checkpoint, with the
+event count, the loader observations, the diagnosis and the include targets that
+the scan took from it. A checkpoint with the same key and digest is not parsed
+again unless one of the include targets has changed, or the Store has to take
+its events after all. With
+`DEPGRAPH_VERIFY_CHECKPOINTS=1` these notes are not used.
 
 The scan stores its graph as usual, as a new snapshot, when:
 
@@ -247,7 +254,7 @@ The scan stores its graph as usual, as a new snapshot, when:
 - the current snapshot holds build or runtime data, or its stored graph is
   damaged;
 - `depgraph-mcp` runs the scan, or `--no-cache` is given;
-- `completed-scan` is absent, or larger than 4 MiB.
+- `completed-scan` is absent, or larger than 64 MiB.
 
 A strict scan that fails leaves the current snapshot, and the failed attempt
 keeps its own copy of the graph. A cancelled scan drops the results that

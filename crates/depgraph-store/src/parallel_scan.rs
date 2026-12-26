@@ -189,20 +189,27 @@ fn open_reader(
         connection.query_row(status, [scan_id], |row| row.get::<_, String>(0))
     };
     open_same_file(connection, |path| {
-        // One pass over a table gains nothing from the larger cache of a store.
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let reader = Connection::open_with_flags(path, flags)?;
-        reader.execute_batch("BEGIN DEFERRED TRANSACTION")?;
+        let reader = open_stoppable_reader(path, must_stop)?;
         // The rows of a completed scan only ever change by disappearing with
         // it, which another process may have done in the meantime. `connection`
         // itself may still be writing any other scan.
         ensure!(status(connection)? == "completed" && status(&reader)? == "completed");
         ensure!(schema(&reader)? == schema(connection)?);
-        let must_stop = Arc::clone(must_stop);
-        let stops = move || must_stop.load(Ordering::Relaxed);
-        reader.progress_handler(STEPS_BETWEEN_STOP_CHECKS, Some(stops));
         Ok(reader)
     })
+}
+
+/// A connection with a read transaction whose statements fail once `must_stop`
+/// is set.
+pub(crate) fn open_stoppable_reader(path: &str, must_stop: &Arc<AtomicBool>) -> Result<Connection> {
+    // One pass over a table gains nothing from the larger cache of a store.
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let reader = Connection::open_with_flags(path, flags)?;
+    reader.execute_batch("BEGIN DEFERRED TRANSACTION")?;
+    let must_stop = Arc::clone(must_stop);
+    let stops = move || must_stop.load(Ordering::Relaxed);
+    reader.progress_handler(STEPS_BETWEEN_STOP_CHECKS, Some(stops));
+    Ok(reader)
 }
 
 #[cfg(test)]
