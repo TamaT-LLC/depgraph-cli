@@ -1,6 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
-use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, RUST_MACRO_SITE_KINDS, SiteRecord};
+use depgraph_store::{
+    EdgeRecord, GraphSnapshot, NodeRecord, RUST_MACRO_SITE_KINDS, SiteRecord, WEB_IMPORT_SITE_KINDS,
+};
 use serde_json::json;
 
 use super::{
@@ -12,6 +17,7 @@ use super::{
     budget::HealthAnalysisBudget,
     python_manifest::{is_requirements_file, normalize_distribution_name},
 };
+use crate::analysis_plan::web_import_package_name;
 
 pub(super) const MANIFEST_SITE_KINDS: &[&str] = &[
     "cargo_dependency",
@@ -158,6 +164,10 @@ pub(crate) fn analyze_dependencies_with_budget(
             go_requirement_usage_paths(site, &nodes, budget, &mut is_cancelled)?
         } else if is_python_node(source) {
             site.target_ids.clone()
+        } else if is_package_declaration(site) {
+            let mut paths = site.target_ids.clone();
+            paths.push(specifier.to_owned());
+            paths
         } else if cargo_targets.is_empty() {
             vec![specifier.to_owned()]
         } else {
@@ -402,13 +412,13 @@ fn consolidate_findings(
     Ok(consolidated)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct UsageOwner {
     is_test: bool,
     manifest_scope: ManifestScope,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ManifestScope {
     Unknown,
     Unambiguous(String),
@@ -573,9 +583,15 @@ fn manifest_scope_index<'a>(
     Ok(scopes)
 }
 
+/// Equal owners are kept once, so that each of the packages that declare one
+/// dependency does not visit every use of it.
+type UsageOwners = BTreeSet<UsageOwner>;
+
 #[derive(Default)]
 struct PackageUsage<'a> {
-    by_name: BTreeMap<String, Vec<UsageOwner>>,
+    /// Keyed by the package name, or by the node ID of a Python distribution and of a
+    /// workspace package that a Web import names.
+    by_name: BTreeMap<String, UsageOwners>,
     /// The external nodes that Cargo dependencies resolve to and code uses. They
     /// carry no package name.
     cargo_nodes: BTreeSet<&'a str>,
@@ -591,9 +607,25 @@ fn package_usage<'a>(
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<PackageUsage<'a>, HealthAnalysisError> {
     let mut sites = BTreeMap::new();
+    let mut workspace = WorkspaceDependencies::new();
     for site in &snapshot.sites {
         budget.step(is_cancelled)?;
         sites.insert(site.id.as_str(), site);
+        if !is_package_declaration(site) {
+            continue;
+        }
+        let Some(name) = site.specifier.as_deref() else {
+            continue;
+        };
+        for id in &site.target_ids {
+            budget.step(is_cancelled)?;
+            let package = nodes.get(id.as_str()).copied();
+            if let Some(directory) = package.and_then(package_directory) {
+                let dependency = workspace.entry(name).or_default();
+                dependency.declared_by.insert(site.source.as_str());
+                dependency.directories.insert(id.as_str(), directory);
+            }
+        }
     }
     let mut usage = PackageUsage::default();
     for edge in &snapshot.edges {
@@ -616,15 +648,27 @@ fn package_usage<'a>(
         } else if is_cargo_node(target) {
             usage.cargo_nodes.insert(target.id.as_str());
         }
-        let Some(package) = usage_key(target) else {
-            continue;
-        };
-        let owner = UsageOwner {
+        let owner = || UsageOwner {
             is_test: is_test_node(source, edge),
             manifest_scope: manifest_scopes
                 .get(edge.source.as_str())
                 .cloned()
                 .unwrap_or(ManifestScope::Unknown),
+        };
+        let Some(package) = usage_key(target) else {
+            if let Some(dependency) = site
+                .and_then(|site| imported_package_name(site, source))
+                .and_then(|name| workspace.get(name))
+            {
+                for (id, directory) in &dependency.directories {
+                    budget.step(is_cancelled)?;
+                    if uses_workspace_dependency(dependency, directory, source, target) {
+                        let owners = usage.by_name.entry((*id).to_owned()).or_default();
+                        owners.insert(owner());
+                    }
+                }
+            }
+            continue;
         };
         // A local Go replacement can resolve an import of the requested module
         // to a package whose declared module path is different. Retain the
@@ -643,11 +687,69 @@ fn package_usage<'a>(
                 .by_name
                 .entry(specifier.to_owned())
                 .or_default()
-                .push(owner.clone());
+                .insert(owner());
         }
-        usage.by_name.entry(package).or_default().push(owner);
+        usage.by_name.entry(package).or_default().insert(owner());
     }
     Ok(usage)
+}
+
+/// The packages of the repository that `package.json` files declare, by the declared
+/// name.
+type WorkspaceDependencies<'a> = BTreeMap<&'a str, WorkspaceDependency<'a>>;
+
+#[derive(Default)]
+struct WorkspaceDependency<'a> {
+    declared_by: BTreeSet<&'a str>,
+    /// The directory of each package that a declaration resolved to, by its node ID.
+    directories: BTreeMap<&'a str, &'a Path>,
+}
+
+/// The package that a Web import names.
+fn imported_package_name<'a>(site: &'a SiteRecord, importer: &NodeRecord) -> Option<&'a str> {
+    // The Go and Python workers give their imports the same kinds, and the specifier of
+    // a computed import is source text.
+    if !WEB_IMPORT_SITE_KINDS.contains(&site.kind.as_str())
+        || is_go_node(importer)
+        || is_python_node(importer)
+        || site.reason.as_deref() == Some("computed_specifier")
+    {
+        return None;
+    }
+    site.specifier.as_deref().map(web_import_package_name)
+}
+
+/// Whether an import that names a dependency uses the package in `directory`. The name
+/// can also be a path alias, so the target has to be a file of the package, or unknown
+/// while the entry point is not built. A file inside the directory belongs to the
+/// package itself unless the package of that file declares the dependency too.
+fn uses_workspace_dependency(
+    dependency: &WorkspaceDependency<'_>,
+    directory: &Path,
+    importer: &NodeRecord,
+    target: &NodeRecord,
+) -> bool {
+    let is_inside = |node| {
+        string_property(node, "path").is_some_and(|path| Path::new(path).starts_with(directory))
+    };
+    let is_declared_by_importer = string_property(importer, "package_id")
+        .is_some_and(|package| dependency.declared_by.contains(package));
+    (target.kind == "unknown_target" || is_inside(target))
+        && (is_declared_by_importer || !is_inside(importer))
+}
+
+/// A declaration of `package.json` or of a Python manifest.
+pub(super) fn is_package_declaration(site: &SiteRecord) -> bool {
+    matches!(
+        site.kind.as_str(),
+        "package_dependency" | "package_peer_dependency" | "package_optional_dependency"
+    )
+}
+
+/// The directory of a package of the repository. An external package has no manifest
+/// there.
+pub(super) fn package_directory(package: &NodeRecord) -> Option<&Path> {
+    string_property(package, "manifest_path").and_then(|path| Path::new(path).parent())
 }
 
 fn external_cargo_targets<'a>(
@@ -713,7 +815,7 @@ fn string_property<'a>(node: &'a NodeRecord, key: &str) -> Option<&'a str> {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_usage_owners(
-    owners: &[UsageOwner],
+    owners: &UsageOwners,
     manifest_scope: Option<&str>,
     scope_enforced: bool,
     scope_uncertain: &mut bool,
@@ -808,9 +910,9 @@ pub(super) fn is_go_node(node: &NodeRecord) -> bool {
 /// `take_while` then visits only matching subpackages, preserving the
 /// analyzer's bounded work accounting.
 fn go_module_usage_targets<'a>(
-    usage_targets: &'a BTreeMap<String, Vec<UsageOwner>>,
+    usage_targets: &'a BTreeMap<String, UsageOwners>,
     module_path: &str,
-) -> impl Iterator<Item = (&'a String, &'a Vec<UsageOwner>)> {
+) -> impl Iterator<Item = (&'a String, &'a UsageOwners)> {
     let prefix = format!("{module_path}/");
     usage_targets
         .range(prefix.clone()..)
@@ -3012,5 +3114,213 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `(kind, dependency, manifest)` of every finding.
+    fn reported(findings: &[HealthFinding]) -> BTreeSet<(FindingKind, String, String)> {
+        findings
+            .iter()
+            .map(|finding| {
+                let (_, name) = finding.reason.rsplit_once(": ").unwrap();
+                let path = finding.location.as_ref().unwrap().path.clone();
+                (finding.kind, name.to_owned(), path)
+            })
+            .collect()
+    }
+
+    fn web_import(
+        id: &str,
+        kind: &str,
+        source: &str,
+        specifier: &str,
+        target: &str,
+    ) -> (SiteRecord, EdgeRecord) {
+        let site = ecosystem_site(id, source, kind, "web", specifier, target, json!({}));
+        let edge = ecosystem_usage_edge_with_site(id, id, source, target, "web");
+        (site, edge)
+    }
+
+    fn file_of_package(path: &str, language: &str, package: &str) -> NodeRecord {
+        let mut file = ecosystem_file(path, path, language);
+        file.properties["package_id"] = json!(package);
+        file
+    }
+
+    #[test]
+    fn a_web_import_uses_the_workspace_package_that_it_names_and_leads_to() {
+        let mut unknown = ecosystem_file("unknown", "", "web");
+        unknown.kind = "unknown_target".to_owned();
+        unknown.properties = json!({"language": "web"});
+        let mut symbol = ecosystem_file("symbol", "", "typescript");
+        symbol.kind = "symbol".to_owned();
+        symbol.properties = json!({"language": "typescript"});
+        let mut published = ecosystem_package("package:utils", "utils", "", "web");
+        published.properties = json!({"name": "utils", "language": "web"});
+        let mut nodes = vec![
+            unknown,
+            symbol,
+            published,
+            ecosystem_package("app", "app", "app/package.json", "web"),
+            file_of_package("app/main.ts", "typescript", "app"),
+            file_of_package("app/main.test.ts", "typescript", "app"),
+            file_of_package("app/page.astro", "astro", "app"),
+            // Below a manifest that only configures its directory.
+            file_of_package("app/utils/format.ts", "typescript", "app/utils"),
+            file_of_package("nested/src/index.ts", "typescript", "nested/src"),
+            file_of_package("idle/other.js", "javascript", "package:idle"),
+            file_of_package("idle/cjs/check.js", "javascript", "idle/cjs"),
+            // A package inside the directory of a package that it declares.
+            ecosystem_package("inner", "inner", "outer/inner/package.json", "web"),
+            file_of_package("outer/inner/main.ts", "typescript", "inner"),
+            file_of_package("idle-kit/index.ts", "typescript", "idle-kit"),
+            file_of_package("tool.py", "python", "scripts"),
+        ];
+        let workspace = ["@demo/kit", "unbuilt", "nested", "tested", "idle", "outer"];
+        let mut sites = Vec::new();
+        for name in workspace {
+            let id = format!("package:{name}");
+            nodes.push(ecosystem_package(
+                &id,
+                name,
+                &format!("{name}/package.json"),
+                "web",
+            ));
+            nodes.push(file_of_package(
+                &format!("{name}/index.ts"),
+                "typescript",
+                &id,
+            ));
+        }
+        for name in workspace.into_iter().chain(["utils"]) {
+            sites.push(ecosystem_site(
+                &format!("declares-{name}"),
+                "app",
+                "package_dependency",
+                "web",
+                name,
+                &format!("package:{name}"),
+                json!({}),
+            ));
+        }
+        let mut edges = Vec::new();
+        sites.push(ecosystem_site(
+            "inner-declares-outer",
+            "inner",
+            "package_dependency",
+            "web",
+            "outer",
+            "package:outer",
+            json!({}),
+        ));
+        for (kind, source, specifier, target) in [
+            (
+                "reexport",
+                "app/page.astro",
+                "@demo/kit/button",
+                "@demo/kit/index.ts",
+            ),
+            // The entry point is build output that is not there.
+            ("type_import", "app/main.ts", "unbuilt", "unknown"),
+            ("import", "app/main.ts", "nested", "nested/src/index.ts"),
+            (
+                "dynamic_import",
+                "app/main.test.ts",
+                "tested",
+                "tested/index.ts",
+            ),
+            // Path aliases that look like a package.
+            (
+                "import",
+                "app/main.ts",
+                "utils/format",
+                "app/utils/format.ts",
+            ),
+            ("import", "app/main.ts", "idle", "app/utils/format.ts"),
+            ("import", "app/main.ts", "idle", "idle-kit/index.ts"),
+            ("import", "app/main.ts", "idle", "symbol"),
+            // The package itself, built and not.
+            ("import", "idle/other.js", "idle", "idle/index.ts"),
+            ("import", "idle/other.js", "idle/missing", "unknown"),
+            ("require", "idle/cjs/check.js", "idle", "idle/index.ts"),
+            ("import", "outer/inner/main.ts", "outer", "outer/index.ts"),
+            // Not imports of the Web worker.
+            ("call", "app/main.ts", "idle", "idle/index.ts"),
+            ("import", "tool.py", "idle", "unknown"),
+        ] {
+            let id = format!("{source}:{specifier}:{target}");
+            let (site, edge) = web_import(&id, kind, source, specifier, target);
+            sites.push(site);
+            edges.push(edge);
+        }
+        // `require(idle)`
+        let (mut computed, edge) =
+            web_import("computed", "require", "app/main.ts", "idle", "unknown");
+        computed.reason = Some("computed_specifier".to_owned());
+        sites.push(computed);
+        edges.push(edge);
+        let snapshot = ecosystem_graph(ecosystem_profile("web", "web"), nodes, sites, edges);
+        let finding = |kind, name: &str| (kind, name.to_owned(), "app/package.json".to_owned());
+        for snapshot in [&snapshot, &project_snapshot(&snapshot, 1_000)] {
+            assert_eq!(
+                reported(&analyze_dependencies(snapshot, &[])),
+                BTreeSet::from([
+                    finding(FindingKind::TestOnlyDependency, "tested"),
+                    finding(FindingKind::UnusedDependency, "idle"),
+                    finding(FindingKind::UnusedDependency, "utils"),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn a_workspace_package_that_many_packages_declare_and_use_takes_linear_work() {
+        const PACKAGES: usize = 50;
+        const USAGES: usize = 200;
+        let mut nodes = vec![
+            ecosystem_package("shared", "shared", "shared/package.json", "web"),
+            ecosystem_file("shared-index", "shared/index.ts", "typescript"),
+        ];
+        let mut sites = Vec::new();
+        for index in 0..PACKAGES {
+            let id = format!("app-{index}");
+            nodes.push(ecosystem_package(
+                &id,
+                &id,
+                &format!("{index}/package.json"),
+                "web",
+            ));
+            sites.push(ecosystem_site(
+                &format!("declaration-{index}"),
+                &id,
+                "package_dependency",
+                "web",
+                "shared",
+                "shared",
+                json!({}),
+            ));
+        }
+        let mut edges = Vec::new();
+        for index in 0..USAGES {
+            let id = format!("file-{index}");
+            let mut file = ecosystem_file(&id, &format!("0/{index}.ts"), "typescript");
+            file.properties["package_id"] = json!("app-0");
+            nodes.push(file);
+            let (site, edge) = web_import(
+                &format!("use-{index}"),
+                "import",
+                &id,
+                "shared",
+                "shared-index",
+            );
+            sites.push(site);
+            edges.push(edge);
+        }
+        let snapshot = ecosystem_graph(ecosystem_profile("web", "web"), nodes, sites, edges);
+        let maximum_work = 10 * (PACKAGES + USAGES);
+        assert!(maximum_work < PACKAGES * USAGES);
+        assert_eq!(
+            analyze_dependencies_cancellable(&snapshot, &[], 100, maximum_work, || false),
+            Ok(Vec::new())
+        );
     }
 }

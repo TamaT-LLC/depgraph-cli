@@ -825,6 +825,25 @@ const USAGE_EDGE_SQL: &str =
 /// Sites of Rust macros and derives, which the worker does not expand.
 pub const RUST_MACRO_SITE_KINDS: &[&str] = &["macro_expansion", "proc_macro_expansion"];
 
+/// Import sites of the Web worker. The specifier is the module string, or the source
+/// text of a computed one.
+pub const WEB_IMPORT_SITE_KINDS: &[&str] = &[
+    "import",
+    "side_effect_import",
+    "type_import",
+    "type_import_equals",
+    "dynamic_import",
+    "require",
+    "reexport",
+    "type_reexport",
+];
+
+/// The npm package that a specifier names: `name` or `@scope/name` without a subpath.
+const NPM_PACKAGE_NAME_SQL: &str = "CASE WHEN specifier LIKE '@%'
+    THEN substr(specifier, 1, instr(specifier, '/')
+                + instr(substr(specifier, instr(specifier, '/') + 1) || '/', '/') - 1)
+    ELSE substr(specifier, 1, instr(specifier || '/', '/') - 1) END";
+
 fn dependency_string_property(key: &str) -> String {
     format!(
         "CASE WHEN json_type(properties_json, '$.{key}')='text'
@@ -1858,6 +1877,37 @@ impl Store {
         Ok(sites)
     }
 
+    /// Sites of the kinds that Web imports have whose specifier names one of `packages`.
+    pub fn load_health_dependency_web_imports(
+        &self,
+        identity: &HealthInputIdentity,
+        packages: &BTreeSet<String>,
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<SiteRecord>> {
+        if !identity.is_plain() {
+            bail!("health dependency Web imports require a plain scan input");
+        }
+        let mut sites = Vec::new();
+        if packages.is_empty() {
+            return Ok(sites);
+        }
+        let kinds_json = serde_json::to_string(WEB_IMPORT_SITE_KINDS)?;
+        let packages_json = serde_json::to_string(packages)?;
+        query_sites_charged(
+            &self.connection,
+            &format!(
+                "SELECT {SITE_COLUMNS} FROM sites
+                  WHERE scan_id=?1 AND kind IN (SELECT value FROM json_each(?2))
+                    AND {NPM_PACKAGE_NAME_SQL} IN (SELECT value FROM json_each(?3))
+                  ORDER BY id"
+            ),
+            &[&identity.base_scan_id, &kinds_json, &packages_json],
+            budget,
+            &mut sites,
+        )?;
+        Ok(sites)
+    }
+
     /// Evidence of a batch of declarations, which names the manifest that made
     /// each one.
     pub fn load_health_dependency_site_evidence(
@@ -1889,7 +1939,7 @@ impl Store {
         Ok(evidence)
     }
 
-    /// Read a bounded batch of usage edges by target (or Go alias site), or
+    /// Read a bounded batch of usage edges by target (or by import site), or
     /// structural parents by child. Callers maintain the traversal frontier;
     /// the indexed queries never load unrelated edge records.
     pub fn load_health_dependency_edges(

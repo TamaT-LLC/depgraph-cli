@@ -8,14 +8,15 @@ use depgraph_store::{
 };
 
 use super::dependency::{
-    MANIFEST_SITE_KINDS, canonical_manifest_scope, is_cargo_node, is_go_module_path, is_go_node,
-    is_python_distribution, needs_declaration_evidence, package_name, rust_crate_name, usage_key,
+    MANIFEST_SITE_KINDS, canonical_manifest_scope, is_cargo_node, is_go_module_path,
+    is_package_declaration, is_python_distribution, needs_declaration_evidence, package_directory,
+    package_name, rust_crate_name, usage_key,
 };
 
 /// Keep the same usage keys as the full analyzer, including Go subpackages,
-/// requested module paths from replacement targets, and the crates that Rust code
-/// names. Structural traversal stops only at a valid direct manifest scope,
-/// exactly as the analyzer does.
+/// requested module paths from replacement targets, the crates that Rust code
+/// names, and the workspace packages that Web imports name. Structural traversal
+/// stops only at a valid direct manifest scope, exactly as the analyzer does.
 pub(super) fn load(
     store: &Store,
     identity: &HealthInputIdentity,
@@ -28,17 +29,21 @@ pub(super) fn load(
     let mut crate_names = BTreeSet::new();
     let mut retained = BTreeSet::new();
     let mut unlocated = Vec::new();
+    let mut workspace_packages = BTreeSet::new();
     // Metadata arrives in node-ID order.
+    let metadata_node = |id: &str| {
+        let nodes = &snapshot.nodes;
+        let index = nodes.binary_search_by(|node| node.id.as_str().cmp(id));
+        index.ok().map(|index| &nodes[index])
+    };
     for site in &snapshot.sites {
         budget.step()?;
         if !MANIFEST_SITE_KINDS.contains(&site.kind.as_str()) {
             continue;
         }
         retained.insert(site.source.clone());
-        if let Ok(index) = snapshot
-            .nodes
-            .binary_search_by(|node| node.id.cmp(&site.source))
-            && needs_declaration_evidence(site, &snapshot.nodes[index])
+        if metadata_node(&site.source)
+            .is_some_and(|package| needs_declaration_evidence(site, package))
         {
             unlocated.push(site.id.clone());
         }
@@ -57,17 +62,24 @@ pub(super) fn load(
             if site.kind == "cargo_dependency" {
                 crate_names.insert(rust_crate_name(specifier));
             }
+            if is_package_declaration(site)
+                && site
+                    .target_ids
+                    .iter()
+                    .filter_map(|id| metadata_node(id))
+                    .any(|package| package_directory(package).is_some())
+            {
+                workspace_packages.insert(specifier.clone());
+            }
         }
     }
     // Resolve the small set of requested replacement targets by binary search,
     // avoiding another whole-node pass.
     for target in requested_targets {
         budget.step()?;
-        if let Ok(index) = snapshot.nodes.binary_search_by(|node| node.id.cmp(&target))
-            && let Some(path) = snapshot.nodes[index]
-                .properties
-                .get("requested_module_path")
-                .and_then(|v| v.as_str())
+        if let Some(path) = metadata_node(&target)
+            .and_then(|node| node.properties.get("requested_module_path"))
+            .and_then(|v| v.as_str())
             && is_go_module_path(path)
         {
             exact.insert(path.to_owned());
@@ -109,7 +121,9 @@ pub(super) fn load(
         }
         nodes.insert(node.id.clone(), node);
     }
-    let mut aliases = Vec::new();
+    let web_imports =
+        store.load_health_dependency_web_imports(identity, &workspace_packages, budget)?;
+    let mut imports: BTreeSet<_> = web_imports.iter().map(|site| site.id.clone()).collect();
     for site in &snapshot.sites {
         budget.step()?;
         if matches!(site.kind.as_str(), "import" | "side_effect_import")
@@ -118,13 +132,15 @@ pub(super) fn load(
                 .as_deref()
                 .is_some_and(|specifier| is_go_module_path(specifier) && matches(specifier))
         {
-            aliases.push(site.id.clone());
+            imports.insert(site.id.clone());
         }
     }
+    snapshot.sites.extend(web_imports);
+    let imports: Vec<_> = imports.into_iter().collect();
     let mut edges = BTreeMap::new();
     let mut frontier = BTreeSet::new();
     let mut usage_sites = BTreeSet::new();
-    for (ids, by_site) in [(&targets, false), (&aliases, true)] {
+    for (ids, by_site) in [(&targets, false), (&imports, true)] {
         for batch in ids.chunks(512) {
             let batch_edges =
                 store.load_health_dependency_edges(identity, batch, by_site, false, budget)?;
@@ -134,12 +150,7 @@ pub(super) fn load(
                 let Some(target) = nodes.get(&edge.target) else {
                     continue;
                 };
-                if !nodes.contains_key(&edge.source)
-                    || usage_key(target).is_none()
-                    || (by_site
-                        && (!is_go_node(target)
-                            || !matches!(edge.kind.as_str(), "imports" | "side_effect_imports")))
-                {
+                if !nodes.contains_key(&edge.source) || (!by_site && usage_key(target).is_none()) {
                     continue;
                 }
                 retained.insert(edge.source.clone());
@@ -205,14 +216,15 @@ pub(super) fn load(
             snapshot.nodes.push(node);
         }
     }
-    let mut sites = Vec::new();
+    // Both import queries return an import whose specifier is a declared name.
+    let mut sites = BTreeMap::new();
     for site in snapshot.sites {
         budget.step()?;
         if MANIFEST_SITE_KINDS.contains(&site.kind.as_str()) || usage_sites.contains(&site.id) {
-            sites.push(site);
+            sites.insert(site.id.clone(), site);
         }
     }
-    snapshot.sites = sites;
+    snapshot.sites = sites.into_values().collect();
     snapshot.edges = edges.into_values().collect();
     Ok(snapshot)
 }
