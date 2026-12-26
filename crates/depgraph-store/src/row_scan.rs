@@ -141,6 +141,16 @@ impl RowBatch {
         }
     }
 
+    /// An empty batch with room for rows like those of this one.
+    fn successor(&self) -> Self {
+        Self {
+            columns: self.columns,
+            bytes: Vec::with_capacity(self.bytes.len()),
+            cells: Vec::with_capacity(self.cells.len()),
+            value_bytes: 0,
+        }
+    }
+
     pub(crate) fn push(&mut self, row: &Row<'_>) -> Result<()> {
         for column in 0..self.columns.len() {
             let value = row.get_ref(column)?;
@@ -417,7 +427,7 @@ fn select_batches<P: Params>(
 }
 
 /// At least the number of rows of `table`, known without counting them.
-fn most_rows(connection: &Connection, table: &RecordTable) -> Result<usize> {
+pub(crate) fn most_rows(connection: &Connection, table: &RecordTable) -> Result<usize> {
     let last = connection
         .prepare_cached(&format!("SELECT ifnull(max(rowid), 0) FROM {}", table.name))?
         .query_row([], |row| row.get::<_, i64>(0))?;
@@ -460,7 +470,8 @@ fn in_batches(
     let visited = visit_rows(&mut |row| {
         batch.push(row)?;
         if batch.len() == CHUNK_ITEMS || batch.value_bytes() >= BATCH_BYTES {
-            hand_over(std::mem::replace(&mut batch, RowBatch::new(table)))?;
+            let successor = batch.successor();
+            hand_over(std::mem::replace(&mut batch, successor))?;
         }
         Ok(())
     });

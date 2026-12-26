@@ -29,6 +29,7 @@ mod incremental;
 mod parallel;
 mod profile_matrix;
 mod profiling;
+mod prospective_identity;
 mod query_graph;
 mod read;
 mod read_cache;
@@ -86,6 +87,7 @@ pub use profile_matrix::{
     declared_effective_input_id, declared_parent_profile_id, phase_coverage_for_effective_profile,
     refresh_profile_matrix_view,
 };
+use prospective_identity::{CachedProspectiveIdentity, StoreState};
 pub use query_graph::{
     EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, NodeCandidates, NodeColumns,
     QueryGraphSource, merge_nodes,
@@ -415,17 +417,6 @@ pub(crate) fn configure_read_only_connection(connection: &Connection) -> Result<
     connection.pragma_update(None, "cache_size", -STORE_READ_ONLY_CACHE_SIZE_KIB)?;
     connection.set_prepared_statement_cache_capacity(STORE_STATEMENT_CACHE_CAPACITY);
     Ok(())
-}
-
-struct CachedProspectiveIdentity {
-    scan_id: String,
-    mutation_count: i64,
-    parent_snapshot_id: Option<String>,
-    source_revision: Option<String>,
-    data_version: i64,
-    expected_total_changes: u64,
-    snapshot_id: String,
-    profile_ids: Vec<String>,
 }
 
 pub struct Store {
@@ -1679,16 +1670,7 @@ impl Store {
             sites_by_profile: site_counts_by_profile,
         } = validation::validate_scan_graph(&self.connection, scan_id)?;
 
-        let coverage_json = self
-            .connection
-            .query_row(
-                "SELECT json FROM coverage WHERE scan_id=?1",
-                [scan_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .with_context(|| format!("scan {scan_id} has no final coverage"))?;
-        let coverage: CoverageRecord = serde_json::from_str(&coverage_json)?;
+        let coverage = read::load_final_coverage(&self.connection, scan_id)?;
         let aggregate_completeness = coverage
             .completeness
             .iter()
@@ -1935,18 +1917,8 @@ impl Store {
                 validation.scan_id
             );
         }
-        let coverage = self
-            .connection
-            .query_row(
-                "SELECT json FROM coverage WHERE scan_id=?1",
-                [&validation.scan_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .with_context(|| format!("scan {} has no final coverage", validation.scan_id))
-            .and_then(|raw| serde_json::from_str(&raw).map_err(Into::into))?;
         Ok(ValidatedScanSummary {
-            coverage,
+            coverage: read::load_final_coverage(&self.connection, &validation.scan_id)?,
             diagnostics: load_diagnostics(&self.connection, &validation.scan_id)?,
         })
     }
@@ -1998,8 +1970,7 @@ impl Store {
             bail!("operation-owned scan staging seal is invalid");
         }
         let tx = self.connection.transaction()?;
-        let data_version_before: i64 = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let changes_before = tx.total_changes();
+        let before = StoreState::of(&tx)?;
         let updated = tx.execute(
             "UPDATE scan_operation_staging
                 SET validated_mutation_count=?1, prospective_snapshot_id=?2
@@ -2028,15 +1999,12 @@ impl Store {
         // Updating scan_operation_staging alone does not touch any graph or scan
         // identity table. Keep a matching prospective identity cache entry valid
         // only when no other connection or trigger modified the store.
-        if changes_before.checked_add(1) == Some(changes_after)
-            && let Some(cached) = self.prospective_identity_cache.borrow_mut().as_mut()
-            && cached.scan_id == validation.scan_id
-            && cached.mutation_count == validation.mutation_count
-            && cached.data_version == data_version_before
-            && cached.expected_total_changes == changes_before
-        {
-            cached.expected_total_changes = changes_after;
-        }
+        self.keep_prospective_identity_after_one_change(
+            &validation.scan_id,
+            validation.mutation_count,
+            before,
+            changes_after,
+        );
         Ok(())
     }
 
@@ -2076,8 +2044,7 @@ impl Store {
             result_digest,
         );
         let tx = self.connection.transaction()?;
-        let data_version_before: i64 = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let changes_before = tx.total_changes();
+        let before = StoreState::of(&tx)?;
         let updated = tx.execute(
             "UPDATE scan_operation_staging
                 SET result_digest=?1, decision_authorization_digest=?2
@@ -2105,15 +2072,12 @@ impl Store {
         }
         let changes_after = tx.total_changes();
         tx.commit()?;
-        if changes_before.checked_add(1) == Some(changes_after)
-            && let Some(cached) = self.prospective_identity_cache.borrow_mut().as_mut()
-            && cached.scan_id == binding.scan_id
-            && cached.mutation_count == validated_mutation_count
-            && cached.data_version == data_version_before
-            && cached.expected_total_changes == changes_before
-        {
-            cached.expected_total_changes = changes_after;
-        }
+        self.keep_prospective_identity_after_one_change(
+            &binding.scan_id,
+            validated_mutation_count,
+            before,
+            changes_after,
+        );
         Ok(())
     }
 
@@ -2137,7 +2101,7 @@ impl Store {
         validate_scan_operation_recovery_binding(&binding, identity)?;
         match binding.status.as_str() {
             "staging" => {
-                let validation = self.validate_scan_for_completion(identity.scan_id)?;
+                let validation = self.validate_scan_for_promotion(identity.scan_id, |_| true)?;
                 if Some(validation.mutation_count) != binding.validated_mutation_count {
                     bail!("scan staging changed after its operation result was bound");
                 }
@@ -2219,7 +2183,7 @@ impl Store {
         }
         let (validated_mutation_count, prospective_snapshot_id) = match candidate.status.as_str() {
             "staging" => {
-                let validation = self.validate_scan_for_completion(identity.scan_id)?;
+                let validation = self.validate_scan_for_promotion(identity.scan_id, |_| true)?;
                 let prospective = self.prospective_scan_snapshot_id(identity.scan_id)?;
                 (validation.mutation_count, prospective)
             }
@@ -2511,8 +2475,7 @@ impl Store {
     ) -> Result<FinishedScan> {
         let store_cached_identity = self.prospective_identity_cache.borrow_mut().take();
         let tx = self.connection.transaction()?;
-        let data_version_in_tx: i64 = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let changes_before_tx = tx.total_changes();
+        let state_in_tx = StoreState::of(&tx)?;
         ensure_scan_staging(&tx, scan_id)?;
         if status == "completed" {
             let non_applied_delta_count: i64 = tx.query_row(
@@ -2585,13 +2548,12 @@ impl Store {
                 )?;
             let cached_identity = if scan_update_clean && allow_store_identity_cache {
                 store_cached_identity.and_then(|cached| {
-                    (cached.scan_id == scan_id
-                        && Some(cached.mutation_count) == observed_mutation_count
-                        && cached.parent_snapshot_id == parent_snapshot_id
-                        && cached.source_revision == source_revision
-                        && cached.data_version == data_version_in_tx
-                        && cached.expected_total_changes == changes_before_tx)
-                        .then_some((cached.snapshot_id, cached.profile_ids))
+                    (cached.scan.id == scan_id
+                        && Some(cached.scan.mutation_count) == observed_mutation_count
+                        && cached.scan.parent_snapshot_id == parent_snapshot_id
+                        && cached.scan.source_revision == source_revision
+                        && cached.state == state_in_tx)
+                        .then_some(cached.identity)
                 })
             } else {
                 None
@@ -2797,75 +2759,6 @@ impl Store {
         let delta: BuildGraphDelta = serde_json::from_str(&raw)?;
         merge_build_delta(&mut snapshot, delta, &attempt_id)?;
         Ok(snapshot)
-    }
-
-    /// Compute the content-addressed identity a validated scan graph would
-    /// receive if it were promoted, without creating a completed snapshot or
-    /// changing the current pointer.
-    pub fn prospective_scan_snapshot_id(&self, scan_id: &str) -> Result<String> {
-        let (status, mutation_count, parent_snapshot_id, source_revision): (
-            String,
-            i64,
-            Option<String>,
-            Option<String>,
-        ) = self
-            .connection
-            .prepare_cached(
-                "SELECT status, mutation_count, parent_snapshot_id, source_revision
-                   FROM scans WHERE id=?1",
-            )?
-            .query_row([scan_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .optional()?
-            .with_context(|| format!("scan {scan_id} was not found"))?;
-        let can_cache = status == "staging" && self.connection.is_autocommit();
-        let (data_version_before, changes_before) = if can_cache {
-            let dv: i64 = self
-                .connection
-                .query_row("PRAGMA data_version", [], |row| row.get(0))?;
-            (dv, self.connection.total_changes())
-        } else {
-            (0, 0)
-        };
-        if can_cache
-            && let Some(cached) = self.prospective_identity_cache.borrow().as_ref()
-            && cached.scan_id == scan_id
-            && cached.mutation_count == mutation_count
-            && cached.parent_snapshot_id == parent_snapshot_id
-            && cached.source_revision == source_revision
-            && cached.data_version == data_version_before
-            && cached.expected_total_changes == changes_before
-        {
-            return Ok(cached.snapshot_id.clone());
-        }
-        let (snapshot_id, profile_ids) = completed_snapshot_identity(
-            &self.connection,
-            scan_id,
-            None,
-            &[],
-            parent_snapshot_id.as_deref(),
-            source_revision.as_deref(),
-        )?;
-        if can_cache {
-            let data_version_after: i64 =
-                self.connection
-                    .query_row("PRAGMA data_version", [], |row| row.get(0))?;
-            let changes_after = self.connection.total_changes();
-            if data_version_after == data_version_before && changes_after == changes_before {
-                *self.prospective_identity_cache.borrow_mut() = Some(CachedProspectiveIdentity {
-                    scan_id: scan_id.to_owned(),
-                    mutation_count,
-                    parent_snapshot_id,
-                    source_revision,
-                    data_version: data_version_after,
-                    expected_total_changes: changes_after,
-                    snapshot_id: snapshot_id.clone(),
-                    profile_ids,
-                });
-            }
-        }
-        Ok(snapshot_id)
     }
 
     /// Loads a completed snapshot.
