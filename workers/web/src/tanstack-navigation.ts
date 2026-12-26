@@ -132,10 +132,12 @@ function isConstant({ parent: declaration }: Expression): boolean {
   return (declaration.parent.flags & NodeFlags.Const) !== 0;
 }
 
-/** `props`, or `rest` of `{ size, ...rest }`. */
+/** `props`, or `rest` of `{ size, ...rest }`. With `{ to, ...rest }` the component decides about the target itself. */
 function passedName(parameter: BindingName): string[] {
   if (isIdentifier(parameter)) return [parameter.text];
-  return [...parameter.elements].filter(isBindingElement).filter(({ dotDotDotToken }) => dotDotDotToken).flatMap(({ name }) => (name ? boundNames(name) : []));
+  const elements = [...parameter.elements].filter(isBindingElement);
+  if (elements.some(({ propertyName: taken, name }) => propertyName(taken ?? name!) === "to")) return [];
+  return elements.filter(({ dotDotDotToken }) => dotDotDotToken).flatMap(({ name }) => boundNames(name!));
 }
 
 /** The names of the properties that a component passes on. */
@@ -160,9 +162,14 @@ function elementsWithPassedProperties(component: Node): JsxOpening[] {
 export function navigationReader(input: NavigationInput): (relativePath: string) => Navigation[] {
   const tools = new Map<string, Tool | null>();
   const reading = new Set<Expression>();
+  /** How often a name led back to itself. */
+  let cycles = 0;
   /** Reads an expression, or returns null for one that leads back to itself. */
   const readOnce = <Result>(expression: Expression, read: () => Result | null): Result | null => {
-    if (reading.has(expression)) return null;
+    if (reading.has(expression)) {
+      cycles += 1;
+      return null;
+    }
     reading.add(expression);
     const result = read();
     reading.delete(expression);
@@ -190,20 +197,27 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     const role = ROUTER_TOOLS.get(name);
     return role ? { role, origin: null } : null;
   };
-  const declaredTool = (name: FileName | null): Tool | null => {
-    if (!name) return null;
-    const known = tools.get(fileNameKey(name));
-    if (known !== undefined) return known;
+  const readTool = (name: FileName): Tool | null => {
     const value = topLevelValue(name);
+    const earlierCycles = cycles;
     const tool = value && toolOf(value);
-    tools.set(fileNameKey(name), tool);
+    // Inside a cycle the answer depends on where the reading started.
+    if (cycles === earlierCycles) tools.set(fileNameKey(name), tool);
     return tool;
+  };
+  const declaredTool = (name: FileName): Tool | null => {
+    const known = tools.get(fileNameKey(name));
+    return known === undefined ? readTool(name) : known;
+  };
+  const topLevelTool = (relativePath: string, identifier: Identifier): Tool | null => {
+    const name = topLevelName(relativePath, identifier);
+    return name && declaredTool(name);
   };
   const namedTool = (relativePath: string, identifier: Identifier): Tool | null => {
     const local = localValue(identifier, identifier.text);
     if (local !== undefined) return local && toolOf({ relativePath, expression: local });
     const imported = importedName(relativePath, identifier);
-    return imported === undefined ? declaredTool(topLevelName(relativePath, identifier)) : importedTool(imported);
+    return imported === undefined ? topLevelTool(relativePath, identifier) : importedTool(imported);
   };
   const memberTool = (relativePath: string, { name, expression }: PropertyAccessExpression): Tool | null => {
     const role = ROUTE_TOOLS.get(name.text);
@@ -275,8 +289,15 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const isReadableObject = ({ relativePath, expression }: Located): boolean => {
     const value = withoutTypes(expression);
     if (isObjectLiteralExpression(value)) return isReadable(relativePath, objectItems(value));
-    const declared = isIdentifier(value) ? variableValue(relativePath, value) : null;
-    return declared !== null && isReadableObject(declared);
+    if (isCallExpression(value)) return isReadableCall(relativePath, value);
+    return isIdentifier(value) && isReadableVariable(relativePath, value);
+  };
+  const isReadableCall = (relativePath: string, call: CallExpression): boolean => (
+    hasRole(relativePath, call, "options") && isReadable(relativePath, argumentItems(call))
+  );
+  const isReadableVariable = (relativePath: string, identifier: Identifier): boolean => {
+    const value = variableValue(relativePath, identifier);
+    return value !== null && isReadableObject(value);
   };
   const sharedOption = (relativePath: string, call: CallExpression, name: string): StatedOption => {
     if (!hasRole(relativePath, call, "options")) return null;
@@ -365,8 +386,8 @@ function nextSegments(segments: readonly string[], segment: string): readonly st
   return segment === "." || segment === "" ? segments : [...segments, segment];
 }
 
-/** Resolves a target as `resolvePath` of TanStack Router does. */
-export function resolveNavigationPath(origin: string, target: string): string {
+/** Resolves a target as `resolvePath` of TanStack Router does. Null for a relative target without a known origin. */
+export function resolveNavigationPath(origin: string | null, target: string): string | null {
   if (target.startsWith("/")) return target;
-  return `/${target.split("/").reduce(nextSegments, origin.split("/").filter(Boolean)).join("/")}`;
+  return origin && `/${target.split("/").reduce(nextSegments, origin.split("/").filter(Boolean)).join("/")}`;
 }

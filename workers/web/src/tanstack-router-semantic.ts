@@ -1208,7 +1208,7 @@ export function collectTanStackRouterSemanticDelta(
     if (!source) return;
     const sourceText = input.sources.get(relativePath) ?? "";
     const values = target ? literalTargets(target) : [];
-    const paths = values.map((value) => (origin === null ? value : resolveNavigationPath(origin, value)));
+    const paths = values.flatMap((value) => resolveNavigationPath(origin, value) ?? []);
     const targets = [...new Map([...new Set(paths)]
       .flatMap((value) => routeTargets(value, relativePath))
       .map((target) => [target.node.id, target.node])).values()];
@@ -1262,12 +1262,15 @@ export function collectTanStackRouterSemanticDelta(
       .map((route) => declarationPosition(route, []));
     return positions.find((position) => position?.id === routeId)?.url ?? virtualUrls.get(`${owner.id}\0${routeId}`) ?? tanStackRouteUrl(routeId);
   };
-  const declaredUrl = (route: RouteDeclaration | undefined): string | null => (route && declarationPosition(route, [])?.url) ?? null;
+  const declaredUrl = (route: RouteDeclaration): string | null => {
+    const position = declarationPosition(route, []);
+    return position && (route.kind === "file" ? routeIdUrl(position.id, route.relativePath) : position.url);
+  };
   /** The URL of the route on which a relative target is based, without the base path. */
   const originUrl = (origin: NavigationOrigin, relativePath: string): string | null => {
     if (origin.kind === "path") return origin.path;
     if (origin.kind === "route-id") return routeIdUrl(origin.routeId, relativePath);
-    return origin.kind === "route" ? declaredUrl(declarations.get(fileNameKey(origin.route))) : null;
+    return origin.kind === "route" ? declaredUrl(declarations.get(fileNameKey(origin.route))!) : null;
   };
   const navigationsIn = navigationReader({
     sourceFiles: input.sourceFiles,

@@ -94,13 +94,17 @@ export function declaredNames(statement: Statement): string[] {
   return isNamedDeclaration(statement) && statement.name ? [statement.name.text] : [];
 }
 
+interface StatementScope {
+  readonly statements: readonly Statement[];
+}
+
 /** The statement of a file or a block that declares a name. */
-export function declaringStatement({ statements }: Pick<SourceFile, "statements">, name: string): Statement | undefined {
+export function declaringStatement({ statements }: StatementScope, name: string): Statement | undefined {
   return statements.find((statement) => declaredNames(statement).includes(name));
 }
 
 /** The value that a variable of a file or a block starts with. */
-export function declaredValue(scope: Pick<SourceFile, "statements">, name: string): Expression | undefined {
+export function declaredValue(scope: StatementScope, name: string): Expression | undefined {
   const statement = declaringStatement(scope, name);
   const declarations = statement && isVariableStatement(statement) ? [...statement.declarationList.declarations] : [];
   return declarations.find((declaration) => isIdentifier(declaration.name) && declaration.name.text === name)?.initializer;

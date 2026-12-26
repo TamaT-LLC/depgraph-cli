@@ -80,9 +80,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 次の書き方から `navigates_to` を出します。これまでは診断も出さずに無視していました。
   - `redirect({ to })`。`beforeLoad` などの中のものは、その関数から出ます。出どころの種類は `tanstack_redirect` です。
   - `Route` と `getRouteApi("/posts/$id")` の `.redirect()`、`.useNavigate()`、`.Link`。
-  - `createLink(部品)` で作ったリンク。`(props) => <CreatedLink {...props} />` のように包んだ部品と、別のファイルから import したものも読みます。関数宣言で包んだ部品は読みません。
+  - `createLink(部品)` で作ったリンク。`(props) => <CreatedLink {...props} />` のように包んだ部品と、別のファイルから import したものも読みます。関数宣言で包んだ部品、`to` を自分で受け取る部品、`export default createLink(部品)` のように名前のないものは読みません。
   - `linkOptions({ to })` やオブジェクトを、`<Link {...options}>`、`navigate(options)`、`redirect(options)` で使うとき。変数の値までたどります。`linkOptions` の中身が分からないときは、未解決の `navigates_to` を残します。
-- `to=".."` のような相対の遷移先を、`from` か、`Route` と `getRouteApi` のルートを基準に解決します。どれもないときは、これまでどおり未解決です。
+- `to=".."` のような相対の遷移先を、`from` か、`Route` と `getRouteApi` のルートを基準に解決します。どれもないときと、`from` が読めないときは未解決です。`to="login"` のように `/` で始まらない遷移先も相対なので、`/login` とはみなさなくなりました。
 - `useNavigate()` の変数を、それがある関数の中だけで見ます。これまでは、同じファイルの別の関数にある同じ名前の変数の呼び出しも、遷移とみなしていました。
 - `router.preloadRoute()` は画面を移らないので、出しません。
 - 別の解析単位にあるルート、リンク、`linkOptions` はたどりません。
