@@ -55,5 +55,5 @@ export function hasScheme(specifier: string): boolean {
 
 /** `https://host/x` and `npm:x` name what a host or Deno loads, and depgraph does not judge them. */
 export function isAddress(specifier: string): boolean {
-  return /^(?:(?:blob|data|file|jsr|npm):|[^:]+:\/\/)/iu.test(specifier);
+  return /^(?:(?:blob|data|file|jsr|npm):|[a-z][a-z0-9+.-]*:\/\/)/iu.test(specifier);
 }
