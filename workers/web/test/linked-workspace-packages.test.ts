@@ -196,6 +196,15 @@ test("npm takes the nearest install of an importer, not every one that fits the 
   assert.deepEqual(await selectPublished(context, { lock: hoisted }), placed("npm:@fx/lib@1.5.0#node_modules/@fx/lib"));
 });
 
+test("npm does not take the root project for a dependency that is not installed", async (context) => {
+  const app = { peerDependencies: { "@fx/lib": ">=1" } };
+  const lock = npmLock({
+    "": { name: "root", version: "2.0.0" }, "node_modules/@fx/lib": undefined,
+    "node_modules/other/node_modules/@fx/lib": { version: "1.4.0" },
+  }, {}, app);
+  assert.deepEqual((await selectPublished(context, { lock, app })).externalInstances, ["npm:@fx/lib@1.4.0#node_modules/other/node_modules/@fx/lib"]);
+});
+
 test("npm takes the nearest alias of another package", async (context) => {
   const app = { dependencies: { "@fx/lib": "npm:@other/lib@^1.0.0" } };
   const lock = npmLock({ [NEAREST]: { name: "@other/lib", version: "1.2.0" } }, {}, app);
@@ -247,17 +256,107 @@ test("npm takes a prerelease that the range does not admit only when an override
   for (const range of ["^2", "2.x"]) assert.doesNotMatch((await selectPrerelease(range)).reason ?? "", /from_lockfile/u, range);
 });
 
-test("npm does not take an install from before a change of the manifests", async (context) => {
+test("npm takes the nearest install beside overrides for other dependencies", async (context) => {
   const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
-  for (const change of [
-    { app: { dependencies: { "@fx/lib": "^1.4.0" } } },
-    { root: { overrides: { "@fx/lib": "1.6.0" } } },
-    { root: { overrides: { "@fx/lib@^1.0.0": "1.6.0" } } },
-    { root: { overrides: { "@fx/lib@>1": "1.6.0" } } },
-    { root: { overrides: { "@fx/app": { "@fx/lib": "1.6.0" } } } },
+  for (const overrides of [{ other: { "@fx/lib": "3.0.0" } }, { "@fx/lib@^3.0.0": "3.0.0" }, { "@fx/app": { "@fx/lib": "1.5.0" }, "@fx/lib": "3.0.0" }]) {
+    assert.deepEqual(await selectPublished(context, { lock, root: { overrides } }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`), JSON.stringify(overrides));
+  }
+});
+
+test("npm does not take an install from before a change of the range", async (context) => {
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
+  const selection = await selectPublished(context, { lock, app: { dependencies: { "@fx/lib": "^1.4.0" } } });
+  assert.notEqual(selection.precision, "exact");
+});
+
+/** In the form that Bun writes for the manifests of `BUN_PACKAGES`, with shorter integrity hashes. */
+const BUN_LOCK = `{"lockfileVersion":3,"configVersion":1,"workspaces":{"":{"name":"root"},
+ "packages/app":{"name":"@fx/app","version":"1.0.0","dependencies":{"is-number":"catalog:","is-odd":"^3.0.1","ms":"^2.1.0","num6":"npm:is-number@^6.0.0"}},
+ "packages/lib":{"name":"@fx/lib","version":"1.0.0","dependencies":{"is-number":"catalog:old"}}},
+ "overrides":{"is-odd@^3":{"is-number":"6.0.0"},"ms":"2.0.0"},
+ "catalog":{"is-number":"^7.0.0"},
+ "catalogs":{"old":{"is-number":"^6.0.0"}},
+ "packages":{
+ "@fx/app":["@fx/app@workspace:packages/app"],"@fx/lib":["@fx/lib@workspace:packages/lib"],
+ "is-number":["is-number@7.0.0","",{},"sha512-x"],
+ "is-odd":["is-odd@3.0.1","",{"dependencies":{"is-number":"^6.0.0"}},"sha512-x"],
+ "ms":["ms@2.0.0","",{},"sha512-x"],
+ "num6":["is-number@6.0.0","",{},"sha512-x"],
+ "@fx/lib/is-number":["is-number@6.0.0","",{},"sha512-x"],
+ "is-odd/is-number":["is-number@6.0.0","",{},"sha512-x"],}}`;
+const BUN_ROOT = {
+  workspaces: { packages: ["packages/*"], catalog: { "is-number": "^7.0.0" }, catalogs: { old: { "is-number": "^6.0.0" } } },
+  overrides: { ms: "2.0.0", "is-odd@^3": { "is-number": "6.0.0" } },
+};
+const BUN_PACKAGES: WorkspaceFixture = {
+  lock: ["bun.lock", BUN_LOCK],
+  app: { dependencies: { "is-number": "catalog:", "is-odd": "^3.0.1", num6: "npm:is-number@^6.0.0", ms: "^2.1.0" } },
+  lib: { dependencies: { "is-number": "catalog:old" } },
+};
+
+async function selectBun(context: TestContext, root: Manifest, importer: string, name: string) {
+  const workspace = await discoverFixture(context, { ...BUN_PACKAGES, root });
+  const owner = workspace.packages.find((record) => record.name === importer)!;
+  const { externalInstances, ...selection } = selectPackageInstallCandidates(workspace, owner, name);
+  return { ...selection, externalInstances: externalInstances.map(({ locator }) => locator) };
+}
+
+test("Bun takes the install that bun.lock records for a catalog, an alias, and an override", async (context) => {
+  const expected = [
+    ["@fx/app", "is-number", placed("bun:is-number@7.0.0")],
+    ["@fx/app", "is-odd", placed("bun:is-odd@3.0.1")],
+    ["@fx/app", "num6", placed("bun:num6@npm:is-number@6.0.0")],
+    ["@fx/app", "ms", placed("bun:ms@2.0.0", OVERRIDDEN)],
+    ["@fx/lib", "is-number", placed("bun:is-number@6.0.0")],
+  ] as const;
+  for (const [importer, name, selection] of expected) {
+    assert.deepEqual(await selectBun(context, BUN_ROOT, importer, name), selection, `${importer} ${name}`);
+  }
+  // Bun also reads the catalogs at the top of the manifest.
+  const { workspaces: { packages, ...catalogs }, overrides } = BUN_ROOT;
+  const root = { workspaces: packages, ...catalogs, overrides };
+  assert.deepEqual(await selectBun(context, root, "@fx/lib", "is-number"), placed("bun:is-number@6.0.0"));
+});
+
+test("a published package with the name of the Bun root does not decide for the root", async (context) => {
+  const manifest = { name: "is-odd", dependencies: { "is-number": "*" } };
+  const lock = BUN_LOCK.replace('"":{"name":"root"}', `"":${JSON.stringify(manifest)}`);
+  const workspace = await discoverFixture(context, { lock: ["bun.lock", lock], root: manifest });
+  const owner = workspace.packages.find((record) => record.name === "is-odd")!;
+  assert.deepEqual(selectPackageInstallCandidates(workspace, owner, "is-number").externalInstances, [{ version: "7.0.0", locator: "bun:is-number@7.0.0" }]);
+});
+
+test("Bun reads the default catalog from either field", async (context) => {
+  const { workspaces: { packages, catalog }, overrides } = BUN_ROOT;
+  const root = { overrides, workspaces: { packages, catalogs: { default: catalog } } };
+  assert.deepEqual(await selectBun(context, root, "@fx/app", "is-number"), placed("bun:is-number@7.0.0"));
+});
+
+test("Bun does not take an install from before a change of the root manifest", async (context) => {
+  const { workspaces, overrides } = BUN_ROOT;
+  const changes = [
+    ["is-number", { overrides, workspaces: { ...workspaces, catalog: { "is-number": "^6.0.0" } } }],
+    ["is-number", { overrides, workspaces: ["packages/*"] }],
+    ["ms", { workspaces }],
+    ["ms", { workspaces, overrides: { ms: "2.0.1" } }],
+    ["ms", { workspaces: { ...workspaces, catalog: { ...workspaces.catalog, ms: "2.0.1" } }, overrides: { ms: "catalog:" } }],
+    ["is-number", { overrides, workspaces: { ...workspaces, catalog: undefined, catalogs: { default: { "is-number": "^6.0.0" } } } }],
+    // Bun does not read `resolutions` beside `overrides`.
+    ["ms", { workspaces, overrides: {}, resolutions: { ms: "2.0.0" } }],
+  ] as const;
+  for (const [name, root] of changes) {
+    assert.notEqual((await selectBun(context, root, "@fx/app", name)).precision, "exact", `${name} ${JSON.stringify(root)}`);
+  }
+});
+
+test("Bun reads the forms of an override that npm, pnpm, and Yarn write", async (context) => {
+  const { workspaces } = BUN_ROOT;
+  for (const root of [
+    { overrides: { "ms@^2": "2.0.0" } }, { overrides: { "@fx/app>ms": "2.0.0" } }, { overrides: { "@fx/app@1>ms@>=2": "2.0.0" } },
+    { overrides: { "@fx/app": { ms: "2.0.0" } } },
+    { resolutions: { ms: "2.0.0" } }, { resolutions: { "**/ms": "2.0.0" } }, { resolutions: { "@fx/app/ms": "2.0.0" } },
   ]) {
-    const selection = await selectPublished(context, { lock, ...change });
-    assert.notEqual(selection.precision, "exact", JSON.stringify(change));
+    assert.deepEqual(await selectBun(context, { workspaces, ...root }, "@fx/app", "ms"), placed("bun:ms@2.0.0", OVERRIDDEN), JSON.stringify(root));
   }
 });
 
