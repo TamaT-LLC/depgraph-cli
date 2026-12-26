@@ -27,7 +27,7 @@ pub(super) fn pnpm_workspace_packages(source: &str) -> Option<Vec<String>> {
         return read_json(content);
     }
     let start = &text[..text.len() - content.len()];
-    if start.ends_with([' ', '\t']) {
+    if !content.is_empty() && start.ends_with([' ', '\t']) {
         return None;
     }
     read_block_mapping(content)
