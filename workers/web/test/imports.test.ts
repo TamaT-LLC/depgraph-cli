@@ -2198,23 +2198,26 @@ test("pnpm importers link to the packages of the workspace", async (context) => 
     ["^5.0.0", "workspace:*", "link:../lib", [linked], override],
     ["catalog:", "catalog:", "file:packages/lib(ms@2.0.0)", [linked], importer],
     ["catalog:", "catalog:", "lib@file:packages/lib(@scope/ms@2.0.0)", [linked], importer],
-    // Another name than the package at the path.
-    ["catalog:", "catalog:", "link:../other", ["pnpm:workspace:renamed@1.0.0#packages/other"], importer],
+    ["catalog:", "catalog:", `file:packages/lib(${"0123abcd".repeat(4)})`, [linked], importer],
+    // The analysis plan does not know another name of the package.
+    ["catalog:", "catalog:", "link:../other", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
     ["catalog:", "catalog:", "link:../gone", [], missing],
     ["catalog:", "catalog:", "link:../../../outside", [], missing],
     // An archive is an instance of the lockfile.
     ["catalog:", "catalog:", "file:lib.tgz", ["pnpm:lib@file:lib.tgz"], importer],
     // The lockfile is older than the manifest of the package or of the importer.
     ["^2.0.0", "^2.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
+    ["^2.0.0", "^2.0.0", "file:packages/lib(ms@2.0.0)", ["pnpm:lib@file:packages/lib(ms@2.0.0)"], null],
     ["^2.0.0", "^1.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
     // `publishConfig.directory` links to a directory inside the package.
     ["^1.0.0", "^1.0.0", "link:../lib/dist", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../other/dist", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       name: "lib",
       manifest: { dependencies: { lib: declared } },
       app: pnpmLockedImport("dependencies", "lib", `'${specifier}'`, version),
-      packages: version === "file:lib.tgz" ? ["lib@file:lib.tgz"] : [],
+      packages: version.startsWith("file:") ? [`lib@${version}`] : [],
       overrides: "overrides:\n  lib: workspace:*\n",
       manifests: { "packages/lib": { name: "lib", version: "1.0.0" }, "packages/other": { name: "renamed", version: "1.0.0" } },
     });

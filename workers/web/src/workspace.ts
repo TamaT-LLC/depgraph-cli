@@ -432,40 +432,42 @@ function importedInstances(
   return name === alias ? instances : instances.map((instance) => ({ ...instance, name }));
 }
 
-/** The directory in an importer's `link:../lib`, or in `file:packages/lib(peer@1.0.0)`, which starts at the lockfile. */
+/**
+ * The directory in an importer's `link:../lib`, or in `file:packages/lib(peer@1.0.0)`,
+ * which starts at the lockfile. pnpm writes a hash for a long list of peers.
+ */
 function linkedDirectory(root: string, { owner, name }: InstallRequest, imported: PnpmImporterResolution): string | undefined {
-  const [, protocol, reference] = lockedPackage(name, imported.version).version.match(/^(link|file):(.+?)(?:\([^/]*@.*)?$/u) ?? [];
+  const [, protocol, reference] = lockedPackage(name, imported.version).version
+    .match(/^(link|file):(.+?)(?:\((?:[^/]*@.*|[0-9a-z]{26,})\))?$/u) ?? [];
   if (reference === undefined) return undefined;
   return path.resolve(protocol === "link" ? owner.absolutePath : path.resolve(root, owner.workspaceRoot), reference);
 }
 
-/**
- * The package of the repository that the entry links to: for a `catalog:`, a range
- * with `linkWorkspacePackages`, or an override. `null` leaves the choice to the
- * other rules: a `file:` can lead to an archive, and a link into a package means
- * the directory that it publishes.
- */
+/** The linked package, while it is still the one that the entry was written for. */
 function linkedPackageSelection(
-  workspace: Workspace,
+  linked: PackageRecord,
   request: InstallRequest,
-  imported: PnpmImporterResolution,
+  { specifier }: PnpmImporterResolution,
   reason: string,
 ): PackageInstallSelection | null {
-  const directory = linkedDirectory(workspace.root, request, imported);
-  if (directory === undefined) return null;
-  const linked = packageAt(workspace, directory);
-  if (linked === undefined) return missingLinkSelection(workspace, request, imported.version, directory);
-  if (contradictsRange(linked.version, rangeOfSpecifier(imported.specifier))) return null;
-  return { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason };
+  return linked.name === request.name && !contradictsRange(linked.version, rangeOfSpecifier(specifier))
+    ? { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason }
+    : null;
 }
 
+/**
+ * The selection for a `link:` to a directory without a package. A link into a
+ * package means the directory that it publishes, which the other rules decide.
+ */
 function missingLinkSelection(
-  workspace: Workspace,
-  { name }: InstallRequest,
+  packages: readonly PackageRecord[],
+  { owner }: InstallRequest,
   version: string,
   directory: string,
 ): PackageInstallSelection | null {
-  const isPublishedDirectory = workspace.packages.some((record) => record.name === name && isWithinRoot(record.absolutePath, directory));
+  const isPublishedDirectory = packages.some((record) => (
+    record !== owner && record.relativePath !== record.workspaceRoot && isWithinRoot(record.absolutePath, directory)
+  ));
   if (!version.startsWith("link:") || isPublishedDirectory) return null;
   return {
     workspacePackages: [],
@@ -489,6 +491,23 @@ function installedInstanceSelection(
     : null;
 }
 
+/** What the entry means: a package of the repository, or an installed instance. */
+function lockedSelection(
+  workspace: Workspace,
+  lockInstances: WorkspaceScope["lockInstances"],
+  request: InstallRequest,
+  imported: PnpmImporterResolution,
+  reason: string,
+): PackageInstallSelection | null {
+  const installed = installedInstanceSelection(lockInstances, request, imported, reason);
+  const directory = linkedDirectory(workspace.root, request, imported);
+  if (directory === undefined) return installed;
+  const linked = packageAt(workspace, directory);
+  return linked === undefined
+    ? installed ?? missingLinkSelection(workspace.packages, request, imported.version, directory)
+    : linkedPackageSelection(linked, request, imported, reason);
+}
+
 /**
  * The package or instance that the importer's own lock entry names. The entry
  * counts only while it still describes the manifest: its specifier is the declared
@@ -505,9 +524,7 @@ function importerSelection(
   const imported = importerResolutions.get(importerKey);
   if (imported === undefined) return null;
   const reason = importerSelectionReason(imported.specifier, request, overrides);
-  if (reason === null) return null;
-  return linkedPackageSelection(workspace, request, imported, reason)
-    ?? installedInstanceSelection(lockInstances, request, imported, reason);
+  return reason === null ? null : lockedSelection(workspace, lockInstances, request, imported, reason);
 }
 
 async function loadManifest(root: string, file: string): Promise<{ manifest: Record<string, unknown> | null; source?: string | null; issue?: WorkspaceIssue }> {

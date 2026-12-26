@@ -38,4 +38,5 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `pnpm-lock.yaml` の importer が `version: link:../lib` と書く依存を、`package.json` の書き方によらず、その場所のパッケージに結び付けます（#720）。これまでは、`catalog:` と `linkWorkspacePackages: true` の範囲では内部と外部の両方が候補になり、`overrides` で `workspace:` に置き換えた依存は外部になっていました。
 - `file:packages/lib(...)` と書かれた依存（injected）も同じです。
+- その場所のパッケージの名前が依存のキー名と違うとき（`catalog:` や `overrides` で `workspace:lib@*` のような別名を使うとき）の結果は変わりません。
 - その場所にパッケージがないときは、理由 `explicit_local_package_target_not_found` の未解決にします。`link:../lib/dist` のようにパッケージの中のディレクトリを指すときの結果は変わりません。
