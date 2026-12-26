@@ -32,7 +32,7 @@ const FLOW_START = new RegExp(String.raw`^\[${GAP}`, "u");
 const FLOW_END = new RegExp(String.raw`^\]${GAP}$`, "u");
 
 const DOCUMENT_START = new RegExp(String.raw`^\uFEFF?${GAP}(?:---(?=[ \t\n])${GAP})?`, "u");
-const PACKAGES_KEY = /^(?:packages|"packages"|'packages')[ \t]*:(?=[ \t\n]|$)/gmu;
+const PACKAGES_KEY = /(?<![^\n])(?:packages|"packages"|'packages')[ \t]*:(?=[ \t\n]|$)/gu;
 /** The first line that is no part of the value: a key or a document marker. */
 const NEXT_KEY = /(?<=\n)(?![ \t\n#\]]|-(?:[ \t\n]|$)|$)/u;
 const VALUE_START = new RegExp(String.raw`^${GAP}(?:${ANCHOR}(?=[ \t\n])${GAP})?`, "u");
@@ -91,7 +91,7 @@ function readBlockMapping(content: string): string[] | null {
   const [key, duplicate] = [...content.matchAll(PACKAGES_KEY)];
   if (duplicate !== undefined) return null;
   // Keys such as `? packages`, `!!str packages`, and `<<` are not read.
-  if (key === undefined) return /^(?:[?!&]|<<)/mu.test(content) ? null : [];
+  if (key === undefined) return /(?<![^\n])(?:[?!&]|<<)/u.test(content) ? null : [];
   return readValue(content.slice(key.index + key[0].length).split(NEXT_KEY, 1)[0]!);
 }
 
