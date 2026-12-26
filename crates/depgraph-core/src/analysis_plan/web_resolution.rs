@@ -400,7 +400,7 @@ impl ProjectLoader<'_> {
     /// The repository path of a parent that the config at `path` extends.
     fn parent_config(&self, path: &str, parent: &str) -> Option<String> {
         if parent.starts_with('.') {
-            let named = join_relative(parent_directory(path), parent)?;
+            let named = join_relative(parent_directory(path), &parent.replace('\\', "/"))?;
             return self.first_file([named.clone(), format!("{named}.json")]);
         }
         let owner = most_specific_executable(path, AnalysisAdapter::Web, self.units)?;

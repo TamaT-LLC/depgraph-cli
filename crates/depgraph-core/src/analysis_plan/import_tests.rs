@@ -811,7 +811,11 @@ fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> 
 
 #[test]
 fn file_lists_are_inherited_only_from_parents_that_the_worker_reads() -> Result<()> {
-    for (parent, target) in [("./base/tsconfig.json", "two"), ("./base", "one")] {
+    for (parent, target) in [
+        ("./base/tsconfig.json", "two"),
+        (r"./base\\tsconfig.json", "two"),
+        ("./base", "one"),
+    ] {
         let app = format!(
             r#"{{"extends":"{parent}","compilerOptions":{{"paths":{{"@/*":["../../packages/one/*"]}}}}}}"#
         );
