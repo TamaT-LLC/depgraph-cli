@@ -23,9 +23,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    CoverageRecord, EdgeRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord, ProfileRecord,
-    ScanRecord, SiteRecord, Store, incremental, profile_matrix::refresh_profile_matrix,
-    read::load_profiles, snapshot::load_completed_snapshot_record,
+    CoverageRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord,
+    ProfileRecord, ScanRecord, SiteRecord, Store, incremental,
+    profile_matrix::refresh_profile_matrix,
+    read::{EVIDENCE_COLUMNS, evidence_from_row, load_profiles},
+    snapshot::load_completed_snapshot_record,
 };
 
 /// Contract version of [`HealthRangePlan`] and of the digests derived from it.
@@ -853,7 +855,8 @@ fn dependency_package_name_sql() -> String {
 }
 
 /// Manifest discovery observes every manifest_path; drift only consults
-/// hashes attached to those paths or the three default manifest names.
+/// hashes attached to those paths, the manifests that made a declaration, or
+/// the three default manifest names.
 /// Keep real representatives of distinct relevant observations, plus every
 /// declaration source/target, without materializing unrelated graph nodes.
 fn dependency_metadata_nodes_sql() -> String {
@@ -871,6 +874,10 @@ fn dependency_metadata_nodes_sql() -> String {
          ), manifest_paths(path) AS (
              SELECT manifest_path FROM observations WHERE manifest_path IS NOT NULL
              UNION SELECT 'Cargo.toml' UNION SELECT 'go.mod' UNION SELECT 'package.json'
+             UNION SELECT evidence.path FROM sites JOIN evidence
+                       ON evidence.scan_id=sites.scan_id AND evidence.owner_type='site'
+                      AND evidence.owner_id=sites.id
+               WHERE sites.scan_id=?1 AND sites.kind IN {DEPENDENCY_SITE_KINDS_SQL}
          ), relevant AS NOT MATERIALIZED (
              SELECT id, manifest_path, content_hash,
                     CASE WHEN content_hash IS NOT NULL AND path IN (SELECT path FROM manifest_paths)
@@ -1652,9 +1659,10 @@ impl Store {
         })
     }
 
-    /// Load the projection the dependency analyzer needs: every node, edge,
-    /// and site (manifest scopes are resolved over the structural forest), but
-    /// no evidence, diagnostics, file coverage, or adapter logs.
+    /// Load every node, edge, and site for the dependency analyzer (manifest scopes
+    /// are resolved over the structural forest), but no evidence, diagnostics, file
+    /// coverage, or adapter logs. The evidence of a declaration that names its
+    /// manifest is loaded by [`Self::load_health_dependency_site_evidence`].
     pub fn load_health_dependency_input(
         &self,
         identity: &HealthInputIdentity,
@@ -1848,6 +1856,37 @@ impl Store {
             &mut sites,
         )?;
         Ok(sites)
+    }
+
+    /// Evidence of a batch of declarations, which names the manifest that made
+    /// each one.
+    pub fn load_health_dependency_site_evidence(
+        &self,
+        identity: &HealthInputIdentity,
+        site_ids: &[String],
+        budget: &mut dyn HealthWorkBudget,
+    ) -> Result<Vec<EvidenceRecord>> {
+        if !identity.is_plain() || site_ids.len() > SQL_BATCH_SIZE {
+            bail!("invalid health dependency evidence batch");
+        }
+        let mut evidence = Vec::new();
+        if site_ids.is_empty() {
+            return Ok(evidence);
+        }
+        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
+        parameters.extend(site_ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {EVIDENCE_COLUMNS} FROM evidence
+              WHERE scan_id=? AND owner_type='site' AND owner_id IN ({})
+              ORDER BY owner_id, ordinal",
+            placeholders(site_ids.len())
+        ))?;
+        let mut rows = statement.query(parameters.as_slice())?;
+        while let Some(row) = rows.next()? {
+            charge(budget)?;
+            evidence.push(evidence_from_row(row)?);
+        }
+        Ok(evidence)
     }
 
     /// Read a bounded batch of usage edges by target (or Go alias site), or

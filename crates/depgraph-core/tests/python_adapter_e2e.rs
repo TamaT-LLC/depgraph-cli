@@ -1,13 +1,19 @@
 #![cfg(unix)]
 
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::Command,
+};
 
 use anyhow::Result;
 use depgraph_core::{
-    CancellationToken, ImpactFilters, ScanCacheMode, doctor_for_root,
+    BlockerKind, CancellationToken, FindingKind, ImpactFilters, ScanCacheMode, doctor_for_root,
     service::{
         DepgraphCapability, DepgraphCapabilitySet, DepgraphService, DepgraphServiceConfig,
-        ImpactRequest, ScanRequest,
+        HealthFindingsRequest, ImpactRequest, ScanRequest,
     },
     why,
     worker::{detect_adapters, repository::AdapterKind},
@@ -138,6 +144,78 @@ async fn python_static_scan_persists_graph_without_running_project_code() -> Res
     assert_eq!(path.steps[0].edge.target, app.id);
     assert_eq!(path.steps[1].edge.target, core.id);
     assert!(path.steps.iter().all(|s| s.edge.kind == "imports"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir_all(root.join("tests"))?;
+    for (path, content) in [
+        (
+            "pyproject.toml",
+            "[project]\nname='demo'\ndependencies=['Web_Client', 'other-name>=1']\n",
+        ),
+        ("setup.cfg", "[options]\ninstall_requires =\n    from-cfg\n"),
+        ("requirements-dev.txt", "test-runner==1\n"),
+        (
+            "app.py",
+            "import web_client\nimport from_cfg\nimport other\n",
+        ),
+        ("tests/test_app.py", "import test_runner\n"),
+    ] {
+        fs::write(root.join(path), content)?;
+    }
+    let service = service(&root, &temp.path().join("graph.sqlite"))?;
+    let request = ScanRequest::new(false, ScanCacheMode::Enabled);
+    assert_eq!(service.scan(&request).await?.outcome().exit_code, 0);
+
+    let findings = || -> Result<Vec<_>> {
+        let mut snapshot = service.start_snapshot_request("current")?;
+        let kinds = vec![
+            FindingKind::UnusedDependency,
+            FindingKind::TestOnlyDependency,
+            FindingKind::ManifestMismatch,
+        ];
+        Ok(service
+            .health_findings(
+                &mut snapshot,
+                &HealthFindingsRequest::try_new(kinds, vec![], vec![], 100)?,
+                &CancellationToken::new(),
+            )?
+            .findings()
+            .to_vec())
+    };
+    let scanned = findings()?;
+    assert_eq!(scanned.len(), 1, "{scanned:#?}");
+    let unused = &scanned[0];
+    assert_eq!(unused.kind, FindingKind::UnusedDependency);
+    assert!(unused.reason.ends_with(": other-name"));
+    assert_eq!(
+        unused.location.as_ref().map(|location| &*location.path),
+        Some("pyproject.toml")
+    );
+    let blockers: Vec<_> = unused.blockers.iter().map(|blocker| blocker.kind).collect();
+    assert_eq!(blockers, [BlockerKind::IncompleteCoverage]);
+
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname='demo'\ndependencies=['web.client', 'added']\n",
+    )?;
+    let edited = findings()?;
+    let mismatches: BTreeSet<_> = edited
+        .iter()
+        .filter(|finding| finding.kind == FindingKind::ManifestMismatch)
+        .map(|finding| finding.reason.as_str())
+        .collect();
+    assert_eq!(
+        mismatches,
+        BTreeSet::from([
+            "graph dependency site is absent from the request-fixed manifest: other-name",
+            "manifest pyproject.toml declares added but the snapshot has no matching site",
+        ])
+    );
     Ok(())
 }
 
