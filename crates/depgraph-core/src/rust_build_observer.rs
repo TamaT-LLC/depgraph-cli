@@ -51,6 +51,7 @@ pub struct RustObservedBuildScript {
     pub package_key: String,
     pub package_name: String,
     pub package_version: Option<String>,
+    pub manifest_path: String,
     pub source_path: String,
     pub out_dir_logical_path: String,
     pub out_dir_artifacts: Vec<RustObservedArtifact>,
@@ -66,6 +67,7 @@ pub struct RustObservedProcMacro {
     pub package_key: String,
     pub package_name: String,
     pub package_version: Option<String>,
+    pub manifest_path: String,
     pub source_path: String,
     pub binaries: Vec<RustObservedArtifact>,
 }
@@ -100,6 +102,7 @@ struct CargoTarget {
     package_id: String,
     package_name: String,
     package_version: Option<String>,
+    manifest_path: String,
     source_path: String,
     package_key: String,
     filenames: Vec<PathBuf>,
@@ -226,10 +229,18 @@ fn parse_target(
             .context("compiler-artifact target.src_path is missing")?,
         "compiler-artifact.target.src_path",
     )?;
-    let source_path = path_in_scan(
-        root_in_scan,
-        &relative_path(workspace_root, Path::new(&source), "target source path")?,
-    );
+    let manifest = safe_string(
+        message
+            .get("manifest_path")
+            .context("compiler-artifact manifest_path is missing")?,
+        "compiler-artifact.manifest_path",
+    )?;
+    let path_in_scan = |path: &str, field| {
+        relative_path(workspace_root, Path::new(path), field)
+            .map(|path| path_in_scan(root_in_scan, &path))
+    };
+    let source_path = path_in_scan(&source, "target source path")?;
+    let manifest_path = path_in_scan(&manifest, "package manifest path")?;
     let kinds = safe_strings(target.get("kind"), "compiler-artifact.target.kind")?
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -251,6 +262,7 @@ fn parse_target(
             package_id,
             package_name,
             package_version,
+            manifest_path,
             source_path,
             package_key,
             filenames,
@@ -630,6 +642,7 @@ pub(crate) fn collect_rust_build_observation(
             package_key: target.package_key.clone(),
             package_name: target.package_name.clone(),
             package_version: target.package_version.clone(),
+            manifest_path: target.manifest_path.clone(),
             source_path: target.source_path.clone(),
             out_dir_logical_path,
             out_dir_artifacts,
@@ -650,6 +663,7 @@ pub(crate) fn collect_rust_build_observation(
                 package_key: target.package_key,
                 package_name: target.package_name,
                 package_version: target.package_version,
+                manifest_path: target.manifest_path,
                 source_path: target.source_path,
                 binaries,
             })
@@ -834,12 +848,12 @@ fn add_relation(
     Ok(())
 }
 
-/// Finds the package that owns a built source. A package above the build root is
-/// not built, so it never owns one, even when the scan has no closer package.
-fn package_for_source<'a>(
+/// Finds the scanned package of a built manifest, or the closest one above it in
+/// the build root. A package above the build root is not built.
+fn package_for_manifest<'a>(
     snapshot: &'a GraphSnapshot,
     root_in_scan: &str,
-    source_path: &str,
+    manifest_path: &str,
 ) -> Option<&'a NodeRecord> {
     snapshot
         .nodes
@@ -853,7 +867,7 @@ fn package_for_source<'a>(
                 _ => manifest.strip_suffix("/Cargo.toml")?,
             };
             let owns =
-                path_is_within(directory, root_in_scan) && path_is_within(source_path, directory);
+                path_is_within(directory, root_in_scan) && path_is_within(manifest_path, directory);
             owns.then_some((directory.len(), node))
         })
         .max_by_key(|(length, _)| *length)
@@ -975,7 +989,7 @@ pub fn rust_build_protocol_events(
     };
 
     for script in &observation.build_scripts {
-        let package = package_for_source(snapshot, root_in_scan, &script.source_path)
+        let package = package_for_manifest(snapshot, root_in_scan, &script.manifest_path)
             .with_context(|| {
                 format!(
                     "observed build script {} has no safe package",
@@ -1258,7 +1272,7 @@ pub fn rust_build_protocol_events(
     }
 
     for observed in &observation.proc_macros {
-        let package = package_for_source(snapshot, root_in_scan, &observed.source_path)
+        let package = package_for_manifest(snapshot, root_in_scan, &observed.manifest_path)
             .with_context(|| {
                 format!(
                     "observed proc macro {} has no safe package",
@@ -1539,6 +1553,9 @@ mod tests {
         fs::create_dir_all(macro_source.parent().context("macro source parent")?)?;
         fs::write(&build_source, "fn main() {}\n")?;
         fs::write(&macro_source, "extern crate proc_macro;\n")?;
+        for manifest in ["Cargo.toml", "macro/Cargo.toml"] {
+            fs::write(workspace.join(manifest), "")?;
+        }
 
         let out_dir = output.join("cargo-target/debug/build/app-fixture/out");
         fs::create_dir_all(out_dir.join("nested"))?;
@@ -1564,6 +1581,7 @@ mod tests {
             json!({
                 "reason": "compiler-artifact",
                 "package_id": app_id,
+                "manifest_path": workspace.join("Cargo.toml"),
                 "target": {
                     "name": "build-script-build",
                     "kind": ["custom-build"],
@@ -1574,6 +1592,7 @@ mod tests {
             json!({
                 "reason": "compiler-artifact",
                 "package_id": macro_id,
+                "manifest_path": workspace.join("macro/Cargo.toml"),
                 "target": {
                     "name": "fixture_macro",
                     "kind": ["proc-macro"],
@@ -1894,6 +1913,7 @@ mod tests {
                 package_key: "app@0.1.0#build.rs".to_owned(),
                 package_name: "app".to_owned(),
                 package_version: Some("0.1.0".to_owned()),
+                manifest_path: "Cargo.toml".to_owned(),
                 source_path: "build.rs".to_owned(),
                 out_dir_logical_path: "rust-build/app/out".to_owned(),
                 out_dir_artifacts: vec![RustObservedArtifact {
@@ -1920,6 +1940,7 @@ mod tests {
                 package_key: "fixture-macro@0.1.0#macro/src/lib.rs".to_owned(),
                 package_name: "fixture-macro".to_owned(),
                 package_version: Some("0.1.0".to_owned()),
+                manifest_path: "macro/Cargo.toml".to_owned(),
                 source_path: "macro/src/lib.rs".to_owned(),
                 binaries: vec![RustObservedArtifact {
                     logical_path: "rust-build/macro/proc-macro/0.dylib".to_owned(),
@@ -1960,6 +1981,7 @@ mod tests {
         let app = collect_rust_build_observation(&stdout, &workspace, "apps/app", &output)?;
         let twin = collect_rust_build_observation(&stdout, &workspace, "apps/twin", &output)?;
         let script = &app.build_scripts[0];
+        assert_eq!(script.manifest_path, "apps/app/Cargo.toml");
         assert_eq!(script.source_path, "apps/app/build.rs");
         assert_eq!(script.package_key, "app@0.1.0#apps/app/build.rs");
         assert_eq!(app.proc_macros[0].source_path, "apps/app/macro/src/lib.rs");
@@ -1973,10 +1995,16 @@ mod tests {
 
     fn observation_below(root_in_scan: &str) -> RustBuildObservation {
         let mut observation = complete_observation();
-        let script = &mut observation.build_scripts[0].source_path;
-        *script = path_in_scan(root_in_scan, script);
-        let proc_macro = &mut observation.proc_macros[0].source_path;
-        *proc_macro = path_in_scan(root_in_scan, proc_macro);
+        let script = &mut observation.build_scripts[0];
+        let proc_macro = &mut observation.proc_macros[0];
+        for path in [
+            &mut script.manifest_path,
+            &mut script.source_path,
+            &mut proc_macro.manifest_path,
+            &mut proc_macro.source_path,
+        ] {
+            *path = path_in_scan(root_in_scan, path);
+        }
         observation
     }
 
@@ -2024,6 +2052,23 @@ mod tests {
             // Only the scan root has a file that reads OUT_DIR.
             assert_eq!(edges.contains_key("reads_build_output"), reads_out_dir);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_build_script_belongs_to_the_package_that_ran_it() -> Result<()> {
+        let mut observation = complete_observation();
+        observation.build_scripts[0].manifest_path = "macro/Cargo.toml".to_owned();
+        observation.build_scripts[0].source_path = "common/build.rs".to_owned();
+        let runs_script =
+            rust_build_protocol_events(&safe_snapshot(), "", &completed_audit(), &observation)?
+                .into_iter()
+                .any(|event| {
+                    matches!(event, ProtocolEvent::EdgeUpsert(event)
+                if event.edge.kind == "executes_build_script"
+                    && event.edge.source == "package:macro")
+                });
+        assert!(runs_script);
         Ok(())
     }
 

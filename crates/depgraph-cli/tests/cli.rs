@@ -3696,6 +3696,21 @@ fn write_generating_build_script(directory: &Path) {
     .unwrap();
 }
 
+/// ビルドスクリプトを実行したパッケージ。ビルドするたびに 1 つ増える。
+fn build_script_sources(store_path: &Path) -> Vec<String> {
+    let store = depgraph_store::Store::open_read_only(store_path).unwrap();
+    let current = store.current_snapshot_id().unwrap().unwrap();
+    let snapshot = store.load_completed_snapshot(&current).unwrap();
+    let mut sources = snapshot
+        .edges
+        .into_iter()
+        .filter(|edge| edge.kind == "executes_build_script")
+        .map(|edge| edge.source)
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    sources
+}
+
 fn resolve_build(store_path: &Path, root: &Path) -> assert_cmd::assert::Assert {
     Command::cargo_bin("depgraph")
         .unwrap()
@@ -3780,17 +3795,7 @@ fn build_below_the_scanned_root_is_linked_to_the_built_package() {
         ("apps/app", &["package:app", "package:app", "package:macro"]),
     ] {
         resolve_build(&store_path, &monorepo.join(directory)).code(0);
-        let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
-        let current = store.current_snapshot_id().unwrap().unwrap();
-        let snapshot = store.load_completed_snapshot(&current).unwrap();
-        let mut sources = snapshot
-            .edges
-            .iter()
-            .filter(|edge| edge.kind == "executes_build_script")
-            .map(|edge| edge.source.as_str())
-            .collect::<Vec<_>>();
-        sources.sort_unstable();
-        assert_eq!(sources, expected, "{directory}");
+        assert_eq!(build_script_sources(&store_path), expected, "{directory}");
     }
 }
 
@@ -3829,8 +3834,12 @@ fn a_workspace_and_its_member_can_be_built_from_one_scan() {
         &workspace.canonicalize().unwrap(),
         "member/Cargo.toml",
     );
-    for root in [&workspace, &member, &workspace] {
+    for (index, root) in [&workspace, &member, &workspace].into_iter().enumerate() {
         resolve_build(&store_path, root).code(0);
+        assert_eq!(
+            build_script_sources(&store_path),
+            vec!["package:app"; index + 1]
+        );
     }
 }
 
