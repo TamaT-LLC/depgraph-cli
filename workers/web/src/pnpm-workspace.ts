@@ -78,5 +78,6 @@ export function pnpmWorkspacePackages(source: string): string[] | null {
   const start = text.match(DOCUMENT_START)![0];
   const content = text.slice(start.length);
   if (content.startsWith("{")) return readJson(content);
-  return /[ \t]$/u.test(start) ? null : readBlockMapping(content);
+  const isIndented = content !== "" && /[ \t]$/u.test(start);
+  return isIndented ? null : readBlockMapping(content);
 }
