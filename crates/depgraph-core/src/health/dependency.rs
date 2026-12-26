@@ -3162,6 +3162,33 @@ mod tests {
     }
 
     #[test]
+    fn a_projection_does_not_count_a_macro_of_another_crate_as_usage() {
+        let mut external = file("cargo:serde", "");
+        external.kind = "external_system".to_owned();
+        external.properties = json!({"ecosystem": "cargo"});
+        let nodes = vec![
+            package("app", "app", "Cargo.toml"),
+            file("source", "src/lib.rs"),
+            external,
+        ];
+        let mut declaration = dep_site("serde", "app", "serde");
+        declaration.target_ids = vec!["cargo:serde".to_owned()];
+        let mut expansion = dep_site("macro", "source", "other::check");
+        expansion.kind = "macro_expansion".to_owned();
+        expansion.target_ids = vec!["cargo:serde".to_owned()];
+        let mut expands = usage_edge("source", "cargo:serde");
+        expands.site_id = Some(expansion.id.clone());
+        let mut snapshot = graph(nodes, vec![declaration, expansion], vec![expands]);
+        for (path, findings) in [("::other::check", 1), ("check", 0)] {
+            snapshot.sites[1].specifier = Some(path.to_owned());
+            for snapshot in [&snapshot, &project_snapshot(&snapshot, 100)] {
+                let found = super::analyze_dependencies(snapshot, &[]);
+                assert_eq!(found.len(), findings, "{path}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
     fn issue_829_python_declarations_belong_to_the_manifest_in_their_evidence() {
         let mut project = ecosystem_file("project", ".", "python");
         project.kind = "package_instance".to_owned();
