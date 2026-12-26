@@ -409,7 +409,7 @@ function jsrPackages(alias: string, specifier: string): string[] {
 /** Whether the whole text is a semver range. The names `7zip-bin` and `2.js` and the file `1.0.0-ms.tgz` are not. */
 function isVersionRange(text: string): boolean {
   return !/\.(?:tgz|tar|tar\.gz)$/u.test(text)
-    && /^(?:[\s~^<>=|-]|v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:[-+][\w.+-]+)?)?)?(?=[\s|]|$))+$/u.test(text);
+    && /^(?:[\s~^<>=|-]|v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:[-+][\w.+-]+)?)?)?(?=[\s|]|$))*$/u.test(text);
 }
 
 /**

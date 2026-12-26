@@ -2175,6 +2175,7 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
     ["npm:2||3", "2.1.3"],
     ["npm:x", "2.1.3"],
     ["npm:2.1.x-0", "2.1.3"],
+    ["npm:", "2.1.3"],
     ["npm:^3.0.0-beta.1", "3.0.0-canary.1"],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
