@@ -622,3 +622,29 @@ fn other_paths_and_archives_are_external_dependencies() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "ext/package.json",
+        r#"{"name":"ext","workspaces":["*"]}"#,
+    )?;
+    write(temp.path(), "ext/index.ts", "export {};\n")?;
+    write(
+        temp.path(),
+        "ext/app/package.json",
+        r#"{"name":"app","dependencies":{"shared":"../"}}"#,
+    )?;
+    write(temp.path(), "ext/app/index.ts", "export {};\n")?;
+    let plan = plan(temp.path())?;
+    let [shared] = references(executable(&plan, "ext/app"), "shared")[..] else {
+        panic!("the dependency has not exactly one reference");
+    };
+    assert_eq!(
+        shared.target_unit_id.as_ref(),
+        Some(&executable(&plan, "ext").id)
+    );
+    Ok(())
+}

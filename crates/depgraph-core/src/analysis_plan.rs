@@ -2096,8 +2096,8 @@ fn is_package_archive(path: &str) -> bool {
 }
 
 /// The path in a declaration of a local directory or archive. Package managers
-/// read `../lib` as `file:../lib`; `declaredLocalPath` in the Web worker applies
-/// the same rule.
+/// read `../lib` as `file:../lib`, while a bare `./lib.tgz` stays external.
+/// `declaredLocalPath` in the Web worker applies the same rule.
 fn web_local_path(specifier: &str) -> Option<&str> {
     if specifier.starts_with("./") || specifier.starts_with("../") {
         return (!is_package_archive(specifier)).then_some(specifier);
@@ -2385,12 +2385,9 @@ fn resolve_manifest_dependency(
             AnalysisAdapter::Web => units
                 .iter()
                 .find(|unit| {
-                    unit.adapter == AnalysisAdapter::Web
-                        && unit.kind == AnalysisUnitKind::WebProject
-                        && unit
-                            .manifest_paths
-                            .iter()
-                            .any(|path| path == &manifest_path)
+                    // Members of a workspace also list its root manifest.
+                    unit.kind == AnalysisUnitKind::WebProject
+                        && unit.unit_root == parent_directory(&manifest_path)
                 })
                 .map(|unit| unit.id.clone()),
         };
