@@ -83,7 +83,9 @@ another Rust release is reported and rules out `semantic-complete`, and a custom
 or invalid toolchain keeps those workspaces out of the HIR model. The file is
 looked up from the root of each workspace, as rustup does for the directory that
 Cargo runs in, so a path dependency is analyzed with the toolchain of its
-dependent even when it has a `rust-toolchain` file of its own.
+dependent even when it has a `rust-toolchain` file of its own. The file of
+the scan root still applies to the whole scan: when HIR cannot use it, no nested
+file turns HIR on again.
 
 Independent workspaces can repeat a package name. The primary workspace keeps
 the plain name in the locators of its modules, and the others add the directory,
