@@ -65,7 +65,8 @@ impl WebInputs {
             } else if matches!(name, "package-lock.json" | "npm-shrinkwrap.json") {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
                 if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                    let packages = value["packages"]
+                    let mut packages = lockfiles::npm_v1_packages(&value);
+                    let by_location = value["packages"]
                         .as_object()
                         .into_iter()
                         .flatten()
@@ -77,12 +78,13 @@ impl WebInputs {
                             }
                             let (_, package) = location.rsplit_once("node_modules/")?;
                             (!package.is_empty()).then(|| package.to_owned())
-                        })
-                        .collect();
+                        });
+                    packages.extend(by_location);
                     locked.insert(parent_directory(path).to_owned(), packages);
                 }
             }
         }
+        lockfiles::add_yarn_and_bun(root, files, &mut locked);
         Ok(Self { configs, locked })
     }
 
@@ -387,10 +389,20 @@ fn read_config_chain(
     })
 }
 
+mod lockfiles;
+
 fn local_version(version: &str) -> bool {
-    ["file:", "link:", "workspace:", "./", "../"]
-        .iter()
-        .any(|prefix| version.starts_with(prefix))
+    [
+        "file:",
+        "link:",
+        "portal:",
+        "root:",
+        "workspace:",
+        "./",
+        "../",
+    ]
+    .iter()
+    .any(|prefix| version.starts_with(prefix))
 }
 
 /// The lines that lock the application. pnpm puts an environment document,
