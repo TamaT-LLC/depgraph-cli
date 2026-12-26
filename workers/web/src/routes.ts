@@ -109,6 +109,8 @@ function isTanStackRoutePieceFile(relativeFile: string): boolean {
   return TANSTACK_ROUTE_PIECE_SEGMENT.test(`${dir}/${name}`);
 }
 
+const isLazyFile = (relativeFile: string): boolean => /(?:^|[/.])lazy$/u.test(relativeFile.replace(/\.[^.]+$/u, ""));
+
 export function isTanStackRootFile(relativeFile: string): boolean {
   return path.posix.parse(relativeFile).name === "__root";
 }
@@ -464,11 +466,16 @@ function hasIgnoredStart(name: string, ignorePrefix: string): boolean {
   return [".", ignorePrefix].some((start) => start !== "" && name.startsWith(start));
 }
 
-/** The settings that say which files are routes. A virtual tree can name any file and mount any directory, so only the ignored prefix counts there. */
+const DEFAULT_IGNORE_PREFIX = "-";
+
+function hasVirtualSubtree(paths: readonly string[][], ignorePrefix: string): boolean {
+  return paths.some((names) => isVirtualSubtreeFile(names.at(-1)!) && !names.some((name) => hasIgnoredStart(name, ignorePrefix)));
+}
+
+/** The settings that say which files are routes. They do not count for the files that a virtual tree names, so a package with one has the defaults. */
 function routeFileNames(settings: TanStackPlaces["literals"], paths: readonly string[][], hasVirtualConfig: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
-  const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: "-" };
-  const hasSubtree = paths.some((names) => isVirtualSubtreeFile(names.at(-1)!) && !names.some((name) => hasIgnoredStart(name, ignorePrefix)));
-  if (hasVirtualConfig || hasSubtree) return { prefix: "", ignorePrefix, ignored: new Set() };
+  const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: DEFAULT_IGNORE_PREFIX };
+  if (hasVirtualConfig || hasVirtualSubtree(paths, ignorePrefix)) return { prefix: "", ignorePrefix: DEFAULT_IGNORE_PREFIX, ignored: new Set() };
   const { value: prefix } = settings.get("routeFilePrefix") ?? { value: "" };
   return { prefix, ignorePrefix, ignored: ignoredNames(settings, [...new Set(paths.flat())], diagnostics) };
 }
@@ -843,9 +850,10 @@ function exportedRouteId(route: ExportedTanStackRoute, pathRouteId: string): str
   return route.literal?.value.startsWith("/") ? route.literal.value : pathRouteId;
 }
 
-/** Whether a file is no route, because it exports none. The generator leaves it out too, also `posts.component.tsx`. */
-function isRouteless(routePath: string, route: ExportedTanStackRoute | null | undefined): boolean {
-  return route === null && !isTanStackRootFile(routePath);
+/** Whether a file is no route, because it exports none. The generator leaves it out too, also `posts.component.tsx`, but fills an empty file. */
+function isRouteless(routePath: string, route: ExportedTanStackRoute | null | undefined, source: string | null): boolean {
+  if (route !== null || isTanStackRootFile(routePath)) return false;
+  return source !== "" || (isTanStackRoutePieceFile(routePath) && !isLazyFile(routePath));
 }
 
 /** The `treeRouteId` of a file under a route directory. `stated` is the first ID that its text seems to give. */
@@ -985,7 +993,7 @@ export function tanStackDependency(record: PackageRecord): TanStackFramework | n
   return hasDependency(record, ["@tanstack/react-router", "@tanstack/router-core"]) ? "tanstack-router" : null;
 }
 
-const VIRTUAL_SUBTREE_FILE = /^__virtual\.[mc]?[jt]s$/u;
+const VIRTUAL_SUBTREE_FILE = /__virtual\.[mc]?[jt]s$/u;
 
 /** Whether the file only places the routes of its directory. Each of these files states its route ID. */
 function isVirtualSubtreeFile(file: string): boolean {
@@ -1109,7 +1117,7 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
     const source = await readUtf8(root, file);
     const exported = source === null ? undefined : readExportedTanStackRoute(source, path.extname(file) !== ".ts");
     const explicit = source === null ? [] : literalSourceRoutes(source, relativeFile, exported);
-    if (source !== "" && explicit.length === 0 && isRouteless(routePath, exported)) {
+    if (explicit.length === 0 && isRouteless(routePath, exported, source)) {
       helpers.push({ framework, relativeFile });
       continue;
     }

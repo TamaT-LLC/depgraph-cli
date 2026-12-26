@@ -133,6 +133,11 @@ test("the pattern does not hide the files of a virtual subtree", async (context)
     "src/routes/admin/shared-settings.tsx": fileRoute("/admin/settings"),
   });
   assert.deepEqual(routeUrls(model), ["src/routes/admin/shared-settings.tsx -> /admin/settings"]);
+  const prefixed = await scanFiles(context, {
+    ...router, "tsr.config.json": '{"routeFilePrefix":"~","routeFileIgnorePrefix":"_"}', "src/routes/~admin/~__virtual.ts": "",
+    "src/routes/~admin/settings.tsx": fileRoute("/admin/settings"), "src/routes/_legacy/page.tsx": fileRoute("/legacy"),
+  });
+  assert.deepEqual(routeUrls(prefixed), ["src/routes/_legacy/page.tsx -> /legacy", "src/routes/~admin/settings.tsx -> /admin/settings"]);
   const abandoned = await scanFiles(context, { ...router, "tsr.config.json": '{"routeFileIgnorePattern":"shared"}', "src/routes/-old/__virtual.ts": "", "src/routes/shared.tsx": fileRoute("/shared") });
   assert.deepEqual(routeUrls(abandoned), []);
 });
@@ -171,7 +176,7 @@ test("a unit with only a helper of the routes keeps its navigations", async (con
 
 test("an empty file is a route by its path, but not for certain", async (context) => {
   const model = await scanFiles(context, {
-    ...router, "src/routes/posts.$id.tsx": "", "src/routes/page.tsx": fileRoute("/page"), "src/routes/posts.$id.edit.tsx": fileRoute("/posts/$id/edit"),
+    ...router, "src/routes/posts.$id.tsx": "", "src/routes/page.tsx": fileRoute("/page"), "src/routes/page.component.tsx": "", "src/routes/posts.$id.edit.tsx": fileRoute("/posts/$id/edit"),
   });
   assert.deepEqual(routeUrls(model), ["src/routes/page.tsx -> /page", "src/routes/posts.$id.edit.tsx -> /posts/$id/edit", "src/routes/posts.$id.tsx -> /posts/$id"]);
   // It is the parent of other routes all the same.
