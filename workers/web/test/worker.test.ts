@@ -1119,7 +1119,7 @@ test("a Next render stays a candidate when only some projects have the alias of 
   await Promise.all([
     ...Object.entries(contents).map(([name, content]) => writeFile(path.join(root, name), JSON.stringify(content))),
     writeFile(path.join(app, "page.tsx"), 'import { Widget } from "@/Widget";\nimport { Known } from "./Known";\nexport default function Page(): unknown { return <><Widget /><Known /></>; }\n'),
-    writeFile(path.join(app, "Widget.tsx"), "export function Widget(): unknown { return null; }\n"),
+    writeFile(path.join(app, "Widget.tsx"), '"use client";\nexport function Widget(): unknown { return null; }\n'),
     writeFile(path.join(app, "Known.tsx"), "export function Known(): unknown { return null; }\n"),
   ]);
   const { events } = await run("next-projects", root);
@@ -1127,6 +1127,8 @@ test("a Next render stays a candidate when only some projects have the alias of 
     .filter(({ site }) => site?.kind === "renders" && ["@/Widget", "./Known"].includes(site.specifier))
     .map(({ site }) => [site.specifier, site.resolution_status, site.reason])
     .sort();
+  const boundaries = events.filter(({ site }) => site?.kind === "client_boundary").map(({ site }) => site.specifier);
+  assert.deepEqual(boundaries, ["@/Widget"]);
   assert.deepEqual(renders, [["./Known", "resolved", null], ["@/Widget", "candidates", "path_alias_differs_between_projects"]]);
 });
 

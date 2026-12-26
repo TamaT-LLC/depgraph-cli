@@ -857,6 +857,8 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
             status === "candidates" ? "next-typechecker-import-binding-v1" : null,
             { typescript_site_key: raw?.key ?? "missing" },
           );
+          // The directive is in the file of the target, so every candidate has its
+          // boundary. Without it, a `runtime_boundary` policy would miss the import.
           for (const target of uniqueTargets) {
             const targetPath = target.properties.source_path;
             if (typeof targetPath !== "string") continue;
