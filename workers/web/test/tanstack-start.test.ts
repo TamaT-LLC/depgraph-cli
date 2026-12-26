@@ -270,6 +270,7 @@ test("a server route has the handlers and the middleware of each method", async 
     ...route("default", 'import save from "../fn/save";', "server: { handlers: { PUT: save } }"),
     ...route("only", imports, "server: { handlers: { GET: { middleware: [auth] } } }"),
     ...route("options", "", "...shared", "const shared = {};"),
+    ...route("replaced", "", "server: {}, ...shared", "const shared = {};"),
     ...route("server", "", "server: shared", "const shared = {};"),
     ...route("helper", imports, "server: { handlers: () => crud({ table: 1, onError: listUsers }) }", "const crud = (options: unknown) => options;"),
     ...route("method", imports, "server: { handlers({ createHandlers }) { return createHandlers({ GET: { handler: listUsers as unknown } }); } }"),
@@ -289,7 +290,7 @@ test("a server route has the handlers and the middleware of each method", async 
   assert.equal(inline.length, 3);
   assert.ok(inline.every((relation) => !relation.endsWith("?")), inline.join());
   assert.deepEqual(middlewareScopes(model), ["/created -> log (route-handler)", "/object -> auth (route-direct)", "/object -> log (route-handler)", "/only -> auth (route-handler)"]);
-  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]).sort(), ["beside", "helper", "options", "server", "spread", "variable"].map((name) => (
+  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]).sort(), ["beside", "helper", "options", "replaced", "server", "spread", "variable"].map((name) => (
     ["web.tanstack_start_server_handlers_unresolved", `src/routes/${name}.tsx`]
   )));
 });
@@ -367,7 +368,7 @@ test("the middleware of the start instance runs for every request of its package
     "src/start.ts": `import { createCsrfMiddleware, createStart } from "@tanstack/react-start"; import { auth, log } from "./fn/auth";
       const makeCsrf = () => createCsrfMiddleware({ filter: () => true }); const csrf = makeCsrf();
       const instance = createStart(() => ({ requestMiddleware: [log, csrf], functionMiddleware: [auth] })) satisfies object;
-      export { instance as startInstance };`,
+      export { instance as startInstance }; export const preview = createStart(() => ({ requestMiddleware: [auth] }));`,
     "src/other/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth } from "../fn/auth";
       export const example = createStart(() => ({ requestMiddleware: [auth] }));`,
     "examples/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth } from "../src/fn/auth";
@@ -425,4 +426,35 @@ test("a code route takes the middleware of the parent that it declares", async (
       export const trees = [root.addChildren([open.addChildren([child]), closed]), closed.addChildren([child])];`,
   });
   assert.deepEqual(middlewareScopes(model).filter((relation) => relation.includes("child")), ["/open/child -> log (route-inherited-layout)"]);
+});
+
+test("a start instance that is not a call of createStart is reported", async (context) => {
+  const model = await scanApp(context, {
+    "src/start.ts": `import { createStart } from "@tanstack/react-start"; import { log } from "./fn/auth"; const wrap = (value) => value;
+      export const startInstance = wrap(createStart(() => ({ requestMiddleware: [log] })));`,
+  });
+  assert.deepEqual(middlewareScopes(model), []);
+  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]), [["web.tanstack_start_instance_unresolved", "src/start.ts"]]);
+});
+
+test("a later list of middleware replaces that of other middleware", async (context) => {
+  const model = await scanApp(context, {
+    "src/fn/chain.ts": `import { createMiddleware } from "@tanstack/react-start"; import { auth, log } from "./auth";
+      const base = createMiddleware().middleware([log]); export const twice = base.middleware([auth]).server(({ next }) => next());`,
+  });
+  assert.deepEqual(middlewareScopes(model), ["base -> log (middleware)", "twice -> auth (middleware)"]);
+});
+
+test("a layout with an ID and a path is no pathless layout, and each unread option is reported", async (context) => {
+  const model = await scanApp(context, {
+    "src/routes/__root.tsx": "export {};",
+    "src/router.ts": `import { createRootRoute, createRoute } from "@tanstack/react-router"; import { auth } from "./fn/auth"; const shared = {};
+      const root = createRootRoute();
+      const teams = createRoute({ getParentRoute: () => root, id: "team", path: "/teams", server: { middleware: [auth] } });
+      const child = createRoute({ getParentRoute: () => teams, path: "child", server: shared });
+      const other = createRoute({ getParentRoute: () => root, path: "/other", server: shared });
+      export const tree = root.addChildren([teams.addChildren([child]), other]);`,
+  });
+  assert.deepEqual(middlewareScopes(model).filter((relation) => relation.includes("child")), ["/teams/child -> auth (route-inherited-layout)"]);
+  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]), Array(2).fill(["web.tanstack_start_server_handlers_unresolved", "src/router.ts"]));
 });

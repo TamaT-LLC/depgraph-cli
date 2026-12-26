@@ -25,7 +25,7 @@ import { stableId } from "./ids";
 import { appendGroupedItem } from "./semantic-validation-utils";
 import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
-import { declarationFinder, declaringStatement, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
+import { declarationFinder, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import { asObject, chainDeclarations, isLocalName, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
 import type { TypeScriptRawDefinition } from "./typescript-semantic";
@@ -205,6 +205,12 @@ function optionsOf(step: ChainStep | undefined): ObjectLiteralExpression | null 
   return options && isObjectLiteralExpression(options) ? options : null;
 }
 
+/** The spreads that can replace a member of an object, or add it where there is none. */
+function spreadsAfter({ properties }: ObjectLiteralExpression, name: string): Node[] {
+  const index = properties.findIndex((item) => !isSpreadAssignment(item) && propertyName(item.name) === name);
+  return properties.slice(index + 1).filter(isSpreadAssignment);
+}
+
 /** The method of an object: undefined without one, null where only running the code tells it. */
 function methodOf({ properties }: ObjectLiteralExpression): string | null | undefined {
   // A spread can replace a method before it.
@@ -229,10 +235,11 @@ function itemsIn(relativePath: string, list: Expression | null | undefined, isIn
   return listItems(list).map((expression) => ({ relativePath, expression, isInherited }));
 }
 
-/** Each `middleware()` of a chain adds to those before it. */
-function middlewareItems(steps: readonly StartStep[]): MiddlewareItem[] {
+/** Each `middleware()` of a server function adds to those before it. That of middleware replaces them. */
+function middlewareItems({ factory, steps }: { factory: StartedChain["factory"]; steps: readonly StartStep[] }): MiddlewareItem[] {
   return steps
     .filter(({ name }) => name === "middleware")
+    .slice(factory === "createMiddleware" ? -1 : 0)
     .flatMap(({ call, relativePath, isInherited }) => itemsIn(relativePath, call.arguments[0], isInherited));
 }
 
@@ -576,15 +583,22 @@ export function collectTanStackStartSemanticDelta(
   const definitionNodeOf = (relativePath: string, expression: Expression | undefined): GraphNode | null => (
     expression ? definitionNode(definitionAt(relativePath, unwrap(expression))) : null
   );
-  const warnAt = (relativePath: string, node: Node, code: string, message: string, occurrenceKind: string): void => addDiagnostic({
-    severity: "warning",
-    code,
-    message,
-    path: relativePath,
-    profile_id: PROFILE_ID,
-    evidence: evidence(relativePath, spanIn(relativePath, node), occurrenceKind),
-    properties: { framework_semantic_issue: true },
-  });
+  /** The places that have a warning. The same text can be true of several places in a file. */
+  const warnedPlaces = new Set<string>();
+  const warnAt = (relativePath: string, node: Node, code: string, message: string, occurrenceKind: string): void => {
+    const span = spanIn(relativePath, node);
+    const place = JSON.stringify([relativePath, span, code, message]);
+    if (!warnedPlaces.has(place)) diagnostics.push({
+      severity: "warning",
+      code,
+      message,
+      path: relativePath,
+      profile_id: PROFILE_ID,
+      evidence: evidence(relativePath, span, occurrenceKind),
+      properties: { framework_semantic_issue: true },
+    });
+    warnedPlaces.add(place);
+  };
   /** The function that a handler names or states in place. */
   const functionNode = (relativePath: string, handler: Node): GraphNode | null => {
     const definition = definitionAt(relativePath, handler);
@@ -652,7 +666,7 @@ export function collectTanStackStartSemanticDelta(
   /** A factory for server functions in a list stands for the middleware that it adds. */
   const factoryItems = (chain: ChainDeclaration): MiddlewareItem[] | null => {
     const started = isExtensible(chain) ? startedChain(chain) : null;
-    return started?.factory === "createServerFn" ? middlewareItems(started.steps).map((item) => ({ ...item, isInherited: true })) : null;
+    return started?.factory === "createServerFn" ? middlewareItems(started).map((item) => ({ ...item, isInherited: true })) : null;
   };
   /** The declarations of a list. Reports the items for which the code does not state one. */
   const usesIn = (items: readonly MiddlewareItem[], place: MiddlewarePlace, visited: readonly ChainDeclaration[] = []): MiddlewareUse[] => (
@@ -686,7 +700,7 @@ export function collectTanStackStartSemanticDelta(
     );
   };
   for (const { node, steps } of middleware.values()) {
-    addMiddlewareUses(node, usesIn(middlewareItems(steps), DEPENDENCY_PLACE), DEPENDENCY_PLACE);
+    addMiddlewareUses(node, usesIn(middlewareItems({ factory: "createMiddleware", steps }), DEPENDENCY_PLACE), DEPENDENCY_PLACE);
   }
 
   for (const serverFunction of serverFunctions.values()) {
@@ -705,7 +719,7 @@ export function collectTanStackStartSemanticDelta(
       handler ? "resolved" : "unresolved",
       handler ? null : "tanstack_start_handler_definition_unresolved",
     );
-    addMiddlewareUses(serverFunction.node, usesIn(middlewareItems(serverFunction.steps), HANDLER_PLACE), HANDLER_PLACE);
+    addMiddlewareUses(serverFunction.node, usesIn(middlewareItems({ factory: "createServerFn", steps: serverFunction.steps }), HANDLER_PLACE), HANDLER_PLACE);
     if (serverFunction.sourceSymbol) addRelation(
       serverFunction.sourceSymbol,
       [input.unknownTarget()],
@@ -823,6 +837,7 @@ export function collectTanStackStartSemanticDelta(
   };
   /** The middleware that the options of a route state, by node ID of the route. */
   const directMiddleware = new Map<string, MiddlewareUse[]>();
+  const routesWithPath = new Set<string>();
   for (const { relativePath, declaration, options } of declaredRoutes) {
     if (!supportedSourceFiles.has(relativePath)) continue;
     for (const value of routeHooks(options)) addRpcCall(relativePath, value, value);
@@ -833,7 +848,9 @@ export function collectTanStackStartSemanticDelta(
     addMiddlewareUses(route, uses, ROUTE_PLACE);
     for (const use of uses) appendGroupedItem(directMiddleware, route.id, use);
     addRouteHandlers(route, relativePath, server);
-    if (!server) warnUnread(relativePath, options?.properties.filter(isSpreadAssignment) ?? []);
+    if (options) warnUnread(relativePath, spreadsAfter(options, "server"));
+    // The URL has the path of a code route, also when its ID differs.
+    if (propertyExpression(options, "path")) routesWithPath.add(route.id);
   }
 
   const routeRecords = [...routeNodesByPath].flatMap(([relativePath, routeNodes]) => routeNodes.map((node) => ({ relativePath, node })));
@@ -870,7 +887,8 @@ export function collectTanStackStartSemanticDelta(
     const above = routesAbove(record.node);
     const isBelowRoot = above.some(isRootRoute);
     for (const ancestor of isBelowRoot ? above : [...above, ...likelyRoots(record)]) {
-      addMiddlewareUses(record.node, directMiddleware.get(ancestor.id) ?? [], inheritedPlace(ancestor, treeRouteIds.get(ancestor.id)));
+      const place = routesWithPath.has(ancestor.id) ? INHERITED_LAYOUT_PLACE : inheritedPlace(ancestor, treeRouteIds.get(ancestor.id));
+      addMiddlewareUses(record.node, directMiddleware.get(ancestor.id) ?? [], place);
     }
     const sourceFile = input.sourceFiles.get(record.relativePath);
     const breakout = brokenOutLayout(treeRouteIds.get(record.node.id));
@@ -889,16 +907,17 @@ export function collectTanStackStartSemanticDelta(
     );
   }
 
-  // Start loads `src/start.ts` and runs its middleware around every request of the package.
-  for (const chain of chains) {
-    const { relativePath, steps } = chain;
+  // Start loads `startInstance` of `src/start.ts` and runs its middleware around every request of the package.
+  for (const [relativePath, sourceFile] of supportedSourceFiles) {
     const { manifestPath, locator } = input.ownerForPath(relativePath);
-    const isStartFile = path.posix.join(path.posix.dirname(manifestPath), "src/start") === relativePath.replace(/\.[^./]+$/u, "");
-    if (!isStartFile || startFactory(chain) !== "createStart") continue;
-    const { call } = steps[0]!;
-    const options = returnedObject(call.arguments[0]);
-    if (!options || options.properties.some(isSpreadAssignment)) warnAt(relativePath, call, "web.tanstack_start_instance_unresolved",
-      "TanStack Start options of createStart are not all stated as an object, so global middleware can be missing",
+    if (path.posix.join(path.posix.dirname(manifestPath), "src/start") !== relativePath.replace(/\.[^./]+$/u, "")) continue;
+    const instance = new Map(sourceFile.statements.flatMap(exportedNames)).get("startInstance");
+    if (instance === undefined) continue;
+    const chain = typeof instance === "string" ? chainByName.get(fileNameKey({ relativePath, name: instance })) : undefined;
+    const call = chain && startFactory(chain) === "createStart" ? chain.steps[0]!.call : undefined;
+    const options = returnedObject(call?.arguments[0]);
+    if (!options || options.properties.some(isSpreadAssignment)) warnAt(relativePath, call ?? sourceFile, "web.tanstack_start_instance_unresolved",
+      "TanStack Start options of startInstance are not all stated as an object in createStart, so global middleware can be missing",
       "tanstack_start_instance_unresolved");
     const usesOf = (name: string, place: MiddlewarePlace): MiddlewareUse[] => (
       usesIn(itemsIn(relativePath, propertyExpression(options, name)), place)
