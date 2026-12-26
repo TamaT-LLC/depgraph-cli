@@ -33,8 +33,8 @@ use crate::{
     config::Config,
     scan::ScanCacheMode,
     worker::{
-        AdapterKind, WorkerEvents, WorkerOutput, WorkerSpec, WorkerUnitInput, execute_worker_unit,
-        replay_analysis_checkpoint_raw,
+        AdapterKind, GO_BUILD_CACHE_ENV, WEB_SCAN_CACHE_ENV, WorkerEvents, WorkerOutput,
+        WorkerSpec, WorkerUnitInput, execute_worker_unit, replay_analysis_checkpoint_raw,
     },
 };
 
@@ -705,13 +705,31 @@ where
     let budget = AnalysisBudget::start(config.scan.total_budget_seconds, clock);
     let prerequisites = stage_prerequisites(&work)?;
     let reference_bindings = work.iter().map(reference_binding).collect::<Vec<_>>();
-    // One build cache serves every package-scoped Go unit of this scan and is
-    // removed with it; units of workers without loader scope never see it.
-    let build_cache = reference_bindings
+    // One build cache serves every package-scoped Go unit of this scan, and one
+    // directory the Web units, which prepare the same context files. Both are
+    // removed with the scan; other units never see them.
+    let scan_cache_env =
+        |item: &AnalysisWorkItem, binding: &Option<ReferenceBinding>| match item.spec.adapter {
+            AdapterKind::Go if binding.is_some() => Some(GO_BUILD_CACHE_ENV),
+            AdapterKind::Web if item.request.is_some() => Some(WEB_SCAN_CACHE_ENV),
+            _ => None,
+        };
+    let scan_caches = work
         .iter()
-        .any(Option::is_some)
-        .then(|| ScanBuildCache::open(store.database_path().as_deref(), root))
-        .flatten();
+        .zip(&reference_bindings)
+        .filter_map(|(item, binding)| scan_cache_env(item, binding))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|env| {
+            let store_path = store.database_path();
+            let cache = if env == WEB_SCAN_CACHE_ENV {
+                ScanBuildCache::open_web(store_path.as_deref(), root)
+            } else {
+                ScanBuildCache::open(store_path.as_deref(), root)
+            };
+            Some((env, cache?))
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut progress = AnalysisExecutionProgress {
         units: work
             .iter()
@@ -933,10 +951,8 @@ where
             let profiles = config.profiles.clone();
             let cancellation = cancellation.clone();
             let runtime_versions = Arc::clone(&runtime_versions);
-            let build_cache = (item.spec.adapter == AdapterKind::Go
-                && reference_bindings[index].is_some())
-            .then(|| build_cache.as_ref().map(|cache| cache.path().to_path_buf()))
-            .flatten();
+            let scan_cache = scan_cache_env(&item, &reference_bindings[index])
+                .and_then(|env| Some((env, scan_caches.get(env)?.path().to_path_buf())));
             let task_unit = RunningUnit {
                 index,
                 unit_id: item.unit_id.clone(),
@@ -1003,7 +1019,7 @@ where
                                 profiles,
                                 cancellation,
                                 inventory,
-                                build_cache,
+                                scan_cache,
                                 runtime_versions: Some(runtime_versions),
                             },
                         )
@@ -2473,6 +2489,76 @@ console.log(events.map(event => JSON.stringify({...common, ...event})).join('\n'
         assert!(ids.eq(["slow:typed", "a:syntax", "b:syntax", "c:syntax"]));
         assert!(!ingested[0].1 && ingested[1].1 && ingested[2].1);
         assert!(!log.contains(&"start slow:semantic".to_owned()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_units_share_one_cache_directory_that_ends_with_the_scan() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let caches = temp.path().join("caches");
+        let worker = temp.path().join("worker.mjs");
+        // The directory is all this test needs, so the units may fail.
+        let script = r#"
+import fs from 'node:fs';
+const cache = process.env.DEPGRAPH_WEB_SCAN_CACHE;
+fs.appendFileSync(CACHES, (fs.statSync(cache).isDirectory() ? cache : 'missing') + '\n');
+"#;
+        std::fs::write(
+            &worker,
+            script.replace("CACHES", &serde_json::to_string(&caches)?),
+        )?;
+        let work = ["a", "b"].map(|unit| AnalysisWorkItem {
+            read_witness: None,
+            key_parts: BTreeMap::new(),
+            unit_id: unit.to_owned(),
+            request: Some(json!({
+                "contract_version":"depgraph-analysis-unit-v1",
+                "unit_id":unit,
+                "unit_root":".",
+                "stage":"syntax",
+                "source_paths":[]
+            })),
+            checkpoint_key: None,
+            spec: WorkerSpec {
+                adapter: AdapterKind::Web,
+                program: "node".into(),
+                leading_args: vec![worker.clone().into_os_string()],
+                display: "scan cache fixture".into(),
+                artifact_path: worker.clone(),
+                runtime_requirement: None,
+                expected_version: None,
+                release_attested: false,
+                attested_rust_sysroot: None,
+            },
+        });
+        let mut store = Store::open(temp.path().join("store.sqlite"))?;
+        let context = AnalysisExecutionContext {
+            root: &root,
+            scan_id: "web-scan-cache",
+            config: &Config::default(),
+            cache_mode: ScanCacheMode::Disabled,
+            cancellation: &CancellationToken::new(),
+            tool_fingerprints: &ToolFingerprintMemo::default(),
+        };
+        execute_analysis_units(
+            &mut store,
+            &context,
+            work.into(),
+            |_, _, output| Ok(output.error.is_none()),
+            |_, _| true,
+        )
+        .await?;
+        let recorded = std::fs::read_to_string(&caches)?;
+        let directories = recorded.lines().collect::<Vec<_>>();
+        assert_eq!(directories.len(), 2, "{recorded}");
+        assert_eq!(directories[0], directories[1]);
+        let directory = Path::new(directories[0]);
+        assert!(directory.starts_with(temp.path().canonicalize()?.join(".depgraph")));
+        assert!(!directory.starts_with(&root));
+        assert!(!directory.exists());
         Ok(())
     }
 

@@ -24,6 +24,7 @@ import {
 } from "./framework-semantic";
 import { StderrProgressReporter } from "./progress";
 import { exitWorkerAfterFlushing, writeNdjsonEvents } from "./worker-exit";
+import { openScanCache } from "./scan-cache";
 import { scan } from "./scanner";
 import {
   TYPESCRIPT_COMPILER_PROFILE_PROPERTIES,
@@ -405,7 +406,10 @@ async function main(): Promise<void> {
       inventory_issues: inventory.issues.length,
     });
     if (analysisUnit !== null) await validateAnalysisUnitForRoot(root, inventory.files, analysisUnit);
-    const model = await scan(root, inventory.files, inventory.issues, progress, analysisUnit);
+    const model = await scan(
+      root, inventory.files, inventory.issues, progress, analysisUnit,
+      openScanCache(process.env.DEPGRAPH_WEB_SCAN_CACHE),
+    );
     await writeEvents(deltaRequest === null
       ? eventsFor(model, root, options.scanId, analysisUnit)
       : deltaEventsFor(model, deltaRequest));

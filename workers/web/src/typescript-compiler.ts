@@ -5,7 +5,7 @@ import { access, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { API, type Diagnostic as CompilerDiagnostic } from "typescript/unstable/async";
+import { API, type Diagnostic as CompilerDiagnostic, type Program } from "typescript/unstable/async";
 import {
   SyntaxKind,
   type ExportDeclaration,
@@ -17,6 +17,7 @@ import {
 import type { FileSystem, FileSystemEntries } from "typescript/unstable/fs";
 import { compareUtf8, type TypeScriptProjectSummary } from "./types";
 import { NOOP_PROGRESS, type ProgressReporter } from "./progress";
+import { NO_SCAN_CACHE, type ScanCache } from "./scan-cache";
 import {
   extractTypeScriptRawDefinitionDelta,
   TYPESCRIPT_SEMANTIC_MAX_SOURCE_FILES,
@@ -127,6 +128,8 @@ export interface TypeScriptAnalysisOptions {
   astSelectionTruncated?: boolean;
   /** Syntax units defer semantic graph extraction to their semantic stage. */
   stage?: "syntax" | "semantic";
+  /** Shares project-wide diagnostics between units with the same compiler context. */
+  scanCache?: ScanCache;
   /** Caller validates the refined dependency delta once after module refinement. */
   deferDependencyValidation?: boolean;
 }
@@ -865,6 +868,30 @@ async function analyzeTypeScriptProjectInner(
     files: configFiles,
   })}\n`);
 
+  const standardLibraryKeys = new Set([...standardLibrary.files.keys()].map(pathKey));
+  const internalRootKey = pathKey(internalRoot);
+  const workerOwnedKeys = new Set([internalRootKey, pathKey(VIRTUAL_CONFIG)]);
+  const allowedCompilerFiles = new Set([...standardLibraryKeys, ...workerOwnedKeys, ...externalDeclarationTargets.keys()]);
+  const checkTypes = async (program: Program): Promise<TypeScriptSemanticDiagnostic[]> => {
+    if (options.stage === "syntax") return [];
+    // These files, the compiler config among them, are all that the compiler reads.
+    const shared = (options.scanCache ?? NO_SCAN_CACHE)<TypeScriptSemanticDiagnostic[]>("diagnostics", [...virtualFiles].flat());
+    const cached = shared.read();
+    if (cached !== undefined) return cached;
+    const diagnostics = (await Promise.all([
+      program.getProgramDiagnostics(),
+      program.getGlobalDiagnostics(),
+      program.getSemanticDiagnostics(),
+    ])).flat().map((diagnostic) => semanticDiagnostic(
+      diagnostic,
+      sources,
+      virtualToRelative,
+      allowedCompilerFiles,
+      standardLibrary.root,
+    ));
+    shared.write(diagnostics);
+    return diagnostics;
+  };
   const api = new API({
     cwd: NEUTRAL_CWD,
     fs: virtualFileSystem(virtualFiles),
@@ -879,6 +906,12 @@ async function analyzeTypeScriptProjectInner(
       if (projects.length !== 1) throw new Error(`TypeScript native project analysis opened ${projects.length} projects instead of one neutral project`);
       const project = projects[0]!;
       progress.complete("typescript_project_open", { source_files: sources.size });
+      // The diagnostics take about as long as the graph extraction below, and
+      // its TypeChecker queries do not change them, not even which declaration
+      // of a cycle is reported, so the compiler works on both at the same time.
+      const pendingDiagnostics = checkTypes(project.program);
+      // An earlier failure of the extraction is reported instead.
+      pendingDiagnostics.catch(() => undefined);
       // The async compiler API does not expose the serialized AST payload
       // size. Report the exact UTF-8 source payload corresponding to the ASTs
       // admitted to the transfer boundary. The complete source map remains in
@@ -970,13 +1003,9 @@ async function analyzeTypeScriptProjectInner(
           }
         }
       }
-      const internalRootKey = pathKey(internalRoot);
       if (sources.size === 0 && !actualRoots.has(internalRootKey)) {
         throw new Error("TypeScript native project analysis omitted its worker-owned empty root");
       }
-      const standardLibraryKeys = new Set([...standardLibrary.files.keys()].map(pathKey));
-      const workerOwnedKeys = new Set([internalRootKey, pathKey(VIRTUAL_CONFIG)]);
-      const allowedCompilerFiles = new Set([...standardLibraryKeys, ...workerOwnedKeys, ...externalDeclarationTargets.keys()]);
       const programFiles = await project.program.getSourceFileNames();
       for (const file of programFiles) {
         const key = pathKey(file);
@@ -1117,20 +1146,7 @@ async function analyzeTypeScriptProjectInner(
         + result.dependencyGraph.typeCheckerQueries
         + dependencyValidationQueryBudget.value;
       progress.start("typescript_semantic_diagnostics", { source_files: sources.size });
-      const rawDiagnostics = options.stage === "syntax"
-        ? []
-        : (await Promise.all([
-          project.program.getProgramDiagnostics(),
-          project.program.getGlobalDiagnostics(),
-          project.program.getSemanticDiagnostics(),
-        ])).flat();
-      const diagnostics = rawDiagnostics.map((diagnostic) => semanticDiagnostic(
-        diagnostic,
-        sources,
-        virtualToRelative,
-        allowedCompilerFiles,
-        standardLibrary.root,
-      ));
+      const diagnostics = await pendingDiagnostics;
       progress.complete("typescript_semantic_diagnostics", {
         diagnostics: diagnostics.length,
         source_files: sources.size,
