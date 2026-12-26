@@ -2060,6 +2060,7 @@ snapshots:
     ["dependency named like a section", `---\n${environment.replace("configDependencies: {}", "configDependencies:\n      dependencies:\n        specifier: 1.0.0\n        version: 1.0.0")}\n---\n${peer1}`],
     ["environment importer without dependencies", `---\n${withEmptyImporter(environment)}\n---\n${peer1}`],
     ["application importer without dependencies", `---\n${withEmptyImporter(peer1)}`],
+    ["unfinished merge of the environment", `---\n${environment.replace("    configDep", "<<<<<<< HEAD\n=======\n>>>>>>> branch\n    configDep")}\n---\n${peer1}`],
     ["annotated markers", `# generated\n--- # environment\n${environment}--- # application\n${peer1}`],
     ["application document only", `---\n${peer1}`],
     ["quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies":')}`],

@@ -1185,9 +1185,9 @@ function lineBlocks(lines: readonly string[], startsBlock: (line: string) => boo
 
 /** The lines below each top-level `section:`, without blank lines and comment lines. */
 function pnpmSectionLines(lines: readonly string[], section: string): readonly string[] {
-  const kept = lines.filter((line) => !pnpmIgnorableLine(line));
   // A marker of an unfinished merge does not end a section.
-  return lineBlocks(kept, (line) => /^[\w"'-]/u.test(line))
+  const kept = lines.filter((line) => !pnpmIgnorableLine(line) && !/^[<=>]{7}/u.test(line));
+  return lineBlocks(kept, (line) => /^\S/u.test(line))
     .filter(([key = ""]) => key.startsWith(`${section}:`) && hasEmptyYamlValue(key))
     .flatMap(([, ...below]) => below);
 }
