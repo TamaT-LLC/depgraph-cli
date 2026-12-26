@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use depgraph_store::{GraphSnapshot, NodeRecord};
+use depgraph_store::{EdgeEndpoints, GraphSnapshot, NodeRecord, map_ahead};
 use serde_json::json;
 
 use super::contract::{
@@ -201,6 +201,7 @@ pub fn score_hotspots_cancellable(
     is_cancelled: impl FnMut() -> bool,
 ) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
     score_hotspots_filtered_cancellable(
+        &snapshot.nodes,
         snapshot,
         weights,
         churn,
@@ -213,9 +214,33 @@ pub fn score_hotspots_cancellable(
     )
 }
 
+/// The edges that decide the fan, reverse-impact and runtime layers.
+pub(crate) trait HotspotEdges {
+    /// The source and the target of every edge, and whether its phase is
+    /// `runtime`. They come by their IDs, because the order decides how much
+    /// work they count.
+    fn endpoints(&self) -> impl ExactSizeIterator<Item = (&str, &str, bool)>;
+}
+
+impl HotspotEdges for GraphSnapshot {
+    fn endpoints(&self) -> impl ExactSizeIterator<Item = (&str, &str, bool)> {
+        self.edges
+            .iter()
+            .map(|edge| (&*edge.source, &*edge.target, edge.phase == "runtime"))
+    }
+}
+
+impl HotspotEdges for EdgeEndpoints {
+    fn endpoints(&self) -> impl ExactSizeIterator<Item = (&str, &str, bool)> {
+        self.iter()
+    }
+}
+
+/// Scores the nodes of the [`HOTSPOT_SUBJECT_KINDS`] among `nodes`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_hotspots_filtered_cancellable(
-    snapshot: &GraphSnapshot,
+    nodes: &[NodeRecord],
+    edges: &impl HotspotEdges,
     weights: HotspotWeights,
     churn: &BTreeMap<String, u64>,
     runtime: &BTreeMap<String, u64>,
@@ -231,7 +256,7 @@ pub(crate) fn score_hotspots_filtered_cancellable(
     let mut work = HotspotWork::new(maximum_work);
     let mut subjects = Vec::new();
     let mut go_package_churn = GoPackageChurn::default();
-    for node in &snapshot.nodes {
+    for node in nodes {
         work.step(&mut is_cancelled)?;
         if is_hotspot_subject_kind(&node.kind) {
             if subjects.len() >= maximum_subjects {
@@ -243,7 +268,7 @@ pub(crate) fn score_hotspots_filtered_cancellable(
             }
         }
     }
-    let graph = HotspotGraph::build(snapshot, &subjects, &mut work, &mut is_cancelled)?;
+    let graph = HotspotGraph::build(edges, &subjects, &mut work, &mut is_cancelled)?;
     let reverse = graph.reverse_impact_sizes(&subjects, &mut work, &mut is_cancelled)?;
     let mut fan_in = Vec::with_capacity(subjects.len());
     let mut fan_out = Vec::with_capacity(subjects.len());
@@ -334,14 +359,17 @@ pub(crate) fn score_hotspots_filtered_cancellable(
         kind: "use-health-hotspots".to_owned(),
         detail: "inspect layer evidence before treating rank as a deletion signal".to_owned(),
     };
-    let mut findings = Vec::new();
+    let mut kept = Vec::with_capacity(scored.len());
     for (node, scores, raw) in scored {
         work.step(&mut is_cancelled)?;
         let path = node_path(node);
-        if !keep_subject(node.kind.as_str(), path.as_deref()) {
-            continue;
+        if keep_subject(node.kind.as_str(), path.as_deref()) {
+            kept.push((node, scores, raw, path));
         }
-        let location = path.map(|path| SourceLocation {
+    }
+    type Scored<'a> = (&'a NodeRecord, HotspotLayerScores, [u64; 5], Option<String>);
+    let finding = |(node, scores, raw, path): &Scored<'_>| {
+        let location = path.clone().map(|path| SourceLocation {
             path,
             start_line: super::unused::span_position(node, "start_line"),
             start_column: super::unused::span_position(node, "start_column"),
@@ -422,9 +450,23 @@ pub(crate) fn score_hotspots_filtered_cancellable(
             fingerprint: String::new(),
         };
         finding.fingerprint = super::finding_fingerprint(&finding);
-        findings.push(finding);
-    }
-    Ok(findings)
+        finding
+    };
+    map_ahead(
+        &kept,
+        || (),
+        |(), subject| finding(subject),
+        |findings| {
+            findings
+                .map(|finding| {
+                    if is_cancelled() {
+                        return Err(HotspotAnalysisError::Cancelled);
+                    }
+                    Ok(finding)
+                })
+                .collect()
+        },
+    )
 }
 
 fn churn_value(node: &NodeRecord, churn: &BTreeMap<String, u64>) -> u64 {
@@ -578,7 +620,7 @@ struct HotspotGraph {
 
 impl HotspotGraph {
     fn build(
-        snapshot: &GraphSnapshot,
+        edges: &impl HotspotEdges,
         subjects: &[&NodeRecord],
         work: &mut HotspotWork,
         is_cancelled: &mut impl FnMut() -> bool,
@@ -593,13 +635,14 @@ impl HotspotGraph {
         let distinct_subjects = vertices.len();
         let mut fan_in = vec![0_u64; distinct_subjects];
         let mut fan_out = vec![0_u64; distinct_subjects];
-        let mut pairs = Vec::with_capacity(snapshot.edges.len());
-        for edge in &snapshot.edges {
+        let edges = edges.endpoints();
+        let mut pairs = Vec::with_capacity(edges.len());
+        for (source, target, _) in edges {
             work.step(is_cancelled)?;
             let next = vertices.len();
-            let target = *vertices.entry(edge.target.as_str()).or_insert(next);
+            let target = *vertices.entry(target).or_insert(next);
             let next = vertices.len();
-            let source = *vertices.entry(edge.source.as_str()).or_insert(next);
+            let source = *vertices.entry(source).or_insert(next);
             if let Some(count) = fan_in.get_mut(target) {
                 *count = count.saturating_add(1);
             }

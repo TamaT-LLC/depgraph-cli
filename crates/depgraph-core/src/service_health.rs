@@ -6,7 +6,7 @@ use std::{
 
 use depgraph_store::{
     CoverageRecord, GraphSnapshot, HealthInputIdentity, HealthInputSelector, HealthRangeLimits,
-    ScanRecord, Store,
+    NodeRecord, ScanRecord, Store,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -32,7 +32,7 @@ use crate::{
         analyze_unused_cancellable, collection_digest,
         contract::collection_digest_with_policy,
         finding_fingerprint,
-        hotspot::score_hotspots_filtered_cancellable,
+        hotspot::{HotspotEdges, score_hotspots_filtered_cancellable},
         is_hotspot_subject_kind, python_manifest,
         range_checkpoint::HealthRangeCheckpointStore,
         ranged::{
@@ -44,6 +44,7 @@ use crate::{
         GitChangedSet, is_resource_exhausted, map_changed_set_cancellable,
         read_git_changed_set_cancellable, read_git_churn_cancellable,
     },
+    partial_snapshot::load_hotspot_records,
     service::{
         DepgraphService, DepgraphServiceError, DepgraphServiceResult, RepositoryRelativePath,
         ResolvedSnapshotId, SnapshotLocator, SnapshotReadRequest,
@@ -1001,14 +1002,44 @@ impl DepgraphService {
             .validate()
             .map_err(|_| DepgraphServiceError::InvalidInput)?;
         let snapshot_id = snapshot_request.snapshot_id().clone();
+        if let Some(records) = load_hotspot_records(snapshot_request, cancellation)? {
+            return self.hotspots_of(
+                (snapshot_id, records.scan_id),
+                &records.subjects,
+                &records.edges,
+                // Every node counts, also those that were not read.
+                MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS.saturating_sub(records.other_nodes),
+                request,
+                cancellation,
+            );
+        }
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+        self.hotspots_of(
+            (snapshot_id, snapshot.scan.id.clone()),
+            &snapshot.nodes,
+            &*snapshot,
+            MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS,
+            request,
+            cancellation,
+        )
+    }
+
+    fn hotspots_of(
+        &self,
+        (snapshot_id, scan_id): (ResolvedSnapshotId, String),
+        nodes: &[NodeRecord],
+        edges: &impl HotspotEdges,
+        maximum_work: usize,
+        request: &HealthHotspotsRequest,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<HealthHotspotsResult> {
         let (churn, churn_oid, churn_ok) = collect_churn(
             self.config().canonical_root(),
             request.churn_commit_limit,
             &request.churn_path_filter,
             cancellation,
         )?;
-        let runtime = collect_runtime_observations(&snapshot, cancellation)?;
+        let runtime = collect_runtime_observations(edges, cancellation)?;
         let availability = HotspotLayerAvailability {
             churn: churn_ok,
             runtime: !runtime.is_empty(),
@@ -1016,13 +1047,14 @@ impl DepgraphService {
         // Filter only after the complete ranking is scored so normalized
         // layers, IDs, and fingerprints do not depend on the filter.
         let findings = score_hotspots_filtered_cancellable(
-            &snapshot,
+            nodes,
+            edges,
             request.weights,
             &churn,
             &runtime,
             availability,
             MAX_HOTSPOT_SUBJECTS,
-            MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS,
+            maximum_work,
             |subject_kind, path| request.keeps_subject(subject_kind, path),
             || cancellation.is_cancelled(),
         )
@@ -1050,7 +1082,7 @@ impl DepgraphService {
             .collect::<Vec<_>>();
         Ok(HealthHotspotsResult {
             snapshot_id: snapshot_id.clone(),
-            scan_id: snapshot.scan.id.clone(),
+            scan_id,
             collection_digest: collection_digest(
                 &CollectionIdentity {
                     snapshot_ids: vec![snapshot_id.as_str().to_owned()],
@@ -1858,20 +1890,21 @@ fn collect_churn(
 }
 
 fn collect_runtime_observations(
-    snapshot: &GraphSnapshot,
+    edges: &impl HotspotEdges,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<BTreeMap<String, u64>> {
     let mut counts = BTreeMap::<String, u64>::new();
     let mut work = 0_usize;
-    for edge in &snapshot.edges {
+    for (source, target, is_runtime) in edges.endpoints() {
         health_service_step(
             &mut work,
             MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
             cancellation,
         )?;
-        if edge.phase == "runtime" {
-            *counts.entry(edge.source.clone()).or_insert(0) += 1;
-            *counts.entry(edge.target.clone()).or_insert(0) += 1;
+        if is_runtime {
+            for id in [source, target] {
+                *counts.entry(id.to_owned()).or_insert(0) += 1;
+            }
         }
     }
     Ok(counts)
