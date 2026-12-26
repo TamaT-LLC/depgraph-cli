@@ -65,8 +65,11 @@ and GitHub Actions quality gates, four-target package verification, SBOM and
 license closure, and the stable release gate. A release requires a release
 maintainer plus an independent approver. The supported stable line is the
 newest stable version whose official Release and matching post-publish evidence
-exist. The published `v0.6.4` is the current supported stable release.
-`v0.6.4` retains the v0.6.0 Store schema `19` and code-health contract/API.
+exist. The published `v0.8.0` is the current supported stable release.
+`v0.8.0` uses Store schema `20` (retained from `v0.7.7` and `v0.7.8`) and
+retains the code-health contract/API; its release contract is recorded in
+[the v0.8 release ADR](docs/40_arch_design/adr-v0.8-release-contract.md) with
+maintenance ref `release/0.8`.
 
 The signed `v0.5.4` tag, its source, and its Store schema `17` artifact remain
 immutable history. The v0.6.0 release contract is recorded in
