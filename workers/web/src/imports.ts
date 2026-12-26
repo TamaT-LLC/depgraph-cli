@@ -845,12 +845,19 @@ function scriptSourceDependency(source: string, relativePath: string, { specifie
   };
 }
 
-function templateCodeDependencies(source: string, relativePath: string, { kind, start, end }: AstroTemplateCode): ExtractedDependencies {
-  const tokens = scanTokens(source.slice(start, end), LanguageVariant.Standard)
+function templateCodeTokens(source: string, { kind, parts }: AstroTemplateCode): Token[] {
+  const start = parts[0]?.start ?? 0;
+  // Spaces stand for the elements inside an expression, which keeps its strings and offsets whole.
+  const code = parts.reduce((text, part) => text.padEnd(part.start - start) + source.slice(part.start, part.end), "");
+  // The expression of an attribute still contains its elements.
+  return scanTokens(code, kind === "script" ? LanguageVariant.Standard : LanguageVariant.JSX)
     .map((token) => ({ ...token, start: token.start + start, end: token.end + start }));
+}
+
+function templateCodeDependencies(source: string, relativePath: string, code: AstroTemplateCode): ExtractedDependencies {
   // The compiler removes the types from scripts and expressions, so both are TypeScript.
-  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], tokens);
-  const isScript = kind === "script";
+  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], templateCodeTokens(source, code));
+  const isScript = code.kind === "script";
   const extractor = isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR;
   // Astro evaluates the expressions while it renders the page on the server.
   const environment = runsOnlyIn(isScript ? "browser" : "server");
@@ -860,8 +867,7 @@ function templateCodeDependencies(source: string, relativePath: string, { kind, 
       ...environment,
       evidence: { ...dependency.evidence, ...extractor },
     })),
-    // Markup splits an expression into fragments with unbalanced delimiters, so
-    // errors in one fragment say nothing. The compiler accepted the whole one.
+    // Astro markup is not quite JSX, so errors in an expression say nothing.
     parseErrors: isScript
       ? parseErrors.map((error) => ({ ...error, evidence: { ...error.evidence, ...extractor } }))
       : [],

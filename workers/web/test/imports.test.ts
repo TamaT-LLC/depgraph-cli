@@ -1847,6 +1847,20 @@ test("Astro extraction reads processed scripts and template expressions with exa
   ]);
 });
 
+test("Astro extraction reads an expression around the elements that it contains", () => {
+  const source = [
+    '<p>{fn(`a ${<b>1</b>} b`, import("./after-element"))}</p>',
+    '{ok ? `${n ? `<i>` : ""}` : import("./after-tag-text")}',
+    '<Card icon={<p>Don\'t {import("./in-attribute")}</p>} />',
+    '<Card icon={<p>import("./prose")</p>} />',
+    '{items.map((item) => <p>Don\'t import("./text") {import("./nested")}</p>)}',
+    '{a < b && c > d ? import("./compared") : null}',
+  ].join("\n");
+  assert.deepEqual(astroDependencies(source).map(({ specifier }) => specifier), [
+    "./after-element", "./after-tag-text", "./in-attribute", "./nested", "./compared",
+  ]);
+});
+
 test("Astro extraction matches the scripts that the Astro compiler processes", async () => {
   const body = 'import "./a";';
   const cases: Array<[source: string, isExtracted: boolean]> = [

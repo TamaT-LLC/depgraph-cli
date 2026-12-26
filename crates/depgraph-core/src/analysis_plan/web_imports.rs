@@ -78,13 +78,26 @@ fn leading_quoted_value(text: &str) -> Option<&str> {
     text[1..].split_once(quote).map(|(value, _)| value)
 }
 
+/// Skips the value of the attribute whose name ends where `text` starts.
+fn skip_attribute_value(text: &str) -> &str {
+    let text = text.trim_start();
+    let Some(value) = text.strip_prefix('=').map(str::trim_start) else {
+        return text;
+    };
+    let end = leading_quoted_value(value).map_or_else(
+        || value.find(|character: char| character.is_ascii_whitespace() || character == '>'),
+        |quoted| Some(quoted.len() + 2),
+    );
+    end.map_or("", |end| value[end..].trim_start())
+}
+
 fn leading_src_value(attributes: &str) -> Option<&str> {
     let attributes = attributes
         .strip_prefix(|character: char| character.is_ascii_whitespace())?
         .trim_start();
     let value = attributes
         .strip_prefix("hoist")
-        .map_or(attributes, str::trim_start)
+        .map_or(attributes, skip_attribute_value)
         .strip_prefix("src")?
         .trim_start()
         .strip_prefix('=')?
@@ -523,6 +536,8 @@ mod tests {
 <script src=`./template.ts`></script>
 <script src=./unquoted.ts></script>
 <script hoist src="./hoisted.ts"></script>
+<script hoist="" src="./hoisted-empty.ts"></script>
+<script hoist=true src="./hoisted-true.ts"></script>
 <script is:inline src="./inline.js"></script>
 <script-list src="./element.ts"></script-list>
 {(await import("./expression")).value}
@@ -540,6 +555,8 @@ mod tests {
                 "./double.ts",
                 "./effect",
                 "./expression",
+                "./hoisted-empty.ts",
+                "./hoisted-true.ts",
                 "./hoisted.ts",
                 "./important",
                 "./required.cjs",

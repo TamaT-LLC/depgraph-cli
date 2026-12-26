@@ -1,28 +1,24 @@
 import type { AttributeNode, ElementNode, Node as AstroNode, RootNode } from "@astrojs/compiler/types";
 
-/** Code of an Astro template, as offsets into the source text. */
-export interface AstroTemplateCode {
-  kind: "script" | "expression";
+interface SourceRange {
   start: number;
   end: number;
 }
 
+/** Code of an Astro template. An expression has a part on each side of an element that it contains. */
+export interface AstroTemplateCode {
+  kind: "script" | "expression";
+  parts: readonly SourceRange[];
+}
+
 /** The `src` attribute of a script that Astro bundles. */
-export interface AstroScriptSource {
+export interface AstroScriptSource extends SourceRange {
   specifier: string;
-  start: number;
-  end: number;
 }
 
 export interface AstroTemplateSources {
   code: AstroTemplateCode[];
   scriptSources: AstroScriptSource[];
-}
-
-interface VisitContext {
-  inExpression: boolean;
-  /** Whether the compiler outputs a script here without processing it. */
-  isBelowUnprocessedElement: boolean;
 }
 
 interface Collector extends AstroTemplateSources {
@@ -69,15 +65,26 @@ function childrenOf(node: AstroNode): readonly AstroNode[] {
   return "children" in node ? node.children : [];
 }
 
-/** Records code that can load a module. `node` starts at or before the code. */
-function addCode(collector: Collector, kind: AstroTemplateCode["kind"], code: string, node: AstroNode | AttributeNode): void {
-  if (!MODULE_LOAD_KEYWORD.test(code)) return;
-  const start = collector.source.indexOf(code, collector.sourceOffset(startByteOffset(node)));
-  if (start >= 0) collector.code.push({ kind, start, end: start + code.length });
+interface CodeText {
+  text: string;
+  /** Starts at or before the text. */
+  node: AstroNode | AttributeNode;
 }
 
-function addTextCode(collector: Collector, kind: AstroTemplateCode["kind"], node: AstroNode): void {
-  if (node.type === "text") addCode(collector, kind, node.value, node);
+function rangeOf({ source, sourceOffset }: Collector, { text, node }: CodeText): SourceRange {
+  const start = source.indexOf(text, sourceOffset(startByteOffset(node)));
+  return { start, end: start + text.length };
+}
+
+/** Records code that can load a module. */
+function addCode(collector: Collector, kind: AstroTemplateCode["kind"], texts: readonly CodeText[]): void {
+  if (!texts.some(({ text }) => MODULE_LOAD_KEYWORD.test(text))) return;
+  const parts = texts.map((text) => rangeOf(collector, text));
+  if (parts.every(({ start }) => start >= 0)) collector.code.push({ kind, parts });
+}
+
+function textsBelow(node: AstroNode): CodeText[] {
+  return childrenOf(node).flatMap((child) => child.type === "text" ? [{ text: child.value, node: child }] : []);
 }
 
 /** Whether the text of the attribute is its value. An expression in `src` makes Astro ignore the script. */
@@ -103,16 +110,14 @@ function addScriptSource(collector: Collector, attribute: AttributeNode): void {
 function addScript(collector: Collector, script: ElementNode): void {
   const attributes = script.attributes.filter(({ name }) => name !== "hoist");
   const [attribute] = attributes;
-  if (attribute === undefined) script.children.forEach((child) => { addTextCode(collector, "script", child); });
+  if (attribute === undefined) addCode(collector, "script", textsBelow(script));
   else if (attributes.length === 1 && attribute.name === "src") addScriptSource(collector, attribute);
 }
 
-function childContext(node: AstroNode, context: VisitContext): VisitContext {
-  if (node.type === "expression") return { inExpression: true, isBelowUnprocessedElement: false };
-  return {
-    inExpression: false,
-    isBelowUnprocessedElement: context.isBelowUnprocessedElement || (node.type === "element" && UNPROCESSED_SCRIPT_ANCESTORS.has(node.name)),
-  };
+/** Whether the compiler outputs a script below `node` without processing it. */
+function leavesScriptsUnprocessed(node: AstroNode, isBelowUnprocessedElement: boolean): boolean {
+  if (node.type === "expression") return false;
+  return isBelowUnprocessedElement || (node.type === "element" && UNPROCESSED_SCRIPT_ANCESTORS.has(node.name));
 }
 
 /** The compiler cuts the end of `raw` by what decoding HTML entities removes, so the source gives the end. */
@@ -125,24 +130,24 @@ function templateLiteralOf({ source, sourceOffset }: Collector, attribute: Attri
 
 function addAttributeCode(collector: Collector, attribute: AttributeNode): void {
   if (attribute.kind === "template-literal") {
-    addCode(collector, "expression", templateLiteralOf(collector, attribute), attribute);
+    addCode(collector, "expression", [{ text: templateLiteralOf(collector, attribute), node: attribute }]);
     return;
   }
   const property = ATTRIBUTE_CODE[attribute.kind];
-  if (property !== undefined) addCode(collector, "expression", attribute[property] ?? "", attribute);
+  if (property !== undefined) addCode(collector, "expression", [{ text: attribute[property] ?? "", node: attribute }]);
 }
 
 function isScript(node: AstroNode): node is ElementNode {
   return node.type === "element" && node.name === "script";
 }
 
-function visit(collector: Collector, node: AstroNode, context: VisitContext): void {
-  if (context.inExpression) addTextCode(collector, "expression", node);
+function visit(collector: Collector, node: AstroNode, isBelowUnprocessedElement: boolean): void {
+  if (node.type === "expression") addCode(collector, "expression", textsBelow(node));
   attributesOf(node).forEach((attribute) => { addAttributeCode(collector, attribute); });
   if (!isScript(node)) {
-    const forChildren = childContext(node, context);
+    const forChildren = leavesScriptsUnprocessed(node, isBelowUnprocessedElement);
     childrenOf(node).forEach((child) => { visit(collector, child, forChildren); });
-  } else if (!context.isBelowUnprocessedElement) {
+  } else if (!isBelowUnprocessedElement) {
     addScript(collector, node);
   }
 }
@@ -150,6 +155,6 @@ function visit(collector: Collector, node: AstroNode, context: VisitContext): vo
 /** Finds the code outside the frontmatter that can load modules, in the order of the template. */
 export function collectAstroTemplateSources(root: RootNode, source: string): AstroTemplateSources {
   const collector: Collector = { code: [], scriptSources: [], source, sourceOffset: createByteOffsetReader(source) };
-  visit(collector, root, { inExpression: false, isBelowUnprocessedElement: false });
+  visit(collector, root, false);
   return { code: collector.code, scriptSources: collector.scriptSources };
 }
