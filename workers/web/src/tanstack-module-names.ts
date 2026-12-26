@@ -99,6 +99,13 @@ export function declaringStatement({ statements }: SourceFile, name: string): St
   return statements.find((statement) => declaredNames(statement).includes(name));
 }
 
+/** The value that a top-level variable of a file starts with. */
+export function declaredValue(sourceFile: SourceFile, name: string): Expression | undefined {
+  const statement = declaringStatement(sourceFile, name);
+  const declarations = statement && isVariableStatement(statement) ? [...statement.declarationList.declarations] : [];
+  return declarations.find((declaration) => isIdentifier(declaration.name) && declaration.name.text === name)?.initializer;
+}
+
 function exportedDeclarations(statement: Statement): Array<[string, string]> {
   if (!hasModifier(statement, SyntaxKind.ExportKeyword)) return [];
   // Other files cannot use the local name of a default export.

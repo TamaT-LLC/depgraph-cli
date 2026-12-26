@@ -264,6 +264,7 @@ test("a server route has the handlers and the middleware of each method", async 
     ...route("inline", "", "server: { handlers: { GET: async () => new Response(), POST() { return new Response(); }, PUT: { handler() { return new Response(); } } } }"),
     ...route("wrapped", imports, "server: { handlers: { GET: wrap(listUsers) } }", "const wrap = (run: unknown) => run;"),
     ...route("spread", imports, "server: { handlers: { ...shared, GET: listUsers } }", "const shared = {};"),
+    ...route("stated", imports, "server: { handlers: { GET: stated } }", "const stated = { middleware: [auth], handler: listUsers };"),
     ...route("variable", "", "server: { handlers: shared }", "const shared = {};"),
     ...route("beside", imports, "server: { handlers: { GET: { ...shared, handler: listUsers } } }", "const shared = {};"),
     "src/fn/save.ts": "export default async function save() { return new Response(); }",
@@ -282,7 +283,7 @@ test("a server route has the handlers and the middleware of each method", async 
     return method ? [`${nodes.get(source)?.properties.route_pattern} ${method} -> ${nodes.get(target)?.kind === "symbol" ? nodes.get(target)?.display_name : "?"}`] : [];
   });
   assert.deepEqual(handled.filter((relation) => !relation.startsWith("/inline")).sort(), [
-    "/beside GET -> list", "/created ANY -> list", "/created GET -> list", "/default PUT -> save", "/method GET -> list", "/object GET -> list", "/object POST -> list", "/same GET -> handler", "/same POST -> handler", "/spread GET -> list", "/wrapped GET -> ?",
+    "/beside GET -> list", "/created ANY -> list", "/created GET -> list", "/default PUT -> save", "/method GET -> list", "/object GET -> list", "/object POST -> list", "/same GET -> handler", "/same POST -> handler", "/spread GET -> list", "/stated GET -> ?", "/wrapped GET -> ?",
   ]);
   const sameTargets = model.edges.filter(({ kind, source }) => kind === "handled_by" && nodes.get(source)?.properties.route_pattern === "/same").map(({ target }) => target);
   assert.equal(new Set(sameTargets).size, 2);

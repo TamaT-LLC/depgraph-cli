@@ -25,7 +25,7 @@ import { stableId } from "./ids";
 import { appendGroupedItem } from "./semantic-validation-utils";
 import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
-import { declarationFinder, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
+import { declarationFinder, declaredValue, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import { asObject, chainDeclarations, isLocalName, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
 import type { TypeScriptRawDefinition } from "./typescript-semantic";
@@ -605,12 +605,21 @@ export function collectTanStackStartSemanticDelta(
     });
     warnedPlaces.add(place);
   };
-  /** The function that a handler names or states in place. */
-  const functionNode = (relativePath: string, handler: Node): GraphNode | null => {
+  /** Whether a node names a constant like `{ middleware, handler }`, which is no function. */
+  const namesObject = (relativePath: string, node: Node): boolean => {
+    const found = isIdentifier(node) ? declarationOf({ relativePath, name: node.text }) : null;
+    const sourceFile = found && input.sourceFiles.get(found.relativePath);
+    return sourceFile ? asObject(declaredValue(sourceFile, found.name)) !== null : false;
+  };
+  const functionDefinition = (relativePath: string, handler: Node): TypeScriptRawDefinition | null => {
     const definition = definitionAt(relativePath, handler);
     // Of `wrap(run)` only the definition around it is known.
-    return isIdentifier(handler) || definition?.endOffset === handler.getEnd() ? definitionNode(definition) : null;
+    return isIdentifier(handler) || definition?.endOffset === handler.getEnd() ? definition : null;
   };
+  /** The function that a handler names or states in place. */
+  const functionNode = (relativePath: string, handler: Node): GraphNode | null => (
+    namesObject(relativePath, handler) ? null : definitionNode(functionDefinition(relativePath, handler))
+  );
   const addMiddleware = (chain: ChainDeclaration, { steps, defaultType }: StartedChain, symbol: GraphNode | null): void => {
     const { relativePath, name, isFunction } = chain;
     const server = stepNamed(steps, "server");
