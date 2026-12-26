@@ -2,7 +2,7 @@
 //! `manifest` in `workers/python/depgraph_python_worker.py`, so a manifest the
 //! worker has just scanned declares exactly the names in the graph.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn is_requirements_file(path: &str) -> bool {
     let file_name = path.rsplit('/').next().unwrap_or(path);
@@ -80,11 +80,13 @@ fn pyproject_requirements(text: &str) -> Option<Vec<String>> {
     Some(requirements)
 }
 
-/// `install_requires` of `[options]`: the value on its own line and every line
-/// that continues it by being indented deeper than the option.
+/// `install_requires` of `[options]`, or of `[DEFAULT]` when `[options]` does not set
+/// it: the value on its own line and every line that continues it by being indented
+/// deeper than the option.
 fn setup_cfg_requirements(text: &str) -> Vec<String> {
-    let mut requirements = Vec::new();
-    let mut in_options = false;
+    // Empty while a section does not set the option, which has at least one line.
+    let mut requirements = BTreeMap::<&str, Vec<String>>::new();
+    let mut section = "";
     let mut in_value = false;
     let mut option_indent = None;
     for line in text.lines() {
@@ -93,25 +95,28 @@ fn setup_cfg_requirements(text: &str) -> Vec<String> {
             continue;
         }
         let indent = line.len() - line.trim_start().len();
-        if option_indent.is_some_and(|option| indent > option) {
-            if in_value {
-                requirements.push(trimmed.to_owned());
-            }
-            continue;
-        }
-        if let Some(section) = trimmed.strip_prefix('[') {
-            in_options = section.split(']').next() == Some("options");
+        let requirement = if option_indent.is_some_and(|option| indent > option) {
+            trimmed
+        } else if let Some(header) = trimmed.strip_prefix('[') {
+            section = header.split(']').next().unwrap_or(header);
+            requirements.entry(section).or_default();
             option_indent = None;
             continue;
-        }
-        option_indent = Some(indent);
-        let (key, value) = trimmed.split_once(['=', ':']).unwrap_or((trimmed, ""));
-        in_value = in_options && key.trim().eq_ignore_ascii_case("install_requires");
+        } else {
+            option_indent = Some(indent);
+            let (key, value) = trimmed.split_once(['=', ':']).unwrap_or((trimmed, ""));
+            in_value = key.trim().eq_ignore_ascii_case("install_requires");
+            value
+        };
         if in_value {
-            requirements.push(value.to_owned());
+            let lines = requirements.entry(section).or_default();
+            lines.push(requirement.to_owned());
         }
     }
-    requirements
+    match requirements.remove("options") {
+        Some(own) if own.is_empty() => requirements.remove("DEFAULT").unwrap_or_default(),
+        own => own.unwrap_or_default(),
+    }
 }
 
 /// The name at the start of a requirement, or `None` for comments, options,
@@ -187,6 +192,16 @@ gamma = "1"
             ),
             ["alpha"]
         );
+        for (options, expected) in [
+            ("[options]\npackages = find:\n", vec!["inherited"]),
+            ("[options]\n", vec!["inherited"]),
+            ("[options]\ninstall_requires =\n", vec![]),
+            ("[options]\ninstall_requires = own\n", vec!["own"]),
+            ("[options.extras_require]\n", vec![]),
+        ] {
+            let text = format!("[DEFAULT]\ninstall_requires =\n    inherited\n{options}");
+            assert_eq!(declared("setup.cfg", &text), expected, "{options}");
+        }
     }
 
     #[test]
