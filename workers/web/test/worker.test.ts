@@ -896,7 +896,7 @@ test("TanStack Start version ranges are classified without crossing the v1 bound
     assert.ok(nodes.some((node) => node.kind === "server_function" && node.properties.framework === "tanstack-start"), range);
     assert.ok(!diagnostics.some((diagnostic) => diagnostic.code === "web.tanstack_start_version_unsupported"), range);
   }
-  for (const [index, range] of ["2.0.0", "1.0.0 - 2.0.0", "^2 || ^3"].entries()) {
+  for (const [index, range] of ["2.0.0", "2.0.0 - 3.0.0", "^2 || ^3"].entries()) {
     const result = await scanRange(range, index + 10);
     const profile = result.events.find((event) => event.event === "profile_declared")?.profile;
     const ledger = JSON.parse(profile?.properties.web_framework_completeness_ledger ?? "null");
@@ -912,9 +912,11 @@ test("TanStack Start version ranges are classified without crossing the v1 bound
       ?.reasons.includes("diagnostic:web.tanstack_start_version_unsupported"), range);
   }
   // Without a lockfile nothing tells which of the two majors is installed.
-  const open = await scanRange("^1 || ^2", 20);
-  assert.ok(open.events.some((event) => event.event === "node_upsert" && event.node.kind === "server_function"));
-  assert.ok(open.events.some((event) => event.event === "diagnostic" && event.diagnostic.code === "web.tanstack_start_version_unresolved"));
+  for (const [index, range] of ["1.0.0 - 2.0.0", "^1 || ^2"].entries()) {
+    const { events } = await scanRange(range, index + 20);
+    assert.ok(events.some((event) => event.event === "node_upsert" && event.node.kind === "server_function"), range);
+    assert.ok(events.some((event) => event.event === "diagnostic" && event.diagnostic.code === "web.tanstack_start_version_unresolved"), range);
+  }
 });
 
 test("pure TypeScript semantic profiles allow candidate and external calls", async (context) => {

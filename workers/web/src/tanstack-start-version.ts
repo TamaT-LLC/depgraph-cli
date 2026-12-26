@@ -36,21 +36,22 @@ function rangeBounds(range: string): string[] | null {
 }
 
 function isVersionOneRange(bounds: readonly string[]): boolean {
-  return bounds.some(isVersionOne) && bounds.every((bound) => isVersionOne(bound) || isBelowVersionTwo(bound));
+  // `>=1.0.0` alone also takes v2.
+  const isOpen = bounds.every((bound) => bound.startsWith(">"));
+  return !isOpen && bounds.every((bound) => isVersionOne(bound) || isBelowVersionTwo(bound));
 }
 
-/** The support that all the parts share. */
-function sharedSupport(areVersionOne: readonly boolean[]): StartVersion["support"] {
-  if (areVersionOne.length === 0) return "assumed";
-  if (areVersionOne.every(Boolean)) return "supported";
-  return areVersionOne.some(Boolean) ? "assumed" : "unsupported";
+/** The support of the parts together. A part that is not v1 only can still take v1. */
+function sharedSupport(parts: readonly string[][]): StartVersion["support"] {
+  if (parts.length > 0 && parts.every(isVersionOneRange)) return "supported";
+  return parts.length === 0 || parts.flat().some(isVersionOne) ? "assumed" : "unsupported";
 }
 
 function rangeSupport(declared: string): StartVersion["support"] {
   // `npm:@tanstack/react-start@^1.170.0`, `npm:^1.170.0` and `workspace:^1.170.0` state a range too.
   const range = declared.replace(/^(?:npm|workspace):(?:@?[^@]+@)?/u, "");
   const alternatives = range.split("||").map((alternative) => rangeBounds(alternative.trim()));
-  return alternatives.includes(null) ? "assumed" : sharedSupport(alternatives.map((bounds) => isVersionOneRange(bounds!)));
+  return sharedSupport(alternatives.every((bounds) => bounds !== null) ? alternatives : []);
 }
 
 /** Decides whether a package uses v1 of TanStack Start: from the range that it declares, or from the lockfile where the range leaves it open. */
@@ -64,5 +65,5 @@ export function startVersion(owner: PackageRecord, packageVersions: PackageVersi
   if (support !== "assumed") return { declared, versions: [], support };
   // A locked URL or commit tells no version.
   const versions = packageVersions(owner, name).filter((version) => /^v?\d+\.\d/iu.test(version));
-  return { declared, versions, support: sharedSupport(versions.map(isVersionOne)) };
+  return { declared, versions, support: sharedSupport(versions.map((version) => [version])) };
 }
