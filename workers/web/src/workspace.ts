@@ -253,7 +253,7 @@ function decodedReference(reference: string): string {
  */
 export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
   if (isRelativeDirectory(declared)) return path.resolve(owner.absolutePath, declared);
-  const reference = declared.match(/^(?:(?:file|link|portal):|workspace:(?=\.\.?\/|\.\.$))(.+)$/u)?.[1];
+  const reference = declared.match(/^(?:file:|link:|portal:|workspace:(?=\.\.?\/|\.\.$))(.+)$/u)?.[1];
   return reference === undefined ? undefined : path.resolve(owner.absolutePath, decodedReference(reference));
 }
 
@@ -281,8 +281,7 @@ export function selectPackageInstallCandidates(
   excludedWorkspacePackageIds: ReadonlySet<string> = new Set(),
 ): PackageInstallSelection {
   const scopedPackages = workspace.packageByScopeName.get(owner.workspaceRoot);
-  const localName = workspacePackageName(name, declared);
-  const local = (scopedPackages === undefined ? workspace.packageByName.get(localName) ?? [] : scopedPackages.get(localName) ?? [])
+  const local = ((scopedPackages ?? workspace.packageByName).get(workspacePackageName(name, declared)) ?? [])
     .filter((record) => !excludedWorkspacePackageIds.has(record.id));
   if (declared !== null) {
     const explicit = explicitLocalPackages(owner, declared, local, workspace.packages);

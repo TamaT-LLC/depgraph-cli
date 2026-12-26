@@ -1555,9 +1555,10 @@ test("workspace: names a package through an alias or a relative path", async (co
     absent: "workspace:gone@*",
     outside: "workspace:../../../outside",
   };
-  const directories = ["app", "lib", "@x/util"].map((directory) => path.join(root, "packages", directory));
-  const [app, lib, util] = directories as [string, string, string];
-  await Promise.all(directories.map((directory) => mkdir(directory, { recursive: true })));
+  const app = path.join(root, "packages", "app");
+  const lib = path.join(root, "packages", "lib");
+  const util = path.join(root, "packages", "@x", "util");
+  await Promise.all([app, lib, util].map((directory) => mkdir(directory, { recursive: true })));
   await Promise.all([
     writeFile(path.join(root, "package.json"), JSON.stringify({ name: "root", version: "1.0.0", packageManager: "pnpm@12.29.0" })),
     writeFile(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/**\n"),

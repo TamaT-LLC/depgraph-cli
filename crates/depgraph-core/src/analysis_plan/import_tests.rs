@@ -361,10 +361,7 @@ fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
         ("missing", "workspace:absent@*", None),
         ("@x/util", "workspace:absent@*", None),
     ];
-    let dependencies = declared
-        .map(|(name, specifier, _)| (name, specifier))
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
+    let dependencies = BTreeMap::from(declared.map(|(name, specifier, _)| (name, specifier)));
     let app = json!({"name": "app", "dependencies": dependencies});
     let root = r#"{"name":"root","workspaces":["packages/*"]}"#;
     write(temp.path(), "package.json", root)?;

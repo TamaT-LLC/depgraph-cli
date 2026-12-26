@@ -2100,14 +2100,18 @@ fn is_package_archive(path: &str) -> bool {
         .any(|extension| path.ends_with(extension))
 }
 
+fn is_relative_path(path: &str) -> bool {
+    matches!(path.split('/').next(), Some("." | ".."))
+}
+
 /// The path in a declaration of a local directory or archive. Package managers
 /// read `../lib` as `file:../lib`, while a bare `./lib.tgz` stays external.
 /// `declaredLocalPath` in the Web worker applies the same rule.
 fn web_local_path(specifier: &str) -> Option<&str> {
     if let Some(path) = specifier.strip_prefix("workspace:") {
-        return (path == ".." || path.starts_with("./") || path.starts_with("../")).then_some(path);
+        return (path != "." && is_relative_path(path)).then_some(path);
     }
-    if matches!(specifier.split('/').next(), Some("." | "..")) {
+    if is_relative_path(specifier) {
         return (!is_package_archive(specifier)).then_some(specifier);
     }
     ["file:", "link:", "portal:"]
@@ -2118,13 +2122,17 @@ fn web_local_path(specifier: &str) -> Option<&str> {
 /// `lib` in the declaration `"alias": "workspace:lib@*"`.
 /// `workspacePackageName` in the Web worker applies the same rule.
 fn web_workspace_alias(specifier: &str) -> Option<&str> {
-    let (name, _) = specifier.strip_prefix("workspace:")?.rsplit_once('@')?;
-    let base = match name.strip_prefix('@') {
-        Some(scoped) => scoped.split_once('/')?.1,
-        None => name,
+    let declared = specifier.strip_prefix("workspace:")?;
+    let base = if declared.starts_with('@') {
+        declared.find('/')? + 1
+    } else {
+        0
     };
-    (!base.is_empty() && !base.starts_with(['.', '_']) && !base.contains(['/', '@']))
-        .then_some(name)
+    let end = base + declared[base..].find('@')?;
+    let is_name = end > base
+        && !declared[base..].starts_with(['.', '_'])
+        && !declared[base..end].contains('/');
+    is_name.then_some(&declared[..end])
 }
 
 fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
