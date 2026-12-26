@@ -3,6 +3,7 @@ import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
+import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
 
 export interface PackageRecord {
   absolutePath: string;
@@ -78,7 +79,8 @@ export interface WorkspaceIssue {
     | "web.package_manifest_invalid"
     | "web.lockfile_unsupported"
     | "web.lockfile_invalid"
-    | "web.package_manager_ambiguous";
+    | "web.package_manager_ambiguous"
+    | "web.workspace_pattern_unsupported";
   path: string;
   reason: string;
 }
@@ -707,16 +709,7 @@ function workspacePatterns(manifest: Record<string, unknown> | null, pnpmSource:
   } else {
     result.push(...parsePnpmWorkspacePatterns(pnpmSource));
   }
-  const expanded = result.flatMap((value) => {
-    const match = value.match(/^(.*?)\{([^{}]+)\}(.*)$/u);
-    return match?.[1] !== undefined && match[2] !== undefined && match[3] !== undefined
-      ? match[2].split(",").map((choice) => `${match[1]}${choice.trim()}${match[3]}`)
-      : [value];
-  });
-  // Workspace globs are an ordered rule list: a later negation must be able
-  // to exclude a path included by an earlier positive rule. Keep declaration
-  // order while removing exact duplicates.
-  return [...new Set(expanded.map((value) => normalizeRelative(value.replace(/\/$/u, ""))))];
+  return result;
 }
 
 function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>): string | null {
@@ -726,40 +719,9 @@ function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>):
   return files.has(yml) ? yml : null;
 }
 
-function globRegex(pattern: string): RegExp {
-  let source = "";
-  for (let index = 0; index < pattern.length; index += 1) {
-    const character = pattern[index]!;
-    if (character === "*") {
-      if (pattern[index + 1] === "*") {
-        source += ".*";
-        index += 1;
-      } else source += "[^/]*";
-    } else if (character === "?") source += "[^/]";
-    else source += character.replace(/[|\\{}()[\]^$+?.]/gu, "\\$&");
-  }
-  return new RegExp(`^${source}$`, "u");
-}
-
-function isWorkspacePath(relative: string, patterns: string[]): boolean {
-  if (relative === ".") return true;
-  if (patterns.length === 0) return false;
-  // Exclusions are absolute for ownership. This matches the planner's
-  // fail-closed interpretation: a later positive glob must not re-admit a
-  // package explicitly excluded by the workspace declaration.
-  if (patterns.some((pattern) => pattern.startsWith("!") && globRegex(pattern.slice(1)).test(relative))) {
-    return false;
-  }
-  let included = false;
-  for (const pattern of patterns) {
-    if (!pattern.startsWith("!") && globRegex(pattern).test(relative)) included = true;
-  }
-  return included;
-}
-
 interface WorkspaceRule {
   root: string;
-  patterns: string[];
+  globs: WorkspaceGlobs;
 }
 
 function normalizeRemote(value: string): string {
@@ -1367,7 +1329,13 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     const yaml = workspaceRoot === "." ? pnpmSource : yamlPath === null
       ? null
       : await readUtf8(root, path.join(root, ...yamlPath.split("/")));
-    workspaceRules.push({ root: workspaceRoot, patterns: workspacePatterns(manifest, yaml) });
+    const globs = workspaceGlobs(workspacePatterns(manifest, yaml));
+    workspaceRules.push({ root: workspaceRoot, globs });
+    issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
+      code: "web.workspace_pattern_unsupported",
+      path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),
+      reason: `workspace pattern ${JSON.stringify(pattern.slice(0, 256))} was ignored because its meaning is not certain`,
+    })));
   }
   const containingWorkspaceRule = (relative: string): WorkspaceRule | undefined => workspaceRules
     .filter((rule) => {
@@ -1389,7 +1357,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       continue;
     }
     const local = normalizeRelative(path.relative(rule.root, candidate.relative));
-    const included = local === "." || isWorkspacePath(local, rule.patterns);
+    const included = local === "." || rule.globs.includes(local);
     packageScopeRoots.set(candidate.relative, included ? rule.root : candidate.relative);
     if (!included) standalonePackagePaths.add(candidate.relative);
   }

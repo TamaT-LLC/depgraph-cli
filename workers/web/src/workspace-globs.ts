@@ -1,0 +1,165 @@
+/**
+ * The patterns of `workspaces` and of pnpm-workspace.yaml. The analysis plan
+ * applies the same rules in `workspace_globs.rs`, and both are tested with
+ * `fixtures/web-workspace-globs-v1.json`.
+ */
+
+const MAX_PATTERN_LENGTH = 4_096;
+const MAX_EXPANDED_PATTERNS = 1_024;
+
+/**
+ * Package managers, or their versions, disagree on extglobs, ranges such as
+ * `{1..3}`, `[!a]`, `[[:alpha:]]`, and escapes.
+ */
+const UNSUPPORTED = /\\|[!@+*?]\(|\{[^{},]*\.\.[^{},]*\}|\[(?:!|\[[:.=])/u;
+
+type CharacterTest = (character: string) => boolean;
+/** `null` is `*`, any run of characters. */
+type Token = CharacterTest | null;
+
+interface BraceGroup {
+  readonly start: number;
+  readonly end: number;
+  readonly choices: readonly string[];
+}
+
+/** Where `{` at `start`, its own commas, and its `}` are. */
+function braceBoundaries(pattern: string, start: number): number[] {
+  const boundaries = [start];
+  let depth = 0;
+  for (const { 0: mark, index } of pattern.slice(start).matchAll(/[{},]/gu)) {
+    depth += { "{": 1, ",": 0, "}": -1 }[mark]!;
+    if (`${mark}${depth}` === ",1") boundaries.push(start + index);
+    if (depth === 0) return [...boundaries, start + index];
+  }
+  return [];
+}
+
+/** The group that `{` at `start` opens. Braces without a comma are plain text. */
+function braceGroupAt(pattern: string, start: number): BraceGroup | null {
+  const [, ...ends] = braceBoundaries(pattern, start);
+  if (ends.length < 2) return null;
+  const choices = ends.map((end, index) => pattern.slice((ends[index - 1] ?? start) + 1, end));
+  return { start, end: ends.at(-1)!, choices };
+}
+
+function firstBraceGroup(pattern: string): BraceGroup | null {
+  for (let index = pattern.indexOf("{"); index >= 0; index = pattern.indexOf("{", index + 1)) {
+    const group = braceGroupAt(pattern, index);
+    if (group !== null) return group;
+  }
+  return null;
+}
+
+/** `null` when the pattern stands for too many others. */
+function expandBraces(pattern: string): string[] | null {
+  const pending = [pattern];
+  const expanded: string[] = [];
+  for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
+    const group = firstBraceGroup(current);
+    if (group === null) expanded.push(current);
+    else {
+      const [before, after] = [current.slice(0, group.start), current.slice(group.end + 1)];
+      pending.push(...group.choices.map((choice) => `${before}${choice}${after}`));
+    }
+    if (pending.length + expanded.length > MAX_EXPANDED_PATTERNS) return null;
+  }
+  return expanded;
+}
+
+/** The segments below the workspace root, or `null` for a path that leaves it. */
+function patternSegments(pattern: string): string[] | null {
+  const segments: string[] = [];
+  for (const segment of pattern.split("/").filter((part) => part !== "" && part !== ".")) {
+    if (segment !== "..") segments.push(segment);
+    else if (segments.pop() === undefined) return null;
+  }
+  return segments;
+}
+
+/** Tests the members of a class, such as `ab`, `a-z`, or `^a`. */
+function characterClass(members: string): CharacterTest {
+  const isNegated = members.startsWith("^");
+  const ranges = [...members.slice(isNegated ? 1 : 0).matchAll(/(.)(?:-(.))?/gsu)]
+    .map(([, first, last = first]) => [first!.codePointAt(0)!, last!.codePointAt(0)!] as const);
+  return (character) => {
+    const code = character.codePointAt(0)!;
+    return ranges.some(([first, last]) => first <= code && code <= last) !== isNegated;
+  };
+}
+
+/** A class in brackets, where `]` as the first member is plain text, or one character. */
+const TOKEN = /\[(?:\^.|[^^])[^\]]*\]|./gsu;
+
+function tokenOf(text: string): Token {
+  if (text === "*") return null;
+  if (text === "?") return () => true;
+  if (text.length > 2) return characterClass(text.slice(1, -1));
+  return (character) => character === text;
+}
+
+/**
+ * Whether the steps match all values. A repeating step matches any run of the
+ * values that it accepts. The table keeps this from backtracking.
+ */
+function matchesInOrder<Value>(
+  steps: readonly { readonly repeats: boolean; readonly accepts: (value: Value) => boolean }[],
+  values: readonly Value[],
+): boolean {
+  let matched = [true, ...values.map(() => false)];
+  for (const { repeats, accepts } of steps) {
+    const next = [repeats && matched[0]!];
+    const skipped = repeats ? matched : [];
+    values.forEach((value, index) => {
+      const reached = (repeats ? next : matched)[index]!;
+      next.push(skipped[index + 1] || (reached && accepts(value)));
+    });
+    matched = next;
+  }
+  return matched[values.length]!;
+}
+
+function segmentMatcher(segment: string): (name: string) => boolean {
+  const steps = (segment.match(TOKEN) ?? []).map(tokenOf).map((token) => ({ repeats: token === null, accepts: token ?? (() => true) }));
+  return (name) => (!name.startsWith(".") || segment.startsWith(".")) && matchesInOrder(steps, [...name]);
+}
+
+function pathMatcher(segments: readonly string[]): (path: string) => boolean {
+  const steps = segments.map((segment) => segment === "**"
+    ? { repeats: true, accepts: (name: string) => !name.startsWith(".") }
+    : { repeats: false, accepts: segmentMatcher(segment) });
+  return (path) => matchesInOrder(steps, path.split("/"));
+}
+
+/** Matches one pattern without its `!`, or `null` when its meaning is not certain. */
+function patternMatcher(pattern: string): ((path: string) => boolean) | null {
+  if (pattern.length > MAX_PATTERN_LENGTH || UNSUPPORTED.test(pattern)) return null;
+  const matchers = expandBraces(pattern)
+    ?.map(patternSegments)
+    .flatMap((segments) => segments === null ? [] : [pathMatcher(segments)]);
+  return matchers === undefined ? null : (path) => matchers.some((matches) => matches(path));
+}
+
+export interface WorkspaceGlobs {
+  /** Whether a directory, relative to the workspace root, is a member. */
+  readonly includes: (path: string) => boolean;
+  /** Patterns that were ignored because their meaning is not certain. */
+  readonly unsupported: readonly string[];
+}
+
+/**
+ * Exclusions are absolute for ownership: a later positive pattern does not
+ * re-admit a package that the workspace declaration excludes.
+ */
+export function workspaceGlobs(patterns: readonly string[]): WorkspaceGlobs {
+  const rules = patterns.map((pattern) => {
+    const isExclusion = pattern.startsWith("!") && !pattern.startsWith("!(");
+    return { pattern, isExclusion, matches: patternMatcher(isExclusion ? pattern.slice(1) : pattern) };
+  });
+  const matchesRule = (path: string, exclusion: boolean) => rules
+    .some(({ isExclusion, matches }) => isExclusion === exclusion && matches?.(path) === true);
+  return {
+    includes: (path) => matchesRule(path, false) && !matchesRule(path, true),
+    unsupported: rules.filter(({ matches }) => matches === null).map(({ pattern }) => pattern),
+  };
+}

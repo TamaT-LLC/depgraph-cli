@@ -24,6 +24,9 @@ use crate::{config::Config, repository_inventory::build_repository_file_inventor
 mod import_tests;
 mod web_imports;
 mod web_resolution;
+mod workspace_globs;
+
+use workspace_globs::{workspace_globs, workspace_includes};
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
 pub const ANALYSIS_UNIT_WORKER_CONTRACT_VERSION: &str = "depgraph-analysis-unit-v1";
@@ -1995,6 +1998,12 @@ fn attach_web_workspace_manifests(
             entry.0 = manifest;
         }
     }
+    let workspaces = workspaces
+        .into_iter()
+        .map(|(root, (manifest, paths))| {
+            (root, (workspace_globs(&manifest.workspace_members), paths))
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut scopes = BTreeMap::new();
     for unit in units
         .iter_mut()
@@ -2004,7 +2013,7 @@ fn attach_web_workspace_manifests(
             .iter()
             .filter(|(root, _)| is_within(&unit.unit_root, root))
             .max_by_key(|(root, _)| root.len());
-        let Some((root, (workspace, paths))) = owner else {
+        let Some((root, (globs, paths))) = owner else {
             scopes.insert(unit.id.clone(), unit.unit_root.clone());
             continue;
         };
@@ -2017,9 +2026,7 @@ fn attach_web_workspace_manifests(
                 .strip_prefix(&(root.clone() + "/"))
                 .unwrap_or_default()
         };
-        if relative == REPOSITORY_ROOT
-            || web_workspace_includes(&workspace.workspace_members, relative)
-        {
+        if relative == REPOSITORY_ROOT || workspace_includes(globs, relative) {
             scopes.insert(unit.id.clone(), root.clone());
             unit.manifest_paths.extend(paths.iter().cloned());
             unit.manifest_paths.sort();
@@ -2029,35 +2036,6 @@ fn attach_web_workspace_manifests(
         }
     }
     scopes
-}
-
-fn web_workspace_includes(patterns: &[String], path: &str) -> bool {
-    let matches = |pattern: &str| {
-        if let Some(open) = pattern.find('{')
-            && let Some(close) = pattern[open..].find('}')
-        {
-            let close = open + close;
-            pattern[open + 1..close].split(',').any(|choice| {
-                glob_matches(
-                    &format!(
-                        "{}{}{}",
-                        &pattern[..open],
-                        choice.trim(),
-                        &pattern[close + 1..]
-                    ),
-                    path,
-                )
-            })
-        } else {
-            glob_matches(pattern, path)
-        }
-    };
-    patterns
-        .iter()
-        .any(|pattern| !pattern.starts_with('!') && matches(pattern))
-        && !patterns
-            .iter()
-            .any(|pattern| pattern.strip_prefix('!').is_some_and(matches))
 }
 
 fn add_web_workspace_members(
@@ -4351,13 +4329,11 @@ mod tests {
 catalog: {}
 "#,
         )?;
-        assert!(web_workspace_includes(&patterns, "packages/shared"));
-        assert!(web_workspace_includes(
-            &patterns,
-            "packages/with\"quote/lib"
-        ));
-        assert!(web_workspace_includes(&patterns, "packages/with,comma/lib"));
-        assert!(!web_workspace_includes(&patterns, "packages/excluded"));
+        let globs = workspace_globs(&patterns);
+        assert!(workspace_includes(&globs, "packages/shared"));
+        assert!(workspace_includes(&globs, "packages/with\"quote/lib"));
+        assert!(workspace_includes(&globs, "packages/with,comma/lib"));
+        assert!(!workspace_includes(&globs, "packages/excluded"));
         assert!(!glob_matches("packages/shared", "packages/not-shared"));
         assert!(glob_matches(
             "packages/**/src/*",
