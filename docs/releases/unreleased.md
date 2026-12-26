@@ -78,7 +78,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## TanStack Router の遷移を、公式の書き方で読む
 
 - 次の書き方から `navigates_to` を出します。これまでは診断も出さずに無視していました。
-  - `redirect({ to })`。`beforeLoad` などの中のものは、その関数から出ます。出どころの種類は `tanstack_redirect` です。
+  - `redirect({ to })`。`beforeLoad` などの中のものは、その関数から出ます。出どころの種類は `tanstack_redirect` で、環境は `beforeLoad` の辺と同じ `server` です。
   - `Route` と `getRouteApi("/posts/$id")` の `.redirect()`、`.useNavigate()`、`.Link`。
   - `createLink(部品)` で作ったリンク。`(props) => <CreatedLink {...props} />` のように包んだ部品と、別のファイルから import したものも読みます。関数宣言で包んだ部品、`to` や `from` を自分で受け取る部品、`{...props}` の後でそれらを決める部品、`export default createLink(部品)` のように名前のないものは読みません。
   - `linkOptions({ to })` やオブジェクトを、`<Link {...options}>`、`navigate(options)`、`redirect(options)` で使うとき。変数の値までたどります。`linkOptions` の中身が分からないときは、未解決の `navigates_to` を残します。

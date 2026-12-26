@@ -320,7 +320,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   );
   const isReadableVariable = (relativePath: string, identifier: Identifier): boolean => {
     const value = variableValue(relativePath, identifier);
-    return value !== null && isReadableObject(value);
+    return value !== null && readOnce(value.expression, () => isReadableObject(value)) === true;
   };
   const sharedOption = (relativePath: string, call: CallExpression, name: string): StatedOption => {
     if (!hasRole(relativePath, call, "options")) return null;
@@ -413,5 +413,6 @@ function nextSegments(segments: readonly string[], segment: string): readonly st
 /** Resolves a target as `resolvePath` of TanStack Router does. Null for a relative target without a known origin. */
 export function resolveNavigationPath(origin: string | null, target: string): string | null {
   if (target.startsWith("/")) return target;
-  return origin && `/${target.split("/").reduce(nextSegments, origin.split("/").filter(Boolean)).join("/")}`;
+  if (!origin) return null;
+  return `/${target.split("/").reduce(nextSegments, origin.split("/").filter(Boolean)).join("/")}`;
 }

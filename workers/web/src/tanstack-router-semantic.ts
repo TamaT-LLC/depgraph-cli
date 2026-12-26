@@ -1215,6 +1215,8 @@ export function collectTanStackRouterSemanticDelta(
     const source = navigationSource(relativePath, node);
     if (!source) return;
     const sourceText = input.sources.get(relativePath) ?? "";
+    // As the hooks that throw a redirect, such as `beforeLoad`.
+    const environment = occurrence === "tanstack_redirect" ? "server" : "browser";
     const values = target ? literalTargets(target) : [];
     const paths = values.flatMap((value) => resolveNavigationPath(origin, value) ?? []);
     // A branch without a known origin can lead anywhere.
@@ -1229,8 +1231,8 @@ export function collectTanStackRouterSemanticDelta(
       values.join(" | ") || "<dynamic-route>",
       relativePath,
       spanFor(sourceText, place),
-      condition("browser", { "tanstack.navigation": kind }),
-      "browser",
+      condition(environment, { "tanstack.navigation": kind }),
+      environment,
       occurrence,
       "unresolved",
       values.length === 0 ? "tanstack_navigation_non_literal" : "tanstack_navigation_target_not_found",
@@ -1242,8 +1244,8 @@ export function collectTanStackRouterSemanticDelta(
       values.join(" | "),
       relativePath,
       spanFor(sourceText, place),
-      condition("browser", { "tanstack.navigation": kind }),
-      "browser",
+      condition(environment, { "tanstack.navigation": kind }),
+      environment,
       occurrence,
       targets.length > 1 ? "candidates" : "resolved",
       targets.length > 1 ? "tanstack_navigation_literal_union" : null,
@@ -1273,10 +1275,11 @@ export function collectTanStackRouterSemanticDelta(
   );
   const isCodeRoute = ({ kind }: RouteDeclaration): boolean => kind === "code";
   /** The ID says nothing about the URL of a code route with a custom ID, and of a virtual route such as `route("/_internal")`. */
-  const statedUrls = new Map([
-    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)),
-    ...withoutConflicts(virtualUrls),
-    ...withoutConflicts(urlsByRouteId(isCodeRoute, ({ url }) => url)),
+  const virtualIds = new Set(virtualUrls.map(([key]) => key));
+  const statedUrls = withoutConflicts([
+    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)).filter(([key]) => !virtualIds.has(key)),
+    ...virtualUrls,
+    ...urlsByRouteId(isCodeRoute, ({ url }) => url),
   ]);
   /** Null for a route that these files do not declare, or declare twice. */
   const routeIdUrl = (routeId: string, relativePath: string): string | null => statedUrls.get(routeIdKey(relativePath, routeId)) ?? null;

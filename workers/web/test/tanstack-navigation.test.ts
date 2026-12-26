@@ -70,6 +70,10 @@ test("reads redirects, and the navigation of routes and route APIs", async (cont
     "ofRoute -> /login", "plain -> /login", "routeHook -> /login",
   ]);
   assert.deepEqual(occurrences(model).filter((kind) => kind === "tanstack_redirect").length, 4);
+  const environments = model.sites.filter(({ kind }) => kind === "navigates_to").map(({ evidence, condition }) => (
+    `${evidence[0]?.properties?.occurrence_kind} ${JSON.stringify(condition).includes('"value":"server"') ? "server" : "browser"}`
+  ));
+  assert.deepEqual([...new Set(environments)].sort(), ["tanstack_jsx_navigation browser", "tanstack_navigation_call browser", "tanstack_redirect server"]);
 });
 
 test("a relative target starts from the route or the path that the code states", async (context) => {
@@ -150,6 +154,15 @@ test("follows a link of a workspace package without routes", async (context) => 
   assert.deepEqual(navigations(model), ["App -> /login"]);
 });
 
+test("a file route and a code route with one ID have no known URL", async (context) => {
+  const model = await scanApp(context, {
+    "src/helper.tsx": `import { createRootRoute, createRoute } from ${ROUTER}; const rootRoute = createRootRoute();
+      export const userRoute = createRoute({ getParentRoute: () => rootRoute, id: "posts", path: "/users/$id" });`,
+    "src/nav.tsx": `import { getRouteApi } from ${ROUTER}; export function up() { getRouteApi("/posts").useNavigate()({ to: "." }); }`,
+  });
+  assert.deepEqual(navigations(model), ["up -> ?"]);
+});
+
 test("a route API of a virtual route starts from the URL that the config states", async (context) => {
   const model = await scanApp(context, {
     "vite.config.ts": `import { tanstackRouter } from "@tanstack/router-plugin/vite"; import { index, rootRoute, route } from "@tanstack/virtual-file-routes";
@@ -164,7 +177,7 @@ test("a route API of a virtual route starts from the URL that the config states"
 test("resolves a relative target as the router does", () => {
   for (const [origin, target, expected] of [
     ["/posts/$id", "..", "/posts"], ["/posts/$id", ".", "/posts/$id"], ["/posts/", "./new", "/posts/new"], ["/posts", "new", "/posts/new"],
-    ["/posts", "../../..", "/"], ["/", "..", "/"], ["/posts", "/login", "/login"], ["/posts/$id", "../", "/posts"], [null, "login", null], [null, "/login", "/login"],
+    ["/posts", "../../..", "/"], ["/", "..", "/"], ["/posts", "/login", "/login"], ["/posts/$id", "../", "/posts"], [null, "login", null], ["", "login", null], [null, "/login", "/login"],
   ] as const) assert.equal(resolveNavigationPath(origin, target), expected, `${origin} ${target}`);
 });
 
@@ -269,9 +282,9 @@ test("components that render each other are links in any order", async (context)
 test("a name that leads back to itself ends", async (context) => {
   const model = await scanApp(context, {
     "src/a.tsx": `import { Link } from ${ROUTER}; import { b } from "./b"; export const a = { ...b }; export function A() { return <Link {...a} />; }`,
-    "src/b.tsx": `import { a } from "./a"; export const b = { ...a };
-      export function B() { const Loop = Loop.Link; const again = again(again); again({ to: "/login" }); return <Loop to="/login" />; }`,
+    "src/b.tsx": `import { Link, linkOptions } from ${ROUTER}; import { a } from "./a"; export const b = { ...a };
+      export function B() { const Loop = Loop.Link; const c = d; const d = c; const e = linkOptions(c); const Round = () => <Link {...e} />; const again = again(again); again({ to: "/login" }); return <Loop to="/login" />; }`,
   });
-  assert.deepEqual(navigations(model), []);
+  assert.deepEqual(navigations(model), ["anonymous function -> ?"]);
   assert.deepEqual(model.diagnostics.filter(({ code }) => code.includes("discarded")), []);
 });
