@@ -89,11 +89,11 @@ test("the settings for file names decide which files are read", async (context) 
 });
 
 test("a pattern that is no regular expression or could take too long is reported and ignores nothing", async (context) => {
-  for (const pattern of ["(", "^(p+)+$", "^(a|b)*page", "a*b*c*d*e*page"]) {
-    const model = await scanFiles(context, { ...router, "src/routes/page.tsx": fileRoute("/page"), "tsr.config.json": JSON.stringify({ routeFileIgnorePattern: pattern }) });
+  for (const pattern of ["(", `^${"a?".repeat(40)}b`]) {
+    const model = await scanFiles(context, { ...router, "src/routes/page.tsx": fileRoute("/page"), [`src/routes/-${"a".repeat(40)}.tsx`]: "", [`src/routes/${"a".repeat(40)}/-page.tsx`]: "", "tsr.config.json": JSON.stringify({ routeFileIgnorePattern: pattern }) });
     assert.deepEqual(routeUrls(model), ["src/routes/page.tsx -> /page"], pattern);
     assert.deepEqual(model.diagnostics.filter(({ code }) => code === "web.static_config_unresolved").map(({ message, path: file }) => [file, message]), [
-      ["tsr.config.json", "TanStack routeFileIgnorePattern is no regular expression, or could take too long"],
+      ["tsr.config.json", "TanStack routeFileIgnorePattern is no regular expression, or takes too long"],
     ], pattern);
   }
 });
@@ -172,6 +172,25 @@ test("a relative navigation from an escaped route starts at its URL", async (con
   });
   const targets = model.edges.filter(({ kind }) => kind === "navigates_to").map(({ target }) => model.nodes.find(({ id }) => id === target)?.properties.route_pattern);
   assert.deepEqual(targets, ["/_under/child"]);
+});
+
+test("a code route below an escaped file route has its URL in front", async (context) => {
+  const model = await scanFiles(context, {
+    ...router,
+    "src/routes/[_]under.tsx": `${fileRoute("/_under")} const child = createRoute({ getParentRoute: () => Route, path: "child" }); Route.addChildren([child]);`.replace("{ createFileRoute,", "{ createFileRoute, createRoute,"),
+  });
+  const code = model.nodes.filter(({ properties }) => properties.route_kind === "tanstack-code-route").map(({ properties }) => properties.route_pattern);
+  assert.deepEqual(code, ["/_under/child"]);
+});
+
+test("the root file with a prefix gives the base path of navigations", async (context) => {
+  const model = await scanFiles(context, {
+    "package.json": router["package.json"]!, "tsr.config.json": '{"routeFilePrefix":"~"}', "vite.config.ts": 'export default { basepath: "/app" };',
+    "src/auth.ts": 'export const auth = { basePath: "/api/auth" };',
+    "src/routes/~__root.tsx": router["src/routes/__root.tsx"]!, "src/routes/~posts.tsx": fileRoute("/posts"),
+    "src/routes/~page.tsx": fileRoute("/page", ' export function Go() { const navigate = useNavigate(); return navigate({ to: "/posts" }); }'),
+  });
+  assert.deepEqual(model.edges.filter(({ kind }) => kind === "navigates_to").map(({ resolution_status }) => resolution_status), ["resolved"]);
 });
 
 test("brackets keep an underscore in the URL", () => {

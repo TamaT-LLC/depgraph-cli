@@ -41,6 +41,7 @@ import {
   isGeneratedParent,
   isTanStackEntry,
   isTanStackFileRoute,
+  isTanStackRootEntry,
   isTanStackRootFile,
   tanStackDependency,
   tanStackRouteUrl,
@@ -719,8 +720,7 @@ export function collectTanStackRouterSemanticDelta(
     const cached = baseByPackage.get(owner.locator);
     if (cached) return cached;
     const rootEntry = input.repositoryEntries.find((entry) => (
-      isTanStackFileRoute(entry)
-      && isTanStackRootFile(entry.relativeFile)
+      isTanStackRootEntry(entry)
       && input.ownerForPath(entry.relativeFile).locator === owner.locator
     ));
     const value = rootEntry?.pattern ?? configuredBase(owner);
@@ -732,10 +732,19 @@ export function collectTanStackRouterSemanticDelta(
     const parent = declaration.parentName === null ? undefined : declarationNamed(declaration.relativePath, declaration.parentName);
     return parent ? declarationPosition(parent, visited) : null;
   };
+  const fileRouteKey = (relativePath: string, routeId: string): string => `${relativePath}\0${routeId}`;
+  const fileUrls = new Map(input.repositoryEntries.flatMap(({ routeId, relativeFile, url }) => (
+    routeId === undefined || url === undefined ? [] : [[fileRouteKey(relativeFile, routeId), url] as const]
+  )));
+  /** The segment of a route. The name of its file can make an underscore in the ID a part of the URL. */
+  const segmentOf = ({ kind, segment, relativePath }: RouteDeclaration): RouteSegment | null => {
+    if (!segment || kind === "code") return segment;
+    return { id: segment.id, path: fileUrls.get(fileRouteKey(relativePath, segment.id)) ?? segment.path };
+  };
   const declarationPosition = (declaration: RouteDeclaration, visited: readonly RouteDeclaration[]): RoutePosition | null => {
     if (declaration.kind === "root") return ROOT_POSITION;
     if (visited.includes(declaration)) return null;
-    return childPosition(parentPosition(declaration, [...visited, declaration]), declaration.segment);
+    return childPosition(parentPosition(declaration, [...visited, declaration]), segmentOf(declaration));
   };
 
   const declarationRoutes = new Map<string, SemanticRoute>();
@@ -1286,13 +1295,8 @@ export function collectTanStackRouterSemanticDelta(
   /** The virtual routes with a URL that their ID does not show. It hides the URL of a `physical` file below them too. */
   const customUrls = virtualUrls.filter(([key, url]) => normalizeUrl(tanStackRouteUrl(key.split("\0")[1]!)) !== normalizeUrl(url));
   const isIdOfUrl = ([key]: readonly [string, string]): boolean => !virtualIds.has(key) && !customUrls.some(([parent]) => key.startsWith(`${parent}/`));
-  /** The file name can make an underscore in the ID a part of the URL. */
-  const fileUrls = new Map(input.repositoryEntries.flatMap(({ routeId, relativeFile, url }) => (
-    routeId === undefined || url === undefined ? [] : [[routeIdKey(relativeFile, routeId), url] as const]
-  )));
   const statedUrls = withoutConflicts([
-    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)).filter(isIdOfUrl)
-      .map(([key, url]): [string, string] => [key, fileUrls.get(key) ?? url]),
+    ...urlsByRouteId((route) => !isCodeRoute(route), ({ url }) => url).filter(isIdOfUrl),
     ...virtualUrls,
     ...urlsByRouteId(isCodeRoute, ({ url }) => url),
   ]);

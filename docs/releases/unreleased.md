@@ -100,7 +100,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## TanStack のルートでないファイルを、ルートにしない
 
 - ルートの場所にあっても、`Route` のエクスポートも `createFileRoute` などの文字列もないファイルは、ルートとして出しません。これまでは、ファイル名から作った URL を確定したルートとして出していたため、補助のファイルの分だけ実在しない URL が増え、`web.tanstack_route_tree_drift` も出ていました。`__root` と、`.lazy` や `.component` などの分割ファイルは、これまでどおり名前だけでルートとみなします。
-- `routeFileIgnorePrefix` (既定は `-`)、`routeFileIgnorePattern`、`routeFilePrefix` を、`tsr.config.json` とプラグインの設定から読みます。名前が `.` で始まるファイルとディレクトリも、上流と同じく読みません。グループを繰り返す (`(a|b)*` など) か、繰り返しが 5 つ以上ある `routeFileIgnorePattern` は、処理が終わらなくなるおそれがあるため使わず、`web.static_config_unresolved` で報告します。仮想ルートの設定があるパッケージでは、`routeFilePrefix` と `routeFileIgnorePattern` を使いません。
+- `routeFileIgnorePrefix` (既定は `-`)、`routeFileIgnorePattern`、`routeFilePrefix` を、`tsr.config.json` とプラグインの設定から読みます。名前が `.` で始まるファイルとディレクトリも、上流と同じく読みません。正規表現として読めないか、照合に 1 秒を超えてかかる `routeFileIgnorePattern` は使わず、`web.static_config_unresolved` で報告します。仮想ルートの設定があるパッケージでは、`routeFilePrefix` と `routeFileIgnorePattern` を使いません。
 - `[_]under.tsx` の URL を `/_under` にします。角かっこで囲んだ `_` は URL の一部です。
 - 中身が空のファイルは、ひな形が書き込まれる前のルートとみなし、`precision` を `exact` ではなく `heuristic` にします。フレームワークの解析では、ファイルからルートへの `route_entry` を出しません。
 - index ルートがないだけで、生成済みツリーに `/` が足りないという `web.tanstack_route_tree_drift` は出なくなりました。

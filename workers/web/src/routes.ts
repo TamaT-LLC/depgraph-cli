@@ -1,4 +1,5 @@
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
 import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { fileBaseCandidates } from "./imports";
@@ -113,7 +114,7 @@ export function isTanStackRootFile(relativeFile: string): boolean {
 }
 
 /** Whether the file defines the root of the file routes. A virtual route config can give it any name. */
-function isTanStackRootEntry(entry: RouteEntry): boolean {
+export function isTanStackRootEntry(entry: RouteEntry): boolean {
   return isTanStackFileRoute(entry) && entry.treeRouteId === TANSTACK_ROOT_ROUTE_ID;
 }
 
@@ -431,44 +432,48 @@ const CONFIG_TOOLS = ["next", "astro", "vite", "tanstack", "router"];
 /** The tools whose config can set up the plugin of TanStack. */
 const TANSTACK_CONFIG_TOOLS = ["vite", "tanstack", "router", "rsbuild", "rspack"];
 
-const MAX_REPETITIONS = 4;
-
 /** Which files below the routes directory the generator reads. */
 interface RouteFileNames {
   prefix: string;
   ignorePrefix: string;
-  ignorePattern: RegExp | null;
+  /** The names that `routeFileIgnorePattern` matches. */
+  ignored: ReadonlySet<string>;
 }
 
-/** Compiles a pattern of the project. One that repeats a group, or has many repetitions, can take exponential time and gives null. */
-function quickExpression(pattern: string): RegExp | null {
-  if (/\)[*+{]/u.test(pattern) || pattern.split(/[*+{]/u).length > MAX_REPETITIONS + 1) return null;
+/** The names that a pattern of the project matches, or null when it is no regular expression or takes too long. */
+function matchingNames(pattern: string, names: readonly string[]): ReadonlySet<string> | null {
   try {
-    return new RegExp(pattern);
+    // Only a separate context can stop a pattern that backtracks without an end. It runs this fixed script, and no project code.
+    return new Set(runInNewContext("const expression = new RegExp(pattern); names.filter((name) => expression.test(name))", { pattern, names }, { timeout: PATTERN_TIMEOUT_MS }));
   } catch {
     return null;
   }
 }
 
-function ignorePatternOf(settings: TanStackPlaces["literals"], diagnostics: RouteConfigDiagnostic[]): RegExp | null {
+function ignoredNames(settings: TanStackPlaces["literals"], names: readonly string[], diagnostics: RouteConfigDiagnostic[]): ReadonlySet<string> {
   const setting = settings.get("routeFileIgnorePattern");
-  if (!setting?.value) return null;
-  const pattern = quickExpression(setting.value);
-  if (!pattern) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack routeFileIgnorePattern is no regular expression, or could take too long", path: setting.relativeFile });
-  return pattern;
+  if (!setting?.value) return new Set();
+  const matching = matchingNames(setting.value, names);
+  if (matching) return matching;
+  diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack routeFileIgnorePattern is no regular expression, or takes too long", path: setting.relativeFile });
+  return new Set();
 }
 
-function routeFileNames(settings: TanStackPlaces["literals"], diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
-  const { value: prefix } = settings.get("routeFilePrefix") ?? { value: "" };
+/** The settings that say which files are routes. A virtual tree can name any file and mount any directory, so only the ignored prefix counts there. */
+function routeFileNames(settings: TanStackPlaces["literals"], names: readonly string[], isVirtual: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
   const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: "-" };
-  return { prefix, ignorePrefix, ignorePattern: ignorePatternOf(settings, diagnostics) };
+  if (isVirtual) return { prefix: "", ignorePrefix, ignored: new Set() };
+  const { value: prefix } = settings.get("routeFilePrefix") ?? { value: "" };
+  return { prefix, ignorePrefix, ignored: ignoredNames(settings, names, diagnostics) };
 }
 
 /** Whether the generator reads a file or a directory with this name. */
-function isRouteFileName(name: string, { prefix, ignorePrefix, ignorePattern }: RouteFileNames): boolean {
-  const ignored = [".", ignorePrefix].some((start) => start !== "" && name.startsWith(start));
-  return !ignored && name.startsWith(prefix) && !ignorePattern?.test(name);
+function isRouteFileName(name: string, { prefix, ignorePrefix, ignored }: RouteFileNames): boolean {
+  const hasIgnoredStart = [".", ignorePrefix].some((start) => start !== "" && name.startsWith(start));
+  return !hasIgnoredStart && name.startsWith(prefix) && !ignored.has(name);
 }
+
+const PATTERN_TIMEOUT_MS = 1_000;
 
 interface TsrConfig {
   places: PlaceConfig;
@@ -505,7 +510,7 @@ function unreadOptions({ hasUnread }: PluginSettings, relativeFile: string): Rou
 }
 
 /** The places from all configs of a package. A module that calls the plugin has the last word, and one that does not the first. */
-function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceConfig[], record: PackageRecord, workspaceRoot: string, diagnostics: RouteConfigDiagnostic[]): Record<"routes" | "generated", string | null> & { fileNames: RouteFileNames } {
+function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceConfig[], record: PackageRecord, workspaceRoot: string, diagnostics: RouteConfigDiagnostic[]): Record<"routes" | "generated", string | null> & { literals: TanStackPlaces["literals"] } {
   const starts = modules.filter(({ isStart }) => isStart);
   const settings = tsr ? [tsr] : [];
   const routers = [...modules.filter(({ isCalled }) => !isCalled), ...settings, ...modules.filter(({ isCalled }) => isCalled)];
@@ -521,7 +526,7 @@ function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceC
     if (resolved) diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack ${name}=${value}`, path: relativeFile });
     return resolved;
   };
-  return { routes: resolvePlace(places.routes), generated: resolvePlace(places.generatedTree), fileNames: routeFileNames(places.literals, diagnostics) };
+  return { routes: resolvePlace(places.routes), generated: resolvePlace(places.generatedTree), literals: places.literals };
 }
 
 /** With `disableTypes` the generator writes a `.js` file in place of the `.ts` file that the setting names. */
@@ -529,6 +534,12 @@ function generatedTreeFile(fileIndex: RouteFileIndex, stated: string): string {
   const script = stated.replace(/\.tsx?$/u, ".js");
   const files = fileIndex.byDir.get(path.dirname(stated)) ?? [];
   return !files.includes(stated) && files.includes(script) ? script : stated;
+}
+
+/** The names of the files and directories below the routes directories. */
+function namesBelow(routeRoots: readonly string[], fileIndex: RouteFileIndex): string[] {
+  const names = routeRoots.flatMap((routeRoot) => filesUnderDirectory(fileIndex, routeRoot).flatMap((file) => relativeUnder(routeRoot, file) ?? []));
+  return [...new Set(names)];
 }
 
 async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileIndex, workspaceRoot: string): Promise<StaticRouteConfig> {
@@ -621,8 +632,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     nextPageExtensions: sortedNextPageExtensions(nextPageExtensions),
     astroPageRoots,
     tanstackRouteRoots,
-    // A virtual tree can name any file and mount any directory, so only the ignored prefix counts there.
-    tanstackFileNames: isVirtual ? { ...places.fileNames, prefix: "", ignorePattern: null } : places.fileNames,
+    tanstackFileNames: routeFileNames(places.literals, namesBelow(tanstackRouteRoots, fileIndex), isVirtual, diagnostics),
     tanstackGeneratedFiles,
     virtualRouteConfigs,
     diagnostics,
