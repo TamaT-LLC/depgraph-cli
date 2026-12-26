@@ -4367,6 +4367,7 @@ fn verify_packaged_web_import_type_call_graph(executable: &Path, store: &Path) -
             "client_boundary",
             "declared_in",
             "implemented_by",
+            "loads",
             "parent_route",
             "renders",
             "route_entry",

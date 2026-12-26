@@ -4,10 +4,19 @@ import { sourceSpan } from "./source-positions";
 import { compareUtf8, type Evidence } from "./types";
 import type { PackageRecord, Workspace } from "./workspace";
 
+export interface NextRouterPlace {
+  kind: "app" | "pages";
+  /** Directories from the project root to the router, and from there to the file. */
+  root: string;
+  directories: readonly string[];
+}
+
 export interface RouteEntry {
   framework: "next" | "astro" | "tanstack-router" | "tanstack-start";
   pattern: string;
   routeId?: string;
+  /** Where the file sits in a Next.js router. Files at the project root are in none. */
+  nextRouter?: NextRouterPlace;
   absoluteFile: string;
   relativeFile: string;
   entryKind: string;
@@ -45,10 +54,14 @@ export function compareRouteSource(left: RouteEntry, right: RouteEntry): number 
   return routeSourceRank(left) - routeSourceRank(right) || compareUtf8(left.relativeFile, right.relativeFile);
 }
 
+function isTopLevelRouteKey(key: string, root: string): boolean {
+  return key === root || key.startsWith(NEXT_SPECIAL_PATTERN_PREFIX);
+}
+
 export function routeParentKeys(entry: RouteEntry): string[] {
   const key = routeTreeKey(entry);
   const root = routeTreeRootKey(entry);
-  if (key === root) return [];
+  if (isTopLevelRouteKey(key, root)) return [];
   const segments = key.split("/").filter(Boolean);
   if (!key.endsWith("/")) segments.pop();
   const parents: string[] = [];
@@ -169,14 +182,18 @@ const NEXT_APP_FILES = new Set([
   "apple-icon",
   "opengraph-image",
   "twitter-image",
-  "proxy",
-  "instrumentation",
 ]);
 // Next's built-in page extensions are JavaScript and TypeScript only. MD/MDX
 // become routes only when the project explicitly opts into those suffixes.
 const NEXT_PAGE_EXTENSIONS = new Set([".js", ".jsx", ".ts", ".tsx"]);
 const DEFAULT_SORTED_NEXT_PAGE_EXTENSIONS = [".tsx", ".jsx", ".js", ".ts"] as const;
-const NEXT_ROOT_SPECIAL_FILES = new Set(["proxy", "middleware", "instrumentation", "instrumentation-client"]);
+const NEXT_ROOT_SPECIAL_FILES = new Set(["proxy", "middleware", "instrumentation"]);
+// Next imports these through a module alias, so `pageExtensions` does not apply.
+const NEXT_ROOT_SPECIAL_MODULES = new Set(["instrumentation-client", "mdx-components"]);
+const MODULE_EXTENSIONS = new Set([".js", ".mjs", ".jsx", ".ts", ".tsx"]);
+const NEXT_PAGES_SPECIAL_FILES = new Set(["_app", "_document", "_error"]);
+// Files that Next loads by name have no URL, so their pattern is synthetic.
+const NEXT_SPECIAL_PATTERN_PREFIX = "/_next/special/";
 const ASTRO_PAGE_EXTENSIONS = new Set([".astro", ".md", ".mdx", ".html", ".js", ".ts"]);
 const TANSTACK_EXTENSIONS = new Set([".js", ".jsx", ".ts", ".tsx"]);
 
@@ -465,30 +482,60 @@ function nextPageExtension(filename: string, sortedExtensions: readonly string[]
   return sortedExtensions.find((extension) => filename.length > extension.length && filename.endsWith(extension)) ?? null;
 }
 
+function nextRootSpecialFile(filename: string, sortedPageExtensions: readonly string[]): string | null {
+  const extension = nextPageExtension(filename, sortedPageExtensions);
+  if (extension === null) return null;
+  const base = filename.slice(0, -extension.length);
+  return NEXT_ROOT_SPECIAL_FILES.has(base) ? base : null;
+}
+
+function nextRootSpecialModule(filename: string): string | null {
+  const { name, ext } = path.parse(filename);
+  return NEXT_ROOT_SPECIAL_MODULES.has(name) && MODULE_EXTENSIONS.has(ext) ? name : null;
+}
+
+function pageRouteSegments(parts: readonly string[], base: string): string[] {
+  const directories = parts.slice(0, -1);
+  return base === "index" ? directories : [...directories, base];
+}
+
+function nextSpecialFileEntry(file: string, root: string, convention: string, nextRouter?: NextRouterPlace): RouteEntry {
+  const relativeFile = normalizeRelative(path.relative(root, file));
+  return {
+    framework: "next",
+    pattern: `${NEXT_SPECIAL_PATTERN_PREFIX}${convention}`,
+    absoluteFile: file,
+    relativeFile,
+    entryKind: convention,
+    ...(nextRouter === undefined ? {} : { nextRouter }),
+    generated: false,
+    evidence: evidence(relativeFile, "next-filesystem-routes", false, `convention=${convention};scope=${nextRouter?.kind ?? "root"}-special;url_route=false`),
+  };
+}
+
+/** The directory that holds the routers. Next reads `src` only when the project root has neither `app` nor `pages`. */
+function nextRouterParent(record: PackageRecord, fileIndex: RouteFileIndex): string | undefined {
+  return [record.absolutePath, path.join(record.absolutePath, "src")].find((directory) => (
+    ["app", "pages"].some((router) => filesUnderDirectory(fileIndex, path.join(directory, router)).length > 0)
+  ));
+}
+
 function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: string, config: StaticRouteConfig): RouteEntry[] {
   const packageRootFiles = fileIndex.byDir.get(record.absolutePath) ?? [];
   if (!hasDependency(record, ["next"]) && !packageRootFiles.some((file) => /^next\.config\./u.test(path.basename(file)))) return [];
   const entries: RouteEntry[] = [];
+  const routerParent = nextRouterParent(record, fileIndex);
   for (const directory of [record.absolutePath, path.join(record.absolutePath, "src")]) {
+    const canHoldRootFiles = routerParent === undefined || routerParent === directory;
     for (const file of fileIndex.byDir.get(directory) ?? []) {
       const filename = path.basename(file);
-      const extension = nextPageExtension(filename, config.nextPageExtensions);
-      if (extension === null) continue;
-      const base = filename.slice(0, -extension.length);
-      if (!NEXT_ROOT_SPECIAL_FILES.has(base)) continue;
-      const relativeFile = normalizeRelative(path.relative(root, file));
-      entries.push({
-        framework: "next",
-        pattern: `/_next/special/${base}`,
-        absoluteFile: file,
-        relativeFile,
-        entryKind: base,
-        generated: false,
-        evidence: evidence(relativeFile, "next-filesystem-routes", false, `convention=${base};scope=root-special;url_route=false`),
-      });
+      const convention = nextRootSpecialModule(filename)
+        ?? (canHoldRootFiles ? nextRootSpecialFile(filename, config.nextPageExtensions) : null);
+      if (convention !== null) entries.push(nextSpecialFileEntry(file, root, convention));
     }
   }
   for (const routerRoot of [path.join(record.absolutePath, "app"), path.join(record.absolutePath, "src", "app")]) {
+    const appRoot = normalizeRelative(path.relative(root, routerRoot));
     for (const file of filesUnderDirectory(fileIndex, routerRoot)) {
       const parts = relativeUnder(routerRoot, file);
       if (!parts || parts.length === 0) continue;
@@ -512,12 +559,14 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
         absoluteFile: file,
         relativeFile,
         entryKind: staticMetadata ? "static-metadata" : base,
+        nextRouter: { kind: "app", root: appRoot, directories: parts.slice(0, -1) },
         generated: false,
         evidence: evidence(relativeFile, "next-filesystem-routes", false, `convention=${staticMetadata ?? base};basePath=${config.nextBasePath || "/"}`),
       });
     }
   }
   for (const routerRoot of [path.join(record.absolutePath, "pages"), path.join(record.absolutePath, "src", "pages")]) {
+    const pagesRoot = normalizeRelative(path.relative(root, routerRoot));
     for (const file of filesUnderDirectory(fileIndex, routerRoot)) {
       const parts = relativeUnder(routerRoot, file);
       if (!parts || parts.length === 0) continue;
@@ -525,9 +574,13 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
       const extension = nextPageExtension(filename, config.nextPageExtensions);
       if (extension === null) continue;
       const base = filename.slice(0, -extension.length);
+      const routeSegments = pageRouteSegments(parts, base);
+      // `_app.tsx` and `_app/index.tsx` are the same special file.
+      if (routeSegments.length === 1 && NEXT_PAGES_SPECIAL_FILES.has(routeSegments[0]!)) {
+        entries.push(nextSpecialFileEntry(file, root, routeSegments[0]!, { kind: "pages", root: pagesRoot, directories: [] }));
+        continue;
+      }
       if (base.startsWith("_")) continue;
-      const routeSegments = [...parts.slice(0, -1), base];
-      if (base === "index") routeSegments.pop();
       const relativeFile = normalizeRelative(path.relative(root, file));
       entries.push({
         framework: "next",
@@ -535,6 +588,7 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
         absoluteFile: file,
         relativeFile,
         entryKind: routeSegments[0] === "api" ? "api-route" : "page",
+        nextRouter: { kind: "pages", root: pagesRoot, directories: parts.slice(0, -1) },
         generated: false,
         evidence: evidence(relativeFile, "next-filesystem-routes", false, `router=pages;basePath=${config.nextBasePath || "/"}`),
       });
@@ -555,8 +609,7 @@ function discoverAstro(record: PackageRecord, fileIndex: RouteFileIndex, root: s
       if (!ASTRO_PAGE_EXTENSIONS.has(extension)) continue;
       const base = path.basename(parts.at(-1)!, extension);
       if (base.startsWith("_")) continue;
-      const routeSegments = [...parts.slice(0, -1), base];
-      if (base === "index") routeSegments.pop();
+      const routeSegments = pageRouteSegments(parts, base);
       const relativeFile = normalizeRelative(path.relative(root, file));
       entries.push({
         framework: "astro",

@@ -372,7 +372,7 @@ test("worker emits deterministic protocol graph without executing project code",
   );
   assert.deepEqual(
     [...new Set(frameworkEdges.map((edge) => edge.kind))].sort(),
-    ["client_boundary", "declared_in", "implemented_by", "parent_route", "renders", "route_entry", "server_boundary"],
+    ["client_boundary", "declared_in", "implemented_by", "loads", "parent_route", "renders", "route_entry", "server_boundary"],
   );
   const codeLinkOccurrence = (node: Record<string, any>, suffix: "implementation" | "declaration"): string => {
     const framework = node.properties.framework;
@@ -3442,7 +3442,9 @@ test("Next intercepting routes move to parent/root and root special files become
     "src/app/a/b/@modal/(...)root/page.tsx",
     "src/app/default-mdx/page.mdx",
     "src/proxy.ts",
-    "instrumentation.ts",
+    "src/instrumentation.ts",
+    // Next reads this name only from `src` here, because the routers are there.
+    "instrumentation.js",
   ];
   await Promise.all(files.map((file) => mkdir(path.dirname(path.join(root, file)), { recursive: true })));
   await Promise.all([
@@ -3461,7 +3463,8 @@ test("Next intercepting routes move to parent/root and root special files become
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const routeSites = result.events.filter((event) => event.site?.kind === "route_entry").map((event) => event.site);
   assert.ok(routeSites.some((site) => site.specifier === "/_next/special/proxy" && nodeById.get(site.source)?.display_name === "src/proxy.ts"));
-  assert.ok(routeSites.some((site) => site.specifier === "/_next/special/instrumentation" && nodeById.get(site.source)?.display_name === "instrumentation.ts"));
+  assert.ok(routeSites.some((site) => site.specifier === "/_next/special/instrumentation" && nodeById.get(site.source)?.display_name === "src/instrumentation.ts"));
+  assert.ok(!routeSites.some((site) => nodeById.get(site.source)?.display_name === "instrumentation.js"));
 });
 
 test("Next compound pageExtensions remove the full suffix in App and Pages routes", async (context) => {
@@ -3474,7 +3477,7 @@ test("Next compound pageExtensions remove the full suffix in App and Pages route
     "app/dashboard/page.page.tsx",
     "app/settings/page.custom",
     "app/ignored/page.tsx",
-    "src/middleware.page.tsx",
+    "middleware.page.tsx",
     "proxy.custom",
     "instrumentation.ts",
   ];
@@ -3569,6 +3572,11 @@ test("Next Pages Router API routes resolve their default export handler", async 
   assert.deepEqual(
     events.filter((event) => event.diagnostic?.code === "web.next_component_export_unresolved").map((event) => event.diagnostic.path),
     ["pages/api/class.js", "pages/api/anonymous.js"],
+  );
+  // Next also loads the files whose handler has no edge, or comes from another file.
+  assert.deepEqual(
+    events.filter((event) => event.edge?.kind === "loads" && event.edge.phase === "semantic").map((event) => names.get(event.edge.target)).sort(),
+    ["pages/api/anonymous.js", "pages/api/class.js", "pages/api/shared.js"],
   );
   // A Pages Router handler branches on the method at run time, so no edge claims one.
   const methodRenders = edges.filter((edge) => edge.kind === "renders" && JSON.stringify(edge.condition).includes('"next.method"'));
@@ -3989,6 +3997,248 @@ test("188-file Next safe scan stays within the product target on regular express
     /depgraph-progress phase=syntax_preextraction status=completed/u,
   );
   await assert.rejects(import("node:fs/promises").then(({ stat }) => stat(marker)));
+});
+
+async function writeRepository(prefix: string, files: Record<string, string>): Promise<string> {
+  const root = await mkdtemp(path.join(os.tmpdir(), prefix));
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+  return root;
+}
+
+function component(name: string): string {
+  return `export default function ${name}() { return null; }\n`;
+}
+
+/** Semantic edges as `kind source -> target`, in sorted order. */
+function semanticEdgeLabels(events: Array<Record<string, any>>, kinds: readonly string[]): string[] {
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  return events
+    .filter((event) => event.edge?.phase === "semantic" && kinds.includes(event.edge.kind))
+    .map(({ edge }) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`)
+    .sort();
+}
+
+function diagnosticCodes(events: Array<Record<string, any>>): string[] {
+  return events.filter((event) => event.diagnostic).map((event) => event.diagnostic.code);
+}
+
+test("Next files loaded by name have an incoming edge and wrap every Pages Router page", async (context) => {
+  const root = await writeRepository("depgraph-next-special-files-", {
+    "package.json": JSON.stringify({ name: "next-special", dependencies: { next: "16.5.3", react: "19.3.1" } }),
+    "app/page.jsx": component("Page"),
+    "app/layout.jsx": component("Root"),
+    "proxy.js": "export function proxy() {}\n",
+    "instrumentation.js": "export function register() {}\n",
+    "instrumentation-client.js": "export function onRouterTransitionStart() {}\n",
+    "mdx-components.jsx": "export function useMDXComponents() { return {}; }\n",
+    "components/shell.jsx": component("Shell"),
+    "pages/_app.jsx": 'import Shell from "../components/shell";\nexport default function App({ Component, pageProps }) { return <Shell><Component {...pageProps} /></Shell>; }\n',
+    "pages/_document.jsx": component("Doc"),
+    "pages/_error.jsx": component("Err"),
+    "pages/about.jsx": component("About"),
+    "pages/docs/_app.jsx": component("NestedIsNotAnApp"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-special-files", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["renders", "loads", "parent_route"]), [
+    "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.js",
+    "loads next:root:instrumentation:/_next/special/instrumentation -> instrumentation.js",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> mdx-components.jsx",
+    "loads next:root:proxy:/_next/special/proxy -> proxy.js",
+    "parent_route next:app:page:/ -> next:app:layout:/",
+    "parent_route next:pages:_app:/_next/special/_app -> next:pages:_document:/_next/special/_document",
+    "parent_route next:pages:_error:/_next/special/_error -> next:pages:_app:/_next/special/_app",
+    "parent_route next:pages:page:/about -> next:pages:_app:/_next/special/_app",
+    "renders App -> Shell",
+    "renders next:app:layout:/ -> Root",
+    "renders next:app:page:/ -> Page",
+    "renders next:pages:_app:/_next/special/_app -> App",
+    "renders next:pages:_document:/_next/special/_document -> Doc",
+    "renders next:pages:_error:/_next/special/_error -> Err",
+    "renders next:pages:page:/about -> About",
+  ]);
+  const routeIds = new Set(events
+    .filter((event) => event.node?.kind === "route" && String(event.node.properties.pattern).startsWith("/_next/special/"))
+    .map((event) => event.node.id));
+  assert.equal(routeIds.size, 7);
+  // Special files have no URL, so the URL hierarchy does not contain them.
+  assert.deepEqual(events.filter((event) => event.edge?.kind === "parent_route" && routeIds.has(event.edge.source)), []);
+});
+
+test("Next files below pages keep the Pages Router when their path contains an app directory", async (context) => {
+  const root = await writeRepository("depgraph-next-pages-app-directory-", {
+    "packages/app/package.json": JSON.stringify({ name: "site", dependencies: { next: "16.5.3" } }),
+    "packages/app/pages/_app.jsx": component("App"),
+    "packages/app/pages/app/settings.jsx": component("Settings"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-pages-app-directory", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["parent_route"]), [
+    "parent_route next:pages:page:/app/settings -> next:pages:_app:/_next/special/_app",
+  ]);
+});
+
+test("Next route groups and special files follow the router directory, not the names around it", async (context) => {
+  const root = await writeRepository("depgraph-next-router-directory-", {
+    "apps/app/package.json": JSON.stringify({ name: "site", dependencies: { next: "16.5.3" } }),
+    "apps/app/instrumentation-client.js": "export function onRouterTransitionStart() {}\n",
+    "apps/app/src/app/(shop)/layout.jsx": component("Shop"),
+    "apps/app/src/app/(shop)/cart/page.jsx": component("Cart"),
+    "apps/app/src/app/(blog)/layout.jsx": component("Blog"),
+    "apps/app/src/app/(blog)/news/page.jsx": component("News"),
+    "apps/app/src/pages/_app/index.jsx": component("App"),
+    "apps/app/src/pages/_document.jsx": component("Doc"),
+    "apps/app/src/pages/about.jsx": component("About"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-router-directory", root);
+  const routes = new Map(events.filter((event) => event.node?.kind === "route").map((event) => [event.node.id, event.node]));
+  const parentFiles = events
+    .filter((event) => event.edge?.kind === "parent_route" && event.edge.phase === "semantic")
+    .map(({ edge }) => [edge.source, edge.target].map((id) => routes.get(id)?.properties.source_path.replace("apps/app/src/", "")).join(" -> "))
+    .sort();
+  assert.deepEqual(parentFiles, [
+    "app/(blog)/news/page.jsx -> app/(blog)/layout.jsx",
+    "app/(shop)/cart/page.jsx -> app/(shop)/layout.jsx",
+    "pages/_app/index.jsx -> pages/_document.jsx",
+    "pages/about.jsx -> pages/_app/index.jsx",
+  ]);
+  // Next loads this file in the browser only.
+  const clientLoads = events.filter((event) => event.edge?.kind === "loads" && routes.get(event.edge.source)?.properties.source_path.endsWith("instrumentation-client.js"));
+  assert.deepEqual(clientLoads.map(({ edge }) => [edge.environment, routes.get(edge.source)?.properties.environment]), [["browser", "browser"]]);
+});
+
+test("Next loads a wrapped _app, and root files only from the directory that holds the routers", async (context) => {
+  const root = await writeRepository("depgraph-next-root-files-", {
+    "package.json": JSON.stringify({ name: "next-root-files", dependencies: { next: "16.5.3" } }),
+    "proxy.js": "export function proxy() {}\n",
+    "instrumentation-client.js": "export {};\n",
+    "mdx-components.jsx": "export function useMDXComponents() { return {}; }\n",
+    "src/mdx-components.tsx": "export function useMDXComponents() { return {}; }\n",
+    "src/instrumentation.js": "export function register() {}\n",
+    "src/pages/_app.jsx": "const wrap = (value) => value;\nfunction MyApp() { return null; }\nexport default wrap(MyApp);\n",
+    "src/pages/about.jsx": component("About"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-root-files", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["loads", "parent_route"]), [
+    "loads next:pages:_app:/_next/special/_app -> src/pages/_app.jsx",
+    "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.js",
+    "loads next:root:instrumentation:/_next/special/instrumentation -> src/instrumentation.js",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> mdx-components.jsx",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> src/mdx-components.tsx",
+    "parent_route next:pages:page:/about -> next:pages:_app:/_next/special/_app",
+  ]);
+  // Wrapping the App is common, so it must not mark the whole profile as incomplete.
+  assert.ok(!diagnosticCodes(events).includes("web.next_component_export_unresolved"));
+});
+
+test("Next pages use _document as the parent when there is no _app", async (context) => {
+  const root = await writeRepository("depgraph-next-document-only-", {
+    "package.json": JSON.stringify({ name: "next-document", dependencies: { next: "16.5.3" } }),
+    "src/pages/_document.tsx": component("Doc"),
+    "src/pages/blog/[slug].tsx": component("Post"),
+    "src/pages/api/hello.ts": "export default function handler() {}\n",
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-document-only", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["parent_route"]), [
+    "parent_route next:pages:page:/blog/$slug -> next:pages:_document:/_next/special/_document",
+  ]);
+});
+
+test("Next routes load entry files that only re-export or wrap a component", async (context) => {
+  const root = await writeRepository("depgraph-next-route-loads-", {
+    "package.json": JSON.stringify({ name: "next-loads", dependencies: { next: "16.5.3", react: "19.3.1" } }),
+    "lib/view.jsx": "export default function View() { return null; }\nexport function GET() {}\nexport function POST() {}\n",
+    "app/reexport/page.jsx": 'export { default } from "../../lib/view";\n',
+    "app/api/reexport/route.js": 'export { GET, POST } from "../../../lib/view";\n',
+    "app/anonymous/page.jsx": "export default () => null;\n",
+    "app/api/handlers/route.js": "const handlers = {};\nexport const { GET, POST } = handlers;\n",
+    "app/declared/page.jsx": "export default function Declared() { return null; }\n",
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-route-loads", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["loads"]), [
+    "loads next:app:page:/anonymous -> app/anonymous/page.jsx",
+    "loads next:app:page:/reexport -> app/reexport/page.jsx",
+    "loads next:app:route:/api/handlers -> app/api/handlers/route.js",
+    "loads next:app:route:/api/reexport -> app/api/reexport/route.js",
+  ]);
+});
+
+test("Next keeps the semantic graph when two files claim the same special route", async (context) => {
+  const root = await writeRepository("depgraph-next-duplicate-app-", {
+    "package.json": JSON.stringify({ name: "next-duplicate", dependencies: { next: "16.5.3" } }),
+    "pages/_app.js": "export default function OldApp() { return null; }\n",
+    "pages/_app.tsx": "export default function NewApp() { return null; }\n",
+    "pages/index.tsx": "export default function Home() { return null; }\n",
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-duplicate-app", root);
+  assert.ok(!diagnosticCodes(events).includes("web.next_semantic_delta_discarded"));
+  assert.deepEqual(semanticEdgeLabels(events, ["renders", "parent_route"]), [
+    "parent_route next:pages:page:/ -> next:pages:_app:/_next/special/_app",
+    "renders next:pages:_app:/_next/special/_app -> NewApp",
+    "renders next:pages:_app:/_next/special/_app -> OldApp",
+    "renders next:pages:page:/ -> Home",
+  ]);
+});
+
+test("Next resolves a class component to the class instead of its methods", async (context) => {
+  const root = await writeRepository("depgraph-next-class-component-", {
+    "package.json": JSON.stringify({ name: "next-class", dependencies: { next: "16.5.3", react: "19.3.1" } }),
+    "components/shell.jsx": "export default function Shell() { return null; }\n",
+    "pages/local.jsx": "export default function Local() { class NotFound extends Error { describe() {} } function helper() {} const onClick = () => {}; return new NotFound() && null; }\n",
+    "pages/_document.jsx": 'import Document from "next/document";\nexport default class MyDocument extends Document { static async getInitialProps() { return {}; } render() { return null; } }\n',
+    "pages/_app.jsx": 'import { Component } from "react";\nimport Shell from "../components/shell";\nclass MyApp extends Component { componentDidMount() {} render() { const renderShell = () => <Shell />; return renderShell(); } }\nexport default MyApp;\n',
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-class-component", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["renders", "loads", "declared_in"]), [
+    "declared_in Local -> pages/local.jsx",
+    "declared_in MyApp -> pages/_app.jsx",
+    "declared_in MyDocument -> pages/_document.jsx",
+    "declared_in Shell -> components/shell.jsx",
+    "renders MyApp -> Shell",
+    "renders next:pages:_app:/_next/special/_app -> MyApp",
+    "renders next:pages:_document:/_next/special/_document -> MyDocument",
+    "renders next:pages:page:/local -> Local",
+  ]);
+  assert.ok(!diagnosticCodes(events).includes("web.next_component_export_unresolved"));
+});
+
+test("Next loads special files only from the places and extensions it reads", async (context) => {
+  const root = await writeRepository("depgraph-next-special-places-", {
+    "package.json": JSON.stringify({ name: "next-places", dependencies: { next: "16.5.3" } }),
+    "next.config.mjs": "export default { pageExtensions: ['page.tsx'] };\n",
+    "app/page.page.tsx": "export default function Page() { return null; }\n",
+    "app/dashboard/proxy.page.tsx": "export function proxy() {}\n",
+    "app/dashboard/instrumentation.page.tsx": "export function register() {}\n",
+    "proxy.page.tsx": "export function proxy() {}\n",
+    "instrumentation.ts": "export function register() {}\n",
+    "instrumentation-client.ts": "export function onRouterTransitionStart() {}\n",
+    "mdx-components.tsx": "export function useMDXComponents() { return {}; }\n",
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-special-places", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["loads"]), [
+    "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.ts",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> mdx-components.tsx",
+    "loads next:root:proxy:/_next/special/proxy -> proxy.page.tsx",
+  ]);
 });
 
 test("worker reports usage errors on stderr without protocol output", async () => {

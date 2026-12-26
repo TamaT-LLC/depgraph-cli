@@ -3569,6 +3569,7 @@ export async function scan(
       try {
         const result = collectNextSemanticDelta({
           entries: nextEntries,
+          repositoryEntries: routeDiscovery.entries,
           sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
           definitions: nativeTypeScript.definitionGraph,
