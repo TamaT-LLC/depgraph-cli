@@ -355,7 +355,7 @@ test("tampering, unsupported Vite, failed builds, raw crashes, and sink timeouts
     assert.equal(
       errorCode(() => plugin.buildStart.call({
         environment: { name: "client" },
-        meta: { viteVersion: "8.0.0" },
+        meta: { viteVersion: "9.0.0" },
       })),
       "web.tanstack_router_build_vite_version_unsupported",
     );
@@ -431,4 +431,50 @@ test("bundled observer writes one confined observation", async () => {
     await rm(root, { recursive: true, force: true });
     await rm(output, { recursive: true, force: true });
   }
+});
+
+test("reads the modules that Vite adds with a null character", async () => {
+  const observations: TanStackRouterBuildObservation[] = [];
+  const plugin = createTanStackRouterBuildObserverPlugin({
+    routerVersion: "1.172.1", repoRoot: "/repo", generatedRouteTree: null, sink: { write(value) { observations.push(value); } },
+  });
+  const polyfill = "\0vite/modulepreload-polyfill.js";
+  const source = "/repo/src/main.tsx";
+  await plugin.configResolved({ root: "/repo", mode: "production", base: "/", plugins: [plugin] });
+  const current = { ...clientContext({ [polyfill]: {}, [source]: { importedIds: [polyfill], isEntry: true } }), meta: { viteVersion: "8.4.6" } };
+  plugin.buildStart.call(current);
+  plugin.transform.call(current, "", polyfill);
+  plugin.transform.call(
+    current,
+    "const root = createRootRoute({}); const home = createRoute({ getParentRoute: () => root, path: '/' }); root.addChildren([home])",
+    source,
+  );
+  plugin.generateBundle.call(current, {}, {
+    "main.js": {
+      type: "chunk", fileName: "main.js", code: "", isEntry: true, modules: { [polyfill]: {}, [source]: {}, "\0rolldown/runtime.js": {} },
+      imports: ["https://cdn.example.com/react.js"], dynamicImports: [],
+    },
+  });
+  await plugin.closeBundle.call(current);
+  const [observation] = observations;
+  assert.ok(observation);
+  const [build] = observation.builds;
+  assert.ok(build);
+  assert.deepEqual(build.modules.map((module) => module.module_kind).sort(), ["external", "project", "virtual", "virtual"]);
+  assert.deepEqual(build.outputs[0]?.imported_outputs, []);
+});
+
+test("shows the first failure of the hooks, and keeps the error of a build that failed", async () => {
+  const create = () => createTanStackRouterBuildObserverPlugin({
+    routerVersion: "1.172.1", repoRoot: "/repo", generatedRouteTree: null, sink: { write() { assert.fail("wrote an observation"); } },
+  });
+  const current = clientContext({});
+  const failed = create();
+  const code = "web.tanstack_router_build_transform_contract_invalid";
+  assert.equal(errorCode(() => failed.transform.call(current, "", "/repo/src/\u0001.ts")), code);
+  assert.throws(() => failed.closeBundle.call(current), { code });
+
+  const stopped = create();
+  stopped.buildEnd.call(current, new Error("a syntax error of the project"));
+  await stopped.closeBundle.call(current);
 });

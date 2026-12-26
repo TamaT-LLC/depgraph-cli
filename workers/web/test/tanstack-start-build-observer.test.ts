@@ -261,7 +261,7 @@ test("unsupported Vite, failed builds, missing virtual modules, raw crashes, and
     startVersion: "1.168.28", repoRoot: "/repo", timeoutMs: 10, sink: { write: () => new Promise(() => undefined) },
   });
   configure(plugin);
-  assert.equal(errorCode(() => plugin.buildStart.call({ environment: { name: "client" }, meta: { viteVersion: "8.0.0" } })),
+  assert.equal(errorCode(() => plugin.buildStart.call({ environment: { name: "client" }, meta: { viteVersion: "9.0.0" } })),
     "web.tanstack_start_build_vite_version_unsupported");
   assert.equal(errorCode(() => plugin.buildStart.call({ environment: { name: "client" }, meta: { viteVersion: "6.4.0" } })),
     "web.tanstack_start_build_vite_version_unsupported");
@@ -293,8 +293,10 @@ test("unsupported Vite, failed builds, missing virtual modules, raw crashes, and
       : missing.closeBundle.call(current));
   }
 
+  // A build that failed keeps its own error, and nothing is written.
+  const written: TanStackStartBuildObservation[] = [];
   const failed = createTanStackStartBuildObserverPlugin({
-    startVersion: "1.168.28", repoRoot: "/repo", sink: { write() {} },
+    startVersion: "1.168.28", repoRoot: "/repo", sink: { write(value) { written.push(value); } },
   });
   configure(failed);
   for (const environment of ["client", "ssr"]) {
@@ -305,10 +307,9 @@ test("unsupported Vite, failed builds, missing virtual modules, raw crashes, and
     );
     failed.generateBundle.call(current, {}, {});
     if (environment === "ssr") failed.buildEnd.call(current, new Error("BUILD_SECRET"));
-    await (environment === "ssr"
-      ? assert.rejects(async () => failed.closeBundle.call(current), { code: "web.tanstack_start_build_environment_observation_incomplete" })
-      : failed.closeBundle.call(current));
+    await failed.closeBundle.call(current);
   }
+  assert.deepEqual(written, []);
 
   const timeout = createTanStackStartBuildObserverPlugin({
     startVersion: "1.168.28", repoRoot: "/repo", timeoutMs: 10, sink: { write: () => new Promise(() => undefined) },
@@ -483,4 +484,56 @@ test("bundled observer writes one confined deterministic observation", async () 
     else process.env.DEPGRAPH_TANSTACK_START_VERSION = previousVersion;
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("records the imports from outside the bundle and the modules that only the bundle has", async () => {
+  const observations: TanStackStartBuildObservation[] = [];
+  const plugin = createTanStackStartBuildObserverPlugin({
+    startVersion: "1.170.3", repoRoot: "/repo", sink: { write(value) { observations.push(value); } },
+  });
+  configure(plugin);
+  for (const environment of ["client", "ssr"]) {
+    const resolver = "\0virtual:tanstack-start-server-fn-resolver";
+    const current = {
+      ...context(environment, { [resolver]: { importedIds: ["react"], isEntry: true } }),
+      meta: { viteVersion: "8.4.6" },
+    };
+    plugin.buildStart.call(current);
+    plugin.transform.call(current, "const manifest = {}", resolver);
+    const chunk = (fileName: string, modules: string[], imports: string[], dynamicImports: string[]) => ({
+      type: "chunk", fileName, code: "", isEntry: false, modules: Object.fromEntries(modules.map((id) => [id, {}])), imports, dynamicImports,
+    });
+    plugin.generateBundle.call(current, {}, {
+      "entry.js": chunk("entry.js", [resolver], ["runtime.js", "react"], ["node:async_hooks"]),
+      "runtime.js": chunk("runtime.js", ["\0rolldown/runtime.js"], [], []),
+    });
+    await plugin.closeBundle.call(current);
+  }
+  const [observation] = observations;
+  assert.ok(observation);
+  assert.equal(observation.builds.length, 2);
+  for (const build of observation.builds) {
+    assert.deepEqual(build.modules.map((module) => module.module_kind).sort(), ["external", "external", "virtual", "virtual"]);
+    assert.deepEqual(build.outputs.map((output) => [output.file_name, output.imported_outputs]), [["entry.js", ["runtime.js"]], ["runtime.js", []]]);
+  }
+});
+
+test("shows the first failure of the hooks when the bundler goes on after it", async () => {
+  const plugin = createTanStackStartBuildObserverPlugin({ startVersion: "1.170.3", repoRoot: "/repo", sink: { write() {} } });
+  configure(plugin);
+  const current = context("ssr", {});
+  const code = "web.tanstack_start_build_transform_contract_invalid";
+  plugin.buildStart.call(current);
+  assert.equal(errorCode(() => plugin.transform.call(current, "", "/repo/src/\u0001.ts")), code);
+  assert.equal(errorCode(() => plugin.generateBundle.call(current, {}, {})), code);
+  assert.throws(() => plugin.closeBundle.call(current), { code });
+});
+
+test("accepts the listed plugins in the order that Vite gives them", () => {
+  const listed = [{ name: "project:late" }, { name: "project:early" }];
+  const plugin = createTanStackStartBuildObserverPlugin({
+    startVersion: "1.170.3", repoRoot: "/repo", existingVitePlugins: listed, sink: { write() {} },
+  });
+  configure(plugin, listed.toReversed());
+  assert.equal(errorCode(() => configure(plugin, listed.slice(1))), "web.tanstack_start_build_plugin_chain_invalid");
 });

@@ -71,6 +71,35 @@ A missing `depgraph.build` plan (including `{"depgraph":{}}` with no `build`
 object) fails with a copyable template and a pointer to
 `depgraph resolve --help`.
 
+The TanStack observers are Vite plugins. `tanstack-start` supports Vite 7 and 8,
+and `tanstack-router` supports Vite 6, 7, and 8. Builds with Rsbuild are not
+supported. The entrypoint adds the observer after the plugins of the project:
+
+```js
+// scripts/depgraph-build.mjs (TanStack Router)
+import { tanstackRouter } from "@tanstack/router-plugin/vite";
+import { build } from "vite";
+
+const existingVitePlugins = tanstackRouter({ target: "react", autoCodeSplitting: true });
+const observer = await import(process.env.DEPGRAPH_OBSERVER);
+await build({
+  configFile: false,
+  plugins: [...existingVitePlugins, observer.default({ existingVitePlugins })],
+});
+```
+
+`existingVitePlugins` is a flat list of plugins, of which only the names are
+read. Each listed plugin must come before the observer in the resolved Vite
+configuration. The order among them is free, because Vite sorts plugins by
+`enforce`. `tanstack-router` needs `tanstack:router-generator` in this list, and
+stops with `web.tanstack_router_build_generator_plugin_missing` without it. It
+also reads `src/routeTree.gen.ts` before the build, so the file must be in the
+repository. `tanstack-start` works without the list, as `observer.default()`.
+
+A chunk can import modules from outside the bundle, such as `react` in a server
+build. They are recorded as external modules. When a hook of the observer
+fails, the build shows the reason of the first failure.
+
 The relative entrypoint must integrate the release-provided
 observer named by `DEPGRAPH_OBSERVER` (and `NEXT_ADAPTER_PATH` for Next) into
 the real build lifecycle. It runs in a temporary staged workspace using
