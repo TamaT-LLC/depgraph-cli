@@ -211,13 +211,14 @@ test("npm takes a version outside the range only when an override explains it", 
   const explained: Manifest[] = [
     { overrides: { "@fx/lib": "2.0.0" } }, { overrides: { "@fx/lib": "^2" } }, { overrides: { "@fx/lib": { ".": "2.0.0" } } },
     { overrides: { "@fx/lib": "$@fx/lib" }, dependencies },
+    { overrides: { "@fx/lib": "npm:@other/lib@2.0.0" } }, { overrides: { "@fx/lib": "^2.0.0-rc.1" } },
     { overrides: { "@fx/lib@^1.0.0": "2.0.0" } }, { overrides: { "@fx/app": { "@fx/lib": "2.0.0" } } },
   ];
   for (const root of explained) assert.deepEqual(await selectPublished(context, { lock, root }), overridden, JSON.stringify(root));
   // The lockfile is older than these manifests.
   const unexplained: Manifest[] = [
     {}, { overrides: { other: "2.0.0" } }, { overrides: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": { ".": "3.0.0" } } },
-    { overrides: { "@fx/lib": "$@fx/lib" }, dependencies: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": "$missing" } },
+    { overrides: { "@fx/lib": "$@fx/lib" }, dependencies: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": "npm:@other/lib@3.0.0" } },
     // This one is for a dependency of the package.
     { overrides: { "@fx/lib": { other: "2.0.0" } } },
   ];

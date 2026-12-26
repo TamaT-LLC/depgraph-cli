@@ -28,4 +28,4 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `package-lock.json` と `npm-shrinkwrap.json` の `packages` で、import 元のパッケージに最も近い `node_modules` にあるものだけを `exact` にします（#728）。これまでは、同じ版が 2 か所に入っていると、使わないほうの置き場所も候補に残していました。`npm:` の別名の依存も、同じ規則で `exact` になります。
 - ルートの `package.json` の `overrides` で、宣言した範囲の外の版に固定した依存も、lockfile にある版に結び付けます。理由は `package_instance_from_lockfile_override` です。これまでは `npm:ms@^2.1.0` のように、宣言の範囲を版にした、実在しないパッケージを出していました。範囲に合う版を選んだときの理由は `package_instance_from_lockfile_importer` です。
-- `package.json` の範囲を変えたあとに lockfile を更新していないとき、範囲に合う同じ名前のパッケージが workspace にあるとき、lockfileVersion 1 のときの扱いは変わりません。`overrides` にあるパッケージは、`overrides` のどれかの値が lockfile の版を許すときだけ、この規則で決めます。どの import 元のどの範囲に向けた値かは見分けません。
+- `package.json` の範囲を変えたあとに lockfile を更新していないとき、範囲に合う同じ名前のパッケージが workspace にあるとき、lockfileVersion 1 のときの扱いは変わりません。`overrides` にあるパッケージは、`overrides` のすべての値が lockfile の版と合わなければ、この規則を使いません。どの import 元のどの範囲に向けた値かは見分けません。`<=2` や `1.0.0 - 2.0.0` のように読めない範囲は、合うものとして扱います。

@@ -1138,7 +1138,7 @@ function npmPlacedInstall(
   const version = npmInstallVersion(packages.get(location ?? ""));
   if (location === undefined || version === null) return [];
   const instance = { version, locator: npmLocator(name, version, location) };
-  const isOverridden = isOutside(installRange.replace(/^npm:@?[^@]+@/u, ""), version);
+  const isOverridden = isOutside(installRange, version);
   return [[pnpmImporterKey(importer, name), { name, range: installRange, instance, isOverridden }]];
 }
 
@@ -1170,21 +1170,18 @@ function npmOverrideRanges(manifest: Record<string, unknown>): { name: string; r
 /**
  * Keeps the installs that the manifest still leads to, because the overrides may
  * have changed after the lockfile was written. One of the package's overrides
- * has to accept the locked version, or without any the declared range.
+ * has to admit the locked version, or without any the declared range.
  */
 function explainedInstalls(installs: PlacedInstalls = new Map(), manifest: Record<string, unknown> | null): PlacedInstalls {
   const overrides = Map.groupBy(npmOverrideRanges(manifest ?? {}), ({ name }) => name);
   return new Map([...installs].filter(([, { name, instance, isOverridden }]) => (
-    overrides.get(name)?.some(({ range }) => overrideAccepts(range, instance.version)) ?? !isOverridden
+    overrides.get(name)?.some(({ range }) => !isOutside(range, instance.version)) ?? !isOverridden
   )));
 }
 
-function overrideAccepts(range: string, version: string): boolean {
-  return !isUnadmittedPrerelease(range, version) && rangeAccepts(expandPartialCaretsAndTildes(range), version);
-}
-
 /** Whether the version is certainly outside the range. A tag, for example, is not read. */
-function isOutside(range: string, version: string): boolean {
+function isOutside(declared: string, version: string): boolean {
+  const range = declared.replace(/^npm:@?[^@]+@/u, "");
   if (hasPartialBound(range)) return false;
   const expanded = expandPartialCaretsAndTildes(range);
   if (!isUnadmittedPrerelease(range, version)) return semverSatisfies(version, expanded) === false;
