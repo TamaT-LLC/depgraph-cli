@@ -406,14 +406,20 @@ function jsrPackage(alias: string, specifier: string): string | null {
   return jsr === undefined ? null : name.replace(/^@([^/]+)\//u, "@jsr/$1__");
 }
 
+/** Whether the text starts as a semver range does. `2.x` and `3||4` do; the names `7zip-bin` and `2.js` do not. */
+function startsLikeRange(text: string): boolean {
+  return /^(?:[~^<>=*]|[xX](?:[\s|]|$)|v?\d+(?:\.[\dxX*]|[\s|]|$))/u.test(text);
+}
+
 /**
  * The package that a specifier asks for. A range names no package, so it asks for
  * the alias itself, and since pnpm 11 `npm:range` does too. `null` when only the
  * lockfile knows the name, as for `catalog:`, a dist-tag, or a URL.
  */
 function specifiedPackage(alias: string, specifier: string): string | null {
-  if (/^(?:npm:)?(?:v?\d+(?:\.|\s|$)|[~^<>=*])/u.test(specifier)) return alias;
-  return specifier.match(/^npm:(@?[^@]+)/u)?.[1] ?? jsrPackage(alias, specifier);
+  const target = specifier.replace(/^npm:/u, "");
+  if (startsLikeRange(target)) return alias;
+  return target === specifier ? jsrPackage(alias, specifier) : target.replace(/(?<=.)@.*$/u, "");
 }
 
 /** The range in `npm:name@range`, `npm:range`, or either with `jsr:`. */
