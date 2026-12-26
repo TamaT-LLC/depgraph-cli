@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use depgraph_store::{
     EdgeRecord, GraphSnapshot, HealthInputIdentity, HealthWorkBudget, MANIFEST_SITE_KINDS,
-    NodeRecord, Store,
+    NodeRecord, Store, rust_crate_name,
 };
 
 use crate::analysis_plan::web_import_package_name;
@@ -13,7 +13,7 @@ use crate::analysis_plan::web_import_package_name;
 use super::dependency::{
     aliased_targets, canonical_manifest_scope, is_cargo_node, is_go_module_path, is_npm_package,
     is_package_declaration, is_python_distribution, needs_declaration_evidence, package_directory,
-    package_name, rust_crate_name, usage_key,
+    package_name, usage_key,
 };
 
 /// The names under which packages are requested.

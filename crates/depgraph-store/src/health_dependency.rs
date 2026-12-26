@@ -125,7 +125,13 @@ pub fn macro_crate_name(path: &str) -> Option<&str> {
     Some(crate_name.strip_prefix("r#").unwrap_or(crate_name))
 }
 
-/// The dependency name, with `_` for `-`, that Rust HIR gives a path into an
+/// Cargo exposes a dependency to source code under its name with `-` as `_`.
+#[must_use]
+pub fn rust_crate_name(dependency: &str) -> String {
+    dependency.replace('-', "_")
+}
+
+/// The [`rust_crate_name`] of the dependency that Rust HIR gives a path into an
 /// external crate. For a call it cannot resolve, the worker compares the bare name
 /// with the dependencies too, so `response.bytes()` gets the name of the `bytes`
 /// crate. That is not a usage.
@@ -133,7 +139,7 @@ pub fn external_crate_name<'a>(property: impl Fn(&str) -> Option<Cow<'a, str>>) 
     let is_method_name = property("target_kind").as_deref() == Some("call")
         && !property("specifier").is_some_and(|specifier| specifier.contains("::"));
     let name = property("external_name").filter(|_| !is_method_name)?;
-    Some(name.replace('-', "_"))
+    Some(rust_crate_name(&name))
 }
 
 /// Whether a node with these properties belongs to Go.
