@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { walkFiles } from "../src/fs";
+import { scan } from "../src/scanner";
+import type { ScanModel } from "../src/types";
+
+type Files = Readonly<Record<string, string>>;
+
+const appFiles: Files = {
+  "package.json": JSON.stringify({
+    name: "app", private: true, dependencies: { "@tanstack/react-router": "1.172.1", "@tanstack/react-start": "1.170.3", react: "19.3.1" },
+  }),
+  "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "~/*": ["./src/*"] } } }),
+  "src/routes/__root.tsx": 'import { createRootRoute } from "@tanstack/react-router"; export const Route = createRootRoute();',
+  "src/fn/posts.ts": 'import { createServerFn } from "@tanstack/react-start"; export const getPosts = createServerFn().handler(async () => ["a"]);',
+  "src/fn/auth.ts": 'import { createMiddleware } from "@tanstack/react-start"; export const auth = createMiddleware().server(({ next }) => next()); export const log = createMiddleware().server(({ next }) => next());',
+};
+
+/** The file of a route, with imports before it and more statements after it. */
+function route(name: string, imports: string, options: string, rest = ""): Files {
+  return {
+    [`src/routes/${name}.tsx`]: `import { createFileRoute } from "@tanstack/react-router"; ${imports}\nexport const Route = createFileRoute("/${name}")({ ${options} });\n${rest}`,
+  };
+}
+
+async function scanApp(context: TestContext, files: Files): Promise<ScanModel> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-tanstack-start-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  for (const [relative, source] of Object.entries({ ...appFiles, ...files })) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+  return scan(root, await walkFiles(root));
+}
+
+/** `source -> target` of the edges of one kind. */
+function relations(model: ScanModel, kind: string): string[] {
+  const names = new Map(model.nodes.map(({ id, display_name: name }) => [id, name.replace("tanstack-start:tanstack-file-route:", "")]));
+  return model.edges.filter((edge) => edge.kind === kind).map(({ source, target }) => `${names.get(source)} -> ${names.get(target)}`).sort();
+}
+
+/** `[name, HTTP method]` of the server functions. */
+function serverFunctions(model: ScanModel): unknown[][] {
+  return model.nodes.filter(({ kind }) => kind === "server_function").map(({ display_name: name, properties }) => [name, properties.http_method]).sort();
+}
+
+function startWarnings(model: ScanModel): unknown[][] {
+  return model.diagnostics.filter(({ code, severity }) => severity !== "info" && code.startsWith("web.tanstack")).map(({ code, path: file, message }) => [code, file, message]);
+}
+
+test("a server function is found however a route takes it", async (context) => {
+  const getPosts = 'import { getPosts } from "../fn/posts";';
+  const model = await scanApp(context, {
+    ...route("relative", getPosts, "loader: () => getPosts()"),
+    ...route("passed", getPosts, "loader: getPosts"),
+    ...route("guard", getPosts, "beforeLoad: getPosts"),
+    ...route("alias", 'import { getPosts } from "~/fn/posts";', "loader: () => getPosts()"),
+    ...route("extension", 'import { getPosts } from "../fn/posts.js";', "loader: () => getPosts()"),
+    ...route("hook", `${getPosts} import { useServerFn as useFn } from "@tanstack/react-start";`, "component: Page", "function Page() { const get = useFn(getPosts); return <button onClick={() => get()}>x</button>; }"),
+    // Only the other function knows whether it calls the server function.
+    ...route("query", `${getPosts} import { useQuery } from "@tanstack/react-query";`, "component: Query", "function Query() { useQuery({ queryFn: getPosts }); return null; }"),
+  });
+  assert.deepEqual(relations(model, "rpc_call"), [
+    "/alias -> getPosts", "/extension -> getPosts", "/guard -> getPosts", "/passed -> getPosts", "/relative -> getPosts", "Page -> getPosts",
+  ]);
+  assert.deepEqual(startWarnings(model), []);
+});
+
+test("a server function is found through the files that export it again", async (context) => {
+  const barrel = (name: string, source: string, imported = "list"): Files => ({
+    [`src/barrel/${name}.ts`]: source,
+    ...route(name, `import { ${imported} } from "../barrel/${name}";`, "loader: () => list()"),
+  });
+  const model = await scanApp(context, {
+    ...barrel("renamed", 'export { getPosts as list } from "../fn/posts";'),
+    ...barrel("star", 'export * from "../fn/auth"; export * from "./renamed";'),
+    ...barrel("imported", 'import { getPosts } from "../fn/posts"; export { getPosts as list };'),
+    ...barrel("default", 'import { getPosts } from "../fn/posts"; export default getPosts;', "default as list"),
+    // Neither has the function: `export *` leaves out a default export, and each file of a cycle asks the other.
+    ...barrel("starred-default", 'export * from "./default";', "default as list"),
+    ...barrel("cycle", 'export * from "./cycle-end";'),
+    "src/barrel/cycle-end.ts": 'export * from "./cycle";',
+    ...barrel("private", 'import { getPosts } from "../fn/posts"; const list = getPosts; export const other = list;'),
+  });
+  assert.deepEqual(relations(model, "rpc_call"), ["/default -> getPosts", "/imported -> getPosts", "/renamed -> getPosts", "/star -> getPosts"]);
+  assert.deepEqual(startWarnings(model), []);
+});
+
+test("a server function takes the method, the validator and the middleware of its factory", async (context) => {
+  const model = await scanApp(context, {
+    "src/fn/factory.ts": `import { createServerFn } from "@tanstack/react-start"; import { auth } from "./auth";
+      export const check = (input: string) => input;
+      export const authedFn = createServerFn({ method: "POST" }).middleware([auth]).validator(check);`,
+    "src/fn/secrets.ts": `import { authedFn } from "~/fn/factory"; import { log } from "./auth";
+      const loggedFn = authedFn().middleware([log]);
+      export const getSecret = loggedFn({ method: "GET" }).handler(async () => "s");
+      export const saveSecret = authedFn.handler(async () => "s");
+      export const again = saveSecret().handler(async () => "s");
+      export let mutable = authedFn().handler(async () => "s");
+      const loop = loop2().handler(async () => 1); const loop2 = loop3(); const loop3 = loop2();`,
+    ...route("factory", 'import { getSecret, saveSecret } from "../fn/secrets"; import { authedFn } from "../fn/factory";', "loader: () => { authedFn(); return [getSecret(), saveSecret()]; }"),
+  });
+  assert.deepEqual(serverFunctions(model), [["getPosts", "GET"], ["getSecret", "GET"], ["saveSecret", "POST"]]);
+  assert.deepEqual(relations(model, "uses_middleware"), ["getSecret -> auth", "getSecret -> log", "saveSecret -> auth"]);
+  assert.deepEqual(relations(model, "rpc_call"), ["/factory -> getSecret", "/factory -> saveSecret"]);
+  const validators = model.nodes.filter(({ display_name: name }) => name === "check").map(({ id }) => id);
+  assert.equal(validators.length, 1);
+  assert.deepEqual(
+    model.nodes.filter(({ kind, display_name: name }) => kind === "server_function" && name !== "getPosts").map(({ properties }) => properties.validator_definition_id),
+    [validators[0], validators[0]],
+  );
+  assert.deepEqual(startWarnings(model), [[
+    "web.tanstack_start_mutable_declaration_unsupported", "src/fn/secrets.ts",
+    "TanStack Start createServerFn declaration mutable is mutable and was not promoted to a canonical semantic node",
+  ]]);
+});

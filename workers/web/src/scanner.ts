@@ -2496,6 +2496,11 @@ function projectAnalysisUnitFrameworkSemantic(
   return projectAnalysisUnitFrameworkSemanticStage(model, ownedFrameworks, nodes, sites, edges);
 }
 
+/** The repository path of the file that a module resolves to, unless it depends on a condition. */
+function onlyFile(root: string, { targets: [target, ...others] }: Resolution): string | null {
+  return target?.kind === "file" && others.length === 0 ? normalizeRelative(path.relative(root, target.absolutePath)) : null;
+}
+
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
   return new Set(unit.auxiliary_paths.filter((relative) => {
@@ -3337,6 +3342,8 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
+  /** By importing file and module specifier. */
+  const startModuleFiles = new Map<string, string | null>();
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
@@ -3441,6 +3448,7 @@ export async function scan(
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
+      if (!dependency.typeOnly && tanStackDependency(owner) === "tanstack-start") startModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
@@ -3732,6 +3740,7 @@ export async function scan(
           entries: tanstackStartEntries,
           framework: "tanstack-start",
           routeFiles: tanstackStartFiles,
+          moduleFile: (relativePath, specifier) => startModuleFiles.get(`${relativePath}\0${specifier}`) ?? null,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
         });
         mergeFrameworkResult("tanstack-start", result);

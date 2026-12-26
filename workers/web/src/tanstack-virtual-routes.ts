@@ -10,7 +10,6 @@ import {
   isExportDeclaration,
   isIdentifier,
   isImportDeclaration,
-  isNamedExports,
   isNamedImports,
   isNonNullExpression,
   isObjectLiteralExpression,
@@ -39,6 +38,7 @@ import {
   SyntaxKind,
 } from "typescript/unstable/ast";
 import { literal, namedImports, propertyExpression, unwrap, visit } from "./tanstack-ast";
+import { exportedNames } from "./tanstack-module-names";
 
 /** A segment such as `/(auth)`. */
 const ROUTE_GROUP = /(?:^|\/)\([^/]+\)(?=\/|$)/gu;
@@ -168,22 +168,6 @@ function topLevelConstants(sourceFile: SourceFile): Map<string, Expression> {
     .filter(([name]) => !ambiguous.has(name)));
 }
 
-/** `[exported name, local name]` of the constants that a statement exports. */
-function exportedConstants(statement: Statement): Array<[string, string]> {
-  if (!isVariableStatement(statement) || !statement.modifiers?.some(({ kind }) => kind === SyntaxKind.ExportKeyword)) return [];
-  return statement.declarationList.declarations.flatMap(({ name }) => (isIdentifier(name) ? [[name.text, name.text]] : []));
-}
-
-/** The same names for `export { a as b }`. A name that another module gives has no local one. */
-function listedExports(statement: Statement): Array<[string, string]> {
-  if (!isExportDeclaration(statement)) return [];
-  const { exportClause: clause, moduleSpecifier } = statement;
-  const localName = (name: string): string => (moduleSpecifier ? "" : name);
-  return clause && isNamedExports(clause)
-    ? clause.elements.map(({ name, propertyName: local }) => [name.text, localName((local ?? name).text)])
-    : [];
-}
-
 /** Whether a statement can export any name: `export * from "./tree"` or `export const { routes } = trees`. */
 function exportsUnknownNames(statement: Statement): boolean {
   if (isExportDeclaration(statement)) return !statement.exportClause;
@@ -194,11 +178,11 @@ function exportsUnknownNames(statement: Statement): boolean {
 function exportedExpressions({ statements }: SourceFile, { constants }: VirtualRouteReader): Map<string, Expression | undefined> {
   const defaults = statements.filter(isExportAssignment).map(({ expression }) => ["default", expression] as const);
   const named = statements
-    .flatMap((statement) => [...exportedConstants(statement), ...listedExports(statement)])
-    .map(([exportedName, localName]) => [exportedName, constants.get(localName)] as const);
+    .flatMap(exportedNames)
+    .map(([exportedName, source]) => [exportedName, typeof source === "string" ? constants.get(source) : undefined] as const);
   // The generator prefers this name, so another export is not chosen in its place.
   const unknown = statements.filter(exportsUnknownNames).map(() => ["routes", undefined] as const);
-  return new Map([...defaults, ...unknown, ...named]);
+  return new Map([...unknown, ...named, ...defaults]);
 }
 
 function importedVariables(sourceFile: SourceFile): Set<string> {
