@@ -32,3 +32,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 使う設定が複数あり、行き先が違うときや、一部の設定にだけその alias があるときは、見つけたファイルと、alias のない設定での行き先をすべて候補にし、理由に `path_alias_differs_between_projects` を記録します。リポジトリのファイルと外部パッケージが混ざるときは、意味解析の結果にはファイルだけを候補として残します。
 - `extends` 先のパッケージのように読んでいない設定が `paths` を決めている可能性があるときは、読めた設定の alias で見つけたファイルも候補にとどめ、理由に `path_alias_config_unresolved` を記録します。
 - 参照先がない、リポジトリの外にある、または解釈できないときは、`web.static_config_unresolved` を出し、残りの設定だけで行き先を決めます。その設定を使うパッケージには `syntax-complete` と `semantic-complete` を付けません。
+
+## tsconfig の `customConditions` で `exports` を読む
+
+- 型の解決と意味解析で、ファイルに適用する設定（`extends` を含む）の `customConditions` にある条件を、`exports` と `imports` の中で成り立つものとして扱います（#743）。`{"@w/source": "./src/index.ts", "types": "./dist/index.d.ts"}` のような workspace のパッケージが、ビルドの前でも後でもソースにつながります。1 つのファイルに複数の設定を適用するときは、すべての設定にある条件だけを使います。
+- 実行時の import では、`@w/source` のような条件が成り立つかどうかは `--conditions` 次第なので、これまでどおり両方の行き先を候補にします。片方のファイルがないときは、サイト全体を未解決にせず、見つかったファイルを候補（`heuristic`）に残し、理由に `package_export_target_partially_unavailable` を記録します。
+- `browser` や `node` のような条件だけで分かれる `exports` で行き先が欠けているときは、これまでどおり未解決です。

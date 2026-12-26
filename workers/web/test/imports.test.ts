@@ -881,6 +881,74 @@ test("absent or falsy exports disable semantic package self-name resolution", as
   }
 });
 
+test("the custom conditions of a tsconfig select the exports for types", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-custom-conditions-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
+    "tsconfig.base.json": JSON.stringify({ compilerOptions: { customConditions: ["@w/source"] } }),
+    "packages/lib/package.json": JSON.stringify({
+      name: "@w/lib",
+      version: "1.0.0",
+      exports: {
+        ".": { "@w/source": "./src/index.ts", types: "./dist/index.d.ts", default: "./dist/index.js" },
+        "./source-only": { "@w/source": "./src/index.ts" },
+        "./missing": { "@w/source": "./src/missing.ts", default: "./dist/missing.js" },
+      },
+    }),
+    "packages/lib/src/index.ts": "export const v = 1;\n",
+  };
+  const configs = { inherits: { extends: "../../tsconfig.base.json" }, resets: { extends: "../../tsconfig.base.json", compilerOptions: { customConditions: [] } }, lacks: {} };
+  for (const [name, config] of Object.entries(configs)) {
+    contents[`packages/${name}/package.json`] = JSON.stringify({ name, version: "1.0.0", dependencies: { "@w/lib": "workspace:*" }, imports: { "#lib": { "@w/source": "@w/lib" } } });
+    contents[`packages/${name}/tsconfig.json`] = JSON.stringify(config);
+    contents[`packages/${name}/main.ts`] = "export {};\n";
+  }
+  const write = async (relatives: string[]): Promise<void> => {
+    for (const relative of relatives) {
+      await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+      await writeFile(path.join(root, relative), contents[relative] ?? "export {};\n");
+    }
+  };
+  const load = async (relatives: string[]) => {
+    await write(relatives);
+    const files = relatives.map((relative) => path.join(root, relative));
+    const workspace = await discoverWorkspace(root, files);
+    const resolver = await ModuleResolver.create(workspace, files);
+    const main = (name: string): string => path.join(root, `packages/${name}/main.ts`);
+    const outcomeOf = async (name: string, specifier: string, useTypesCondition: boolean): Promise<string> => {
+      const owner = workspace.packages.find((record) => record.name === name)!;
+      const { status, precision, targets } = await resolver.resolve(rawDependency(specifier, { useTypesCondition }), main(name), owner);
+      const found = targets.map((target) => target.kind === "file" ? path.relative(root, target.absolutePath) : target.kind);
+      return [status, precision, ...found].join(" ");
+    };
+    const mappingFor = (...names: string[]): string[] | undefined => (
+      resolver.typeScriptStaticConfig(names.map((name) => ({ specifier: "@w/lib", sourceFile: main(name) }))).paths["@w/lib"]
+    );
+    return { outcomeOf, mappingFor };
+  };
+
+  const unbuilt = await load(Object.keys(contents));
+  const source = "packages/lib/src/index.ts";
+  assert.equal(await unbuilt.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
+  assert.equal(await unbuilt.outcomeOf("inherits", "#lib", true), `resolved exact ${source}`);
+  for (const name of ["resets", "lacks"]) assert.equal(await unbuilt.outcomeOf(name, "@w/lib", true), "unresolved heuristic", name);
+  for (const name of ["inherits", "lacks"]) {
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/source-only", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/missing", false), "unresolved heuristic", name);
+  }
+  assert.deepEqual(unbuilt.mappingFor("inherits"), [source]);
+  assert.equal(unbuilt.mappingFor("inherits", "lacks"), undefined, "one table cannot serve both");
+
+  const declaration = "packages/lib/dist/index.d.ts";
+  const built = await load([...Object.keys(contents), declaration, "packages/lib/dist/index.js"]);
+  assert.equal(await built.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
+  assert.equal(await built.outcomeOf("lacks", "@w/lib", true), `resolved exact ${declaration}`);
+  assert.deepEqual(built.mappingFor("lacks", "resets"), [declaration]);
+  assert.equal(built.mappingFor("inherits", "lacks"), undefined);
+});
+
 test("package exports use ordered first-match profiles, type fallbacks, and fail-closed partial branches", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-ordered-exports-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
