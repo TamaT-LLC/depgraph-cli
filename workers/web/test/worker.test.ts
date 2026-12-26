@@ -1512,6 +1512,7 @@ test("a relative directory without file: names the package of the repository", a
   const dependencies = {
     ext: "../../ext",
     sibling: "./sibling",
+    parent: "..",
     archive: "../../ext.tgz",
     home: "~/ext",
     absolute: "/ext",
@@ -1523,6 +1524,7 @@ test("a relative directory without file: names the package of the repository", a
     writeFile(path.join(app, "package.json"), JSON.stringify({ name: "app", dependencies })),
     writeFile(path.join(app, "sibling", "package.json"), JSON.stringify({ name: "sibling", version: "1.0.0" })),
     writeFile(path.join(root, "ext", "package.json"), JSON.stringify({ name: "ext", version: "1.0.0" })),
+    writeFile(path.join(root, "packages", "package.json"), JSON.stringify({ name: "packages", version: "1.0.0" })),
   ]);
   const result = await run("relative-local", root);
   const locators = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node.locator]));
@@ -1532,6 +1534,7 @@ test("a relative directory without file: names the package of the repository", a
   assert.deepEqual(targets, {
     ext: ["resolved", "package://npm:workspace:ext@1.0.0#ext"],
     sibling: ["resolved", "package://npm:workspace:sibling@1.0.0#packages/app/sibling"],
+    parent: ["resolved", "package://npm:workspace:packages@1.0.0#packages"],
     archive: ["external", "package://npm:archive@../../ext.tgz"],
     home: ["external", "package://npm:home@~/ext"],
     absolute: ["external", "package://npm:absolute@/ext"],

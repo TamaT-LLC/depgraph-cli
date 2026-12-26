@@ -2099,7 +2099,7 @@ fn is_package_archive(path: &str) -> bool {
 /// read `../lib` as `file:../lib`, while a bare `./lib.tgz` stays external.
 /// `declaredLocalPath` in the Web worker applies the same rule.
 fn web_local_path(specifier: &str) -> Option<&str> {
-    if specifier.starts_with("./") || specifier.starts_with("../") {
+    if matches!(specifier.split('/').next(), Some("." | "..")) {
         return (!is_package_archive(specifier)).then_some(specifier);
     }
     ["file:", "link:", "portal:"]
@@ -2382,13 +2382,17 @@ fn resolve_manifest_dependency(
         target = match manifest.adapter {
             AnalysisAdapter::Rust => manifest_to_package_id.get(&manifest_path).cloned(),
             AnalysisAdapter::Go => manifest_to_go_module_id.get(&manifest_path).cloned(),
+            // Members of a workspace also list its root manifest, so compare
+            // the directory. A root without sources has no project unit.
             AnalysisAdapter::Web => units
                 .iter()
-                .find(|unit| {
-                    // Members of a workspace also list its root manifest.
-                    unit.kind == AnalysisUnitKind::WebProject
-                        && unit.unit_root == parent_directory(&manifest_path)
+                .filter(|unit| {
+                    matches!(
+                        unit.kind,
+                        AnalysisUnitKind::WebProject | AnalysisUnitKind::WebWorkspace
+                    ) && unit.unit_root == parent_directory(&manifest_path)
                 })
+                .max_by_key(|unit| unit.kind == AnalysisUnitKind::WebProject)
                 .map(|unit| unit.id.clone()),
         };
         resolution = if target.is_some() {

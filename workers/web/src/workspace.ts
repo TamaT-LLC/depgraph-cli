@@ -235,7 +235,7 @@ export function isPackageArchive(file: string): boolean {
 
 /** npm, Yarn, and Bun read `../lib` as `file:../lib`. `~/lib` and `/lib` lead out of the repository. */
 function isRelativeDirectory(declared: string): boolean {
-  return /^\.\.?\//u.test(declared) && !isPackageArchive(declared);
+  return /^\.\.?(?:\/|$)/u.test(declared) && !isPackageArchive(declared);
 }
 
 function decodedReference(reference: string): string {
