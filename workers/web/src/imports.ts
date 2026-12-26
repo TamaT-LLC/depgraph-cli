@@ -6,6 +6,7 @@ import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFa
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
+import { parseStaticJsonc } from "./static-jsonc";
 import { projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -21,6 +22,8 @@ import {
 } from "./types";
 import {
   LOCKFILE_IMPORTER_REASONS,
+  UNLISTED_PACKAGE_REASON,
+  canNamePackage,
   selectPackageInstallCandidates,
   declaredLocalPath,
   hasPackageName,
@@ -77,6 +80,8 @@ export interface UnlocatedTargets {
 }
 
 const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: false };
+/** The file is there, but TypeScript does not load it, as for an image or a style sheet. */
+const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
 export interface Resolution {
@@ -691,6 +696,88 @@ function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null
   return closeParen !== null && tokens[closeParen + 1]?.kind === SyntaxKind.OpenBraceToken;
 }
 
+/** What ends a clause that has no `from`, as in `export const x = 1` and `export function f(`. */
+const AFTER_MODULE_CLAUSE: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.SemicolonToken,
+  SyntaxKind.EqualsToken,
+  SyntaxKind.OpenParenToken,
+]);
+/** What a list of names follows. After anything else, `{` opens a body, as in `export class C {`. */
+const BEFORE_NAME_LIST: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.ImportKeyword,
+  SyntaxKind.ExportKeyword,
+  SyntaxKind.TypeKeyword,
+  // Flow has `import typeof { Foo } from`.
+  SyntaxKind.TypeOfKeyword,
+  SyntaxKind.CommaToken,
+]);
+/** What follows a listed name, as `import` in `{ default as import }`. */
+const AFTER_LISTED_NAME: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.AsKeyword,
+  SyntaxKind.CommaToken,
+  SyntaxKind.CloseBraceToken,
+]);
+
+/** Whether the token is an `import` or `export` that starts a declaration, not a name listed in braces. */
+function startsDeclaration(token: Token, next: Token, insideBraces: boolean): boolean {
+  if (token.kind !== SyntaxKind.ImportKeyword && token.kind !== SyntaxKind.ExportKeyword) return false;
+  return !insideBraces || !AFTER_LISTED_NAME.has(next.kind);
+}
+
+function opensBody(tokens: readonly Token[], index: number): boolean {
+  return tokens[index]!.kind === SyntaxKind.OpenBraceToken && !BEFORE_NAME_LIST.has(tokens[index - 1]!.kind);
+}
+
+/** Any other token stays in the clause, so that a malformed clause still leads to its module. */
+function leavesModuleClause(tokens: readonly Token[], index: number, insideBraces: boolean): boolean {
+  const { kind } = tokens[index]!;
+  if (insideBraces) return kind === SyntaxKind.SemicolonToken;
+  return AFTER_MODULE_CLAUSE.has(kind) || opensBody(tokens, index);
+}
+
+/** `export default from`x`` is a tagged template, so only a quoted string names a module. */
+function isModuleFrom(tokens: readonly Token[], index: number): boolean {
+  return tokens[index]?.kind === SyntaxKind.FromKeyword && tokens[index + 1]?.kind === SyntaxKind.StringLiteral;
+}
+
+/** The token at the index must have one after it. */
+function endsModuleClause(tokens: readonly Token[], index: number, insideBraces: boolean): boolean {
+  const token = tokens[index]!;
+  const next = tokens[index + 1]!;
+  return isModuleFrom(tokens, index) || startsDeclaration(token, next, insideBraces) || leavesModuleClause(tokens, index, insideBraces);
+}
+
+function isInsideBracesAfter({ kind }: Token, insideBraces: boolean): boolean {
+  return kind === SyntaxKind.OpenBraceToken || (insideBraces && kind !== SyntaxKind.CloseBraceToken);
+}
+
+/**
+ * The index of the token that ends the clause of the `import` or `export` at
+ * `declarationIndex`: the `from` before a module specifier, or a token that
+ * leaves the clause. The clause has no size limit. Every `import` or `export`
+ * before the returned index is a name listed in braces.
+ */
+function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): number {
+  let insideBraces = false;
+  let index = declarationIndex + 1;
+  while (index + 1 < tokens.length && !endsModuleClause(tokens, index, insideBraces)) {
+    insideBraces = isInsideBracesAfter(tokens[index]!, insideBraces);
+    index += 1;
+  }
+  return index;
+}
+
+/** The index of the `from` before the module specifier of the declaration, or -1. */
+function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
+  return isModuleFrom(tokens, clauseEnd) ? clauseEnd : -1;
+}
+
+/** The index of `require` in `import name = require("module")`, or -1. */
+function importEqualsRequireIndex(tokens: readonly Token[], clauseEnd: number): number {
+  const expected = [SyntaxKind.EqualsToken, SyntaxKind.RequireKeyword, SyntaxKind.OpenParenToken];
+  return expected.every((kind, offset) => tokens[clauseEnd + offset]?.kind === kind) ? clauseEnd + 1 : -1;
+}
+
 function namedBindingsAreEntirelyTypeOnly(tokens: readonly Token[], declarationIndex: number, fromIndex: number): boolean {
   const open = declarationIndex + 1;
   if (tokens[open]?.kind !== SyntaxKind.OpenBraceToken) return false;
@@ -778,9 +865,21 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   // The standalone TS 7 tokenizer intentionally does not expose parse
   // diagnostics. Validate the declaration forms that define dependency sites
   // so balanced-but-invalid input cannot be reported as syntax-complete.
+  const addIncompleteClause = (declarationIndex: number, clauseEnd: number): void => {
+    const from = tokens.slice(declarationIndex + 1, clauseEnd + 1).findIndex(({ kind }) => kind === SyntaxKind.FromKeyword);
+    if (from < 0) {
+      add("FromKeyword expected in module declaration", tokens[clauseEnd]!);
+      return;
+    }
+    const fromIndex = declarationIndex + 1 + from;
+    add("module string literal expected after FromKeyword", tokens[fromIndex + 1] ?? tokens[fromIndex]!);
+  };
+  let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ImportKeyword) {
+    // A name listed in an `export`, as in `{ default as import }`, starts no declaration.
+    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd) clauseEnd = moduleClauseEnd(tokens, index);
+    if (token.kind === SyntaxKind.ImportKeyword && index >= clauseEnd) {
       const first = tokens[index + 1];
       if (
         first === undefined
@@ -789,8 +888,8 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
         || first.kind === SyntaxKind.StringLiteral
         || first.kind === SyntaxKind.NoSubstitutionTemplateLiteral
       ) continue;
-      let cursor = index + (first.kind === SyntaxKind.TypeKeyword ? 2 : 1);
-      const binding = tokens[cursor];
+      const bindingIndex = index + (first.kind === SyntaxKind.TypeKeyword ? 2 : 1);
+      const binding = tokens[bindingIndex];
       if (binding === undefined) {
         add("import binding expected", token);
         continue;
@@ -798,31 +897,12 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
       // `import name = require("name")` is a complete import-equals form.
       if (
         binding.kind === SyntaxKind.Identifier
-        && tokens[cursor + 1]?.kind === SyntaxKind.EqualsToken
-        && (tokens[cursor + 2]?.kind === SyntaxKind.Identifier || tokens[cursor + 2]?.kind === SyntaxKind.RequireKeyword)
-        && tokens[cursor + 2]?.value === "require"
+        && tokens[bindingIndex + 1]?.kind === SyntaxKind.EqualsToken
+        && (tokens[bindingIndex + 2]?.kind === SyntaxKind.Identifier || tokens[bindingIndex + 2]?.kind === SyntaxKind.RequireKeyword)
+        && tokens[bindingIndex + 2]?.value === "require"
       ) continue;
-      let fromIndex = -1;
-      let boundary = tokens.length;
-      for (; cursor < tokens.length; cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.FromKeyword) {
-          fromIndex = cursor;
-          break;
-        }
-        if (
-          candidate.kind === SyntaxKind.SemicolonToken
-          || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))
-        ) {
-          boundary = cursor;
-          break;
-        }
-      }
-      if (fromIndex < 0) {
-        add("FromKeyword expected in import declaration", tokens[Math.min(boundary, tokens.length - 1)] ?? token);
-      } else if (!isStringToken(tokens[fromIndex + 1])) {
-        add("module string literal expected after FromKeyword", tokens[fromIndex + 1] ?? tokens[fromIndex]!);
-      }
+      clauseEnd = moduleClauseEnd(tokens, index);
+      if (moduleFromIndex(tokens, clauseEnd) < 0) addIncompleteClause(index, clauseEnd);
       continue;
     }
     if (token.kind === SyntaxKind.ConstKeyword || token.kind === SyntaxKind.LetKeyword || token.kind === SyntaxKind.VarKeyword) {
@@ -891,8 +971,11 @@ export function extractDependencies(
       ...(prepared.precisionHint ? { precisionHint: prepared.precisionHint } : {}),
     });
   }
+  let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
+    // An `import` or `export` in a clause is a listed name. Searching from it would read the clause again.
+    const isInsideClause = index < clauseEnd;
     if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
       // `import.meta` is a meta-property, not a declaration or dynamic import.
       // Do not let a later `from`-shaped token in the same statement turn it
@@ -933,24 +1016,16 @@ export function extractDependencies(
       if (close !== null) index = close;
       continue;
     }
-    if (token.kind === SyntaxKind.ImportKeyword) {
+    if (token.kind === SyntaxKind.ImportKeyword && !isInsideClause) {
       const first = tokens[index + 1];
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
       if (parserRange >= 0) matchedTypeOnlyRanges.add(parserRange);
       const sideEffect = isStringToken(first);
       let literalIndex = sideEffect ? index + 1 : -1;
-      let requireIndex = -1;
-      let fromIndex = -1;
-      for (let cursor = index + 1; cursor < Math.min(tokens.length, index + 128); cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.SemicolonToken || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))) break;
-        if (candidate.value === "require" && tokens[cursor + 1]?.kind === SyntaxKind.OpenParenToken) requireIndex = cursor;
-        if (candidate.kind === SyntaxKind.FromKeyword && isStringToken(tokens[cursor + 1])) {
-          fromIndex = cursor;
-          literalIndex = cursor + 1;
-          break;
-        }
-      }
+      clauseEnd = sideEffect ? index : moduleClauseEnd(tokens, index);
+      const fromIndex = moduleFromIndex(tokens, clauseEnd);
+      if (fromIndex >= 0) literalIndex = fromIndex + 1;
+      const requireIndex = importEqualsRequireIndex(tokens, clauseEnd);
       const typeOnly = first?.kind === SyntaxKind.TypeKeyword
         || parserRange >= 0
         || (fromIndex >= 0 && namedBindingsAreEntirelyTypeOnly(tokens, index, fromIndex));
@@ -963,20 +1038,12 @@ export function extractDependencies(
       }
       continue;
     }
-    if (token.kind === SyntaxKind.ExportKeyword) {
+    if (token.kind === SyntaxKind.ExportKeyword && !isInsideClause) {
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
       if (parserRange >= 0) matchedTypeOnlyRanges.add(parserRange);
-      let literalIndex = -1;
-      let fromIndex = -1;
-      for (let cursor = index + 1; cursor < Math.min(tokens.length, index + 128); cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.SemicolonToken || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))) break;
-        if (candidate.kind === SyntaxKind.FromKeyword && isStringToken(tokens[cursor + 1])) {
-          fromIndex = cursor;
-          literalIndex = cursor + 1;
-          break;
-        }
-      }
+      clauseEnd = moduleClauseEnd(tokens, index);
+      const fromIndex = moduleFromIndex(tokens, clauseEnd);
+      const literalIndex = fromIndex >= 0 ? fromIndex + 1 : -1;
       const typeOnly = tokens[index + 1]?.kind === SyntaxKind.TypeKeyword
         || parserRange >= 0
         || (fromIndex >= 0 && namedBindingsAreEntirelyTypeOnly(tokens, index, fromIndex));
@@ -1062,67 +1129,55 @@ export function extractDependencies(
   };
 }
 
-export function parseStaticJsonc(source: string): Record<string, unknown> | null {
-  const input = source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
-  const scanner = createScanner(false, LanguageVariant.Standard, input);
-  const tokens: Array<{ kind: SyntaxKind; start: number; end: number }> = [];
-  for (;;) {
-    const kind = scanner.scan() as SyntaxKind;
-    if (kind === SyntaxKind.EndOfFile) break;
-    if (scanner.isUnterminated()) return null;
-    tokens.push({ kind, start: scanner.getTokenStart(), end: scanner.getTokenEnd() });
-  }
-  const trivia = new Set([
-    SyntaxKind.WhitespaceTrivia,
-    SyntaxKind.NewLineTrivia,
-    SyntaxKind.SingleLineCommentTrivia,
-    SyntaxKind.MultiLineCommentTrivia,
-  ]);
-  const comments = new Set([
-    SyntaxKind.SingleLineCommentTrivia,
-    SyntaxKind.MultiLineCommentTrivia,
-  ]);
-  const nextNonTrivia = new Array<SyntaxKind | undefined>(tokens.length);
-  let followingKind: SyntaxKind | undefined;
-  for (let index = tokens.length - 1; index >= 0; index -= 1) {
-    const token = tokens[index]!;
-    nextNonTrivia[index] = followingKind;
-    if (!trivia.has(token.kind)) followingKind = token.kind;
-  }
-  // TypeScript reads a config without any token as an empty object.
-  if (followingKind === undefined) return {};
-  const mask = (value: string): string => value.replace(/[^\r\n]/g, " ");
-  let stripped = "";
-  let cursor = 0;
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    stripped += input.slice(cursor, token.start);
-    let remove = comments.has(token.kind);
-    if (token.kind === SyntaxKind.CommaToken) {
-      const next = nextNonTrivia[index];
-      remove = next === SyntaxKind.CloseBraceToken || next === SyntaxKind.CloseBracketToken;
-    }
-    const text = input.slice(token.start, token.end);
-    stripped += remove ? mask(text) : text;
-    cursor = token.end;
-  }
-  stripped += input.slice(cursor);
-  try {
-    const parsed: unknown = JSON.parse(stripped);
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
+/** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
+const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
+
+/** Whether a manifest, a lockfile or an installation shows the package that the import leads to. */
+function leadsToListedPackage({ targets, reason }: Resolution): boolean {
+  return targets.length > 0 && !(reason ?? "").split(",").includes(UNLISTED_PACKAGE_REASON);
 }
 
-function packageNameOf(specifier: string): string {
-  if (specifier.startsWith("@")) return specifier.split("/").slice(0, 2).join("/");
-  return specifier.split("/")[0] ?? specifier;
+/** Every distinct reason, with one for a path alias that leads to no file. */
+function unresolvedReasons(missedAlias: AliasLookup | null, reasons: ReadonlyArray<string | null | undefined>): string {
+  const aliasReason = missedAlias === null ? [] : ["path_alias_target_not_found"];
+  const known = reasons.filter((reason): reason is string => typeof reason === "string" && reason !== "");
+  return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
+}
+
+function hasMissedBases(alias: AliasLookup | null): boolean {
+  return alias !== null && alias.missedBases.length > 0;
+}
+
+/** Whether the name is a directory of `node_modules`. `@scope` holds packages, and `@/..` leads out of its scope. */
+function canBeInstalled(name: string): boolean {
+  return /^(?:@[^/]*\/[^/]+|[^@/][^/]*)$/u.test(name) && !/(?:^|\/)\.{1,2}$/u.test(name);
+}
+
+/** `virtual:x` and `https://host/x` belong to a loader or a host, which the scan does not judge. */
+function hasScheme(specifier: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
+}
+
+/**
+ * Drops a bundler query such as `?raw`, or a fragment, which names no package.
+ * A scheme reads its own query, and so does a loader in `loader?option!./x`.
+ */
+function withoutQuery(specifier: string): string {
+  if (hasScheme(specifier) || specifier.includes("!")) return specifier;
+  // A `#` at the start names an import of the package itself.
+  const end = specifier.search(/(?<!^)[?#]/u);
+  return end < 0 ? specifier : specifier.slice(0, end);
+}
+
+export function packageNameOf(specifier: string): string {
+  const segments = withoutQuery(specifier).split("/");
+  return segments.slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
 }
 
 function subpathOf(specifier: string): string {
   const packageName = packageNameOf(specifier);
-  return specifier === packageName ? "." : `.${specifier.slice(packageName.length)}`;
+  // A query that TypeScript keeps on a package root names no file in it.
+  return specifier === packageName ? "." : `./${specifier.slice(packageName.length).replace(/^\//u, "")}`;
 }
 
 interface ConditionalStringTarget {
@@ -2667,6 +2722,13 @@ export class ModuleResolver {
     };
   }
 
+  /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. */
+  #hasUntypedAliasFile(specifier: string, sourceFile: string, useTypesCondition: boolean): boolean {
+    if (!useTypesCondition) return false;
+    const atRuntime = this.#resolveAlias(specifier, sourceFile, true);
+    return atRuntime !== null && atRuntime.files.length > 0;
+  }
+
   #resolveAliasRules(specifier: string, rules: readonly AliasRule[], stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
     for (const rule of rules) {
@@ -2861,6 +2923,7 @@ export class ModuleResolver {
 
   async #isInstalled(owner: PackageRecord, specifier: string, lookupDirectory: string): Promise<boolean> {
     const packageName = packageNameOf(specifier);
+    if (!canBeInstalled(packageName)) return false;
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
   }
@@ -3286,15 +3349,12 @@ export class ModuleResolver {
     moduleKind: ModuleResolutionKind,
     seen: ReadonlySet<string>,
     depth: number,
-    aliasMissed: boolean,
+    /** The path alias that matches the specifier and leads to no file. */
+    missedAlias: AliasLookup | null,
   ): Promise<Resolution> {
     const effectiveTypes = dependency.typeOnly || dependency.useTypesCondition === true;
     const prefixReasons = (...reasons: Array<string | null | undefined>): string => (
-      [...new Set([
-        ...(aliasMissed ? ["path_alias_target_not_found"] : []),
-        ...reasons,
-      ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
-      || "package_import_target_not_found"
+      unresolvedReasons(missedAlias, reasons) || "package_import_target_not_found"
     );
     const resolveOwnFile = (target: string): Resolution => {
       const { files, candidates } = this.#packageFiles(owner, target, effectiveTypes);
@@ -3323,7 +3383,7 @@ export class ModuleResolver {
           owner,
           seen,
           depth + 1,
-          false,
+          null,
           owner.absolutePath,
         )
     ));
@@ -3415,7 +3475,7 @@ export class ModuleResolver {
     const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner, this.projectKeyOf(sourceFile));
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;
-    const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, false, sourceDir);
+    const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, null, sourceDir);
     this.#resolveCache.set(cacheKey, pending);
     return pending;
   }
@@ -3426,7 +3486,8 @@ export class ModuleResolver {
     owner: PackageRecord,
     seen: ReadonlySet<string>,
     depth: number,
-    aliasMissed: boolean,
+    /** The path alias that matches the specifier and leads to no file. */
+    missedAlias: AliasLookup | null,
     bareLookupDirectory: string,
   ): Promise<Resolution> {
     if (!dependency.literal) {
@@ -3464,7 +3525,7 @@ export class ModuleResolver {
         useTypesCondition,
       );
       if (files.length === 0 && this.#isInventoryAsset(base)) {
-        return { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
+        return UNTYPED_ASSET;
       }
       if (files.length === 0) return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
       return {
@@ -3485,9 +3546,9 @@ export class ModuleResolver {
         unlocated: NO_UNLOCATED_TARGETS,
       };
     }
-    const aliases = aliasMissed ? null : this.#resolveAlias(specifier, sourceFile, !useTypesCondition);
+    const aliases = missedAlias !== null ? null : this.#resolveAlias(specifier, sourceFile, !useTypesCondition);
     const resolveWithoutAliases = async (): Promise<OrdinaryResolution> => {
-      const resolution = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
+      const resolution = await this.#resolve(dependency, sourceFile, owner, seen, depth, aliases, bareLookupDirectory);
       const isLocated = leadsToFileOrBuiltin(resolution)
         || (resolution.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
       return { resolution, isLocated };
@@ -3497,7 +3558,10 @@ export class ModuleResolver {
       const { resolution: fallback, isLocated } = await resolveWithoutAliases();
       if (isLocated) return fallback;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
-      return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]) };
+      return {
+        ...(!leadsToListedPackage(fallback) && this.#hasUntypedAliasFile(specifier, sourceFile, useTypesCondition) ? UNTYPED_ASSET : fallback),
+        unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]),
+      };
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
@@ -3517,11 +3581,7 @@ export class ModuleResolver {
       };
     }
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
-      [...new Set([
-        ...(aliasMissed ? ["path_alias_target_not_found"] : []),
-        ...reasons,
-      ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
-      || "package_target_not_found"
+      unresolvedReasons(missedAlias, reasons) || "package_target_not_found"
     );
     if (specifier.startsWith("#")) {
       return await this.#resolvePackageImport(
@@ -3531,14 +3591,18 @@ export class ModuleResolver {
         moduleKind,
         nextSeen,
         depth,
-        aliasMissed,
+        missedAlias,
       );
     }
     const packageName = packageNameOf(specifier);
+    // As for relative specifiers, TypeScript looks for a file whose name has the query.
+    const packageSpecifier = useTypesCondition ? specifier : withoutQuery(specifier);
+    // An external package is the target itself, whatever a loader reads from its root.
+    const externalSpecifier = withoutQuery(specifier) === packageName ? packageName : packageSpecifier;
     const selfReferenceEnabled = owner.name === packageName
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
-      const self = await this.#resolveWorkspacePackages(specifier, [owner], useTypesCondition, moduleKind);
+      const self = await this.#resolveWorkspacePackages(packageSpecifier, [owner], useTypesCondition, moduleKind);
       return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
@@ -3554,19 +3618,34 @@ export class ModuleResolver {
           : scopedPackages.get(packageName) ?? []).map((record) => record.id))
         : new Set(),
     );
+    const isInstalledOnly = selection.reason === UNLISTED_PACKAGE_REASON
+      && await this.#isInstalled(owner, specifier, bareLookupDirectory);
+    // An installation shows that the package exists, although nothing lists it.
+    const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
+    const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
+    if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: unresolvedReason(INVALID_PACKAGE_NAME_REASON),
+        // Unless an alias of the repository names its target, one that the scan did not read may.
+        unlocated: hasMissedBases(missedAlias) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+      };
+    }
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {
       return {
         status: "unresolved",
         precision: "heuristic",
         targets: [],
-        reason: unresolvedReason(selection.reason),
+        reason: unresolvedReason(selectionReason),
         unlocated: this.#declaresRepositoryPackage(owner, declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
       };
     }
     const resolutions: Resolution[] = [];
     if (selection.workspacePackages.length > 0) {
       resolutions.push(await this.#resolveWorkspacePackages(
-        specifier,
+        packageSpecifier,
         selection.workspacePackages,
         useTypesCondition,
         moduleKind,
@@ -3575,7 +3654,7 @@ export class ModuleResolver {
     }
     if (selection.externalInstances.length > 0) {
       resolutions.push(await this.#resolveExternalPackage(
-        specifier,
+        externalSpecifier,
         packageName,
         owner,
         bareLookupDirectory,
@@ -3592,7 +3671,7 @@ export class ModuleResolver {
         return {
           ...resolution,
           unlocated,
-          reason: unresolvedReason(resolution.reason, selection.reason),
+          reason: unresolvedReason(resolution.reason, selectionReason),
         };
       }
       const inspectedExternalExact = selection.workspacePackages.length === 0
@@ -3607,15 +3686,15 @@ export class ModuleResolver {
         ...resolution,
         unlocated,
         precision,
-        reason: LOCKFILE_IMPORTER_REASONS.has(selection.reason)
-          ? [selection.reason, resolution.reason].filter(Boolean).join(",")
-          : resolution.reason ?? (inspectedExternalExact ? null : selection.reason),
+        reason: LOCKFILE_IMPORTER_REASONS.has(selectionReason) || (isUnlisted && !inspectedExternalExact)
+          ? [selectionReason, resolution.reason].filter(Boolean).join(",")
+          : resolution.reason ?? (inspectedExternalExact ? null : selectionReason),
       };
     }
 
     const targets = resolutions.flatMap((resolution) => resolution.targets);
     const reasons = [...new Set([
-      selection.reason,
+      selectionReason,
       ...resolutions.map((resolution) => resolution.reason),
     ].filter((reason): reason is string => reason !== null))].sort(compareUtf8);
     if (targets.length === 0) {
