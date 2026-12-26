@@ -128,6 +128,11 @@ test("a setting that only running the config can tell is reported with the route
   assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...routes("src/pages"), "src/routes/helper.ts": "export {};" })), [hidden]);
 });
 
+test("the router of another config does not replace the places of Start", async (context) => {
+  const files = { ...start, ...routes("web/routes"), "rsbuild.config.ts": routerPlugin('{ routesDirectory: "./src/pages" }'), "vite.config.ts": startPlugin('{ srcDirectory: "web" }') };
+  assert.deepEqual(routeFiles(await scanFiles(context, files)), inDirectory("web/routes"));
+});
+
 test("an unrelated object does not replace what tsr.config.json states", async (context) => {
   for (const config of ['export default { plugins: [docs({ routesDirectory: "./docs" })] };', 'export default { plugins: [docs({ routesDirectory })] };']) {
     const model = await scanFiles(context, { ...router, ...routes("src/pages"), "tsr.config.json": '{"routesDirectory":"./src/pages"}', "vite.config.ts": config });

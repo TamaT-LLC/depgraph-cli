@@ -447,11 +447,10 @@ async function readTsrConfig(file: string, workspaceRoot: string, diagnostics: R
 
 /** The places from all configs of a package. A module that calls the plugin has the last word, and one that does not the first. */
 function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceConfig[], record: PackageRecord, workspaceRoot: string, diagnostics: RouteConfigDiagnostic[]): Record<"routes" | "generated", string | null> {
-  const places = tanStackPlaces([
-    ...modules.filter(({ isCalled }) => !isCalled),
-    ...(tsr && !modules.some(({ isStart }) => isStart) ? [tsr] : []),
-    ...modules.filter(({ isCalled }) => isCalled),
-  ]);
+  const starts = modules.filter(({ isStart }) => isStart);
+  const routers = [...modules.filter(({ isCalled }) => !isCalled), ...(tsr ? [tsr] : []), ...modules.filter(({ isCalled }) => isCalled)];
+  // Start brings its own router, which reads no other config.
+  const places = tanStackPlaces(starts.length > 0 ? starts : routers);
   for (const { name, relativeFile } of places.unread) {
     diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: `TanStack ${name} is not a static string literal`, path: relativeFile });
   }

@@ -83,6 +83,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`function tanstackRouterPlugin() { return tanstackRouter({ dir: "a" }); }`, "a"], [`test ? tanstackRouter() : tanstackStart({ dir: "a" });`, "a"],
     [`${plugin("{ header: [...header], nested: { ...nested } }")}; docs({ dir: "b" })`, undefined], [`${plugin("{ router: { ...shared } }")}; const shared = { dir: "a" };`, "a"],
     [`interface Options { dir: string } const options: Options = { dir: "a" }; ${plugin("options")}`, "a"],
+    [`import { options } from "./options"; ${plugin("options")}; docs({ dir: "b" })`, undefined], [`import { options } from "./options"; ${plugin('{ dir: "a", ...options }')}; docs({ dir: "b" })`, "a"],
+    [`const shared = { dir: "b" }; ${plugin('{ dir: "a", ...shared }')}`, null], [`const shared = {}; ${plugin('{ dir: "a", ...shared }')}`, "a"], [plugin('test ? { dir: "a" } : { dir: "b" }'), null],
     [`const admin = { dir: "a" }; const web = { dir: "b" }; ${plugin("web")}`, null], [`tanstackRouter(options); tanstackRouter({ dir: "b" });`, undefined],
     ['[tanstackRouterCodeSplitter(), tanstackRouterGenerator({ dir: "a" })]', "a"],
     [`tanstackRouter({ dir: "a" }); tanstackRouter({ dir: "b" });`, "a"], [`tanstackRouter({ other: "a" }); tanstackRouter({ dir: "b" });`, undefined],
@@ -95,6 +97,7 @@ test("knows a call of the plugin by the exported name or the import", () => {
   const isCalled = (source: string): boolean => readPluginSettings(source).isCalled;
   for (const call of ["tanstackRouter()", "TanStackRouterVite({})", "TanStackRouterGeneratorRspack({})", "tanstackStart()"]) assert.equal(isCalled(call), true, call);
   assert.equal(isCalled('import router from "@tanstack/router-plugin/vite"; router();'), true);
+  assert.equal(isCalled('import router, { type Config } from "@tanstack/router-plugin/vite"; router();'), true);
   assert.equal(isCalled('import router from "./router"; router();'), false);
   assert.equal(isCalled("tanstackRouterDocs();"), false);
 });

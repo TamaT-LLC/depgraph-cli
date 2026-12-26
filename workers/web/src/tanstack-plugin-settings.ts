@@ -21,6 +21,8 @@ const STRING_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBrace
 const PLUGIN_NAME = /^tanstack(?:start(?:vite)?(?:plugin)?|router(?:generator)?(?:vite|rspack|webpack|esbuild)?)$/iu;
 /** The modules whose default export is the plugin. */
 const PLUGIN_MODULE = /^@tanstack\/router-plugin\//u;
+/** The tokens after the name of a default import. */
+const DEFAULT_IMPORT_ENDS: Kinds = new Set([SyntaxKind.FromKeyword, SyntaxKind.CommaToken]);
 /** The objects in the options that hold more settings. */
 const NESTED_OPTIONS = ["router", "tsr"];
 const isStartCall = ({ name }: PluginCall): boolean => /start/iu.test(name);
@@ -40,7 +42,7 @@ function argumentTokens(tokens: Tokens, openIndex: number): Tokens {
 /** The names behind `import { tanstackStart as start }` and `import router from "@tanstack/router-plugin/vite"`. */
 function importAliases(tokens: Tokens): ReadonlyMap<string, string> {
   const names = tokens.map(({ text }, index) => ({ text, index })).filter(({ text, index }) => PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.AsKeyword);
-  const defaults = importClauses(tokens).filter(({ start, end }) => end === start + 2 && PLUGIN_MODULE.test(tokens[end]?.value ?? ""));
+  const defaults = importClauses(tokens).filter(({ start, end }) => DEFAULT_IMPORT_ENDS.has(kindAt(tokens, start + 1)) && PLUGIN_MODULE.test(tokens[end]?.value ?? ""));
   return new Map([
     ...names.map(({ text, index }) => [tokens[index + 2]?.text ?? "", text] as const),
     ...defaults.map(({ start }) => [tokens[start]!.text, "tanstackRouter"] as const),
@@ -110,12 +112,24 @@ function addsSettings(options: Tokens, spreadIndex: number): boolean {
   return opener === 0 || NESTED_OPTIONS.some((name) => valueIndexes(options, name).includes(opener));
 }
 
+/** The indexes of the spreads that add settings. */
+function settingSpreads(options: Tokens): number[] {
+  return options.flatMap(({ kind }, index) => (kind === SyntaxKind.DotDotDotToken && addsSettings(options, index) ? [index] : []));
+}
+
 /** Whether a call states all its options in place, unlike `tanstackRouter(options)` and `tanstackRouter({ ...options })`. */
 function isInPlace({ options }: PluginCall): boolean {
   if (options.length === 0) return true;
   return kindAt(options, 0) === SyntaxKind.OpenBraceToken
-    && !options.some(({ kind }, index) => kind === SyntaxKind.DotDotDotToken && addsSettings(options, index))
+    && settingSpreads(options).length === 0
     && !NESTED_OPTIONS.some((name) => hasNamedObject(options, name));
+}
+
+/** Whether the options come from another module, as in `tanstackRouter(options)` and `tanstackRouter({ ...options })`. */
+function hasImportedOptions(tokens: Tokens, options: Tokens): boolean {
+  const indexes = [0, ...settingSpreads(options).map((index) => index + 1), ...NESTED_OPTIONS.flatMap((name) => valueIndexes(options, name))];
+  const names = new Set(indexes.map((index) => options[index]?.text));
+  return importClauses(tokens).some(({ start, end }) => tokens.slice(start, end).some(({ text }) => names.has(text) && text !== "{"));
 }
 
 /** The tokens that can state an options object: neither an import nor the options of a call. */
@@ -140,15 +154,18 @@ export function readPluginSettings(source: string): PluginSettings {
   const allCalls = pluginCalls(tokens);
   const calls = allCalls.toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left))).slice(0, 1);
   const options = calls.flatMap((call) => call.options);
-  const others = calls.length > 0 && calls.every(isInPlace) ? [] : otherTokens(tokens, allCalls);
+  const isComplete = calls.length > 0 && calls.every((call) => isInPlace(call) || hasImportedOptions(tokens, call.options));
+  const lastSpread = settingSpreads(options).at(-1) ?? -1;
+  const others = isComplete ? [] : otherTokens(tokens, allCalls);
   return {
     isCalled: calls.length > 0,
     isStart: calls.some(isStartCall),
     has: (name) => hasProperty(options, name) || hasObject(others, name),
     stringOf: (name) => {
       const stated = stringsOf(options, name);
-      if (stated.length > 0) return stated.at(-1);
-      const [value, ...different] = new Set(stringsOf(others, name));
+      // Only a spread behind the property can replace its value.
+      const isFinal = stated.length > 0 && valueIndexes(options, name).every((index) => index > lastSpread);
+      const [value, ...different] = new Set([...stated, ...(isFinal ? [] : stringsOf(others, name))]);
       return different.length > 0 ? null : value;
     },
   };
