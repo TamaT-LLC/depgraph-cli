@@ -43,7 +43,7 @@ export interface WorkspaceScope {
   readonly placedInstalls: PlacedInstalls;
 }
 
-/** By `importerKey`, the installed instance that the lockfile's own layout gives the importer. */
+/** By `pnpmImporterKey`, the installed instance that the lockfile's own layout gives the importer. */
 type PlacedInstalls = ReadonlyMap<string, PlacedInstall>;
 
 interface PlacedInstall {
