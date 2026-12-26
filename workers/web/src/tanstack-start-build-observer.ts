@@ -18,6 +18,7 @@ import {
   type FrameworkBuildDescriptor,
 } from "./framework-build-contract";
 import {
+  conditionStates,
   compareUtf8,
   type Condition,
   type DependencySite,
@@ -1340,15 +1341,9 @@ function observedCondition(environment: TanStackBuildEnvironment, properties: Re
   return frameworkBuildCondition(environment, properties);
 }
 
-/** Whether a condition states one of the values. */
-function statesValue(condition: Condition, key: string, values: readonly string[]): boolean {
-  if (condition.op === "all") return condition.conditions.some((item) => statesValue(item, key, values));
-  return condition.op === "eq" && condition.key === key && values.includes(String(condition.value));
-}
-
 /** Whether only the start file loads the middleware. No output tells the routes and the functions that it runs for. */
 function isGlobalMiddleware({ condition }: GraphEdge): boolean {
-  return statesValue(condition, "tanstack.start.middleware_scope", ["global-request", "global-function"]);
+  return conditionStates(condition, "tanstack.start.middleware_scope", ["global-request", "global-function"]);
 }
 
 function addObservedRelation(

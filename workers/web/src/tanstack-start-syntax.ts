@@ -31,7 +31,7 @@ import {
   type Statement,
   type VariableDeclaration,
 } from "typescript/unstable/ast";
-import { propertyExpression, propertyName, unwrap, withoutTypes } from "./tanstack-ast";
+import { propertyExpression, propertyName, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
 import { boundNames, declaredNames, type FileName } from "./tanstack-module-names";
 
@@ -110,7 +110,7 @@ function variableChains(relativePath: string, statement: Statement): ChainDeclar
   const isConstant = (declarationList.flags & NodeFlags.Const) !== 0;
   return declarationList.declarations.flatMap((declaration) => {
     const { name, initializer } = declaration;
-    const chain = initializer && chainOf(unwrap(initializer));
+    const chain = initializer && chainOf(withoutTypes(initializer));
     return chain && isIdentifier(name) ? [{ ...chain, relativePath, name: name.text, declaration, isConstant }] : [];
   });
 }

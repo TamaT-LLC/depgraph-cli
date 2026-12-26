@@ -31,11 +31,13 @@ import { asObject, chainDeclarations, isLocalName, listItems, returnedObject, ro
 import type { TypeScriptRawDefinition } from "./typescript-semantic";
 import {
   compareUtf8,
+  conditionStates,
   preferredWebEnvironment,
   PROFILE_ID,
   type Condition,
   type Diagnostic,
   type Evidence,
+  type GraphEdge,
   type GraphNode,
   type JsonValue,
   type ResolutionStatus,
@@ -45,9 +47,11 @@ import type { PackageRecord } from "./workspace";
 const FRAMEWORK = "tanstack-start" as const;
 const EXTRACTOR = "tanstack-start-static-adapter";
 const ROOT_ROUTE_KINDS: ReadonlySet<JsonValue | undefined> = new Set(["tanstack-file-root-route", "tanstack-code-root-route"]);
-/** The kind of chain that each function of Start begins. */
-const CHAIN_FACTORIES: ReadonlyMap<string | undefined, StartedChain["factory"]> = new Map([
-  ["createServerFn", "createServerFn"], ["createMiddleware", "createMiddleware"], ["createCsrfMiddleware", "createMiddleware"],
+/** The chain that each function of Start begins. */
+const STARTED_CHAINS: ReadonlyMap<string | undefined, StartedChain> = new Map<string, StartedChain>([
+  ["createServerFn", { factory: "createServerFn", defaultType: "function", steps: [] }],
+  ["createMiddleware", { factory: "createMiddleware", defaultType: "function", steps: [] }],
+  ["createCsrfMiddleware", { factory: "createMiddleware", defaultType: "request", steps: [] }],
 ]);
 const START_MODULES = new Set(["@tanstack/react-start", "@tanstack/start"]);
 
@@ -67,6 +71,8 @@ interface StartStep extends ChainStep {
 /** A chain with the steps of the declarations that it starts from. */
 interface StartedChain {
   factory: "createServerFn" | "createMiddleware";
+  /** The type of middleware that does not state one. */
+  defaultType: string;
   steps: StartStep[];
 }
 
@@ -543,17 +549,13 @@ export function collectTanStackStartSemanticDelta(
   };
   const startFactory = ({ relativePath, root }: ChainDeclaration): string | undefined => startImports.get(relativePath)?.get(root);
   const makesServerFunctions = ({ isFunction }: ChainDeclaration, { factory }: StartedChain): boolean => isFunction && factory === "createServerFn";
-  const importedStart = (chain: ChainDeclaration): StartedChain | null => {
-    const factory = CHAIN_FACTORIES.get(startFactory(chain));
-    return factory ? { factory, steps: [] } : null;
-  };
   /** Reads a chain together with the declarations that it starts from. Null when it does not come from a Start API. */
   const startedChain = (chain: ChainDeclaration, visited: readonly ChainDeclaration[] = []): StartedChain | null => {
-    const base = importedStart(chain) ?? inheritedChain(chain, visited);
+    const base = STARTED_CHAINS.get(startFactory(chain)) ?? inheritedChain(chain, visited);
     // The arguments of a function that makes server functions are not the options of one, so it is not read.
     if (!base || makesServerFunctions(chain, base)) return null;
     const steps = chain.steps.map((step) => ({ ...step, relativePath: chain.relativePath, isInherited: false }));
-    return { factory: base.factory, steps: [...base.steps, ...steps] };
+    return { ...base, steps: [...base.steps, ...steps] };
   };
   const inheritedChain = (chain: ChainDeclaration, visited: readonly ChainDeclaration[]): StartedChain | null => {
     const base = visited.includes(chain) ? null : factoryOf(chain);
@@ -589,11 +591,10 @@ export function collectTanStackStartSemanticDelta(
     // Of `wrap(run)` only the definition around it is known.
     return isIdentifier(handler) || definition?.endOffset === handler.getEnd() ? definitionNode(definition) : null;
   };
-  const addMiddleware = (chain: ChainDeclaration, steps: readonly StartStep[], symbol: GraphNode | null): void => {
+  const addMiddleware = (chain: ChainDeclaration, { steps, defaultType }: StartedChain, symbol: GraphNode | null): void => {
     const { relativePath, name, isFunction } = chain;
     const server = stepNamed(steps, "server");
     const handler = server ? definitionNodeOf(server.relativePath, server.call.arguments[0]) : null;
-    const defaultType = startFactory(chain) === "createCsrfMiddleware" ? "request" : "function";
     const scope = literal(propertyExpression(optionsOf(steps[0]), "type")) ?? defaultType;
     const node = addNode(middlewareNode(input.ownerForPath(relativePath), symbol, relativePath, name, scope, handler));
     middleware.set(fileNameKey(chain), { relativePath, name, isFunction, steps, node });
@@ -639,7 +640,7 @@ export function collectTanStackStartSemanticDelta(
     const symbol = definitionNode(definitionNamed(relativePath, name));
     // Without a handler it is a factory, which no code can call as a server function.
     const handler = handlerOf(chain);
-    if (isMiddleware) addMiddleware(chain, steps, symbol);
+    if (isMiddleware) addMiddleware(chain, started, symbol);
     else if (handler) addServerFunction(chain, steps, handler, symbol);
   }
 
@@ -813,6 +814,9 @@ export function collectTanStackStartSemanticDelta(
       const place = { label: "route handler", scope: "route-handler", occurrence: "tanstack_start_route_handler_middleware", condition: methodCondition };
       addMiddlewareUses(route, usesIn(itemsIn(relativePath, list), place), place);
     }
+    warnUnread(relativePath, unread);
+  };
+  const warnUnread = (relativePath: string, unread: readonly Node[]): void => {
     for (const node of unread) warnAt(relativePath, node, "web.tanstack_start_server_handlers_unresolved",
       "TanStack Start server options of a route are not all stated as an object, so handlers or middleware can be missing",
       "tanstack_start_server_handlers_unresolved");
@@ -829,6 +833,7 @@ export function collectTanStackStartSemanticDelta(
     addMiddlewareUses(route, uses, ROUTE_PLACE);
     for (const use of uses) appendGroupedItem(directMiddleware, route.id, use);
     addRouteHandlers(route, relativePath, server);
+    if (!server) warnUnread(relativePath, options?.properties.filter(isSpreadAssignment) ?? []);
   }
 
   const routeRecords = [...routeNodesByPath].flatMap(([relativePath, routeNodes]) => routeNodes.map((node) => ({ relativePath, node })));
@@ -842,9 +847,13 @@ export function collectTanStackStartSemanticDelta(
     return rootInstance !== routeInstance && [rootInstance, routeInstance].some((instance) => codeRootInstances.has(instance));
   };
   const parentsOf = new Map<string, GraphNode[]>();
-  for (const { kind, source, target } of edges.values()) {
-    const parent = kind === "parent_route" ? nodes.get(target) : undefined;
-    if (parent) appendGroupedItem(parentsOf, source, parent);
+  const parentEdges = [...edges.values()].filter(({ kind, resolution_status: status }) => kind === "parent_route" && status === "resolved");
+  const isDeclaredParent = (edge: GraphEdge): boolean => conditionStates(edge.condition, "tanstack.parent_basis", ["declared"]);
+  const withDeclaredParent = new Set(parentEdges.filter(isDeclaredParent).map(({ source }) => source));
+  for (const edge of parentEdges) {
+    const parent = nodes.get(edge.target);
+    // The router runs the middleware of `getParentRoute`, also when another route registers the child.
+    if (parent && (isDeclaredParent(edge) || !withDeclaredParent.has(edge.source))) appendGroupedItem(parentsOf, edge.source, parent);
   }
   const routesAbove = (route: GraphNode): GraphNode[] => {
     const above = new Set<GraphNode>(parentsOf.get(route.id));
@@ -880,26 +889,12 @@ export function collectTanStackStartSemanticDelta(
     );
   }
 
-  // Start reads `startInstance` from `src/start.ts` and runs its middleware around every request.
-  const startInstances = chains.filter((chain) => (
-    startFactory(chain) === "createStart" && chain.name === "startInstance" && /(?:^|\/)start\.[^./]+$/u.test(chain.relativePath)
-  )).map((chain) => ({ ...chain, directory: path.posix.dirname(chain.relativePath), owner: input.ownerForPath(chain.relativePath).locator }));
-  const isBelow = (relativePath: string, directory: string): boolean => directory === "." || relativePath.startsWith(`${directory}/`);
-  // Start loads the file from the source directory, which is `src` or has the routes of the app. An example has neither.
-  const apps = startInstances.filter(({ relativePath, directory }) => (
-    directory === path.posix.join(path.posix.dirname(input.ownerForPath(relativePath).manifestPath), "src")
-    || routeRecords.some((record) => isBelow(record.relativePath, directory))
-  ));
-  /** Whether a file belongs to the app: it is below the directory of the start file, or the package has no other app. */
-  const isInApp = (app: (typeof apps)[number], relativePath: string): boolean => {
-    const { locator } = input.ownerForPath(relativePath);
-    const inPackage = apps.filter(({ owner }) => owner === locator);
-    const around = inPackage.filter(({ directory }) => isBelow(relativePath, directory));
-    const closest = around.sort((left, right) => right.directory.length - left.directory.length)[0];
-    return app === (closest ?? (inPackage.length === 1 ? inPackage[0] : undefined));
-  };
-  for (const app of apps) {
-    const { relativePath, steps } = app;
+  // Start loads `src/start.ts` and runs its middleware around every request of the package.
+  for (const chain of chains) {
+    const { relativePath, steps } = chain;
+    const { manifestPath, locator } = input.ownerForPath(relativePath);
+    const isStartFile = path.posix.join(path.posix.dirname(manifestPath), "src/start") === relativePath.replace(/\.[^./]+$/u, "");
+    if (!isStartFile || startFactory(chain) !== "createStart") continue;
     const { call } = steps[0]!;
     const options = returnedObject(call.arguments[0]);
     if (!options || options.properties.some(isSpreadAssignment)) warnAt(relativePath, call, "web.tanstack_start_instance_unresolved",
@@ -909,9 +904,10 @@ export function collectTanStackStartSemanticDelta(
       usesIn(itemsIn(relativePath, propertyExpression(options, name)), place)
     );
     const [requestUses, functionUses] = [usesOf("requestMiddleware", REQUEST_PLACE), usesOf("functionMiddleware", FUNCTION_PLACE)];
-    for (const record of routeRecords) if (isInApp(app, record.relativePath)) addMiddlewareUses(record.node, requestUses, REQUEST_PLACE);
+    const isInPackage = (sourcePath: string): boolean => input.ownerForPath(sourcePath).locator === locator;
+    for (const record of routeRecords) if (isInPackage(record.relativePath)) addMiddlewareUses(record.node, requestUses, REQUEST_PLACE);
     for (const serverFunction of serverFunctions.values()) {
-      if (!isInApp(app, serverFunction.relativePath)) continue;
+      if (!isInPackage(serverFunction.relativePath)) continue;
       addMiddlewareUses(serverFunction.node, requestUses, REQUEST_PLACE);
       addMiddlewareUses(serverFunction.node, functionUses, FUNCTION_PLACE);
     }

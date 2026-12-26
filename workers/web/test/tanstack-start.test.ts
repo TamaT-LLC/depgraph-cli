@@ -269,6 +269,7 @@ test("a server route has the handlers and the middleware of each method", async 
     "src/fn/save.ts": "export default async function save() { return new Response(); }",
     ...route("default", 'import save from "../fn/save";', "server: { handlers: { PUT: save } }"),
     ...route("only", imports, "server: { handlers: { GET: { middleware: [auth] } } }"),
+    ...route("options", "", "...shared", "const shared = {};"),
     ...route("server", "", "server: shared", "const shared = {};"),
     ...route("helper", imports, "server: { handlers: () => crud({ table: 1, onError: listUsers }) }", "const crud = (options: unknown) => options;"),
     ...route("method", imports, "server: { handlers({ createHandlers }) { return createHandlers({ GET: { handler: listUsers as unknown } }); } }"),
@@ -288,7 +289,7 @@ test("a server route has the handlers and the middleware of each method", async 
   assert.equal(inline.length, 3);
   assert.ok(inline.every((relation) => !relation.endsWith("?")), inline.join());
   assert.deepEqual(middlewareScopes(model), ["/created -> log (route-handler)", "/object -> auth (route-direct)", "/object -> log (route-handler)", "/only -> auth (route-handler)"]);
-  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]).sort(), ["beside", "helper", "server", "spread", "variable"].map((name) => (
+  assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]).sort(), ["beside", "helper", "options", "server", "spread", "variable"].map((name) => (
     ["web.tanstack_start_server_handlers_unresolved", `src/routes/${name}.tsx`]
   )));
 });
@@ -364,8 +365,9 @@ test("routes take the middleware of every route above them", async (context) => 
 test("the middleware of the start instance runs for every request of its package", async (context) => {
   const model = await scanApp(context, {
     "src/start.ts": `import { createCsrfMiddleware, createStart } from "@tanstack/react-start"; import { auth, log } from "./fn/auth";
-      const csrf = createCsrfMiddleware({ filter: () => true });
-      export const startInstance = createStart(() => ({ requestMiddleware: [log, csrf], functionMiddleware: [auth] }));`,
+      const makeCsrf = () => createCsrfMiddleware({ filter: () => true }); const csrf = makeCsrf();
+      const instance = createStart(() => ({ requestMiddleware: [log, csrf], functionMiddleware: [auth] })) satisfies object;
+      export { instance as startInstance };`,
     "src/other/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth } from "../fn/auth";
       export const example = createStart(() => ({ requestMiddleware: [auth] }));`,
     "examples/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth } from "../src/fn/auth";
@@ -373,6 +375,7 @@ test("the middleware of the start instance runs for every request of its package
     "server/health.ts": 'import { createServerFn } from "@tanstack/react-start"; export const health = createServerFn().handler(async () => 1);',
     ...route("page", "", ""),
   });
+  assert.equal(model.nodes.find(({ display_name: name, kind }) => name === "csrf" && kind === "middleware")?.properties.scope, "request");
   const scopes = middlewareScopes(model);
   assert.deepEqual(scopes.filter((relation) => relation.includes("-> csrf")), ["/", "/page", "getPosts", "health"].map((name) => `${name} -> csrf (global-request)`));
   assert.deepEqual(scopes.filter((relation) => !relation.includes("-> csrf")), [
@@ -408,5 +411,18 @@ test("the start instance in `src` covers routes in another directory, and that o
     "src/start.ts": `import { createServerFn, createStart } from "@tanstack/react-start"; import { auth, log } from "./fn/auth"; const authedFn = createServerFn().middleware([auth]);
       export const startInstance = createStart(() => ({ requestMiddleware: [log], functionMiddleware: [authedFn] }));`,
   });
-  assert.deepEqual(middlewareScopes(model).sort(), ["/ -> log (global-request)", "getPosts -> auth (global-function)", "getPosts -> log (global-request)"]);
+  assert.deepEqual([...new Set(middlewareScopes(model))], ["/ -> log (global-request)", "getPosts -> auth (global-function)", "getPosts -> log (global-request)"]);
+});
+
+test("a code route takes the middleware of the parent that it declares", async (context) => {
+  const model = await scanApp(context, {
+    "src/routes/__root.tsx": "export {};",
+    "src/router.ts": `import { createRootRoute, createRoute } from "@tanstack/react-router"; import { auth, log } from "./fn/auth";
+      const root = createRootRoute();
+      const open = createRoute({ getParentRoute: () => root, path: "/open", server: { middleware: [log] } });
+      const closed = createRoute({ getParentRoute: () => root, path: "/closed", server: { middleware: [auth] } });
+      const child = createRoute({ getParentRoute: () => open, path: "child" });
+      export const trees = [root.addChildren([open.addChildren([child]), closed]), closed.addChildren([child])];`,
+  });
+  assert.deepEqual(middlewareScopes(model).filter((relation) => relation.includes("child")), ["/open/child -> log (route-inherited-layout)"]);
 });
