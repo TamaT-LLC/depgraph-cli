@@ -8,7 +8,7 @@ const MAX_BRACKETS: usize = 32;
 /// In UTF-16, as the worker counts.
 const MAX_PATTERN_LENGTH: usize = 4_096;
 /// The UTF-16 length that expanding the braces of one workspace may write.
-const MAX_EXPANDED_LENGTH: usize = 131_072;
+const MAX_EXPANDED_LENGTH: usize = 16_384;
 
 /// The patterns of one workspace, with their braces expanded into the segments
 /// of each path.
@@ -336,10 +336,10 @@ mod tests {
     fn hostile_workspace_patterns_are_bounded() {
         let name = "a".repeat(255);
         for (pattern, is_supported) in [
-            ("{a,b}".repeat(20), false),
+            (format!("{}*", "{a,b}".repeat(11)), false),
             ("{".repeat(33), false),
             ("[".repeat(33), false),
-            (format!("{}{}", "{".repeat(24), "{a,b}".repeat(8)), true),
+            (format!("{}{}", "{".repeat(24), "{a,b}".repeat(5)), true),
             (
                 format!("{{{}}}{}", ",".repeat(3_000), "a".repeat(1_000)),
                 false,

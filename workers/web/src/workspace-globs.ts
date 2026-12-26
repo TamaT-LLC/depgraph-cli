@@ -8,7 +8,7 @@
 const MAX_BRACKETS = 32;
 const MAX_PATTERN_LENGTH = 4_096;
 /** The characters that expanding the braces of one workspace may write. */
-const MAX_EXPANDED_LENGTH = 131_072;
+const MAX_EXPANDED_LENGTH = 16_384;
 
 interface ExpansionBudget {
   remaining: number;
