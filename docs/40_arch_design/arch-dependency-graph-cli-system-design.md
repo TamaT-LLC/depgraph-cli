@@ -938,7 +938,7 @@ Issue #47ではこのcall sliceを`definition-import-type-call-graph-v2`へ更�
 - template / computed import は有限候補または unresolved site とする
 - workspace と lockfile から npm / pnpm / Yarn / Bun の package instance を生成する
 - pnpm peer dependency や Yarn PnP は `name@version` ではなく locator 単位で識別する
-- compiler へ渡す入力は inventory 済み source bytes、bundled stdlib、worker生成projectに限定する。projectは`moduleResolution=bundler`、`module=preserve`、`target=esnext`、`noEmit`、空の`plugins` / `types` / `typeRoots`を固定し、static JSON/JSONCの`paths`だけを宣言元config基準でvirtual-root相対mappingへ正規化する。子configが`paths`を宣言した場合は親のoption全体を置換し、TypeScript 7で廃止された`baseUrl`は適用せず、設定したconfigを`web.static_config_runtime_ignored`で知らせ、`baseUrl`がないと届かないimportは`tsconfig_base_url_not_applied`のunresolvedとする。`noResolve`、`noLib`、`noCheck`は使用しない
+- compiler へ渡す入力は inventory 済み source bytes、bundled stdlib、worker生成projectに限定する。projectは`moduleResolution=bundler`、`module=preserve`、`target=esnext`、`noEmit`、空の`plugins` / `types` / `typeRoots`を固定し、static JSON/JSONCの`paths`だけを宣言元config基準でvirtual-root相対mappingへ正規化する。子configが`paths`を宣言した場合は親のoption全体を置換し、TypeScript 7で廃止された`baseUrl`は適用せず、設定したconfigを`web.static_config_runtime_ignored`で知らせ、`baseUrl`がないと届かないimportは`tsconfig_base_url_not_applied`のunresolvedとする。`rootDirs`と`moduleSuffixes`は相対importの行き先の探索に使い、`moduleSuffixes`は`paths`にも使う。複数のファイルが一致したときは、すべてをcandidatesとする。`noResolve`、`noLib`、`noCheck`は使用しない
 - call sourceはenclosing callableのcanonical `symbol`、top-level occurrenceはsource `file`が宣言するdeterministicな`generated_module_initializer` symbolとする
 - decorator式、class field / static block、definition graphで表現できないaccessor / computed callable bodyなど、実行時callerをcanonical `symbol`へ写像できないoccurrenceは`caller_definition_unavailable`付き`unresolved`とし、外側のcallableやmodule initializerへexact誤帰属させない
 

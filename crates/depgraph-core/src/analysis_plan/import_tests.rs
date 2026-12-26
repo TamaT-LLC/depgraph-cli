@@ -1065,6 +1065,37 @@ fn path_aliases_start_from_the_config_and_not_from_its_base_url() -> Result<()> 
 }
 
 #[test]
+fn a_relative_import_reaches_the_other_root_dirs_only_without_a_file_of_its_own() -> Result<()> {
+    let config = r#"{"compilerOptions":{"rootDirs":["${configDir}/src","${configDir}/../../packages/one"]}}"#;
+    let with_source = |specifier: &str| {
+        let source = format!("import {{ value }} from '{specifier}';");
+        plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", r#"{"extends":"../../base.json"}"#),
+            ("base.json", config),
+            ("apps/web/src/own.ts", "export const value = 1;"),
+            ("apps/web/src/main.ts", &source),
+        ])
+    };
+    let plan = with_source("./value")?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    let plan = with_source("./own")?;
+    let web = executable(&plan, "apps/web").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(web), AnalysisDependencyResolution::Resolved)
+    );
+    assert_eq!(
+        only_web_import(&with_source("./missing")?),
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> {
     let plan = plan_with_web_configs(&[
         (

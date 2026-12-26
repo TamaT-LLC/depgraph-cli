@@ -2755,8 +2755,11 @@ fn add_static_source_imports(
                     web_resolution::resolve_alias(&path_options, &specifier, files, units, named)
                 })
                 .flatten();
-            let (target, resolution) = if let Some(alias) = alias {
-                alias
+            let in_root_dirs = (adapter == AnalysisAdapter::Web && specifier.starts_with('.'))
+                .then(|| web_inputs.root_dirs_target(path, &specifier, files, units))
+                .flatten();
+            let (target, resolution) = if let Some(found) = alias.or(in_root_dirs) {
+                found
             } else if let Some(owner) = (adapter == AnalysisAdapter::Web)
                 .then(|| project_root_import_owner(path, &specifier, files, units))
                 .flatten()

@@ -135,6 +135,55 @@ test("an alias target is normalized after the star is replaced", async (context)
   assert.deepEqual(await resolve("src/main.ts", "up/a/b"), ["resolved", "a/x.ts"]);
 });
 
+test("rootDirs and moduleSuffixes decide which file an import leads to", async (context) => {
+  const { resolver, workspace, root, resolve } = await resolverFor(context, {
+    "package.json": PACKAGE,
+    "base.json": { compilerOptions: { rootDirs: ["${configDir}/src", "${configDir}/generated"], moduleSuffixes: [".ios", ".native"] } },
+    "tsconfig.json": { extends: "./base.json", compilerOptions: { paths: { "@/*": ["./src/*"] } } },
+    "plain/tsconfig.json": {},
+    "plain/main.ts": "export {};",
+    "plain/button.ts": "export {};",
+    "plain/button.ios.ts": "export {};",
+    "src/main.ts": "export {};",
+    "src/views/view.ts": "export {};",
+    "src/both.ts": "export {};",
+    "src/button.ts": "export {};",
+    "src/button.ios.ts": "export {};",
+    "src/only.native.ts": "export {};",
+    "src/icon/index.ios.tsx": "export {};",
+    "src/types.native.d.ts": "export {};",
+    "generated/both.ts": "export {};",
+    "generated/views/template.ts": "export {};",
+  });
+  assert.deepEqual(await resolve("src/main.ts", "./button"), ["candidates", "src/button.ios.ts", "src/button.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "@/button"), ["candidates", "src/button.ios.ts", "src/button.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "./button.js"), ["candidates", "src/button.ios.ts", "src/button.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "./only"), ["resolved", "src/only.native.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "@/only"), ["resolved", "src/only.native.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "./icon"), ["resolved", "src/icon/index.ios.tsx"]);
+  assert.deepEqual(await resolve("src/main.ts", "./types"), ["resolved", "src/types.native.d.ts"]);
+  assert.deepEqual(await resolve("src/views/view.ts", "./template"), ["resolved", "generated/views/template.ts"]);
+  assert.deepEqual(await resolve("generated/views/template.ts", "../main"), ["resolved", "src/main.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "./both"), ["resolved", "src/both.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "./missing"), ["unresolved"]);
+  assert.deepEqual(await resolve("plain/main.ts", "./button"), ["resolved", "plain/button.ts"]);
+  const main = path.join(root, "src/main.ts");
+  const { reason } = await resolver.resolve(importOf("./button"), main, owningPackage(workspace, main));
+  assert.equal(reason, "tsconfig_file_lookup_not_unique");
+});
+
+test("a relative import stays open when only one project of the file has rootDirs", async (context) => {
+  const { resolve } = await resolverFor(context, {
+    "package.json": PACKAGE,
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.app.json" }, { path: "./tsconfig.test.json" }] },
+    "tsconfig.app.json": { include: ["src"], compilerOptions: { rootDirs: ["src", "generated"] } },
+    "tsconfig.test.json": { include: ["src"] },
+    "src/main.ts": "export {};",
+    "generated/x.ts": "export {};",
+  });
+  assert.deepEqual(await resolve("src/main.ts", "./x"), ["candidates", "generated/x.ts"]);
+});
+
 test("an import that needs baseUrl is unresolved, not a published package", async (context) => {
   const { resolver, workspace, resolve, root } = await resolverFor(context, {
     "package.json": { ...PACKAGE, dependencies: { listed: "1.0.0" } },

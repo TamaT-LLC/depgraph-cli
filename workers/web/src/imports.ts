@@ -163,6 +163,14 @@ interface AliasRule {
   replacements: string[];
 }
 
+/** How a project turns the path of an import into a file. */
+interface FileLookupOptions {
+  /** Directories that TypeScript treats as one. Relative to the repository. */
+  rootDirs: readonly string[];
+  /** Tried in order between the name and the extension of a file, such as `.ios`. */
+  moduleSuffixes: readonly string[];
+}
+
 /** A TypeScript config with the path aliases that it applies to its files. */
 interface TypeScriptProject {
   /** Repository-relative. */
@@ -174,6 +182,7 @@ interface TypeScriptProject {
   customConditionSets: readonly ReadonlySet<string>[];
   /** What TypeScript 6 tried in turn for a project with `baseUrl`, which TypeScript 7 removed. It only explains why an import leads nowhere. */
   baseUrlLookups: ReadonlyArray<readonly AliasRule[]>;
+  fileLookup: FileLookupOptions;
   containsFile: (relativePath: string) => boolean;
   /** Some option of the config was not applied. */
   hasIssue: boolean;
@@ -181,8 +190,9 @@ interface TypeScriptProject {
 
 const NO_ALIAS_RULES: readonly AliasRule[] = [];
 const NO_CUSTOM_CONDITIONS: ReadonlySet<string> = new Set();
+const DEFAULT_FILE_LOOKUP: FileLookupOptions = { rootDirs: [], moduleSuffixes: [""] };
 /** Stands for the config of a file that has none, so that no path mapping is taken for one that all files share. */
-const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, customConditionSets: [NO_CUSTOM_CONDITIONS], baseUrlLookups: [], containsFile: () => true, hasIssue: false };
+const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, customConditionSets: [NO_CUSTOM_CONDITIONS], baseUrlLookups: [], fileLookup: DEFAULT_FILE_LOOKUP, containsFile: () => true, hasIssue: false };
 
 interface LoadedProject {
   project: TypeScriptProject;
@@ -2561,6 +2571,26 @@ function customConditionSetsIn(chain: readonly LoadedConfig[]): ReadonlySet<stri
   return [new Set(names), ...(isKnown ? [] : [NO_CUSTOM_CONDITIONS])];
 }
 
+function stringsOfOption(chain: readonly LoadedConfig[], option: string): { declaration: LoadedConfig | undefined; values: string[] } {
+  const { declaration } = optionDeclaration(chain, option);
+  const value = declaration === undefined ? undefined : compilerOptionsOf(declaration)[option];
+  return { declaration, values: Array.isArray(value) ? value.filter((item) => typeof item === "string") : [] };
+}
+
+function fileLookupIn(chain: readonly LoadedConfig[]): FileLookupOptions {
+  const { declaration, values } = stringsOfOption(chain, "rootDirs");
+  return {
+    rootDirs: values.map((value) => declaredPath(chain, declaration!, value)).filter((directory) => directory !== null),
+    // A bundler also reads the file without a suffix, which TypeScript does only for an empty one.
+    moduleSuffixes: [...new Set([...stringsOfOption(chain, "moduleSuffixes").values, ""])],
+  };
+}
+
+/** `button.ios.ts` for `button.ts` and `.ios`. */
+function withModuleSuffix(file: string, moduleSuffix: string): string {
+  return moduleSuffix === "" ? file : file.replace(/(?:\.d)?\.[^./\\]+$/u, (extension) => `${moduleSuffix}${extension}`);
+}
+
 /** Identifies a set of conditions, whatever their order. */
 function conditionsKey(conditions: ReadonlySet<string>): string {
   return JSON.stringify([...conditions].sort(compareUtf8));
@@ -2579,9 +2609,12 @@ function baseUrlLookupsIn(chain: readonly LoadedConfig[], declaration: LoadedCon
 
 const UNKNOWN_CONFIG_REASON = "path_alias_config_unresolved";
 const DIFFERING_PROJECTS_REASON = "path_alias_differs_between_projects";
+/** The platform that a bundler builds for, or the project that the import belongs to, decides between the files. */
+const SEVERAL_FILES_REASON = "tsconfig_file_lookup_not_unique";
 
-function aliasUncertainty(projects: readonly TypeScriptProject[], isAgreed: boolean): string | null {
+function aliasUncertainty(projects: readonly TypeScriptProject[], lookups: readonly AliasLookup[], isAgreed: boolean): string | null {
   if (projects.some(({ knowsRules }) => !knowsRules)) return UNKNOWN_CONFIG_REASON;
+  if (lookups.some(({ files }) => files.length > 1)) return SEVERAL_FILES_REASON;
   return isAgreed ? null : DIFFERING_PROJECTS_REASON;
 }
 
@@ -2822,7 +2855,14 @@ export class ModuleResolver {
       configFiles: this.#staticConfigFiles.size,
       pathMappings: aliasPatterns.size,
       paths: Object.fromEntries(paths),
+      ...this.#sharedFileLookup(),
     };
+  }
+
+  /** The compiler reads all files as one project, so only options that every project has apply. */
+  #sharedFileLookup(): FileLookupOptions {
+    const [first, ...others] = new Set([...this.#sourceProjects].map(({ fileLookup }) => JSON.stringify(fileLookup)));
+    return first === undefined || others.length > 0 ? DEFAULT_FILE_LOOKUP : JSON.parse(first) as FileLookupOptions;
   }
 
   /**
@@ -2918,6 +2958,7 @@ export class ModuleResolver {
         knowsRules: isReadable && optionDeclaration(chain, "paths").isKnown,
         customConditionSets: customConditionSetsIn(chain),
         baseUrlLookups: this.#baseUrlLookupsOf(chain),
+        fileLookup: fileLookupIn(chain),
         containsFile: isReadable ? projectFileMatcher(chain) : () => false,
         hasIssue,
       },
@@ -3078,12 +3119,14 @@ export class ModuleResolver {
     depth = 0,
     stripSpecifierSuffix = true,
     typeScriptLoadableOnly = false,
+    moduleSuffix = "",
   ): string[] {
     const absolute = path.resolve(base);
     if (depth > 16 || seen.has(absolute) || !isWithinRoot(this.#root, absolute)) return [];
     const nextSeen = new Set(seen);
     nextSeen.add(absolute);
     const direct = fileBaseCandidates(absolute, false, stripSpecifierSuffix, typeScriptLoadableOnly)
+      .map((item) => withModuleSuffix(item, moduleSuffix))
       .find((item) => isWithinRoot(this.#root, item) && this.#fileSet.has(item));
     if (direct !== undefined) return [direct];
     if (MODULE_FILE_EXTENSIONS.has(path.extname(absolute).toLowerCase())) return [];
@@ -3094,20 +3137,55 @@ export class ModuleResolver {
         depth + 1,
         stripSpecifierSuffix,
         typeScriptLoadableOnly,
+        moduleSuffix,
       );
       if (resolved.length > 0) return resolved;
     }
     const index = fileBaseCandidates(absolute, true, stripSpecifierSuffix, typeScriptLoadableOnly)
       .slice(fileBaseCandidates(absolute, false, stripSpecifierSuffix, typeScriptLoadableOnly).length)
+      .map((item) => withModuleSuffix(item, moduleSuffix))
       .find((item) => isWithinRoot(this.#root, item) && this.#fileSet.has(item));
     return index === undefined ? [] : [index];
+  }
+
+  /** The file of each module suffix that has one, for the first base with a file. */
+  #filesOfFirstBase(bases: readonly string[], { moduleSuffixes }: FileLookupOptions, isRuntime: boolean): string[] {
+    for (const base of bases) {
+      const files = moduleSuffixes.flatMap((moduleSuffix) => this.#resolveFileBase(base, new Set(), 0, isRuntime, !isRuntime, moduleSuffix));
+      if (files.length > 0) return [...new Set(files)].sort(compareUtf8);
+    }
+    return [];
+  }
+
+  /** The base itself, and then the same path in every other directory of `rootDirs`. */
+  #basesInRootDirs(base: string, { rootDirs }: FileLookupOptions): string[] {
+    const directories = rootDirs.map((directory) => path.join(this.#root, directory));
+    const containing = directories.filter((directory) => isWithinRoot(directory, base)).sort((left, right) => right.length - left.length)[0];
+    if (containing === undefined) return [base];
+    return [...new Set([base, ...directories.map((directory) => path.join(directory, path.relative(containing, base)))])];
+  }
+
+  #resolveRelative(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
+    const base = path.resolve(path.dirname(sourceFile), specifier);
+    const lookups = this.#projectsOf(path.resolve(sourceFile)).map(({ fileLookup }) => {
+      const bases = this.#basesInRootDirs(base, fileLookup);
+      return { bases, files: this.#filesOfFirstBase(bases, fileLookup, !useTypesCondition) };
+    });
+    const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
+    if (files.length === 0) return this.#missingFile(lookups.flatMap(({ bases }) => bases));
+    return resolutionOfFiles(files, files.length === 1 && lookups.every((lookup) => lookup.files.length > 0));
+  }
+
+  #missingFile(bases: readonly string[]): Resolution {
+    if (bases.some((base) => this.#isInventoryAsset(base))) return UNTYPED_ASSET;
+    return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
   }
 
   /** Every project of the file counts, because each one decides what the import means in it. */
   #resolveAlias(specifier: string, sourceFile: string, stripSpecifierSuffix: boolean): ProjectAliasLookup | null {
     const projects = this.#projectsOf(path.resolve(sourceFile));
     const lookups = projects
-      .map(({ rules }) => this.#resolveAliasRules(specifier, rules, stripSpecifierSuffix))
+      .map(({ rules, fileLookup }) => this.#resolveAliasRules(specifier, rules, fileLookup, stripSpecifierSuffix))
       .filter((lookup) => lookup !== null);
     if (lookups.length === 0) return null;
     const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
@@ -3117,7 +3195,7 @@ export class ModuleResolver {
       missedBases: [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
       coversEveryProject,
       isNamedInEveryProject: projects.every(({ knowsRules }) => knowsRules) && lookups.filter(namesTarget).length === projects.length,
-      uncertainty: aliasUncertainty(projects, coversEveryProject && files.length === 1),
+      uncertainty: aliasUncertainty(projects, lookups, coversEveryProject && files.length === 1),
     };
   }
 
@@ -3128,7 +3206,7 @@ export class ModuleResolver {
     return atRuntime !== null && atRuntime.files.length > 0;
   }
 
-  #resolveAliasRules(specifier: string, rules: readonly AliasRule[], stripSpecifierSuffix: boolean): AliasLookup | null {
+  #resolveAliasRules(specifier: string, rules: readonly AliasRule[], fileLookup: FileLookupOptions, stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
     for (const rule of rules) {
       const star = rule.pattern.indexOf("*");
@@ -3156,14 +3234,10 @@ export class ModuleResolver {
     const bases = selected.rule.replacements.map((replacement) => (
       path.join(this.#root, replacement.replaceAll("*", () => selected.capture))
     ));
-    for (const base of bases) {
-      const resolved = this.#resolveFileBase(base, new Set(), 0, stripSpecifierSuffix, !stripSpecifierSuffix);
-      if (resolved.length === 0) continue;
-      // `compilerOptions.paths` replacements are ordered fallbacks. Once a
-      // replacement resolves, later entries are not alternative targets.
-      return { files: [...new Set(resolved)].sort(compareUtf8), missedBases: [] };
-    }
-    return { files: [], missedBases: selected.rule.pattern === "*" ? [] : bases };
+    // `compilerOptions.paths` replacements are ordered fallbacks. Once a
+    // replacement resolves, later entries are not alternative targets.
+    const files = this.#filesOfFirstBase(bases, fileLookup, stripSpecifierSuffix);
+    return { files, missedBases: files.length > 0 || selected.rule.pattern === "*" ? [] : bases };
   }
 
   async #workspacePackageTargets(
@@ -3304,8 +3378,8 @@ export class ModuleResolver {
   /** The files that an import would lead to if `baseUrl` were applied, also ones that TypeScript does not load. */
   #targetsFromBaseUrl(specifier: string, sourceFile: string, typeOnly: boolean): UnlocatedTargets {
     const projects = this.#projectsOf(path.resolve(sourceFile));
-    const files = projects.flatMap(({ baseUrlLookups }) => (
-      [!typeOnly, true].map((isRuntime) => this.#filesOfFirstMatch(specifier, baseUrlLookups, isRuntime)).find(({ length }) => length > 0) ?? []
+    const files = projects.flatMap((project) => (
+      [!typeOnly, true].map((isRuntime) => this.#filesFromBaseUrlOf(project, specifier, isRuntime)).find(({ length }) => length > 0) ?? []
     ));
     return {
       ...NO_UNLOCATED_TARGETS,
@@ -3316,8 +3390,8 @@ export class ModuleResolver {
   }
 
   /** A pattern that matches ends the search, whether or not it leads to a file. */
-  #filesOfFirstMatch(specifier: string, lookups: ReadonlyArray<readonly AliasRule[]>, isRuntime: boolean): readonly string[] {
-    return lookups.map((rules) => this.#resolveAliasRules(specifier, rules, isRuntime)).find((lookup) => lookup !== null)?.files ?? [];
+  #filesFromBaseUrlOf({ baseUrlLookups, fileLookup }: TypeScriptProject, specifier: string, isRuntime: boolean): readonly string[] {
+    return baseUrlLookups.map((rules) => this.#resolveAliasRules(specifier, rules, fileLookup, isRuntime)).find((lookup) => lookup !== null)?.files ?? [];
   }
 
   async #resolveWorkspacePackages(
@@ -3991,30 +4065,14 @@ export class ModuleResolver {
     }
     const nextSeen = new Set(seen);
     nextSeen.add(cycleKey);
-    if (specifier.startsWith(".") || specifier.startsWith("/")) {
-      const base = specifier.startsWith("/")
-        ? useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile)
-        : path.resolve(path.dirname(sourceFile), specifier);
-      // Runtime profiles intentionally support bundler resource suffixes.
-      // Semantic/type promotion must mirror TS Bundler, which does not strip
-      // an uncorroborated query/hash before probing the filesystem.
-      const files = this.#resolveFileBase(
-        base,
-        new Set(),
-        0,
-        !useTypesCondition,
-        useTypesCondition,
-      );
-      if (files.length === 0 && this.#isInventoryAsset(base)) {
-        return UNTYPED_ASSET;
-      }
-      if (files.length === 0) return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
-      return {
-        status: "resolved",
-        precision: "exact",
-        targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
-        reason: null,
-      };
+    // Runtime profiles intentionally support bundler resource suffixes.
+    // Semantic/type promotion must mirror TS Bundler, which does not strip
+    // an uncorroborated query/hash before probing the filesystem.
+    if (specifier.startsWith(".")) return this.#resolveRelative(specifier, sourceFile, useTypesCondition);
+    if (specifier.startsWith("/")) {
+      const base = useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile);
+      const files = this.#resolveFileBase(base, new Set(), 0, !useTypesCondition, useTypesCondition);
+      return files.length === 0 ? this.#missingFile([base]) : resolutionOfFiles(files, true);
     }
     const builtin = nodeBuiltinLocator(specifier);
     if (builtin !== null) return builtinResolution(builtin);
@@ -4208,6 +4266,14 @@ export class ModuleResolver {
 
 function leadsToFileOrBuiltin({ targets }: Resolution): boolean {
   return targets.some((target) => target.kind === "file" || (target.kind === "external_package" && target.version === "builtin"));
+}
+
+function resolutionOfFiles(files: readonly string[], isCertain: boolean): Resolution {
+  return {
+    ...(isCertain ? { status: "resolved", precision: "exact" } : { status: "candidates", precision: "overapprox" }),
+    targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
+    reason: isCertain ? null : SEVERAL_FILES_REASON,
+  };
 }
 
 function resolutionOfAlias({ files, uncertainty }: ProjectAliasLookup): Resolution {
