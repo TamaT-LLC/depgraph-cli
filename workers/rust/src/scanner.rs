@@ -4828,6 +4828,11 @@ fn model_packages(
             model_indices.insert(index, packages.len());
             packages.push(Package {
                 is_analysis_root: package.is_analysis_root && package.is_shared,
+                is_shared: !package.is_in_primary_workspace,
+                feature_resolver: cargo.workspaces[*user]
+                    .feature_resolver
+                    .unwrap_or(package.feature_resolver),
+                cfg_profile_overrides: cargo.workspaces[*user].cfg_profile_overrides.clone(),
                 workspace_index: *user,
                 ..package.clone()
             });
@@ -5032,14 +5037,14 @@ fn rust_profile(
         _ => "check",
     }
     .into();
-    let features: Vec<_> = expanded_features(&cargo.packages, &selection.rust_features)
-        .into_iter()
-        .collect();
+    let all_features = expanded_features(&cargo.packages, &selection.rust_features);
     let profile_packages = cargo
         .packages
         .iter()
         .filter(|package| package.is_in_primary_workspace);
-    let identity_features: Vec<_> = expanded_features(profile_packages, &selection.rust_features)
+    // The features identify the profile, also for the traces that name it, so
+    // the other workspaces do not count.
+    let features: Vec<_> = expanded_features(profile_packages, &selection.rust_features)
         .into_iter()
         .collect();
     let host_target = compiled_host_target();
@@ -5052,11 +5057,10 @@ fn rust_profile(
         &host_target,
         &selected_target,
         &selection.rust_features,
-        &identity_features,
+        &features,
         &selection.rust_targets,
         &selection.rust_mode,
     );
-    let expanded_profile_features = features.clone();
     let mut profile_properties = properties(json!({
         "analysis": "syntax",
         "analysis_backend": "static-syntax",
@@ -5097,7 +5101,7 @@ fn rust_profile(
         "effective_target": selected_target,
         "host_target": host_target,
         "requested_features": selection.rust_features,
-        "expanded_features": expanded_profile_features,
+        "expanded_features": all_features,
         "configured_targets": selection.rust_targets,
         "rust_mode": selection.rust_mode,
         "build_scripts_executed": false,

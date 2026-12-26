@@ -37,8 +37,9 @@ pub(crate) struct Package {
     /// The workspace that has the package as a member, or else the first one
     /// that uses it. Set once all workspaces are known.
     pub workspace_index: usize,
-    /// No workspace has the package for itself; the packages that depend on it
-    /// build it. Set with `workspace_index`.
+    /// No workspace has the package for itself, so all packages that depend on
+    /// it decide its features. Not set when the primary workspace builds it,
+    /// unless it is the root of that workspace. Set with `workspace_index`.
     pub is_shared: bool,
     /// All targets are analyzed with the features of the package itself.
     /// Otherwise only the library is, as an active dependent builds it. Set with

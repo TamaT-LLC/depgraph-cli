@@ -25,6 +25,9 @@ pub(crate) struct CargoWorkspace {
     pub manifest_path: String,
     /// `cargo metadata` succeeded; otherwise the manifests were parsed.
     pub metadata_succeeded: bool,
+    /// How the workspace builds its packages, whichever others use them too.
+    pub feature_resolver: Option<u8>,
+    pub cfg_profile_overrides: BTreeSet<String>,
 }
 
 pub(crate) struct CargoWorkspaces {
@@ -133,18 +136,28 @@ pub(crate) fn resolve_cargo_workspaces(
             let mut user_workspaces = std::mem::take(&mut resolved.user_workspaces);
             user_workspaces.push(index);
             if package.workspace_member && !resolved.workspace_member {
-                if primary_package_dirs.contains(&package.rel_dir) {
-                    // `cargo metadata` writes requirements in another form, which
-                    // would change the IDs of what the primary workspace uses.
-                    package.dependencies = std::mem::take(&mut resolved.dependencies);
-                }
-                *resolved = package;
+                *resolved = if primary_package_dirs.contains(&package.rel_dir) {
+                    // `cargo metadata` names some targets and requirements in
+                    // another way than the manifest, which would change the IDs
+                    // of what the primary workspace builds.
+                    Package {
+                        workspace_member: true,
+                        workspace_index: index,
+                        feature_resolver: package.feature_resolver,
+                        cfg_profile_overrides: package.cfg_profile_overrides,
+                        ..resolved.clone()
+                    }
+                } else {
+                    package
+                };
             }
             resolved.user_workspaces = user_workspaces;
         }
         workspaces.push(CargoWorkspace {
             manifest_path: workspace_root.rel_path.clone(),
             metadata_succeeded: workspace.metadata_succeeded,
+            feature_resolver: workspace_document_resolver(workspace_root),
+            cfg_profile_overrides: workspace_cfg_profile_overrides(workspace_root),
         });
         record_lockfile(&mut lockfiles, &workspace.lock);
         locks.push(workspace.lock);
@@ -154,8 +167,12 @@ pub(crate) fn resolve_cargo_workspaces(
     let mut package_lock_paths = Vec::new();
     for mut package in resolved_packages.into_values() {
         package.is_in_primary_workspace = primary_package_dirs.contains(&package.rel_dir);
-        package.is_shared =
-            !package.workspace_member || shared_manifests.contains(package.manifest_path.as_str());
+        package.is_shared = if package.is_in_primary_workspace {
+            shared_manifests.contains(package.manifest_path.as_str())
+                && package.manifest_path == workspaces[0].manifest_path
+        } else {
+            !package.workspace_member || shared_manifests.contains(package.manifest_path.as_str())
+        };
         // A shared package is analyzed like a workspace of its own. Those of the
         // primary workspace stay dependencies, as they have always been read.
         package.is_analysis_root =

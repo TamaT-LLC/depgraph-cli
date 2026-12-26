@@ -4875,6 +4875,80 @@ fn issue_795_the_primary_workspace_keeps_the_ids_of_the_dependencies_it_builds()
 }
 
 #[test]
+fn issue_795_the_profile_of_one_user_does_not_affect_another() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    for (name, tail) in [
+        ("bbb", "[profile.dev]\ndebug-assertions = false\n"),
+        ("ccc", ""),
+    ] {
+        write_independent_package(
+            &temp.path().join(name),
+            name,
+            &format!("[dependencies]\nshared = {{ path = \"../shared\" }}\n{tail}"),
+        );
+    }
+    write_independent_package(&temp.path().join("shared"), "shared", "");
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["aaa/src/lib.rs", "ccc/src/lib.rs", "shared/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_another_workspace_does_not_change_what_the_primary_one_builds() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nshared = { path = \"shared\" }\n[workspace]\nexclude = [\"shared\", \"tool\"]\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "[features]\nserver = []\n");
+    fs::write(
+        shared.join("src/lib.rs"),
+        "#[cfg(not(feature = \"server\"))]\npub fn run() { helper(); }\n#[cfg(not(feature = \"server\"))]\nfn helper() {}\n",
+    )
+    .unwrap();
+    let tool = temp.path().join("tool");
+    write_independent_package(
+        &tool,
+        "tool",
+        "[dependencies]\nshared = { path = \"../shared\", features = [\"server\"] }\n[features]\ndefault = [\"slow\"]\nslow = []\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["shared/src/lib.rs", "src/lib.rs", "tool/src/lib.rs"])
+    );
+    assert_eq!(result.profile.features, ["default"]);
+}
+
+#[test]
+fn issue_795_the_primary_workspace_keeps_the_target_names_of_what_it_builds() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nshared = { path = \"shared\" }\n[workspace]\nexclude = [\"shared\"]\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "[workspace]\n");
+    fs::write(shared.join("build.rs"), "fn main() {}\n").unwrap();
+    let result = scan(temp.path()).unwrap();
+    let build_scripts: Vec<_> = result
+        .nodes
+        .iter()
+        .map(|node| node.locator.as_str())
+        .filter(|locator| locator.starts_with("cargo-target:") && locator.contains("custom-build"))
+        .collect();
+    assert_eq!(
+        build_scripts,
+        ["cargo-target:shared@0.1.0#shared:custom-build:build-script-shared"]
+    );
+}
+
+#[test]
 fn issue_795_a_shared_package_turns_on_features_for_each_workspace_that_uses_it() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(&temp.path().join("aaa"), "aaa", "");

@@ -1838,12 +1838,11 @@ fn resolve_package_features(
                 }
                 // The package is analyzed as its own workspace builds it. A
                 // dependent that this workspace does not build must not change
-                // its cfg, unless the package is shared. The primary workspace is the
-                // exception, so that the calls it makes with the features it
-                // turns on are resolved.
+                // its cfg, unless the package is shared. The primary workspace
+                // is the exception, so that the calls it makes with the
+                // features it turns on are resolved.
                 let dependency_package = &packages[dependency_index];
-                if dependency_package.is_analysis_root
-                    && !dependency_package.is_shared
+                if !dependency_package.is_shared
                     && !package
                         .user_workspaces
                         .contains(&dependency_package.workspace_index)

@@ -602,7 +602,12 @@ fn sanitize_manifest(
     // not declare one. Seal a standalone Cargo root and the manifest at the top
     // as workspaces of their own so that lookup cannot escape the worker-owned
     // project subtree.
-    if (cargo_root || ledger == "Cargo.toml") && value.get("workspace").is_none() {
+    let names_its_workspace = value
+        .get("package")
+        .is_some_and(|package| package.get("workspace").is_some());
+    if (cargo_root || (ledger == "Cargo.toml" && !names_its_workspace))
+        && value.get("workspace").is_none()
+    {
         value
             .as_table_mut()
             .ok_or_else(|| failure(ledger, "manifest root is not a TOML table"))?

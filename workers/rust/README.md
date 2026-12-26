@@ -62,7 +62,10 @@ Each package keeps the features of its own workspace there: a dependent in
 another workspace does not turn features on or off. There are two exceptions:
 the primary workspace adds the features that it asks for, and a package that
 belongs to its dependents, or whose workspace is not in the model, takes the
-features from all its dependents.
+features from all its dependents. What the primary workspace builds takes no
+features from other workspaces, except when its root is itself such a package.
+A package that it uses by path and that has its own `[workspace]` also gets its own
+default features.
 
 A package that is both a workspace of its own and a path dependency of another
 one is read through its own manifest. When a package has no `Cargo.lock` of its
