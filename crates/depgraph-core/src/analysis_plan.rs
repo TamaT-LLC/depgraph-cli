@@ -2362,15 +2362,6 @@ fn manifest_owner_rank(kind: AnalysisUnitKind) -> u8 {
     }
 }
 
-/// Members of a workspace also list its root manifest, so compare the directory.
-/// A root without sources stays unknown: its exports can lead to any member.
-fn web_project_at<'a>(units: &'a [AnalysisUnit], manifest_path: &str) -> Option<&'a AnalysisUnit> {
-    units.iter().find(|unit| {
-        unit.kind == AnalysisUnitKind::WebProject
-            && unit.unit_root == parent_directory(manifest_path)
-    })
-}
-
 fn resolve_manifest_dependency(
     raw: &RawDependency,
     manifest: &ParsedManifest,
@@ -2421,14 +2412,25 @@ fn resolve_manifest_dependency(
         && let Some(manifest_path) =
             relative_manifest_path(manifest.adapter, &manifest.path, local_path)
         // Yarn matches the name, and counts a path from the workspace root.
-        && (raw.workspace_name.is_none() || web_project_at(units, &manifest_path).is_some())
+        && (raw.workspace_name.is_none()
+            || units.iter().any(|unit| {
+                unit.adapter == AnalysisAdapter::Web
+                    && unit.unit_root == parent_directory(&manifest_path)
+            }))
     {
         target = match manifest.adapter {
             AnalysisAdapter::Rust => manifest_to_package_id.get(&manifest_path).cloned(),
             AnalysisAdapter::Go => manifest_to_go_module_id.get(&manifest_path).cloned(),
-            AnalysisAdapter::Web => {
-                web_project_at(units, &manifest_path).map(|unit| unit.id.clone())
-            }
+            // Members of a workspace also list its root manifest, so compare
+            // the directory. A root without sources stays unknown: its exports
+            // can lead to any member.
+            AnalysisAdapter::Web => units
+                .iter()
+                .find(|unit| {
+                    unit.kind == AnalysisUnitKind::WebProject
+                        && unit.unit_root == parent_directory(&manifest_path)
+                })
+                .map(|unit| unit.id.clone()),
         };
         resolution = if target.is_some() {
             AnalysisDependencyResolution::Resolved

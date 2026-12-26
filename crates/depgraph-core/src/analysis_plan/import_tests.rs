@@ -447,6 +447,7 @@ fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
         ("../", "ext/index.ts", Some("ext")),
         ("..", "ext/index.ts", Some("ext")),
         ("file:..", "ext/other/index.ts", None),
+        ("workspace:..", "ext/other/index.ts", None),
     ] {
         let temp = tempfile::tempdir()?;
         let app = json!({"name": "app", "dependencies": {"shared": specifier}});
@@ -454,7 +455,11 @@ fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
         write(temp.path(), "ext/package.json", root)?;
         write(temp.path(), "ext/app/package.json", &app.to_string())?;
         write(temp.path(), "ext/app/index.ts", "export {};\n")?;
-        write(temp.path(), "ext/other/package.json", r#"{"name":"other"}"#)?;
+        write(
+            temp.path(),
+            "ext/other/package.json",
+            r#"{"name":"shared"}"#,
+        )?;
         write(temp.path(), source, "export {};\n")?;
         let plan = plan(temp.path())?;
         let [shared] = references(executable(&plan, "ext/app"), "shared")[..] else {
