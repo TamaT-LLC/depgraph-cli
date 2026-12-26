@@ -35,13 +35,16 @@ pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
     let mut imports = Vec::new();
     collect_code(text, &mut imports)?;
     for part in template_of(text).split("</script") {
-        let mut scripts = part.split("<script");
-        for call in scripts.next().into_iter().flat_map(loader_calls) {
-            collect_code(call, &mut imports)?;
-        }
-        for (tag, body) in scripts.filter_map(|script| script.split_once('>')) {
+        let (markup, scripts) = part.split_once("<script").unwrap_or((part, ""));
+        collect_loader_calls(markup, &mut imports)?;
+        for script in scripts.split("<script") {
+            let (tag, body) = script.split_once('>').unwrap_or((script, ""));
             imports.extend(bundled_script_source(&attributes(tag)));
-            collect_code(body, &mut imports)?;
+            if tag.ends_with('/') {
+                collect_loader_calls(body, &mut imports)?;
+            } else {
+                collect_code(body, &mut imports)?;
+            }
         }
     }
     finish(imports)
@@ -55,21 +58,19 @@ fn template_of(text: &str) -> &str {
         .map_or(text, |(_, template)| template)
 }
 
-/// The code from each call such as `import("./a")` up to the next one.
-fn loader_calls(template: &str) -> impl Iterator<Item = &str> {
-    ["import", "require"].into_iter().flat_map(move |loader| {
-        let starts: Vec<_> = template
-            .match_indices(loader)
-            .map(|(start, _)| start)
-            .chain([template.len()])
-            .collect();
-        let calls: Vec<_> = starts
-            .windows(2)
-            .map(|range| &template[range[0]..range[1]])
-            .filter(|call| call[loader.len()..].trim_start().starts_with('('))
-            .collect();
-        calls
-    })
+/// Reads each call such as `import("./a")` on its own, up to the next one.
+fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
+    for loader in ["import", "require"] {
+        let mut end = markup.len();
+        for (start, _) in markup.rmatch_indices(loader) {
+            let arguments = markup[start + loader.len()..].trim_start();
+            if arguments.starts_with('(') {
+                collect_code(&markup[start..end], imports)?;
+                end = start;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The names and the values, without quotes, of the attributes in a tag.
@@ -554,7 +555,8 @@ import Card from "./Card.astro";
 // Don't use import("./in-comment").
 ---
 <p>it's</p>
-{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}
+{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}
+<script src="./self-closing.ts" /><p>it's</p>{import("./after-script")}
 <script>import { track } from "./track"; import "./effect";</script>
 <script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>
 <script src="/src/root.ts?a=1&amp;b=2"></script>
@@ -571,11 +573,14 @@ import Card from "./Card.astro";
                 "$ui/my client.ts",
                 "./Card.astro",
                 "./after-comment",
+                "./after-script",
                 "./compared",
                 "./double.ts",
                 "./effect",
                 "./hoisted.ts",
+                "./import-map",
                 "./lazy",
+                "./self-closing.ts",
                 "./single.ts",
                 "./template",
                 "./track",
