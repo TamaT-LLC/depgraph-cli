@@ -2171,6 +2171,12 @@ snapshots:
   const others = ["pnpm:@types/react@18.3.1", "pnpm:react@18.3.1"];
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${snapshots}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${snapshots}${packages}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // js-yaml writes a long key as `? key`.
+  const longKey = `react-dom@18.3.1(${"p".repeat(1_024)}@1.0.0)`;
+  const longSnapshots = snapshots.replace(/ {2}react-dom.*:\n {4}dep/u, `  ? ${longKey}\n  : dep`);
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${longSnapshots}`), [others[0], `pnpm:${longKey}`, others[1]]);
+  const unmerged = snapshots.replace("  '@types", "<<<<<<< HEAD\n=======\n>>>>>>> branch\n  '@types");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unmerged}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
   // Before version 9, `packages` lists the installs.
   assert.deepEqual(await instances(`lockfileVersion: '6.0'\n\n${packages}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
 });

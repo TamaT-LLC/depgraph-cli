@@ -1180,11 +1180,19 @@ function hasEmptyYamlValue(line: string): boolean {
 /** The lines below each top-level `section:`, without blank lines and comment lines. */
 function pnpmSectionLines(lines: readonly string[], section: string): readonly string[] {
   const kept = lines.filter((line) => !pnpmIgnorableLine(line));
-  const starts = kept.flatMap((line, index) => /^\S/u.test(line) ? [index] : []);
+  // A marker of an unfinished merge does not end a section.
+  const starts = kept.flatMap((line, index) => /^[\w"'-]/u.test(line) ? [index] : []);
   return starts
     .map((start, position) => kept.slice(start, starts[position + 1]))
     .filter(([key = ""]) => key.startsWith(`${section}:`) && hasEmptyYamlValue(key))
     .flatMap(([, ...below]) => below);
+}
+
+/** The key of a nested block. pnpm writes one of more than 1,024 characters as `? key`. */
+function pnpmBlockKey(line: string): string | undefined {
+  const explicit = line.match(/^\s{2,}\?\s+(\S.*?)\s*$/u)?.[1];
+  if (explicit !== undefined || !/^\s{2,}/u.test(line) || !hasEmptyYamlValue(line)) return explicit;
+  return line.match(YAML_KEY)?.[0].replace(/\s*:$/u, "");
 }
 
 /**
@@ -1194,9 +1202,7 @@ function pnpmSectionLines(lines: readonly string[], section: string): readonly s
  */
 function pnpmInstanceKeys(lines: readonly string[]): string[] {
   const snapshots = pnpmSectionLines(lines, "snapshots");
-  return (snapshots.length > 0 ? snapshots : lines)
-    .filter((line) => /^\s{2,}/u.test(line) && hasEmptyYamlValue(line))
-    .map((line) => line.match(YAML_KEY)![0].replace(/\s*:$/u, ""));
+  return (snapshots.length > 0 ? snapshots : lines).flatMap((line) => pnpmBlockKey(line) ?? []);
 }
 
 function indentOf(line: string): number {
