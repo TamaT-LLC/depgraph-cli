@@ -110,6 +110,8 @@ export interface PackageInstallSelection {
   externalInstances: readonly LockInstance[];
   /** The dependency is declared as local (`workspace:`, `file:`, `link:`, or `portal:`), so it means these packages. */
   declaredLocal: boolean;
+  /** The importer's `link:../lib` in the lockfile, when no package is there. */
+  lockedLink?: string;
   precision: "exact" | "overapprox" | "heuristic";
   reason: string | null;
 }
@@ -285,7 +287,9 @@ export function selectPackageInstallCandidates(
   if (declared !== null) {
     const installRange = owner.dependencies.get(name)?.installRange ?? declared;
     const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importer, name));
-    const imported = importerSelection(scoped?.lockInstances, { owner, name, installRange }, lockedImport, scoped?.overrides);
+    const request = { owner, name, installRange };
+    const imported = linkedImporterSelection(workspace.packages, request, lockedImport, scoped?.overrides)
+      ?? importerSelection(scoped?.lockInstances, request, lockedImport, scoped?.overrides);
     if (imported !== null) return imported;
   }
   const localMatches = declared === null
@@ -447,6 +451,68 @@ function importerSelection(
   const externalInstances = importedInstances(lockInstances, request.name, imported);
   if (reason === null || externalInstances.length !== 1) return null;
   return { workspacePackages: [], externalInstances, declaredLocal: false, precision: "exact", reason };
+}
+
+/** The directory in an importer's `link:../lib`, or in `file:packages/lib(peer@1.0.0)`, which starts at the lockfile. */
+function linkedDirectory({ owner, name }: InstallRequest, imported: PnpmImporterResolution): string | undefined {
+  const [, protocol, reference] = lockedPackage(name, imported.version).version.match(/^(link|file):(.+?)(?:\([^/]*@.*)?$/u) ?? [];
+  if (reference === undefined) return undefined;
+  const base = protocol === "link" ? "." : path.relative(owner.relativePath, owner.workspaceRoot);
+  return path.resolve(owner.absolutePath, base, reference);
+}
+
+function isInsideDirectory(directory: string, target: string): boolean {
+  return target.startsWith(`${path.resolve(directory)}${path.sep}`);
+}
+
+/**
+ * The package of the repository that the importer's own lock entry links to,
+ * whatever the manifest says: a `catalog:`, a range with `linkWorkspacePackages`,
+ * or an override. `null` leaves the choice to the other rules: a `file:` can lead
+ * to an archive, and a link into a package means the directory that it publishes.
+ */
+function linkedImporterSelection(
+  packages: readonly PackageRecord[],
+  request: InstallRequest,
+  imported: PnpmImporterResolution | undefined,
+  overrides: PnpmOverrides | undefined,
+): PackageInstallSelection | null {
+  if (imported === undefined) return null;
+  const directory = linkedDirectory(request, imported);
+  const reason = importerSelectionReason(imported.specifier, request, overrides);
+  if (directory === undefined || reason === null) return null;
+  return linkedPackageSelection(packages, request, imported, directory, reason);
+}
+
+function linkedPackageSelection(
+  packages: readonly PackageRecord[],
+  request: InstallRequest,
+  { specifier, version }: PnpmImporterResolution,
+  directory: string,
+  reason: string,
+): PackageInstallSelection | null {
+  const linked = packages.find((record) => path.resolve(record.absolutePath) === directory);
+  if (linked === undefined) return missingLinkSelection(packages, request, version, directory);
+  if (contradictsRange(linked.version, rangeOfSpecifier(specifier))) return null;
+  return { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason };
+}
+
+function missingLinkSelection(
+  packages: readonly PackageRecord[],
+  { name }: InstallRequest,
+  version: string,
+  directory: string,
+): PackageInstallSelection | null {
+  const isPublishedDirectory = packages.some((record) => record.name === name && isInsideDirectory(record.absolutePath, directory));
+  if (!version.startsWith("link:") || isPublishedDirectory) return null;
+  return {
+    workspacePackages: [],
+    externalInstances: [],
+    declaredLocal: true,
+    lockedLink: version,
+    precision: "heuristic",
+    reason: "explicit_local_package_target_not_found",
+  };
 }
 
 async function loadManifest(root: string, file: string): Promise<{ manifest: Record<string, unknown> | null; source?: string | null; issue?: WorkspaceIssue }> {

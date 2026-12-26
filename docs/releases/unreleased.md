@@ -33,3 +33,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `package.json` に書いたワークスペース内のパッケージへの依存（`workspace:*` など）を、import していても `unused-dependency` と報告していた誤りを直しました。`dist` などの入口をまだビルドしていないパッケージの import も使用と数えます。テストだけが import する依存は、`test-only-dependency` になります。使用はリポジトリ全体で数えます。
 - `package.json` の `imports` に書いた `#` で始まる名前や、`tsconfig.json` の `paths` に書いた別の名前だけで import する依存は、今も `unused-dependency` と報告します。`"ui": "workspace:@demo/ui@*"` のように別の名前で宣言した依存も同じです。
+
+## pnpm の lockfile が `link:` で示す依存を、ワークスペースのパッケージに結び付ける
+
+- `pnpm-lock.yaml` の importer が `version: link:../lib` と書く依存を、`package.json` の書き方によらず、その場所のパッケージに結び付けます（#720）。これまでは、`catalog:` と `linkWorkspacePackages: true` の範囲では内部と外部の両方が候補になり、`overrides` で `workspace:` に置き換えた依存は外部になっていました。
+- `file:packages/lib(...)` と書かれた依存（injected）も同じです。
+- その場所にパッケージがないときは、理由 `explicit_local_package_target_not_found` の未解決にします。`link:../lib/dist` のようにパッケージの中のディレクトリを指すときの結果は変わりません。
