@@ -2,6 +2,7 @@ import { commentModuleRequests, externalDeclarationRequests, loadExternalDeclara
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
+import { isStyleFile, stylesNamingOtherFiles } from "./style-files";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, readUtf8Within, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
@@ -3256,6 +3257,12 @@ export async function scan(
       const relative = normalizeRelative(path.relative(root, file));
       return analysisSourcePaths?.has(relative) === true || analysisAuxiliaryPaths?.has(relative) === true;
     });
+  const styleFiles = allFiles.filter((file) => (
+    isStyleFile(file)
+    && !routeFiles.has(path.resolve(file))
+    && (analysisAuxiliaryPaths?.has(normalizeRelative(path.relative(root, file))) ?? true)
+  ));
+  const inventoriedFiles = [...scanFiles, ...await stylesNamingOtherFiles(root, styleFiles)];
   const availableCompilerPaths = new Set(sourceFiles
     .filter((file) => TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase()))
     .map((file) => normalizeRelative(path.relative(root, file))));
@@ -3486,8 +3493,8 @@ export async function scan(
     });
   }
   const resolveReference = createModuleReferenceResolver(allFiles);
-  progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
-  for (const file of scanFiles) {
+  progress.start("syntax_dependency_resolution", { source_files: inventoriedFiles.length });
+  for (const file of inventoriedFiles) {
     const relative = normalizeRelative(path.relative(root, file));
     const generated = /^routeTree\.gen\./u.test(path.basename(file));
     const node = graph.fileNode(file, generated);
@@ -3600,7 +3607,7 @@ export async function scan(
       graph.countSite(relative, resolution.status);
     }
   }
-  progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
+  progress.complete("syntax_dependency_resolution", { source_files: inventoriedFiles.length });
 
   progress.start("typescript_semantic_refinement", {
     dependency_sites: nativeTypeScript.dependencyGraph.sites.length,

@@ -24,6 +24,7 @@ The existing resolution statuses and reasons distinguish different limitations:
 | Case | Reported category or reason |
 | --- | --- |
 | Markdown, HTML, or custom unparsed extension | `web.unsupported_file_kind`; file reason `unsupported_file_kind` |
+| `.css`, `.less`, `.sass`, or `.scss` file that names another file or package with a literal `@import`, `@use`, `@forward`, `@reference`, `@plugin`, or `@config` (#750) | Same as the row above. A style file without such a rule is not counted, because nothing is missing from the graph |
 | Parser failure or unsupported static interpretation | `web.unsupported_syntax` or the existing specific config diagnostic |
 | Missing declaration for a present asset | `asset_type_declaration_unavailable` |
 | Dynamic or ambiguous dependency | `candidates` or `unresolved`, with the existing site-specific reason |

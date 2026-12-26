@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { isStyleFile } from "./style-files";
 import { isTypeScriptConfigPath, normalizeRelative, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { type LockfileReads, parseLockfileProjectionQueries } from "./lockfile-witness";
 import { compareUtf8 } from "./types";
@@ -78,6 +79,7 @@ function isAnalysisAuxiliaryPath(relativePath: string): boolean {
   const basename = path.basename(relativePath);
   return ANALYSIS_AUXILIARY_BASENAMES.has(basename)
     || isTypeScriptConfigPath(relativePath)
+    || isStyleFile(relativePath)
     || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(basename);
 }
 
@@ -431,6 +433,8 @@ export async function validateAnalysisUnitForRoot(
   for (const relative of [...request.context_paths, ...request.source_paths, ...request.auxiliary_paths]) {
     if (seen.has(relative)) continue;
     seen.add(relative);
+    // The inventory leaves out symbolic links, and a unit can do without a style.
+    if (!inventory.has(relative) && isStyleFile(relative)) continue;
     if (!inventory.has(relative)) throw new Error(`analysis unit path ${relative} is absent from the repository inventory`);
     uniquePaths.push(relative);
   }

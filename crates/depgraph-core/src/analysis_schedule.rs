@@ -1039,6 +1039,11 @@ fn collect_auxiliary_paths_by_unit<'a>(
             }
         }
     }
+    if adapter == AnalysisAdapter::Web {
+        for style in inventory.iter().filter(|path| is_web_style_path(path)) {
+            relevant_paths.entry(style.as_str()).or_default();
+        }
+    }
     for path in inventory {
         let Some(reader) = relevant_paths.get(path.as_str()) else {
             continue;
@@ -1064,6 +1069,18 @@ fn is_web_framework_config_path(path: &str) -> bool {
 /// Configs that can also declare virtual routes, which are semantic output.
 fn is_web_route_config_path(path: &str) -> bool {
     matches!(web_config_stem(path), Some("vite" | "tanstack" | "router"))
+}
+
+/// Styles that the Web worker checks for references that it does not follow.
+fn is_web_style_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    // A name such as `.css` has no extension for the worker.
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && ["css", "less", "sass", "scss"]
+                .iter()
+                .any(|style| extension.eq_ignore_ascii_case(style))
+    })
 }
 
 fn web_config_stem(path: &str) -> Option<&str> {
@@ -2075,6 +2092,56 @@ mod tests {
                 "{phase}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn first_syntax_batch_of_a_web_unit_owns_its_styles() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for (path, text) in [
+            ("package.json", r#"{"name":"root","workspaces":["app"]}"#),
+            ("app/package.json", r#"{"name":"app"}"#),
+            ("app/a.ts", "import './a.css';"),
+            ("app/b.ts", "export const b = 1;"),
+            ("app/a.css", "@import './b.css';"),
+            ("app/.css", "@import './b.css';"),
+            ("app/notes.txt", "note"),
+            ("outside.scss", "@use './b';"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent"))?;
+            std::fs::write(file, text)?;
+        }
+        let mut config = crate::Config::default();
+        config.scan.max_unit_source_files = 1;
+        let plan = plan_analysis_units(root, &config, None)?;
+        let app = plan
+            .executable_units()
+            .into_iter()
+            .find(|unit| unit.unit_root == "app")
+            .expect("app package");
+        let styles = |stage| -> Result<Vec<Vec<String>>> {
+            Ok(
+                source_batch_requests(root, &config, &plan, app, stage, None)?
+                    .iter()
+                    .map(|request| {
+                        let paths = request["auxiliary_paths"].as_array().expect("paths");
+                        paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|path| !path.ends_with(".json"))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            styles("syntax")?,
+            [vec!["app/a.css".to_owned()], Vec::new()]
+        );
+        assert_eq!(styles("semantic")?, [Vec::<String>::new(), Vec::new()]);
         Ok(())
     }
 
