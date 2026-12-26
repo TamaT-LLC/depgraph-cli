@@ -1573,6 +1573,24 @@ test("Yarn fallback locators are independent of descriptor order and checkout pa
   assert.ok(!first?.properties.locator.includes(parent));
 });
 
+test("Yarn local targets are read below a checkout with punctuation in its name", async (context) => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-yarn-checkout-name-"));
+  context.after(async () => rm(parent, { recursive: true, force: true }));
+  await Promise.all(["my-app", "my.app (1)"].map(async (name) => {
+    const root = path.join(parent, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "package.json"), JSON.stringify({ name: "checkout-name", packageManager: "yarn@4.0.0", dependencies: { twin: "^1.0.0" } })),
+      // The path of another checkout with the same name, as `/var` and `/private/var` give on macOS.
+      writeFile(path.join(root, "yarn.lock"), `"twin@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "twin@portal:/elsewhere/${name}/packages/twin"\n`),
+    ]);
+    const result = await run(`yarn-checkout-${name}`, root);
+    const twin = result.events.find((event) => event.node?.kind === "external_system" && event.node.display_name === "twin")?.node;
+    assert.match(twin?.properties.locator, /\.\/packages\/twin$/u, name);
+    assert.doesNotMatch(twin.properties.locator, /elsewhere/u, name);
+  }));
+});
+
 test("pnpm peer contexts remain separate lock instances and graph nodes", async () => {
   const result = await run("pnpm-peer-contexts", `${managerFixtures}/pnpm-peer`);
   const nodes = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node]));
