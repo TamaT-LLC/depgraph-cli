@@ -77,7 +77,7 @@ fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
         let mut end = markup.len();
         for (start, _) in markup.rmatch_indices(loader) {
             let arguments = markup[start + loader.len()..].trim_start();
-            if arguments.starts_with('(') {
+            if arguments.starts_with('(') || arguments.starts_with(".meta.glob") {
                 collect_code(&markup[start..end], imports)?;
                 end = start;
             }
@@ -207,7 +207,8 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
 }
 
 /// The directories, up to the first special character, that hold the files of
-/// `import.meta.glob`. Patterns from the project root stay in the same project.
+/// `import.meta.glob`. Each ends with `/`, and starts with `/` when it is
+/// relative to the project root.
 fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
     let [dot, meta, second_dot, glob, rest @ ..] = after_import else {
         return Vec::new();
@@ -215,21 +216,33 @@ fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
     if !(dot.punct(b'.') && meta.word("meta") && second_dot.punct(b'.') && glob.word("glob")) {
         return Vec::new();
     }
-    let arguments = rest
+    // Type arguments, as in `glob<Page>("./*.ts")`, can hold strings too.
+    let Some(open) = rest.windows(2).position(|pair| {
+        pair[0].punct(b'(') && (matches!(pair[1], Token::Literal(_)) || pair[1].punct(b'['))
+    }) else {
+        return Vec::new();
+    };
+    rest[open + 1..]
         .iter()
-        .skip_while(|token| !matches!(token, Token::Literal(_)))
-        .take_while(|token| matches!(token, Token::Literal(_)) || token.punct(b','));
-    arguments
+        .skip_while(|token| token.punct(b'['))
+        .take_while(|token| matches!(token, Token::Literal(_)) || token.punct(b','))
         .filter_map(|token| match token {
-            Token::Literal(pattern) if pattern.starts_with('.') => {
-                let fixed = pattern.split(['*', '?', '[', '{', '(']).next()?;
-                fixed
-                    .rsplit_once('/')
-                    .map(|(directory, _)| format!("{directory}/"))
-            }
+            Token::Literal(pattern) => glob_directory(pattern),
             _ => None,
         })
         .collect()
+}
+
+fn glob_directory(pattern: &str) -> Option<String> {
+    if pattern.starts_with("**") {
+        return Some("/".to_owned());
+    }
+    if !pattern.starts_with(['.', '/']) {
+        return None;
+    }
+    let fixed = pattern.split(['*', '?', '[', '{', '(', '\\']).next()?;
+    let (directory, _) = fixed.rsplit_once('/')?;
+    Some(format!("{directory}/"))
 }
 
 /// The module that the clause after `import` or `export` names.
@@ -619,7 +632,7 @@ mod tests {
             const deferred = import.defer('./deferred');
             const source = import.source('./source.wasm', {});
             const meta = import.meta('./meta-is-not-a-loader');
-            const pages = import.meta.glob<Page>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
+            const pages = import.meta.glob<Pick<Page, "default">>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -647,6 +660,7 @@ mod tests {
                 "./source.wasm",
                 "./static-template",
                 "./template-expression",
+                "/src/",
                 "actual-package",
                 "type-package"
             ]
@@ -692,7 +706,7 @@ import Card from "./Card.astro";
 // Don't use import("./in-comment").
 ---
 <p>it's</p>
-{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}
+{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}{import.meta.glob("./globbed/*.astro")}
 <script src="./self-closing.ts" /><p>it's</p>{import("./after-script")}
 <script>import { track } from "./track"; import "./effect";</script>
 <script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>
@@ -714,6 +728,7 @@ import Card from "./Card.astro";
                 "./compared",
                 "./double.ts",
                 "./effect",
+                "./globbed/",
                 "./hoisted.ts",
                 "./import-map",
                 "./lazy",

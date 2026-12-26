@@ -1996,6 +1996,7 @@ test("import.meta.glob reads the literal patterns and whether they are eager", (
     'import.meta.glob("./*.ts", options)',
     'import.meta.glob("./*.ts", { ...options })',
     'import.meta.glob("./*.ts", { base: "./a" })',
+    'import.meta.glob("./*.ts", { exhaustive: true })',
     'import.meta.glob("./*.ts", { eager })',
   ]) assert.equal(globOf(call), "dynamic_import lazy_imports computed", call);
   const other = extractDependencies("/repo/main.ts", "main.ts", "import.meta.glob; import.meta.globs('./*.ts'); vite.import.meta.glob('./*.ts');");
@@ -2009,6 +2010,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   const relatives = [
     "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts",
     "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "app/src/docs/LICENSE", "src/pages/outside.ts",
+    "shared/one.ts", "shared/one.test.ts",
   ];
   const files = relatives.map((relative) => path.join(root, relative));
   await Promise.all(files.map(async (file) => {
@@ -2033,6 +2035,9 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   assert.deepEqual(await sitesOf("/src/pages/*.ts", "!**/one.ts"), ["resolved ../pages/two.ts"]);
   assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
   assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
+  assert.deepEqual(await sitesOf("../\\[id\\]/*.(ts|js)"), ["resolved ./a.ts"]);
+  assert.deepEqual(await sitesOf("../../../shared/*.ts", "!**/*.test.ts"), ["resolved ../../../shared/one.ts"]);
+  assert.deepEqual(await sitesOf("/shared/one.ts"), ["resolved ../../../shared/one.ts"]);
   assert.deepEqual(await sitesOf("./missing/*.ts"), []);
   assert.deepEqual(await sitesOf("./*.ts", "@/pages/*.ts"), ["unresolved glob_alias_unsupported"]);
 });

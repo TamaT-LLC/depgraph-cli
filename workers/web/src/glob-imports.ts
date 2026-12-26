@@ -51,15 +51,16 @@ function literalPatterns(tokens: readonly GlobToken[]): string[] | null {
   return items.length > 0 && items.every(({ kind }) => STRING_KINDS.has(kind)) ? items.map(({ value }) => value) : null;
 }
 
+const FILE_OPTIONS: ReadonlySet<string> = new Set(["base", "exhaustive"]);
 const EAGER_VALUES: ReadonlyMap<SyntaxKind | undefined, boolean> = new Map([
   [SyntaxKind.TrueKeyword, true],
   [SyntaxKind.FalseKeyword, false],
 ]);
 
-/** `base` changes the files, and a spread can hold any option. */
+/** `base` and `exhaustive` change the files, and a spread can hold any option. */
 function isReadableObject(options: readonly GlobToken[]): boolean {
   return hasKindAt(options, 0, SyntaxKind.OpenBraceToken)
-    && !options.some(({ kind, value }) => kind === SyntaxKind.DotDotDotToken || value === "base");
+    && !options.some(({ kind, value }) => kind === SyntaxKind.DotDotDotToken || FILE_OPTIONS.has(value));
 }
 
 /** Whether the options load the files eagerly, or `null` when they cannot be read. */
@@ -95,21 +96,38 @@ export interface LocatedPattern {
 
 interface GlobDirectories {
   readonly source: string;
-  readonly projectRoot: string;
+  readonly repository: string;
+  /** The project root to use for matches that start with the text. */
+  readonly projectRootOf: (prefix: string) => string;
+}
+
+/** Vite escapes with a backslash and reads `(a|b)` as `@(a|b)`. `matchesGlob` does neither. */
+function portablePattern(pattern: string): string {
+  return pattern.replace(/\\(.)/gu, "[$1]").replace(/(?<![@!+*?[])\(/gu, "@(");
+}
+
+function fixedPrefix(pattern: string): string {
+  return /^[^*?[\]{}()!+@|]*/u.exec(pattern)![0];
 }
 
 function locatedPattern(isNegated: boolean, from: string, relative: string): LocatedPattern {
   const climbs = /^(?:\.\.\/)*/u.exec(relative)![0];
   const pattern = relative.slice(climbs.length);
-  return { isNegated, directory: path.resolve(from, climbs), pattern, prefix: /^[^*?[\]{}()!+@\\|]*/u.exec(pattern)![0] };
+  return { isNegated, directory: path.resolve(from, climbs), pattern, prefix: fixedPrefix(pattern) };
 }
 
-function locatePattern(text: string, { source, projectRoot }: GlobDirectories): LocatedPattern | null {
+function locateFromRoot(isNegated: boolean, pattern: string, { repository, projectRootOf }: GlobDirectories): LocatedPattern {
+  // An exclusion that starts with `**` applies everywhere, also outside the project.
+  if (isNegated && pattern.startsWith("**")) return locatedPattern(isNegated, repository, pattern);
+  const fromRoot = pattern.replace(/^\/+/u, "");
+  return locatedPattern(isNegated, projectRootOf(fixedPrefix(fromRoot)), fromRoot);
+}
+
+function locatePattern(text: string, directories: GlobDirectories): LocatedPattern | null {
   const isNegated = text.startsWith("!");
-  const pattern = isNegated ? text.slice(1) : text;
-  if (/^\.{1,2}\//u.test(pattern)) return locatedPattern(isNegated, source, path.posix.normalize(pattern));
-  if (/^(?:\/|\*\*)/u.test(pattern)) return locatedPattern(isNegated, projectRoot, pattern.replace(/^\/+/u, ""));
-  return null;
+  const pattern = portablePattern(text.replace(/^!/u, ""));
+  if (/^\.{1,2}\//u.test(pattern)) return locatedPattern(isNegated, directories.source, path.posix.normalize(pattern));
+  return /^(?:\/|\*\*)/u.test(pattern) ? locateFromRoot(isNegated, pattern, directories) : null;
 }
 
 function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: string): boolean {
@@ -124,16 +142,17 @@ export function locatePatterns(patterns: readonly string[], directories: GlobDir
   return located.every((item) => item !== null) ? located : null;
 }
 
+function isGlobbed(file: string, patterns: readonly LocatedPattern[]): boolean {
+  const matches = (isNegated: boolean): boolean => patterns.some((item) => item.isNegated === isNegated && matchesPattern(item, file));
+  return matches(false) && !matches(true);
+}
+
 /** The matching files, or `null` when there are more than `MAX_GLOB_MATCHES`. */
 export function globbedFiles(files: Iterable<string>, patterns: readonly LocatedPattern[]): string[] | null {
-  const matches = (file: string, isNegated: boolean): boolean => (
-    patterns.some((item) => item.isNegated === isNegated && matchesPattern(item, file))
-  );
   const matched: string[] = [];
   for (const file of files) {
-    if (!matches(file, false) || matches(file, true)) continue;
-    if (matched.length === MAX_GLOB_MATCHES) return null;
-    matched.push(file);
+    if (isGlobbed(file, patterns)) matched.push(file);
+    if (matched.length > MAX_GLOB_MATCHES) return null;
   }
   return matched;
 }

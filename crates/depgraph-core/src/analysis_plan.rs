@@ -2707,6 +2707,30 @@ fn add_static_source_imports(
             Vec::new()
         };
         for specifier in imports {
+            if adapter == AnalysisAdapter::Web
+                && let Some(directory) = globbed_directory(path, &owner.unit_root, &specifier)
+            {
+                let mut targets: Vec<_> = web_units_of_directory(&directory, units)
+                    .into_iter()
+                    .map(|id| (Some(id), AnalysisDependencyResolution::Resolved))
+                    .collect();
+                if targets.is_empty() {
+                    targets.push((None, AnalysisDependencyResolution::Unknown));
+                }
+                references
+                    .entry(owner_id.clone())
+                    .or_default()
+                    .extend(targets.into_iter().map(|(target_unit_id, resolution)| {
+                        AnalysisDependencyReference {
+                            target_unit_id,
+                            specifier: specifier.clone(),
+                            kind: AnalysisDependencyKind::SourceImport,
+                            resolution,
+                            evidence_path: Some(path.clone()),
+                        }
+                    }));
+                continue;
+            }
             let units_named = |package: &str| {
                 let scope = context
                     .web
@@ -2810,6 +2834,34 @@ fn add_static_source_imports(
         }
     }
     Ok(())
+}
+
+/// The directory of a specifier that ends with `/`, as `import.meta.glob` gives.
+fn globbed_directory(source: &str, unit_root: &str, specifier: &str) -> Option<String> {
+    let directory = specifier.strip_suffix('/')?;
+    if let Some(from_root) = specifier.strip_prefix('/') {
+        return join_relative(unit_root, from_root.trim_end_matches('/'));
+    }
+    let base = source.rsplit_once('/').map_or("", |(parent, _)| parent);
+    directory
+        .starts_with('.')
+        .then(|| join_relative(base, directory))
+        .flatten()
+}
+
+/// The unit that holds the directory, and the units below it.
+fn web_units_of_directory(directory: &str, units: &[AnalysisUnit]) -> BTreeSet<String> {
+    let owner = most_specific_executable(directory, AnalysisAdapter::Web, units);
+    let below = units.iter().filter(|unit| {
+        unit.is_executable()
+            && unit.adapter == AnalysisAdapter::Web
+            && is_within(&unit.unit_root, directory)
+    });
+    owner
+        .into_iter()
+        .chain(below)
+        .map(|unit| unit.id.clone())
+        .collect()
 }
 
 struct ExecutableUnitIndex<'a> {

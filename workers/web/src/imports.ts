@@ -3751,12 +3751,18 @@ export class ModuleResolver {
 
   /** The files, or the reason why they are unknown. */
   #filesOfGlob(patterns: readonly string[], sourceFile: string): string[] | string {
-    const located = locatePatterns(patterns, { source: path.dirname(sourceFile), projectRoot: this.#projectRootsOf(sourceFile)[0]! });
+    const roots = this.#projectRootsOf(sourceFile);
+    const files = [...this.#fileSet];
+    const located = locatePatterns(patterns, {
+      source: path.dirname(sourceFile),
+      repository: this.#root,
+      projectRootOf: (prefix) => roots.find((root) => files.some((file) => file.startsWith(path.join(root, prefix)))) ?? this.#root,
+    });
     if (located === null) return "glob_alias_unsupported";
     const key = JSON.stringify(located);
-    const files = this.#globbedFiles.get(key) ?? globbedFiles(this.#fileSet, located)?.sort(compareUtf8) ?? "glob_match_limit_exceeded";
-    this.#globbedFiles.set(key, files);
-    return files;
+    const matched = this.#globbedFiles.get(key) ?? globbedFiles(files, located)?.sort(compareUtf8) ?? "glob_match_limit_exceeded";
+    this.#globbedFiles.set(key, matched);
+    return matched;
   }
 
   #resolveCached(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
