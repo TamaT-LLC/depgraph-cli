@@ -411,6 +411,30 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
 }
 
 #[test]
+fn wrangler_toml_at_the_root_is_a_configuration_of_every_web_unit() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for (path, text) in [
+        ("package.json", r#"{"name":"root","workspaces":["app"]}"#),
+        ("app/package.json", r#"{"name":"app"}"#),
+        ("app/worker.ts", "export default {};"),
+        ("wrangler.toml", "main = 'app/worker.ts'"),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent"))?;
+        std::fs::write(path, text)?;
+    }
+    let plan = plan_analysis_units(root, &Config::default(), None)?;
+    let app = plan
+        .executable_units()
+        .into_iter()
+        .find(|unit| unit.unit_root == "app")
+        .expect("app package");
+    assert!(app.config_paths.contains(&"wrangler.toml".to_owned()));
+    Ok(())
+}
+
+#[test]
 fn cloudflare_workers_runtime_module_is_external_only_for_the_exact_specifier() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(

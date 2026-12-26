@@ -207,7 +207,7 @@ function hasProperty(source: string, key: string): boolean {
  * intentionally lexical: this keeps commented examples from becoming active
  * settings while avoiding any import or evaluation of project code.
  */
-function withoutComments(source: string): string {
+export function withoutComments(source: string): string {
   let result = "";
   let quote: "\"" | "'" | "`" | null = null;
   let escaped = false;

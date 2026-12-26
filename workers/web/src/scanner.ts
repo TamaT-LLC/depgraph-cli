@@ -95,6 +95,7 @@ import {
   type PackageRecord,
   type Workspace,
 } from "./workspace";
+import { workerEntryFiles } from "./worker-entries";
 import {
   analysisUnitLogicalProfileId,
   analysisUnitProfileId,
@@ -182,9 +183,11 @@ class GraphBuilder {
   readonly #fileNodesByPath = new Map<string, GraphNode>();
   readonly #typeScriptNodesByDefinitionKey = new Map<string, GraphNode>();
   readonly #workspace: Workspace;
+  readonly #entryFiles: ReadonlySet<string>;
 
-  constructor(workspace: Workspace) {
+  constructor(workspace: Workspace, entryFiles: ReadonlySet<string>) {
     this.#workspace = workspace;
+    this.#entryFiles = entryFiles;
   }
 
   addNode(node: GraphNode): GraphNode {
@@ -1158,6 +1161,7 @@ class GraphBuilder {
         package_id: owner.id,
         package_locator: owner.locator,
         generated,
+        ...(this.#entryFiles.has(absolute) ? { entry_point: true } : {}),
       },
     };
     this.#fileNodesByPath.set(absolute, node);
@@ -2893,7 +2897,7 @@ export async function scan(
     inventory_files: allFiles.length,
     workspace_packages: workspace.packages.length,
   });
-  const graph = new GraphBuilder(workspace);
+  const graph = new GraphBuilder(workspace, await workerEntryFiles(workspace, allFiles));
   if (process.versions.node !== "24.18.0") {
     graph.addDiagnostic({
       severity: "warning",
