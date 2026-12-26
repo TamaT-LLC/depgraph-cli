@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readUtf8, normalizeRelative } from "./fs";
+import { isWithinRoot, readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
@@ -286,10 +286,8 @@ export function selectPackageInstallCandidates(
   const importer = normalizeRelative(path.relative(owner.workspaceRoot, owner.relativePath));
   if (declared !== null) {
     const installRange = owner.dependencies.get(name)?.installRange ?? declared;
-    const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importer, name));
     const request = { owner, name, installRange };
-    const imported = linkedImporterSelection(workspace.packages, request, lockedImport, scoped?.overrides)
-      ?? importerSelection(scoped?.lockInstances, request, lockedImport, scoped?.overrides);
+    const imported = scoped === undefined ? null : importerSelection(workspace, scoped, request, pnpmImporterKey(importer, name));
     if (imported !== null) return imported;
   }
   const localMatches = declared === null
@@ -434,76 +432,40 @@ function importedInstances(
   return name === alias ? instances : instances.map((instance) => ({ ...instance, name }));
 }
 
-/**
- * The instance that the importer's own lock entry names. The entry counts only
- * while it still describes the manifest: its specifier is the declared range or
- * an override of it. A specifier semver cannot read (`catalog:`, a dist-tag)
- * is still proof; a version that contradicts its specifier marks a stale lock.
- */
-function importerSelection(
-  lockInstances: WorkspaceScope["lockInstances"] = new Map(),
-  request: InstallRequest,
-  imported: PnpmImporterResolution | undefined,
-  overrides: PnpmOverrides | undefined,
-): PackageInstallSelection | null {
-  if (imported === undefined) return null;
-  const reason = importerSelectionReason(imported.specifier, request, overrides);
-  const externalInstances = importedInstances(lockInstances, request.name, imported);
-  if (reason === null || externalInstances.length !== 1) return null;
-  return { workspacePackages: [], externalInstances, declaredLocal: false, precision: "exact", reason };
-}
-
 /** The directory in an importer's `link:../lib`, or in `file:packages/lib(peer@1.0.0)`, which starts at the lockfile. */
-function linkedDirectory({ owner, name }: InstallRequest, imported: PnpmImporterResolution): string | undefined {
+function linkedDirectory(root: string, { owner, name }: InstallRequest, imported: PnpmImporterResolution): string | undefined {
   const [, protocol, reference] = lockedPackage(name, imported.version).version.match(/^(link|file):(.+?)(?:\([^/]*@.*)?$/u) ?? [];
   if (reference === undefined) return undefined;
-  const base = protocol === "link" ? "." : path.relative(owner.relativePath, owner.workspaceRoot);
-  return path.resolve(owner.absolutePath, base, reference);
-}
-
-function isInsideDirectory(directory: string, target: string): boolean {
-  return target.startsWith(`${path.resolve(directory)}${path.sep}`);
+  return path.resolve(protocol === "link" ? owner.absolutePath : path.resolve(root, owner.workspaceRoot), reference);
 }
 
 /**
- * The package of the repository that the importer's own lock entry links to,
- * whatever the manifest says: a `catalog:`, a range with `linkWorkspacePackages`,
- * or an override. `null` leaves the choice to the other rules: a `file:` can lead
- * to an archive, and a link into a package means the directory that it publishes.
+ * The package of the repository that the entry links to: for a `catalog:`, a range
+ * with `linkWorkspacePackages`, or an override. `null` leaves the choice to the
+ * other rules: a `file:` can lead to an archive, and a link into a package means
+ * the directory that it publishes.
  */
-function linkedImporterSelection(
-  packages: readonly PackageRecord[],
-  request: InstallRequest,
-  imported: PnpmImporterResolution | undefined,
-  overrides: PnpmOverrides | undefined,
-): PackageInstallSelection | null {
-  if (imported === undefined) return null;
-  const directory = linkedDirectory(request, imported);
-  const reason = importerSelectionReason(imported.specifier, request, overrides);
-  if (directory === undefined || reason === null) return null;
-  return linkedPackageSelection(packages, request, imported, directory, reason);
-}
-
 function linkedPackageSelection(
-  packages: readonly PackageRecord[],
+  workspace: Workspace,
   request: InstallRequest,
-  { specifier, version }: PnpmImporterResolution,
-  directory: string,
+  imported: PnpmImporterResolution,
   reason: string,
 ): PackageInstallSelection | null {
-  const linked = packages.find((record) => path.resolve(record.absolutePath) === directory);
-  if (linked === undefined) return missingLinkSelection(packages, request, version, directory);
-  if (contradictsRange(linked.version, rangeOfSpecifier(specifier))) return null;
+  const directory = linkedDirectory(workspace.root, request, imported);
+  if (directory === undefined) return null;
+  const linked = packageAt(workspace, directory);
+  if (linked === undefined) return missingLinkSelection(workspace, request, imported.version, directory);
+  if (contradictsRange(linked.version, rangeOfSpecifier(imported.specifier))) return null;
   return { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason };
 }
 
 function missingLinkSelection(
-  packages: readonly PackageRecord[],
+  workspace: Workspace,
   { name }: InstallRequest,
   version: string,
   directory: string,
 ): PackageInstallSelection | null {
-  const isPublishedDirectory = packages.some((record) => record.name === name && isInsideDirectory(record.absolutePath, directory));
+  const isPublishedDirectory = workspace.packages.some((record) => record.name === name && isWithinRoot(record.absolutePath, directory));
   if (!version.startsWith("link:") || isPublishedDirectory) return null;
   return {
     workspacePackages: [],
@@ -513,6 +475,39 @@ function missingLinkSelection(
     precision: "heuristic",
     reason: "explicit_local_package_target_not_found",
   };
+}
+
+function installedInstanceSelection(
+  lockInstances: WorkspaceScope["lockInstances"],
+  { name }: InstallRequest,
+  imported: PnpmImporterResolution,
+  reason: string,
+): PackageInstallSelection | null {
+  const externalInstances = importedInstances(lockInstances, name, imported);
+  return externalInstances.length === 1
+    ? { workspacePackages: [], externalInstances, declaredLocal: false, precision: "exact", reason }
+    : null;
+}
+
+/**
+ * The package or instance that the importer's own lock entry names. The entry
+ * counts only while it still describes the manifest: its specifier is the declared
+ * range or an override of it. A specifier semver cannot read (`catalog:`, a
+ * dist-tag) is still proof; a version that contradicts its specifier marks a stale
+ * lock.
+ */
+function importerSelection(
+  workspace: Workspace,
+  { importerResolutions = new Map(), lockInstances, overrides }: WorkspaceScope,
+  request: InstallRequest,
+  importerKey: string,
+): PackageInstallSelection | null {
+  const imported = importerResolutions.get(importerKey);
+  if (imported === undefined) return null;
+  const reason = importerSelectionReason(imported.specifier, request, overrides);
+  if (reason === null) return null;
+  return linkedPackageSelection(workspace, request, imported, reason)
+    ?? installedInstanceSelection(lockInstances, request, imported, reason);
 }
 
 async function loadManifest(root: string, file: string): Promise<{ manifest: Record<string, unknown> | null; source?: string | null; issue?: WorkspaceIssue }> {
