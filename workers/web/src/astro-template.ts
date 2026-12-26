@@ -36,10 +36,9 @@ const UNPROCESSED_SCRIPT_ANCESTORS: ReadonlySet<string> = new Set(["svg", "noscr
 const UNBUNDLED_SCRIPT_SOURCE = /^(?:\/(?!src\/)|https?:|data:|$)/iu;
 const MODULE_LOAD_KEYWORD = /\b(?:import|export|require)\b/u;
 /** The property of an attribute that holds its code. */
-const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], "name" | "value" | "raw">> = {
+const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], "name" | "value">> = {
   expression: "value",
   spread: "name",
-  "template-literal": "raw",
 };
 
 /**
@@ -116,7 +115,19 @@ function childContext(node: AstroNode, context: VisitContext): VisitContext {
   };
 }
 
+/** The compiler cuts the end of `raw` by what decoding HTML entities removes, so the source gives the end. */
+function templateLiteralOf({ source, sourceOffset }: Collector, attribute: AttributeNode): string {
+  const raw = attribute.raw ?? "";
+  const start = source.indexOf(raw, sourceOffset(startByteOffset(attribute)));
+  const end = source.indexOf("`", start + Math.max(raw.length - 1, 1));
+  return start < 0 || end < 0 ? raw : source.slice(start, end + 1);
+}
+
 function addAttributeCode(collector: Collector, attribute: AttributeNode): void {
+  if (attribute.kind === "template-literal") {
+    addCode(collector, "expression", templateLiteralOf(collector, attribute), attribute);
+    return;
+  }
   const property = ATTRIBUTE_CODE[attribute.kind];
   if (property !== undefined) addCode(collector, "expression", attribute[property] ?? "", attribute);
 }

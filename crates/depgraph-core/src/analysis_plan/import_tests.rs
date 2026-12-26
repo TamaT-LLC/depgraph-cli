@@ -299,7 +299,16 @@ fn astro_scripts_keep_aliases_that_the_plan_cannot_follow() -> Result<()> {
         "src/pages/index.astro",
         "<p>Don't</p>\n<script src=\"@ui/client.ts\"></script>\n",
     )?;
+    write(temp.path(), "packages/@ui/client.ts", "export {};\n")?;
     for (config, is_kept) in [
+        (
+            r#"{"extends":"astro/tsconfigs/strict","compilerOptions":{"paths":{"*":["./packages/*"]}}}"#,
+            true,
+        ),
+        (
+            r#"{"extends":"astro/tsconfigs/strict","compilerOptions":{"paths":{"*":["./types/*"]}}}"#,
+            false,
+        ),
         (r#"{"extends":"astro/tsconfigs/strict"}"#, false),
         (
             r#"{"extends":"astro/tsconfigs/strict","compilerOptions":{"paths":{"@ui/*":["./ui/*"]}}}"#,

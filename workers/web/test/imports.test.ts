@@ -1819,7 +1819,7 @@ test("Astro extraction reads processed scripts and template expressions with exa
     "---",
     '<p>日本語😀 {(await import("../lazy")).value}</p>',
     "{items.map((item) => <li title={await import(\"./title\")}>{import('./item')}</li>)}",
-    '<Card {...await import("./spread")} label=`あ${import("./label")}` />',
+    '<Card {...await import("./spread")} label=`あ&amp;&amp;${import("./label")}` />',
     '<script src="../scripts/card.ts"></script>',
     "<script>",
     '  import { track } from "../scripts/track";',

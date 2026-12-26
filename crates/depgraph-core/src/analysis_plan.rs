@@ -2791,7 +2791,7 @@ fn add_static_source_imports(
             let is_local_name = || {
                 same_name_units.is_some()
                     || project_root_owner.is_some()
-                    || (is_web_package && web_inputs.has_alias_for(path, &specifier))
+                    || (is_web_package && web_inputs.has_alias_for(path, &specifier, files, units))
                     || specifier.starts_with("/src/")
                     || specifier.starts_with('#')
             };

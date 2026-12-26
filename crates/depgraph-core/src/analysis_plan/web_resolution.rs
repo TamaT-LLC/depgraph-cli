@@ -18,6 +18,36 @@ struct Paths {
     patterns_defined: bool,
 }
 
+impl Paths {
+    fn substitutions<'a>(
+        &'a self,
+        targets: &'a [String],
+        wildcard: &'a str,
+    ) -> impl Iterator<Item = String> + Clone + 'a {
+        let base = self.base_url.as_deref().unwrap_or(&self.origin);
+        targets
+            .iter()
+            .filter_map(move |target| join_relative(base, &target.replace('*', wildcard)))
+    }
+
+    /// The bare `*` covers every name, so it counts only when it finds a file.
+    fn lead_to(
+        &self,
+        specifier: &str,
+        files: &BTreeMap<String, FileKind>,
+        units: &[AnalysisUnit],
+    ) -> bool {
+        self.patterns.iter().any(|(pattern, targets)| {
+            match_alias(pattern, specifier).is_some_and(|(_, wildcard)| {
+                pattern != "*"
+                    || self
+                        .substitutions(targets, wildcard)
+                        .any(|path| source_owner(&path, files, units).is_some())
+            })
+        })
+    }
+}
+
 /// A config with the parents its `extends` reaches.
 #[derive(Clone, Default)]
 struct ConfigChain {
@@ -25,8 +55,8 @@ struct ConfigChain {
     sources: BTreeSet<String>,
     /// `None` when a part of the chain could not be interpreted.
     paths: Option<Paths>,
-    /// The `paths` patterns of every file read, also when `paths` is `None`.
-    alias_patterns: BTreeSet<String>,
+    /// The options of the files read, also when `paths` is `None`.
+    known_paths: Paths,
 }
 
 pub(super) struct WebInputs {
@@ -143,15 +173,19 @@ impl WebInputs {
             .is_some_and(|(_, packages)| packages.contains(package) || packages.contains(&types))
     }
 
-    /// Whether a path alias of the project covers `specifier`. The bare `*`
-    /// covers every name, so it says nothing about this one.
-    pub(super) fn has_alias_for(&self, source: &str, specifier: &str) -> bool {
+    /// Whether a path alias of the project leads to `specifier`, also when a
+    /// part of the config could not be interpreted.
+    pub(super) fn has_alias_for(
+        &self,
+        source: &str,
+        specifier: &str,
+        files: &BTreeMap<String, FileKind>,
+        units: &[AnalysisUnit],
+    ) -> bool {
         self.nearest(source, |_| true)
             .into_iter()
             .chain(self.nearest(source, |chain| chain.paths.is_some()))
-            .flat_map(|chain| &chain.alias_patterns)
-            .filter(|pattern| *pattern != "*")
-            .any(|pattern| match_alias(pattern, specifier).is_some())
+            .any(|chain| chain.known_paths.lead_to(specifier, files, units))
     }
 
     pub(super) fn resolve_alias(
@@ -171,14 +205,11 @@ impl WebInputs {
             })
             .collect::<Vec<_>>();
         matches.sort_by_key(|(length, _, _)| std::cmp::Reverse(*length));
-        let base = config.base_url.as_deref().unwrap_or(&config.origin);
         if let Some((length, wildcard, targets)) = matches.first() {
             if matches.get(1).is_some_and(|(other, _, _)| other == length) {
                 return Some((None, AnalysisDependencyResolution::Unknown));
             }
-            let paths = targets
-                .iter()
-                .filter_map(|target| join_relative(base, &target.replace('*', wildcard)));
+            let paths = config.substitutions(targets, wildcard);
             for path in paths.clone() {
                 if let Some(owner) = source_owner(&path, files, units) {
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
@@ -326,7 +357,6 @@ fn read_config_chain(
         });
     // An unreadable parent does not end the walk: the worker reads every one.
     let mut interpreted = true;
-    let mut alias_patterns = BTreeSet::new();
     for parent in parents {
         let candidate = if parent.starts_with('.') {
             join_relative(directory, parent)
@@ -366,11 +396,8 @@ fn read_config_chain(
         let parent_chain =
             load_config_chain(root, &parent_path, files, units, web, cache, visiting)?;
         sources.extend(parent_chain.sources);
-        alias_patterns.extend(parent_chain.alias_patterns);
-        let Some(parent_config) = parent_chain.paths else {
-            interpreted = false;
-            continue;
-        };
+        interpreted &= parent_chain.paths.is_some();
+        let parent_config = parent_chain.known_paths;
         if parent_config.base_url.is_some() {
             config.base_url = parent_config.base_url;
         }
@@ -386,7 +413,6 @@ fn read_config_chain(
     }
     if let Some(patterns) = value["compilerOptions"]["paths"].as_object() {
         config.patterns_defined = true;
-        alias_patterns.extend(patterns.keys().cloned());
         config.patterns = patterns
             .iter()
             .map(|(pattern, values)| {
@@ -406,8 +432,8 @@ fn read_config_chain(
     }
     Ok(ConfigChain {
         sources,
-        paths: interpreted.then_some(config),
-        alias_patterns,
+        paths: interpreted.then(|| config.clone()),
+        known_paths: config,
     })
 }
 
