@@ -108,8 +108,10 @@ fn astro_code<'a>(
 }
 
 /// Type arguments can precede the `(` of `import.meta.glob`.
-const LOADER_CALLEES: [&[&str]; 3] = [
+const LOADER_CALLEES: [&[&str]; 5] = [
     &["import", "("],
+    &["import", ".", "defer", "("],
+    &["import", ".", "source", "("],
     &["import", ".", "meta", ".", "glob"],
     &["require", "("],
 ];
@@ -981,6 +983,15 @@ const worker = new URL("./frontmatter.ts", import.meta.url);
                 "./worker.ts"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_phase_imports_after_an_apostrophe_in_an_astro_template() -> Result<()> {
+        let imports = extract_astro(
+            r#"<p>Don't</p>{import.defer("./deferred")}{import.source('./source.wasm')}"#,
+        )?;
+        assert_eq!(imports, ["./deferred", "./source.wasm"]);
         Ok(())
     }
 
