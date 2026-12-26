@@ -31,7 +31,7 @@ use crate::{
     analysis_slots::UnitSlots,
     analysis_unit_diagnosis::{
         AnalysisUnitDiagnosis, CheckpointReusability, checkpoint_disposition,
-        diagnose_worker_events, partial_semantic_checkpoint,
+        diagnose_worker_events, is_partial_go_checkpoint, partial_semantic_checkpoint,
     },
     cache::ToolFingerprintMemo,
     cancellation::CancellationToken,
@@ -58,7 +58,8 @@ pub(crate) struct AnalysisWorkItem {
     pub read_witness: Option<ReadWitness>,
     /// The plan's input parts behind `checkpoint_key`, recorded with a
     /// stored checkpoint so a later miss can name what changed.  Empty for
-    /// units without plan parts.
+    /// units without plan parts.  Input validation reads the external Go
+    /// modules from it.
     pub key_parts: BTreeMap<String, String>,
 }
 
@@ -1912,14 +1913,18 @@ fn assess_output(
     (reusability, diagnosis)
 }
 
-/// A complete stage is always reusable.  An incomplete Web semantic stage is
-/// reusable only when every reason it reports is derived from the checkpoint
-/// key's inputs; every other incomplete stage re-runs.
+/// A complete stage is always reusable.  An incomplete Web semantic stage, or
+/// Go typed or semantic stage, is reusable only when every reason it reports is
+/// derived from the checkpoint key's inputs; every other incomplete stage
+/// re-runs.
 fn checkpoint_reusability(request: Option<&Value>, events: &[Value]) -> CheckpointReusability {
     if semantic_checkpoint_complete(request, events) {
         return CheckpointReusability::Complete;
     }
     match request.and_then(|request| request["stage"].as_str()) {
+        Some("typed" | "semantic") if is_partial_go_checkpoint(events) => {
+            CheckpointReusability::Partial
+        }
         Some("semantic") => match partial_semantic_checkpoint(events) {
             Ok(()) => CheckpointReusability::Partial,
             Err(reason) => CheckpointReusability::Rejected(reason),
@@ -1929,8 +1934,8 @@ fn checkpoint_reusability(request: Option<&Value>, events: &[Value]) -> Checkpoi
 }
 
 /// A successful protocol stream can still contain a typed graph after SSA or
-/// semantic extraction failed. Keep that useful graph, but rerun its semantic
-/// unit next time rather than treating the incomplete analysis as a checkpoint.
+/// semantic extraction failed. Keep that useful graph, but don't treat the
+/// incomplete analysis as a complete one.
 fn semantic_checkpoint_complete(request: Option<&Value>, events: &[Value]) -> bool {
     let stage = request.and_then(|request| request["stage"].as_str());
     if stage == Some("typed") {

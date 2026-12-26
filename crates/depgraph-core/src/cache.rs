@@ -33,8 +33,8 @@ use crate::{
         is_explicitly_excluded, supplemental_go_sources,
     },
     worker::{
-        self, AdapterKind, WorkerSpec, repository::AdapterKind as RepositoryAdapter,
-        resolve_safe_executable, sanitized_path,
+        self, AdapterKind, WorkerSpec, path_outside_root,
+        repository::AdapterKind as RepositoryAdapter, resolve_safe_executable, sanitized_path,
     },
 };
 
@@ -42,7 +42,7 @@ mod tool_fingerprint;
 
 pub(crate) use tool_fingerprint::{
     FileStamp, RACY_STAMP_WINDOW, RuntimeVersionCache, ToolFingerprintMemo, ToolOutputCheck,
-    file_stamp_from_metadata,
+    file_stamp_from_metadata, hash_file_streaming,
 };
 use tool_fingerprint::{ToolKey, ToolProbe};
 
@@ -2197,15 +2197,10 @@ fn copy_safe_tool_environment(command: &mut Command, root: &Path) -> Result<(), 
         "GOPATH",
         "GOMODCACHE",
     ] {
-        if let Some(value) = std::env::var_os(key) {
-            let path = PathBuf::from(&value);
-            let safe = path.is_absolute()
-                && path
-                    .canonicalize()
-                    .is_ok_and(|canonical| !canonical.starts_with(root));
-            if safe {
-                command.env(key, value);
-            }
+        if let Some(value) = std::env::var_os(key)
+            && path_outside_root(root, Path::new(&value)).is_some()
+        {
+            command.env(key, value);
         }
     }
     for key in ["LANG", "LC_ALL"] {

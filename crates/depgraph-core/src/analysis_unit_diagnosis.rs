@@ -48,6 +48,27 @@ const FRAMEWORK_GAP_REASON: &str = "framework_semantic_incomplete";
 const DETERMINISTIC_TRUNCATION_CODE: &str =
     "web.typescript_semantic_scaffold_diagnostics_truncated";
 
+/// The same for a Go typed or semantic stage: gaps the worker finds in packages
+/// it loaded completely. A module it could not load, or a file it skipped, may
+/// have failed for a reason the key doesn't hold.
+const GO_PARTIAL_REUSABLE_REASONS: [&str; 3] = [
+    "go-semantic-incomplete",
+    "go-typed-incomplete",
+    "unresolved-sites",
+];
+
+/// The diagnostics a Go stream with a partial checkpoint may hold. Each names a
+/// construct in the loaded sources, or a version that is part of the key.
+const GO_SOURCE_DIAGNOSTICS: [&str; 7] = [
+    "go_call_unresolved",
+    "go_callgraph_limit",
+    "go_generate_not_executed",
+    "go_module_version_best_effort",
+    "go_semantic_owner",
+    "go_ssa_candidate_incomplete",
+    "go_value_reference_unresolved",
+];
+
 /// Words that mark a bounded, budgeted, failed or I/O-dependent outcome, such
 /// as `web.file_read_failed`.  A partial result that mentions one is never
 /// reused.
@@ -67,9 +88,10 @@ const NON_DETERMINISTIC_MARKERS: [&str; 8] = [
 pub(crate) enum CheckpointReusability {
     /// The stage reached its completeness claim.
     Complete,
-    /// A Web semantic stage that stopped short of `semantic-complete` only for
-    /// reasons derived from the checkpoint key's inputs.  Replay re-emits the
-    /// same diagnostics and incomplete coverage, so nothing is upgraded.
+    /// A Web semantic stage, or a Go typed or semantic one, that stopped short
+    /// of its claim only for reasons derived from the checkpoint key's inputs.
+    /// Replay re-emits the same diagnostics and incomplete coverage, so
+    /// nothing is upgraded.
     Partial,
     /// Re-run the unit next time.
     Rejected(String),
@@ -158,6 +180,46 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// Whether an incomplete Go typed or semantic stream can be kept as a partial
+/// checkpoint. `events` must contain at least the same events as for
+/// [`partial_semantic_checkpoint`].
+pub(crate) fn is_partial_go_checkpoint(events: &[Value]) -> bool {
+    let named = |name: &'static str| events.iter().filter(move |event| event["event"] == name);
+    let is_loaded = |event: &Value| {
+        let profile = &event["profile"];
+        let properties = &profile["properties"];
+        profile["language"] == "go"
+            && properties["analysis_unit_contract"] == V2
+            && properties["go_packages_status"] == "loaded"
+    };
+    let is_complete_but_for_the_sources = |event: &Value| {
+        let coverage = &event["coverage"];
+        let reasons = coverage["reasons"].as_array();
+        coverage["project_code_executed"] == false
+            && (coverage["completeness"].as_array())
+                .is_some_and(|levels| levels.iter().any(|level| level == "syntax-complete"))
+            && reasons.is_some_and(|reasons| {
+                !reasons.is_empty()
+                    && (reasons.iter()).all(|reason| {
+                        GO_PARTIAL_REUSABLE_REASONS
+                            .iter()
+                            .any(|known| reason == known)
+                    })
+            })
+    };
+    let has_only = |name: &'static str, is_expected: &dyn Fn(&Value) -> bool| {
+        let mut found = named(name).peekable();
+        found.peek().is_some() && found.all(is_expected)
+    };
+    has_only("profile_declared", &is_loaded)
+        && has_only("profile_completed", &is_complete_but_for_the_sources)
+        && has_only("scan_completed", &is_complete_but_for_the_sources)
+        && named("diagnostic").all(|event| {
+            let code = &event["diagnostic"]["code"];
+            GO_SOURCE_DIAGNOSTICS.iter().any(|known| code == known)
+        })
 }
 
 fn mentions_non_deterministic_outcome(text: &str) -> bool {
@@ -599,6 +661,74 @@ mod tests {
             partial_semantic_checkpoint(&web_stream(&["unresolved_dependency_sites"])[..3])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_go_stream_is_partial_only_for_gaps_in_its_loaded_sources() {
+        let stream = |reasons: &[&str], code: &str| {
+            let coverage = json!({"completeness":["syntax-complete"],"project_code_executed":false,"reasons":reasons});
+            vec![
+                json!({"event":"profile_declared","profile":{"id":"p","language":"go","properties":{
+                    "analysis_unit_contract":V2,"go_packages_status":"loaded"}}}),
+                json!({"event":"diagnostic","diagnostic":{"code":code}}),
+                json!({"event":"profile_completed","profile_id":"p","coverage":coverage}),
+                json!({"event":"scan_completed","coverage":coverage}),
+            ]
+        };
+        let gaps = ["go-semantic-incomplete", "unresolved-sites"];
+        let events = stream(&gaps, "go_call_unresolved");
+        assert!(is_partial_go_checkpoint(&events));
+        let changed = |index: usize, path: &str, value: Value| {
+            let mut events = events.clone();
+            *events[index].pointer_mut(path).unwrap() = value;
+            events
+        };
+        for (name, events) in [
+            ("no reason", stream(&[], "go_call_unresolved")),
+            (
+                "a module left out",
+                stream(
+                    &["go-packages-parser-fallback", gaps[0]],
+                    "go_call_unresolved",
+                ),
+            ),
+            (
+                "a file left out",
+                stream(&["files-skipped"], "go_call_unresolved"),
+            ),
+            (
+                "an unknown diagnostic",
+                stream(&gaps, "go_packages_package_error"),
+            ),
+            (
+                "a load that failed",
+                changed(
+                    0,
+                    "/profile/properties/go_packages_status",
+                    json!("partial"),
+                ),
+            ),
+            (
+                "another contract",
+                changed(0, "/profile/properties/analysis_unit_contract", json!("v1")),
+            ),
+            (
+                "another language",
+                changed(0, "/profile/language", json!("web")),
+            ),
+            (
+                "incomplete syntax",
+                changed(2, "/coverage/completeness", json!([])),
+            ),
+            (
+                "project code",
+                changed(3, "/coverage/project_code_executed", json!(true)),
+            ),
+            ("no completion", events[..3].to_vec()),
+            ("no profile", events[1..].to_vec()),
+        ] {
+            assert!(!is_partial_go_checkpoint(&events), "{name}");
+        }
     }
 
     #[test]

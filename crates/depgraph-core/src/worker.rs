@@ -2631,6 +2631,13 @@ pub(crate) async fn terminate_worker(child: &mut tokio::process::Child, guard: &
     let _ = child.wait().await;
 }
 
+/// The canonical form of an absolute path that exists outside of the root. No
+/// other path of the environment is given to a tool.
+pub(crate) fn path_outside_root(root: &Path, path: &Path) -> Option<PathBuf> {
+    let canonical = path.is_absolute().then(|| path.canonicalize().ok())??;
+    (!canonical.starts_with(root)).then_some(canonical)
+}
+
 pub(crate) fn copy_safe_environment(command: &mut Command, root: &Path) -> Result<()> {
     command.env("PATH", sanitized_path(root)?);
     const PATH_KEYS: &[&str] = &[
@@ -2647,15 +2654,10 @@ pub(crate) fn copy_safe_environment(command: &mut Command, root: &Path) -> Resul
         "GOMODCACHE",
     ];
     for key in PATH_KEYS {
-        if let Some(value) = std::env::var_os(key) {
-            let path = PathBuf::from(&value);
-            let safe = path.is_absolute()
-                && path
-                    .canonicalize()
-                    .is_ok_and(|canonical| !canonical.starts_with(root));
-            if safe {
-                command.env(key, value);
-            }
+        if let Some(value) = std::env::var_os(key)
+            && path_outside_root(root, Path::new(&value)).is_some()
+        {
+            command.env(key, value);
         }
     }
     for key in ["LANG", "LC_ALL"] {
