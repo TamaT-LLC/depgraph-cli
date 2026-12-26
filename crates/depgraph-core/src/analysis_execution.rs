@@ -13,16 +13,17 @@ use depgraph_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::task::JoinSet;
+use tokio::{sync::mpsc, task::JoinSet};
 
 use crate::analysis_read_witness::{
-    ReadWitnessState, bind_declarations, lockfile_bound, refresh_index,
+    ReadWitnessState, bind_declarations, lockfile_bound, refresh_index, stage,
 };
 use crate::{
     analysis_checkpoint::{
         ScanBuildCache, StagedUnitCheckpoint, UNIT_KEY_RECORD_CONTRACT, UnitCheckpointKey,
         UnitCheckpointStore, UnitKeyRecord, rerun_reasons,
     },
+    analysis_slots::UnitSlots,
     analysis_unit_diagnosis::{
         AnalysisUnitDiagnosis, CheckpointReusability, checkpoint_disposition,
         diagnose_worker_events, partial_semantic_checkpoint,
@@ -515,12 +516,16 @@ impl AnalysisBudget {
     }
 }
 
-fn elapsed_millis(clock: &dyn AnalysisClock, started: Instant) -> u64 {
-    clock
-        .now()
-        .saturating_duration_since(started)
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+/// The time on `clock` from `started` to `finished`, which a unit's task noted
+/// a while ago.
+fn run_millis(clock: &dyn AnalysisClock, started: Instant, finished: Instant) -> u64 {
+    let clock_time = |noted: Instant| {
+        let now = clock.now();
+        now.checked_sub(noted.elapsed()).unwrap_or(now)
+    };
+    let started = clock_time(started);
+    let duration = clock_time(finished).saturating_duration_since(started);
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
 
 /// A caller's optional total budget also runs while static discovery performs
@@ -629,6 +634,15 @@ where
     .await
 }
 
+/// A unit whose task has not been joined yet.
+struct RunningUnit {
+    index: usize,
+    unit_id: String,
+    adapter: AdapterKind,
+    /// When its worker started, once the task has told the executor.
+    started: Option<Instant>,
+}
+
 #[derive(Default)]
 struct ExecutionOptions<'a> {
     retained_typed: &'a [TypedReferenceFingerprint],
@@ -725,19 +739,35 @@ where
     let mut shared_inventory: Option<Arc<Vec<u8>>> = None;
     let mut go_inventory: Option<Arc<Vec<u8>>> = None;
     let mut pending = work.into_iter().enumerate().collect::<VecDeque<_>>();
+    let slots = UnitSlots::new(config.scan.max_concurrent_units);
+    let (start_notices, mut noticed_starts) = mpsc::unbounded_channel();
     let mut running = JoinSet::new();
     let mut running_units = BTreeMap::new();
+    // What the Store takes at each index: `None` for a unit that never started
+    // because the scan was cancelled first.
     let mut ready =
-        BTreeMap::<usize, (String, WorkerOutput, bool, Option<StagedUnitCheckpoint>)>::new();
+        BTreeMap::<usize, Option<(String, WorkerOutput, bool, Option<StagedUnitCheckpoint>)>>::new(
+        );
     let mut next_ingest = 0;
-    let mut started = BTreeMap::<usize, Instant>::new();
     let mut read_witness = ReadWitnessState::default();
     let mut key_records = BTreeMap::<usize, UnitKeyRecord>::new();
     // With DEPGRAPH_VERIFY_CHECKPOINTS=1 a checkpoint hit still runs: the
     // fresh output is used and compared with the replayed one.
     let mut replayed_digests = BTreeMap::new();
     loop {
-        while let Some((unit_id, output, reused, staged)) = ready.remove(&next_ingest) {
+        if cancellation.is_cancelled() {
+            // The results that wait still enter the Store: they belong to the
+            // partial attempt, and their failures are reported.
+            ready.extend(pending.drain(..).map(|(index, _)| (index, None)));
+        }
+        while let Some(result) = ready.remove(&next_ingest) {
+            slots.pass(next_ingest);
+            let Some((unit_id, output, reused, staged)) = result else {
+                progress.units[next_ingest].status = "cancelled".into();
+                publish_unit_progress(&progress, next_ingest);
+                next_ingest += 1;
+                continue;
+            };
             read_witness.record_answers(next_ingest, reused, &output);
             progress.units[next_ingest].protocol_events = output.events.len() as u64;
             progress.units[next_ingest].loader =
@@ -749,10 +779,6 @@ where
             }
             progress.units[next_ingest].failure_reason =
                 output.failure_kind.map(|kind| kind.as_str().to_owned());
-            progress.units[next_ingest].duration_ms = started
-                .remove(&next_ingest)
-                .map(|time| elapsed_millis(clock, time))
-                .unwrap_or(0);
             let complete = consume(store, &unit_id, output)?;
             // A replayed or staged stream the Store rejects is neither reused
             // nor stored.
@@ -803,22 +829,24 @@ where
             publish_unit_progress(&progress, next_ingest);
             tracing::info!(unit_id, complete, reused, "analysis unit finished");
             next_ingest += 1;
+            // The caller notices a cancellation only while this future waits.
+            tokio::task::yield_now().await;
         }
         if budget.expired(clock) {
             cancellation.cancel_for_budget();
         }
-        // A bounded reorder window makes Store ingestion independent of worker
-        // timing without retaining outputs for the whole repository in memory.
-        while running.len() < config.scan.max_concurrent_units
-            && !cancellation.is_cancelled()
-            && pending.front().is_some_and(|(index, _)| {
-                *index < next_ingest + config.scan.max_concurrent_units
-                    && prerequisites[*index].is_none_or(|previous| previous < next_ingest)
+        // The slots make Store ingestion independent of worker timing without
+        // retaining outputs for the whole repository in memory.
+        while !cancellation.is_cancelled()
+            && let Some(position) = pending.iter().position(|(index, item)| {
+                prerequisites[*index].is_none_or(|previous| {
+                    previous < next_ingest
+                        || (ready.contains_key(&previous) && !starts_after_ingestion(item))
+                })
             })
+            && slots.may_admit(pending[position].0)
         {
-            let Some((index, mut item)) = pending.pop_front() else {
-                break;
-            };
+            let (index, mut item) = pending.remove(position).expect("the unit is pending");
             let answers_lockfile_queries = read_witness.prepare_syntax(
                 index,
                 &mut item,
@@ -875,14 +903,12 @@ where
                     if let Some(record) = key_record(&item) {
                         key_records.insert(index, record);
                     }
-                    ready.insert(index, (item.unit_id, output, true, None));
+                    slots.hold_result(index, output.memory_bytes());
+                    ready.insert(index, Some((item.unit_id, output, true, None)));
+                    tokio::task::yield_now().await;
                     continue;
                 }
             }
-            progress.units[index].status = "running".into();
-            started.insert(index, clock.now());
-            publish_unit_progress(&progress, index);
-            tracing::info!(unit_id = item.unit_id, "analysis unit started");
             let (inventory, go_excludes) =
                 if item.spec.adapter == AdapterKind::Go && !config.scan.exclude.is_empty() {
                     (&mut go_inventory, config.scan.exclude.as_slice())
@@ -911,8 +937,20 @@ where
                 && reference_bindings[index].is_some())
             .then(|| build_cache.as_ref().map(|cache| cache.path().to_path_buf()))
             .flatten();
-            let task_unit = (index, item.unit_id.clone(), item.spec.adapter);
+            let task_unit = RunningUnit {
+                index,
+                unit_id: item.unit_id.clone(),
+                adapter: item.spec.adapter,
+                started: None,
+            };
+            let slot = slots.admit(index);
+            let start_notices = start_notices.clone();
             let task = running.spawn(async move {
+                if !slot.start(&cancellation).await {
+                    return None;
+                }
+                let started = Instant::now();
+                let _ = start_notices.send((tokio::task::id(), started));
                 let mut spec = item.spec.clone();
                 let inventory_file = (|| -> Result<_> {
                     let mut file = tempfile::Builder::new().prefix("depgraph-unit-inventory-").tempfile()?;
@@ -996,25 +1034,61 @@ where
                     output.security_violation = true;
                     output.events.clear();
                 }
-                (index, item, output)
+                slot.finish(output.memory_bytes());
+                Some((item, output, started, Instant::now()))
             });
             running_units.insert(task.id(), task_unit);
         }
         if ready.contains_key(&next_ingest) {
             continue;
         }
-        let Some(result) = running.join_next_with_id().await else {
+        let result = loop {
+            tokio::select! {
+                biased;
+                Some((task_id, started)) = noticed_starts.recv() => {
+                    // The notice of a unit that finished right away may come late.
+                    let Some(unit) = running_units.get_mut(&task_id) else {
+                        continue;
+                    };
+                    unit.started = Some(started);
+                    progress.units[unit.index].status = "running".into();
+                    publish_unit_progress(&progress, unit.index);
+                    tracing::info!(unit_id = unit.unit_id, "analysis unit started");
+                }
+                result = running.join_next_with_id() => break result,
+            }
+        };
+        let Some(result) = result else {
+            if cancellation.is_cancelled() && !pending.is_empty() {
+                continue;
+            }
             break;
         };
-        let (index, mut item, mut output) = match result {
-            Ok((task_id, result)) => {
-                running_units.remove(&task_id);
-                result
+        let task_id = result
+            .as_ref()
+            .map_or_else(|error| error.id(), |(task_id, _)| *task_id);
+        let RunningUnit {
+            index,
+            unit_id,
+            adapter,
+            started,
+        } = running_units
+            .remove(&task_id)
+            .context("analysis task has no owning unit")?;
+        let (mut item, mut output) = match result {
+            Ok((_, None)) => {
+                ready.insert(index, None);
+                continue;
+            }
+            Ok((_, Some((item, output, started, finished)))) => {
+                progress.units[index].duration_ms = run_millis(clock, started, finished);
+                publish_unit_progress(&progress, index);
+                (item, output)
             }
             Err(error) => {
-                let (index, unit_id, adapter) = running_units
-                    .remove(&error.id())
-                    .context("analysis task has no owning unit")?;
+                if let Some(started) = started {
+                    progress.units[index].duration_ms = run_millis(clock, started, Instant::now());
+                }
                 let output = WorkerOutput {
                     adapter,
                     events: WorkerEvents::default(),
@@ -1033,7 +1107,7 @@ where
                     checkpoint: "not-stored:worker-failed".into(),
                     ..AnalysisUnitDiagnosis::default()
                 });
-                ready.insert(index, (unit_id, output, false, None));
+                ready.insert(index, Some((unit_id, output, false, None)));
                 continue;
             }
         };
@@ -1109,10 +1183,7 @@ where
             }
         }
         progress.units[index].diagnosis = Some(diagnosis);
-        ready.insert(index, (item.unit_id, output, false, staged));
-    }
-    for (index, _) in pending {
-        progress.units[index].status = "cancelled".into();
+        ready.insert(index, Some((item.unit_id, output, false, staged)));
     }
     if cancellation.is_cancelled() {
         progress.stop_reason = Some(
@@ -1155,9 +1226,9 @@ fn key_record(item: &AnalysisWorkItem) -> Option<UnitKeyRecord> {
     })
 }
 
-/// A later stage may run alongside other units, but only after all preceding
-/// chunks of its own unit have been consumed. In particular, SSA must not
-/// start before the typed checkpoint has reached its durable boundary.
+/// The last chunk of the stage before each unit. A later stage may run
+/// alongside other units, but only after that chunk; see
+/// [`starts_after_ingestion`].
 fn stage_prerequisites(work: &[AnalysisWorkItem]) -> Result<Vec<Option<usize>>> {
     let mut last = BTreeMap::new();
     for (index, item) in work.iter().enumerate() {
@@ -1192,6 +1263,14 @@ fn stage_prerequisites(work: &[AnalysisWorkItem]) -> Result<Vec<Option<usize>>> 
             Ok(previous)
         })
         .collect()
+}
+
+/// Whether the unit may start only after the Store has taken the stage before
+/// it: Go builds SSA once the typed checkpoint has reached its durable
+/// boundary, and its key binds what ingestion recorded about the typed units
+/// ([`bind_reference_fingerprints`]). The other stages read no more than the output of that last chunk.
+fn starts_after_ingestion(item: &AnalysisWorkItem) -> bool {
+    item.spec.adapter == AdapterKind::Go && stage(item) == Some("semantic")
 }
 
 /// Digest of a unit's events without what differs between a replay and a
@@ -2231,6 +2310,169 @@ for (const event of events) console.log(JSON.stringify({...common,...event}));
                 .map(|diagnosis| diagnosis.checkpoint.as_str()),
             Some("not-stored:ingestion-failed")
         );
+        Ok(())
+    }
+
+    /// Runs `units`, given as unit and stage, with a worker that logs its start
+    /// and its end. The worker of the unit `slow` ends once `expected` other
+    /// units have ended; with `cancel_when_ready` the scan is cancelled once
+    /// one more worker has started, which takes the slot of the last of them.
+    /// Returns the ingested units and whether their worker succeeded, and the log.
+    async fn run_behind_a_slow_unit(
+        units: &[(&str, &str)],
+        expected: usize,
+        cancellation: &CancellationToken,
+        cancel_when_ready: bool,
+    ) -> Result<(AnalysisExecutionProgress, Vec<(String, bool)>, Vec<String>)> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let log = temp.path().join("log");
+        std::fs::write(&log, "")?;
+        let worker = temp.path().join("worker.mjs");
+        let script = r#"
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const arg = key => args[args.indexOf(key) + 1];
+const request = JSON.parse(fs.readFileSync(arg('--analysis-unit'), 'utf8'));
+const name = request.unit_id + ':' + request.stage;
+const count = prefix => fs.readFileSync(LOG, 'utf8').split('\n').filter(line => line.startsWith(prefix)).length;
+const ready = () => count('end ') >= EXPECTED && (!CANCEL || count('start ') >= EXPECTED + 2);
+fs.appendFileSync(LOG, 'start ' + name + '\n');
+if (request.unit_id === 'slow') {
+  const deadline = Date.now() + 20000;
+  while (!ready() && Date.now() < deadline) await new Promise(done => setTimeout(done, 5));
+  if (CANCEL) { fs.appendFileSync(LOG, 'ready\n'); await new Promise(done => setTimeout(done, 20000)); }
+}
+const common = { protocol_version:'1.0', scan_id:arg('--scan-id'), adapter:'go', adapter_version:'0.1.0' };
+const coverage = { profiles:1, files_discovered:0, files_analyzed:0, files_skipped:0, dependency_sites:0, resolved:0, candidates:0, external:0, unresolved:0, unsupported_syntax:0, project_code_executed:false, completeness:['syntax-complete'], reasons:[] };
+const profile = { id:'go:'+name, language:'go', features:[], environment:{}, properties:{ analysis_unit_contract:request.contract_version, analysis_unit_id:request.unit_id, analysis_unit_root:request.unit_root, analysis_stage:request.stage } };
+const events = [
+  { event:'scan_started', seq:1, root:arg('--root'), project_code_executed:false, safe_mode:true },
+  { event:'profile_declared', seq:2, profile },
+  { event:'profile_completed', seq:3, profile_id:profile.id, coverage },
+  { event:'scan_completed', seq:4, coverage },
+];
+fs.appendFileSync(LOG, 'end ' + name + '\n');
+console.log(events.map(event => JSON.stringify({...common, ...event})).join('\n'));
+"#;
+        let script = script
+            .replace("LOG", &serde_json::to_string(&log)?)
+            .replace("EXPECTED", &expected.to_string())
+            .replace("CANCEL", &cancel_when_ready.to_string());
+        std::fs::write(&worker, script)?;
+        let work = units.iter().map(|(unit, stage)| AnalysisWorkItem {
+            read_witness: None,
+            key_parts: BTreeMap::new(),
+            unit_id: format!("{unit}:{stage}"),
+            request: Some(json!({
+                "contract_version":"depgraph-analysis-unit-v1",
+                "unit_id":unit,
+                "unit_root":".",
+                "stage":stage,
+                "source_paths":[]
+            })),
+            checkpoint_key: None,
+            spec: WorkerSpec {
+                adapter: AdapterKind::Go,
+                program: "node".into(),
+                leading_args: vec![worker.clone().into_os_string()],
+                display: "look-ahead fixture".into(),
+                artifact_path: worker.clone(),
+                runtime_requirement: None,
+                expected_version: None,
+                release_attested: false,
+                attested_rust_sysroot: None,
+            },
+        });
+        let config = Config::default();
+        assert_eq!(config.scan.max_concurrent_units, 2);
+        let mut store = Store::open(temp.path().join("store.sqlite"))?;
+        let mut ingested = Vec::new();
+        let read_log = || std::fs::read_to_string(&log).unwrap_or_default();
+        let tool_fingerprints = ToolFingerprintMemo::default();
+        let context = AnalysisExecutionContext {
+            root: &root,
+            scan_id: "look-ahead",
+            config: &config,
+            cache_mode: ScanCacheMode::Disabled,
+            cancellation,
+            tool_fingerprints: &tool_fingerprints,
+        };
+        let run = execute_analysis_units(
+            &mut store,
+            &context,
+            work.collect(),
+            |_, id, output| {
+                let succeeded = output.error.is_none();
+                ingested.push((id.to_owned(), succeeded));
+                Ok(succeeded)
+            },
+            |_, _| true,
+        );
+        let cancel = async {
+            if !cancel_when_ready {
+                return;
+            }
+            while !read_log().contains("ready") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancellation.cancel();
+        };
+        let (progress, ()) = tokio::join!(run, cancel);
+        let log = read_log().lines().map(str::to_owned).collect();
+        Ok((progress?, ingested, log))
+    }
+
+    #[tokio::test]
+    async fn units_behind_a_slow_one_run_first_and_are_ingested_in_plan_order() -> Result<()> {
+        let units = [
+            ("slow", "syntax"),
+            ("a", "syntax"),
+            ("b", "syntax"),
+            ("c", "syntax"),
+            ("a", "typed"),
+            ("a", "semantic"),
+        ];
+        // Only SSA waits until the Store has taken the slow unit.
+        let (progress, ingested, log) =
+            run_behind_a_slow_unit(&units, 4, &CancellationToken::new(), false).await?;
+        assert!(progress.units.iter().all(|unit| unit.status == "completed"));
+        assert_eq!(
+            ingested,
+            units.map(|(unit, stage)| (format!("{unit}:{stage}"), true))
+        );
+        let position = |line: &str| log.iter().position(|logged| logged == line).unwrap();
+        assert!(position("end a:typed") < position("end slow:syntax"));
+        assert!(position("end slow:syntax") < position("start a:semantic"));
+        assert!(position("end a:syntax") < position("start a:typed"));
+        let mut running = 0_i32;
+        for line in &log {
+            running += if line.starts_with("start ") { 1 } else { -1 };
+            assert!(running <= 2, "{log:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn results_behind_a_unit_that_never_started_are_ingested_when_cancelled() -> Result<()> {
+        let units = [
+            ("slow", "typed"),
+            ("slow", "semantic"),
+            ("a", "syntax"),
+            ("b", "syntax"),
+            ("c", "syntax"),
+        ];
+        let cancellation = CancellationToken::new();
+        let (progress, ingested, log) =
+            run_behind_a_slow_unit(&units, 2, &cancellation, true).await?;
+        assert_eq!(progress.stop_reason.as_deref(), Some("cancelled"));
+        assert!(progress.units.iter().all(|unit| unit.status == "cancelled"));
+        let ids = ingested.iter().map(|(id, _)| id.as_str());
+        assert!(ids.eq(["slow:typed", "a:syntax", "b:syntax", "c:syntax"]));
+        assert!(!ingested[0].1 && ingested[1].1 && ingested[2].1);
+        assert!(!log.contains(&"start slow:semantic".to_owned()));
         Ok(())
     }
 

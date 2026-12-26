@@ -119,6 +119,16 @@ impl WorkerEvents {
         self.events = Vec::new();
     }
 
+    /// The memory that the events hold.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        size_of_val(self.events.as_slice())
+            + self
+                .events
+                .iter()
+                .map(|event| event.json.len())
+                .sum::<usize>()
+    }
+
     /// Parses every event in stream order.
     pub fn iter(&self) -> impl Iterator<Item = Value> + '_ {
         self.events.iter().map(|event| {
