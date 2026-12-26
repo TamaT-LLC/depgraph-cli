@@ -385,7 +385,7 @@ async fn resolve_build_inner(
             .rust_cargo_unit_graph
             .clone()
             .context("compiler-precise unit graph stage produced no validated graph")?;
-        let invocation_request = create_compiler_precise_invocation_request(
+        let mut invocation_request = create_compiler_precise_invocation_request(
             root,
             compiler_precise_requirement
                 .clone()
@@ -393,6 +393,10 @@ async fn resolve_build_inner(
             unit_graph,
             outcome.audit.source_root_digest.clone(),
         )?;
+        invocation_request
+            .plan
+            .root_in_scan
+            .clone_from(&request.plan.root_in_scan);
         outcome =
             execute_build_request_with_cancellation(&invocation_request, cancellation.cancelled())
                 .await?;
@@ -582,13 +586,8 @@ async fn resolve_build_inner(
                 } else {
                     let snapshot = store.load_snapshot(&base_scan_id)?;
                     let ndjson = if let Some(observation) = outcome.rust_observation.as_ref() {
-                        rust_build_protocol_ndjson(
-                            &snapshot,
-                            &request.plan.root_in_scan,
-                            &outcome.audit,
-                            observation,
-                        )
-                        .context("Rust build observation could not be correlated")
+                        rust_build_protocol_ndjson(&snapshot, &outcome.audit, observation)
+                            .context("Rust build observation could not be correlated")
                     } else if let Some(observation) = outcome.web_observation.as_ref() {
                         web_build_protocol_ndjson(&snapshot, &outcome.audit, observation)
                             .await

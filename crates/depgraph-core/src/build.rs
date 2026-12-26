@@ -195,7 +195,7 @@ pub struct BuildExecutionPlan {
     pub compiler_unit_graph: Option<RustCargoUnitGraph>,
     pub expected_source_root_digest: Option<String>,
     /// The source root below the root of the base scan, empty when they are the
-    /// same. The scanned graph has its paths from the scan root.
+    /// same. `resolve --build` sets it when it selects the base scan.
     pub root_in_scan: String,
 }
 

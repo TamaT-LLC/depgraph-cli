@@ -7,9 +7,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{
     CommonFields, CompletenessLevel, Condition, Coverage, DependencySite, DependencySiteEvent,
-    EdgeUpsert, Evidence, EvidenceKind, GraphEdge, GraphNode, NodeUpsert, Phase, Precision,
-    Profile, ProfileCompleted, ProfileDeclared, ProtocolEvent, ResolutionStatus, ScanCompleted,
-    ScanStarted, build_edge_stable_id, build_site_stable_id, stable_id_from_value,
+    Diagnostic, DiagnosticEvent, DiagnosticSeverity, EdgeUpsert, Evidence, EvidenceKind, GraphEdge,
+    GraphNode, NodeUpsert, Phase, Precision, Profile, ProfileCompleted, ProfileDeclared,
+    ProtocolEvent, ResolutionStatus, ScanCompleted, ScanStarted, build_edge_stable_id,
+    build_site_stable_id, stable_id_from_value,
 };
 use depgraph_store::{
     GraphSnapshot, NodeRecord, ProfileRecord, SiteRecord, canonical_effective_input_id,
@@ -27,7 +28,7 @@ use crate::{
 
 pub const RUST_BUILD_OBSERVER: &str = "rust-cargo-build-observer";
 pub const RUST_BUILD_OBSERVER_VERSION: &str = "1.0.0";
-pub const RUST_BUILD_OBSERVATION_SCHEMA: &str = "rust-cargo-build-observation-v1";
+pub const RUST_BUILD_OBSERVATION_SCHEMA: &str = "rust-cargo-build-observation-v2";
 pub const RUST_BUILD_CAPABILITY: &str = "cargo-json-build-script-proc-macro-v1";
 
 const MAX_CARGO_MESSAGES: usize = 250_000;
@@ -42,6 +43,9 @@ pub struct RustBuildObservation {
     pub observer_version: String,
     pub capability: String,
     pub build_finished: bool,
+    /// The build root below the scan root, empty when they are the same. The other
+    /// paths are relative to the scan root.
+    pub root_in_scan: String,
     pub build_scripts: Vec<RustObservedBuildScript>,
     pub proc_macros: Vec<RustObservedProcMacro>,
 }
@@ -235,12 +239,12 @@ fn parse_target(
             .context("compiler-artifact manifest_path is missing")?,
         "compiler-artifact.manifest_path",
     )?;
-    let path_in_scan = |path: &str, field| {
+    let observed_path = |path: &str, field| {
         relative_path(workspace_root, Path::new(path), field)
             .map(|path| path_in_scan(root_in_scan, &path))
     };
-    let source_path = path_in_scan(&source, "target source path")?;
-    let manifest_path = path_in_scan(&manifest, "package manifest path")?;
+    let source_path = observed_path(&source, "target source path")?;
+    let manifest_path = observed_path(&manifest, "package manifest path")?;
     let kinds = safe_strings(target.get("kind"), "compiler-artifact.target.kind")?
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -677,6 +681,7 @@ pub(crate) fn collect_rust_build_observation(
         observer_version: RUST_BUILD_OBSERVER_VERSION.to_owned(),
         capability: RUST_BUILD_CAPABILITY.to_owned(),
         build_finished: true,
+        root_in_scan: root_in_scan.to_owned(),
         build_scripts: observed_scripts,
         proc_macros: observed_macros,
     })
@@ -848,30 +853,37 @@ fn add_relation(
     Ok(())
 }
 
-/// Finds the scanned package of a built manifest, or the closest one above it in
-/// the build root. A package above the build root is not built.
-fn package_for_manifest<'a>(
-    snapshot: &'a GraphSnapshot,
-    root_in_scan: &str,
-    manifest_path: &str,
-) -> Option<&'a NodeRecord> {
+/// The scanned Cargo packages by manifest path.
+fn packages_by_manifest(snapshot: &GraphSnapshot) -> BTreeMap<&str, &NodeRecord> {
     snapshot
         .nodes
         .iter()
-        .filter(|node| node.kind == "package_instance")
-        .filter_map(|node| {
-            let manifest = node.properties.get("manifest_path")?.as_str()?;
-            // Other ecosystems have package nodes and manifests of their own.
-            let directory = match manifest {
-                "Cargo.toml" => "",
-                _ => manifest.strip_suffix("/Cargo.toml")?,
-            };
-            let owns =
-                path_is_within(directory, root_in_scan) && path_is_within(manifest_path, directory);
-            owns.then_some((directory.len(), node))
-        })
-        .max_by_key(|(length, _)| *length)
-        .map(|(_, node)| node)
+        .filter(|node| node.kind == "package_instance" && node.properties["ecosystem"] == "cargo")
+        .filter_map(|node| Some((node.properties.get("manifest_path")?.as_str()?, node)))
+        .collect()
+}
+
+/// A package that the build ran but the scan left out, such as an excluded path
+/// dependency. The graph has nothing to link its result to.
+fn unscanned_package_diagnostic(audit: &BuildAudit, manifest_path: &str) -> Diagnostic {
+    let code = "RUST_BUILD_PACKAGE_NOT_SCANNED";
+    Diagnostic {
+        id: stable_id_from_value(
+            "diagnostic",
+            &json!({"code": code, "build_run_id": audit.run_id, "path": manifest_path}),
+        ),
+        severity: DiagnosticSeverity::Warning,
+        code: code.to_owned(),
+        message: "The build ran a build script or proc macro of a package that the scan left out; its result is not in the graph".to_owned(),
+        profile_id: Some(audit.profile_id.clone()),
+        path: Some(manifest_path.to_owned()),
+        start_line: None,
+        start_column: None,
+        end_line: None,
+        end_column: None,
+        evidence: Vec::new(),
+        properties: BTreeMap::new(),
+    }
 }
 
 fn source_node_for_path<'a>(snapshot: &'a GraphSnapshot, path: &str) -> Option<&'a NodeRecord> {
@@ -946,7 +958,6 @@ fn rust_build_parent_profile<'a>(
 
 pub fn rust_build_protocol_events(
     snapshot: &GraphSnapshot,
-    root_in_scan: &str,
     audit: &BuildAudit,
     observation: &RustBuildObservation,
 ) -> Result<Vec<ProtocolEvent>> {
@@ -976,8 +987,9 @@ pub fn rust_build_protocol_events(
         .iter()
         .map(|node| (node.id.as_str(), node))
         .collect::<BTreeMap<_, _>>();
-    // The ID of an artifact has the build root but no build run. Another build of the
-    // same source keeps the node of the earlier build.
+    // Another build of the same source makes artifacts with the same IDs and keeps the
+    // earlier nodes. A changed source needs a new scan, so its node passes as it is
+    // and the Store rejects the conflict.
     let reuse_unchanged_artifact = |node: GraphNode| match existing_nodes.get(node.id.as_str()) {
         Some(existing)
             if existing.properties["build_provenance"]["source_root_digest"]
@@ -988,14 +1000,37 @@ pub fn rust_build_protocol_events(
         _ => Ok(node),
     };
 
+    let packages_by_manifest = packages_by_manifest(snapshot);
+    let mut manifests = observation
+        .build_scripts
+        .iter()
+        .map(|script| script.manifest_path.as_str())
+        .chain(
+            observation
+                .proc_macros
+                .iter()
+                .map(|observed| observed.manifest_path.as_str()),
+        )
+        .peekable();
+    let build_root_manifest = path_in_scan(&observation.root_in_scan, "Cargo.toml");
+    if manifests.peek().is_some()
+        && !packages_by_manifest.contains_key(build_root_manifest.as_str())
+        && manifests
+            .clone()
+            .all(|manifest| !packages_by_manifest.contains_key(manifest))
+    {
+        bail!("the build of {build_root_manifest} has no safe package");
+    }
+    let diagnostics = manifests
+        .filter(|manifest| !packages_by_manifest.contains_key(manifest))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|manifest| unscanned_package_diagnostic(audit, manifest));
+
     for script in &observation.build_scripts {
-        let package = package_for_manifest(snapshot, root_in_scan, &script.manifest_path)
-            .with_context(|| {
-                format!(
-                    "observed build script {} has no safe package",
-                    script.source_path
-                )
-            })?;
+        let Some(package) = packages_by_manifest.get(script.manifest_path.as_str()) else {
+            continue;
+        };
         let source = source_node_for_path(snapshot, &script.source_path).unwrap_or(package);
         add_node(&mut nodes, base_node(package)?)?;
         add_node(&mut nodes, base_node(source)?)?;
@@ -1088,7 +1123,7 @@ pub fn rust_build_protocol_events(
                 json!({
                     "observer": RUST_BUILD_OBSERVER,
                     "package_key": script.package_key,
-                    "root_in_scan": root_in_scan,
+                    "root_in_scan": observation.root_in_scan,
                     "logical_path": artifact.logical_path,
                     "artifact_digest": artifact.digest,
                     "profile_id": audit.profile_id,
@@ -1272,13 +1307,9 @@ pub fn rust_build_protocol_events(
     }
 
     for observed in &observation.proc_macros {
-        let package = package_for_manifest(snapshot, root_in_scan, &observed.manifest_path)
-            .with_context(|| {
-                format!(
-                    "observed proc macro {} has no safe package",
-                    observed.source_path
-                )
-            })?;
+        let Some(package) = packages_by_manifest.get(observed.manifest_path.as_str()) else {
+            continue;
+        };
         add_node(&mut nodes, base_node(package)?)?;
         let mut binaries = Vec::new();
         for artifact in &observed.binaries {
@@ -1287,7 +1318,7 @@ pub fn rust_build_protocol_events(
                 json!({
                     "observer": RUST_BUILD_OBSERVER,
                     "package_key": observed.package_key,
-                    "root_in_scan": root_in_scan,
+                    "root_in_scan": observation.root_in_scan,
                     "logical_path": artifact.logical_path,
                     "artifact_digest": artifact.digest,
                     "profile_id": audit.profile_id,
@@ -1371,6 +1402,13 @@ pub fn rust_build_protocol_events(
         let Some(source_package) = package_of_node(&packages, source) else {
             continue;
         };
+        // A user of the macro above the build root was not built.
+        if !source_package.properties["manifest_path"]
+            .as_str()
+            .is_some_and(|path| path_is_within(path, &observation.root_in_scan))
+        {
+            continue;
+        }
         let mut candidates = snapshot
             .edges
             .iter()
@@ -1507,6 +1545,12 @@ pub fn rust_build_protocol_events(
             edge,
         }));
     }
+    for diagnostic in diagnostics {
+        events.push(ProtocolEvent::Diagnostic(DiagnosticEvent {
+            common: next_common(),
+            diagnostic,
+        }));
+    }
     events.push(ProtocolEvent::ProfileCompleted(ProfileCompleted {
         common: next_common(),
         profile_id: audit.profile_id.clone(),
@@ -1521,11 +1565,10 @@ pub fn rust_build_protocol_events(
 
 pub fn rust_build_protocol_ndjson(
     snapshot: &GraphSnapshot,
-    root_in_scan: &str,
     audit: &BuildAudit,
     observation: &RustBuildObservation,
 ) -> Result<Vec<u8>> {
-    let events = rust_build_protocol_events(snapshot, root_in_scan, audit, observation)?;
+    let events = rust_build_protocol_events(snapshot, audit, observation)?;
     let mut output = Vec::new();
     for event in events {
         serde_json::to_writer(&mut output, &event)?;
@@ -1909,6 +1952,7 @@ mod tests {
             observer_version: RUST_BUILD_OBSERVER_VERSION.to_owned(),
             capability: RUST_BUILD_CAPABILITY.to_owned(),
             build_finished: true,
+            root_in_scan: String::new(),
             build_scripts: vec![RustObservedBuildScript {
                 package_key: "app@0.1.0#build.rs".to_owned(),
                 package_name: "app".to_owned(),
@@ -1994,7 +2038,10 @@ mod tests {
     }
 
     fn observation_below(root_in_scan: &str) -> RustBuildObservation {
-        let mut observation = complete_observation();
+        let mut observation = RustBuildObservation {
+            root_in_scan: root_in_scan.to_owned(),
+            ..complete_observation()
+        };
         let script = &mut observation.build_scripts[0];
         let proc_macro = &mut observation.proc_macros[0];
         for path in [
@@ -2030,14 +2077,22 @@ mod tests {
                 "web",
                 json!({"ecosystem":"npm", "name":"web", "manifest_path":"web/package.json"}),
             ),
+            base_node(
+                "package:child-macro",
+                "package_instance",
+                "child-macro",
+                json!({
+                    "ecosystem":"cargo", "name":"child-macro",
+                    "manifest_path":"apps/app/macro/Cargo.toml"
+                }),
+            ),
         ]);
         for (root_in_scan, build_script, macro_package, reads_out_dir) in [
             ("", "file:build", "package:macro", true),
-            ("apps/app", "file:child-build", "package:child", false),
+            ("apps/app", "file:child-build", "package:child-macro", false),
         ] {
             let edges = rust_build_protocol_events(
                 &snapshot,
-                root_in_scan,
                 &completed_audit(),
                 &observation_below(root_in_scan),
             )?
@@ -2061,7 +2116,7 @@ mod tests {
         observation.build_scripts[0].manifest_path = "macro/Cargo.toml".to_owned();
         observation.build_scripts[0].source_path = "common/build.rs".to_owned();
         let runs_script =
-            rust_build_protocol_events(&safe_snapshot(), "", &completed_audit(), &observation)?
+            rust_build_protocol_events(&safe_snapshot(), &completed_audit(), &observation)?
                 .into_iter()
                 .any(|event| {
                     matches!(event, ProtocolEvent::EdgeUpsert(event)
@@ -2073,10 +2128,54 @@ mod tests {
     }
 
     #[test]
+    fn an_unscanned_dependency_is_reported_and_left_out() -> Result<()> {
+        let mut observation = complete_observation();
+        observation.proc_macros[0].manifest_path = "vendor/Cargo.toml".to_owned();
+        let ndjson =
+            rust_build_protocol_ndjson(&safe_snapshot(), &completed_audit(), &observation)?;
+        let protocol = depgraph_protocol::validate_build_ndjson(Cursor::new(ndjson))?;
+        let kinds = protocol
+            .edges
+            .values()
+            .map(|edge| edge.kind.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(kinds.contains("executes_build_script"));
+        assert!(!kinds.contains("compiles_proc_macro"));
+        assert!(!kinds.contains("expands_with_proc_macro"));
+        let paths = protocol
+            .diagnostics
+            .values()
+            .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.path.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [("RUST_BUILD_PACKAGE_NOT_SCANNED", Some("vendor/Cargo.toml"))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_user_of_the_macro_outside_the_build_is_not_linked() -> Result<()> {
+        let mut observation = RustBuildObservation {
+            root_in_scan: "macro".to_owned(),
+            ..complete_observation()
+        };
+        observation.build_scripts.clear();
+        let expands =
+            rust_build_protocol_events(&safe_snapshot(), &completed_audit(), &observation)?
+                .into_iter()
+                .any(|event| {
+                    matches!(event, ProtocolEvent::EdgeUpsert(event)
+                        if event.edge.kind == "expands_with_proc_macro")
+                });
+        assert!(!expands);
+        Ok(())
+    }
+
+    #[test]
     fn a_build_of_an_unscanned_package_is_not_linked_to_the_package_above() {
         let error = rust_build_protocol_events(
             &safe_snapshot(),
-            "apps/app",
             &completed_audit(),
             &observation_below("apps/app"),
         )
@@ -2084,7 +2183,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("apps/app/build.rs has no safe package"),
+                .contains("apps/app/Cargo.toml has no safe package"),
             "{error}"
         );
     }
@@ -2094,10 +2193,10 @@ mod tests {
         let snapshot = safe_snapshot();
         let audit = completed_audit();
         let observation = complete_observation();
-        let ndjson = rust_build_protocol_ndjson(&snapshot, "", &audit, &observation)?;
+        let ndjson = rust_build_protocol_ndjson(&snapshot, &audit, &observation)?;
         assert_eq!(
             ndjson,
-            rust_build_protocol_ndjson(&snapshot, "", &audit, &observation)?
+            rust_build_protocol_ndjson(&snapshot, &audit, &observation)?
         );
         depgraph_protocol::validate_build_ndjson(Cursor::new(&ndjson))?;
 
