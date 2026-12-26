@@ -575,13 +575,21 @@ fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
         let plan = plan(temp.path())?;
         let app = executable(&plan, "packages/app");
         let ext = executable(&plan, "ext");
-        assert_eq!(references(app, "ext").len(), 2, "{protocol}");
-        let declared = references(app, "ext")
+        let found: Vec<_> = references(app, "ext")
             .into_iter()
-            .find(|reference| reference.kind == AnalysisDependencyKind::LocalPath)
-            .with_context(|| format!("{protocol} is not a local path"))?;
-        assert_eq!(declared.target_unit_id.as_ref(), Some(&ext.id));
-        assert_eq!(declared.resolution, AnalysisDependencyResolution::Resolved);
+            .map(|reference| (reference.kind, reference.target_unit_id.as_ref()))
+            .collect();
+        // The name index covers one workspace, so the import stays unknown.
+        let expected = [
+            (AnalysisDependencyKind::LocalPath, Some(&ext.id)),
+            (AnalysisDependencyKind::SourceImport, None),
+        ];
+        assert_eq!(found.len(), expected.len(), "{protocol}: {found:?}");
+        assert!(
+            expected.iter().all(|item| found.contains(item)),
+            "{protocol}: {found:?}"
+        );
+        assert!(app.unknown_dependencies, "{protocol}");
         // A change in the package has to reach the units that depend on it.
         assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
     }
