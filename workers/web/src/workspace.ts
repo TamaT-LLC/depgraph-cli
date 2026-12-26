@@ -2,6 +2,7 @@ import path from "node:path";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
+import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 
 export interface PackageRecord {
@@ -27,6 +28,8 @@ interface DeclaredDependency {
   section: DependencySection;
   /** The range the manager installs: a peer range only without any other declaration. */
   installRange: string;
+  /** Nothing but `peerDependencies` declares it, so the importer that provides it decides its version. */
+  isPeerOnly: boolean;
 }
 
 export interface WorkspaceScope {
@@ -36,7 +39,30 @@ export interface WorkspaceScope {
   readonly lockInstances: ReadonlyMap<string, readonly LockInstance[]>;
   readonly importerResolutions?: ReadonlyMap<string, PnpmImporterResolution>;
   readonly overrides?: PnpmOverrides;
+  readonly linkedPackages?: LinkedPackages;
 }
+
+/**
+ * By package name, for each package that the lockfile links to a workspace
+ * directory at least once. One entry per name keeps the lockfile facts that a
+ * semantic checkpoint lists few.
+ */
+type LinkedPackages = ReadonlyMap<string, LinkedPackage>;
+
+interface LinkedPackage {
+  readonly installs: LockedInstalls;
+  /** The range that npm or Bun last installed for each importer, by its directory. Yarn has it in the install key. */
+  readonly installRanges: Readonly<Record<string, string>>;
+  /** The version that npm or Bun recorded for each linked directory. Yarn records none. */
+  readonly versions: Readonly<Record<string, string>>;
+}
+
+/**
+ * The directory of each install relative to the lockfile, or `null` for one
+ * from elsewhere. `lockedInstallKeys` gives the keys. A Yarn key holds the
+ * range, so only the ranges that Yarn linked are here.
+ */
+type LockedInstalls = Readonly<Record<string, string | null>>;
 
 interface PnpmImporterResolution {
   readonly specifier: string;
@@ -129,10 +155,10 @@ function dependenciesOf(manifest: Record<string, unknown>): PackageRecord["depen
   // npm treats optionalDependencies as overriding the same dependency entry.
   for (const section of ["devDependencies", "peerDependencies", "dependencies", "optionalDependencies"] as const) {
     const values = manifest[section];
-    if (values === null || typeof values !== "object" || Array.isArray(values)) continue;
+    if (!isJsonObject(values)) continue;
     for (const [name, range] of Object.entries(values)) {
       if (typeof range === "string") {
-        dependencies.set(name, { range, section, installRange: installRangeOf(range, section, dependencies.get(name)) });
+        dependencies.set(name, { range, section, installRange: installRangeOf(range, section, dependencies.get(name)), isPeerOnly: section === "peerDependencies" && !dependencies.has(name) });
       }
     }
   }
@@ -255,6 +281,11 @@ function explicitLocalPackages(
   return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
 }
 
+/** The owner's directory relative to the root of its workspace, as a lockfile names it. */
+function importerPath(owner: PackageRecord): string {
+  return normalizeRelative(path.relative(owner.workspaceRoot, owner.relativePath));
+}
+
 /**
  * Whether a package on npm can have the name, including old names with
  * capitals. `@/x`, `~/x` and `$lib/x` have the shape of a path alias. A few old
@@ -295,16 +326,19 @@ export function selectPackageInstallCandidates(
   const locked = scoped === undefined
     ? workspace.lockInstances.get(name) ?? []
     : scoped.lockInstances.get(name) ?? [];
-  const importer = normalizeRelative(path.relative(owner.workspaceRoot, owner.relativePath));
-  if (declared !== null) {
-    const installRange = owner.dependencies.get(name)?.installRange ?? declared;
-    const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importer, name));
-    const imported = importerSelection(locked, { owner, name, installRange }, lockedImport, scoped?.overrides);
-    if (imported !== null) return imported;
-  }
   const localMatches = declared === null
     ? local
     : local.filter((record) => semverSatisfies(record.version, declared) !== false);
+  if (declared !== null) {
+    const request = { owner, name, installRange: owner.dependencies.get(name)?.installRange ?? declared };
+    const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importerPath(owner), name));
+    const imported = importerSelection(locked, request, lockedImport, scoped?.overrides);
+    if (imported !== null) return imported;
+    const linkedPackage = linkedWorkspacePackage(scoped, request, localMatches);
+    if (linkedPackage !== undefined) {
+      return { workspacePackages: [linkedPackage], externalInstances: [], declaredLocal: false, precision: "exact", reason: null };
+    }
+  }
   const lockedMatches = declared === null
     ? locked
     : locked.filter((instance) => semverSatisfies(instance.version, declared) !== false);
@@ -337,6 +371,65 @@ export function selectPackageInstallCandidates(
       : candidateCount === 0 ? "package_target_not_found"
       : null,
   };
+}
+
+/** The `node_modules` paths where Node.js looks for the package, from the owner up to the lockfile. */
+function npmInstallKeys(owner: PackageRecord, name: string): string[] {
+  const importer = importerPath(owner);
+  const segments = importer === "." ? [] : importer.split("/");
+  return Array.from({ length: segments.length + 1 }, (_, dropped) => (
+    [...segments.slice(0, segments.length - dropped), "node_modules", name].join("/")
+  ));
+}
+
+/** Yarn locks a range without a protocol as `npm:`. */
+function yarnInstallKeys({ owner, name, installRange }: InstallRequest): string[] {
+  if (owner.dependencies.get(name)?.isPeerOnly) return [];
+  return [`${name}@npm:${installRange}`, `${name}@${installRange}`];
+}
+
+/** The keys that can hold the owner's install of the package, the one that wins first. */
+function lockedInstallKeys(request: InstallRequest): string[] {
+  const { owner, name } = request;
+  if (owner.manager === "npm") return npmInstallKeys(owner, name);
+  if (owner.manager === "bun") return [`${owner.name}/${name}`, name];
+  return owner.manager === "yarn" ? yarnInstallKeys(request) : [];
+}
+
+/** Whether the manifest still declares what the lockfile was written for. */
+function isLockedRange({ installRanges }: LinkedPackage, { owner, installRange }: InstallRequest): boolean {
+  // The range is in the catalog, which can change without the declaration.
+  if (installRange.startsWith("catalog:")) return false;
+  return owner.manager === "yarn" || installRanges[importerPath(owner)] === installRange;
+}
+
+function lockedWorkspacePath(linked: LinkedPackage | undefined, request: InstallRequest): string | null {
+  if (linked === undefined || !isLockedRange(linked, request)) return null;
+  const key = lockedInstallKeys(request).find((candidate) => Object.hasOwn(linked.installs, candidate));
+  return key === undefined ? null : linked.installs[key]!;
+}
+
+/** The workspace package that the lockfile installs for the owner, if it is one of the matching ones. */
+function linkedWorkspacePackage(
+  scope: WorkspaceScope | undefined,
+  request: InstallRequest,
+  localMatches: readonly PackageRecord[],
+): PackageRecord | undefined {
+  // Every lookup binds the semantic checkpoint to a lockfile fact, so look only when the answer matters.
+  const linked = localMatches.length === 0 ? undefined : scope?.linkedPackages?.get(request.name);
+  const workspacePath = lockedWorkspacePath(linked, request);
+  if (workspacePath === null) return undefined;
+  const relativePath = normalizeRelative(path.join(request.owner.workspaceRoot, workspacePath));
+  return localMatches.find((record) => (
+    record.relativePath === relativePath && stillSatisfies(record.version, request.installRange, linked?.versions[workspacePath])
+  ));
+}
+
+/** Whether the version is the locked one, or changed to one that certainly fits the range. */
+function stillSatisfies(version: string, installRange: string, lockedVersion: string | undefined): boolean {
+  if (version === lockedVersion) return true;
+  // Only some ranges admit a prerelease, which `semverSatisfies` does not tell apart for `1.x`.
+  return !version.includes("-") && rangeAccepts(expandPartialCaretsAndTildes(installRange), version);
 }
 
 function pnpmImporterKey(importer: string, name: string): string {
@@ -444,8 +537,8 @@ async function loadManifest(root: string, file: string): Promise<{ manifest: Rec
   }
   try {
     const parsed: unknown = JSON.parse(source.replace(/^\uFEFF/u, ""));
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("root value is not an object");
-    return { manifest: parsed as Record<string, unknown>, source };
+    if (!isJsonObject(parsed)) throw new Error("root value is not an object");
+    return { manifest: parsed, source };
   } catch {
     return {
       manifest: null,
@@ -825,7 +918,7 @@ async function repositoryIdentity(
       const source = await readUtf8(root, file);
       try {
         const value: unknown = source === null ? null : JSON.parse(source.replace(/^\uFEFF/u, ""));
-        if (value !== null && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+        if (isJsonObject(value)) parsed = value;
       } catch {
         // The normal workspace loader records the malformed manifest. Its
         // relative path remains sufficient for the identity fallback.
@@ -891,29 +984,165 @@ function addLockInstance(result: Map<string, LockInstance[]>, name: string, vers
   if (!instances.some((instance) => instance.locator === locator)) instances.push({ version, locator });
 }
 
-function collectJsonLockInstances(lock: Record<string, unknown>, result: Map<string, LockInstance[]>): void {
-  const packages = lock.packages;
-  if (packages !== null && typeof packages === "object" && !Array.isArray(packages)) {
-    for (const [locator, data] of Object.entries(packages)) {
-      if (!locator.includes("node_modules/") || data === null || typeof data !== "object" || Array.isArray(data)) continue;
-      const name = locator.slice(locator.lastIndexOf("node_modules/") + "node_modules/".length);
-      const version = (data as Record<string, unknown>).version;
-      if (typeof version === "string") addLockInstance(result, name, version, `npm:${name}@${version}#${normalizeRelative(locator)}`);
+/** The keys of an `overrides` object at any depth, as npm nests them. */
+function nestedKeys(value: unknown): string[] {
+  const keys: string[] = [];
+  // Not recursive, because the manifest sets the depth. The loop also visits what it adds.
+  const pending = [value];
+  for (const current of pending) {
+    for (const [key, nested] of objectEntries(current)) {
+      keys.push(key);
+      pending.push(nested);
     }
   }
-  const dependencies = lock.dependencies;
-  if (dependencies !== null && typeof dependencies === "object" && !Array.isArray(dependencies)) {
-    for (const [name, data] of Object.entries(dependencies)) {
-      const version = data !== null && typeof data === "object" && !Array.isArray(data)
-        ? (data as Record<string, unknown>).version
-        : null;
-      // npm lockfile v2+ repeats its authoritative `packages` inventory in
-      // `dependencies`; only use the latter as the v1 fallback so an install
-      // instance is not duplicated under two different identities.
-      if (typeof version === "string" && (result.get(name)?.length ?? 0) === 0) {
-        addLockInstance(result, name, version, `npm:${name}@${version}`);
-      }
+  return keys;
+}
+
+/**
+ * Drops every package that the root manifest overrides. That can replace a range
+ * for one importer only, and it may have changed after the lockfile was written.
+ */
+function withoutOverridden(packages: LinkedPackages = new Map(), manifest: Record<string, unknown> | null): LinkedPackages {
+  const patterns = [manifest?.resolutions, manifest?.overrides].flatMap(nestedKeys).map((pattern) => `/${pattern}@`);
+  return new Map([...packages].filter(([name]) => !patterns.some((pattern) => pattern.includes(`/${name}@`))));
+}
+
+interface NamedInstall {
+  readonly name: string;
+  readonly key: string;
+  readonly workspacePath: string | null;
+}
+
+/** What the lockfile records for each importer, by its directory. */
+type LockedImporters = ReadonlyMap<string, LockedImporter>;
+
+interface LockedImporter {
+  readonly dependencies: PackageRecord["dependencies"];
+  readonly version: unknown;
+}
+
+function lockedImporters(manifests: readonly (readonly [string, unknown])[]): LockedImporters {
+  return new Map(manifests.flatMap(([directory, manifest]) => (
+    isJsonObject(manifest) ? [[normalizeRelative(directory), { dependencies: dependenciesOf(manifest), version: manifest.version }]] : []
+  )));
+}
+
+/** The range that each importer, by its directory, records for each package. */
+function installRangesByName(importers: LockedImporters): Map<string, Record<string, string>> {
+  const byName = new Map<string, Record<string, string>>();
+  for (const [directory, { dependencies }] of importers) {
+    for (const [name, { installRange }] of dependencies) {
+      const ranges = byName.get(name) ?? {};
+      ranges[directory] = installRange;
+      byName.set(name, ranges);
     }
+  }
+  return byName;
+}
+
+function lockedVersions(importers: LockedImporters, installs: readonly NamedInstall[]): Record<string, string> {
+  return Object.fromEntries(installs.flatMap(({ workspacePath }) => {
+    const version = importers.get(workspacePath ?? "")?.version;
+    return typeof version === "string" ? [[workspacePath, version]] : [];
+  }));
+}
+
+/** Keeps every package with an install that is linked to a workspace directory. */
+function linkedPackagesOf(installs: readonly NamedInstall[], importers: LockedImporters = new Map()): LinkedPackages {
+  const linked = [...Map.groupBy(installs, ({ name }) => name)]
+    .filter(([, group]) => group.some(({ workspacePath }) => workspacePath !== null));
+  const installRanges = installRangesByName(importers);
+  return new Map(linked.map(([name, group]) => [name, {
+    installs: Object.fromEntries(group.map(({ key, workspacePath }) => [key, workspacePath])),
+    installRanges: installRanges.get(name) ?? {},
+    versions: lockedVersions(importers, group),
+  }]));
+}
+
+function objectEntries(value: unknown): [string, unknown][] {
+  return isJsonObject(value) ? Object.entries(value) : [];
+}
+
+/** npm marks a workspace package with `link: true` and gives its directory in `resolved`. */
+function npmLinkTarget(data: unknown): string | null {
+  if (!isJsonObject(data) || data.link !== true) return null;
+  return typeof data.resolved === "string" ? data.resolved : null;
+}
+
+/** The package name of a `packages` key such as `packages/app/node_modules/@scope/name`, or `null` for a directory. */
+function npmInstallName(location: string): string | null {
+  const marker = location.lastIndexOf("node_modules/");
+  return marker === -1 ? null : location.slice(marker + "node_modules/".length);
+}
+
+function npmLinkedPackages(lock: Record<string, unknown>): LinkedPackages {
+  const entries = objectEntries(lock.packages);
+  const installs = entries.flatMap(([location, data]) => {
+    const name = npmInstallName(location);
+    return name === null ? [] : [{ key: location, name, workspacePath: npmLinkTarget(data) }];
+  });
+  return linkedPackagesOf(installs, lockedImporters(entries.filter(([location]) => npmInstallName(location) === null)));
+}
+
+/** The name that the importer uses, which for an alias is not the name of the installed package. */
+function bunInstallName(key: string): string {
+  return key.match(/(?:@[^/]+\/)?[^/]+$/u)?.[0] ?? key;
+}
+
+/** The directory in `name@workspace:directory`, as Bun and Yarn write it. */
+function workspaceProtocolPath(resolution: unknown): string | null {
+  if (typeof resolution !== "string") return null;
+  return resolution.match(/^(?:@[^/]+\/)?[^@/]+@workspace:(.+)$/u)?.[1] ?? null;
+}
+
+/** Bun names an install by its place, such as `owner/name`. */
+function bunLinkedPackages(source: string): LinkedPackages {
+  const lock = source.includes("@workspace:") ? parseStaticJsonc(source) : null;
+  const installs = objectEntries(lock?.packages).map(([key, entry]) => (
+    { key, name: bunInstallName(key), workspacePath: workspaceProtocolPath(Array.isArray(entry) ? entry[0] : null) }
+  ));
+  return linkedPackagesOf(installs, lockedImporters(objectEntries(lock?.workspaces)));
+}
+
+/** The key that starts an entry. Yarn writes one of more than 1,024 characters as `? key`, with the `:` on the next line. */
+function yarnEntryKey(line: string): string | undefined {
+  return line.match(/^\? (.+?)\s*$/u)?.[1] ?? line.match(/^(\S.*):\s*$/u)?.[1];
+}
+
+/** Yarn lists every range that it resolved to a workspace package in the header of one entry. */
+function yarnWorkspaceInstalls(descriptor: string, resolution: string): NamedInstall[] {
+  const workspacePath = workspaceProtocolPath(resolution);
+  if (workspacePath === null) return [];
+  return unquoteLockScalar(descriptor).split(",").map((range) => range.trim())
+    .map((key) => ({ name: key.slice(0, key.indexOf("@", 1)), key, workspacePath }));
+}
+
+/** The version that the lockfile records for an install, or `null` for one without a version, such as a link. */
+function npmInstallVersion(data: unknown): string | null {
+  return isJsonObject(data) && typeof data.version === "string" ? data.version : null;
+}
+
+function collectNpmInstalls(packages: Record<string, unknown>, result: Map<string, LockInstance[]>): void {
+  for (const [location, data] of Object.entries(packages)) {
+    const name = npmInstallName(location);
+    const version = npmInstallVersion(data);
+    if (name === null || version === null) continue;
+    addLockInstance(result, name, version, `npm:${name}@${version}#${normalizeRelative(location)}`);
+  }
+}
+
+function collectJsonLockInstances(lock: Record<string, unknown>, result: Map<string, LockInstance[]>): void {
+  // npm lockfile v2 repeats its authoritative `packages` inventory in
+  // `dependencies`, where a linked workspace package looks like a `file:`
+  // install. Only v1 has no `packages`.
+  if (isJsonObject(lock.packages)) {
+    collectNpmInstalls(lock.packages, result);
+    return;
+  }
+  if (!isJsonObject(lock.dependencies)) return;
+  for (const [name, data] of Object.entries(lock.dependencies)) {
+    const version = npmInstallVersion(data);
+    if (version !== null) addLockInstance(result, name, version, `npm:${name}@${version}`);
   }
 }
 
@@ -984,6 +1213,7 @@ interface LockLoadResult {
   instances: Map<string, LockInstance[]>;
   importerResolutions?: ReadonlyMap<string, PnpmImporterResolution>;
   overrides?: PnpmOverrides;
+  linkedPackages?: LinkedPackages;
   invalidReason: string | null;
 }
 
@@ -1258,7 +1488,7 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
     let value: Record<string, unknown> | null = null;
     try {
       const parsed: unknown = JSON.parse(source.replace(/^\uFEFF/u, ""));
-      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) value = parsed as Record<string, unknown>;
+      if (isJsonObject(parsed)) value = parsed;
     } catch {
       // Reported below using the same stable diagnostic for all JSON locks.
     }
@@ -1271,13 +1501,14 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
       collectPnpInstances(value, result);
     }
     sortAllLockInstances(result);
-    return { instances: result, invalidReason: null };
+    return { instances: result, linkedPackages: npmLinkedPackages(value), invalidReason: null };
   }
   const source = await readUtf8(root, absolute);
   if (source === null) return { instances: result, invalidReason: "lockfile could not be read within the repository boundary" };
   if (lockfile.endsWith(".lockb")) return { instances: result, invalidReason: null };
   let structurallyRecognized = source.trim() === "";
   let pnpmLines: readonly string[] = [];
+  let linkedPackages: LinkedPackages = new Map();
   if (manager === "pnpm") {
     const sourceLines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
     pnpmLines = pnpmApplicationLines(sourceLines);
@@ -1297,26 +1528,29 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
     let version = "";
     let resolution = "";
     let resolved = "";
+    const yarnInstalls: NamedInstall[] = [];
     const flush = (): void => {
       if (!version) return;
+      yarnInstalls.push(...yarnWorkspaceInstalls(descriptor, resolution));
       const nativeIdentity = resolution
         ? `resolution:${stableYarnIdentity(resolution, root)}`
         : resolved ? `resolved:${stableYarnIdentity(resolved, root)}` : `descriptor:${canonicalYarnDescriptor(descriptor, root)}`;
       for (const name of names) addLockInstance(result, name, version, `yarn:${name}@${version}#${nativeIdentity}`);
     };
     for (const line of source.split(/\r?\n/u)) {
-      if (/^\S.*:\s*$/u.test(line)) {
+      const entryKey = yarnEntryKey(line);
+      if (entryKey !== undefined) {
         flush();
-        descriptor = line.trim().slice(0, -1);
+        descriptor = entryKey;
         version = "";
         resolution = "";
         resolved = "";
         // Workspace/link descriptors describe local packages, not registry
         // install instances. The manifest-level selector handles them using
         // the owning package's declaration.
-        names = /@(?:workspace|link):/u.test(line)
+        names = /@(?:workspace|link):/u.test(entryKey)
           ? []
-          : [...line.matchAll(/(?:^|,\s*)"?((?:@[^/]+\/)?[^@",\s]+)@/gu)].map((match) => match[1]!).filter(Boolean);
+          : [...entryKey.matchAll(/(?:^|,\s*)"?((?:@[^/]+\/)?[^@",\s]+)@/gu)].map((match) => match[1]!).filter(Boolean);
       } else {
         version = yarnLockScalar(line, "version") ?? version;
         resolution = yarnLockScalar(line, "resolution") ?? resolution;
@@ -1324,15 +1558,18 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
       }
     }
     flush();
+    linkedPackages = linkedPackagesOf(yarnInstalls);
   } else if (manager === "bun") {
     structurallyRecognized ||= /["']?lockfileVersion["']?\s*:/u.test(source) || /^\[packages\]\s*$/mu.test(source);
     for (const match of source.matchAll(/"((?:@[^/"\s]+\/)?[^@"\s]+)@([^"\s]+)"/gu)) {
-      if (match[1] && match[2]) addLockInstance(result, match[1], match[2], `bun:${match[1]}@${match[2]}`);
+      if (match[1] && match[2] && !match[2].startsWith("workspace:")) addLockInstance(result, match[1], match[2], `bun:${match[1]}@${match[2]}`);
     }
+    linkedPackages = bunLinkedPackages(source);
   }
   sortAllLockInstances(result);
   return {
     instances: result,
+    linkedPackages,
     ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
   };
@@ -1473,10 +1710,19 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   // it. A repository may contain independent nested pnpm/yarn workspaces;
   // merging their lock catalogs would resolve an owner against a sibling
   // workspace with the same package name.
+  const rootScope: WorkspaceScope = {
+    root: ".",
+    manager,
+    lockfile,
+    lockInstances,
+    importerResolutions: lockLoad.importerResolutions ?? new Map(),
+    overrides: lockLoad.overrides ?? new Map(),
+    linkedPackages: withoutOverridden(lockLoad.linkedPackages, rootManifest),
+  };
   const scopes: WorkspaceScope[] = [];
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
     if (workspaceRoot === ".") {
-      scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map(), overrides: lockLoad.overrides ?? new Map() });
+      scopes.push(rootScope);
       continue;
     }
     const scopeFiles = scopeLockFiles(relativeFiles, workspaceRoot);
@@ -1508,9 +1754,10 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       lockInstances: loaded.instances,
       importerResolutions: loaded.importerResolutions ?? new Map(),
       overrides: loaded.overrides ?? new Map(),
+      linkedPackages: withoutOverridden(loaded.linkedPackages, scopeManifest),
     });
   }
-  if (scopes.length === 0) scopes.push({ root: ".", manager, lockfile, lockInstances, importerResolutions: lockLoad.importerResolutions ?? new Map(), overrides: lockLoad.overrides ?? new Map() });
+  if (scopes.length === 0) scopes.push(rootScope);
   // Every later lookup of lockfile-derived facts goes through these wrappers,
   // so a semantic checkpoint can bind exactly the facts its analysis read.
   const lockfileReads = new LockfileReadRecorder({
@@ -1530,6 +1777,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     lockInstances: lockfileReads.record(`instances:${scope.root}`, scope.lockInstances),
     importerResolutions: lockfileReads.record(`importers:${scope.root}`, scope.importerResolutions ?? new Map<string, PnpmImporterResolution>()),
     overrides: lockfileReads.record(`overrides:${scope.root}`, scope.overrides ?? new Map<string, PnpmOverride[]>()),
+    linkedPackages: lockfileReads.record(`linked-packages:${scope.root}`, scope.linkedPackages ?? new Map<string, LinkedPackage>()),
   }));
   // No scope label can produce this one: scope labels start with `instances:`.
   const recordedLockInstances = lockfileReads.record("workspace-instances", lockInstances);

@@ -6,6 +6,7 @@ import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFa
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
+import { parseStaticJsonc } from "./static-jsonc";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   canonicalizeCondition,
@@ -1110,59 +1111,6 @@ export function extractDependencies(
     parseErrors,
     ...(prepared.fallbackReason ? { fallbackReason: prepared.fallbackReason } : {}),
   };
-}
-
-export function parseStaticJsonc(source: string): Record<string, unknown> | null {
-  const input = source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
-  const scanner = createScanner(false, LanguageVariant.Standard, input);
-  const tokens: Array<{ kind: SyntaxKind; start: number; end: number }> = [];
-  for (;;) {
-    const kind = scanner.scan() as SyntaxKind;
-    if (kind === SyntaxKind.EndOfFile) break;
-    if (scanner.isUnterminated()) return null;
-    tokens.push({ kind, start: scanner.getTokenStart(), end: scanner.getTokenEnd() });
-  }
-  const trivia = new Set([
-    SyntaxKind.WhitespaceTrivia,
-    SyntaxKind.NewLineTrivia,
-    SyntaxKind.SingleLineCommentTrivia,
-    SyntaxKind.MultiLineCommentTrivia,
-  ]);
-  const comments = new Set([
-    SyntaxKind.SingleLineCommentTrivia,
-    SyntaxKind.MultiLineCommentTrivia,
-  ]);
-  const nextNonTrivia = new Array<SyntaxKind | undefined>(tokens.length);
-  let followingKind: SyntaxKind | undefined;
-  for (let index = tokens.length - 1; index >= 0; index -= 1) {
-    const token = tokens[index]!;
-    nextNonTrivia[index] = followingKind;
-    if (!trivia.has(token.kind)) followingKind = token.kind;
-  }
-  // TypeScript reads a config without any token as an empty object.
-  if (followingKind === undefined) return {};
-  const mask = (value: string): string => value.replace(/[^\r\n]/g, " ");
-  let stripped = "";
-  let cursor = 0;
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    stripped += input.slice(cursor, token.start);
-    let remove = comments.has(token.kind);
-    if (token.kind === SyntaxKind.CommaToken) {
-      const next = nextNonTrivia[index];
-      remove = next === SyntaxKind.CloseBraceToken || next === SyntaxKind.CloseBracketToken;
-    }
-    const text = input.slice(token.start, token.end);
-    stripped += remove ? mask(text) : text;
-    cursor = token.end;
-  }
-  stripped += input.slice(cursor);
-  try {
-    const parsed: unknown = JSON.parse(stripped);
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
 }
 
 /** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
