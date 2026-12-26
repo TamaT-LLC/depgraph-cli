@@ -2124,6 +2124,7 @@ async function pnpmAppSelection(context: TestContext, options: {
   packages: string[];
   overrides?: string;
   name?: string;
+  manifests?: Record<string, Record<string, unknown>>;
 }): Promise<ReturnType<typeof selectPackageInstallCandidates>> {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-specifier-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
@@ -2147,6 +2148,7 @@ ${options.app}
 packages:
 
 ${options.packages.map((key) => `  ${key}:\n    resolution: {integrity: sha512-a}\n`).join("\n")}`,
+    ...Object.fromEntries(Object.entries(options.manifests ?? {}).map(([directory, manifest]) => [`${directory}/package.json`, JSON.stringify(manifest)])),
   };
   for (const [relative, source] of Object.entries(sources)) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
@@ -2191,6 +2193,61 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
       reason: "package_instance_from_lockfile_importer",
     }, specifier);
   }
+});
+
+test("pnpm importers link to the packages of the workspace", async (context) => {
+  const importer = "package_instance_from_lockfile_importer";
+  const override = "package_instance_from_lockfile_override";
+  const missing = "explicit_local_package_target_not_found";
+  const linked = "pnpm:workspace:lib@1.0.0#packages/lib";
+  for (const [declared, specifier, version, targets, reason] of [
+    ["^1.0.0", "^1.0.0", "link:../lib", [linked], importer],
+    ["catalog:", "catalog:", "link:../lib", [linked], importer],
+    ["^5.0.0", "workspace:*", "link:../lib", [linked], override],
+    ["catalog:", "catalog:", "file:packages/lib(ms@2.0.0)", [linked], importer],
+    ["catalog:", "catalog:", "lib@file:packages/lib(@scope/ms@2.0.0)", [linked], importer],
+    ["catalog:", "catalog:", `file:packages/lib(${"0123abcd".repeat(4)})`, [linked], importer],
+    ["catalog:", "catalog:", "file:packages/lib(patch_hash=0123abcd)", [linked], importer],
+    // The analysis plan does not know another name of the package, or a package of another workspace.
+    ["catalog:", "catalog:", "renamed@file:packages/other(ms@2.0.0)", ["pnpm:renamed@file:packages/other(ms@2.0.0)"], importer],
+    ["catalog:", "catalog:", "link:../../nested/lib", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../other", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../gone", [], missing],
+    ["catalog:", "catalog:", "link:../other/dist", [], missing],
+    ["^1.0.0", "^1.0.0", "link:../moved", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../../../outside", [], missing],
+    // An archive is an instance of the lockfile.
+    ["catalog:", "catalog:", "file:lib.tgz", ["pnpm:lib@file:lib.tgz"], importer],
+    // The lockfile is older than the manifest of the package or of the importer.
+    ["^2.0.0", "^2.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
+    ["^2.0.0", "^2.0.0", "file:packages/lib(ms@2.0.0)", ["pnpm:lib@file:packages/lib(ms@2.0.0)"], null],
+    ["^2.0.0", "^1.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
+    // `publishConfig.directory` links to a directory inside the package.
+    ["^1.0.0", "^1.0.0", "link:../lib/dist", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      name: "lib",
+      manifest: { dependencies: { lib: declared } },
+      app: pnpmLockedImport("dependencies", "lib", `'${specifier}'`, version),
+      packages: version.includes("file:") ? [version.startsWith("file:") ? `lib@${version}` : version] : [],
+      overrides: "overrides:\n  lib: workspace:*\n",
+      manifests: { "packages/lib": { name: reason === missing ? "unrelated" : "lib", version: "1.0.0" }, "packages/other": { name: "renamed", version: "1.0.0" }, nested: { name: "nested", workspaces: ["lib"] }, "nested/lib": { name: "lib", version: "1.0.0" } },
+    });
+    const label = `${declared} ${version}`;
+    assert.deepEqual([...selection.workspacePackages, ...selection.externalInstances].map(({ locator }) => locator), targets, label);
+    assert.equal(selection.reason, reason, label);
+    assert.equal(selection.precision === "exact", reason === importer || reason === override, label);
+  }
+});
+
+test("a pnpm importer can link to the published directory of the workspace root", async (context) => {
+  const selection = await pnpmAppSelection(context, {
+    name: "root",
+    manifest: { dependencies: { root: "catalog:" } },
+    app: pnpmLockedImport("dependencies", "root", "'catalog:'", "link:../../dist"),
+    packages: [],
+  });
+  assert.deepEqual(selection.workspacePackages.map(({ relativePath }) => relativePath), ["."]);
 });
 
 test("pnpm importers name the package behind an alias", async (context) => {
