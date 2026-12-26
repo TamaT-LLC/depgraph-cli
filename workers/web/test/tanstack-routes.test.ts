@@ -730,7 +730,7 @@ test("code routes keep the base path in front of their URL", async (context) => 
   assert.deepEqual(codeRoutePositions(await scanWhole(root)), ["/base", "/base/posts", "/base/posts/", "/base/posts/$postId"]);
 });
 
-test("a navigation to a code route with an index route leads to the index route", async (context) => {
+test("a navigation to a code route with an index route has both as candidates", async (context) => {
   const model = await scanWhole(await project(context, codeRoutesOf(
     ...postsRoutes,
     'const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });',
@@ -738,7 +738,10 @@ test("a navigation to a code route with an index route leads to the index route"
     'export function Nav() { const navigate = useNavigate(); navigate({ to: "/posts" }); navigate({ to: "/" }); }',
   )));
   const targets = model.edges.filter((edge) => edge.kind === "navigates_to").map((edge) => model.nodes.find(({ id }) => id === edge.target)?.display_name);
-  assert.deepEqual(targets.sort(), ["tanstack-router:tanstack-code-route:/", "tanstack-router:tanstack-code-route:/posts/"]);
+  assert.deepEqual(targets.sort(), [
+    "tanstack-router:tanstack-code-root-route:/", "tanstack-router:tanstack-code-route:/",
+    "tanstack-router:tanstack-code-route:/posts", "tanstack-router:tanstack-code-route:/posts/",
+  ]);
 });
 
 test("a code route without a literal position is reported", async (context) => {
@@ -828,19 +831,11 @@ test("a code route below a pathless file route has the URL of the file route in 
   assert.deepEqual(codeRoutePositions(model), ["/_auth/settings/tab => /settings/tab"]);
 });
 
-test("two code trees of a package do not share their index routes", async (context) => {
-  const tree = (...lines: string[]): string => codeRoutesOf(...lines)["src/main.tsx"]!;
-  const model = await scanWhole(await project(context, {
-    ...codeRoutesOf(postsRoutes[0]!, "rootRoute.addChildren([postsRoute]);", 'export function Nav() { const navigate = useNavigate(); navigate({ to: "/posts" }); }'),
-    "src/other.tsx": tree(...postsRoutes, "rootRoute.addChildren([postsRoute.addChildren([postsIndexRoute, postRoute])]);"),
-  }));
-  assert.deepEqual(relations(model, "navigates_to"), ["Nav -> /posts", "Nav -> /posts/"]);
-});
-
 test("two files that declare the same position do not discard the other routes", async (context) => {
   const variant = (name: string): string => [
     'import { createRoute } from "@tanstack/react-router"; import { rootRoute } from "./main";',
-    `export const ${name} = createRoute({ getParentRoute: () => rootRoute, path: "posts" });`,
+    `const ${name}Page = () => null;`,
+    `export const ${name} = createRoute({ getParentRoute: () => rootRoute, path: "posts", component: ${name}Page });`,
   ].join("\n");
   const model = await scanWhole(await project(context, {
     ...codeRoutesOf(
@@ -852,5 +847,6 @@ test("two files that declare the same position do not discard the other routes",
     "src/old.tsx": variant("oldPosts"),
   }));
   assert.deepEqual(codeRoutePositions(model), ["/about", "/posts"]);
+  assert.deepEqual(relations(model, "renders"), ["/posts -> newPostsPage", "/posts -> oldPostsPage"]);
   assert.deepEqual(tanstackDiagnostics(model), []);
 });

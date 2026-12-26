@@ -602,14 +602,6 @@ function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
   return declaration?.segment?.path === null;
 }
 
-function isCodeIndexRoute({ declaration }: SemanticRoute): boolean {
-  return declaration?.kind === "code" && declaration.segment?.path === "/";
-}
-
-function routerInstance({ node }: SemanticRoute): JsonValue | undefined {
-  return node.properties.router_instance;
-}
-
 export function collectTanStackRouterSemanticDelta(
   input: TanStackRouterSemanticInput,
 ): TanStackRouterSemanticResult {
@@ -787,11 +779,9 @@ export function collectTanStackRouterSemanticDelta(
 
   const declarationRoutes = new Map<string, SemanticRoute>();
   const routeForDeclaration = new Map<RouteDeclaration, SemanticRoute>();
-  const semanticRoutes = new Map<string, SemanticRoute>();
   const routesByPattern = new Map<string, SemanticRoute[]>();
   const routesByPath = new Map<string, SemanticRoute[]>();
   const appendRoute = (route: SemanticRoute): void => {
-    semanticRoutes.set(route.node.id, route);
     if (!isPathlessCodeRoute(route)) addRouteOnce(routesByPattern, normalizeUrl(route.pattern), route);
     addRouteOnce(routesByPath, route.relativePath, route);
   };
@@ -1104,9 +1094,8 @@ export function collectTanStackRouterSemanticDelta(
     const route = declaration && routeForDeclaration.get(declaration);
     if (route) addLazyModules(route, relativePath, call.arguments[0] ?? call);
   }
-  for (const route of semanticRoutes.values()) {
-    const declaration = route.declaration;
-    if (!declaration?.options) continue;
+  for (const [declaration, route] of routeForDeclaration) {
+    if (!declaration.options) continue;
     const source = input.sources.get(declaration.relativePath) ?? "";
     const component = propertyExpression(declaration.options, "component");
     if (component && isLazyRouteComponent(declaration.relativePath, component)) addLazyModules(route, declaration.relativePath, component);
@@ -1223,11 +1212,8 @@ export function collectTanStackRouterSemanticDelta(
   const routeTargets = (value: string, relativePath: string): SemanticRoute[] => {
     const owner = input.ownerForPath(relativePath);
     const exact = routesByPattern.get(withBase(packageBaseFor(relativePath), value)) ?? routesByPattern.get(normalizeUrl(value));
-    const targets = exact?.filter((candidate) => candidate.node.properties.package_locator === owner.locator)
+    return exact?.filter((candidate) => candidate.node.properties.package_locator === owner.locator)
       .sort((left, right) => compareUtf8(left.node.id, right.node.id)) ?? [];
-    // `/posts` shows the index route `/posts/` of a code tree inside its parent. Other trees keep their targets.
-    const indexedTrees = new Set(targets.filter(isCodeIndexRoute).map(routerInstance));
-    return targets.filter((target) => isCodeIndexRoute(target) || !indexedTrees.has(routerInstance(target)));
   };
   const navigationSource = (relativePath: string, node: Node): GraphNode | null => {
     const definition = definitionFor(relativePath, node);
