@@ -3750,21 +3750,26 @@ fn build_below_the_scanned_root_is_linked_to_the_built_package() {
     let monorepo = temporary.path().join("monorepo");
     let store_path = temporary.path().join("monorepo.sqlite");
     // 中身がまったく同じパッケージでも、互いの結果を使い回さない。
-    let directories = ["apps/app", "macro"];
-    for directory in directories {
+    for directory in ["apps/app", "macro"] {
         let directory = monorepo.join(directory);
         write_buildable_crate(&directory);
-        fs::write(directory.join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            directory.join("build.rs"),
+            "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(format!(\"{out}/generated.rs\"), \"\").unwrap();\n}\n",
+        )
+        .unwrap();
     }
     seed_safe_rust_scan(
         &store_path,
         &monorepo.canonicalize().unwrap(),
         "apps/app/Cargo.toml",
     );
-    for (directory, expected) in directories.into_iter().zip([
-        ["package:app"].as_slice(),
-        ["package:app", "package:macro"].as_slice(),
-    ]) {
+    // 最後に最初のパッケージへ戻り、スキャンし直さなくてもビルドできることも確かめる。
+    for (directory, expected) in [
+        ("apps/app", ["package:app"].as_slice()),
+        ("macro", &["package:app", "package:macro"]),
+        ("apps/app", &["package:app", "package:macro"]),
+    ] {
         Command::cargo_bin("depgraph")
             .unwrap()
             .arg("--store")

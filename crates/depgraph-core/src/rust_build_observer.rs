@@ -20,7 +20,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::build::{BuildAudit, BuildOutcomeKind, path_in_scan};
+use crate::{
+    build::{BuildAudit, BuildOutcomeKind, path_in_scan},
+    compiler_precise_graph::{base_node, keep_existing_build_node},
+};
 
 pub const RUST_BUILD_OBSERVER: &str = "rust-cargo-build-observer";
 pub const RUST_BUILD_OBSERVER_VERSION: &str = "1.0.0";
@@ -164,6 +167,11 @@ fn relative_path(root: &Path, value: &Path, field: &str) -> Result<String> {
         bail!("Cargo build observation {field} is not a canonical relative path");
     }
     Ok(portable)
+}
+
+/// Names a package in the logical paths of its build artifacts.
+fn package_digest(package_key: &str) -> String {
+    sha256(package_key)[..24].to_owned()
 }
 
 fn package_identity(
@@ -440,7 +448,7 @@ fn observe_out_dir(
     if !out_dir.is_dir() {
         bail!("build-script OUT_DIR is not a directory");
     }
-    let package_digest = &sha256(package_key)[..24];
+    let package_digest = package_digest(package_key);
     let logical_root = format!("rust-build/{package_digest}/out");
     let mut entries = WalkDir::new(out_dir)
         .follow_links(false)
@@ -480,7 +488,7 @@ fn observe_proc_macro_binaries(
     target: &CargoTarget,
     output_root: &Path,
 ) -> Result<Vec<RustObservedArtifact>> {
-    let package_digest = &sha256(&target.package_key)[..24];
+    let package_digest = package_digest(&target.package_key);
     let mut candidates = target
         .filenames
         .iter()
@@ -695,6 +703,10 @@ fn build_properties(
             json!(audit.environment_key_set_digest),
         ),
         (
+            "source_root_digest".to_owned(),
+            json!(audit.source_root_digest),
+        ),
+        (
             "validated_output_digest".to_owned(),
             json!(audit.validated_output_digest),
         ),
@@ -750,22 +762,6 @@ fn generated_node(
         display_name: Some(display_name),
         properties: properties.into_iter().collect(),
     }
-}
-
-fn base_node(node: &NodeRecord) -> Result<GraphNode> {
-    Ok(GraphNode {
-        id: node.id.clone(),
-        kind: node.kind.clone(),
-        locator: node.locator.clone(),
-        display_name: Some(node.display_name.clone()),
-        properties: node
-            .properties
-            .as_object()
-            .cloned()
-            .context("base node properties must be an object")?
-            .into_iter()
-            .collect(),
-    })
 }
 
 fn add_node(nodes: &mut BTreeMap<String, GraphNode>, node: GraphNode) -> Result<()> {
@@ -851,7 +847,11 @@ fn package_for_source<'a>(
         .filter(|node| node.kind == "package_instance")
         .filter_map(|node| {
             let manifest = node.properties.get("manifest_path")?.as_str()?;
-            let directory = manifest.strip_suffix("/Cargo.toml").unwrap_or("");
+            // Other ecosystems have package nodes and manifests of their own.
+            let directory = match manifest {
+                "Cargo.toml" => "",
+                _ => manifest.strip_suffix("/Cargo.toml")?,
+            };
             let owns =
                 is_at_or_below(directory, root_in_scan) && is_at_or_below(source_path, directory);
             owns.then_some((directory.len(), node))
@@ -946,21 +946,39 @@ fn observation_in_scan<'a>(
     if root_in_scan.is_empty() {
         return Cow::Borrowed(observation);
     }
-    let mut observation = observation.clone();
-    let scripts = observation
-        .build_scripts
-        .iter_mut()
-        .map(|script| (&mut script.package_key, &mut script.source_path));
-    let macros = observation
-        .proc_macros
-        .iter_mut()
-        .map(|observed| (&mut observed.package_key, &mut observed.source_path));
-    for (package_key, source_path) in scripts.chain(macros) {
+    // The key of a package ends with its source path, and the logical paths of
+    // its artifacts have the digest of the key.
+    let move_package = |package_key: &mut String,
+                        source_path: &mut String,
+                        artifacts: &mut [RustObservedArtifact]| {
         let moved = path_in_scan(root_in_scan, source_path);
-        if let Some(identity) = package_key.strip_suffix(source_path.as_str()) {
-            *package_key = format!("{identity}{moved}");
+        let moved_key = match package_key.strip_suffix(source_path.as_str()) {
+            Some(identity) => format!("{identity}{moved}"),
+            None => moved.clone(),
+        };
+        let digests = (package_digest(package_key), package_digest(&moved_key));
+        for artifact in artifacts {
+            artifact.logical_path = artifact.logical_path.replacen(&digests.0, &digests.1, 1);
         }
+        *package_key = moved_key;
         *source_path = moved;
+        digests
+    };
+    let mut observation = observation.clone();
+    for script in &mut observation.build_scripts {
+        let (built, moved) = move_package(
+            &mut script.package_key,
+            &mut script.source_path,
+            &mut script.out_dir_artifacts,
+        );
+        script.out_dir_logical_path = script.out_dir_logical_path.replacen(&built, &moved, 1);
+    }
+    for observed in &mut observation.proc_macros {
+        move_package(
+            &mut observed.package_key,
+            &mut observed.source_path,
+            &mut observed.binaries,
+        );
     }
     Cow::Owned(observation)
 }
@@ -995,6 +1013,23 @@ pub fn rust_build_protocol_events(
     let mut edges = BTreeMap::<String, GraphEdge>::new();
     let mut out_dirs_by_package = BTreeMap::<String, GraphNode>::new();
     let mut macro_binaries_by_package = BTreeMap::<String, Vec<GraphNode>>::new();
+    let existing_nodes = snapshot
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect::<BTreeMap<_, _>>();
+    // The ID of an artifact has no build run, so another build of the same source
+    // makes the same node. A build of a changed source needs a new scan, and the
+    // Store rejects it.
+    let artifact_node = |node: GraphNode| match existing_nodes.get(node.id.as_str()) {
+        Some(existing)
+            if existing.properties["build_provenance"]["source_root_digest"]
+                == audit.source_root_digest =>
+        {
+            keep_existing_build_node(existing, node)
+        }
+        _ => Ok(node),
+    };
 
     for script in &observation.build_scripts {
         let package = package_for_source(snapshot, root_in_scan, &script.source_path)
@@ -1113,6 +1148,7 @@ pub fn rust_build_protocol_events(
                 &artifact.logical_path,
                 &artifact.digest,
             );
+            let node = artifact_node(node)?;
             add_node(&mut nodes, node.clone())?;
             add_relation(
                 &mut sites,
@@ -1314,6 +1350,7 @@ pub fn rust_build_protocol_events(
                 &artifact.logical_path,
                 &artifact.digest,
             );
+            let node = artifact_node(node)?;
             add_node(&mut nodes, node.clone())?;
             add_relation(
                 &mut sites,
