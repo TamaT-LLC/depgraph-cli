@@ -744,20 +744,14 @@ impl QueryGraphSource<'_> {
     ) -> Result<()> {
         let known = graph.edges.iter().map(|edge| edge.id.as_str());
         let known = known.collect::<HashSet<_>>();
-        let missing = edges
-            .iter()
-            .copied()
-            .filter(|&edge| !known.contains(index.edge_ids.get(edge)))
-            .collect::<Vec<_>>();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let rowids = missing.iter().map(|&edge| index.edges[edge].rowid);
+        let missing = edges.iter().copied();
+        let missing = missing.filter(|&edge| !known.contains(index.edge_ids.get(edge)));
+        let rowids = missing.map(|edge| index.edges[edge].rowid);
         let mut added = self.records_by_rowid(&EDGES, rowids, edge_record)?;
         graph.edges.append(&mut added);
         graph.edges.sort_by(|left, right| left.id.cmp(&right.id));
         graph.edges.dedup_by(|left, right| left.id == right.id);
-        let endpoints = missing
+        let endpoints = edges
             .iter()
             .flat_map(|&edge| [index.edges[edge].source, index.edges[edge].target])
             .collect::<BTreeSet<_>>();

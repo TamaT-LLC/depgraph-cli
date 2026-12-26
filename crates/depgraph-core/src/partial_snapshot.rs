@@ -1097,9 +1097,18 @@ mod tests {
         let token = CancellationToken::new();
         let filters = ImpactFilters::new(None, Vec::new(), Vec::new(), 100, 100)?
             .with_edge_kind_filters(vec!["imports".to_owned()], Vec::new())?;
-        let request = ImpactRequest::try_new("tools/app/src/lib.rs".to_owned(), None, filters)?;
+        let selector = "tools/app/src/lib.rs".to_owned();
+        let request = ImpactRequest::try_new(selector, None, filters.clone())?;
         let mut snapshot = service.start_snapshot_request_for_scan("scan", &token)?;
         let part = load_impact_graph(&mut snapshot, &request, true, &token)?.expect("a plain scan");
+        // A new file has no node to start from.
+        let read_changes =
+            |_: &ScanRecord| crate::impact::paths_changed_set(["tools/app/tests/new.rs"], || false);
+        let changed = load_changed_set_graph(&mut snapshot, &read_changes, &filters, true, &token)?;
+        let changed = changed.expect("a plain scan").graph;
+        let packages = changed.nodes.iter().map(|node| node.id.as_str());
+        assert_eq!(packages.collect::<Vec<_>>(), ["app", "root"]);
+        assert_eq!(changed.file_coverage, part.file_coverage);
         let nodes = part.nodes.iter().map(|node| node.id.as_str());
         assert_eq!(
             nodes.collect::<Vec<_>>(),

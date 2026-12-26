@@ -646,9 +646,9 @@ fn add_test_edges(
     source.add_edges(graph, index, &edges)
 }
 
-/// Rust のテストがどのパッケージのものかを決める行を足す。テストのノードを含む build_unit と
-/// パッケージを先に見て、なければディレクトリの近いパッケージを使う。読み飛ばした Cargo.toml が
-/// 近くにあれば、その上のパッケージのものとはいえない。
+/// Rust のテストが、同じ名前のパッケージのどれのものかを決める行を足す。テストのノードを含む
+/// build_unit とパッケージ、ディレクトリの近いパッケージ、読み飛ばした Cargo.toml がこれに当たる。
+/// 案内がパッケージの名前だけを返す間は、選んだ結果に影響しない。
 fn add_cargo_packages(
     source: &QueryGraphSource<'_>,
     index: Option<&EdgeIndex>,
