@@ -108,6 +108,18 @@ test("a component calls the server functions that its callbacks call", async (co
   assert.deepEqual(relations(model, "rpc_call"), ["Arrow -> getPosts", "Page -> getPosts"]);
 });
 
+test("a route calls the server functions of its loader when its component is imported", async (context) => {
+  const model = await scanApp(context, {
+    // With the types of the router, the variable of the route is a definition too.
+    "node_modules/@tanstack/react-router/package.json": '{"name":"@tanstack/react-router","version":"1.172.1","types":"index.d.ts"}',
+    "node_modules/@tanstack/react-router/index.d.ts": "export interface Route { id: string } export declare function createRootRoute(options?: object): Route; export declare function createFileRoute(path: string): (options: object) => Route;",
+    "src/components/page.tsx": "export function Page() { return null; }",
+    ...route("called", 'import { Page } from "../components/page"; import { getPosts } from "../fn/posts";', "component: Page, loader: () => getPosts()"),
+    ...route("passed", 'import { Page } from "../components/page"; import { getPosts } from "../fn/posts";', "component: Page, loader: getPosts"),
+  });
+  assert.deepEqual(relations(model, "rpc_call"), ["/called -> getPosts", "/passed -> getPosts"]);
+});
+
 test("a server function is found through the files that export it again", async (context) => {
   const barrel = (name: string, source: string, imported = "list"): Files => ({
     [`src/barrel/${name}.ts`]: source,

@@ -638,11 +638,17 @@ export function collectTanStackStartSemanticDelta(
     // Code beside several routes belongs to none of them.
     return routes.length > 1 ? undefined : routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0];
   };
+  /** Whether a definition is the variable of a route. The router collector can take it for the component of the route. */
+  const holdsRoute = ({ relativePath, endOffset, startOffset }: TypeScriptRawDefinition): boolean => declaredRoutes.some((route) => (
+    route.relativePath === relativePath && startOffset < route.declaration.end && endOffset >= route.declaration.end
+  ));
   const callerOf = (relativePath: string, node: Node): GraphNode | null => {
-    const symbols = containingDefinitions(relativePath, node).flatMap((definition) => definitionNode(definition) ?? []);
+    const definitions = containingDefinitions(relativePath, node);
     // A callback belongs to the component around it.
-    const component = symbols.flatMap(({ id }) => componentsByDefinitionId.get(id) ?? [])[0];
-    return component ?? routeAt(relativePath, node) ?? symbols[0] ?? null;
+    const component = definitions
+      .filter((definition) => !holdsRoute(definition))
+      .flatMap((definition) => componentsByDefinitionId.get(definitionNode(definition)?.id ?? "") ?? [])[0];
+    return component ?? routeAt(relativePath, node) ?? definitionNode(definitions[0] ?? null);
   };
   /** Adds the call of a server function at `node`, if the expression names one. */
   const addRpcCall = (relativePath: string, expression: Expression | undefined, node: Node): void => {
