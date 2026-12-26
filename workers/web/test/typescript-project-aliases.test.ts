@@ -102,6 +102,8 @@ test("a parent in a workspace package sets the aliases of the config that inheri
     [{ tsconfig: "./app.json" }, "app.json", "@repo/config"],
     [{ exports: { "./app": "./configs/app.json" } }, "configs/app.json", "@repo/config/app"],
     [{ exports: { "./decoy.json": "./configs/app.json" } }, "configs/app.json", "@repo/config/decoy.json"],
+    [{ exports: "./app.json" }, "app.json", "@repo/config"],
+    [{}, "app.json", "@repo\\config\\app.json"],
   ];
   for (const [manifest, file, parent] of cases) {
     const { resolver, resolve } = await resolverFor(context, {
@@ -136,20 +138,37 @@ test("a parent that no workspace package has is reported", async (context) => {
     const { resolver } = await resolverFor(context, {
       "package.json": { name: "root", private: true, workspaces: ["packages/*"] },
       "tsconfig.json": { extends: parent },
-      "packages/config/package.json": { name: "@repo/config", version: "1.0.0", exports: { "./out": "../../../outside.json" } },
+      "packages/config/package.json": { name: "@repo/config", version: "1.0.0", exports: { "./out": "../../../outside.json", "./none.json": "./none.json", "./by-condition.json": { default: "./tsconfig.json" } } },
+      "packages/config/tsconfig.json": {},
+      "packages/config/by-condition.json": {},
       "main.ts": "export {};",
     });
     return [...resolver.configIssues()].map(({ path: file, reason }) => `${file}: ${reason}`);
   };
   assert.deepEqual(await reasonFor("@repo/config/none.json"), ["tsconfig.json: extended config is missing or a symlink: @repo/config/none.json"]);
   assert.deepEqual(await reasonFor("@repo/config/out"), ["tsconfig.json: extended config is missing or a symlink: @repo/config/out"]);
+  for (const parent of ["@repo/config", "@repo/config/by-condition.json"]) {
+    assert.deepEqual(await reasonFor(parent), [`tsconfig.json: extended config is not a static path in the package exports: ${parent}`]);
+  }
   assert.deepEqual(await reasonFor("@tsconfig/node24/tsconfig.json"), ["tsconfig.json: package-based config extends was not loaded in safe mode: @tsconfig/node24/tsconfig.json"]);
+});
+
+test("a published version of a workspace package is not read", async (context) => {
+  const { resolver } = await resolverFor(context, {
+    "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+    "packages/config/package.json": { name: "@repo/config", version: "2.0.0" },
+    "packages/config/app.json": { compilerOptions: aliasTo("${configDir}/src") },
+    "apps/legacy/package.json": { name: "legacy", version: "1.0.0", devDependencies: { "@repo/config": "1.0.0" } },
+    "apps/legacy/tsconfig.json": { extends: "@repo/config/app.json" },
+    "apps/legacy/main.ts": "export {};",
+  });
+  assert.deepEqual([...resolver.configIssues()].map(({ reason }) => reason), ["package-based config extends was not loaded in safe mode: @repo/config/app.json"]);
 });
 
 test("a shared config takes ${configDir} from the config that inherits it", async (context) => {
   const { resolve } = await resolverFor(context, {
     "package.json": PACKAGE,
-    "config/tsconfig.shared.json": { compilerOptions: { paths: { "@/*": ["${configDir}/src/*"], "#shared/*": ["./shared/*"] } } },
+    "config/tsconfig.shared.json": { compilerOptions: { paths: { "@/*": ["${configDir}/src/*"], "~/*": ["${configDir}src/*"], "#shared/*": ["./shared/*"] } } },
     "app/tsconfig.json": { extends: "../config/tsconfig.shared" },
     "tool/tsconfig.json": { extends: "../config/tsconfig.shared.json" },
     "app/src/x.ts": "export {};",
@@ -160,6 +179,7 @@ test("a shared config takes ${configDir} from the config that inherits it", asyn
   });
   for (const directory of ["app", "tool"]) {
     assert.deepEqual(await resolve(`${directory}/main.ts`, "@/x"), ["resolved", `${directory}/src/x.ts`]);
+    assert.deepEqual(await resolve(`${directory}/main.ts`, "~/x"), ["resolved", `${directory}/src/x.ts`]);
     assert.deepEqual(await resolve(`${directory}/main.ts`, "#shared/x"), ["resolved", "config/shared/x.ts"]);
   }
 });

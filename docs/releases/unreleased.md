@@ -73,6 +73,6 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## tsconfig の `extends` で、workspace のパッケージと `${configDir}` を読む
 
-- `"extends": "@repo/tsconfig/app.json"` のように、同じ workspace のパッケージにある設定を読みます（#741）。サブパスを省いたときは、パッケージの `package.json` の `tsconfig`、なければ `tsconfig.json` を読みます。`exports` に文字列で書いた行き先があれば、それを優先します。
+- `"extends": "@repo/tsconfig/app.json"` のように、同じ workspace のパッケージにある設定を読みます（#741）。サブパスを省いたときは、パッケージの `package.json` の `tsconfig`、なければ `tsconfig.json` を読みます。`exports` があるときは、文字列で書いた行き先だけを読みます。条件やパターンで書いたものは読まず、`web.static_config_unresolved` を出します。
 - `paths` の値の先頭にある `${configDir}` を、継承した側の設定のディレクトリに置き換えます。これまでは文字どおりのディレクトリ名として扱い、共有の設定に置いた alias の import が外部パッケージになっていました。
 - `node_modules` にだけある設定のパッケージは、これまでどおり読まず、`web.static_config_unresolved` を出します。

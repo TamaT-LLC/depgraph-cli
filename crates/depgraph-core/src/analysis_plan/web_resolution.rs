@@ -419,8 +419,9 @@ impl ProjectLoader<'_> {
 
     /// What the config at `path` extends, with the files that decide it.
     fn parent_config(&self, path: &str, parent: &str) -> ParentConfig {
+        let parent = &parent.replace('\\', "/");
         if parent.starts_with('.') {
-            let named = join_relative(parent_directory(path), &parent.replace('\\', "/"));
+            let named = join_relative(parent_directory(path), parent);
             return ParentConfig {
                 manifest: None,
                 path: named
@@ -457,32 +458,34 @@ impl ProjectLoader<'_> {
         self.units.iter().find(|unit| unit.id == *id)
     }
 
-    /// The file of a workspace package that `extends` names. Conditions and
-    /// patterns of `exports` are not read. `packageConfigNames` in the worker
-    /// applies the same rule.
+    /// The file of a workspace package that `extends` names. There is none when
+    /// `exports` does not name one as a string: its conditions and patterns are
+    /// not read. `packageConfigNames` in the worker applies the same rule.
     fn packaged_config(&self, unit_root: &str, subpath: &str) -> Option<String> {
         let manifest = join_relative(unit_root, "package.json")
             .and_then(|path| read_bounded(self.root, &path, MAX_MANIFEST_BYTES).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .unwrap_or_default();
-        let (key, name) = if subpath.is_empty() {
-            let declared = manifest["tsconfig"].as_str();
-            let name = declared.filter(|name| !name.is_empty());
-            (".".to_owned(), name.unwrap_or("tsconfig.json"))
-        } else {
-            (format!("./{subpath}"), subpath)
+        let names = match (&manifest["exports"], subpath) {
+            (Value::Null, _) => {
+                let declared = manifest["tsconfig"].as_str().unwrap_or_default();
+                let name = [subpath, declared, "tsconfig.json"]
+                    .into_iter()
+                    .find(|name| !name.is_empty())?;
+                vec![
+                    name.to_owned(),
+                    format!("{name}.json"),
+                    format!("{name}/tsconfig.json"),
+                ]
+            }
+            (Value::String(target), "") => vec![target.clone()],
+            (exports, "") => vec![exports["."].as_str()?.to_owned()],
+            (exports, _) => vec![exports[format!("./{subpath}")].as_str()?.to_owned()],
         };
-        let names = [
-            name.to_owned(),
-            format!("{name}.json"),
-            format!("{name}/tsconfig.json"),
-        ];
-        let exported = manifest["exports"][key].as_str().map(str::to_owned);
         self.first_file(
-            exported
-                .into_iter()
-                .chain(names)
-                .filter_map(|name| join_relative(unit_root, &name)),
+            names
+                .iter()
+                .filter_map(|name| join_relative(unit_root, &name.replace('\\', "/"))),
         )
     }
 

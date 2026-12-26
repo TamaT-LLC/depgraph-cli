@@ -1111,6 +1111,12 @@ fn a_parent_in_a_workspace_package_sets_aliases_and_file_lists_of_the_inheriting
             "configs/app.json",
             "config/decoy.json",
         ),
+        (
+            r#"{"name":"config","exports":"./app.json"}"#,
+            "app.json",
+            "config",
+        ),
+        (r#"{"name":"config"}"#, "app.json", r"config\\app.json"),
     ] {
         let plan = plan_with_web_configs(&[
             (

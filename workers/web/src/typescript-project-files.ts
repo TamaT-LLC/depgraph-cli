@@ -102,7 +102,7 @@ function inheritedPatterns(chain: readonly ProjectConfig[], option: "files" | "i
  */
 export function declaredPath(chain: readonly ProjectConfig[], declaring: ProjectConfig, value: string): string | null {
   if (!value.startsWith(CONFIG_DIRECTORY_VARIABLE)) return resolvePortableRepositoryPath(declaring.directory, value);
-  return resolvePortableRepositoryPath(chain.at(-1)!.directory, `.${value.slice(CONFIG_DIRECTORY_VARIABLE.length)}`);
+  return resolvePortableRepositoryPath(chain.at(-1)!.directory, `./${value.slice(CONFIG_DIRECTORY_VARIABLE.length).replace(/^[\\/]+/u, "")}`);
 }
 
 /** The segments of a declared path. Empty for one outside the repository. */
@@ -192,12 +192,19 @@ export function referencedConfigs({ directory, config }: ProjectConfig): ConfigR
     .map((name) => ({ name, relativePath: referencedConfigPath(directory, name) }));
 }
 
+/** What `exports` says about a subpath, or `undefined` when a condition or a pattern decides it. */
+function exportedConfig(exports: unknown, subpath: string): unknown {
+  if (typeof exports !== "object") return subpath === "" ? exports : undefined;
+  return (exports as Record<string, unknown>)[subpath === "" ? "." : `./${subpath}`];
+}
+
 /**
  * The files of a workspace package that an `extends` entry may name, relative to
- * the package. Conditions and patterns of its `exports` are not read.
+ * the package. There is none when `exports` does not name one as a string.
  */
 export function packageConfigNames(manifest: Record<string, unknown>, subpath: string): string[] {
-  const exported = (manifest.exports as Record<string, unknown> | null | undefined)?.[subpath === "" ? "." : `./${subpath}`];
+  const { exports } = manifest;
+  if (exports !== undefined && exports !== null) return [exportedConfig(exports, subpath)].filter((target) => typeof target === "string");
   const name = [subpath, manifest.tsconfig, "tsconfig.json"].find((candidate) => typeof candidate === "string" && candidate !== "") as string;
-  return [...(typeof exported === "string" ? [exported] : []), name, `${name}.json`, `${name}/tsconfig.json`];
+  return [name, `${name}.json`, `${name}/tsconfig.json`];
 }

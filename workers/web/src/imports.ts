@@ -2938,14 +2938,14 @@ export class ModuleResolver {
     return this.#extendedFile([named, `${named}.json`]);
   }
 
-  /** Only a package of the same workspace is read, not an installed one. */
+  /** Only a package of the repository is read, not an installed one. */
   #packageConfigPath(owner: PackageRecord, parent: string): ExtendedConfig {
     const name = packageNameOf(parent);
-    const records = this.#workspace.packageByScopeName.get(owner.workspaceRoot)?.get(name) ?? [];
-    const [record] = records;
-    if (records.length !== 1 || !hasPackageName(record!)) return { reason: "package-based config extends was not loaded in safe mode" };
-    const names = packageConfigNames(record!.manifest, parent.slice(name.length + 1));
-    return this.#extendedFile(names.map((file) => resolvePortableRepositoryPath(record!.relativePath, file)));
+    const [record, ...others] = selectPackageInstallCandidates(this.#workspace, owner, name).workspacePackages.filter(hasPackageName);
+    if (record === undefined || others.length > 0) return { reason: "package-based config extends was not loaded in safe mode" };
+    const names = packageConfigNames(record.manifest, parent.slice(name.length + 1));
+    if (names.length === 0) return { reason: "extended config is not a static path in the package exports" };
+    return this.#extendedFile(names.map((file) => resolvePortableRepositoryPath(record.relativePath, file)));
   }
 
   #extendedFile(candidates: readonly (string | null)[]): ExtendedConfig {
