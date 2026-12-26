@@ -422,14 +422,15 @@ export function collectTanStackStartSemanticDelta(
       .filter((definition) => definition.displayName === name)
       .sort((left, right) => (left.endOffset - left.startOffset) - (right.endOffset - right.startOffset) || compareUtf8(left.key, right.key))[0] ?? null
   );
-  const containingDefinition = (relativePath: string, node: Node): TypeScriptRawDefinition | null => {
+  /** The definitions around a node, from the inside out. */
+  const containingDefinitions = (relativePath: string, node: Node): TypeScriptRawDefinition[] => {
     const sourceFile = input.sourceFiles.get(relativePath);
-    if (!sourceFile) return null;
+    if (!sourceFile) return [];
     const start = node.getStart(sourceFile);
     const end = node.getEnd();
     return (definitionsByPath.get(relativePath) ?? [])
       .filter((definition) => definition.startOffset <= start && definition.endOffset >= end)
-      .sort((left, right) => (left.endOffset - left.startOffset) - (right.endOffset - right.startOffset) || compareUtf8(left.key, right.key))[0] ?? null;
+      .sort((left, right) => (left.endOffset - left.startOffset) - (right.endOffset - right.startOffset) || compareUtf8(left.key, right.key));
   };
   const moduleInitializerFor = (relativePath: string): GraphNode | null => {
     const definition = (definitionsByPath.get(relativePath) ?? []).find((candidate) => (
@@ -487,7 +488,7 @@ export function collectTanStackStartSemanticDelta(
   const definitionNodeOf = (relativePath: string, expression: Expression | undefined): GraphNode | null => {
     if (!expression) return null;
     const name = identifierText(expression);
-    return definitionNode(name ? definitionNamed(relativePath, name) : containingDefinition(relativePath, expression));
+    return definitionNode(name ? definitionNamed(relativePath, name) : containingDefinitions(relativePath, expression)[0] ?? null);
   };
   const addMiddleware = (chain: ChainDeclaration, symbol: GraphNode | null): void => {
     const { relativePath, name, steps } = chain;
@@ -637,10 +638,11 @@ export function collectTanStackStartSemanticDelta(
     // Code beside several routes belongs to none of them.
     return routes.length > 1 ? undefined : routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0];
   };
-  const componentOf = (symbol: GraphNode | null): GraphNode | undefined => (symbol ? componentsByDefinitionId.get(symbol.id) : undefined);
   const callerOf = (relativePath: string, node: Node): GraphNode | null => {
-    const symbol = definitionNode(containingDefinition(relativePath, node));
-    return componentOf(symbol) ?? routeAt(relativePath, node) ?? symbol;
+    const symbols = containingDefinitions(relativePath, node).flatMap((definition) => definitionNode(definition) ?? []);
+    // A callback belongs to the component around it.
+    const component = symbols.flatMap(({ id }) => componentsByDefinitionId.get(id) ?? [])[0];
+    return component ?? routeAt(relativePath, node) ?? symbols[0] ?? null;
   };
   /** Adds the call of a server function at `node`, if the expression names one. */
   const addRpcCall = (relativePath: string, expression: Expression | undefined, node: Node): void => {
@@ -672,9 +674,10 @@ export function collectTanStackStartSemanticDelta(
   /** The middleware that the options of a route state, by node ID of the route. */
   const directMiddleware = new Map<string, Array<{ declaration: MiddlewareDeclaration; relativePath: string; span: Span }>>();
   for (const { relativePath, declaration, options } of declaredRoutes) {
-    const route = routeAt(relativePath, declaration);
-    if (!route || !supportedSourceFiles.has(relativePath)) continue;
+    if (!supportedSourceFiles.has(relativePath)) continue;
     for (const value of routeHooks(options)) addRpcCall(relativePath, value, value);
+    const route = routeAt(relativePath, declaration);
+    if (!route) continue;
     const server = propertyExpression(options, "server");
     const serverOptions = server && isObjectLiteralExpression(server) ? server : null;
     const middlewareExpression = propertyExpression(serverOptions, "middleware");

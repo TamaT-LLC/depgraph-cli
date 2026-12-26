@@ -100,6 +100,14 @@ test("a file route that is declared with createRoute has its server functions", 
   assert.deepEqual(relations(model, "rpc_call"), ["/posts -> getPosts"]);
 });
 
+test("a component calls the server functions that its callbacks call", async (context) => {
+  const model = await scanApp(context, {
+    ...route("page", 'import { getPosts } from "../fn/posts";', "component: Page", "function Page() { return <button onClick={() => getPosts()}>x</button>; }"),
+    ...route("arrow", 'import { getPosts } from "../fn/posts";', "component: Arrow", "const Arrow = () => <button onClick={() => getPosts()}>x</button>;"),
+  });
+  assert.deepEqual(relations(model, "rpc_call"), ["Arrow -> getPosts", "Page -> getPosts"]);
+});
+
 test("a server function is found through the files that export it again", async (context) => {
   const barrel = (name: string, source: string, imported = "list"): Files => ({
     [`src/barrel/${name}.ts`]: source,
