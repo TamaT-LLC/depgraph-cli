@@ -153,6 +153,9 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
     "src/icon/index.ios.tsx": "export {};",
     "src/types.native.d.ts": "export {};",
     "src/logo.ios.svg": "<svg/>",
+    "src/lib/package.json": { main: "./main.ts" },
+    "src/lib/main.ts": "export {};",
+    "src/lib/index.ios.ts": "export {};",
     "src/panel.ts": "export {};",
     "src/panel/index.ios.ts": "export {};",
     "partial/tsconfig.json": { extends: ["../base.json", "@example/unread"] },
@@ -181,6 +184,7 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
   assert.equal(logo.reason, "asset_type_declaration_unavailable");
   // A file comes before a directory, whatever the suffix.
   assert.deepEqual(await resolve("src/main.ts", "./panel"), ["resolved", "src/panel.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "./lib"), ["resolved", "src/lib/main.ts"]);
   // The package that was not read may replace the options.
   assert.deepEqual(await resolve("partial/src/main.ts", "./button"), ["resolved", "partial/src/button.ts"]);
 });

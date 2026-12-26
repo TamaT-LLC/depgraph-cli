@@ -4156,7 +4156,7 @@ test("a semantic import stays a candidate when only some projects have its alias
   assert.deepEqual(calls.map((site) => `${site.resolution_status} ${site.reason}`), ["unresolved path_alias_differs_between_projects"]);
 });
 
-test("a call through an import that several files match has no certain target", async (context) => {
+test("a call through an import that needs a module suffix has no certain target", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-module-suffixes-"));
   context.after(async () => await rm(root, { recursive: true, force: true }));
   const sources = {
@@ -4167,8 +4167,12 @@ test("a call through an import that several files match has no certain target", 
     "src/button.ts": "export function press(): void {}\n",
     "src/button.ios.ts": "export function press(): void {}\n",
     "src/single.ts": "export function only(): void {}\n",
+    "src/partial.ts": "export function part(): void {}\n",
+    "src/partial.ios.ts": "export const other = 1;\n",
+    "src/shadow.ios.ts": "export function shade(): void {}\n",
+    "src/shadow/index.ts": "export function shade(): void {}\n",
     "generated/x.ts": "export const x = 1;\n",
-    "src/main.ts": 'import { press } from "./button";\nimport { only } from "./single";\nimport * as x from "./x";\npress();\nonly();\nexport const y = x.x;\n',
+    "src/main.ts": 'import { press } from "./button";\nimport { only } from "./single";\nimport * as x from "./x";\nimport { part } from "./partial";\nimport { shade } from "./shadow";\npress();\nonly();\npart();\nshade();\nexport const y = x.x;\n',
   };
   const files = [];
   for (const [relativePath, text] of Object.entries(sources)) {
@@ -4181,7 +4185,9 @@ test("a call through an import that several files match has no certain target", 
   const callsOf = (specifier: string) => model.sites
     .filter((site) => site.kind === "call" && site.specifier === specifier)
     .map(({ resolution_status, reason }) => [resolution_status, reason]);
-  assert.deepEqual(callsOf("press"), [["unresolved", "tsconfig_file_lookup_not_unique"]], JSON.stringify(model.diagnostics));
+  for (const name of ["press", "part", "shade"]) {
+    assert.deepEqual(callsOf(name), [["unresolved", "tsconfig_module_suffix_not_followed"]], name);
+  }
   assert.deepEqual(callsOf("only"), [["resolved", null]]);
   // Only one of the projects finds a file for `./x`.
   for (const specifier of ["./button", "./x"]) {

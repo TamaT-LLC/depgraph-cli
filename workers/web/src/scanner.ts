@@ -11,7 +11,6 @@ import {
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
   packageNameOf,
-  SEVERAL_FILES_REASON,
   scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
@@ -1502,20 +1501,15 @@ function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
   return target.kind === "external" && canonicalExternalLocator(target.locator);
 }
 
-function hasReason({ reason }: TypeScriptRawDependencySite, expected: string): boolean {
-  return (reason ?? "").split(",").includes(expected);
-}
-
-/** Whether the target follows from an import that leads to the module for `reason`, and not from the types of the library. */
-function dependsOnImport({ status, targets }: TypeScriptRawCallSite, reason: string | null): boolean {
-  // The compiler takes one of several files, and an external target is a guess from the specifier.
-  return (status === "external" || reason === SEVERAL_FILES_REASON) && !targets.some(isProvenExternal);
+/** Whether the call has an external target only because of the specifier of an import. */
+function isCallToAssumedPackage({ status, targets }: TypeScriptRawCallSite): boolean {
+  return status === "external" && !targets.some(isProvenExternal);
 }
 
 /** Whether an import that is not certain is known to lead to no package. */
-function namesNoPackage(site: TypeScriptRawDependencySite): boolean {
-  if (site.moduleSpecifier === null) return false;
-  return !canNamePackage(packageNameOf(site.moduleSpecifier)) || [BASE_URL_REASON, SEVERAL_FILES_REASON].some((reason) => hasReason(site, reason));
+function namesNoPackage({ moduleSpecifier, reason }: TypeScriptRawDependencySite): boolean {
+  if (moduleSpecifier === null) return false;
+  return !canNamePackage(packageNameOf(moduleSpecifier)) || (reason ?? "").split(",").includes(BASE_URL_REASON);
 }
 
 /** Whether the import leads to no target that is certain, and to no package. */
@@ -1523,31 +1517,39 @@ function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencyS
   return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
 }
 
-/** When no import of a specifier is certain and none can lead to a package, the target of a call through its binding is not known either. */
-function withoutCallsThroughUncertainImports(
+/** Identifies what a specifier means in one file. */
+function importKey(relativePath: string, moduleSpecifier: string | null): string {
+  return JSON.stringify([relativePath, moduleSpecifier]);
+}
+
+/** When no import of a specifier is certain and none can lead to a package, a call through its binding leads to no package either. */
+function withoutCallsToImpossiblePackages(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
-  const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
-  const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
-  // Only the modules that no import settles, with one reason for all of its calls.
+  const imports = Map.groupBy(sites, (site) => importKey(site.evidence.relativePath, site.moduleSpecifier));
+  // Only the modules that no import settles, with the reason of the first one.
   const uncertain = new Map([...imports]
     .filter(([, ofModule]) => ofModule.every((site) => isUncertainWithoutPackage(site) && namesNoPackage(site)))
-    .map(([key, ofModule]) => [key, (ofModule.find((site) => hasReason(site, SEVERAL_FILES_REASON)) ?? ofModule[0]!).reason]));
+    .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const reason = uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier));
-    if (reason === undefined || !dependsOnImport(call, reason)) return call;
-    return {
-      ...call,
-      dispatch: "dynamic",
-      status: "unresolved",
-      precision: "heuristic",
-      reason,
-      targets: [{ kind: "unknown" }],
-      targetConditions: [call.condition],
-      evidence: { ...call.evidence, targetBasis: "unresolved" },
-    };
+    const reason = isCallToAssumedPackage(call) ? uncertain.get(importKey(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
+    if (reason === undefined) return call;
+    return unresolvedCall(call, reason);
   });
+}
+
+function unresolvedCall(call: TypeScriptRawCallSite, reason: string | null): TypeScriptRawCallSite {
+  return {
+    ...call,
+    dispatch: "dynamic",
+    status: "unresolved",
+    precision: "heuristic",
+    reason,
+    targets: [{ kind: "unknown" }],
+    targetConditions: [call.condition],
+    evidence: { ...call.evidence, targetBasis: "unresolved" },
+  };
 }
 
 async function refineTypeScriptDependencyDelta(
@@ -1567,6 +1569,8 @@ async function refineTypeScriptDependencyDelta(
     proof.definitionKeys,
   ]));
   const refined: TypeScriptRawDependencySite[] = [];
+  // The compiler may have read another file for these imports.
+  const suffixedImports = new Set<string>();
   for (const site of delta.sites) {
     const source = sources.get(site.evidence.relativePath);
     if (source === undefined || !site.evidence.occurrenceKind) {
@@ -1620,6 +1624,7 @@ async function refineTypeScriptDependencyDelta(
       ...(effectiveResolutionMode === null ? {} : { resolutionMode: effectiveResolutionMode }),
       evidence: syntaxEvidence(source, site.evidence.relativePath, site.evidence.startOffset, site.evidence.endOffset),
     }, absoluteSource, owner));
+    if (resolution.needsModuleSuffix) suffixedImports.add(importKey(site.evidence.relativePath, site.moduleSpecifier));
     if (resolution.targetConditions !== undefined && resolution.targetConditions.length !== resolution.targets.length) {
       throw new Error("TypeScript module resolution target conditions do not align with targets");
     }
@@ -1827,7 +1832,12 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined, calls: withoutCallsThroughUncertainImports(delta.calls, refined) };
+  const calls = withoutCallsToImpossiblePackages(delta.calls, refined).map((call) => (
+    suffixedImports.has(importKey(call.evidence.relativePath, call.moduleSpecifier)) && !call.targets.some(isProvenExternal)
+      ? unresolvedCall(call, "tsconfig_module_suffix_not_followed")
+      : call
+  ));
+  const result = { ...delta, sites: refined, calls };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,

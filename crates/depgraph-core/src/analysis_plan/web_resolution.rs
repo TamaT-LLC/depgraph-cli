@@ -19,6 +19,9 @@ pub(super) struct PathOptions {
     origin: String,
     /// The directory of the config that the chain ends with. `load_project` sets it.
     config_directory: String,
+    /// The plan does not try the names that `moduleSuffixes` gives a file.
+    /// `load_project` sets it.
+    has_module_suffixes: bool,
     /// Shared by every config that inherits it.
     patterns: Rc<BTreeMap<String, Vec<String>>>,
     patterns_defined: bool,
@@ -301,8 +304,12 @@ impl PathOptions {
                 let target = target.replace('*', wildcard);
                 declared_path(&self.config_directory, &self.origin, &target)
             });
-            for path in paths.clone() {
+            for (index, path) in paths.clone().enumerate() {
                 if let Some(owner) = source_owner(&path, files, units) {
+                    // An earlier target may have the file under a suffixed name.
+                    if index > 0 && self.has_module_suffixes {
+                        return Some((None, AnalysisDependencyResolution::Unknown));
+                    }
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
                 }
             }
@@ -334,6 +341,7 @@ pub(super) fn resolve_in_root_dirs(
     if root_dirs.is_empty() {
         return None;
     }
+    let specifier = specifier.split(['?', '#']).next()?;
     let path = join_relative(parent_directory(source), specifier)?;
     if source_owner(&path, files, units).is_some() {
         return None;
@@ -349,8 +357,17 @@ pub(super) fn resolve_in_root_dirs(
     if paths.iter().flatten().all(|other| unit_of(other) == own) {
         return None;
     }
-    // Any of the directories may have the file under a name that only a suffix gives it.
-    if root_dirs.iter().any(|roots| roots.has_module_suffixes) {
+    // `files` leaves out an image, so its path decides.
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    let is_module = name
+        .rsplit_once('.')
+        .is_none_or(|(_, extension)| MODULE_EXTENSIONS.contains(&extension));
+    // The plan reads neither a suffixed name nor the entry in the manifest of a directory.
+    let has_unread_name = root_dirs.iter().any(|roots| roots.has_module_suffixes)
+        || std::iter::once(&path)
+            .chain(paths.iter().flatten())
+            .any(|directory| files.contains_key(&format!("{directory}/package.json")));
+    if is_module && has_unread_name {
         return Some((None, AnalysisDependencyResolution::Unknown));
     }
     let owners = paths
@@ -361,12 +378,15 @@ pub(super) fn resolve_in_root_dirs(
                 .find_map(|path| source_owner(path, files, units))
         })
         .collect::<BTreeSet<_>>();
-    // An image, which `files` leaves out, or a file that is nowhere.
     if owners.iter().all(Option::is_none) {
         return None;
     }
     Some(shared_owner(owners))
 }
+
+const MODULE_EXTENSIONS: [&str; 10] = [
+    "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "astro",
+];
 
 /// `path` in every directory of `root_dirs` but the one that contains it.
 fn paths_in_other_root_dirs(path: &str, root_dirs: &[String]) -> Vec<String> {
@@ -497,7 +517,13 @@ impl ProjectLoader<'_> {
             return Ok(Rc::clone(project));
         }
         let mut chain = self.load_chain(path, &mut BTreeSet::new())?;
+        let has_module_suffixes = chain
+            .module_suffixes
+            .iter()
+            .flat_map(|declared| &declared.values)
+            .any(|suffix| !suffix.is_empty());
         if let Some(paths) = &mut chain.paths {
+            paths.has_module_suffixes = has_module_suffixes;
             paths.config_directory = parent_directory(path).to_owned();
         }
         let files = chain.file_lists.project_files(parent_directory(path));
@@ -510,10 +536,7 @@ impl ProjectLoader<'_> {
         let project = Rc::new(Project {
             root_dirs: RootDirs {
                 directories: root_dirs.collect(),
-                has_module_suffixes: chain
-                    .module_suffixes
-                    .as_ref()
-                    .is_some_and(|declared| !declared.values.is_empty()),
+                has_module_suffixes,
             },
             chain,
             files,

@@ -130,6 +130,8 @@ export interface Resolution {
   unlocated?: UnlocatedTargets;
   /** The reference can lead elsewhere in a way that no target shows, as when an alias comes from a config that was not read. */
   mayHaveOtherTargets?: boolean;
+  /** `moduleSuffixes` of a TypeScript config decides the targets, so the compiler, which does not get it, may read another file. */
+  needsModuleSuffix?: boolean;
 }
 
 interface FileLookup {
@@ -138,8 +140,13 @@ interface FileLookup {
   candidates: string[];
 }
 
-interface AliasLookup {
+interface SuffixedFiles {
   files: string[];
+  /** Whether `moduleSuffixes`, which the compiler does not get, changes the files. */
+  needsModuleSuffix: boolean;
+}
+
+interface AliasLookup extends SuffixedFiles {
   /**
    * What the alias names without a file. Empty for the pattern `*`: it matches
    * every import, so it does not say where one leads.
@@ -2588,6 +2595,15 @@ function fileLookupIn(chain: readonly LoadedConfig[]): FileLookupOptions {
   return rootDirs.length === 0 && moduleSuffixes.length === 1 ? DEFAULT_FILE_LOOKUP : { rootDirs, moduleSuffixes };
 }
 
+/** The result of the first search that finds something. The later ones do not run. */
+function firstNonEmpty(searches: ReadonlyArray<() => string[]>): string[] {
+  for (const search of searches) {
+    const found = search();
+    if (found.length > 0) return found;
+  }
+  return [];
+}
+
 /** `button.ios.ts` for `button.ts` and `.ios`. */
 function withModuleSuffix(file: string, moduleSuffix: string): string {
   return moduleSuffix === "" ? file : file.replace(/(?:\.d)?\.[^./\\]+$/u, (extension) => `${moduleSuffix}${extension}`);
@@ -2612,7 +2628,7 @@ function baseUrlLookupsIn(chain: readonly LoadedConfig[], declaration: LoadedCon
 const UNKNOWN_CONFIG_REASON = "path_alias_config_unresolved";
 const DIFFERING_PROJECTS_REASON = "path_alias_differs_between_projects";
 /** The platform that a bundler builds for, or the project that the import belongs to, decides between the files. */
-export const SEVERAL_FILES_REASON = "tsconfig_file_lookup_not_unique";
+const SEVERAL_FILES_REASON = "tsconfig_file_lookup_not_unique";
 
 function aliasUncertainty(projects: readonly TypeScriptProject[], lookups: readonly AliasLookup[], isAgreed: boolean): string | null {
   if (projects.some(({ knowsRules }) => !knowsRules)) return UNKNOWN_CONFIG_REASON;
@@ -3119,57 +3135,41 @@ export class ModuleResolver {
     return [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".woff", ".woff2", ".ttf", ".otf"].includes(path.extname(file).toLowerCase());
   }
 
-  #firstFile(candidates: readonly string[], moduleSuffix: string): string | undefined {
-    return candidates
+  /** The first candidate of each suffix that is a file. */
+  #firstFiles(candidates: readonly string[], moduleSuffixes: readonly string[]): string[] {
+    return moduleSuffixes.map((moduleSuffix) => candidates
       .map((file) => withModuleSuffix(file, moduleSuffix))
-      .find((file) => isWithinRoot(this.#root, file) && this.#fileSet.has(file));
-  }
-
-  #resolveFileBase(
-    base: string,
-    seen: ReadonlySet<string> = new Set(),
-    depth = 0,
-    stripSpecifierSuffix = true,
-    typeScriptLoadableOnly = false,
-    moduleSuffix = "",
-  ): string[] {
-    const absolute = path.resolve(base);
-    if (depth > 16 || seen.has(absolute) || !isWithinRoot(this.#root, absolute)) return [];
-    const nextSeen = new Set(seen);
-    nextSeen.add(absolute);
-    const candidates = fileBaseCandidates(absolute, false, stripSpecifierSuffix, typeScriptLoadableOnly);
-    const direct = this.#firstFile(candidates, moduleSuffix);
-    if (direct !== undefined) return [direct];
-    if (MODULE_FILE_EXTENSIONS.has(path.extname(absolute).toLowerCase())) return [];
-    for (const entry of this.#directoryPackageEntries.get(absolute) ?? []) {
-      const resolved = this.#resolveFileBase(
-        entry,
-        nextSeen,
-        depth + 1,
-        stripSpecifierSuffix,
-        typeScriptLoadableOnly,
-        moduleSuffix,
-      );
-      if (resolved.length > 0) return resolved;
-    }
-    const index = this.#firstFile(fileBaseCandidates(absolute, true, stripSpecifierSuffix, typeScriptLoadableOnly).slice(candidates.length), moduleSuffix);
-    return index === undefined ? [] : [index];
+      .find((file) => isWithinRoot(this.#root, file) && this.#fileSet.has(file))).filter((file) => file !== undefined);
   }
 
   /**
-   * The file of each module suffix that has one, for the first base with a file.
-   * A directory counts only when no suffix leads to a file beside it.
+   * What the path leads to for each module suffix. As in TypeScript, every suffix
+   * is tried for a file, then for the entry that the package.json of a directory
+   * names, and then for its index.
    */
-  #filesOfFirstBase(bases: readonly string[], { moduleSuffixes }: FileLookupOptions, isRuntime: boolean): string[] {
-    for (const base of bases) {
-      const candidates = fileBaseCandidates(base, false, isRuntime, !isRuntime);
-      const direct = moduleSuffixes.map((moduleSuffix) => this.#firstFile(candidates, moduleSuffix)).filter((file) => file !== undefined);
-      const files = direct.length > 0
-        ? direct
-        : moduleSuffixes.flatMap((moduleSuffix) => this.#resolveFileBase(base, new Set(), 0, isRuntime, !isRuntime, moduleSuffix));
-      if (files.length > 0) return [...new Set(files)].sort(compareUtf8);
-    }
-    return [];
+  #resolveFileBase(base: string, isRuntime = true, moduleSuffixes: readonly string[] = DEFAULT_FILE_LOOKUP.moduleSuffixes, seen: ReadonlySet<string> = new Set()): string[] {
+    const absolute = path.resolve(base);
+    if (seen.size > 16 || seen.has(absolute) || !isWithinRoot(this.#root, absolute)) return [];
+    const candidates = fileBaseCandidates(absolute, false, isRuntime, !isRuntime);
+    const indexes = fileBaseCandidates(absolute, true, isRuntime, !isRuntime).slice(candidates.length);
+    const searches = [
+      () => this.#firstFiles(candidates, moduleSuffixes),
+      ...this.#directoryManifestTargets(absolute).map((target) => () => (
+        this.#resolveFileBase(target, isRuntime, moduleSuffixes, new Set([...seen, absolute]))
+      )),
+      () => this.#firstFiles(indexes, moduleSuffixes),
+    ];
+    return firstNonEmpty(searches);
+  }
+
+  /** The files that the first base with any leads to. */
+  #filesOfFirstBase(bases: readonly string[], { moduleSuffixes }: FileLookupOptions, isRuntime: boolean): SuffixedFiles {
+    const filesFor = (suffixes: readonly string[]): string[] => {
+      const found = firstNonEmpty(bases.map((base) => () => this.#resolveFileBase(base, isRuntime, suffixes)));
+      return [...new Set(found)].sort(compareUtf8);
+    };
+    const files = filesFor(moduleSuffixes);
+    return { files, needsModuleSuffix: moduleSuffixes.length > 1 && files.join("\0") !== filesFor(DEFAULT_FILE_LOOKUP.moduleSuffixes).join("\0") };
   }
 
   /** The base itself, and then the same path in every other directory of `rootDirs`. */
@@ -3186,12 +3186,16 @@ export class ModuleResolver {
     const lookups = [...options].map((fileLookup) => {
       const bases = this.#basesInRootDirs(base, fileLookup);
       const names = bases.flatMap((item) => fileLookup.moduleSuffixes.map((moduleSuffix) => withModuleSuffix(item, moduleSuffix)));
-      return { names, files: this.#filesOfFirstBase(bases, fileLookup, !useTypesCondition) };
+      return { names, ...this.#filesOfFirstBase(bases, fileLookup, !useTypesCondition) };
     });
     const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
     if (files.length === 0) return this.#missingFile(lookups.flatMap(({ names }) => names));
-    if (lookups.some((lookup) => lookup.files.length === 0)) return { ...resolutionOfFiles(files, SEVERAL_FILES_REASON), mayHaveOtherTargets: true };
-    return resolutionOfFiles(files, files.length === 1 ? null : SEVERAL_FILES_REASON);
+    const isFoundInEveryProject = lookups.every((lookup) => lookup.files.length > 0);
+    return {
+      ...resolutionOfFiles(files, isFoundInEveryProject && files.length === 1 ? null : SEVERAL_FILES_REASON),
+      mayHaveOtherTargets: !isFoundInEveryProject,
+      needsModuleSuffix: lookups.some(({ needsModuleSuffix }) => needsModuleSuffix),
+    };
   }
 
   #missingFile(names: readonly string[]): Resolution {
@@ -3210,6 +3214,7 @@ export class ModuleResolver {
     const coversEveryProject = lookups.filter((lookup) => lookup.files.length > 0).length === projects.length;
     return {
       files,
+      needsModuleSuffix: lookups.some(({ needsModuleSuffix }) => needsModuleSuffix),
       missedBases: [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
       coversEveryProject,
       isNamedInEveryProject: projects.every(({ knowsRules }) => knowsRules) && lookups.filter(namesTarget).length === projects.length,
@@ -3254,8 +3259,8 @@ export class ModuleResolver {
     ));
     // `compilerOptions.paths` replacements are ordered fallbacks. Once a
     // replacement resolves, later entries are not alternative targets.
-    const files = this.#filesOfFirstBase(bases, fileLookup, stripSpecifierSuffix);
-    return { files, missedBases: files.length > 0 || selected.rule.pattern === "*" ? [] : bases };
+    const found = this.#filesOfFirstBase(bases, fileLookup, stripSpecifierSuffix);
+    return { ...found, missedBases: found.files.length > 0 || selected.rule.pattern === "*" ? [] : bases };
   }
 
   async #workspacePackageTargets(
@@ -3344,7 +3349,7 @@ export class ModuleResolver {
 
   #packageFiles(record: PackageRecord, target: string, typeOnly: boolean): FileLookup {
     const base = path.resolve(record.absolutePath, target);
-    const files = this.#resolveFileBase(base, new Set(), 0, !typeOnly, typeOnly);
+    const files = this.#resolveFileBase(base, !typeOnly);
     if (files.length > 0) return { files, candidates: files };
     return { files, candidates: this.#lookupCandidates(base, typeOnly) };
   }
@@ -3988,7 +3993,7 @@ export class ModuleResolver {
   #projectRootImportBase(specifier: string, sourceFile: string): string {
     return this.#projectRootsOf(sourceFile)
       .map((root) => path.resolve(root, `.${specifier}`))
-      .find((base) => this.#resolveFileBase(base, new Set(), 0, true, false).length > 0)
+      .find((base) => this.#resolveFileBase(base).length > 0)
       ?? path.resolve(this.#root, `.${specifier}`);
   }
 
@@ -4089,7 +4094,7 @@ export class ModuleResolver {
     if (specifier.startsWith(".")) return this.#resolveRelative(specifier, sourceFile, useTypesCondition);
     if (specifier.startsWith("/")) {
       const base = useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile);
-      const files = this.#resolveFileBase(base, new Set(), 0, !useTypesCondition, useTypesCondition);
+      const files = this.#resolveFileBase(base, !useTypesCondition);
       return files.length === 0 ? this.#missingFile([base]) : resolutionOfFiles(files, null);
     }
     const builtin = nodeBuiltinLocator(specifier);
@@ -4295,9 +4300,10 @@ function resolutionOfFiles(files: readonly string[], uncertainty: string | null)
   };
 }
 
-function resolutionOfAlias({ files, uncertainty }: ProjectAliasLookup): Resolution {
+function resolutionOfAlias({ files, uncertainty, needsModuleSuffix }: ProjectAliasLookup): Resolution {
   return {
     ...resolutionOfFiles(files, uncertainty),
+    needsModuleSuffix,
     ...(uncertainty === UNKNOWN_CONFIG_REASON ? { mayHaveOtherTargets: true, unlocated: UNKNOWN_TARGETS } : {}),
   };
 }
@@ -4377,6 +4383,7 @@ function mergeConditionSets(outcomes: readonly Resolution[]): Resolution {
     precision: guessesFile ? "heuristic" : "overapprox",
     reason: [...new Set(["custom_conditions_uncertain", ...reasons])].sort(compareUtf8).join(","),
     mayHaveOtherTargets: found.length < outcomes.length || found.some(isOpen),
+    needsModuleSuffix: found.some(({ needsModuleSuffix }) => needsModuleSuffix),
     unlocated: mergeUnlocatedTargets(unlocated),
   };
 }

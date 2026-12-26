@@ -1081,7 +1081,7 @@ fn a_relative_import_reaches_the_other_root_dirs_only_without_a_file_of_its_own(
     let one = executable(&plan, "packages/one").id.clone();
     assert_eq!(
         only_web_import(&plan),
-        (Some(one), AnalysisDependencyResolution::Resolved)
+        (Some(one.clone()), AnalysisDependencyResolution::Resolved)
     );
     let plan = with_source("./own")?;
     let web = executable(&plan, "apps/web").id.clone();
@@ -1111,6 +1111,21 @@ fn a_relative_import_reaches_the_other_root_dirs_only_without_a_file_of_its_own(
         only_web_import(&with_config(suffixes, "./value")?),
         (None, AnalysisDependencyResolution::Unknown)
     );
+    assert_eq!(
+        only_web_import(&with_config(suffixes, "./logo.svg")?),
+        (Some(web), AnalysisDependencyResolution::Resolved)
+    );
+    let default = r#"{"extends":"../../base.json","compilerOptions":{"moduleSuffixes":[""]}}"#;
+    for (options, specifier) in [
+        (default, "./value"),
+        (r#"{"extends":"../../base.json"}"#, "./value.ts?raw"),
+    ] {
+        assert_eq!(
+            only_web_import(&with_config(options, specifier)?),
+            (Some(one.clone()), AnalysisDependencyResolution::Resolved),
+            "{options} {specifier}"
+        );
+    }
     Ok(())
 }
 
