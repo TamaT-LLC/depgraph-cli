@@ -125,11 +125,27 @@ function isInPlace({ options }: PluginCall): boolean {
     && !NESTED_OPTIONS.some((name) => hasNamedObject(options, name));
 }
 
-/** Whether the options come from another module, as in `tanstackRouter(options)` and `tanstackRouter({ ...options })`. */
+/** The names of the objects that a call gets, as in `tanstackRouter(options)`, `{ ...options }` and `{ router: options }`. */
+function optionSources(options: Tokens): string[] {
+  const nested = NESTED_OPTIONS.flatMap((name) => (hasShorthand(options, name) ? [name] : valueIndexes(options, name).map((index) => options[index]?.text ?? "")));
+  const spreads = settingSpreads(options).map((index) => options[index + 1]?.text ?? "");
+  return [...options.slice(0, 1).map(({ text }) => text), ...spreads, ...nested].filter((text) => text !== "{");
+}
+
+/** Whether all objects that a call gets come from another module. */
 function hasImportedOptions(tokens: Tokens, options: Tokens): boolean {
-  const indexes = [0, ...settingSpreads(options).map((index) => index + 1), ...NESTED_OPTIONS.flatMap((name) => valueIndexes(options, name))];
-  const names = new Set(indexes.map((index) => options[index]?.text));
-  return importClauses(tokens).some(({ start, end }) => tokens.slice(start, end).some(({ text }) => names.has(text) && text !== "{"));
+  const imported = new Set(importClauses(tokens).flatMap(({ start, end }) => tokens.slice(start, end).map(({ text }) => text)));
+  // The result of an imported function can hold what the file gives to it.
+  const isCall = kindAt(options, 1) === SyntaxKind.OpenParenToken;
+  return !isCall && optionSources(options).every((name) => imported.has(name));
+}
+
+/** Whether a spread behind a property in the same object can replace its value. */
+function isReplaceable(options: Tokens, name: string): boolean {
+  const spreads = settingSpreads(options);
+  return valueIndexes(options, name).some((property) => (
+    spreads.some((spread) => spread > property && enclosingIndex(options, spread) === enclosingIndex(options, property))
+  ));
 }
 
 /** The tokens that can state an options object: neither an import nor the options of a call. */
@@ -155,7 +171,6 @@ export function readPluginSettings(source: string): PluginSettings {
   const calls = allCalls.toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left))).slice(0, 1);
   const options = calls.flatMap((call) => call.options);
   const isComplete = calls.length > 0 && calls.every((call) => isInPlace(call) || hasImportedOptions(tokens, call.options));
-  const lastSpread = settingSpreads(options).at(-1) ?? -1;
   const others = isComplete ? [] : otherTokens(tokens, allCalls);
   return {
     isCalled: calls.length > 0,
@@ -163,8 +178,7 @@ export function readPluginSettings(source: string): PluginSettings {
     has: (name) => hasProperty(options, name) || hasObject(others, name),
     stringOf: (name) => {
       const stated = stringsOf(options, name);
-      // Only a spread behind the property can replace its value.
-      const isFinal = stated.length > 0 && valueIndexes(options, name).every((index) => index > lastSpread);
+      const isFinal = stated.length > 0 && !isReplaceable(options, name);
       const [value, ...different] = new Set([...stated, ...(isFinal ? [] : stringsOf(others, name))]);
       return different.length > 0 ? null : value;
     },

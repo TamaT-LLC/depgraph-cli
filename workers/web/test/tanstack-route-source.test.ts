@@ -85,6 +85,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`interface Options { dir: string } const options: Options = { dir: "a" }; ${plugin("options")}`, "a"],
     [`import { options } from "./options"; ${plugin("options")}; docs({ dir: "b" })`, undefined], [`import { options } from "./options"; ${plugin('{ dir: "a", ...options }')}; docs({ dir: "b" })`, "a"],
     [`const shared = { dir: "b" }; ${plugin('{ dir: "a", ...shared }')}`, null], [`const shared = {}; ${plugin('{ dir: "a", ...shared }')}`, "a"], [plugin('test ? { dir: "a" } : { dir: "b" }'), null],
+    [`import { base } from "./base"; const local = { dir: "a" }; ${plugin("{ ...base, ...local }")}`, "a"], [`import { merge } from "./merge"; const local = { dir: "a" }; ${plugin("merge(local)")}`, "a"],
+    [`import { router } from "./options"; ${plugin("{ router }")}; docs({ dir: "b" })`, undefined], [`docs({ dir: "b" }); ${plugin('{ dir: "a", router: { ...shared } }')}`, "a"],
     [`const admin = { dir: "a" }; const web = { dir: "b" }; ${plugin("web")}`, null], [`tanstackRouter(options); tanstackRouter({ dir: "b" });`, undefined],
     ['[tanstackRouterCodeSplitter(), tanstackRouterGenerator({ dir: "a" })]', "a"],
     [`tanstackRouter({ dir: "a" }); tanstackRouter({ dir: "b" });`, "a"], [`tanstackRouter({ other: "a" }); tanstackRouter({ dir: "b" });`, undefined],
