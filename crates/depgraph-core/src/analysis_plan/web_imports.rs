@@ -25,31 +25,23 @@ impl Token<'_> {
 }
 
 pub(super) fn extract(text: &str) -> Result<Vec<String>> {
-    let mut tokens = Vec::new();
     let mut imports = Vec::new();
-    code_tokens(
-        text,
-        &mut 0,
-        CodeContext::default(),
-        &mut tokens,
-        &mut imports,
-    )?;
-    collect(&tokens, false, &mut imports);
+    code(text, &mut 0, CodeContext::default(), &mut imports)?;
     sorted_within_limit(imports)
 }
 
-/// Collects what an Astro file loads. An apostrophe in the markup looks like
-/// the start of a string and hides code from [`extract`], so the template is
-/// also read as markup.
+/// Collects what an Astro file loads. Read as code, an apostrophe in the
+/// markup would start a string and hide the imports after it.
 pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
-    let mut imports = extract(text)?;
-    markup(text, &mut frontmatter_end(text), false, 0, &mut imports)?;
+    let mut imports = Vec::new();
+    let mut at = frontmatter(text, &mut imports)?;
+    markup(text, &mut at, false, 0, &mut imports)?;
     sorted_within_limit(imports)
 }
 
-/// Where the template starts, or 0 without frontmatter. Only comments can come
-/// before the frontmatter.
-fn frontmatter_end(text: &str) -> usize {
+/// Collects what the frontmatter loads, and returns where the template starts.
+/// Only comments can come before the frontmatter.
+fn frontmatter(text: &str, imports: &mut Vec<String>) -> Result<usize> {
     let mut at = 0;
     skip_white_space(text, &mut at);
     while text[at..].starts_with("<!--") {
@@ -57,11 +49,15 @@ fn frontmatter_end(text: &str) -> usize {
         skip_white_space(text, &mut at);
     }
     if !text[at..].starts_with("---") {
-        return 0;
+        return Ok(0);
     }
     at += 3;
-    skip_past(text, &mut at, "\n---");
-    at
+    let context = CodeContext {
+        end: CodeEnd::Fence,
+        ..CodeContext::default()
+    };
+    code(text, &mut at, context, imports)?;
+    Ok(at)
 }
 
 /// Reads markup from `at`, up to the end of one element when `is_element`.
@@ -91,12 +87,12 @@ fn markup(
             }
             b'<' if starts_element(&text[*at..]) => {
                 let element = opening_tag(text, at, depth, imports)?;
+                let start = *at;
                 if element.has_raw_text() {
-                    let start = *at;
                     skip_to(text, at, &format!("</{}", element.name));
-                    if element.name == "script" {
-                        imports.extend(bundled_script_loads(&element, &text[start..*at])?);
-                    }
+                }
+                if element.name == "script" {
+                    imports.extend(bundled_script_loads(&element, &text[start..*at])?);
                 }
                 open_elements += usize::from(!element.is_empty());
             }
@@ -114,12 +110,16 @@ fn markup(
 
 /// Reads the code of an expression up to its closing brace.
 fn expression(text: &str, at: &mut usize, depth: usize, imports: &mut Vec<String>) -> Result<()> {
-    let mut tokens = Vec::new();
     let context = CodeContext {
-        stop_at_brace: true,
+        end: CodeEnd::Brace,
         has_markup: true,
         depth: depth + 1,
     };
+    code(text, at, context, imports)
+}
+
+fn code(text: &str, at: &mut usize, context: CodeContext, imports: &mut Vec<String>) -> Result<()> {
+    let mut tokens = Vec::new();
     code_tokens(text, at, context, &mut tokens, imports)?;
     collect(&tokens, false, imports);
     Ok(())
@@ -229,7 +229,7 @@ fn attribute_value<'a>(
         Some(b'`') => {
             *at += 1;
             let context = CodeContext {
-                stop_at_brace: false,
+                end: CodeEnd::Text,
                 has_markup: true,
                 depth: depth + 1,
             };
@@ -374,10 +374,19 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CodeEnd {
+    #[default]
+    Text,
+    /// A closing brace without an opening one.
+    Brace,
+    /// The `---` that closes the frontmatter of an Astro file.
+    Fence,
+}
+
 #[derive(Clone, Copy, Default)]
 struct CodeContext {
-    /// Whether the code ends at a closing brace without an opening one.
-    stop_at_brace: bool,
+    end: CodeEnd,
     /// Whether an expression can be an element, as in an Astro template.
     has_markup: bool,
     depth: usize,
@@ -391,7 +400,7 @@ fn code_tokens<'a>(
     imports: &mut Vec<String>,
 ) -> Result<()> {
     let CodeContext {
-        stop_at_brace,
+        end,
         has_markup,
         depth,
     } = context;
@@ -437,10 +446,7 @@ fn code_tokens<'a>(
                 }
             }
             b'`' => template_literal(text, at, context, tokens, imports)?,
-            b'<' if has_markup
-                && can_start_element(tokens.last())
-                && starts_element(&text[start..]) =>
-            {
+            b'<' if has_markup && can_start_element(tokens) && starts_element(&text[start..]) => {
                 *at = start;
                 markup(text, at, true, depth + 1, imports)?;
                 tokens.push(Token::Element);
@@ -448,7 +454,11 @@ fn code_tokens<'a>(
             b'<' if has_markup && text[start..].starts_with("<!--") => {
                 skip_past(text, at, "-->");
             }
-            b'/' if regex_can_start(tokens.last()) => {
+            b'-' if end == CodeEnd::Fence && text[start..].starts_with("---") => {
+                *at = start + 3;
+                return Ok(());
+            }
+            b'/' if regex_can_start(tokens.last()) || follows_arrow(tokens) => {
                 let mut class = false;
                 while *at < bytes.len() {
                     let ch = bytes[*at];
@@ -469,7 +479,7 @@ fn code_tokens<'a>(
                 braces += 1;
                 tokens.push(Token::Punct(byte));
             }
-            b'}' if stop_at_brace && braces == 0 => return Ok(()),
+            b'}' if end == CodeEnd::Brace && braces == 0 => return Ok(()),
             b'}' => {
                 braces = braces.saturating_sub(1);
                 tokens.push(Token::Punct(byte));
@@ -524,7 +534,7 @@ fn template_literal<'a>(
                 text,
                 at,
                 CodeContext {
-                    stop_at_brace: true,
+                    end: CodeEnd::Brace,
                     depth: context.depth + 1,
                     ..context
                 },
@@ -551,10 +561,14 @@ fn template_literal<'a>(
 }
 
 /// Whether an element can follow. After a value, `<` compares.
-fn can_start_element(previous: Option<&Token<'_>>) -> bool {
-    let follows_markup_or_arrow =
-        previous.is_some_and(|token| token.punct(b'>') || matches!(token, Token::Element));
-    follows_markup_or_arrow || regex_can_start(previous)
+fn can_start_element(tokens: &[Token<'_>]) -> bool {
+    matches!(tokens, [.., Token::Element | Token::Word("await")])
+        || follows_arrow(tokens)
+        || regex_can_start(tokens.last())
+}
+
+fn follows_arrow(tokens: &[Token<'_>]) -> bool {
+    matches!(tokens, [.., Token::Punct(b'='), Token::Punct(b'>')])
 }
 
 fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
@@ -781,6 +795,8 @@ mod tests {
   src = './single.ts'></script>
 <script src=`./template.ts`></script>
 <script src=./unquoted.ts></script>
+<script src="./self-closing.ts" />
+{names.map((name) => /'s$/.test(name) ? name : import("./after-regex"))}
 <script hoist src="./hoisted.ts"></script>
 <script hoist="" src="./hoisted-empty.ts"></script>
 <script hoist=true src="./hoisted-true.ts"></script>
@@ -799,6 +815,7 @@ mod tests {
 <Card label=`a ${import("./label")}`>Don't call import("./prose")</Card>
 <script>const tag = "<script>"; import("./after-tag");</script>
 {ok && <p>a</p><p>Don't</p> <script src="./sibling.ts"></script>}
+{(async () => await <p>it's</p>)()} {import("./after-await")}
 { <!-- Don't show twice --> import("./after-comment") }
 <script-list src="./element.ts"></script-list>
 {(await import("./expression")).value}
@@ -813,8 +830,10 @@ mod tests {
         assert_eq!(
             extract_astro(text)?,
             [
+                "./after-await",
                 "./after-brace",
                 "./after-comment",
+                "./after-regex",
                 "./after-tag",
                 "./compared",
                 "./double.ts",
@@ -827,6 +846,7 @@ mod tests {
                 "./label",
                 "./nested",
                 "./required.cjs",
+                "./self-closing.ts",
                 "./sibling.ts",
                 "./single.ts",
                 "./spaced",
@@ -843,13 +863,18 @@ mod tests {
     #[test]
     fn separates_the_frontmatter_of_an_astro_file_from_its_template() -> Result<()> {
         let script = "<script src=\"./a.ts\"></script>";
-        for text in [
-            format!("---\nconst text = '<script>';\n---\n{script}"),
-            format!("<!-- Header -->\n---\r\nconst a = 1;\r\n---\r\n{script}"),
-            format!("<!-- Header -->\n{script}\n<pre>\n---\ntitle: x\n---\n</pre>"),
+        let page = "import \"./b\"; const text = '--- <script>';";
+        for frontmatter in [
+            format!("---\n{page}\n---\n"),
+            format!("<!-- Header -->\n---\r\n{page}\r\n---\r\n"),
+            format!("---\n{page}\n  ---\n"),
+            format!("--- {page} ---"),
         ] {
-            assert_eq!(extract_astro(&text)?, ["./a.ts"], "{text}");
+            let text = format!("{frontmatter}{script}");
+            assert_eq!(extract_astro(&text)?, ["./a.ts", "./b"], "{text}");
         }
+        let without = format!("<!-- Header -->\n{script}\n<pre>\n---\ntitle: x\n---\n</pre>");
+        assert_eq!(extract_astro(&without)?, ["./a.ts"]);
         Ok(())
     }
 
