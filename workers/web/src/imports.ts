@@ -117,6 +117,7 @@ export function isWithoutDefinitions(file: string): boolean {
 export const UNTYPED_ASSET_REASON = "asset_type_declaration_unavailable";
 /** The file is there, but TypeScript does not load it without a declaration, as for an image or a style sheet. */
 export const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: UNTYPED_ASSET_REASON };
+const MISSING_FILE: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
 export interface Resolution {
@@ -3185,7 +3186,7 @@ export class ModuleResolver {
     const options = new Set(this.#projectsOf(path.resolve(sourceFile)).map(({ fileLookup }) => fileLookup));
     const lookups = [...options].map((fileLookup) => this.#filesOfFirstBase(this.#basesInRootDirs(base, fileLookup), fileLookup, !useTypesCondition));
     const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
-    if (files.length === 0) return this.#missingFile(specifier, sourceFile, useTypesCondition);
+    if (files.length === 0) return MISSING_FILE;
     const isFoundInEveryProject = lookups.every((lookup) => lookup.files.length > 0);
     return {
       ...resolutionOfFiles(files, isFoundInEveryProject && files.length === 1 ? null : SEVERAL_FILES_REASON),
@@ -3194,20 +3195,21 @@ export class ModuleResolver {
     };
   }
 
-  /** Whether the import leads to a file, such as an image, that only TypeScript does not load. */
-  #missingFile(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
-    if (useTypesCondition && this.#resolvePath(specifier, sourceFile, false).targets.length > 0) return UNTYPED_ASSET;
-    return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
+  /** Tells a file that TypeScript does not load, such as an image, from one that is missing. */
+  #resolvePath(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
+    const resolution = this.#lookUpPath(specifier, sourceFile, useTypesCondition);
+    if (resolution.targets.length > 0 || !useTypesCondition) return resolution;
+    return this.#lookUpPath(specifier, sourceFile, false).targets.length > 0 ? UNTYPED_ASSET : resolution;
   }
 
-  #resolvePath(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
+  #lookUpPath(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
     // Runtime profiles intentionally support bundler resource suffixes.
     // Semantic/type promotion must mirror TS Bundler, which does not strip
     // an uncorroborated query/hash before probing the filesystem.
     if (specifier.startsWith(".")) return this.#resolveRelative(specifier, sourceFile, useTypesCondition);
     const base = useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile);
     const files = this.#resolveFileBase(base, !useTypesCondition);
-    return files.length === 0 ? this.#missingFile(specifier, sourceFile, useTypesCondition) : resolutionOfFiles(files, null);
+    return files.length === 0 ? MISSING_FILE : resolutionOfFiles(files, null);
   }
 
   /** Every project of the file counts, because each one decides what the import means in it. */

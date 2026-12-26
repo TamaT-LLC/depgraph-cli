@@ -1849,7 +1849,7 @@ async function refineTypeScriptDependencyDelta(
     const hasRepository = targets.some((target) => target.kind === "definition" || target.kind === "file");
     const hasExternal = targets.some((target) => target.kind === "external");
     if (targets.length === 0 || (hasRepository && hasExternal) || (hasExternal && targets.length !== 1)) {
-      refined.push(unresolvedSite(targets.length === 0 ? (resolution.reason === UNTYPED_ASSET_REASON ? resolution.reason : emptyTargetReason) : "mixed_or_multiple_external_targets"));
+      refined.push(unresolvedSite(targets.length === 0 ? emptyTargetReason : "mixed_or_multiple_external_targets"));
       continue;
     }
     const condition = aggregateConditions(targetConditions);

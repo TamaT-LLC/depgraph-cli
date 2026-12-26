@@ -1719,9 +1719,13 @@ function recordAmbientSpecifier(counter: QueryCounter, moduleSpecifier: string, 
   if (symbol !== undefined && isAmbientPattern(symbol)) counter.ambientSpecifiers?.add(moduleSpecifier);
 }
 
-/** Whether the specifier ends in an extension that is not one of a source, such as `./a.svg`. */
-function namesFileWithoutDefinitions(moduleSpecifier: string): boolean {
-  return path.posix.extname(moduleSpecifier) !== "" && isWithoutDefinitions(moduleSpecifier);
+/** Whether the specifier ends in an extension, such as `./a.svg`, and does not lead to a source such as `./user.service`. */
+function mayNameAsset(moduleSpecifier: string, targets: readonly TypeScriptRawDependencyTarget[], { definitions }: DefinitionIndex): boolean {
+  if (path.posix.extname(moduleSpecifier) === "" || !isWithoutDefinitions(moduleSpecifier)) return false;
+  const sourceName = `${path.posix.basename(moduleSpecifier)}.`;
+  return !targets.some((target) => (
+    target.kind === "definition" && path.posix.basename(definitions.get(target.key)!.relativePath).startsWith(sourceName)
+  ));
 }
 
 async function moduleTargets(
@@ -1768,7 +1772,7 @@ async function bindingTargets(
   if (targets.length === 0) {
     const moduleBoundary = await moduleTargets(checker, counter, moduleNode, moduleSpecifier, index, sourcesByPath);
     if (moduleBoundary.every((target) => target.kind === "external")) targets = moduleBoundary;
-  } else if (namesFileWithoutDefinitions(moduleSpecifier)) {
+  } else if (mayNameAsset(moduleSpecifier, targets, index)) {
     recordAmbientSpecifier(counter, moduleSpecifier, await querySymbol(checker, moduleNode, counter, "module"));
   }
   if (symbol !== undefined) {

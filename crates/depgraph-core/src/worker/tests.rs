@@ -4660,25 +4660,22 @@ fn web_named_occurrences_accept_only_a_file_without_definitions() -> Result<()> 
                 .expect("Web semantic site")["site"]["id"]
                 .clone();
             for event in &mut events {
-                let is_site = event["event"] == "dependency_site" && event["site"]["id"] == site_id;
-                let is_edge =
-                    event["event"] == "edge_upsert" && event["edge"]["site_id"] == site_id;
-                let item = match (is_site, is_edge) {
-                    (true, _) => &mut event["site"],
-                    (_, true) => &mut event["edge"],
-                    _ => continue,
-                };
-                if is_site {
-                    item["target_ids"] = serde_json::json!([file_id]);
+                let item = if event["event"] == "dependency_site" && event["site"]["id"] == site_id
+                {
+                    event["site"]["target_ids"] = serde_json::json!([file_id]);
+                    &mut event["site"]
+                } else if event["event"] == "edge_upsert" && event["edge"]["site_id"] == site_id {
+                    let identity = serde_json::json!({
+                        "kind": event["edge"]["kind"], "site_id": site_id, "target": file_id,
+                    });
+                    event["edge"]["target"] = serde_json::json!(file_id);
+                    event["edge"]["id"] = serde_json::json!(
+                        depgraph_protocol::stable_id_from_value("edge", &identity)
+                    );
+                    &mut event["edge"]
                 } else {
-                    item["target"] = serde_json::json!(file_id);
-                    item["id"] = serde_json::json!(depgraph_protocol::stable_id_from_value(
-                        "edge",
-                        &serde_json::json!({
-                            "kind": item["kind"], "site_id": site_id, "target": file_id,
-                        }),
-                    ));
-                }
+                    continue;
+                };
                 item["evidence"][0]["properties"]["target_basis"] =
                     serde_json::json!("repository_module");
                 item["evidence"][0]["properties"]["occurrence_kind"] =
@@ -4696,18 +4693,19 @@ fn web_named_occurrences_accept_only_a_file_without_definitions() -> Result<()> 
                 Some(env!("CARGO_PKG_VERSION")),
                 Some(false),
             );
-            let error = parsed.error.unwrap_or_default();
             let expected = match (language, site_kind) {
-                ("data", _) => "",
-                (_, "type_use") => "must be a type node",
-                _ => "cannot weaken a named binding target",
+                ("data", _) => None,
+                (_, "type_use") => Some("must be a type node"),
+                _ => Some("cannot weaken a named binding target"),
             };
-            assert_eq!(
-                error.is_empty(),
-                expected.is_empty(),
-                "{site_kind}: {error}"
-            );
-            assert!(error.contains(expected), "{site_kind}: {error}");
+            let error = parsed.error.as_deref();
+            match expected {
+                None => assert_eq!(error, None, "{language} {site_kind}"),
+                Some(message) => assert!(
+                    error.is_some_and(|error| error.contains(message)),
+                    "{language} {site_kind}: {error:?}"
+                ),
+            }
         }
     }
     Ok(())

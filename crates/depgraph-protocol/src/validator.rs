@@ -2154,7 +2154,6 @@ fn is_rust_semantic_dependency_site(site: &DependencySite, source: &GraphNode) -
                 })))
 }
 
-// A TypeScript typeof query names a value, while ordinary type references name types.
 /// Whether the target is a file that the graph takes no definitions from, such
 /// as JSON or an image. An import of one of its names can only lead to the file.
 pub fn is_web_file_without_definitions(target: &GraphNode) -> bool {
@@ -2165,6 +2164,7 @@ pub fn is_web_file_without_definitions(target: &GraphNode) -> bool {
         )
 }
 
+// A TypeScript typeof query names a value, while ordinary type references name types.
 fn valid_semantic_type_target(site: &DependencySite, target: &GraphNode, web: bool) -> bool {
     if web && is_web_file_without_definitions(target) {
         return true;
