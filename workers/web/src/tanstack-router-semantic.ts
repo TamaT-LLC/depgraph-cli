@@ -43,7 +43,6 @@ import {
   isTanStackFileRoute,
   isTanStackRootEntry,
   isTanStackRootFile,
-  statesRoute,
   tanStackDependency,
   tanStackRouteUrl,
   type RouteEntry,
@@ -752,14 +751,8 @@ export function collectTanStackRouterSemanticDelta(
   const routeForDeclaration = new Map<RouteDeclaration, SemanticRoute>();
   const routesByPattern = new Map<string, SemanticRoute[]>();
   const routesByPath = new Map<string, SemanticRoute[]>();
-  const treeKey = ({ relativeFile, treeRouteId }: RouteEntry): string | null => (
-    treeRouteId === undefined ? null : `${input.ownerForPath(relativeFile).id}\0${treeRouteId}`
-  );
-  const statedRoutes = new Set(input.repositoryEntries.filter(statesRoute).map(treeKey).filter((key) => key !== null));
-  /** Whether a file such as `posts.component.tsx` only adds to the route of another one, which is the target of navigations. */
-  const isRoutePart = ({ entry }: SemanticRoute): boolean => entry !== null && !statesRoute(entry) && statedRoutes.has(treeKey(entry) ?? "");
   const appendRoute = (route: SemanticRoute): void => {
-    if (!isPathlessCodeRoute(route) && !isRoutePart(route)) addRouteOnce(routesByPattern, normalizeUrl(route.pattern), route);
+    if (!isPathlessCodeRoute(route)) addRouteOnce(routesByPattern, normalizeUrl(route.pattern), route);
     addRouteOnce(routesByPath, route.relativePath, route);
   };
 

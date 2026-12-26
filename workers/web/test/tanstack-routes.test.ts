@@ -185,16 +185,16 @@ test("a file route without a literal takes its route ID from the path", async (c
     "src/routes/_shell/users.index.tsx": fileRoute("/_shell/users/"),
     "src/routes/users_.$id.tsx": "export const Route = declare();",
     "src/routes/users.tsx": fileRoute("/users"),
-    // This file only adds an option, and there is no main file.
-    "src/routes/terms.component.tsx": "export const component = () => null;",
+    // This is the lazy half of a route without a main file.
+    "src/routes/terms.lazy.tsx": "export const Route = declare();",
     "src/routes/terms.child.tsx": fileRoute("/terms/child"),
   });
   assert.deepEqual(parentFiles([await scanWhole(root)], true), [
     "src/routes/_shell.tsx -> src/routes/__root.tsx",
     "src/routes/_shell/users.index.tsx -> src/routes/_shell/users.route.tsx",
     "src/routes/_shell/users.route.tsx -> src/routes/_shell.tsx",
-    "src/routes/terms.child.tsx -> src/routes/terms.component.tsx",
-    "src/routes/terms.component.tsx -> src/routes/__root.tsx",
+    "src/routes/terms.child.tsx -> src/routes/terms.lazy.tsx",
+    "src/routes/terms.lazy.tsx -> src/routes/__root.tsx",
     "src/routes/users.tsx -> src/routes/__root.tsx",
     "src/routes/users_.$id.tsx -> src/routes/__root.tsx",
   ]);

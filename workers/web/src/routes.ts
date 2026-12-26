@@ -459,18 +459,23 @@ function ignoredNames(settings: TanStackPlaces["literals"], names: readonly stri
   return new Set();
 }
 
+/** Whether the generator skips a file or a directory with this name because of its first characters. */
+function hasIgnoredStart(name: string, ignorePrefix: string): boolean {
+  return [".", ignorePrefix].some((start) => start !== "" && name.startsWith(start));
+}
+
 /** The settings that say which files are routes. A virtual tree can name any file and mount any directory, so only the ignored prefix counts there. */
-function routeFileNames(settings: TanStackPlaces["literals"], names: readonly string[], isVirtual: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
+function routeFileNames(settings: TanStackPlaces["literals"], paths: readonly string[][], hasVirtualConfig: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
   const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: "-" };
-  if (isVirtual) return { prefix: "", ignorePrefix, ignored: new Set() };
+  const hasSubtree = paths.some((names) => isVirtualSubtreeFile(names.at(-1)!) && !names.some((name) => hasIgnoredStart(name, ignorePrefix)));
+  if (hasVirtualConfig || hasSubtree) return { prefix: "", ignorePrefix, ignored: new Set() };
   const { value: prefix } = settings.get("routeFilePrefix") ?? { value: "" };
-  return { prefix, ignorePrefix, ignored: ignoredNames(settings, names, diagnostics) };
+  return { prefix, ignorePrefix, ignored: ignoredNames(settings, [...new Set(paths.flat())], diagnostics) };
 }
 
 /** Whether the generator reads a file or a directory with this name. */
 function isRouteFileName(name: string, { prefix, ignorePrefix, ignored }: RouteFileNames): boolean {
-  const hasIgnoredStart = [".", ignorePrefix].some((start) => start !== "" && name.startsWith(start));
-  return !hasIgnoredStart && name.startsWith(prefix) && !ignored.has(name);
+  return !hasIgnoredStart(name, ignorePrefix) && name.startsWith(prefix) && !ignored.has(name);
 }
 
 const PATTERN_TIMEOUT_MS = 1_000;
@@ -536,10 +541,12 @@ function generatedTreeFile(fileIndex: RouteFileIndex, stated: string): string {
   return !files.includes(stated) && files.includes(script) ? script : stated;
 }
 
-/** The names of the files and directories below the routes directories. */
-function namesBelow(routeRoots: readonly string[], fileIndex: RouteFileIndex): string[] {
-  const names = routeRoots.flatMap((routeRoot) => filesUnderDirectory(fileIndex, routeRoot).flatMap((file) => relativeUnder(routeRoot, file) ?? []));
-  return [...new Set(names)];
+/** The files below the routes directories, as the names on their paths. */
+function pathsBelow(routeRoots: readonly string[], fileIndex: RouteFileIndex): string[][] {
+  return routeRoots.flatMap((routeRoot) => filesUnderDirectory(fileIndex, routeRoot).flatMap((file) => {
+    const names = relativeUnder(routeRoot, file);
+    return names ? [names] : [];
+  }));
 }
 
 async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileIndex, workspaceRoot: string): Promise<StaticRouteConfig> {
@@ -624,8 +631,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     ? [generatedTreeFile(fileIndex, places.generated)]
     : fileIndex.generatedRouteTrees.filter((candidate) => isWithinRoot(record.absolutePath, candidate));
   if (tsr && virtualRouteConfigs.every(({ references }) => references.length === 0)) virtualRouteConfigs.push(tsr.virtualRoutes);
-  const isVirtual = virtualRouteConfigs.some(({ references }) => references.length > 0)
-    || tanstackRouteRoots.some((routeRoot) => filesUnderDirectory(fileIndex, routeRoot).some(isVirtualSubtreeFile));
+  const isVirtual = virtualRouteConfigs.some(({ references }) => references.length > 0);
   return {
     nextBasePath,
     astroBasePath,
@@ -633,7 +639,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     nextPageExtensions: sortedNextPageExtensions(nextPageExtensions),
     astroPageRoots,
     tanstackRouteRoots,
-    tanstackFileNames: routeFileNames(places.literals, namesBelow(tanstackRouteRoots, fileIndex), isVirtual, diagnostics),
+    tanstackFileNames: routeFileNames(places.literals, pathsBelow(tanstackRouteRoots, fileIndex), isVirtual, diagnostics),
     tanstackGeneratedFiles,
     virtualRouteConfigs,
     diagnostics,
@@ -837,9 +843,9 @@ function exportedRouteId(route: ExportedTanStackRoute, pathRouteId: string): str
   return route.literal?.value.startsWith("/") ? route.literal.value : pathRouteId;
 }
 
-/** Whether a file is no route, because it exports none and its name adds nothing to another route. The generator leaves it out too. */
+/** Whether a file is no route, because it exports none. The generator leaves it out too, also `posts.component.tsx`. */
 function isRouteless(routePath: string, route: ExportedTanStackRoute | null | undefined): boolean {
-  return route === null && !isTanStackRoutePieceFile(routePath) && !isTanStackRootFile(routePath);
+  return route === null && !isTanStackRootFile(routePath);
 }
 
 /** The `treeRouteId` of a file under a route directory. `stated` is the first ID that its text seems to give. */
@@ -1212,7 +1218,7 @@ function hasVirtualRoutes(record: PackageRecord, { virtualRouteConfigs }: Static
 }
 
 /** Whether a file among the routes creates one. An empty file there has an entry too. */
-export function statesRoute({ routeId, routeVariable }: RouteEntry): boolean {
+function isStatedFileRoute({ routeId, routeVariable }: RouteEntry): boolean {
   return routeId !== undefined || routeVariable !== undefined;
 }
 
@@ -1239,7 +1245,7 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[], u
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
-    if (!tanstack.entries.some(statesRoute)) unplacedPackages.set(record, config);
+    if (!tanstack.entries.some(isStatedFileRoute)) unplacedPackages.set(record, config);
     const virtual = discoverVirtualRoutes(record, fileIndex, workspace, config);
     configDiagnostics.push(...virtual.diagnostics);
     virtualRouteSources.push(...virtual.sources);
