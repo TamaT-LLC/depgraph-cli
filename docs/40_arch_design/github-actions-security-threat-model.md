@@ -14,8 +14,12 @@ and every third-party Action are external dependencies. Organization secrets,
 the repository token, release environments, tag deletion, advisory contents,
 and published release artifacts are privileged surfaces.
 
-The ordinary CI workflow has only `contents: read`, never uses
-`pull_request_target`, and does not interpolate the `secrets` expression
+No workflow uses `pull_request_target`. The verifier rejects the event in every
+workflow, and GitHub blocks it in public repositories unless an Actions policy
+allows it.
+
+The ordinary CI workflow has only `contents: read` and
+does not interpolate the `secrets` expression
 context. Its exact trigger set is `pull_request`, `push`, and
 `workflow_dispatch`. Manual dispatches retain the same read-only and
 secret-free boundary as the other CI events. Pull requests and `main` pushes
@@ -82,25 +86,26 @@ source identity is wrong; its complete write-scope set is exactly `actions` and
 `contents`. It must never run repository scripts or consume an
 artifact from the triggering run.
 
-The Dependabot auto-merge workflow is the only `pull_request_target` workflow.
-GitHub runs that workflow from the latest commit on the default branch. No job
-checks out the repository or runs a repository script. The classification job
-runs only when `github.actor` and the pull request author are both
-`dependabot[bot]`. The `eligible` job succeeds only for a semver patch or semver minor update.
-The eligible job writes a commit status on that pull request head SHA. The
-context is `dependabot-auto-merge` and the description carries the pull
-request number and head SHA. After the CI workflow succeeds for a
-same-repository pull request, the merge job reads that status on the CI head
-SHA. It does not search workflow runs. It squash-merges with
-`PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge` and an installation
-token for the TamaT-LLC installation only when the open pull
-request author is `dependabot[bot]`, every commit author login is
-`dependabot[bot]`, the committer login is `web-flow` or `dependabot[bot]`, the
-head SHA is unchanged, the status names that same pull request and SHA, and
-the required checks include passing `go`, `rust`, and `web` results. The merge
-job token has no write scope. The classification jobs write only that status
-context, which is not one of the required checks. A semver-major update records
-a failure status and does not mark the head eligible.
+The Dependabot auto-merge workflow handles `workflow_run` metadata after the CI
+workflow succeeds. GitHub runs it from the latest commit on the default branch.
+It does not check out the repository or run a repository script. The job runs
+only when `dependabot[bot]` started the CI run for a same-repository pull
+request, so a pull request that a person reopens waits for Dependabot to push
+again. It squash-merges with
+`PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge` and an installation token
+for the TamaT-LLC installation only when the open pull request author is
+`dependabot[bot]`, the CI head is the pull request's only commit, that commit's
+author login is `dependabot[bot]`, its committer login is `web-flow` or
+`dependabot[bot]`, GitHub verified its signature, and the required checks
+include passing `go`, `rust`, and `web` results.
+Only a semver patch or semver minor update is eligible. The job decides that
+from the message of that signed commit, and never from the pull request title or
+body, which can be edited. The message must hold one "from A to B" sentence per
+dependency in its metadata block. Every sentence must keep the major version,
+and the new major versions must be the ones that the block lists. An update
+without three-part versions, such as `4` to `5`, a commit SHA, or a version
+requirement, is left for a person, and so is a Go pseudo-version. The job's
+token has no write scope.
 
 The v0.5.0 post-publish recovery workflow is an incident-specific read-only
 closure verifier, not a second publisher. It has no dispatch inputs and only
@@ -171,7 +176,7 @@ To update an Action:
 | Release tag points at another commit | immutable stable source guard cancels the run and removes the tag |
 | `workflow_run` executes attacker code with write token | guard consumes metadata only and performs no checkout or repository execution |
 | Post-publish recovery rewrites release history | no inputs or write scopes; exact immutable run/tag/evidence binding and published-binary canary only |
-| A pull request steers the Dependabot merge token | byte-pinned default-branch workflow, no checkout, Dependabot actor and author, installation-token squash merge after go, rust, and web succeed |
+| A pull request steers the Dependabot merge token | byte-pinned default-branch workflow, no checkout, Dependabot actor and author, one verified Dependabot commit, installation-token squash merge after go, rust, and web succeed |
 | Private advisory leaks into public CI | advisory data stays in GitHub Security Advisories and is represented publicly only by redacted dry-run digests |
 
 ## Evidence
