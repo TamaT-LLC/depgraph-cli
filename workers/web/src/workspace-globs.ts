@@ -19,7 +19,7 @@ interface ExpansionBudget {
  * ranges such as `{1..3}`, `[!a]`, `[[:alpha:]]`, escapes, a second
  * `!`, and a leading slash.
  */
-const AMBIGUOUS = /^[!/]|[\\(|]|\[(?:!|\[[:.=])/u;
+const AMBIGUOUS = /^[!/]|[\\(|]|\[[!:.=]/u;
 
 /** Whether braces hold a range such as `1..3`. One expression for both checks would backtrack. */
 function hasRange(pattern: string): boolean {

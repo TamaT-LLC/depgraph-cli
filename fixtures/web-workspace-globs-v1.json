@@ -59,6 +59,7 @@
     {"patterns": ["packages/(a|b)"], "members": [], "unsupported": ["packages/(a|b)"]},
     {"patterns": ["/packages/*"], "members": [], "unsupported": ["/packages/*"]},
     {"patterns": ["[a]/*"], "members": ["[a]/x"]},
-    {"patterns": ["packages/a", "!!packages/*"], "members": ["packages/a"], "unsupported": ["!!packages/*"]}
+    {"patterns": ["packages/a", "!!packages/*"], "members": ["packages/a"], "unsupported": ["!!packages/*"]},
+    {"patterns": ["packages/[^[:alpha:]]"], "members": [], "unsupported": ["packages/[^[:alpha:]]"]}
   ]
 }

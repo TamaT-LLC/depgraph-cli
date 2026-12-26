@@ -95,7 +95,7 @@ fn is_unsupported(pattern: &str) -> bool {
         || pattern.matches(['{', '[']).count() > MAX_BRACKETS
         || pattern.starts_with(['!', '/'])
         || has_range
-        || ["\\", "(", "|", "[!", "[[:", "[[.", "[[="]
+        || ["\\", "(", "|", "[!", "[:", "[.", "[="]
             .iter()
             .any(|syntax| pattern.contains(syntax))
 }
