@@ -497,6 +497,9 @@ fn code_tokens<'a>(
     }
     let bytes = text.as_bytes();
     let mut braces = 0_usize;
+    // An apostrophe in JSX text closes nowhere. In the rest of such a line, `src/*.ts`
+    // can also be text, and a comment from there would hide the rest of the file.
+    let mut text_until = 0_usize;
     while *at < bytes.len() {
         let start = *at;
         let byte = bytes[*at];
@@ -512,7 +515,7 @@ fn code_tokens<'a>(
                     imports.extend(referenced_path(&text[start..*at]));
                 }
             }
-            b'/' if bytes.get(*at) == Some(&b'*') => {
+            b'/' if bytes.get(*at) == Some(&b'*') && start >= text_until => {
                 *at += 1;
                 let end = text[*at..].find("*/").map_or(bytes.len(), |end| *at + end);
                 if bytes.get(*at) == Some(&b'*') {
@@ -534,7 +537,12 @@ fn code_tokens<'a>(
                 let is_jsx_value = tokens.last().is_some_and(|token| token.punct(b'='));
                 match literal(text, at, byte, is_jsx_value) {
                     Some(value) => tokens.push(Token::Literal(value)),
-                    None => *at = start + 1,
+                    None => {
+                        *at = start + 1;
+                        text_until = text[start..]
+                            .find('\n')
+                            .map_or(text.len(), |length| start + length);
+                    }
                 }
             }
             b'`' => {
@@ -982,6 +990,16 @@ const worker = new URL("./frontmatter.ts", import.meta.url);
                 "./worker.ts"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_glob_after_an_apostrophe_in_jsx_text_opens_no_comment() -> Result<()> {
+        let imports = extract(
+            "const a = <p>Don't edit src/*.ts</p>;\nconst b = <p>it's generated</p>;\nimport('./lazy');\n/* import('./old'); */",
+            true,
+        )?;
+        assert_eq!(imports, ["./lazy"]);
         Ok(())
     }
 

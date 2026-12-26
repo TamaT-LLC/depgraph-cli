@@ -1674,6 +1674,7 @@ fn only_a_resolve_call_that_cannot_be_located_leaves_the_plan_unsure() -> Result
         // The plan changes when the file appears.
         (r##"require.resolve("../fixtures/missing");"##, false),
         (r##"require.resolve("../fixtures");"##, true),
+        (r##"require.resolve("/opt/tool/index.js");"##, false),
     ] {
         let temp = tempfile::tempdir()?;
         write(
@@ -1732,6 +1733,35 @@ fn the_plan_changes_when_a_file_that_a_resolve_call_names_appears() -> Result<()
         write(temp.path(), added, "")?;
         assert_ne!(references()?, first, "{specifier}");
     }
+    Ok(())
+}
+
+#[test]
+fn module_suffixes_leave_a_resolve_call_open_until_its_exact_file_exists() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for (path, text) in [
+        ("web/package.json", r#"{"name":"web","version":"1.0.0"}"#),
+        (
+            "web/tsconfig.json",
+            r#"{"compilerOptions":{"moduleSuffixes":[".ios",""]}}"#,
+        ),
+        (
+            "web/main.ts",
+            r#"require.resolve("../fixtures/button"); require.resolve("../fixtures/exact.js");"#,
+        ),
+        ("fixtures/button.ts", ""),
+        ("fixtures/exact.js", ""),
+    ] {
+        write(temp.path(), path, text)?;
+    }
+    let plan = plan(temp.path())?;
+    let unknown: Vec<_> = executable(&plan, "web")
+        .dependency_references
+        .iter()
+        .filter(|reference| reference.resolution == AnalysisDependencyResolution::Unknown)
+        .map(|reference| reference.specifier.as_str())
+        .collect();
+    assert_eq!(unknown, ["../fixtures/button"]);
     Ok(())
 }
 

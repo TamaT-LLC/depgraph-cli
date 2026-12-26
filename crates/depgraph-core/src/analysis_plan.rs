@@ -2832,6 +2832,9 @@ fn add_static_source_imports(
                         )
                     }
                 }
+            } else if !is_loaded && specifier.starts_with('/') {
+                // The path leads out of the repository until a project root has the file.
+                (None, AnalysisDependencyResolution::External)
             } else {
                 resolve_source_import(
                     adapter,
@@ -3120,8 +3123,11 @@ fn extract_web_imports(
             .map(|named| module_files(root, path, named))
             .find(|files| !files.is_empty())
             .unwrap_or_default();
-        // Without a file here, the worker looks where the options of a config lead.
-        let is_open = is_directory || (tries_other_paths && files.is_empty());
+        let names_a_file = files
+            .iter()
+            .any(|file| [module.as_str(), without_query].contains(&file.as_str()));
+        // Without this very file, the worker looks where the options of a config lead.
+        let is_open = is_directory || (tries_other_paths && !names_a_file);
         files
             .into_iter()
             .chain(is_open.then(|| module.clone()))
