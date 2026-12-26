@@ -4131,11 +4131,11 @@ test("a semantic import stays a candidate when only some projects have its alias
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-project-alias-"));
   context.after(async () => await rm(root, { recursive: true, force: true }));
   const sources = {
-    "package.json": '{"name":"projects-fixture","version":"1.0.0","type":"module"}',
+    "package.json": '{"name":"projects-fixture","version":"1.0.0","type":"module","dependencies":{"library":"^1.0.0"}}',
     "tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.client.json"},{"path":"./tsconfig.server.json"}]}',
-    "tsconfig.client.json": '{"compilerOptions":{"paths":{"@/*":["./*"]}}}',
+    "tsconfig.client.json": '{"compilerOptions":{"paths":{"@/*":["./*"],"library":["./x.ts"]}}}',
     "tsconfig.server.json": "{}",
-    "main.ts": 'import * as x from "@/x";\nexport const value = x.value;\n',
+    "main.ts": 'import * as x from "@/x";\nimport * as library from "library";\nexport const value = x.value + library.value;\n',
     "x.ts": "export const value = 1;\n",
   };
   const files = [];
@@ -4145,9 +4145,12 @@ test("a semantic import stays a candidate when only some projects have its alias
     files.push(file);
   }
   const model = await scan(root, files);
-  const semantic = model.sites.filter((site) => site.specifier === "@/x" && site.evidence.some(({ kind }) => kind === "semantic"));
-  assert.ok(semantic.length > 0, JSON.stringify(model.diagnostics));
-  assert.deepEqual([...new Set(semantic.map((site) => `${site.resolution_status} ${site.reason}`))], ["candidates path_alias_differs_between_projects"]);
+  // The other project takes `library` from npm.
+  for (const specifier of ["@/x", "library"]) {
+    const semantic = model.sites.filter((site) => site.specifier === specifier && site.evidence.some(({ kind }) => kind === "semantic"));
+    assert.ok(semantic.length > 0, JSON.stringify(model.diagnostics));
+    assert.deepEqual([...new Set(semantic.map((site) => `${site.resolution_status} ${site.reason}`))], ["candidates path_alias_differs_between_projects"], specifier);
+  }
 });
 
 test("semantic asset imports distinguish file dependencies from missing type declarations", async (context) => {

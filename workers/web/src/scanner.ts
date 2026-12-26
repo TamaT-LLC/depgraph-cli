@@ -1471,6 +1471,21 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
+/**
+ * A semantic site cannot have files and packages as its candidates. When projects
+ * disagree, the files stay, and the site stays open for the packages.
+ */
+function withoutPackagesBesideFiles(resolution: Resolution): Resolution {
+  const kept = [...resolution.targets.keys()].filter((index) => resolution.targets[index]!.kind === "file");
+  const { targetConditions } = resolution;
+  if (!resolution.mayHaveOtherTargets || targetConditions === undefined || kept.length === 0) return resolution;
+  return {
+    ...resolution,
+    targets: kept.map((index) => resolution.targets[index]!),
+    targetConditions: kept.map((index) => targetConditions[index]!),
+  };
+}
+
 async function refineTypeScriptDependencyDelta(
   delta: TypeScriptRawDependencyDelta,
   definitions: TypeScriptRawDefinitionDelta,
@@ -1529,7 +1544,7 @@ async function refineTypeScriptDependencyDelta(
     }
     const absoluteSource = path.join(root, ...site.evidence.relativePath.split("/"));
     const owner = owningPackage(workspace, absoluteSource);
-    const resolution = await resolver.resolve({
+    const resolution = withoutPackagesBesideFiles(await resolver.resolve({
       kind: site.evidence.occurrenceKind,
       edgeKind: site.kind === "web_reexport" ? "reexports" : "imports",
       specifier: moduleSpecifier,
@@ -1540,7 +1555,7 @@ async function refineTypeScriptDependencyDelta(
       useTypesCondition: true,
       ...(effectiveResolutionMode === null ? {} : { resolutionMode: effectiveResolutionMode }),
       evidence: syntaxEvidence(source, site.evidence.relativePath, site.evidence.startOffset, site.evidence.endOffset),
-    }, absoluteSource, owner);
+    }, absoluteSource, owner));
     if (resolution.targetConditions !== undefined && resolution.targetConditions.length !== resolution.targets.length) {
       throw new Error("TypeScript module resolution target conditions do not align with targets");
     }

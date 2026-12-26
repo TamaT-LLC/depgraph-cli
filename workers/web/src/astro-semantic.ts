@@ -620,8 +620,8 @@ function directiveFor(node: AstroComponentNode): { directive: AstroDirective | n
   };
 }
 
-function hasKnownTargets({ status }: ResolvedTag): boolean {
-  return status === "resolved" || status === "candidates";
+function hasKnownTargets(tag: ResolvedTag | null): tag is ResolvedTag {
+  return tag?.status === "resolved" || tag?.status === "candidates";
 }
 
 /** What a frontmatter value leads to when it is one of several components. */
@@ -955,14 +955,14 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     const resolved = await Promise.all(references.map(async (reference) => (
       await resolveReference(relativePath, parsed, reference, environment)
     )));
-    if (resolved.some((target) => target === null || !hasKnownTargets(target))) {
+    if (!resolved.every(hasKnownTargets)) {
       return {
         status: "unresolved", precision: "heuristic", targets: [input.unknownTarget()],
         reason: "astro_dynamic_component_flow_incomplete", algorithm: null,
         properties: { local_name: name, candidate_references: references },
       };
     }
-    return { ...closedFlow(resolved.map((target) => target!)), properties: { local_name: name, candidate_references: references } };
+    return { ...closedFlow(resolved), properties: { local_name: name, candidate_references: references } };
   };
 
   for (const [relativePath, source] of [...input.sources].sort(([left], [right]) => compareUtf8(left, right))) {
@@ -1062,10 +1062,10 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
         });
       }
       const boundary = boundaryTag(rendered);
-      if (rendered.status === "candidates" && isClient && boundary === null) {
+      if (rendered.status === "candidates" && boundary === null && (isClient || directive?.name === "server:defer")) {
         addDiagnostic({
           severity: "warning", code: "web.astro_hydration_candidates_unresolved",
-          message: `Astro hydration for dynamic component ${occurrence.name} retained render candidates but was not promoted to exact hydration edges`,
+          message: `Astro ${directive!.name} for component ${occurrence.name} retained render candidates but was not promoted to exact hydration or boundary edges`,
           path: relativePath, profile_id: PROFILE_ID,
           evidence: [evidence(relativePath, span, occurrenceKind, { tag_name: occurrence.name })[1]!],
           properties: { framework_semantic_issue: true },

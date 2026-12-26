@@ -3680,9 +3680,9 @@ function withOrdinaryTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, r
   return mergedTargets(aliases, ofAlias, resolution);
 }
 
-/** Whether the resolution may lead to more than the targets that it lists. */
-function isOpen({ precision, mayHaveOtherTargets }: Resolution): boolean {
-  return precision === "heuristic" || mayHaveOtherTargets === true;
+/** Whether the resolution may lead to more than the files that it lists. */
+function isOpen({ targets, precision, mayHaveOtherTargets }: Resolution): boolean {
+  return precision === "heuristic" || mayHaveOtherTargets === true || targets.some(({ kind }) => kind !== "file");
 }
 
 function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution): Resolution {
