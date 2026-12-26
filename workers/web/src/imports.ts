@@ -293,8 +293,34 @@ const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
   SyntaxKind.TrueKeyword,
 ]);
 
-function slashStartsRegularExpression(previous: Token | undefined): boolean {
-  return previous === undefined || !EXPRESSION_END_TOKENS.has(previous.kind);
+const PARENTHESIS_DEPTH = new Map([[SyntaxKind.CloseParenToken, 1], [SyntaxKind.OpenParenToken, -1]]);
+const STATEMENT_HEAD_KEYWORDS = new Set([
+  SyntaxKind.ForKeyword,
+  SyntaxKind.IfKeyword,
+  SyntaxKind.WhileKeyword,
+  SyntaxKind.WithKeyword,
+]);
+
+/** The two tokens, if any, before the parentheses that the last token closes. */
+function tokensBeforeParentheses(tokens: readonly Token[]): readonly Token[] {
+  if (tokens.at(-1)?.kind !== SyntaxKind.CloseParenToken) return [];
+  let depth = 0;
+  const opening = tokens.findLastIndex(({ kind }) => {
+    depth += PARENTHESIS_DEPTH.get(kind) ?? 0;
+    return depth === 0;
+  });
+  return tokens.slice(Math.max(opening - 2, 0), Math.max(opening, 0));
+}
+
+/** Whether the last token closes the parentheses of a statement such as `if (a)`. */
+function endsStatementHead(tokens: readonly Token[]): boolean {
+  const before = tokensBeforeParentheses(tokens);
+  const keyword = before.at(-1);
+  return keyword !== undefined && STATEMENT_HEAD_KEYWORDS.has(keyword.kind) && !followsPropertyAccess(before.at(-2));
+}
+
+function slashStartsRegularExpression(tokens: readonly Token[], previous: Token | undefined): boolean {
+  return previous === undefined || !EXPRESSION_END_TOKENS.has(previous.kind) || endsStatementHead(tokens);
 }
 
 function nextCodePointOffset(source: string, offset: number): number {
@@ -437,7 +463,7 @@ function scanTokens(
     if (
       modeAtScan === "code"
       && (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken)
-      && slashStartsRegularExpression(previousSignificantToken)
+      && slashStartsRegularExpression(tokens, previousSignificantToken)
     ) {
       kind = scanner.reScanSlashToken();
     }
@@ -755,6 +781,8 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
       const first = tokens[index + 1];
       if (
         first === undefined
+        // The name of a property, as in `{ import: 1 }`.
+        || first.kind === SyntaxKind.ColonToken
         || first.kind === SyntaxKind.OpenParenToken
         || first.kind === SyntaxKind.DotToken
         || first.kind === SyntaxKind.StringLiteral

@@ -81,6 +81,7 @@ fn markup(
 ) -> Result<()> {
     let bytes = text.as_bytes();
     let mut open_elements = 0_usize;
+    let mut unprocessed_ancestor = None;
     while *at < bytes.len() {
         match bytes[*at] {
             b'{' => {
@@ -97,6 +98,7 @@ fn markup(
                 let name = take_until(text, at, ends_name);
                 skip_past(text, at, ">");
                 open_elements = open_elements.saturating_sub(usize::from(!is_void(name)));
+                unprocessed_ancestor = unprocessed_ancestor.filter(|ancestor| *ancestor != name);
             }
             b'<' if starts_element(&text[*at..]) => {
                 let element = opening_tag(text, at, depth, imports)?;
@@ -104,7 +106,10 @@ fn markup(
                 if element.has_raw_text() {
                     skip_to(text, at, &format!("</{}", element.name));
                 }
-                if element.name == "script" {
+                if leaves_scripts_unprocessed(&element) {
+                    unprocessed_ancestor = unprocessed_ancestor.or(Some(element.name));
+                }
+                if element.name == "script" && unprocessed_ancestor.is_none() {
                     imports.extend(bundled_script_loads(&element, &text[start..*at])?);
                 }
                 open_elements += usize::from(element.has_content());
@@ -282,6 +287,12 @@ fn attribute_value<'a>(
             character.is_ascii_whitespace() || character == '>'
         })),
     }
+}
+
+/// Whether Astro outputs the scripts in the element as they are, except those in
+/// an expression.
+fn leaves_scripts_unprocessed(element: &OpeningTag<'_>) -> bool {
+    element.has_content() && matches!(element.name, "noscript" | "svg" | "template")
 }
 
 /// What Astro bundles for a script. Any attribute except `src` makes Astro leave
@@ -540,7 +551,7 @@ fn code_tokens<'a>(
                 *at = start + 3;
                 return Ok(());
             }
-            b'/' if regex_can_start(tokens[first..].last()) => {
+            b'/' if regex_can_start(&tokens[first..], elements) => {
                 let mut class = false;
                 while *at < bytes.len() {
                     let ch = bytes[*at];
@@ -642,9 +653,15 @@ fn template_literal<'a>(
     Ok(())
 }
 
-fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
-    match previous {
+/// Whether a `/` after these tokens starts a regular expression. Where elements
+/// are read as code, a `>` also ends a tag, whose text can start with a slash.
+fn regex_can_start(tokens: &[Token<'_>], elements: Elements) -> bool {
+    match tokens.last() {
         None => true,
+        Some(Token::Punct(b')')) => ends_statement_head(tokens),
+        Some(Token::Punct(b'>')) => {
+            elements != Elements::Nowhere || matches!(tokens, [.., Token::Punct(b'='), _])
+        }
         Some(Token::Punct(byte)) => matches!(
             byte,
             b'=' | b'('
@@ -661,7 +678,6 @@ fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
                 | b'-'
                 | b'*'
                 | b'%'
-                | b'>'
         ),
         Some(Token::Word(word)) => matches!(
             *word,
@@ -681,6 +697,19 @@ fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether the last token closes the parentheses of a statement such as `if (a)`.
+fn ends_statement_head(tokens: &[Token<'_>]) -> bool {
+    let mut depth = 0_usize;
+    let opening = tokens.iter().rposition(|token| {
+        depth += usize::from(token.punct(b')'));
+        depth -= usize::from(token.punct(b'('));
+        depth == 0
+    });
+    let before = opening.map_or(&[][..], |opening| &tokens[..opening]);
+    matches!(before, [.., Token::Word("for" | "if" | "while" | "with")])
+        && !matches!(before, [.., Token::Punct(b'.'), _])
 }
 
 /// The value of a string whose opening quote is before `at`. A line break ends a
@@ -880,8 +909,11 @@ mod tests {
 
     #[test]
     fn a_quote_without_an_end_hides_one_line() -> Result<()> {
-        let text = "<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
-        assert_eq!(extract(text)?, ["./after-text", "./after-value"]);
+        let text = "<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
+        assert_eq!(
+            extract(text)?,
+            ["./after-slash", "./after-text", "./after-value"]
+        );
         Ok(())
     }
 
@@ -898,7 +930,10 @@ mod tests {
 <script src="./after-directory.ts"></script>
 {`${/'/.test(a)}`}{a > /'/.exec(b)}{a % /'/.exec(b)}{import("./after-pattern")}
 {(() => { if (a) /'/.test(b); })()}
-{import("./after-condition")}
+{(() => { while (f(a)) /'/.exec(b); })()}{import("./after-condition")}
+<template><p>unclosed<script src="./in-template.js"></script><svg><script hoist defer src="./in-svg.js"></script></svg></template>
+<noscript>{ok && <script src="./in-expression.ts"></script>}</noscript><svg /><script src="./after-template.ts"></script>
+{fn(`a ${<b>Don't</b>} b`, import("./after-interpolation"))}
 {names.map((name) => /'s$/.test(name) ? name : import("./after-regex"))}
 <script hoist src="./hoisted.ts"></script>
 <script hoist="" src="./hoisted-empty.ts"></script>
@@ -944,12 +979,14 @@ mod tests {
                 "./after-comment",
                 "./after-condition",
                 "./after-directory.ts",
+                "./after-interpolation",
                 "./after-less",
                 "./after-parameter",
                 "./after-pattern",
                 "./after-regex",
                 "./after-space",
                 "./after-tag",
+                "./after-template.ts",
                 "./after-type",
                 "./after-void",
                 "./compared",
@@ -961,6 +998,7 @@ mod tests {
                 "./hoisted-true.ts",
                 "./hoisted.ts",
                 "./important",
+                "./in-expression.ts",
                 "./label",
                 "./nested",
                 "./required.cjs",

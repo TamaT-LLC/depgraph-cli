@@ -1898,6 +1898,20 @@ test("Astro extraction matches the scripts that the Astro compiler processes", a
   }
 });
 
+test("Astro extraction reads valid scripts without parse errors", () => {
+  const scripts = [
+    "if (a) /'/.test(b); import './a';",
+    "while (f(a)) /[(]/.exec(b); import './a';",
+    "const half = (a + b) / 2, other = c.if(a) / 3; import './a'; // it's",
+    "const names = { import: 'Import', export: 'Export' }; import './a';",
+  ];
+  for (const script of scripts) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/page.astro", "page.astro", `<script>${script}</script>`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./a"], script);
+    assert.deepEqual(parseErrors, [], script);
+  }
+});
+
 test("Astro extraction finds code after characters that the compiler counts as line breaks", () => {
   for (const separator of ["\u2028", "\u2029", "\r"]) {
     const dependencies = astroDependencies(`<p>a${separator}b</p>\n<script>import "./a";</script>\n<p>x</p>`);
