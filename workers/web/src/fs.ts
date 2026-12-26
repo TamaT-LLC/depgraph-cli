@@ -87,6 +87,24 @@ export function normalizeRelative(value: string): string {
   return normalized === "" ? "." : normalized;
 }
 
+export function portableRelativePath(value: string): string | null {
+  const portable = value.replaceAll("\\", "/");
+  if (
+    portable.includes("\0")
+    || path.posix.isAbsolute(portable)
+    || /^[A-Za-z]:/u.test(portable)
+  ) return null;
+  return portable;
+}
+
+/** A repository-relative path, or `null` for one that leaves the repository. */
+export function resolvePortableRepositoryPath(baseRelative: string, value: string): string | null {
+  const portable = portableRelativePath(value);
+  if (portable === null) return null;
+  const resolved = path.posix.join(baseRelative, portable);
+  return resolved === ".." || resolved.startsWith("../") ? null : resolved;
+}
+
 let unexpectedFailure = false;
 
 /** Notes a file system error other than absence: the run may have missed a file that exists. */

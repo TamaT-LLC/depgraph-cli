@@ -23,6 +23,7 @@ use crate::{config::Config, repository_inventory::build_repository_file_inventor
 #[cfg(test)]
 mod import_tests;
 mod web_imports;
+mod web_project_files;
 mod web_resolution;
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
@@ -2656,15 +2657,13 @@ fn add_static_source_imports(
 ) -> Result<()> {
     let web_inputs = web_resolution::WebInputs::discover(root, files, units, context.web)?;
     let executable_index = ExecutableUnitIndex::new(units);
-    let mut used_configs = BTreeMap::<String, BTreeSet<String>>::new();
+    // By unit. A config can bring in many files, so they are added once at the end.
+    let mut used_configs = BTreeMap::<String, BTreeSet<&str>>::new();
     for unit in units.iter() {
         if unit.adapter == AnalysisAdapter::Web && unit.is_executable() {
             used_configs.insert(
                 unit.id.clone(),
-                web_inputs
-                    .package_config_sources(&unit.unit_root)
-                    .cloned()
-                    .collect(),
+                web_inputs.package_configs(&unit.unit_root).collect(),
             );
         }
     }
@@ -2683,7 +2682,7 @@ fn add_static_source_imports(
             used_configs
                 .entry(owner_id.clone())
                 .or_default()
-                .extend(web_inputs.config_sources(path).cloned());
+                .extend(web_inputs.source_config(path));
         }
         let (imports, references_only) = match adapter {
             AnalysisAdapter::Go => (extract_go_imports(root, path)?, Vec::new()),
@@ -2702,16 +2701,44 @@ fn add_static_source_imports(
             active_workspace_member_ids: context.active_go_workspace,
             source_unit_id: &owner_id,
         };
+        let path_options = if adapter == AnalysisAdapter::Web {
+            web_inputs.path_options(path)
+        } else {
+            Vec::new()
+        };
         let imports = imports.into_iter().map(|specifier| (specifier, true));
         let references_only = references_only
             .into_iter()
             .map(|specifier| (specifier, false));
         for (specifier, is_loaded) in imports.chain(references_only) {
-            let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
-                .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
+            let units_named = |package: &str| {
+                let scope = context
+                    .web
+                    .scopes
+                    .get(&owner_id)
+                    .unwrap_or(&owner.unit_root);
+                context
+                    .web
+                    .name_index
+                    .get(&(scope.clone(), package.to_owned()))
+                    .map(Vec::as_slice)
+            };
+            let alias = (!specifier.starts_with(['.', '/']))
+                .then(|| {
+                    let named = || match units_named(web_import_package_name(&specifier)) {
+                        Some([id]) => Some(id.clone()),
+                        _ => None,
+                    };
+                    web_resolution::resolve_alias(&path_options, &specifier, files, units, named)
+                })
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
+            } else if let Some(owner) = (adapter == AnalysisAdapter::Web)
+                .then(|| project_root_import_owner(path, &specifier, files, units))
+                .flatten()
+            {
+                owner
             } else if adapter == AnalysisAdapter::Web
                 && (web_imports::node_builtin(&specifier)
                     || web_imports::runtime_provided_module(&specifier))
@@ -2719,17 +2746,7 @@ fn add_static_source_imports(
                 (None, AnalysisDependencyResolution::External)
             } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {
                 let package = web_import_package_name(&specifier);
-                let scope = context
-                    .web
-                    .scopes
-                    .get(&owner_id)
-                    .unwrap_or(&owner.unit_root);
-                match context
-                    .web
-                    .name_index
-                    .get(&(scope.clone(), package.to_owned()))
-                    .map(Vec::as_slice)
-                {
+                match units_named(package) {
                     Some([id]) => (Some(id.clone()), AnalysisDependencyResolution::Resolved),
                     Some(_) => (None, AnalysisDependencyResolution::Unknown),
                     None => {
@@ -2805,8 +2822,11 @@ fn add_static_source_imports(
         }
     }
     for unit in units {
-        if let Some(paths) = used_configs.remove(&unit.id) {
-            unit.config_paths.extend(paths);
+        if let Some(configs) = used_configs.remove(&unit.id) {
+            let paths = configs
+                .into_iter()
+                .flat_map(|config| web_inputs.files_read_for(config));
+            unit.config_paths.extend(paths.cloned());
         }
     }
     Ok(())
@@ -3013,7 +3033,12 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
     });
     let files = urls.iter().flat_map(|url| module_files(root, path, url));
     let references_only = modules.chain(files).collect();
-    Ok((web_imports::extract(&text)?, references_only))
+    let imports = if path.ends_with(".astro") {
+        web_imports::extract_astro(&text)?
+    } else {
+        web_imports::extract(&text)?
+    };
+    Ok((imports, references_only))
 }
 
 fn web_import_package_name(specifier: &str) -> &str {
@@ -3032,6 +3057,49 @@ fn quoted_value(value: &str) -> Option<String> {
     let value = &value[first + 1..];
     let end = value.find(quote)?;
     Some(value[..end].to_owned())
+}
+
+/// The unit of the file that a path from the project root, such as `/src/a.ts`,
+/// names. The worker looks in the directory of the Astro config and in the package
+/// of the source, the closer one first, then in the repository root. The plan does
+/// not know which of them the worker takes, so the unit is unknown when they lead
+/// to different ones.
+fn project_root_import_owner(
+    source_path: &str,
+    specifier: &str,
+    files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
+) -> Option<(Option<String>, AnalysisDependencyResolution)> {
+    let relative = specifier.strip_prefix('/')?.split(['?', '#']).next()?;
+    let mut owners = source_path
+        .rmatch_indices('/')
+        .map(|(slash, _)| &source_path[..slash])
+        .filter(|directory| {
+            files.contains_key(&format!("{directory}/package.json"))
+                || has_astro_config(directory, files)
+        })
+        .chain([REPOSITORY_ROOT])
+        .filter_map(|directory| join_relative(directory, relative))
+        .filter_map(|candidate| {
+            let owner = web_resolution::source_owner(&candidate, files, units);
+            // The manifest of a directory names its entry, which the plan does not read.
+            let has_manifest = files.contains_key(&format!("{candidate}/package.json"));
+            (owner.is_some() || has_manifest).then_some(owner)
+        });
+    let owner = owners.next()?;
+    Some(if owner.is_some() && owners.all(|other| other == owner) {
+        (owner, AnalysisDependencyResolution::Resolved)
+    } else {
+        (None, AnalysisDependencyResolution::Unknown)
+    })
+}
+
+fn has_astro_config(directory: &str, files: &BTreeMap<String, FileKind>) -> bool {
+    let prefix = format!("{directory}/astro.config.");
+    files
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(path, _)| path.starts_with(&prefix))
 }
 
 fn resolve_source_import(
@@ -4253,10 +4321,17 @@ pub(crate) fn is_within(path: &str, root: &str) -> bool {
 fn glob_matches(pattern: &str, value: &str) -> bool {
     let pattern = pattern.trim_matches('/').trim_start_matches("./");
     let value = value.trim_matches('/');
-    glob_segments(pattern.split('/').collect(), value.split('/').collect())
+    let value = value.split('/').collect::<Vec<_>>();
+    glob_segments(pattern.split('/'), &value, segment_matches)[value.len()]
 }
 
-fn glob_segments(pattern: Vec<&str>, value: Vec<&str>) -> bool {
+/// Whether the pattern matches the first `n` segments, for each `n`. `matches`
+/// also decides which segments a `**` can stand for.
+fn glob_segments<'a>(
+    pattern: impl IntoIterator<Item = &'a str>,
+    value: &[&str],
+    matches: impl Fn(&str, &str) -> bool,
+) -> Vec<bool> {
     let mut matched = vec![false; value.len() + 1];
     matched[0] = true;
     for segment in pattern {
@@ -4266,14 +4341,14 @@ fn glob_segments(pattern: Vec<&str>, value: Vec<&str>) -> bool {
         }
         for index in 0..value.len() {
             next[index + 1] = if segment == "**" {
-                matched[index + 1] || next[index]
+                matched[index + 1] || (next[index] && matches(segment, value[index]))
             } else {
-                matched[index] && segment_matches(segment, value[index])
+                matched[index] && matches(segment, value[index])
             };
         }
         matched = next;
     }
-    matched[value.len()]
+    matched
 }
 
 fn segment_matches(pattern: &str, value: &str) -> bool {
