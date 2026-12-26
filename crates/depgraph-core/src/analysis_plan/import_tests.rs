@@ -30,6 +30,93 @@ fn references<'a>(unit: &'a AnalysisUnit, specifier: &str) -> Vec<&'a AnalysisDe
 }
 
 #[test]
+fn packages_that_only_the_root_declares_are_external_with_every_lockfile() -> Result<()> {
+    use AnalysisDependencyResolution::{External, Unknown};
+    let lockfiles = [
+        (
+            "package-lock.json",
+            r#"{"lockfileVersion":1,"dependencies":{"ms":{"version":"2.1.3"}}}"#,
+        ),
+        (
+            "yarn.lock",
+            "# yarn lockfile v1\n\n\nms@^2.1.0:\n  version \"2.1.3\"\n",
+        ),
+        (
+            "bun.lock",
+            r#"{"lockfileVersion":1,"packages":{"ms":["ms@2.1.3","",{},"sha512-x"],}}"#,
+        ),
+    ];
+    for (name, lockfile) in lockfiles {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"],"devDependencies":{"ms":"^2.1.0"}}"#,
+        )?;
+        write(
+            temp.path(),
+            "packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0"}"#,
+        )?;
+        write(
+            temp.path(),
+            "packages/a/i.js",
+            "import ms from 'ms';\nimport other from 'not-locked';",
+        )?;
+        write(temp.path(), name, lockfile)?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/a");
+        for (specifier, expected) in [("ms", External), ("not-locked", Unknown)] {
+            let [reference] = references(app, specifier)[..] else {
+                panic!("{name}: one reference to {specifier}");
+            };
+            assert_eq!(reference.resolution, expected, "{name}: {specifier}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_leftover_yarn_lockfile_changes_nothing_beside_a_pnpm_one() -> Result<()> {
+    use AnalysisDependencyResolution::{External, Unknown};
+    let leftover = "# yarn lockfile v1\n\n\nold@^1.0.0:\n  version \"1.0.0\"\n";
+    let too_large = "#".repeat(MAX_MANIFEST_BYTES + 1);
+    for (path, text) in [
+        ("yarn.lock", leftover),
+        ("packages/a/yarn.lock", leftover),
+        ("yarn.lock", &too_large),
+    ] {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"],"devDependencies":{"ms":"^2.1.0"}}"#,
+        )?;
+        write(temp.path(), "packages/a/package.json", r#"{"name":"a"}"#)?;
+        write(
+            temp.path(),
+            "packages/a/i.js",
+            "import ms from 'ms';\nimport old from 'old';",
+        )?;
+        write(
+            temp.path(),
+            "pnpm-lock.yaml",
+            "packages:\n  ms@2.1.3:\n    resolution: {}\n",
+        )?;
+        write(temp.path(), path, text)?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/a");
+        for (specifier, expected) in [("ms", External), ("old", Unknown)] {
+            let [reference] = references(app, specifier)[..] else {
+                panic!("{path}: one reference to {specifier}");
+            };
+            assert_eq!(reference.resolution, expected, "{path}: {specifier}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn go_source_imports_use_the_longest_module_namespace_and_own_checkout() -> Result<()> {
     let temp = tempfile::tempdir()?;
     for (directory, module) in [
