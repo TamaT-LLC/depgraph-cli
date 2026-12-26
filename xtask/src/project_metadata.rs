@@ -152,8 +152,8 @@ pub(crate) fn verify_github_actions_security(root: &Path) -> Result<()> {
         "| Fork changes a workflow to print a secret |",
         "| `workflow_run` executes attacker code with write token |",
         "| Post-publish recovery rewrites release history |",
-        "The Dependabot auto-merge workflow is the only `pull_request_target` workflow.",
-        "The `eligible` job succeeds only for a semver patch or semver minor update.",
+        "No workflow uses `pull_request_target`.",
+        "Only a semver patch or semver minor update is eligible.",
         "| A pull request steers the Dependabot merge token |",
     ] {
         if !threat_model.contains(required) {
@@ -204,9 +204,6 @@ pub(crate) const NPM_POST_PUBLISH_RETRY_BLOCK: &str = concat!(
 const DEPENDABOT_AUTO_MERGE_WORKFLOW: &str = r#"name: Dependabot auto-merge
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-    branches: [main]
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -214,64 +211,10 @@ on:
 permissions: {}
 
 jobs:
-  classify:
-    if: ${{ github.event_name == 'pull_request_target' && github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      update_type: ${{ steps.metadata.outputs.update-type }}
-    steps:
-      - name: Read the Dependabot update type
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-
-  eligible:
-    needs: classify
-    if: ${{ github.event_name == 'pull_request_target' && (needs.classify.outputs.update_type == 'version-update:semver-patch' || needs.classify.outputs.update_type == 'version-update:semver-minor') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      statuses: write
-    steps:
-      - name: Record the eligible head on its SHA
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
-            -f state=success \
-            -f context=dependabot-auto-merge \
-            -f description="pr=${PR_NUMBER} sha=${HEAD_SHA}"
-
-  ineligible:
-    needs: classify
-    if: ${{ github.event_name == 'pull_request_target' && needs.classify.outputs.update_type != '' && needs.classify.outputs.update_type != 'version-update:semver-patch' && needs.classify.outputs.update_type != 'version-update:semver-minor' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      statuses: write
-    steps:
-      - name: Record that the head is not eligible
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
-            -f state=failure \
-            -f context=dependabot-auto-merge \
-            -f description="pr=${PR_NUMBER} sha=${HEAD_SHA}"
-
   merge:
-    if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository }}
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.actor.login == 'dependabot[bot]' && github.event.workflow_run.head_repository.full_name == github.repository }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
     concurrency:
       group: dependabot-merge-${{ github.event.workflow_run.head_sha }}
       cancel-in-progress: false
@@ -288,49 +231,50 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
+          hold() {
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+            echo "$1"
+            exit 0
+          }
           pulls="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${EXPECTED_HEAD}/pulls")"
           match="$(jq -c --arg head "$EXPECTED_HEAD" '[.[] | select(.head.sha == $head and .base.ref == "main" and .user.login == "dependabot[bot]" and .state == "open")]' <<<"$pulls")"
           count="$(jq 'length' <<<"$match")"
           if [[ "$count" != 1 ]]; then
-            echo "merge=false" >> "$GITHUB_OUTPUT"
-            echo "found ${count} open Dependabot pull requests for ${EXPECTED_HEAD}"
-            exit 0
+            hold "found ${count} open Dependabot pull requests for ${EXPECTED_HEAD}"
           fi
           pr_number="$(jq -r '.[0].number' <<<"$match")"
-          bad="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}/commits" | jq '[.[][] | select(.author.login != "dependabot[bot]" or (.committer.login != "web-flow" and .committer.login != "dependabot[bot]"))] | length')"
-          if [[ "$bad" != 0 ]]; then
-            echo "pull request ${pr_number} has a commit Dependabot did not author" >&2
+          commits="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}/commits")"
+          if [[ "$(jq --arg head "$EXPECTED_HEAD" 'map(.sha) == [$head]' <<<"$commits")" != "true" ]]; then
+            hold "${EXPECTED_HEAD} is not the only commit of pull request ${pr_number}"
+          fi
+          trusted="$(jq '.[0] | .author.login == "dependabot[bot]" and (.committer.login == "web-flow" or .committer.login == "dependabot[bot]") and .commit.verification.verified == true' <<<"$commits")"
+          if [[ "$trusted" != "true" ]]; then
+            echo "${EXPECTED_HEAD} is not a verified Dependabot commit" >&2
             exit 1
           fi
-          deadline="$((SECONDS + 600))"
-          record=""
-          while true; do
-            statuses="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${EXPECTED_HEAD}/statuses")"
-            record="$(jq -c --arg ctx dependabot-auto-merge '[.[] | select(.context == $ctx)] | .[0] // empty' <<<"$statuses")"
-            if [[ -n "$record" ]]; then
-              break
-            fi
-            if (( SECONDS >= deadline )); then
-              echo "merge=false" >> "$GITHUB_OUTPUT"
-              echo "classification status is missing for ${EXPECTED_HEAD}"
-              exit 0
-            fi
-            sleep 15
-          done
-          state="$(jq -r '.state' <<<"$record")"
-          description="$(jq -r '.description' <<<"$record")"
-          creator="$(jq -r '.creator.login' <<<"$record")"
-          if [[ "$state" != "success" || "$description" != "pr=${pr_number} sha=${EXPECTED_HEAD}" || "$creator" != "github-actions[bot]" ]]; then
-            echo "merge=false" >> "$GITHUB_OUTPUT"
-            echo "classification status is ${state} by ${creator} for ${description}"
-            exit 0
+          # Dependabot names each update twice in its commit message: in a "from A to B" sentence, and in the YAML block
+          # between "---" and "...". The two must agree on the number of updates and on their major versions. A message that
+          # does not is left for a person to merge.
+          eligible="$(jq '
+            def release: select(test("^v?[0-9]+\\.[0-9]+\\.[0-9]+$")) | ltrimstr("v") | split(".") | map(tonumber);
+            def values($key): map(select(startswith($key)) | ltrimstr($key));
+            .[0].commit.message | split("\n") | index("---") as $start | index("...") as $end
+            | select($start != null and $start < $end)
+            | .[$start:$end] as $metadata
+            | [.[:$start][] | capture("^(Bumps|Updates) .* from (?<from>\\S+) to (?<to>\\S+?)\\.?$") | map_values(release)] as $updates
+            | ($updates | length) > 0
+              and ($updates | length) == ($metadata | values("- dependency-name: ") | length)
+              and ($updates | all(.from[0] == .to[0] and .from < .to))
+              and ($updates | map(.to[0]) | sort) == ($metadata | values("  dependency-version: ") | map(release[0]) | sort)
+              and ($metadata | all(endswith("version-update:semver-major") | not))
+          ' <<<"$commits")"
+          if [[ "$eligible" != "true" ]]; then
+            hold "pull request ${pr_number} is not a confirmed patch or minor update"
           fi
           required="$(gh pr checks "$pr_number" --required --json name,bucket)"
           verdict="$(jq -r 'if any(.[]; .bucket != "pass") then "blocked" elif (["go","rust","web"] - map(.name)) != [] then "missing" else "pass" end' <<<"$required")"
           if [[ "$verdict" != "pass" ]]; then
-            echo "merge=false" >> "$GITHUB_OUTPUT"
-            echo "required checks are ${verdict}"
-            exit 0
+            hold "required checks are ${verdict}"
           fi
           {
             echo "merge=true"
@@ -378,7 +322,7 @@ pub(crate) fn verify_workflow_policy_text(
     let normalized_workflow = workflow.replace("\r\n", "\n").replace('\r', "\n");
     let workflow = normalized_workflow.as_str();
     let write_permissions = write_permission_scopes(workflow);
-    if (workflow.contains("pull_request_target") && name != "dependabot-auto-merge.yml")
+    if workflow.contains("pull_request_target")
         || contains_yaml_hex_escape(workflow)
         || write_permissions.contains(&"write-all")
         || has_noncanonical_permissions_declaration(workflow)
