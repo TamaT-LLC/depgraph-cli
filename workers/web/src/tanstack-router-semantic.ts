@@ -663,10 +663,11 @@ export function collectTanStackRouterSemanticDelta(
     status === "resolved" && target?.kind === "definition" ? input.definitionNode(target.key) : null
   );
   const isDeclarationFile = ({ properties }: GraphNode): boolean => /\.d\.[cm]?ts$/u.test(String(properties.source_path));
-  /** The definition of an imported name. The TypeChecker does not know the JavaScript beside a declaration file, nor all files that Vite finds. */
+  /** The TypeChecker does not know the JavaScript beside a declaration file, nor all files that Vite finds. */
   const importedDefinition = (used: FileName, site: ImportSite): GraphNode | null => {
     const checked = checkedDefinition(site);
-    return checked && !isDeclarationFile(checked) ? checked : declaredDefinition(declarationOf(used)) ?? checked;
+    const isKnown = checked ? !isDeclarationFile(checked) : site.reason !== "relative_target_not_found";
+    return isKnown ? checked : declaredDefinition(declarationOf(used));
   };
   /** The definition that a top-level or an imported name stands for, if there is exactly one. */
   const namedDefinition = (relativePath: string, identifier: Identifier): GraphNode | null => {

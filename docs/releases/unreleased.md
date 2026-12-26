@@ -113,4 +113,4 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `loader: { handler: fetchHome }` のようなオブジェクトと、`loader() {}` のようなメソッドも読みます。
 - `component: () => <Hero />` のように名前のない関数を直接書いたルートは、その中に書いた部品への `renders` を出します。HTML の要素と、パッケージから import した `<Outlet />` などは記録しません。
 - 定義が 1 つに決まらない値は、`unresolved` の関係として残します。理由は、部品が `tanstack_route_component_definition_unresolved`、関数が `tanstack_route_hook_definition_unresolved` です。`component: Outlet` のようにパッケージの部品を直接渡したときと、`memo(Hero)` のような呼び出しの結果も含みます。`errorComponent: false` のように、使わないことを示す値は記録しません。
-- 別のパッケージなど、別の解析単位にあるファイルの部品は、理由 `tanstack_route_component_in_another_unit` の `unresolved` にします。`loads` と `before_load` は、別の解析単位の関数にも結びます。
+- 別のパッケージなど、別の解析単位にあるファイルの部品は、理由 `tanstack_route_component_in_another_unit` の `unresolved` にします。`loads` と `before_load` は、別の解析単位の関数にも結びます。ただし、宣言ファイル (`.d.ts`) の隣の JavaScript と、拡張子を省いて import した `.mjs` などは、同じ解析単位にあるときだけ結び、それ以外は `unresolved` にします。
