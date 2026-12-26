@@ -8,7 +8,7 @@ inputs:
   version:
     description: depgraph release version to download, without the leading "v".
     required: false
-    default: "0.7.8"
+    default: "0.8.0"
   depgraph-path:
     description: Use this depgraph binary instead of downloading a release. A relative path is resolved from the workspace root.
     required: false
