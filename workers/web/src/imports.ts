@@ -738,9 +738,8 @@ function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
 
 /** The index of `require` in `import name = require("module")`, or -1. */
 function importEqualsRequireIndex(tokens: readonly Token[], clauseEnd: number): number {
-  const [equals, callee, open] = tokens.slice(clauseEnd, clauseEnd + 3);
-  if (equals?.kind !== SyntaxKind.EqualsToken) return -1;
-  return callee?.value === "require" && open?.kind === SyntaxKind.OpenParenToken ? clauseEnd + 1 : -1;
+  const expected = [SyntaxKind.EqualsToken, SyntaxKind.RequireKeyword, SyntaxKind.OpenParenToken];
+  return expected.every((kind, offset) => tokens[clauseEnd + offset]?.kind === kind) ? clauseEnd + 1 : -1;
 }
 
 function namedBindingsAreEntirelyTypeOnly(tokens: readonly Token[], declarationIndex: number, fromIndex: number): boolean {
