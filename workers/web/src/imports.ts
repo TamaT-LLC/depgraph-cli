@@ -2938,11 +2938,13 @@ export class ModuleResolver {
     return this.#extendedFile([named, `${named}.json`]);
   }
 
-  /** The one package of the workspace that has the name, unless the owner declares a published one. */
+  /** The one member of the workspace that has the name, unless the owner declares a published one. Package managers do not link the workspace root. */
   #workspacePackageOf(owner: PackageRecord, name: string): PackageRecord | null {
     const isRenamed = owner.dependencies.get(name)?.range.startsWith("npm:") === true;
     const { workspacePackages } = selectPackageInstallCandidates(this.#workspace, owner, name);
-    const candidates = workspacePackages.filter((record) => record.workspaceRoot === owner.workspaceRoot && hasPackageName(record));
+    const candidates = workspacePackages.filter((record) => (
+      record.name === name && record.workspaceRoot === owner.workspaceRoot && record.relativePath !== owner.workspaceRoot
+    ));
     return candidates.length === 1 && !isRenamed ? candidates[0]! : null;
   }
 

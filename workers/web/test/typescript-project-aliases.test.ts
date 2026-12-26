@@ -152,6 +152,7 @@ test("a parent that no workspace package has is reported", async (context) => {
   for (const parent of ["@repo/config", "@repo/config/by-condition.json"]) {
     assert.deepEqual(await reasonFor(parent), [`tsconfig.json: extended config is not a static path in the package exports: ${parent}`]);
   }
+  assert.deepEqual(await reasonFor("root/tsconfig.json"), ["tsconfig.json: package-based config extends was not loaded in safe mode: root/tsconfig.json"]);
   assert.deepEqual(await reasonFor("@tsconfig/node24/tsconfig.json"), ["tsconfig.json: package-based config extends was not loaded in safe mode: @tsconfig/node24/tsconfig.json"]);
 });
 
