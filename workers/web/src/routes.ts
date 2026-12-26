@@ -3,7 +3,7 @@ import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
 import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
-import { readPlaceConfig, tanStackPlaces, type PlaceConfig, type StatedPlace } from "./tanstack-route-config";
+import { readPlaceConfig, tanStackPlaces, withoutPlaces, type FileNameSetting, type PlaceConfig, type StatedPlace, type TanStackPlaces } from "./tanstack-route-config";
 import { readPluginSettings, type PluginSettings } from "./tanstack-plugin-settings";
 import {
   readExportedTanStackRoute,
@@ -21,12 +21,16 @@ export interface RouteEntry {
   pattern: string;
   routeId?: string;
   /**
-   * Route ID under which a file takes part in the TanStack route tree. A helper
-   * file among the routes and a record of a generated tree have none.
+   * Route ID under which a file takes part in the TanStack route tree. A record
+   * of a generated tree has none.
    */
   treeRouteId?: string;
   /** The variable that holds the route that a TanStack file exports. */
   routeVariable?: string;
+  /** The URL of a TanStack file route without the base path. */
+  url?: string;
+  /** Whether nothing but its path says that the file is a route. */
+  isGuess?: boolean;
   /** Route ID of the parent that a generated TanStack route tree registers for this route. */
   generatedParentId?: string;
   absoluteFile: string;
@@ -214,6 +218,7 @@ interface StaticRouteConfig {
   nextPageExtensions: readonly string[];
   astroPageRoots: string[];
   tanstackRouteRoots: string[];
+  tanstackFileNames: RouteFileNames;
   tanstackGeneratedFiles: string[];
   diagnostics: RouteConfigDiagnostic[];
   virtualRouteConfigs: VirtualRouteConfig[];
@@ -415,6 +420,37 @@ const CONFIG_TOOLS = ["next", "astro", "vite", "tanstack", "router"];
 /** The tools whose config can set up the plugin of TanStack. */
 const TANSTACK_CONFIG_TOOLS = ["vite", "tanstack", "router", "rsbuild", "rspack"];
 
+/** Which files below the routes directory the generator reads. */
+interface RouteFileNames {
+  prefix: string;
+  ignorePrefix: string;
+  ignorePattern: RegExp | null;
+}
+
+function regularExpression(pattern: string): RegExp | null {
+  try {
+    return new RegExp(pattern);
+  } catch {
+    return null;
+  }
+}
+
+function routeFileNames(settings: TanStackPlaces["fileNames"], diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
+  const textOf = (name: FileNameSetting, unset: string): string => settings.get(name)?.value ?? unset;
+  const pattern = textOf("routeFileIgnorePattern", "");
+  const ignorePattern = pattern === "" ? null : regularExpression(pattern);
+  if (pattern !== "" && ignorePattern === null) {
+    diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack routeFileIgnorePattern is no regular expression", path: settings.get("routeFileIgnorePattern")!.relativeFile });
+  }
+  return { prefix: textOf("routeFilePrefix", ""), ignorePrefix: textOf("routeFileIgnorePrefix", "-"), ignorePattern };
+}
+
+/** Whether the generator reads a file or a directory with this name. */
+function isRouteFileName(name: string, { prefix, ignorePrefix, ignorePattern }: RouteFileNames): boolean {
+  const ignored = [".", ignorePrefix].some((start) => start !== "" && name.startsWith(start));
+  return !ignored && name.startsWith(prefix) && !ignorePattern?.test(name);
+}
+
 interface TsrConfig {
   places: PlaceConfig;
   virtualRoutes: VirtualRouteConfig;
@@ -450,11 +486,12 @@ function unreadOptions({ hasUnread }: PluginSettings, relativeFile: string): Rou
 }
 
 /** The places from all configs of a package. A module that calls the plugin has the last word, and one that does not the first. */
-function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceConfig[], record: PackageRecord, workspaceRoot: string, diagnostics: RouteConfigDiagnostic[]): Record<"routes" | "generated", string | null> {
+function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceConfig[], record: PackageRecord, workspaceRoot: string, diagnostics: RouteConfigDiagnostic[]): Record<"routes" | "generated", string | null> & { fileNames: RouteFileNames } {
   const starts = modules.filter(({ isStart }) => isStart);
-  const routers = [...modules.filter(({ isCalled }) => !isCalled), ...(tsr ? [tsr] : []), ...modules.filter(({ isCalled }) => isCalled)];
-  // Start brings its own router, which reads no other config.
-  const places = tanStackPlaces(starts.length > 0 ? starts : routers);
+  const settings = tsr ? [tsr] : [];
+  const routers = [...modules.filter(({ isCalled }) => !isCalled), ...settings, ...modules.filter(({ isCalled }) => isCalled)];
+  // Start has its own places, and reads only the other settings of `tsr.config.json`.
+  const places = tanStackPlaces(starts.length > 0 ? [...settings.map(withoutPlaces), ...starts] : routers);
   for (const { name, relativeFile } of places.unread) {
     diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: `TanStack ${name} is not a static string literal`, path: relativeFile });
   }
@@ -465,7 +502,7 @@ function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceC
     if (resolved) diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack ${name}=${value}`, path: relativeFile });
     return resolved;
   };
-  return { routes: resolvePlace(places.routes), generated: resolvePlace(places.generatedTree) };
+  return { routes: resolvePlace(places.routes), generated: resolvePlace(places.generatedTree), fileNames: routeFileNames(places.fileNames, diagnostics) };
 }
 
 /** With `disableTypes` the generator writes a `.js` file in place of the `.ts` file that the setting names. */
@@ -564,6 +601,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     nextPageExtensions: sortedNextPageExtensions(nextPageExtensions),
     astroPageRoots,
     tanstackRouteRoots,
+    tanstackFileNames: places.fileNames,
     tanstackGeneratedFiles,
     virtualRouteConfigs,
     diagnostics,
@@ -757,16 +795,6 @@ function discoverAstro(record: PackageRecord, fileIndex: RouteFileIndex, root: s
   return entries;
 }
 
-function tanstackFilesystemPattern(parts: string[]): string {
-  const filename = parts.at(-1)!;
-  const extension = path.extname(filename);
-  const stem = path.basename(filename, extension).replace(/\.lazy$/u, "").replace(/\.route$/u, "");
-  const segments = [...parts.slice(0, -1), ...stem.split(".")]
-    .filter((segment) => segment !== "__root" && segment !== "index" && !segment.startsWith("_") && segment !== "route")
-    .map((segment) => segment.replace(/_$/u, ""));
-  return normalizePattern(segments);
-}
-
 function exportedRouteId(route: ExportedTanStackRoute, pathRouteId: string): string | undefined {
   // `createRoute` names its own parent. A root can have any file name, because virtual routes choose it.
   if (route.factory === "createRoute") return undefined;
@@ -774,27 +802,26 @@ function exportedRouteId(route: ExportedTanStackRoute, pathRouteId: string): str
   return route.literal?.value.startsWith("/") ? route.literal.value : pathRouteId;
 }
 
-function unstatedRouteId(relativeFile: string, route: null | undefined, pathRouteId: string): string | undefined {
-  const isHelper = route === null && !isTanStackRoutePieceFile(relativeFile);
-  return isHelper ? undefined : pathRouteId;
+/** Whether a file is no route, because it exports none and its name adds nothing to another route. The generator leaves it out too. */
+function isRouteless(relativeFile: string, route: ExportedTanStackRoute | null | undefined): boolean {
+  return route === null && !isTanStackRoutePieceFile(relativeFile) && !isTanStackRootFile(relativeFile);
 }
 
 /** The `treeRouteId` of a file under a route directory. `stated` is the first ID that its text seems to give. */
 function tanstackTreeRouteId(
-  parts: string[],
+  pathRouteId: string,
   relativeFile: string,
   route: ExportedTanStackRoute | null | undefined,
   stated: string | undefined,
 ): string | undefined {
   if (isTanStackRootFile(relativeFile)) return TANSTACK_ROOT_ROUTE_ID;
-  const pathRouteId = tanstackFilesystemRouteId(parts);
   if (route) return exportedRouteId(route, pathRouteId);
   // The scanner can misread a regular expression and miss an export, so a literal is enough.
-  return stated ?? unstatedRouteId(relativeFile, route, pathRouteId);
+  return stated ?? pathRouteId;
 }
 
-/** The route ID that the TanStack generator derives from a file path with its default tokens. */
-function tanstackFilesystemRouteId(parts: string[]): string {
+/** The route ID that the TanStack generator derives from a file path with its default tokens, with the brackets that escape a character. */
+function escapedRouteId(parts: string[]): string {
   const filename = parts.at(-1)!;
   const stem = path.basename(filename, path.extname(filename));
   // Brackets escape a dot or a token: `sitemap[.]xml` is one segment.
@@ -803,17 +830,30 @@ function tanstackFilesystemRouteId(parts: string[]): string {
     .join("")
     .replace(TANSTACK_ROUTE_PIECE_SEGMENT, "")
     .replace(/\/route$/u, "")
-    .replace(/\/index$/u, "/")
-    .replace(/\[([^\]]*)\]/gu, "$1");
+    .replace(/\/index$/u, "/");
   return id || "/";
 }
 
-/** The URL of a file route. Pathless layouts and groups are in its route ID only. */
-export function tanStackRouteUrl(routeId: string): string {
-  const segments = routeId.split("/")
-    .filter((segment) => !segment.startsWith("_") && !/^\(.*\)$/u.test(segment))
-    .map((segment) => segment.replace(/_$/u, ""));
-  const pattern = normalizePattern(segments);
+function tanstackFilesystemRouteId(parts: string[]): string {
+  return escapedRouteId(parts).replace(/\[([^\]]*)\]/gu, "$1");
+}
+
+/** `[_]under` and `[_under]`, whose underscore is a part of the URL. */
+const LITERAL_START = /^\[_(?:\]|[^[\]]*\]$)/u;
+/** `blog[_]` and `[blog_]`. */
+const LITERAL_END = /(?:\[_\]|^\[[^[\]]*_\])$/u;
+
+/** The part of the URL that a segment of a route ID stands for. A pathless layout and a group have none. */
+function urlSegment(segment: string, escaped: string): string {
+  const isPathless = /^(?:_.*|\(.*\))$/u.test(segment);
+  if (isPathless && !LITERAL_START.test(escaped)) return "";
+  return LITERAL_END.test(escaped) ? segment : segment.replace(/_$/u, "");
+}
+
+/** The URL of a file route. The escaped route ID, which comes from the file path, shows underscores without a meaning. */
+export function tanStackRouteUrl(routeId: string, escapedId = routeId): string {
+  const escaped = escapedId.split("/");
+  const pattern = normalizePattern(routeId.split("/").map((segment, index) => urlSegment(segment, escaped[index]!)));
   return pattern !== "/" && routeId.endsWith("/") ? `${pattern}/` : pattern;
 }
 
@@ -1009,22 +1049,27 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
     if (path.basename(file) === "routeTree.gen.ts" || path.basename(file) === "routeTree.gen.tsx") continue;
     const rootMatch = routeRoots.map((routeRoot) => relativeUnder(routeRoot, file)).find((parts) => parts !== null);
     if (!rootMatch) continue;
-    if (rootMatch.some((segment) => segment.startsWith("-"))) continue;
+    if (!rootMatch.every((name) => isRouteFileName(name, config.tanstackFileNames))) continue;
+    const parts = rootMatch.map((name) => name.replaceAll(config.tanstackFileNames.prefix, ""));
+    const pathRouteId = tanstackFilesystemRouteId(parts);
     const relativeFile = normalizeRelative(path.relative(root, file));
     const source = await readUtf8(root, file);
     const exported = source === null ? undefined : readExportedTanStackRoute(source, path.extname(file) !== ".ts");
     const explicit = source === null ? [] : literalSourceRoutes(source, relativeFile, exported);
-    const patterns = explicit.length > 0 ? explicit : [{ pattern: tanstackFilesystemPattern(rootMatch), evidence: evidence(relativeFile, "tanstack-filesystem-routes") }];
-    const treeRouteId = tanstackTreeRouteId(rootMatch, relativeFile, exported, explicit[0]?.pattern);
+    if (source !== "" && explicit.length === 0 && isRouteless(relativeFile, exported)) continue;
+    const patterns = explicit.length > 0 ? explicit : [{ pattern: pathRouteId, evidence: evidence(relativeFile, "tanstack-filesystem-routes") }];
+    const treeRouteId = tanstackTreeRouteId(pathRouteId, relativeFile, exported, explicit[0]?.pattern);
     for (const item of patterns) {
       const routeId = item.evidence.detail === "source_route_literal" ? item.pattern : undefined;
-      const pattern = withBasePath(config.tanstackBasePath, routeId === undefined ? item.pattern : tanStackRouteUrl(routeId));
+      const url = item.pattern === pathRouteId ? tanStackRouteUrl(pathRouteId, escapedRouteId(parts)) : tanStackRouteUrl(item.pattern);
       const routeEvidence = item.evidence.kind === "build"
         ? { ...item.evidence, kind: "source" as const, extractor: "tanstack-file-route-literal" }
         : item.evidence;
       entries.push({
         framework,
-        pattern,
+        pattern: withBasePath(config.tanstackBasePath, url),
+        url,
+        isGuess: !source,
         ...(routeId === undefined ? {} : { routeId }),
         ...(treeRouteId === undefined ? {} : { treeRouteId }),
         ...(exported ? { routeVariable: exported.variable } : {}),
@@ -1039,7 +1084,8 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
   // The file name gives the URL of a root only when it is `__root`.
   const [rootEntry] = entries.filter((entry) => isTanStackRootEntry(entry) && isOwned(entry.absoluteFile)).sort(compareRouteDefinition);
   if (rootEntry) rootEntry.pattern = withBasePath(config.tanstackBasePath, "/");
-  for (const { pattern, evidence: routeEvidence } of entries) {
+  // A generated tree lists no URL for the root.
+  for (const { pattern, evidence: routeEvidence } of entries.filter((entry) => !isTanStackRootEntry(entry))) {
     staticPatterns.add(pattern);
     staticEvidence.set(pattern, routeEvidence);
   }
@@ -1114,7 +1160,7 @@ function hasVirtualRoutes(record: PackageRecord, { virtualRouteConfigs }: Static
   return tanStackDependency(record) === "tanstack-router" && virtualRouteConfigs.some(({ references }) => references.length > 0);
 }
 
-/** Whether a file among the routes creates one. A helper there has an entry too. */
+/** Whether a file among the routes creates one. An empty file there has an entry too. */
 function isStatedFileRoute({ routeId, routeVariable }: RouteEntry): boolean {
   return routeId !== undefined || routeVariable !== undefined;
 }

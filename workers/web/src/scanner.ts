@@ -3843,7 +3843,7 @@ export async function scan(
     const routeNode = routeNodeFor(entry);
     const resolution: Resolution = {
       status: "resolved",
-      precision: entry.generated ? "exact" : entry.framework === "astro" ? "heuristic" : "exact",
+      precision: entry.isGuess || (!entry.generated && entry.framework === "astro") ? "heuristic" : "exact",
       targets: [{ kind: "workspace_package", package: owner }],
       reason: null,
     };

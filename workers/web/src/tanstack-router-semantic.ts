@@ -748,8 +748,9 @@ export function collectTanStackRouterSemanticDelta(
 
   // As for the parents in `discoverTanStack`, only the route files and the generated tree of one package corroborate
   // each other. The tree of the package around it also lists the routes of a nested package.
+  const isStatedRoute = (entry: RouteEntry): boolean => isTanStackFileRoute(entry) && !entry.isGuess;
   const packagePattern = (entry: RouteEntry): string => `${input.ownerForPath(entry.relativeFile).id}\0${entry.pattern}`;
-  const sourcePatterns = new Set(input.repositoryEntries.filter(isTanStackFileRoute).map(packagePattern));
+  const sourcePatterns = new Set(input.repositoryEntries.filter(isStatedRoute).map(packagePattern));
   const generatedPatterns = new Set(input.repositoryEntries.filter(({ generated }) => generated).map(packagePattern));
   const fileRouteNode = (entry: RouteEntry, declaration: RouteDeclaration | null): GraphNode => {
     const owner = input.ownerForPath(entry.relativeFile);
@@ -768,7 +769,8 @@ export function collectTanStackRouterSemanticDelta(
     );
   };
   const fileRoutes = new Map<RouteEntry, SemanticRoute>();
-  for (const entry of input.entries.filter(isTanStackFileRoute)) {
+  // The semantic layer has no way to say that a route is only likely.
+  for (const entry of input.entries.filter(isStatedRoute)) {
     const declaration = fileRouteDeclaration(entry, declarationsByPath.get(entry.relativeFile) ?? []);
     const node = addNode(fileRouteNode(entry, declaration));
     const semantic = { node, relativePath: entry.relativeFile, declaration, entry, pattern: entry.pattern };
@@ -1272,10 +1274,12 @@ export function collectTanStackRouterSemanticDelta(
     }, null);
   }
   const routeIdKey = (relativePath: string, routeId: string): string => `${input.ownerForPath(relativePath).id}\0${routeId}`;
-  const urlsByRouteId = (isKind: (route: RouteDeclaration) => boolean, urlOf: (position: RoutePosition) => string): Array<[string, string]> => (
+  const urlsByRouteId = (isKind: (route: RouteDeclaration) => boolean, urlOf: (position: RoutePosition, key: string) => string): Array<[string, string]> => (
     [...declarations.values()].filter(isKind).flatMap((route) => {
       const position = declarationPosition(route, []);
-      return position ? [[routeIdKey(route.relativePath, position.id), urlOf(position)]] : [];
+      if (!position) return [];
+      const key = routeIdKey(route.relativePath, position.id);
+      return [[key, urlOf(position, key)]];
     })
   );
   const isCodeRoute = ({ kind }: RouteDeclaration): boolean => kind === "code";
@@ -1284,8 +1288,13 @@ export function collectTanStackRouterSemanticDelta(
   /** The virtual routes with a URL that their ID does not show. It hides the URL of a `physical` file below them too. */
   const customUrls = virtualUrls.filter(([key, url]) => normalizeUrl(tanStackRouteUrl(key.split("\0")[1]!)) !== normalizeUrl(url));
   const isIdOfUrl = ([key]: readonly [string, string]): boolean => !virtualIds.has(key) && !customUrls.some(([parent]) => key.startsWith(`${parent}/`));
+  /** The file name can make an underscore in the ID a part of the URL. */
+  const fileUrls = new Map(input.repositoryEntries.flatMap(({ routeId, relativeFile, url }) => (
+    routeId === undefined || url === undefined ? [] : [[routeIdKey(relativeFile, routeId), url] as const]
+  )));
+  const fileUrl = (key: string, id: string): string => fileUrls.get(key) ?? tanStackRouteUrl(id);
   const statedUrls = withoutConflicts([
-    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)).filter(isIdOfUrl),
+    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }, key) => fileUrl(key, id)).filter(isIdOfUrl),
     ...virtualUrls,
     ...urlsByRouteId(isCodeRoute, ({ url }) => url),
   ]);

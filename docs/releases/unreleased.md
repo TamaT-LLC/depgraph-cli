@@ -96,3 +96,12 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `vite.config.mts` と `vite.config.cts` を読みます。`next`、`astro` などの `.mts` と `.cts` の設定も同じです。これまでは、警告も出さずに無視していました。
 - TanStack Start の `srcDirectory` を読みます。`tanstackStart({ router: { routesDirectory } })` と `generatedRouteTree` は、パッケージではなく `srcDirectory` (既定は `src`) からの相対パスとして扱います。初期の版の `tanstackStart({ tsr: { ... } })` に書いた値は、これまでどおりパッケージからの相対パスです。
 - TanStack に依存するパッケージにファイルルートが 1 つも見つからず、同じパッケージのほかの場所のファイルが `createFileRoute` のルートをエクスポートしているときは、`web.tanstack_routes_outside_directory` の警告でそのファイルを示します。
+
+## TanStack のルートでないファイルを、ルートにしない
+
+- ルートの場所にあっても、`Route` のエクスポートも `createFileRoute` などの文字列もないファイルは、ルートとして出しません。これまでは、ファイル名から作った URL を確定したルートとして出していたため、補助のファイルの分だけ実在しない URL が増え、`web.tanstack_route_tree_drift` も出ていました。`__root` と、`.lazy` や `.component` などの分割ファイルは、これまでどおり名前だけでルートとみなします。
+- `routeFileIgnorePrefix` (既定は `-`)、`routeFileIgnorePattern`、`routeFilePrefix` を、`tsr.config.json` とプラグインの設定から読みます。名前が `.` で始まるファイルとディレクトリも、上流と同じく読みません。
+- `[_]under.tsx` の URL を `/_under` にします。角かっこで囲んだ `_` は URL の一部です。
+- 中身が空のファイルは、ひな形が書き込まれる前のルートとみなし、`precision` を `exact` ではなく `heuristic` にします。フレームワークの解析のルートには加えません。
+- index ルートがないだけで、生成済みツリーに `/` が足りないという `web.tanstack_route_tree_drift` は出なくなりました。
+- 文字列のルート ID がないファイルの URL は、生成器と同じ規則で決めます。index ルートの末尾に `/` が付き、`.component` などの分割ファイルの URL から `component` が消えます。

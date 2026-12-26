@@ -71,7 +71,7 @@ test("route nodes shared by several files record the defining file as source_pat
   await writeFile(path.join(root, "router", "package.json"), JSON.stringify({ name: "router-app", dependencies: { "@tanstack/react-router": "1.0.0" } }));
   // The file route and the generated route tree both describe "/about"; the
   // generated tree only restates the route the file defines.
-  await writeFile(path.join(root, "router", "src", "routes", "about.tsx"), "export const value = 1;\n");
+  await writeFile(path.join(root, "router", "src", "routes", "about.tsx"), "export const Route = declare();\n");
   await writeFile(path.join(root, "router", "src", "routeTree.gen.ts"), "export interface Routes {\n  about: { fullPath: '/about' };\n}\n");
   const result = await run("route-source", root);
   assert.equal(result.events.at(-1)?.event, "scan_completed");

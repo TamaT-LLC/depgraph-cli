@@ -228,8 +228,8 @@ test("units that share a route node do not both draw its parent edge", async (co
     "src/routes/posts/(a)/new.ts": "export const helper = 1;",
     "src/routes/posts/(b)/new.tsx": "export const Route = declare();",
     "src/routes/posts/(c)/new.tsx": "export const Route = declare();",
-    // The index comes first, and its parent is the layout with which it shares a node.
-    "src/routes/posts/_d/index.tsx": "export const Route = declare();",
+    // The inner layout comes first, and its parent is the layout with which it shares a node.
+    "src/routes/posts/_d/_e.tsx": "export const Route = declare();",
     "src/routes/posts/_d/route.tsx": "export const Route = declare();",
   });
   // The core rejects one edge with two pieces of evidence.
@@ -238,8 +238,8 @@ test("units that share a route node do not both draw its parent edge", async (co
   assert.deepEqual(edges.map((edge) => edge.evidence[0]?.path), [
     "src/routes/posts.tsx", "src/routes/posts/(b)/new.tsx", "src/routes/posts/_d/route.tsx",
   ]);
-  // A unit emits its own route and the parent of that route, and no route of another unit.
-  assert.deepEqual(units.map((unit) => unit.nodes.filter((node) => node.kind === "route").length), [1, 2, 1, 2, 1, 1, 2]);
+  // A unit emits its own route and the parent of that route, and no route of another unit. The helper has none.
+  assert.deepEqual(units.map((unit) => unit.nodes.filter((node) => node.kind === "route").length), [1, 2, 0, 2, 1, 1, 2]);
 });
 
 test("a child that shares the node of its parent has no edge to itself", async (context) => {
