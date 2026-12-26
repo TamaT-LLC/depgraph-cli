@@ -406,20 +406,17 @@ function jsrPackage(alias: string, specifier: string): string | null {
   return jsr === undefined ? null : name.replace(/^@([^/]+)\//u, "@jsr/$1__");
 }
 
-/** The alias itself when the specifier is a plain range, which cannot rename a package. */
-function rangePackage(alias: string, specifier: string): string | null {
-  return semverSatisfies("0.0.0", expandPartialCaretsAndTildes(specifier)) === null ? null : alias;
-}
-
 /**
- * The package that a specifier asks for.
- * `null` when only the lockfile knows the name, as for `catalog:`, a dist-tag, or a URL.
+ * The package that a specifier asks for. A range names no package, so it asks for
+ * the alias itself, and since pnpm 11 `npm:range` does too. `null` when only the
+ * lockfile knows the name, as for `catalog:`, a dist-tag, or a URL.
  */
 function specifiedPackage(alias: string, specifier: string): string | null {
-  return specifier.match(/^npm:(@?[^@]+)/u)?.[1] ?? jsrPackage(alias, specifier) ?? rangePackage(alias, specifier);
+  if (/^(?:npm:)?(?:v?\d+(?:\.|\s|$)|[~^<>=*])/u.test(specifier)) return alias;
+  return specifier.match(/^npm:(@?[^@]+)/u)?.[1] ?? jsrPackage(alias, specifier);
 }
 
-/** The range in `npm:name@range`, `jsr:range`, or `jsr:name@range`. */
+/** The range in `npm:name@range`, `npm:range`, or either with `jsr:`. */
 function rangeOfSpecifier(specifier: string): string {
   return specifier.replace(/^(?:npm|jsr):(?:@?[^@]+@)?/u, "");
 }

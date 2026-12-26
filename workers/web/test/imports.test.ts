@@ -2169,6 +2169,10 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
     ["2.1.0 - 2.9.0", "2.1.3"],
     ["work:^2.1.0", "work:2.1.3"],
     ["^3.0.0-beta.1", "3.0.0-canary.1"],
+    // pnpm 11 reads a range after `npm:` as a version of the alias itself.
+    ["npm:^2.1.0", "2.1.3"],
+    ["npm:2.x", "2.1.3"],
+    ["npm:^3.0.0-beta.1", "3.0.0-canary.1"],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       manifest: { dependencies: { ms: specifier } },
@@ -2191,6 +2195,7 @@ test("pnpm importers name the package behind an alias", async (context) => {
     ["npm:semver@latest", "semver@7.8.6", "semver", "7.8.6"],
     ["npm:semver", "/semver@6.3.2", "semver", "6.3.2"],
     ["npm:semver@<=6", "semver@6.3.2", "semver", "6.3.2"],
+    ["npm:7zip-bin", "7zip-bin@5.2.0", "7zip-bin", "5.2.0"],
     ["jsr:^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6", "@std/path"],
     ["jsr:@std/path@^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6"],
     ["catalog:", "@scope/other-core@8.4.0(@scope/peer@1.0.0)", "@scope/other-core", "8.4.0"],
@@ -2237,6 +2242,7 @@ test("pnpm importers reject an alias that the lockfile contradicts", async (cont
     ["jsr:@std/path@^1.0.8", "@std/path@1.1.6", ["'@std/path@1.1.6'"]],
     ["^6", "other@6.3.2", ["other@6.3.2"]],
     ["6.x", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:^6", "other@6.3.2", ["other@6.3.2"]],
     ["jsr:@std/path@^1.0.8", "@jsr/std__path@0.9.0", ["'@jsr/std__path@0.9.0'"]],
     // pnpm 8 writes this for a private repository. It has no package named `git`.
     ["git@example.test:org/kleur.git", "git@example.test+org/kleur/0a1b2c3", ["git@example.test+org/kleur/0a1b2c3"]],
