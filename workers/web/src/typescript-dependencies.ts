@@ -60,9 +60,11 @@ import {
   hasUnpairedSurrogate,
   isAmbientRequireSymbol,
   isCanonicalRelativePath,
+  isImportCallee,
   isLexicallyShadowedBinding,
   isModuleLoaderCall,
   isUnknownSymbolCached,
+  lexicalModuleLoader,
   MAX_AST_DEPTH,
   MAX_AST_NODES,
   MAX_BINDING_NAME_CHARS,
@@ -708,6 +710,7 @@ function collectPrewarmNodesFromCall(
   buckets: PrewarmTargetBuckets,
 ): void {
   const callee = callCallee(node);
+  if (isImportCallee(callee)) return;
   pushNodeWithTerminal(callee, buckets.symbolNodes);
   if (callee.kind === SyntaxKind.PropertyAccessExpression) {
     const receiver = (callee as unknown as { readonly expression: Node }).expression;
@@ -2530,12 +2533,9 @@ async function collectCallImport(
   index: DefinitionIndex,
   sourcesByPath: ReadonlyMap<string, TypeScriptSemanticSource>,
 ): Promise<TypeScriptRawDependencySite[]> {
-  const expressionText = node.expression.kind === SyntaxKind.Identifier
-    ? (node.expression as Identifier).text
-    : node.expression.kind === SyntaxKind.ImportKeyword ? "import" : null;
-  if (expressionText !== "require" && expressionText !== "import") return [];
-  if (expressionText === "require") {
-    if (isLexicallyShadowedBinding(node.expression, "require", true)) return [];
+  const loader = lexicalModuleLoader(node.expression);
+  if (loader === null) return [];
+  if (loader === "require") {
     const callee = await querySymbol(checker, node.expression, counter, "require callee");
     // A canonical ambient CommonJS declaration is evidence for the runtime
     // loader, not a lexical shadow. Imported/local implementations remain
@@ -2544,17 +2544,17 @@ async function collectCallImport(
   }
   const argument = node.arguments[0];
   if (argument === undefined) return [createSite(context, "web_import", "imports",
-    expressionText === "require" ? "require_call" : "dynamic_import", node, "", [], "missing_module_specifier",
-    `TypeChecker ${expressionText} call without a module argument`)];
+    loader === "require" ? "require_call" : "dynamic_import", node, "", [], "missing_module_specifier",
+    `TypeChecker ${loader} call without a module argument`)];
   const moduleSpecifier = stringLiteralText(argument);
   if (moduleSpecifier === null) return [createSite(context, "web_import", "imports",
-    expressionText === "require" ? "require_call" : "dynamic_import", argument,
+    loader === "require" ? "require_call" : "dynamic_import", argument,
     argument.getText(context.source.sourceFile), [], "computed_module_specifier",
-    `TypeChecker ${expressionText} call with a computed module occurrence`)];
+    `TypeChecker ${loader} call with a computed module occurrence`)];
   return [createSite(context, "web_import", "imports",
-    expressionText === "require" ? "require_call" : "dynamic_import", argument, moduleSpecifier,
+    loader === "require" ? "require_call" : "dynamic_import", argument, moduleSpecifier,
     await moduleTargets(checker, counter, argument, moduleSpecifier, index, sourcesByPath), null,
-    `TypeChecker ${expressionText} module occurrence`)];
+    `TypeChecker ${loader} module occurrence`)];
 }
 
 function defaultCallKind(
@@ -3482,14 +3482,8 @@ async function collectSemanticCall(
 ): Promise<TypeScriptRawCallSite[]> {
   if (node.kind === SyntaxKind.CallExpression) {
     const call = node as CallExpression;
-    const lexicalModuleLoader = call.expression.kind === SyntaxKind.ImportKeyword
-      || (
-        call.expression.kind === SyntaxKind.Identifier
-        && (call.expression as Identifier).text === "require"
-        && !isLexicallyShadowedBinding(call.expression, "require", true)
-      );
     if (
-      (!context.syntacticallyValid && lexicalModuleLoader)
+      (!context.syntacticallyValid && lexicalModuleLoader(call.expression) !== null)
       || (context.syntacticallyValid && await isModuleLoaderCall(call, checker, counter))
     ) return [];
   }
@@ -4251,20 +4245,17 @@ function collectInvalidOccurrences(node: Node, context: CollectionContext): Type
   }
   if (node.kind === SyntaxKind.CallExpression) {
     const call = node as Node & { readonly expression: Node; readonly arguments: readonly Node[] };
-    const expressionText = call.expression.kind === SyntaxKind.Identifier
-      ? (call.expression as Identifier).text
-      : call.expression.kind === SyntaxKind.ImportKeyword ? "import" : null;
-    if (expressionText !== "require" && expressionText !== "import") return [];
-    if (expressionText === "require" && isLexicallyShadowedBinding(call.expression, "require", true)) return [];
+    const loader = lexicalModuleLoader(call.expression);
+    if (loader === null) return [];
     const argument = call.arguments[0];
     if (argument === undefined) {
       return [unresolved(
-        "web_import", "imports", expressionText === "require" ? "require_call" : "dynamic_import", call,
+        "web_import", "imports", loader === "require" ? "require_call" : "dynamic_import", call,
         "<missing>",
       )];
     }
     return [unresolved(
-      "web_import", "imports", expressionText === "require" ? "require_call" : "dynamic_import",
+      "web_import", "imports", loader === "require" ? "require_call" : "dynamic_import",
       evidenceAnchor(argument, call),
       stringLiteralText(argument) ?? argument.getText(context.source.sourceFile),
     )];
@@ -4658,15 +4649,13 @@ export async function extractTypeScriptRawDependencyDelta(
         let isRequire = false;
         if (call.kind === SyntaxKind.CallExpression) {
           const callExpression = call as CallExpression;
-          const isDynamicImport = callExpression.expression.kind === SyntaxKind.ImportKeyword;
-          isRequire = callExpression.expression.kind === SyntaxKind.Identifier
-            && (callExpression.expression as Identifier).text === "require"
-            && !isLexicallyShadowedBinding(callExpression.expression, "require", true);
+          const loader = lexicalModuleLoader(callExpression.expression);
+          isRequire = loader === "require";
           if (context.syntacticallyValid && isRequire) {
             const symbol = await querySymbol(checker, callExpression.expression, counter, "validation require callee");
             if (symbol !== undefined && !await isAmbientRequireSymbol(symbol, counter)) isRequire = false;
           }
-          moduleLoader = isDynamicImport || isRequire;
+          moduleLoader = loader === "import" || isRequire;
           if (context.syntacticallyValid && moduleLoader) {
             const occurrence = moduleCallValidationOccurrence(callExpression, sourceFile, isRequire);
             validation.moduleCalls.set(JSON.stringify(occurrence), occurrence);

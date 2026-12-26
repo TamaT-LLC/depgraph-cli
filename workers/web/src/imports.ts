@@ -652,6 +652,29 @@ function isMemberName(tokens: readonly Token[], index: number): boolean {
   return previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken;
 }
 
+/** The loading phases that can be called like `import()`. `import.meta` is not one of them. */
+export const IMPORT_CALL_PHASES: ReadonlySet<string> = new Set(["defer", "source"]);
+
+type ImportCallTokens = ReadonlyArray<Pick<Token, "kind" | "value">>;
+
+function isTokenKindAt(tokens: ImportCallTokens, index: number, kind: SyntaxKind): boolean {
+  return tokens[index]?.kind === kind;
+}
+
+function hasImportCallPhase(tokens: ImportCallTokens, importIndex: number): boolean {
+  const phase = tokens[importIndex + 2];
+  return phase !== undefined
+    && isTokenKindAt(tokens, importIndex + 1, SyntaxKind.DotToken)
+    && IMPORT_CALL_PHASES.has(phase.value);
+}
+
+/** Index of the `(` that calls `import`, `import.defer`, or `import.source` at `importIndex`. */
+export function importCallOpenIndex(tokens: ImportCallTokens, importIndex: number): number | null {
+  if (!isTokenKindAt(tokens, importIndex, SyntaxKind.ImportKeyword)) return null;
+  const openIndex = importIndex + (hasImportCallPhase(tokens, importIndex) ? 3 : 1);
+  return isTokenKindAt(tokens, openIndex, SyntaxKind.OpenParenToken) ? openIndex : null;
+}
+
 function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null): boolean {
   return closeParen !== null && tokens[closeParen + 1]?.kind === SyntaxKind.OpenBraceToken;
 }
@@ -858,19 +881,20 @@ export function extractDependencies(
   }
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
+    const importOpenIndex = importCallOpenIndex(tokens, index);
+    if (token.kind === SyntaxKind.ImportKeyword && importOpenIndex === null && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
       // `import.meta` is a meta-property, not a declaration or dynamic import.
       // Do not let a later `from`-shaped token in the same statement turn it
       // into a synthetic dependency site.
       continue;
     }
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.OpenParenToken && !isMemberName(tokens, index)) {
-      const close = matchingParen(tokens, index + 1);
+    if (importOpenIndex !== null && !isMemberName(tokens, index)) {
+      const close = matchingParen(tokens, importOpenIndex);
       if (isMethodDeclaration(tokens, close)) {
         index = close!;
         continue;
       }
-      const expressionTokens = close === null ? tokens.slice(index + 2) : tokens.slice(index + 2, close);
+      const expressionTokens = tokens.slice(importOpenIndex + 1, close ?? undefined);
       // Import attributes/options are subsequent arguments. Resolution is
       // determined solely by the first argument, which remains literal for
       // `import("./data.json", { with: { type: "json" } })`.
@@ -879,7 +903,7 @@ export function extractDependencies(
         && (expressionTokens.length === 1 || expressionTokens[1]?.kind === SyntaxKind.CommaToken)
         ? first
         : null;
-      const expressionStart = expressionTokens[0]?.start ?? tokens[index + 1]!.end;
+      const expressionStart = expressionTokens[0]?.start ?? tokens[importOpenIndex]!.end;
       const expressionEnd = expressionTokens.at(-1)?.end ?? expressionStart;
       const end = close === null ? expressionEnd : tokens[close]!.end;
       const typeOnlyRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "import_type");

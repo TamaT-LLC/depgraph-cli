@@ -11,6 +11,7 @@ import {
   type ImportAttributes,
   type ImportDeclaration,
   type ImportEqualsDeclaration,
+  type MetaProperty,
   type NewExpression,
   type Node,
   type SourceFile,
@@ -21,6 +22,7 @@ import type {
   TypeScriptRawDefinitionEndpoint,
   TypeScriptSemanticIssue,
 } from "./typescript-semantic";
+import { IMPORT_CALL_PHASES } from "./imports";
 import type { Condition } from "./types";
 
 export const MAX_AST_NODES = 1_000_000;
@@ -688,17 +690,41 @@ export function callSpecifier(
   return (text.length === 0 ? "<call>" : text).slice(0, MAX_SPECIFIER_CHARS);
 }
 
+/**
+ * Whether a call loads a module through `import(...)`, `import.defer(...)`, or
+ * `import.source(...)`. The compiler panics when it is asked for the symbol of
+ * the last two callees, so callers must check this before any symbol query.
+ */
+export function isImportCallee(callee: Node): boolean {
+  if (callee.kind === SyntaxKind.ImportKeyword) return true;
+  if (callee.kind !== SyntaxKind.MetaProperty) return false;
+  const { keywordToken, name } = callee as MetaProperty;
+  return keywordToken === SyntaxKind.ImportKeyword && IMPORT_CALL_PHASES.has(name.text);
+}
+
+function isUnshadowedRequire(callee: Node): boolean {
+  return callee.kind === SyntaxKind.Identifier
+    && (callee as Identifier).text === "require"
+    && !isLexicallyShadowedBinding(callee, "require", true);
+}
+
+/**
+ * The loader that a callee names: `import`, including its phases, or a
+ * `require` that no local binding shadows. `require` still needs a symbol
+ * query to rule out an ambient lookalike.
+ */
+export function lexicalModuleLoader(callee: Node): "import" | "require" | null {
+  if (isImportCallee(callee)) return "import";
+  return isUnshadowedRequire(callee) ? "require" : null;
+}
+
 export async function isModuleLoaderCall(
   node: CallExpression,
   checker: Checker,
   counter: QueryCounter,
 ): Promise<boolean> {
-  if (node.expression.kind === SyntaxKind.ImportKeyword) return true;
-  if (
-    node.expression.kind !== SyntaxKind.Identifier
-    || (node.expression as Identifier).text !== "require"
-    || isLexicallyShadowedBinding(node.expression, "require", true)
-  ) return false;
+  const loader = lexicalModuleLoader(node.expression);
+  if (loader !== "require") return loader === "import";
   const symbol = await querySymbol(checker, node.expression, counter, "call-graph require callee");
   return symbol === undefined || await isAmbientRequireSymbol(symbol, counter);
 }

@@ -40,8 +40,17 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         if index > 0 && tokens[index - 1].punct(b'.') {
             continue;
         }
-        let rest = &tokens[index + 1..];
+        let mut rest = &tokens[index + 1..];
         let import = token.word("import");
+        // `import.defer(...)` and `import.source(...)` load a module like `import(...)`.
+        if import
+            && let [dot, phase, open, ..] = rest
+            && dot.punct(b'.')
+            && (phase.word("defer") || phase.word("source"))
+            && open.punct(b'(')
+        {
+            rest = &rest[2..];
+        }
         let loader = import || (!jsdoc && (token.word("require") || token.word("dynamic")));
         if loader && rest.first().is_some_and(|token| token.punct(b'(')) {
             if let Some(Token::Literal(value)) = rest.get(1)
@@ -421,6 +430,9 @@ mod tests {
                 from './re-export';
             import './side-effect';
             const lazy = import('./lazy', { with: { type: 'json' } });
+            const deferred = import.defer('./deferred');
+            const source = import.source('./source.wasm', {});
+            const meta = import.meta('./meta-is-not-a-loader');
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -432,9 +444,11 @@ mod tests {
             imports,
             [
                 "./commonjs",
+                "./deferred",
                 "./lazy",
                 "./re-export",
                 "./side-effect",
+                "./source.wasm",
                 "./static-template",
                 "./template-expression",
                 "actual-package",
