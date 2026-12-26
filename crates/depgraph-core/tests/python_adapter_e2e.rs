@@ -725,3 +725,57 @@ exec "$0.real" "$@"
     cached_scan(&service, true).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn issue_832_entry_files_are_not_probable_unused_files() -> Result<()> {
+    use depgraph_core::{BlockerKind, FindingKind, service::HealthFindingsRequest};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    for (path, content) in [
+        (
+            "pyproject.toml",
+            "[project]\nname='demo'\n[project.scripts]\ndemo='demo.cli:main'\n",
+        ),
+        ("src/demo/__init__.py", ""),
+        ("src/demo/cli.py", "def main(): pass\n"),
+        ("src/demo/idle.py", "def idle(): pass\n"),
+        ("tests/conftest.py", ""),
+        ("tests/test_cli.py", "def test_cli(): pass\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent"))?;
+        fs::write(path, content)?;
+    }
+    let service = service(&root, &temp.path().join("graph.sqlite"))?;
+    let request = ScanRequest::new(false, ScanCacheMode::Enabled);
+    assert_eq!(service.scan(&request).await?.outcome().exit_code, 0);
+    let mut snapshot = service.start_snapshot_request("current")?;
+    let listed = service.health_findings(
+        &mut snapshot,
+        &HealthFindingsRequest::try_new(vec![FindingKind::UnusedFile], vec![], vec![], 100)?,
+        &CancellationToken::new(),
+    )?;
+    let blockers: BTreeMap<_, Vec<_>> = listed
+        .findings()
+        .iter()
+        .map(|finding| {
+            let location = finding.location.as_ref().expect("file location");
+            let kinds = finding.blockers.iter().map(|blocker| blocker.kind);
+            (location.path.as_str(), kinds.collect())
+        })
+        .collect();
+    let entry = vec![BlockerKind::EntryPoint];
+    assert_eq!(
+        blockers,
+        BTreeMap::from([
+            ("pyproject.toml", entry.clone()),
+            ("src/demo/__init__.py", entry.clone()),
+            ("src/demo/cli.py", entry.clone()),
+            ("src/demo/idle.py", vec![]),
+            ("tests/conftest.py", entry.clone()),
+            ("tests/test_cli.py", entry),
+        ])
+    );
+    Ok(())
+}

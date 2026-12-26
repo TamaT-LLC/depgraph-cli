@@ -95,6 +95,10 @@ fn is_entry_point(node: &NodeRecord, reasons: &mut Vec<String>) -> bool {
         reasons.push(format!("node kind {} is an entry surface", node.kind));
         return true;
     }
+    if bool_property(node, "entry_point") {
+        reasons.push("a manifest declares the file as an entry point".to_owned());
+        return true;
+    }
     if let Some(path) = path_of(node)
         && (path == "src/lib.rs"
             || matches!(
@@ -108,6 +112,7 @@ fn is_entry_point(node: &NodeRecord, reasons: &mut Vec<String>) -> bool {
             || path.ends_with("/main.js")
             || path.ends_with("/index.ts")
             || path.ends_with("/index.js")
+            || is_python_entry_file(node, &path)
             || path.contains("/bin/")
             || path.contains("/cmd/"))
     {
@@ -125,8 +130,33 @@ fn is_entry_point(node: &NodeRecord, reasons: &mut Vec<String>) -> bool {
     false
 }
 
+/// Files Python or its packaging runs by name: importing a package runs its
+/// `__init__`, `python -m` runs `__main__.py`, and a build runs `setup.py`.
+/// A symbol carries the path of its file but is not an entry point itself, and
+/// a test package is left to `test_code_reason`.
+fn is_python_entry_file(node: &NodeRecord, path: &str) -> bool {
+    node.kind == "file"
+        && !bool_property(node, "test")
+        && matches!(
+            file_name(path),
+            "__init__.py" | "__init__.pyi" | "__main__.py" | "setup.py"
+        )
+}
+
+/// Test code can be in use without anything importing it. This is not a surface
+/// role, because adding a test does not change the public API.
+pub(super) fn test_code_reason(node: &NodeRecord) -> Option<String> {
+    let path = path_of(node).filter(|_| node.kind == "file")?;
+    (bool_property(node, "test") || file_name(&path) == "conftest.py")
+        .then(|| format!("path {path} is test code"))
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 fn is_project_metadata_path(path: &str) -> bool {
-    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let file_name = file_name(path);
     matches!(
         file_name,
         "Cargo.toml"
@@ -144,8 +174,11 @@ fn is_project_metadata_path(path: &str) -> bool {
             | "bun.lockb"
             | "jsconfig.json"
             | "tsconfig.json"
+            | "pyproject.toml"
+            | "setup.cfg"
     ) || file_name.starts_with("tsconfig.") && file_name.ends_with(".json")
         || file_name.starts_with("jsconfig.") && file_name.ends_with(".json")
+        || file_name.starts_with("requirements") && file_name.ends_with(".txt")
 }
 
 fn is_public_surface(node: &NodeRecord, language: Option<&str>, reasons: &mut Vec<String>) -> bool {
@@ -311,6 +344,9 @@ mod tests {
             "pnpm-lock.yaml",
             "tsconfig.json",
             "configs/tsconfig.build.json",
+            "pyproject.toml",
+            "api/setup.cfg",
+            "requirements-dev.txt",
         ] {
             let metadata = node("file", "data", json!({"path": path}));
             assert_eq!(
@@ -325,6 +361,63 @@ mod tests {
                 classify_surface(&unsupported).role,
                 SurfaceRole::Internal,
                 "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_832_python_files_run_by_name_or_manifest_are_entry_points() {
+        for (properties, expected) in [
+            (
+                json!({"path": "src/demo/__init__.py"}),
+                SurfaceRole::EntryPoint,
+            ),
+            (
+                json!({"path": "stubs/__init__.pyi"}),
+                SurfaceRole::EntryPoint,
+            ),
+            (json!({"path": "__main__.py"}), SurfaceRole::EntryPoint),
+            (json!({"path": "setup.py"}), SurfaceRole::EntryPoint),
+            (
+                json!({"path": "src/demo/cli.py", "entry_point": true}),
+                SurfaceRole::EntryPoint,
+            ),
+            (json!({"path": "src/demo/cli.py"}), SurfaceRole::Internal),
+            (json!({"path": "src/demo/setup.pyi"}), SurfaceRole::Internal),
+        ] {
+            assert_eq!(
+                classify_surface(&node("file", "python", properties.clone())).role,
+                expected,
+                "{properties}"
+            );
+        }
+        let symbol = node("symbol", "python", json!({"path": "src/demo/__init__.py"}));
+        assert_eq!(classify_surface(&symbol).role, SurfaceRole::Internal);
+    }
+
+    #[test]
+    fn issue_832_test_code_is_not_a_surface_role() {
+        for (kind, properties, is_test) in [
+            ("file", json!({"path": "tests/conftest.py"}), true),
+            (
+                "file",
+                json!({"path": "tests/test_a.py", "test": true}),
+                true,
+            ),
+            (
+                "file",
+                json!({"path": "tests/__init__.py", "test": true}),
+                true,
+            ),
+            ("file", json!({"path": "src/a.py", "test": false}), false),
+            ("symbol", json!({"path": "tests/conftest.py"}), false),
+        ] {
+            let node = node(kind, "python", properties.clone());
+            assert_eq!(test_code_reason(&node).is_some(), is_test, "{properties}");
+            assert_eq!(
+                classify_surface(&node).role,
+                SurfaceRole::Internal,
+                "{properties}"
             );
         }
     }

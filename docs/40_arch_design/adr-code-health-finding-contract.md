@@ -140,7 +140,8 @@ meaningful fingerprint change. Changing hotspot weights changes the finding ID
 and collection digest as well as the fingerprint; this is intentional
 fail-closed provenance, rather than an in-place baseline change. Issue #440
 bumped the analyzer version to `1.0.2`. The subsequent non-unused confidence
-guard fix used `1.0.3`, and adapter-scoped dependency coverage uses `1.0.4`.
+guard fix used `1.0.3`, adapter-scoped dependency coverage used `1.0.4`, and the
+fixes to dependency and entry-point detection after v0.8.0 use `1.0.5`.
 Operators that want a clean baseline may regenerate fingerprints, while
 retaining old records is safe because matching
 continues by stable ID and no automatic rewrite is performed.
@@ -228,6 +229,15 @@ Hard blockers: `public-surface`, `entry-point`, `dynamic-loading`,
 `missing-base-snapshot`, `base-snapshot-mismatch`, `worktree-dirty`,
 `incomparable-profile-matrix`, `incomparable-coverage`,
 `incomparable-policy`, `incomparable-contract`.
+
+`entry-point` covers what runs or is read without an import. For Python these are
+`pyproject.toml`, `setup.cfg`, and `requirements*.txt`; `__init__.py`,
+`__init__.pyi`, `__main__.py`, and `setup.py`; and the files that a manifest declares in
+`project.scripts`, `project.gui-scripts`, `project.entry-points`,
+`tool.poetry.scripts`, or `tool.poetry.plugins`, which the worker marks with
+`file.properties.entry_point`. Test code, meaning `file.properties.test` or a
+`conftest.py`, carries the same blocker, but it is not a public surface for
+`health_audit`.
 
 Score-layer blockers (`churn-unavailable`, `runtime-not-observed`) degrade
 that layer to zero and do not, by themselves, invent a `confirmed` unused
