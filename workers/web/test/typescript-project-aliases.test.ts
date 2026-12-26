@@ -143,6 +143,10 @@ test("an import that needs baseUrl is unresolved, not a published package", asyn
     "plain/tsconfig.json": {},
     "src/lib/x.ts": "export {};",
     "src/listed/x.ts": "export {};",
+    "src/data/x.json": "{}",
+    "named/tsconfig.json": { extends: "./shared.json" },
+    "named/shared.json": { compilerOptions: { baseUrl: "." } },
+    "named/main.ts": "export {};",
     "src/main.ts": "export {};",
     "plain/main.ts": "export {};",
   });
@@ -155,12 +159,18 @@ test("an import that needs baseUrl is unresolved, not a published package", asyn
   assert.deepEqual(await outcomeOf("src/main.ts", "app/lib/x"), { status: "unresolved", reason: "path_alias_target_not_found,tsconfig_base_url_not_applied", files: ["src/lib/x.ts"] });
   // `baseUrl` would not help here.
   assert.deepEqual(await resolve("src/main.ts", "app/missing"), ["external"]);
+  const main = path.join(root, "src/main.ts");
+  const forTypes = await resolver.resolve({ ...importOf("data/x.json"), useTypesCondition: true }, main, owningPackage(workspace, main));
+  assert.deepEqual([forTypes.status, forTypes.reason], ["unresolved", "tsconfig_base_url_not_applied"]);
   // `paths` starts from the config, as in TypeScript 7.
   assert.deepEqual(await resolve("src/main.ts", "near/x"), ["resolved", "src/lib/x.ts"]);
   assert.deepEqual(await resolve("src/main.ts", "unlisted/x"), ["external"]);
   assert.deepEqual(await resolve("src/main.ts", "listed/x"), ["external"]);
   assert.deepEqual(await resolve("plain/main.ts", "lib/x"), ["external"]);
-  assert.deepEqual([...resolver.baseUrlConfigs()], ["tsconfig.base.json"]);
+  assert.deepEqual([...resolver.baseUrlIssues()].map((issue) => [issue.path, issue.reason.split(" ")[0]]), [
+    ["tsconfig.base.json", "compilerOptions.baseUrl"],
+    ["named/tsconfig.json", "named/shared.json:"],
+  ]);
   assert.deepEqual([...resolver.configIssues()], []);
 });
 

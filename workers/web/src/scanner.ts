@@ -5,6 +5,7 @@ import ts from "typescript";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
+  BASE_URL_REASON,
   canContainJsx,
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
@@ -1500,10 +1501,15 @@ function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
   return target.kind === "external" && canonicalExternalLocator(target.locator);
 }
 
-/** Whether the call has an external target only because of an import whose specifier can name no package. */
-function isCallToImpossiblePackage({ status, moduleSpecifier, targets }: TypeScriptRawCallSite): boolean {
-  if (status !== "external" || targets.some(isProvenExternal)) return false;
-  return moduleSpecifier !== null && !canNamePackage(packageNameOf(moduleSpecifier));
+/** Whether the call has an external target only because of the specifier of an import. */
+function isCallToAssumedPackage({ status, targets }: TypeScriptRawCallSite): boolean {
+  return status === "external" && !targets.some(isProvenExternal);
+}
+
+/** Whether an import that is not certain is known to lead to no package. */
+function namesNoPackage({ moduleSpecifier, reason }: TypeScriptRawDependencySite): boolean {
+  if (moduleSpecifier === null) return false;
+  return !canNamePackage(packageNameOf(moduleSpecifier)) || (reason ?? "").split(",").includes(BASE_URL_REASON);
 }
 
 /** Whether the import leads to no target that is certain, and to no package. */
@@ -1511,7 +1517,7 @@ function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencyS
   return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
 }
 
-/** When no import of such a specifier is certain, a call through its binding leads to no package either. */
+/** When no import of a specifier is certain and none can lead to a package, a call through its binding leads to no package either. */
 function withoutCallsToImpossiblePackages(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
@@ -1520,10 +1526,10 @@ function withoutCallsToImpossiblePackages(
   const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
   // Only the modules that no import settles, with the reason of the first one.
   const uncertain = new Map([...imports]
-    .filter(([, ofModule]) => ofModule.every(isUncertainWithoutPackage))
+    .filter(([, ofModule]) => ofModule.every((site) => isUncertainWithoutPackage(site) && namesNoPackage(site)))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const reason = isCallToImpossiblePackage(call) ? uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
+    const reason = isCallToAssumedPackage(call) ? uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
     if (reason === undefined) return call;
     return {
       ...call,
@@ -3382,12 +3388,12 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
-  for (const configPath of resolver.baseUrlConfigs()) {
+  for (const issue of resolver.baseUrlIssues()) {
     graph.addDiagnostic({
       severity: "info",
       code: "web.static_config_runtime_ignored",
-      message: "compilerOptions.baseUrl is not applied, because TypeScript 7 removed it; use paths relative to the config",
-      path: configPath,
+      message: issue.reason,
+      path: issue.path,
       profile_id: PROFILE_ID,
     });
   }
