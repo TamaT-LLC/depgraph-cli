@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
-import path from "node:path";
 import {
   SyntaxKind,
   type SyntaxKind as SyntaxKindValue,
 } from "typescript/unstable/ast";
-import { scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
+import { canContainJsx, scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
 import { sourceLineStarts } from "./source-positions";
 
 const SIGNIFICANT_COMMENT = /(?:^\/\/\/|@[a-z][\w-]*|["'])/iu;
@@ -56,11 +55,7 @@ export function analysisContentHash(
   filePath: string,
   preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
 ): string {
-  const extension = path.extname(filePath).toLowerCase();
-  const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(
-    source,
-    extension === ".tsx" || extension === ".jsx",
-  );
+  const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(source, canContainJsx(filePath));
   const hash = createHash("sha256");
   const lineStarts = sourceLineStarts(source);
   let lineIndex = 0;

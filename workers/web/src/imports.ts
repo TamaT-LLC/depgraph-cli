@@ -319,9 +319,31 @@ function isContextualGenericCallee(kind: SyntaxKind): boolean {
     && !JSX_CONTEXTUAL_EXPRESSION_PREFIXES.has(kind);
 }
 
-function isGenericCalleeToken(previous: Token | undefined, propertyName: boolean): boolean {
+/**
+ * Values that a following `<` always compares, even on the next line. A string
+ * is not one of them: an import declaration without a semicolon ends in one.
+ */
+const COMPARED_VALUE_TOKENS: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.NumericLiteral,
+  SyntaxKind.BigIntLiteral,
+  SyntaxKind.RegularExpressionLiteral,
+  SyntaxKind.NoSubstitutionTemplateLiteral,
+  SyntaxKind.TemplateTail,
+  SyntaxKind.PlusPlusToken,
+  SyntaxKind.MinusMinusToken,
+  SyntaxKind.FalseKeyword,
+  SyntaxKind.NullKeyword,
+  SyntaxKind.TrueKeyword,
+]);
+
+function isGenericCallee(kind: SyntaxKind): boolean {
+  return GENERIC_TSX_CALL_PREDECESSORS.has(kind) || isContextualGenericCallee(kind);
+}
+
+/** Whether `<` after this token opens type arguments or compares, so that no JSX element starts there. */
+function isOperandBeforeLessThan(previous: Token | undefined, propertyName: boolean): boolean {
   if (previous === undefined) return false;
-  return propertyName || GENERIC_TSX_CALL_PREDECESSORS.has(previous.kind) || isContextualGenericCallee(previous.kind);
+  return propertyName || isGenericCallee(previous.kind) || COMPARED_VALUE_TOKENS.has(previous.kind);
 }
 
 const GENERIC_ARROW_PARAMETER_DELIMITERS = new Set([SyntaxKind.CommaToken, SyntaxKind.EqualsToken]);
@@ -344,7 +366,7 @@ function looksLikeGenericTsxConstruct(source: string, offset: number, previous: 
   // A callee or declaration name remains the predecessor across whitespace
   // and comments. JSX expressions instead follow tokens such as `=`,
   // `return`, `(`, or `=>`, so parenthesized JSX text stays in JSX mode.
-  if (isGenericCalleeToken(previous, propertyName)) return true;
+  if (isOperandBeforeLessThan(previous, propertyName)) return true;
   const scanner = createScanner(true, LanguageVariant.Standard, source, offset);
   scanner.scan(); // `<`
   let first = scanner.scan();
@@ -404,6 +426,16 @@ function looksLikeJsxClosingElement(source: string, offset: number): boolean {
   if (source.startsWith("</>", offset)) return true;
   JSX_CLOSE_TAG_STICKY.lastIndex = offset;
   return JSX_CLOSE_TAG_STICKY.test(source);
+}
+
+/**
+ * Files whose `<` can open a JSX element. TypeScript parses every JavaScript
+ * file as if it contained JSX; `.ts`, `.mts`, and `.cts` files cannot.
+ */
+const JSX_SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([".tsx", ".jsx", ".js", ".mjs", ".cjs"]);
+
+export function canContainJsx(filePath: string): boolean {
+  return JSX_SOURCE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
 function scanTokens(
@@ -616,9 +648,7 @@ export function extractPotentialTypeScriptModuleSpecifiers(
   source: string,
   preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
 ): string[] {
-  const languageVariant = [".tsx", ".jsx"].includes(path.extname(absoluteFile).toLowerCase())
-    ? LanguageVariant.JSX
-    : LanguageVariant.Standard;
+  const languageVariant = canContainJsx(absoluteFile) ? LanguageVariant.JSX : LanguageVariant.Standard;
   const specifiers = new Set<string>();
   const tokens = preScannedTokensWithTrivia ?? scanTokens(source, languageVariant, false);
   for (const token of tokens) {
@@ -828,9 +858,9 @@ export function extractDependencies(
   const input = prepared.input;
   const extension = path.extname(absoluteFile).toLowerCase();
   // Astro input is a masked script frontmatter even when the component body
-  // contains JSX-like markup. Native TSX/JSX files must use the JSX lexical
-  // variant so closing tags and JSX tokens are not reinterpreted as JS.
-  const languageVariant = extension === ".tsx" || extension === ".jsx" ? LanguageVariant.JSX : LanguageVariant.Standard;
+  // contains JSX-like markup. Files that can contain JSX must use the JSX
+  // lexical variant so closing tags and JSX tokens are not reinterpreted as JS.
+  const languageVariant = canContainJsx(absoluteFile) ? LanguageVariant.JSX : LanguageVariant.Standard;
   const tokens = preScannedTokens !== undefined && extension !== ".astro"
     ? preScannedTokens
     : scanTokens(input, languageVariant);

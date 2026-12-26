@@ -22,7 +22,7 @@ import {
   type TypeReferenceNode,
 } from "typescript/unstable/ast";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
-import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
+import { canContainJsx, scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
 import { aggregateConditions, canonicalizeCondition, type Condition } from "./types";
 import {
   isTypeUseTargetKind,
@@ -2073,7 +2073,7 @@ function createValidationTokenLookup(
       0,
       sourceText.length,
       false,
-      /\.(?:jsx|tsx)$/iu.test(relativePath),
+      canContainJsx(relativePath),
       preScannedTokensByPath?.get(relativePath),
     );
     cache.set(relativePath, built);
