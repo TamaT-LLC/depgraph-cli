@@ -1073,13 +1073,14 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   };
 }
 
-/** The names of components in the JSX tags of the file. A tag in lower case, such as `<label>`, is an HTML element. */
+/** The names that lead to the components in the JSX tags of the file, such as `ui` for `<ui.Card>`. */
 function renderedComponentNames(sourceFile: SourceFile): ReadonlySet<string | null> {
-  const names: string[] = [];
+  const tagNames: JsxTagNameExpression[] = [];
   visit(sourceFile, (node) => {
-    if (isJsxOpeningElement(node) || isJsxSelfClosingElement(node)) names.push(jsxTagRoot(node.tagName) ?? "");
+    if (isJsxOpeningElement(node) || isJsxSelfClosingElement(node)) tagNames.push(node.tagName);
   });
-  return new Set(names.filter((name) => !/^(?:[a-z]|$)/u.test(name)));
+  const isHtmlElement = (tagName: JsxTagNameExpression): boolean => isIdentifier(tagName) && /^[a-z]/u.test(tagName.text);
+  return new Set(tagNames.filter((tagName) => !isHtmlElement(tagName)).map(jsxTagRoot));
 }
 
 function positionOffset(source: string, line: number, column: number): number {
