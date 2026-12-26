@@ -61,6 +61,6 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## TanStack Start の版を lockfile で判定する
 
 - `@tanstack/react-start` を `latest`、`*`、`catalog:` で指定したパッケージでも、サーバー関数とミドルウェアの関係を出します。これまでは `package.json` の文字列だけを見て、メジャー 1 と読めなければ、そのパッケージのサーバー関数をすべて出しませんでした。
-- lockfile に入っている版があれば、`package.json` の範囲より優先します。`^1.0.0 || ^2.0.0` のような範囲も、入っている版が 1 系なら読みます。
-- lockfile からも `package.json` からも版が決まらないときは、1 系として読み、`web.tanstack_start_version_unresolved` で報告します。lockfile がなく、版が `pnpm-workspace.yaml` の `catalog` にだけ書いてあるときも同じです。
+- `package.json` の範囲だけで 1 系かどうかが決まらないときは、lockfile に入っている版で判定します。`^1.0.0 || ^2.0.0` のような範囲も、入っている版が 1 系なら読みます。`npm:@tanstack/react-start@^1.170.0` と `workspace:^1.170.0` の範囲も読みます。
+- `package.json` からも lockfile からも版が決まらないときは、1 系として読み、`web.tanstack_start_version_unresolved` で報告します。lockfile がなく、版が `pnpm-workspace.yaml` の `catalog` にだけ書いてあるときも同じです。
 - 対象外の版を報告する `web.tanstack_start_version_unsupported` が、`scan` の結果に出るようになりました。
