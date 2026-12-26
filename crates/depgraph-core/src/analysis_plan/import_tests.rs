@@ -358,6 +358,7 @@ fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
         ("alias", "workspace:lib@*", Some("packages/lib")),
         ("scoped", "workspace:@x/util@^1.0.0", Some("packages/util")),
         ("lib", "workspace:packages/lib", Some("packages/lib")),
+        ("tool", "workspace:./packages/tool", Some("packages/tool")),
         ("missing", "workspace:absent@*", None),
         ("@x/util", "workspace:absent@*", None),
     ];
@@ -369,6 +370,7 @@ fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
         ("app", app.to_string()),
         ("lib", r#"{"name":"lib"}"#.to_owned()),
         ("util", r#"{"name":"@x/util"}"#.to_owned()),
+        ("tool", r#"{"name":"tool"}"#.to_owned()),
     ] {
         write(
             temp.path(),

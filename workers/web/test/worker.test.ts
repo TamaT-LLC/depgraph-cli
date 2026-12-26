@@ -1552,13 +1552,15 @@ test("workspace: names a package through an alias or a relative path", async (co
     utilalias: "workspace:@x/util@^1.0.0",
     "@x/util": "workspace:packages/@x/util",
     root: "workspace:.",
+    tool: "workspace:./packages/tool",
     absent: "workspace:gone@*",
     outside: "workspace:../../../outside",
   };
   const app = path.join(root, "packages", "app");
   const lib = path.join(root, "packages", "lib");
   const util = path.join(root, "packages", "@x", "util");
-  await Promise.all([app, lib, util].map((directory) => mkdir(directory, { recursive: true })));
+  const tool = path.join(root, "packages", "tool");
+  await Promise.all([app, lib, util, tool].map((directory) => mkdir(directory, { recursive: true })));
   await Promise.all([
     writeFile(path.join(root, "package.json"), JSON.stringify({ name: "root", version: "1.0.0", packageManager: "pnpm@12.29.0" })),
     writeFile(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/**\n"),
@@ -1568,6 +1570,7 @@ test("workspace: names a package through an alias or a relative path", async (co
     writeFile(path.join(lib, "index.ts"), "export {};\n"),
     writeFile(path.join(util, "package.json"), JSON.stringify({ name: "@x/util", version: "1.0.0", main: "index.ts" })),
     writeFile(path.join(util, "index.ts"), "export {};\n"),
+    writeFile(path.join(tool, "package.json"), JSON.stringify({ name: "tool", version: "1.0.0" })),
   ]);
   const result = await run("workspace-alias", root);
   const locators = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node.locator]));
@@ -1584,6 +1587,8 @@ test("workspace: names a package through an alias or a relative path", async (co
     utilalias: utilPackage,
     "@x/util": utilPackage,
     root: ["package://pnpm:workspace:root@1.0.0#."],
+    // Yarn counts this path from the root of the workspace.
+    tool: ["package://pnpm:workspace:tool@1.0.0#packages/tool"],
     absent: missing,
     outside: missing,
   });

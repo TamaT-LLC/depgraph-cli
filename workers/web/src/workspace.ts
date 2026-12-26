@@ -269,8 +269,11 @@ function explicitLocalPackages(
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
   const target = declaredLocalPath(owner, declared);
-  if (target === undefined) return declared.startsWith("workspace:") ? namedLocal : null;
-  return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  const isWorkspace = declared.startsWith("workspace:");
+  if (target === undefined) return isWorkspace ? namedLocal : null;
+  const atPath = allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  // Yarn matches the name, and counts a path from the root of the workspace.
+  return isWorkspace && atPath.length === 0 ? namedLocal : atPath;
 }
 
 export function selectPackageInstallCandidates(

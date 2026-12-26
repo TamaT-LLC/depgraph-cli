@@ -1106,7 +1106,8 @@ struct RawDependency {
     version: Option<String>,
     kind: AnalysisDependencyKind,
     local_path: Option<String>,
-    /// The Web workspace package that an alias such as `workspace:lib@*` names.
+    /// The package that a Web `workspace:` declaration names, for example `lib`
+    /// in `workspace:lib@*`. A path comes first when a package is there.
     workspace_name: Option<String>,
     evidence_path: String,
     external_hint: bool,
@@ -2119,10 +2120,14 @@ fn web_local_path(specifier: &str) -> Option<&str> {
         .find_map(|protocol| specifier.strip_prefix(protocol))
 }
 
+fn web_workspace_name<'a>(name: &'a str, specifier: &'a str) -> Option<&'a str> {
+    let declared = specifier.strip_prefix("workspace:")?;
+    Some(workspace_alias_target(declared).unwrap_or(name))
+}
+
 /// `lib` in the declaration `"alias": "workspace:lib@*"`.
 /// `workspacePackageName` in the Web worker applies the same rule.
-fn web_workspace_alias(specifier: &str) -> Option<&str> {
-    let declared = specifier.strip_prefix("workspace:")?;
+fn workspace_alias_target(declared: &str) -> Option<&str> {
     let base = if declared.starts_with('@') {
         declared.find('/')? + 1
     } else {
@@ -2185,7 +2190,7 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
                     external_hint: local_path.is_none() && !specifier.starts_with("workspace:"),
                     local_path,
-                    workspace_name: web_workspace_alias(specifier).map(str::to_owned),
+                    workspace_name: web_workspace_name(name, specifier).map(str::to_owned),
                     evidence_path: path.to_owned(),
                 });
             }
@@ -2358,6 +2363,15 @@ fn manifest_owner_rank(kind: AnalysisUnitKind) -> u8 {
     }
 }
 
+/// Members of a workspace also list its root manifest, so compare the directory.
+/// A root without sources stays unknown: its exports can lead to any member.
+fn web_project_at<'a>(units: &'a [AnalysisUnit], manifest_path: &str) -> Option<&'a AnalysisUnit> {
+    units.iter().find(|unit| {
+        unit.kind == AnalysisUnitKind::WebProject
+            && unit.unit_root == parent_directory(manifest_path)
+    })
+}
+
 fn resolve_manifest_dependency(
     raw: &RawDependency,
     manifest: &ParsedManifest,
@@ -2407,20 +2421,15 @@ fn resolve_manifest_dependency(
     if let Some(local_path) = raw.local_path.as_deref()
         && let Some(manifest_path) =
             relative_manifest_path(manifest.adapter, &manifest.path, local_path)
+        // Yarn matches the name, and counts a path from the workspace root.
+        && (raw.workspace_name.is_none() || web_project_at(units, &manifest_path).is_some())
     {
         target = match manifest.adapter {
             AnalysisAdapter::Rust => manifest_to_package_id.get(&manifest_path).cloned(),
             AnalysisAdapter::Go => manifest_to_go_module_id.get(&manifest_path).cloned(),
-            // Members of a workspace also list its root manifest, so compare
-            // the directory. A root without sources stays unknown: its exports
-            // can lead to any member.
-            AnalysisAdapter::Web => units
-                .iter()
-                .find(|unit| {
-                    unit.kind == AnalysisUnitKind::WebProject
-                        && unit.unit_root == parent_directory(&manifest_path)
-                })
-                .map(|unit| unit.id.clone()),
+            AnalysisAdapter::Web => {
+                web_project_at(units, &manifest_path).map(|unit| unit.id.clone())
+            }
         };
         resolution = if target.is_some() {
             AnalysisDependencyResolution::Resolved
