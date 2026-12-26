@@ -96,6 +96,9 @@ const TYPESCRIPT_RELEASE_GATE_ENV: &str = "DEPGRAPH_TYPESCRIPT_RELEASE_GATE";
 /// Scan-scoped Go build cache the package loader shares across the
 /// package-scoped units of one scan (read by `depgraph-go-worker`).
 pub(crate) const GO_BUILD_CACHE_ENV: &str = "DEPGRAPH_GO_BUILD_CACHE";
+/// Scan-scoped directory in which the Web units of one scan share the
+/// preparation of the context files they have in common (read by the Web worker).
+pub(crate) const WEB_SCAN_CACHE_ENV: &str = "DEPGRAPH_WEB_SCAN_CACHE";
 const TYPESCRIPT_RELEASE_GATE_PROPERTY: &str = "typescript_release_gate";
 const TYPESCRIPT_RELEASE_GATE_PENDING: &str = "release-gate-pending";
 const TYPESCRIPT_RELEASE_GATE_VERIFIED: &str = "release-gate-verified";
@@ -2001,7 +2004,7 @@ pub(crate) async fn execute_python_worker(
             WorkerRequestFiles {
                 delta_request: None,
                 inventory: Some(file.path()),
-                build_cache: None,
+                scan_cache: None,
                 runtime_versions: None,
             },
             async {
@@ -2022,9 +2025,10 @@ pub(crate) struct WorkerUnitInput {
     pub profiles: ProfileConfig,
     pub cancellation: CancellationToken,
     pub inventory: PathBuf,
-    /// Scan-scoped Go build cache shared by the package-scoped units of one
-    /// scan.  The Go worker admits it only when it lies outside the scan root.
-    pub build_cache: Option<PathBuf>,
+    /// Scan-scoped cache directory that units of this adapter share, and the
+    /// environment variable that names it to the worker.  The Go worker admits
+    /// it only when it lies outside the scan root.
+    pub scan_cache: Option<(&'static str, PathBuf)>,
     /// Scan-scoped cache of verified runtime `--version` probes (e.g. `node --version`).
     pub runtime_versions: Option<Arc<RuntimeVersionCache>>,
 }
@@ -2040,7 +2044,7 @@ pub(crate) async fn execute_worker_unit(spec: WorkerSpec, input: WorkerUnitInput
         WorkerRequestFiles {
             delta_request: None,
             inventory: Some(&input.inventory),
-            build_cache: input.build_cache.as_deref(),
+            scan_cache: input.scan_cache.as_ref(),
             runtime_versions: input.runtime_versions.as_deref(),
         },
         async move {
@@ -2148,7 +2152,7 @@ where
         WorkerRequestFiles {
             delta_request,
             inventory: None,
-            build_cache: None,
+            scan_cache: None,
             runtime_versions: None,
         },
         cancellation,
@@ -2159,7 +2163,7 @@ where
 struct WorkerRequestFiles<'a> {
     delta_request: Option<&'a WorkerDeltaRequest>,
     inventory: Option<&'a Path>,
-    build_cache: Option<&'a Path>,
+    scan_cache: Option<&'a (&'static str, PathBuf)>,
     runtime_versions: Option<&'a RuntimeVersionCache>,
 }
 
@@ -2322,10 +2326,8 @@ where
     {
         command.env("DEPGRAPH_SCAN_PROFILE", "1");
     }
-    if adapter == AdapterKind::Go
-        && let Some(build_cache) = input.build_cache
-    {
-        command.env(GO_BUILD_CACHE_ENV, build_cache);
+    if let Some((name, directory)) = input.scan_cache {
+        command.env(name, directory);
     }
     if adapter == AdapterKind::Rust && spec.release_attested {
         let sysroot = spec.attested_rust_sysroot.as_ref().context(

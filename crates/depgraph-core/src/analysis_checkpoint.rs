@@ -763,11 +763,13 @@ struct RefinementCheckpoint {
     refinements: Vec<crate::analysis_split::AnalysisSplitRefinement>,
 }
 
-/// The Go build cache one scan shares across its package-scoped units.
+/// A cache directory that one scan shares across the units of one adapter.
 ///
 /// `go list -export` of a package-bounded unit compiles the export data of
 /// every dependency it references; without a shared cache each unit of the
-/// same module recompiles the same dependencies.  The cache is acceleration
+/// same module recompiles the same dependencies.  Web units of one workspace
+/// read the same context files; without a shared cache each unit prepares
+/// them again.  The cache is acceleration
 /// data for one scan only: it is created beside the checkpoints of the Store
 /// (or in the system temporary directory when the Store has no directory or
 /// lies inside the scan root, which the Go worker rejects), it is private to
@@ -777,9 +779,25 @@ pub(crate) struct ScanBuildCache {
 }
 
 impl ScanBuildCache {
-    /// Open a fresh cache directory outside `root`.  Returns `None` when no
+    /// Open a fresh Go build cache outside `root`.  Returns `None` when no
     /// admissible directory exists; the worker then keeps its private cache.
     pub fn open(store_path: Option<&Path>, root: &Path) -> Option<Self> {
+        Self::open_named("go-build-cache", store_path, root)
+    }
+
+    /// Open a fresh cache for the Web units, like [`Self::open`]. Without it
+    /// each unit prepares its context files itself.
+    pub fn open_web(store_path: Option<&Path>, root: &Path) -> Option<Self> {
+        let cache = Self::open_named("web-scan-cache", store_path, root)?;
+        if let Some(base) = cache.path().parent()
+            && base.ends_with("web-scan-cache-v1")
+        {
+            remove_abandoned_web_caches(base);
+        }
+        Some(cache)
+    }
+
+    fn open_named(name: &str, store_path: Option<&Path>, root: &Path) -> Option<Self> {
         let root = root.canonicalize().ok()?;
         let mut bases = Vec::new();
         if let Some(parent) = store_path
@@ -788,7 +806,7 @@ impl ScanBuildCache {
         {
             let base = parent.join(".depgraph");
             if ensure_directory(&base).is_ok() {
-                bases.push(base.join("go-build-cache-v1"));
+                bases.push(base.join(format!("{name}-v1")));
             }
         }
         bases.push(std::env::temp_dir());
@@ -805,7 +823,7 @@ impl ScanBuildCache {
                 return None;
             }
             tempfile::Builder::new()
-                .prefix("depgraph-go-build-cache-")
+                .prefix(&format!("depgraph-{name}-"))
                 .tempdir_in(&base)
                 .ok()
                 .map(|directory| Self { directory })
@@ -814,6 +832,24 @@ impl ScanBuildCache {
 
     pub fn path(&self) -> &Path {
         self.directory.path()
+    }
+}
+
+/// A scan that is killed cannot remove its directory, so later scans do.  A
+/// scan that still runs only loses time when its directory disappears, because
+/// its units compute missing entries again.
+fn remove_abandoned_web_caches(base: &Path) {
+    const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        let abandoned = entry.metadata().is_ok_and(|metadata| {
+            metadata.is_dir()
+                && metadata
+                    .modified()
+                    .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED_AFTER))
+        });
+        if abandoned && let Err(error) = fs::remove_dir_all(entry.path()) {
+            tracing::debug!(%error, "abandoned Web scan cache could not be removed");
+        }
     }
 }
 
@@ -1255,6 +1291,26 @@ mod tests {
                 .starts_with(std::env::temp_dir().canonicalize()?)
         );
         assert!(ScanBuildCache::open(None, root.path()).is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_scan_cache_removes_the_directories_that_killed_scans_left() -> Result<()> {
+        let store_dir = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let store_path = store_dir.path().join("scan.sqlite");
+        let running = ScanBuildCache::open_web(Some(&store_path), root.path()).expect("cache");
+        let abandoned = running.path().with_file_name("depgraph-web-scan-cache-old");
+        fs::create_dir(&abandoned)?;
+        fs::write(abandoned.join("source.json"), "{}")?;
+        let two_days = std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        fs::File::open(&abandoned)?.set_modified(std::time::SystemTime::now() - two_days)?;
+
+        let next = ScanBuildCache::open_web(Some(&store_path), root.path()).expect("cache");
+        assert!(!abandoned.exists());
+        assert!(running.path().is_dir());
+        assert!(next.path().is_dir());
         Ok(())
     }
 

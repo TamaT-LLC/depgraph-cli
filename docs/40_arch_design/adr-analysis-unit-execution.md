@@ -123,6 +123,10 @@ While a slow unit holds back the results behind it, later units whose stage may 
 Units that are already prepared also start while the Store takes a result.
 They stop starting once the finished results that wait for the Store hold 256 MiB; then only the `max_concurrent_units` units next in plan order may start.
 No unit past those is prepared while 128 units are prepared, running, or waiting for the Store.
+The Web units of one scan share a private directory, which core creates outside the scan root and removes with the scan.
+In it they keep the lexical facts of each source file, keyed by path and text, and the type diagnostics of a compiler context, keyed by every file and option that the compiler receives.
+A unit reads an entry only where it would compute the same value, and computes it when the entry is missing or unreadable.
+A killed scan leaves its directory beside the Store; a later scan with Web units removes such directories after 24 hours.
 In the progress, a finished unit stays `running`, and a reused one `queued`, until the Store takes its result.
 Cancellation stops admission and reaps active process trees.
 The Store still takes the results that already finished, at most about 256 MiB, before the scan ends as cancelled.
