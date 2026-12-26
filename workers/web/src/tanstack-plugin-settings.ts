@@ -18,7 +18,11 @@ const CLOSERS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.ClosePare
 /** A string before another token is a part of an expression. */
 const STRING_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
 /** `tanstackStart`, `tanstackRouter`, and names of earlier versions such as `TanStackRouterVite`. */
-const PLUGIN_NAME = /^tanstack(?:start(?:vite)?(?:plugin)?|router(?:vite|rspack|webpack|esbuild|generator)?)$/iu;
+const PLUGIN_NAME = /^tanstack(?:start(?:vite)?(?:plugin)?|router(?:generator)?(?:vite|rspack|webpack|esbuild)?)$/iu;
+/** The modules whose default export is the plugin. */
+const PLUGIN_MODULE = /^@tanstack\/router-plugin\//u;
+/** The objects in the options that hold more settings. */
+const NESTED_OPTIONS = ["router", "tsr"];
 const isStartCall = ({ name }: PluginCall): boolean => /start/iu.test(name);
 
 /** The tokens between the parentheses of a call. */
@@ -33,10 +37,14 @@ function argumentTokens(tokens: Tokens, openIndex: number): Tokens {
   return inner.slice(0, end < 0 ? inner.length : end);
 }
 
-/** The names behind `import { tanstackStart as start }`. */
+/** The names behind `import { tanstackStart as start }` and `import router from "@tanstack/router-plugin/vite"`. */
 function importAliases(tokens: Tokens): ReadonlyMap<string, string> {
   const names = tokens.map(({ text }, index) => ({ text, index })).filter(({ text, index }) => PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.AsKeyword);
-  return new Map(names.map(({ text, index }) => [tokens[index + 2]?.text ?? "", text]));
+  const defaults = importClauses(tokens).filter(({ start, end }) => end === start + 2 && PLUGIN_MODULE.test(tokens[end]?.value ?? ""));
+  return new Map([
+    ...names.map(({ text, index }) => [tokens[index + 2]?.text ?? "", text] as const),
+    ...defaults.map(({ start }) => [tokens[start]!.text, "tanstackRouter"] as const),
+  ]);
 }
 
 interface PluginCall {
@@ -86,12 +94,28 @@ function hasNamedObject(tokens: Tokens, name: string): boolean {
   return hasShorthand(tokens, name) || valueIndexes(tokens, name).some((index) => kindAt(tokens, index) !== SyntaxKind.OpenBraceToken);
 }
 
+/** The index of the bracket that opens around a token. */
+function enclosingIndex(tokens: Tokens, index: number): number {
+  let depth = 0;
+  return tokens.slice(0, index).findLastIndex(({ kind }) => {
+    if (CLOSERS.has(kind)) depth += 1;
+    else if (OPENERS.has(kind)) depth -= 1;
+    return depth < 0;
+  });
+}
+
+/** Whether a spread adds settings, unlike one in a list or in an object that holds none. */
+function addsSettings(options: Tokens, spreadIndex: number): boolean {
+  const opener = enclosingIndex(options, spreadIndex);
+  return opener === 0 || NESTED_OPTIONS.some((name) => valueIndexes(options, name).includes(opener));
+}
+
 /** Whether a call states all its options in place, unlike `tanstackRouter(options)` and `tanstackRouter({ ...options })`. */
 function isInPlace({ options }: PluginCall): boolean {
   if (options.length === 0) return true;
   return kindAt(options, 0) === SyntaxKind.OpenBraceToken
-    && !options.some(({ kind }) => kind === SyntaxKind.DotDotDotToken)
-    && !["router", "tsr"].some((name) => hasNamedObject(options, name));
+    && !options.some(({ kind }, index) => kind === SyntaxKind.DotDotDotToken && addsSettings(options, index))
+    && !NESTED_OPTIONS.some((name) => hasNamedObject(options, name));
 }
 
 /** The tokens that can state an options object: neither an import nor the options of a call. */
@@ -100,9 +124,9 @@ function otherTokens(tokens: Tokens, calls: readonly PluginCall[]): Tokens {
   return tokens.filter((_, index) => !excluded.some(({ start, end }) => index >= start && index < end));
 }
 
-/** The values of a property. That of `{ name }` is null. */
+/** The values of a property. That of `{ name }` is null, and `name: string` in a type is none. */
 function stringsOf(tokens: Tokens, name: string): Array<string | null> {
-  return [...(hasShorthand(tokens, name) ? [null] : []), ...valueIndexes(tokens, name).map((index) => stringAt(tokens, index))];
+  return [...(hasShorthand(tokens, name) ? [null] : []), ...valueIndexes(tokens, name).filter((index) => kindAt(tokens, index) !== SyntaxKind.StringKeyword).map((index) => stringAt(tokens, index))];
 }
 
 /**

@@ -81,9 +81,19 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`const shared = { dir: "b" }; ${plugin('{ ...shared, dir: "a" }')}`, "a"], [`const shared = { dir: "b" }; ${plugin("{ ...shared, dir: dir() }")}`, null],
     [`const options = { dir: "a" }; ${plugin("options")}; Array.from([])`, "a"],
     [`function tanstackRouterPlugin() { return tanstackRouter({ dir: "a" }); }`, "a"], [`test ? tanstackRouter() : tanstackStart({ dir: "a" });`, "a"],
+    [`${plugin("{ header: [...header], nested: { ...nested } }")}; docs({ dir: "b" })`, undefined], [`${plugin("{ router: { ...shared } }")}; const shared = { dir: "a" };`, "a"],
+    [`interface Options { dir: string } const options: Options = { dir: "a" }; ${plugin("options")}`, "a"],
     [`const admin = { dir: "a" }; const web = { dir: "b" }; ${plugin("web")}`, null], [`tanstackRouter(options); tanstackRouter({ dir: "b" });`, undefined],
     [`tanstackRouter({ dir: "a" }); tanstackRouter({ dir: "b" });`, "a"], [`tanstackRouter({ other: "a" }); tanstackRouter({ dir: "b" });`, undefined],
     [`const options = { dir }; ${plugin("options")}`, null], [`import { shared, dir } from "./paths"; ${plugin("shared")}`, undefined], ["import { tanstackStart as", undefined], [`const options = {}; ${plugin("options")}`, undefined],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
   ] as const) assert.equal(readPluginSettings(source).stringOf("dir"), expected, source);
+});
+
+test("knows a call of the plugin by the exported name or the import", () => {
+  const isCalled = (source: string): boolean => readPluginSettings(source).isCalled;
+  for (const call of ["tanstackRouter()", "TanStackRouterVite({})", "TanStackRouterGeneratorRspack({})", "tanstackStart()"]) assert.equal(isCalled(call), true, call);
+  assert.equal(isCalled('import router from "@tanstack/router-plugin/vite"; router();'), true);
+  assert.equal(isCalled('import router from "./router"; router();'), false);
+  assert.equal(isCalled("tanstackRouterDocs();"), false);
 });
