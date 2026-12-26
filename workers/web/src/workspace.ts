@@ -347,7 +347,7 @@ export function selectPackageInstallCandidates(
     const lockedImport = scoped?.importerResolutions?.get(pnpmImporterKey(importerPath(owner), name));
     const imported = importerSelection(locked, request, lockedImport, scoped?.overrides);
     if (imported !== null) return imported;
-    const placed = placedSelection(locked, request, scoped);
+    const placed = placedSelection(locked, request, localMatches, scoped);
     if (placed !== null) return placed;
     const linkedPackage = linkedWorkspacePackage(scoped, request, localMatches);
     if (linkedPackage !== undefined) {
@@ -434,9 +434,11 @@ function placedInstall(scope: WorkspaceScope | undefined, { owner, name, install
 function placedSelection(
   locked: readonly LockInstance[],
   request: InstallRequest,
+  localMatches: readonly PackageRecord[],
   scope: WorkspaceScope | undefined,
 ): PackageInstallSelection | null {
-  const placed = locked.length === 0 ? undefined : placedInstall(scope, request);
+  // A workspace package that fits may be newer than the lockfile, and would then replace the install.
+  const placed = locked.length === 0 || localMatches.length > 0 ? undefined : placedInstall(scope, request);
   if (placed === undefined) return null;
   return {
     workspacePackages: [],
@@ -1136,7 +1138,7 @@ function npmPlacedInstall(
   const version = npmInstallVersion(packages.get(location ?? ""));
   if (location === undefined || version === null) return [];
   const instance = { version, locator: npmLocator(name, version, location) };
-  const isOverridden = isOutside(installRange, version);
+  const isOverridden = isOutside(installRange.replace(/^npm:@?[^@]+@/u, ""), version);
   return [[pnpmImporterKey(importer, name), { name, range: installRange, instance, isOverridden }]];
 }
 
@@ -1181,7 +1183,7 @@ function overrideAccepts(range: string, version: string): boolean {
   return !isUnadmittedPrerelease(range, version) && rangeAccepts(expandPartialCaretsAndTildes(range), version);
 }
 
-/** Whether the version is certainly outside the range. An alias or a tag, for example, is not read. */
+/** Whether the version is certainly outside the range. A tag, for example, is not read. */
 function isOutside(range: string, version: string): boolean {
   if (hasPartialBound(range)) return false;
   const expanded = expandPartialCaretsAndTildes(range);
