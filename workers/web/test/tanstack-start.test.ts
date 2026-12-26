@@ -129,6 +129,30 @@ test("the file route is the exported route also beside another one that createRo
   assert.deepEqual(relations(model, "rpc_call"), ["/list -> getPosts"]);
 });
 
+test("the routes below take the middleware of the layout and the root, not that of the routes beside them", async (context) => {
+  const middleware = 'import { auth, log } from "../fn/auth";';
+  const layout = await scanApp(context, {
+    "src/routes/_auth.tsx": `import { createFileRoute, createRoute } from "@tanstack/react-router"; ${middleware}
+      export const Route = createFileRoute("/_auth")({ server: { middleware: [auth] } });
+      const detail = createRoute({ getParentRoute: () => Route, path: "detail", server: { middleware: [log] } }); Route.addChildren([detail]);`,
+    "src/routes/_auth.posts.tsx": 'import { createFileRoute } from "@tanstack/react-router"; export const Route = createFileRoute("/_auth/posts")({});',
+  });
+  assert.deepEqual(relations(layout, "uses_middleware").filter((relation) => relation.startsWith("/posts")), ["/posts -> auth"]);
+
+  const root = await scanApp(context, {
+    "src/routes/__root.tsx": "export {};",
+    "src/routes/root.tsx": `import { createRootRoute, createRoute } from "@tanstack/react-router"; ${middleware}
+      export const Route = createRootRoute({ server: { middleware: [log] } });
+      const below = createRoute({ getParentRoute: () => Route, path: "/below" }); Route.addChildren([below]);
+      const other = createRootRoute({ server: { middleware: [auth] } });
+      const apart = createRoute({ getParentRoute: () => other, path: "/apart" }); other.addChildren([apart]);`,
+  });
+  const inherited = relations(root, "uses_middleware");
+  assert.ok(inherited.some((relation) => /below -> log$/u.test(relation)), inherited.join());
+  assert.ok(inherited.some((relation) => /apart -> auth$/u.test(relation)), inherited.join());
+  assert.deepEqual(inherited.filter((relation) => /below -> auth$|apart -> log$/u.test(relation)), []);
+});
+
 test("the first form of createServerFn takes the method and the handler", async (context) => {
   const model = await scanApp(context, {
     "src/fn/first.ts": 'import { createServerFn } from "@tanstack/react-start"; export const save = createServerFn("POST", async () => 1);',

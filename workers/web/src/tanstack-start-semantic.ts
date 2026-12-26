@@ -731,6 +731,18 @@ export function collectTanStackStartSemanticDelta(
   const rootRoutes = routeRecords.filter((record) => (
     ["tanstack-file-root-route", "tanstack-code-root-route"].includes(String(record.node.properties.route_kind))
   ));
+  const codeRootInstances = new Set(rootRoutes
+    .filter(({ node }) => node.properties.route_kind === "tanstack-code-root-route")
+    .map(({ node }) => node.properties.router_instance));
+  /** Whether two routes of a file belong to different trees. The code routes below a file root have an instance of their own. */
+  const isOtherTree = (root: GraphNode, route: GraphNode): boolean => {
+    const [rootInstance, routeInstance] = [root, route].map(({ properties }) => properties.router_instance);
+    return rootInstance !== routeInstance && [rootInstance, routeInstance].some((instance) => codeRootInstances.has(instance));
+  };
+  // A layout file can hold other routes. Only the route of the file is the layout.
+  const layoutMiddleware = routeRecords
+    .filter(({ node }) => String(node.properties.route_kind).startsWith("tanstack-file-"))
+    .flatMap(({ node }) => directMiddleware.get(node.id) ?? []);
   for (const record of routeRecords) {
     const source = input.sources.get(record.relativePath) ?? "";
     const sourceFile = input.sourceFiles.get(record.relativePath);
@@ -739,9 +751,7 @@ export function collectTanStackStartSemanticDelta(
     const recordOwner = input.ownerForPath(record.relativePath).locator;
     const recordDirectory = path.posix.dirname(record.relativePath);
     for (const root of rootRoutes) {
-      const isOtherTree = root.relativePath === record.relativePath
-        && root.node.properties.router_instance !== record.node.properties.router_instance;
-      if (isOtherTree) continue;
+      if (root.relativePath === record.relativePath && isOtherTree(root.node, record.node)) continue;
       if (rootRoutes.includes(record) || root.node.properties.package_locator !== record.node.properties.package_locator) continue;
       for (const inherited of directMiddleware.get(root.node.id) ?? []) addRelation(
         record.node,
@@ -774,7 +784,7 @@ export function collectTanStackStartSemanticDelta(
       );
       continue;
     }
-    for (const inherited of [...directMiddleware.values()].flat()) {
+    for (const inherited of layoutMiddleware) {
       const layoutPath = inherited.relativePath;
       if (input.ownerForPath(layoutPath).locator !== recordOwner
         || path.posix.dirname(layoutPath) !== recordDirectory) continue;
