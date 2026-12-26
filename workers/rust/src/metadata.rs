@@ -496,7 +496,7 @@ impl CargoMetadata {
                 })
                 .collect::<Result<Vec<_>>>()?;
             packages.push(Package {
-                name: package.name,
+                name: package.name.clone(),
                 version: package.version,
                 feature_resolver: package_feature_resolver(
                     document,
@@ -515,6 +515,7 @@ impl CargoMetadata {
                 cfg_profile_overrides: cfg_profile_overrides.clone(),
                 workspace_member: true,
                 workspace_index: 0,
+                module_package_name: package.name,
                 from_metadata: true,
             });
         }
@@ -528,9 +529,7 @@ impl CargoMetadata {
                 .collect();
             let required_paths: BTreeSet<_> = packages
                 .iter()
-                .flat_map(|package| package.dependencies.iter())
-                .filter_map(|dependency| dependency.path.as_ref())
-                .map(|path| normalize_path(path))
+                .flat_map(Package::path_dependency_dirs)
                 .filter(|path| !included_dirs.contains(path))
                 .collect();
             if required_paths.is_empty() {

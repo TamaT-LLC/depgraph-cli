@@ -2420,6 +2420,7 @@ mod tests {
             cfg_profile_overrides: BTreeSet::new(),
             workspace_member: true,
             workspace_index: 0,
+            module_package_name: name.into(),
             from_metadata: true,
         }
     }

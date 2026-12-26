@@ -34,7 +34,19 @@ pub(crate) struct Package {
     /// The workspace that has the package as a member, or else the first one
     /// that uses it. Set once all workspaces are known.
     pub workspace_index: usize,
+    /// The package name in the locators of its modules. Set with
+    /// `workspace_index`, because independent workspaces can repeat a name.
+    pub module_package_name: String,
     pub from_metadata: bool,
+}
+
+impl Package {
+    pub fn path_dependency_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.dependencies
+            .iter()
+            .filter_map(|dependency| dependency.path.as_deref())
+            .map(normalize_path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,12 +330,16 @@ fn wildcard_match(pattern: &str, candidate: &str) -> bool {
                     && candidate[0] != b'/'
                     && matches(rest, &candidate[1..], cache)
             }
-            [b'[', rest @ ..] if character_class(rest).is_some() => {
-                let (class, rest) = character_class(rest).expect("checked by the guard");
-                candidate
-                    .first()
-                    .is_some_and(|byte| *byte != b'/' && matches_class(class, *byte))
-                    && matches(rest, &candidate[1..], cache)
+            [b'[', rest @ ..] => {
+                let (is_match, rest) = match (character_class(rest), candidate.first()) {
+                    (_, None) => (false, rest),
+                    (Some((class, rest)), Some(byte)) => {
+                        (*byte != b'/' && matches_class(class, *byte), rest)
+                    }
+                    // Without a `]`, the bracket stands for itself.
+                    (None, Some(byte)) => (*byte == b'[', rest),
+                };
+                is_match && matches(rest, &candidate[1..], cache)
             }
             [literal, rest @ ..] => {
                 candidate.first() == Some(literal) && matches(rest, &candidate[1..], cache)
@@ -506,7 +522,7 @@ fn parse_package(
     let proc_macro = targets.iter().any(|target| target.proc_macro);
 
     Some(Package {
-        name,
+        name: name.clone(),
         version,
         feature_resolver: package_feature_resolver(document, &edition, workspace_resolver),
         edition,
@@ -521,6 +537,7 @@ fn parse_package(
         cfg_profile_overrides: cfg_profile_overrides.clone(),
         workspace_member: true,
         workspace_index: 0,
+        module_package_name: name,
         from_metadata: false,
     })
 }
@@ -1075,12 +1092,17 @@ pub(crate) fn expanded_named_features(
 /// Unions package-local feature expansions for the workspace-level profile
 /// display. Keeping expansion package-scoped prevents identically named
 /// features in different crates from affecting one another's cfg options.
-pub(crate) fn expanded_features(packages: &[Package], requested: &[String]) -> BTreeSet<String> {
+pub(crate) fn expanded_features<'a>(
+    packages: impl IntoIterator<Item = &'a Package>,
+    requested: &[String],
+) -> BTreeSet<String> {
+    let mut packages = packages.into_iter().peekable();
+    let has_no_package = packages.peek().is_none();
     let mut expanded = BTreeSet::new();
     for package in packages {
         expanded.extend(expanded_named_features(package, requested, true));
     }
-    if packages.is_empty() {
+    if has_no_package {
         expanded.insert("default".to_owned());
         expanded.extend(
             requested

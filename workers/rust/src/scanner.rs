@@ -315,7 +315,6 @@ struct State {
     aggregated_diagnostics: BTreeMap<String, AggregatedDiagnostic>,
     files: BTreeMap<String, FileCoverage>,
     package_nodes: BTreeMap<usize, String>,
-    module_package_names: Vec<String>,
     file_nodes: BTreeMap<String, String>,
     module_nodes: BTreeMap<ModuleKey, BTreeSet<String>>,
     /// File nodes holding the items of each statically known module: the
@@ -463,9 +462,6 @@ fn scan_with_shared_site_evidence(
         profile,
         inventory,
     );
-    state
-        .module_package_names
-        .clone_from(&cargo.module_package_names);
     let mut performance = vec![ScanPhaseMetric {
         phase: "rust_discovery_metadata".into(),
         duration_ms: elapsed_ms(discovery_started),
@@ -779,7 +775,6 @@ impl State {
             aggregated_diagnostics: BTreeMap::new(),
             files: BTreeMap::new(),
             package_nodes: BTreeMap::new(),
-            module_package_names: Vec::new(),
             file_nodes: BTreeMap::new(),
             module_nodes: BTreeMap::new(),
             module_body_files: BTreeMap::new(),
@@ -997,6 +992,7 @@ impl State {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .context("walk Rust source tree")?
         };
+        let package_uses = package_uses(cargo);
         for candidate in candidate_paths {
             if candidate.extension() != Some(OsStr::new("rs")) {
                 continue;
@@ -1009,17 +1005,21 @@ impl State {
                         .with_context(|| format!("inspect Rust source {}", candidate.display()));
                 }
             };
-            if is_in_unused_package(cargo, &cargo.vendored_documents, &candidate) {
-                continue;
-            }
-            if is_in_unused_package(cargo, &cargo.unlisted_documents, &candidate) {
-                let ledger_path = confined_skipped_ledger_path(
-                    &root,
-                    &candidate,
-                    &relative_path(&root, &candidate),
-                );
-                self.mark_file_skipped(&ledger_path, UNLISTED_PACKAGE_REASON);
-                continue;
+            let closest_package = candidate
+                .ancestors()
+                .find_map(|directory| package_uses.get(directory));
+            match closest_package {
+                Some(PackageUse::Vendored) => continue,
+                Some(PackageUse::Unlisted) => {
+                    let ledger_path = confined_skipped_ledger_path(
+                        &root,
+                        &candidate,
+                        &relative_path(&root, &candidate),
+                    );
+                    self.mark_file_skipped(&ledger_path, UNLISTED_PACKAGE_REASON);
+                    continue;
+                }
+                Some(PackageUse::Built) | None => {}
             }
             if metadata.file_type().is_symlink() {
                 let original = relative_path(&root, &candidate);
@@ -2072,10 +2072,7 @@ impl State {
                     self.insert_node(GraphNode {
                         id: module_id.clone(),
                         kind: "module".into(),
-                        locator: format!(
-                            "rust-module:{}:{scope}::",
-                            self.module_package_names[package_index]
-                        ),
+                        locator: format!("rust-module:{}:{scope}::", package.module_package_name),
                         display_name: Some(target.name.clone()),
                         properties: properties(json!({
                             "language": "rust",
@@ -2504,7 +2501,7 @@ impl State {
                         kind: "module".into(),
                         locator: format!(
                             "rust-module:{}:{}::{canonical_name}",
-                            self.module_package_names[package_index], context.scope
+                            package.module_package_name, context.scope
                         ),
                         display_name: Some(canonical_name.clone()),
                         properties: properties(json!({
@@ -5037,9 +5034,8 @@ fn rust_profile(
     let profile_packages = cargo
         .profile_packages
         .iter()
-        .map(|index| cargo.packages[*index].clone())
-        .collect::<Vec<_>>();
-    let identity_features: Vec<_> = expanded_features(&profile_packages, &selection.rust_features)
+        .map(|index| &cargo.packages[*index]);
+    let identity_features: Vec<_> = expanded_features(profile_packages, &selection.rust_features)
         .into_iter()
         .collect();
     let host_target = compiled_host_target();
@@ -5354,20 +5350,34 @@ fn package_for_path(packages: &[Package], path: &Path) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-/// Whether the closest package above a file is one of the given packages, which
-/// no workspace uses.
-fn is_in_unused_package(
-    cargo: &CargoWorkspaces,
-    unused_documents: &[ManifestDocument],
-    path: &Path,
-) -> bool {
-    unused_documents
-        .iter()
-        .filter(|document| path.starts_with(&document.dir))
-        .any(|document| {
-            package_for_path(&cargo.packages, path)
-                .is_none_or(|index| !cargo.packages[index].dir.starts_with(&document.dir))
-        })
+/// What the workspaces do with the package of a manifest.
+#[derive(Clone, Copy)]
+enum PackageUse {
+    Built,
+    Vendored,
+    Unlisted,
+}
+
+/// How each package is used, by its directory.
+fn package_uses(cargo: &CargoWorkspaces) -> HashMap<&Path, PackageUse> {
+    let mut uses = HashMap::new();
+    for (documents, package_use) in [
+        (&cargo.vendored_documents, PackageUse::Vendored),
+        (&cargo.unlisted_documents, PackageUse::Unlisted),
+    ] {
+        uses.extend(
+            documents
+                .iter()
+                .map(|document| (document.dir.as_path(), package_use)),
+        );
+    }
+    uses.extend(
+        cargo
+            .packages
+            .iter()
+            .map(|package| (package.dir.as_path(), PackageUse::Built)),
+    );
+    uses
 }
 
 fn package_locator(package: &Package) -> String {

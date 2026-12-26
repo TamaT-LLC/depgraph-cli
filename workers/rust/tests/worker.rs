@@ -3582,9 +3582,13 @@ fn sysroot_impl_item_identity_does_not_depend_on_earlier_type_references() {
 }
 
 fn worker_profile(profile_config: &str) -> depgraph_protocol::Profile {
+    worker_profile_at(&fixture(), profile_config)
+}
+
+fn worker_profile_at(root: &Path, profile_config: &str) -> depgraph_protocol::Profile {
     let output = Command::new(env!("CARGO_BIN_EXE_depgraph-rust-worker"))
         .arg("--root")
-        .arg(fixture())
+        .arg(root)
         .arg("--scan-id")
         .arg("profile-fixture")
         .env("DEPGRAPH_PROFILE_CONFIG", profile_config)
@@ -5136,19 +5140,8 @@ fn issue_795_a_requested_feature_of_an_unusable_workspace_does_not_stop_the_othe
         "[dependencies]\nserver = { path = \"../server\" }\n",
     );
     for (feature, expected) in [("server/tls", "ready"), ("server/unknown", "unsupported")] {
-        let output = Command::new(env!("CARGO_BIN_EXE_depgraph-rust-worker"))
-            .arg("--root")
-            .arg(temp.path())
-            .arg("--scan-id")
-            .arg("requested-feature")
-            .env(
-                "DEPGRAPH_PROFILE_CONFIG",
-                format!(r#"{{"rust_features":["{feature}"]}}"#),
-            )
-            .output()
-            .unwrap();
-        let validated = validate_ndjson(Cursor::new(output.stdout)).unwrap();
-        let profile = validated.profiles.values().next().unwrap();
+        let config = format!(r#"{{"rust_features":["{feature}"]}}"#);
+        let profile = worker_profile_at(temp.path(), &config);
         assert_eq!(
             profile.properties["rust_hir_project_model"], expected,
             "{feature}"
