@@ -1112,6 +1112,10 @@ function linkedPackagesOf(installs: readonly NamedInstall[], importers: LockedIm
   }]));
 }
 
+function ownValue(value: unknown, key: string): unknown {
+  return isJsonObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
+}
+
 function objectEntries(value: unknown): [string, unknown][] {
   return isJsonObject(value) ? Object.entries(value) : [];
 }
@@ -1164,17 +1168,17 @@ function npmInstanceLookup(packages: ReadonlyMap<string, unknown>): PlacedInstan
 }
 
 function bunInstanceLookup(installs: ReadonlyMap<string, BunInstall>): PlacedInstanceLookup {
-  return (_, importer, name) => (
-    bunInstallKeys(importer.name, name).map((key) => installs.get(key)).find((install) => install !== undefined)?.instance ?? null
-  );
+  return (_, importer, name) => {
+    const key = bunInstallKeys(importer.name, name).find((candidate) => installs.has(candidate)) ?? "";
+    return installs.get(key)?.instance ?? null;
+  };
 }
 
 /** Reads `catalog:` and `catalog:group`. Any other range, or one that the catalog lacks, stays as it is. */
 function catalogRangeOf(catalogs: Record<string, unknown>, name: string, range: string): string {
   const group = range.match(/^catalog:(.*)$/u)?.[1]?.trim();
   if (group === undefined) return range;
-  const entries = group === "" ? catalogs.catalog : new Map(objectEntries(catalogs.catalogs)).get(group);
-  const catalogRange = new Map(objectEntries(entries)).get(name);
+  const catalogRange = ownValue(group === "" ? catalogs.catalog : ownValue(catalogs.catalogs, group), name);
   return typeof catalogRange === "string" ? catalogRange : range;
 }
 
@@ -1199,21 +1203,22 @@ interface NpmOverride {
 /** Reads the `name` and `parent: { name }` of npm. Deeper ones are not for the dependency of an importer. */
 function npmOverrides(manifest: Record<string, unknown>, overrides: unknown): NpmOverride[] {
   return objectEntries(overrides)
-    .flatMap(([selector, value]) => (
-      isJsonObject(value) ? Object.entries(value).map(([key, nested]) => ({ keys: key === "." ? [selector] : [selector, key], value: nested }))
-        : [{ keys: [selector], value }]
-    ))
-    .flatMap((entry) => npmOverride(entry.keys, isJsonObject(entry.value) ? entry.value["."] : entry.value, manifest));
+    .flatMap(([selector, value]) => [
+      { keys: [selector], value },
+      ...objectEntries(value).filter(([key]) => key !== ".").map(([key, nested]) => ({ keys: [selector, key], value: nested })),
+    ])
+    .flatMap(({ keys, value }) => npmOverride(keys, isJsonObject(value) ? value["."] : value, manifest));
 }
 
 function npmOverride(keys: readonly string[], range: unknown, manifest: Record<string, unknown>): NpmOverride[] {
   // Bun also reads the `parent>name` of pnpm and the `parent/name` and `**/name` of Yarn.
   const selectors = keys.flatMap(splitPnpmOverrideKey).filter((selector) => selector !== null);
-  const names = selectors.map((selector) => selector.replace(/(?<=[^/])@.*$/u, ""));
-  const path = names.flatMap((name) => name.match(/(?:@[^/]+\/)?[^/]+/gu) ?? []).filter((name) => name !== "**");
-  const name = path.pop();
+  const names = selectors
+    .flatMap((selector) => selector.replace(/(?<=[^/])@.*$/u, "").match(/(?:@[^/]+\/)?[^/]+/gu) ?? [])
+    .filter((name) => name !== "**");
+  const name = names.pop();
   if (name === undefined || typeof range !== "string") return [];
-  return [{ parent: path.join(">"), name, range: dereferenced(range, manifest), isSelective: names.at(-1) !== selectors.at(-1) }];
+  return [{ parent: names.join(">"), name, range: dereferenced(range, manifest), isSelective: !selectors.at(-1)!.endsWith(name) }];
 }
 
 /**
@@ -1259,8 +1264,7 @@ function trailingPackageName(key: string): string {
 }
 
 /** The directory in `name@workspace:directory`, as Bun and Yarn write it. */
-function workspaceProtocolPath(resolution: unknown): string | null {
-  if (typeof resolution !== "string") return null;
+function workspaceProtocolPath(resolution: string): string | null {
   return resolution.match(/^(?:@[^/]+\/)?[^@/]+@workspace:(.+)$/u)?.[1] ?? null;
 }
 
