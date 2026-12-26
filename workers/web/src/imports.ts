@@ -266,25 +266,33 @@ function span(
   };
 }
 
-const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
+/**
+ * Values that a following `<` always compares, even on the next line. A string
+ * is not one of them: an import declaration without a semicolon ends in one.
+ */
+const COMPARED_VALUE_TOKENS: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.NumericLiteral,
   SyntaxKind.BigIntLiteral,
-  SyntaxKind.StringLiteral,
   SyntaxKind.RegularExpressionLiteral,
   SyntaxKind.NoSubstitutionTemplateLiteral,
   SyntaxKind.TemplateTail,
+  SyntaxKind.PlusPlusToken,
+  SyntaxKind.MinusMinusToken,
+  SyntaxKind.FalseKeyword,
+  SyntaxKind.NullKeyword,
+  SyntaxKind.TrueKeyword,
+]);
+
+const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
+  ...COMPARED_VALUE_TOKENS,
+  SyntaxKind.StringLiteral,
   SyntaxKind.Identifier,
   SyntaxKind.PrivateIdentifier,
   SyntaxKind.CloseParenToken,
   SyntaxKind.CloseBracketToken,
   SyntaxKind.CloseBraceToken,
-  SyntaxKind.PlusPlusToken,
-  SyntaxKind.MinusMinusToken,
-  SyntaxKind.FalseKeyword,
-  SyntaxKind.NullKeyword,
   SyntaxKind.SuperKeyword,
   SyntaxKind.ThisKeyword,
-  SyntaxKind.TrueKeyword,
 ]);
 
 function slashStartsRegularExpression(previous: Token | undefined): boolean {
@@ -319,23 +327,6 @@ function isContextualGenericCallee(kind: SyntaxKind): boolean {
     && !JSX_CONTEXTUAL_EXPRESSION_PREFIXES.has(kind);
 }
 
-/**
- * Values that a following `<` always compares, even on the next line. A string
- * is not one of them: an import declaration without a semicolon ends in one.
- */
-const COMPARED_VALUE_TOKENS: ReadonlySet<SyntaxKind> = new Set([
-  SyntaxKind.NumericLiteral,
-  SyntaxKind.BigIntLiteral,
-  SyntaxKind.RegularExpressionLiteral,
-  SyntaxKind.NoSubstitutionTemplateLiteral,
-  SyntaxKind.TemplateTail,
-  SyntaxKind.PlusPlusToken,
-  SyntaxKind.MinusMinusToken,
-  SyntaxKind.FalseKeyword,
-  SyntaxKind.NullKeyword,
-  SyntaxKind.TrueKeyword,
-]);
-
 function isGenericCallee(kind: SyntaxKind): boolean {
   return GENERIC_TSX_CALL_PREDECESSORS.has(kind) || isContextualGenericCallee(kind);
 }
@@ -362,9 +353,9 @@ function startsGenericArrowParameters(scanner: ReturnType<typeof createScanner>,
   return next === SyntaxKind.ExtendsKeyword && !JSX_EXTENDS_ATTRIBUTE_FOLLOWERS.has(scanner.scan());
 }
 
-function looksLikeGenericTsxConstruct(source: string, offset: number, previous: Token | undefined, propertyName: boolean): boolean {
-  // A callee or declaration name remains the predecessor across whitespace
-  // and comments. JSX expressions instead follow tokens such as `=`,
+function cannotStartJsxElement(source: string, offset: number, previous: Token | undefined, propertyName: boolean): boolean {
+  // A compared value, callee, or declaration name remains the predecessor
+  // across whitespace and comments. JSX expressions instead follow tokens such as `=`,
   // `return`, `(`, or `=>`, so parenthesized JSX text stays in JSX mode.
   if (isOperandBeforeLessThan(previous, propertyName)) return true;
   const scanner = createScanner(true, LanguageVariant.Standard, source, offset);
@@ -418,7 +409,7 @@ function looksLikeJsxElementStart(source: string, offset: number, previous?: Tok
   const match = JSX_OPEN_TAG_STICKY.exec(source);
   if (!match?.[1]) return false;
   if (match[1] === ">") return source.indexOf("</>", offset + 2) >= 0;
-  if (looksLikeGenericTsxConstruct(source, offset, previous, propertyName)) return false;
+  if (cannotStartJsxElement(source, offset, previous, propertyName)) return false;
   return looksLikeNamedJsxElementStart(source, offset, match[1]);
 }
 
