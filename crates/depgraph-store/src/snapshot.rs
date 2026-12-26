@@ -1195,10 +1195,21 @@ fn load_base_snapshot(
     match purpose {
         SnapshotPurpose::View => load_whole_scan(connection, scan_id),
         SnapshotPurpose::Identity => {
-            let (sites, evidence) = load_observed_records(connection, scan_id)?;
-            load_identity_metadata(connection, scan_id, sites, evidence)
+            let inputs = load_diagnostic_inputs(connection, scan_id)?;
+            load_metadata_from_diagnostic_inputs(connection, scan_id, inputs)
         }
     }
+}
+
+/// [`load_identity_metadata`] of a scan whose evidence that [`is_diagnostic_input`]
+/// accepts is `inputs`.
+pub(crate) fn load_metadata_from_diagnostic_inputs(
+    connection: &Connection,
+    scan_id: &str,
+    inputs: Vec<EvidenceRecord>,
+) -> Result<GraphSnapshot> {
+    let (sites, evidence) = add_correlated_sites(connection, scan_id, inputs)?;
+    load_identity_metadata(connection, scan_id, sites, evidence)
 }
 
 fn load_whole_scan(connection: &Connection, scan_id: &str) -> Result<GraphSnapshot> {
@@ -1291,20 +1302,30 @@ fn load_identity_metadata(
     Ok(metadata)
 }
 
-/// The sites that a build or runtime observation may conflict with, and the
-/// evidence that derived diagnostics can cite: that of those sites, of
-/// diagnostics, and of every observation.
-fn load_observed_records(
-    connection: &Connection,
-    scan_id: &str,
-) -> Result<(Vec<SiteRecord>, Vec<EvidenceRecord>)> {
-    let mut evidence = load_some_records(connection, &EVIDENCE, scan_id, |row| {
+/// Whether the diagnostics of a scan can cite the evidence: it is about one, or it
+/// shows what a build or a run did.
+pub(crate) fn is_diagnostic_input(owner_type: &str, evidence_kind: &str) -> bool {
+    owner_type == "diagnostic" || is_observation(evidence_kind)
+}
+
+fn load_diagnostic_inputs(connection: &Connection, scan_id: &str) -> Result<Vec<EvidenceRecord>> {
+    load_some_records(connection, &EVIDENCE, scan_id, |row| {
         // Every record is decoded, as corrupt JSON must not go unnoticed.
         row.json::<IgnoredAny>(11)?;
-        (row.text(0)? == "diagnostic" || is_observation(row.text(3)?))
+        is_diagnostic_input(row.text(0)?, row.text(3)?)
             .then(|| evidence_record(row))
             .transpose()
-    })?;
+    })
+}
+
+/// The sites that a build or runtime observation in `evidence` may conflict
+/// with, and the evidence that derived diagnostics can cite: `evidence` and that
+/// of those sites.
+fn add_correlated_sites(
+    connection: &Connection,
+    scan_id: &str,
+    mut evidence: Vec<EvidenceRecord>,
+) -> Result<(Vec<SiteRecord>, Vec<EvidenceRecord>)> {
     let observed = evidence
         .iter()
         .filter(|evidence| evidence.owner_type == "site" && is_observation(&evidence.kind))

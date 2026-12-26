@@ -1,14 +1,17 @@
 //! 基準スナップショットで、削除対象ごとに逆方向の最短経路を求める。
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use depgraph_store::{EdgeRecord, NodeRecord, diff_graph_snapshots};
+use depgraph_store::{EdgeRecord, NodeRecord, diff_graph_snapshots, is_declaration};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     CancellationToken, DepgraphResourceLimit, DepgraphServiceError, DepgraphServiceResult,
     GitChange, GitChangedSet, GraphQueryFilter, GraphSnapshot, ImpactFilters,
     RepositoryRelativePath,
-    impact::{map_changed_set_cancellable, paths_changed_set, reverse_impact_adjacency},
+    impact::{
+        ChangedNodeMapping, map_changed_set_cancellable, paths_changed_set,
+        reverse_impact_adjacency,
+    },
     query::{PathStep, PathStepMaterializer},
     service_graph::{
         check_impact_cancellation, impact_service_error, preflight_impact_snapshot,
@@ -70,11 +73,40 @@ pub fn deleted_code_impact(
     filters: &ImpactFilters,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<DeletedImpactResult> {
+    let changes = changes_of_deleted_paths(paths, filters, cancellation)?;
+    impact_of_deleted_changes(base, &changes, filters, cancellation)
+}
+
+/// 削除パスを、照合に使う変更の一覧にする。
+pub(crate) fn changes_of_deleted_paths(
+    paths: impl IntoIterator<Item = impl AsRef<str>>,
+    filters: &ImpactFilters,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<GitChangedSet> {
     validate_impact_ref_and_filters(None, filters)?;
-    let changes = paths_changed_set(paths, || cancellation.is_cancelled())?;
+    paths_changed_set(paths, || cancellation.is_cancelled())
+}
+
+pub(crate) fn impact_of_deleted_changes(
+    base: &GraphSnapshot,
+    changes: &GitChangedSet,
+    filters: &ImpactFilters,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<DeletedImpactResult> {
     preflight_impact_snapshot(base, cancellation)?;
-    let mappings = map_changed_set_cancellable(base, &changes, &mut || cancellation.is_cancelled())
+    let mappings = map_changed_set_cancellable(base, changes, &mut || cancellation.is_cancelled())
         .map_err(|error| impact_service_error(error, cancellation))?;
+    impact_of_deleted_mappings(base, mappings, filters, cancellation)
+}
+
+/// 照合済みの変更に対応するノードを、削除対象として調べる。スナップショット全体の
+/// 上限は、呼び出し側が確かめておく。
+pub(crate) fn impact_of_deleted_mappings(
+    base: &GraphSnapshot,
+    mappings: Vec<ChangedNodeMapping>,
+    filters: &ImpactFilters,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<DeletedImpactResult> {
     let mut ids = BTreeSet::new();
     let mut unmapped = Vec::new();
     for mapping in mappings {
@@ -601,8 +633,8 @@ fn preserve_python_moves(
     Ok(())
 }
 
-// Store の差分 API は入力を消費する。全グラフの複製を避け、リネーム判定に
-// 必要な差分ノード、ソースのハッシュを持つファイル、宣言位置の証拠だけを渡す。
+// Store の差分 API には、リネーム判定に必要な差分ノード、ソースのハッシュを持つ
+// ファイル、宣言位置の証拠だけを渡す。
 fn rename_input(
     snapshot: &GraphSnapshot,
     changed: &BTreeSet<&str>,
@@ -628,9 +660,7 @@ fn rename_input(
     let mut declarations = BTreeSet::new();
     for edge in &snapshot.edges {
         check_impact_cancellation(cancellation)?;
-        if matches!(edge.kind.as_str(), "declares" | "contains")
-            && changed.contains(edge.target.as_str())
-        {
+        if is_declaration(&edge.kind) && changed.contains(edge.target.as_str()) {
             declarations.insert(edge.id.as_str());
             edges.push(edge.clone());
         }

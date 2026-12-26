@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use depgraph_store::{
     EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, GraphSnapshot, NodeRecord,
-    QueryGraphSource, ScanRecord,
+    QueryGraphSource, ScanRecord, Store, is_declaration,
 };
 
 use crate::{
@@ -43,7 +43,7 @@ use crate::{
 
 /// Runs `read` on the pinned snapshot, or returns `None` when the snapshot can
 /// only be read as a whole.
-fn read_part<T>(
+pub(crate) fn read_part<T>(
     request: &mut SnapshotReadRequest,
     cancellation: &CancellationToken,
     read: impl FnOnce(&QueryGraphSource<'_>) -> anyhow::Result<Option<T>>,
@@ -54,25 +54,35 @@ fn read_part<T>(
     if request.snapshot_id().is_attempt() {
         return Ok(None);
     }
-    #[cfg(test)]
-    if !tests::may_read_part() {
-        return Ok(None);
-    }
     let snapshot_id = request.snapshot_id().as_str().to_owned();
     let cancellation_check = cancellation.clone();
     let part = request.store().interruptible_read(
         move || cancellation_check.is_cancelled(),
-        |store| match store.query_graph_source(&snapshot_id)? {
-            Some(source) => read(&source),
-            None => Ok(None),
-        },
+        |store| read_part_of(store, &snapshot_id, read),
     );
-    #[cfg(test)]
-    tests::count_part(matches!(part, Ok(Some(_))));
     if cancellation.is_cancelled() {
         return Err(DepgraphServiceError::Cancelled);
     }
     part.map_err(DepgraphServiceError::store_operation)
+}
+
+/// As [`read_part`], in a transaction that is open already.
+pub(crate) fn read_part_of<T>(
+    store: &Store,
+    snapshot_id: &str,
+    read: impl FnOnce(&QueryGraphSource<'_>) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<Option<T>> {
+    #[cfg(test)]
+    if !tests::may_read_part() {
+        return Ok(None);
+    }
+    let Some(source) = store.query_graph_source(snapshot_id)? else {
+        return Ok(None);
+    };
+    let part = read(&source)?;
+    #[cfg(test)]
+    tests::count_part(part.is_some());
+    Ok(part)
 }
 
 /// Whether no work limit of an edge query can apply to the whole snapshot.
@@ -84,7 +94,16 @@ fn stays_within_limits(whole: &GraphSize, part: &GraphSnapshot) -> bool {
     let selector_work = whole.nodes + 3 * part.nodes.len();
     selector_work < MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS
         && whole.edges < MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS
-        && largest_scan_work(whole, part.profiles.len()) < MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS
+        && is_within_scan_limit(whole, part)
+}
+
+fn is_within_scan_limit(whole: &GraphSize, part: &GraphSnapshot) -> bool {
+    largest_scan_work(whole, part.profiles.len()) < MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS
+}
+
+/// Whether `impact` accepts the evidence of every record of the whole snapshot.
+fn accepts_impact_evidence(whole: &GraphSize) -> bool {
+    whole.evidence_per_owner <= MAX_UNRESOLVED_EVIDENCE_PER_SITE
 }
 
 /// At least what a scan of the whole snapshot counts. It visits each record
@@ -126,12 +145,6 @@ impl Part {
             whole,
             index,
         })
-    }
-
-    /// Whether `impact` accepts the evidence of every record of the whole
-    /// snapshot.
-    fn is_within_impact_limits(&self) -> bool {
-        self.whole.evidence_per_owner <= MAX_UNRESOLVED_EVIDENCE_PER_SITE
     }
 
     /// Adds what selecting tests by the impact on the graph reads. `mappings`
@@ -188,14 +201,30 @@ fn read_reachable(
 }
 
 fn or_whole_snapshot(
-    part: Option<Part>,
+    part: Option<GraphSnapshot>,
     request: &mut SnapshotReadRequest,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<Arc<GraphSnapshot>> {
     match part {
-        Some(part) => Ok(Arc::new(part.graph)),
+        Some(part) => Ok(Arc::new(part)),
         None => load_pinned_snapshot(request, cancellation),
     }
+}
+
+/// The graph that an export of only nodes and edges reads.
+pub(crate) fn load_exported_graph(
+    request: &mut SnapshotReadRequest,
+    filter: &GraphQueryFilter,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<Arc<GraphSnapshot>> {
+    let graph = if filter.needs_runtime_context() {
+        None
+    } else {
+        read_part(request, cancellation, |source| {
+            source.nodes_and_edges().map(Some)
+        })?
+    };
+    or_whole_snapshot(graph, request, cancellation)
 }
 
 /// The graph that `deps` and `dependents` read.
@@ -229,7 +258,7 @@ pub(crate) fn load_dependency_graph(
             )
         })?
     };
-    or_whole_snapshot(part, request, cancellation)
+    or_whole_snapshot(part.map(|part| part.graph), request, cancellation)
 }
 
 /// The graph that `why` reads.
@@ -276,7 +305,7 @@ pub(crate) fn load_path_graph(
             Ok(Part::within_limits(graph, whole, Some(index)))
         })?
     };
-    or_whole_snapshot(part, request, cancellation)
+    or_whole_snapshot(part.map(|part| part.graph), request, cancellation)
 }
 
 /// The graph that `impact` of a selector reads, and with `with_tests` also
@@ -293,7 +322,13 @@ pub(crate) fn load_impact_graph(
     read_part(request, cancellation, |source| {
         let candidates = load_selector_candidates(source, query.selector())?;
         let root = selected_node_id(&candidates, query.selector());
-        let part = read_impact(source, candidates, root.as_slice(), query.filters(), false)?;
+        let part = read_impact(
+            source,
+            candidates,
+            root.as_slice(),
+            query.filters(),
+            limited_impact_reach(query.filters()),
+        )?;
         let Some(mut part) = part else {
             return Ok(None);
         };
@@ -310,22 +345,34 @@ fn read_impact(
     nodes: Vec<NodeRecord>,
     roots: &[String],
     filters: &ImpactFilters,
-    finish_nodes: bool,
+    reach: EdgeReach<'_>,
 ) -> anyhow::Result<Option<Part>> {
-    let mut filters = filters.clone();
-    filters.sort_edge_kinds();
-    let reach = EdgeReach {
+    let part = read_reachable(source, nodes, roots, reach, follows_impact(filters))?;
+    Ok(part.filter(|part| accepts_impact_evidence(&part.whole)))
+}
+
+/// Every edge that an impact query with `filters` can visit.
+fn impact_reach(filters: &ImpactFilters) -> EdgeReach<'static> {
+    EdgeReach {
         reverse: true,
         depth: filters.depth,
+        ..EdgeReach::default()
+    }
+}
+
+/// The edges until an impact query with `filters` exceeds its limit.
+fn limited_impact_reach(filters: &ImpactFilters) -> EdgeReach<'static> {
+    EdgeReach {
         // The conditions of an edge are not in the index.
         limit: filters.conditions.is_empty().then(|| filters.max_edges + 1),
-        finish_nodes,
-        ..EdgeReach::default()
-    };
-    let part = read_reachable(source, nodes, roots, reach, |axes| {
-        filters.allows_edge_axes(&axes.kind, &axes.phase, &axes.profile_id)
-    })?;
-    Ok(part.filter(Part::is_within_impact_limits))
+        ..impact_reach(filters)
+    }
+}
+
+fn follows_impact(filters: &ImpactFilters) -> impl Fn(&EdgeAxes) -> bool + use<> {
+    let mut filters = filters.clone();
+    filters.sort_edge_kinds();
+    move |axes| filters.allows_edge_axes(&axes.kind, &axes.phase, &axes.profile_id)
 }
 
 /// The graph that the impact of a changed set reads, and what its changes map
@@ -362,7 +409,7 @@ pub(crate) fn load_changed_set_graph(
             // The limits of the snapshot come before this error.
             Err(error) => {
                 let part = read_nodes(source, Vec::new())?;
-                let part = part.filter(Part::is_within_impact_limits);
+                let part = part.filter(|part| accepts_impact_evidence(&part.whole));
                 return Ok(part.map(|_| Err(error)));
             }
         };
@@ -376,8 +423,12 @@ pub(crate) fn load_changed_set_graph(
             .take(filters.max_nodes)
             .map(|node| node.id.clone())
             .collect::<Vec<_>>();
-        // Every edge between two found nodes can attribute one to a change.
-        let Some(mut part) = read_impact(source, nodes, &roots, filters, true)? else {
+        let reach = EdgeReach {
+            // Every edge between two found nodes can attribute one to a change.
+            finish_nodes: true,
+            ..limited_impact_reach(filters)
+        };
+        let Some(mut part) = read_impact(source, nodes, &roots, filters, reach)? else {
             return Ok(None);
         };
         if with_tests {
@@ -390,6 +441,105 @@ pub(crate) fn load_changed_set_graph(
         })))
     })?
     .transpose()
+}
+
+/// The graph that the impact of the deleted paths `changes` reads, and what these
+/// map to. `None` when it takes the whole snapshot.
+pub(crate) fn load_deleted_paths_graph(
+    request: &mut SnapshotReadRequest,
+    changes: &GitChangedSet,
+    filters: &ImpactFilters,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<Option<(GraphSnapshot, Vec<ChangedNodeMapping>)>> {
+    if filters.needs_runtime_context() {
+        return Ok(None);
+    }
+    read_part(request, cancellation, |source| {
+        let Some((mappings, ids)) = read_mappings(source, changes, cancellation)? else {
+            return Ok(None);
+        };
+        let nodes = source.nodes_by_id(ids.iter().map(String::as_str))?;
+        let roots = ids.into_iter().collect::<Vec<_>>();
+        // The query searches from one node after the other, and which limit it
+        // exceeds first depends on that order. So this search has no limit.
+        let part = read_impact(source, nodes, &roots, filters, impact_reach(filters))?;
+        Ok(part.map(|part| (part.graph, mappings)))
+    })
+}
+
+/// The graphs that the impact of what `target` lacks of `base` reads. `None`
+/// when it takes the whole snapshots.
+pub(crate) fn load_compared_graphs(
+    base: &mut SnapshotReadRequest,
+    target: &mut SnapshotReadRequest,
+    filters: &ImpactFilters,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<Option<(GraphSnapshot, GraphSnapshot)>> {
+    if filters.needs_runtime_context() {
+        return Ok(None);
+    }
+    let read_ids = |source: &QueryGraphSource<'_>| source.all_node_ids().map(Some);
+    let Some(base_ids) = read_part(base, cancellation, read_ids)? else {
+        return Ok(None);
+    };
+    let Some(target_ids) = read_part(target, cancellation, read_ids)? else {
+        return Ok(None);
+    };
+    // Some of these turn out to be renamed or to differ only in their profile.
+    let (removed, added) = split_ids(base_ids, target_ids);
+    let base = read_part(base, cancellation, |source| {
+        read_removed(source, &removed, filters)
+    })?;
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let target = read_part(target, cancellation, |source| {
+        // Only a removed node is looked for in the target.
+        let graph = if removed.is_empty() {
+            source.graph_of_nodes(Vec::new())?
+        } else {
+            source.graph_of_declarations(source.all_nodes()?, &added)?
+        };
+        Ok(is_within_scan_limit(&source.size()?, &graph).then_some(graph))
+    })?;
+    Ok(target.map(|target| (base, target)))
+}
+
+/// The graph that decides the impact of the nodes `removed` and whether these
+/// were renamed: every node and the edges for it, or no record when nothing was
+/// removed. `None` when a limit could apply to the whole snapshot.
+fn read_removed(
+    source: &QueryGraphSource<'_>,
+    removed: &[String],
+    filters: &ImpactFilters,
+) -> anyhow::Result<Option<GraphSnapshot>> {
+    let (graph, whole) = if removed.is_empty() {
+        (source.graph_of_nodes(Vec::new())?, source.size()?)
+    } else {
+        let index = source.edge_index()?;
+        let ids = || removed.iter().map(String::as_str);
+        let declaring = EdgeReach {
+            reverse: true,
+            depth: Some(1),
+            ..EdgeReach::default()
+        };
+        let mut edges = index.reachable(ids(), impact_reach(filters), follows_impact(filters));
+        edges.extend(index.reachable(ids(), declaring, |axes| is_declaration(&axes.kind)));
+        let mut graph = source.graph_of_edges(source.all_nodes()?, &index, &edges)?;
+        let whole = source.add_edge_details(&mut graph, &index, &edges)?;
+        (graph, whole)
+    };
+    // Comparing two snapshots resolves no selector, so only the limits of a scan
+    // and of the evidence apply, unlike in `stays_within_limits`.
+    let is_within_limits = is_within_scan_limit(&whole, &graph) && accepts_impact_evidence(&whole);
+    Ok(is_within_limits.then_some(graph))
+}
+
+/// The IDs that only `base` has, and those that only `target` has, sorted.
+fn split_ids(base: Vec<String>, target: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let [base, target] = [base, target].map(BTreeSet::from_iter);
+    let only_in = |ids: &BTreeSet<String>, others| ids.difference(others).cloned().collect();
+    (only_in(&base, &target), only_in(&target, &base))
 }
 
 /// What the changes map to, and the IDs of these nodes. `None` when that exceeds
@@ -551,22 +701,30 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         collections::BTreeMap,
+        path::{Path, PathBuf},
     };
 
-    use depgraph_store::Store;
+    use depgraph_store::{SnapshotPair, graph_record_count};
     use serde_json::{Value, json};
 
     use super::*;
     use crate::{
-        HealthHotspotsRequest, TestImpact,
+        Config, HealthHotspotsRequest, TestImpact,
+        config::CONFIG_FILE,
         health::{DEFAULT_HOTSPOT_WEIGHTS, hotspot::HotspotEdges},
         impact::GitChange,
+        policy::{PolicyConfig, PolicyRuleKind, PolicySelectorField, PolicySelectorKind},
         property_testing::{Choices, check},
         query::CycleLevel,
         random_graph::{PROFILES, random_graph},
         select_affected_tests,
         service::{
             DepgraphCapabilitySet, DepgraphService, DepgraphServiceConfig, DepgraphServiceLimits,
+            SnapshotLocator,
+        },
+        service_artifacts::{
+            GraphExportFormat, GraphExportRequest, PolicyEvaluateRequest, SnapshotDiffFilters,
+            SnapshotDiffRequest,
         },
         service_graph::{DependencyDirection, changed_set_impact},
     };
@@ -574,6 +732,7 @@ mod tests {
     thread_local! {
         static READ_WHOLE_SNAPSHOTS: Cell<bool> = const { Cell::new(false) };
         static PARTS_READ: Cell<usize> = const { Cell::new(0) };
+        static NEEDED_WHOLE: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn may_read_part() -> bool {
@@ -582,6 +741,7 @@ mod tests {
 
     pub(super) fn count_part(is_read: bool) {
         PARTS_READ.set(PARTS_READ.get() + usize::from(is_read));
+        NEEDED_WHOLE.set(NEEDED_WHOLE.get() || !is_read);
     }
 
     /// A selector of every form, for names that exist once, repeatedly, or not.
@@ -650,6 +810,81 @@ mod tests {
         events
     }
 
+    /// `events` after an edit of the repository: some nodes have another ID, and
+    /// some records another content.
+    fn edited(events: &[Value], random: &mut Choices) -> Vec<Value> {
+        let mut events = events.to_vec();
+        let ids = events
+            .iter()
+            .filter_map(|event| event["node"]["id"].as_str())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let renames = ids
+            .into_iter()
+            .filter(|_| random.chance(15))
+            .collect::<BTreeSet<_>>();
+        let rename = |id: &mut Value| {
+            if let Some(old) = id.as_str().filter(|id| renames.contains(*id)) {
+                *id = json!(format!("{old}:renamed"));
+            }
+        };
+        for event in &mut events {
+            if event["event"] == "node_upsert" {
+                rename(&mut event["node"]["id"]);
+                if random.chance(10) {
+                    event["node"]["properties"]["content_hash"] = random_hash(random);
+                }
+            }
+            for record in ["site", "edge"] {
+                if event[record]["id"].is_null() {
+                    continue;
+                }
+                rename(&mut event[record]["source"]);
+                if record == "edge" {
+                    rename(&mut event[record]["target"]);
+                } else if let Some(targets) = event[record]["target_ids"].as_array_mut() {
+                    targets.iter_mut().for_each(&rename);
+                }
+                if random.chance(10) {
+                    event[record]["evidence"][0]["start_line"] = json!(1);
+                    event[record]["evidence"][0]["path"] = json!(random_path(random));
+                }
+                if record == "edge" && random.chance(10) {
+                    event[record]["generated"] = json!(true);
+                }
+            }
+        }
+        events
+    }
+
+    fn random_hash(random: &mut Choices) -> Value {
+        json!(format!("sha256:{:064}", random.below(4)))
+    }
+
+    /// [`random_graph_with_tests`] with what tells that a node was renamed.
+    fn random_graph_with_renames(random: &mut Choices) -> Vec<Value> {
+        let mut events = random_graph_with_tests(random);
+        for event in &mut events {
+            if event["event"] != "node_upsert" {
+                continue;
+            }
+            let properties = &mut event["node"]["properties"];
+            properties["package_id"] = json!(random.pick(&["one", "other"]));
+            properties["content_hash"] = random_hash(random);
+            if random.chance(50) {
+                properties["language"] = json!(random.pick(&["web", "typescript", "python"]));
+            }
+            if random.chance(30) {
+                properties["exported"] = json!(true);
+            }
+            if random.chance(30) {
+                properties["canonical_identity"]["identity_kind"] =
+                    json!(random.pick(&["local", "anonymous"]));
+            }
+        }
+        events
+    }
+
     fn random_path(random: &mut Choices) -> String {
         let file = random.below(12);
         // A quote is escaped in the stored properties.
@@ -695,9 +930,10 @@ mod tests {
         ask: impl Fn() -> DepgraphServiceResult<T>,
     ) {
         PARTS_READ.set(0);
+        NEEDED_WHOLE.set(false);
         READ_WHOLE_SNAPSHOTS.set(false);
         let from_part = ask();
-        let parts = PARTS_READ.get();
+        let is_from_part = PARTS_READ.get() > 0 && !NEEDED_WHOLE.get();
         READ_WHOLE_SNAPSHOTS.set(true);
         let from_whole = ask();
         assert_eq!(
@@ -711,7 +947,78 @@ mod tests {
             Ok(_) => &mut answers.results,
             Err(_) => &mut answers.errors,
         } += 1;
-        answers.from_part += parts;
+        answers.from_part += usize::from(is_from_part);
+    }
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
+
+    /// A configuration with a rule of this kind for all symbols.
+    fn config_with_rule(kind: Option<PolicyRuleKind>) -> anyhow::Result<Config> {
+        let mut policy: PolicyConfig =
+            serde_json::from_str(include_str!("../tests/fixtures/policy-v1.golden.json"))?;
+        policy.suppressions.clear();
+        policy.rules.drain(..1);
+        match kind {
+            Some(kind) => {
+                let rule = &mut policy.rules[0];
+                rule.kind = kind;
+                rule.target.kind = PolicySelectorKind::Symbol;
+                rule.target.field = PolicySelectorField::Locator;
+                rule.source = rule.target.clone();
+                rule.threshold = None;
+            }
+            None => policy.rules.clear(),
+        }
+        Ok(Config {
+            policy,
+            ..Config::default()
+        })
+    }
+
+    fn assert_same_record_count(store: &Store) -> anyhow::Result<()> {
+        let ids = ["before", "after"].map(|scan| store.snapshot_id_for_source("scan", scan));
+        let [before, after] = ids.map(|id| id.map(|id| id.expect("a completed scan")));
+        let (before, after) = (before?, after?);
+        READ_WHOLE_SNAPSHOTS.set(false);
+        let count = read_part_of(store, &before, |from| {
+            read_part_of(store, &after, |to| {
+                SnapshotPair::new(from, to)?.record_count().map(Some)
+            })
+        })?;
+        let whole = |id| {
+            anyhow::Ok(graph_record_count(
+                &*store.load_completed_snapshot_shared(id)?,
+            ))
+        };
+        assert_eq!(count, Some(whole(&before)? + whole(&after)?));
+        Ok(())
+    }
+
+    /// A database with the completed scans `scans`.
+    fn store_scans(directory: &Path, scans: &[(&str, Vec<Value>)]) -> anyhow::Result<PathBuf> {
+        let path = directory.join("graph.db");
+        let mut store = Store::open(&path)?;
+        for (id, events) in scans {
+            let mut events = events.clone();
+            for event in &mut events {
+                event["scan_id"] = json!(id);
+            }
+            store.start_scan(id, directory, false)?;
+            store.ingest_events(&events.iter().collect::<Vec<_>>())?;
+            store.finish_scan(id, "completed", None, true)?;
+        }
+        Ok(path)
+    }
+
+    fn service_of(directory: &Path, database: &Path) -> anyhow::Result<DepgraphService> {
+        Ok(DepgraphService::new(DepgraphServiceConfig::new(
+            directory,
+            database,
+            DepgraphCapabilitySet::read_only(),
+            DepgraphServiceLimits::default(),
+        )?))
     }
 
     #[test]
@@ -747,23 +1054,13 @@ mod tests {
         let (selections, removals) = (Cell::new(0), Cell::new(0));
         check("partial-snapshot", 12, |random| {
             let directory = tempfile::tempdir()?;
-            let path = directory.path().join("graph.db");
-            let mut store = Store::open(&path)?;
-            store.start_scan("scan", directory.path(), false)?;
             let events = if random.chance(30) {
                 random_graph(random)
             } else {
                 random_graph_with_tests(random)
             };
-            store.ingest_events(&events.iter().collect::<Vec<_>>())?;
-            store.finish_scan("scan", "completed", None, true)?;
-            drop(store);
-            let service = DepgraphService::new(DepgraphServiceConfig::new(
-                directory.path(),
-                &path,
-                DepgraphCapabilitySet::read_only(),
-                DepgraphServiceLimits::default(),
-            )?);
+            let database = store_scans(directory.path(), &[("scan", events)])?;
+            let service = service_of(directory.path(), &database)?;
             let token = CancellationToken::new();
             let snapshot = || service.start_snapshot_request_for_scan("scan", &token);
             for direction in [DependencyDirection::Outgoing, DependencyDirection::Incoming]
@@ -774,8 +1071,6 @@ mod tests {
                 let (from, to) = (random_selector(random), random_selector(random));
                 let phases = random.subset(&["build", "semantic", "static"], 20);
                 let profiles = random.subset(&PROFILES, 10);
-                let owned =
-                    |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
                 let filter = GraphQueryFilter::new(
                     owned(&phases),
                     owned(&profiles),
@@ -914,6 +1209,117 @@ mod tests {
             let asked = found.results + found.errors;
             assert!(
                 found.results > 20 && found.from_part * 2 > asked,
+                "{query}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parts_compare_snapshots_like_the_whole_ones() {
+        let answers = RefCell::default();
+        let renames = Cell::new(0);
+        check("compared-snapshots", 12, |random| {
+            let directory = tempfile::tempdir()?;
+            let before = random_graph_with_renames(random);
+            let after = edited(&before, random);
+            let database = store_scans(directory.path(), &[("before", before), ("after", after)])?;
+            let service = service_of(directory.path(), &database)?;
+            let token = CancellationToken::new();
+            assert_same_record_count(&Store::open_read_only(&database)?)?;
+            let snapshot = |id| service.start_snapshot_request_for_scan(id, &token);
+            let ids = [("before", "after"), ("after", "before"), ("after", "after")];
+            for (from, to) in ids {
+                let name = format!("{from} {to}");
+                let locators = [from, to].map(|id| {
+                    let snapshot = snapshot(id).expect("a completed scan");
+                    SnapshotLocator::parse(snapshot.snapshot_id().as_str()).expect("an ID")
+                });
+                let [first, second] = locators;
+                let filters = SnapshotDiffFilters::default();
+                let diff = SnapshotDiffRequest::new(first.clone(), second.clone(), filters);
+                assert_same_answer(&answers, "diff", &name, || {
+                    let result = service.snapshot_diff(&diff, &token)?;
+                    let found = result.renames.len() + result.rename_candidates.len();
+                    renames.set(renames.get() + found);
+                    Ok(result)
+                });
+                for selector in [None, Some(random_selector(random))] {
+                    let sizes = [random.below(100) + 1, random.below(400) + 1];
+                    let name = format!("{from} {selector:?} {sizes:?}");
+                    let filter = GraphQueryFilter::new(
+                        owned(&random.subset(&["build", "semantic", "static"], 20)),
+                        owned(&random.subset(&PROFILES, 20)),
+                        Vec::new(),
+                        Vec::new(),
+                    )?;
+                    let format = *random.pick(&[
+                        GraphExportFormat::Json,
+                        GraphExportFormat::Dot,
+                        GraphExportFormat::Mermaid,
+                        GraphExportFormat::Graphml,
+                    ]);
+                    let export = GraphExportRequest::try_new(
+                        first.clone(),
+                        format,
+                        selector,
+                        filter,
+                        sizes[0],
+                        sizes[1],
+                    )?;
+                    assert_same_answer(&answers, "export", &name, || {
+                        service.graph_export(&export, &token)
+                    });
+                }
+                for rule in [
+                    None,
+                    Some(PolicyRuleKind::PublicApiChange),
+                    Some(PolicyRuleKind::Cycle),
+                ] {
+                    let name = format!("{name} {rule:?}");
+                    let config = toml::to_string(&config_with_rule(rule)?)?;
+                    std::fs::write(directory.path().join(CONFIG_FILE), config)?;
+                    let policy = PolicyEvaluateRequest::new(first.clone(), second.clone());
+                    assert_same_answer(&answers, "policy", &name, || {
+                        service.policy_evaluate(&policy, &token)
+                    });
+                }
+                for _ in 0..8 {
+                    let filters = ImpactFilters::new(
+                        *random.pick(&[None, Some(1), Some(2)]),
+                        owned(&random.subset(&PROFILES, 20)),
+                        owned(&random.subset(&["os=linux"], 30)),
+                        *random.pick(&[1_000, 20, 5]),
+                        *random.pick(&[1_000, 20, 3]),
+                    )?
+                    .with_edge_kind_filters(
+                        owned(&random.subset(&["imports", "calls", "contains"], 20)),
+                        owned(&random.subset(&["declares", "contains"], 20)),
+                    )?;
+                    let name = format!("{name} {filters:?}");
+                    assert_same_answer(&answers, "deleted impact", &name, || {
+                        service.deleted_code_impact_between(
+                            &mut snapshot(from)?,
+                            &mut snapshot(to)?,
+                            &filters,
+                            &token,
+                        )
+                    });
+                    let paths = (0..random.below(4))
+                        .map(|_| random_path(random))
+                        .collect::<Vec<_>>();
+                    assert_same_answer(&answers, "impact of deleted paths", &name, || {
+                        service.deleted_code_impact(&mut snapshot(from)?, &paths, &filters, &token)
+                    });
+                }
+            }
+            Ok(())
+        });
+        assert!(renames.get() > 20, "{} renames", renames.get());
+        let answers = answers.into_inner();
+        assert_eq!(answers.len(), 5);
+        for (query, found) in answers {
+            assert!(
+                found.results > 20 && found.from_part > 20,
                 "{query}: {found:?}"
             );
         }

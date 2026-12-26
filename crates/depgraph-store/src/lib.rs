@@ -39,6 +39,7 @@ mod row_scan;
 mod runtime;
 mod schema;
 mod snapshot;
+mod snapshot_changes;
 mod validation;
 
 pub use analysis_coverage::aggregate_analysis_coverage;
@@ -53,7 +54,7 @@ pub use cache::{
 };
 pub use diff::{
     ChangedRecord, GraphSnapshotDiff, NodeRename, NodeRenameEvidence, RecordDiff, RenameConfidence,
-    SNAPSHOT_DIFF_SCHEMA_VERSION, diff_graph_snapshots,
+    SNAPSHOT_DIFF_SCHEMA_VERSION, diff_graph_snapshots, diff_graphs, is_declaration,
 };
 pub use graph_rows::GraphRecordIdentity;
 pub use health_dependency::{
@@ -113,6 +114,7 @@ use snapshot::{
     promote_completed_snapshot_with_seal_state, verify_completed_snapshot_seal,
     verify_completed_snapshot_seal_v1, verify_completed_snapshot_seal_v2,
 };
+pub use snapshot_changes::{SnapshotPair, graph_record_count};
 
 pub const STORE_SCHEMA_VERSION: i64 = 20;
 pub const MAX_SNAPSHOT_NAMES: usize = 1_024;
