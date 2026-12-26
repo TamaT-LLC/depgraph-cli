@@ -1,0 +1,238 @@
+//! Dependency names of a Python manifest, read by the same rules as
+//! `manifest` in `workers/python/depgraph_python_worker.py`, so a manifest the
+//! worker has just scanned declares exactly the names in the graph.
+
+use std::collections::BTreeSet;
+
+pub(crate) fn is_requirements_file(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name.starts_with("requirements") && file_name.ends_with(".txt")
+}
+
+pub(crate) fn is_python_manifest(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next(),
+        Some("pyproject.toml" | "setup.cfg")
+    ) || is_requirements_file(path)
+}
+
+/// Distribution names compare case-insensitively with runs of `.`, `-`, and
+/// `_` treated as one `-`.
+pub(crate) fn normalize_distribution_name(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    for character in name.chars().flat_map(char::to_lowercase) {
+        if !matches!(character, '.' | '_' | '-') {
+            normalized.push(character);
+        } else if !normalized.ends_with('-') {
+            normalized.push('-');
+        }
+    }
+    normalized
+}
+
+/// Normalized names of the declared dependencies, or `None` when the worker
+/// would reject the manifest.
+pub(crate) fn parse_declared_dependencies(path: &str, text: &str) -> Option<BTreeSet<String>> {
+    // The worker drops a byte order mark and normalizes line ends on reading.
+    let text = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let requirements = match path.rsplit('/').next() {
+        Some("pyproject.toml") => pyproject_requirements(&text)?,
+        Some("setup.cfg") => setup_cfg_requirements(&text),
+        _ => text.lines().map(str::to_owned).collect(),
+    };
+    Some(
+        requirements
+            .iter()
+            .filter_map(|requirement| distribution_name(requirement))
+            .map(normalize_distribution_name)
+            .collect(),
+    )
+}
+
+fn pyproject_requirements(text: &str) -> Option<Vec<String>> {
+    let value = toml::from_str::<toml::Value>(text).ok()?;
+    let mut requirements = Vec::new();
+    if let Some(dependencies) = value
+        .get("project")
+        .and_then(|project| project.get("dependencies"))
+    {
+        for dependency in dependencies.as_array()? {
+            requirements.push(dependency.as_str()?.to_owned());
+        }
+    }
+    if let Some(dependencies) = value
+        .get("tool")
+        .and_then(|tool| tool.get("poetry"))
+        .and_then(|poetry| poetry.get("dependencies"))
+    {
+        requirements.extend(
+            dependencies
+                .as_table()?
+                .keys()
+                .filter(|name| !name.eq_ignore_ascii_case("python"))
+                .cloned(),
+        );
+    }
+    Some(requirements)
+}
+
+/// `install_requires` of `[options]`: the value on its own line and every line
+/// that continues it by being indented deeper than the option.
+fn setup_cfg_requirements(text: &str) -> Vec<String> {
+    let mut requirements = Vec::new();
+    let mut in_options = false;
+    let mut in_value = false;
+    let mut option_indent = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if option_indent.is_some_and(|option| indent > option) {
+            if in_value {
+                requirements.push(trimmed.to_owned());
+            }
+            continue;
+        }
+        if let Some(section) = trimmed.strip_prefix('[') {
+            in_options = section.split(']').next() == Some("options");
+            option_indent = None;
+            continue;
+        }
+        option_indent = Some(indent);
+        let (key, value) = trimmed.split_once(['=', ':']).unwrap_or((trimmed, ""));
+        in_value = in_options && key.trim().eq_ignore_ascii_case("install_requires");
+        if in_value {
+            requirements.push(value.to_owned());
+        }
+    }
+    requirements
+}
+
+/// The name at the start of a requirement, or `None` for comments, options,
+/// URLs, and anything else that does not start with a distribution name.
+fn distribution_name(requirement: &str) -> Option<&str> {
+    let requirement = requirement.trim();
+    let end = requirement
+        .find(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
+        })
+        .unwrap_or(requirement.len());
+    let (name, rest) = requirement.split_at(end);
+    let is_separated = rest
+        .chars()
+        .next()
+        .is_none_or(|next| " \t[(@=<>!~;".contains(next));
+    let is_edge = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
+    (is_separated && is_edge(name.as_bytes().first()) && is_edge(name.as_bytes().last()))
+        .then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn declared(path: &str, text: &str) -> Vec<String> {
+        parse_declared_dependencies(path, text)
+            .expect("valid manifest")
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn issue_829_pyproject_reads_project_and_poetry_dependencies() {
+        assert_eq!(
+            declared(
+                "api/pyproject.toml",
+                r#"
+[project]
+dependencies = ["Alpha_Lib[extra]>=1 ; python_version > '3'", "beta.lib @ https://example.test/b.whl"]
+[project.optional-dependencies]
+extra = ["not-read"]
+[tool.poetry.dependencies]
+python = "^3.11"
+gamma = "1"
+"#
+            ),
+            ["alpha-lib", "beta-lib", "gamma"]
+        );
+        assert!(declared("pyproject.toml", "[build-system]\n").is_empty());
+        for invalid in [
+            "[project\n",
+            "[project]\ndependencies = 'a'\n",
+            "[project]\ndependencies = [1]\n",
+        ] {
+            assert!(parse_declared_dependencies("pyproject.toml", invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn issue_829_setup_cfg_reads_only_install_requires_of_options() {
+        assert_eq!(
+            declared(
+                "setup.cfg",
+                "[metadata]\ninstall_requires = wrong\n[options]\nInstall_Requires = inline\n    alpha>=1\n    # comment\n\n    beta\npackages = find:\n    not-a-dependency\n[options.extras_require]\ndev =\n    extra\n"
+            ),
+            ["alpha", "beta", "inline"]
+        );
+        assert_eq!(
+            declared(
+                "setup.cfg",
+                "[options]\n  packages = find:\n  install_requires =\n    alpha\n  zip_safe = no\n"
+            ),
+            ["alpha"]
+        );
+    }
+
+    #[test]
+    fn issue_829_requirements_skip_lines_without_a_distribution_name() {
+        assert_eq!(
+            declared(
+                "requirements-dev.txt",
+                "# comment\n-r base.txt\n--hash=sha256:0\nhttps://example.test/a.whl\n./local\nalpha==1  # note\nBeta__Lib\ntrailing-\n\n"
+            ),
+            ["alpha", "beta-lib"]
+        );
+    }
+
+    #[test]
+    fn issue_829_manifests_may_start_with_a_byte_order_mark_and_use_any_line_end() {
+        for (path, text) in [
+            ("requirements.txt", "\u{feff}alpha==1\r\nbeta\rgamma\r\n"),
+            (
+                "setup.cfg",
+                "\u{feff}[options]\r\ninstall_requires =\r\n  alpha\r\n  beta\r  gamma\r\n",
+            ),
+            (
+                "pyproject.toml",
+                "\u{feff}[project]\r\ndependencies = [\"alpha\",\r\n  \"beta\",\r\"gamma\"]\r\n",
+            ),
+        ] {
+            assert_eq!(declared(path, text), ["alpha", "beta", "gamma"], "{path}");
+        }
+    }
+
+    #[test]
+    fn issue_829_manifest_names_match_the_worker_inventory() {
+        for path in [
+            "pyproject.toml",
+            "api/setup.cfg",
+            "requirements/x/requirements-dev.txt",
+        ] {
+            assert!(is_python_manifest(path), "{path}");
+        }
+        for path in [
+            "requirements/dev.txt",
+            "setup.py",
+            "package.json",
+            "Cargo.toml",
+        ] {
+            assert!(!is_python_manifest(path), "{path}");
+        }
+    }
+}

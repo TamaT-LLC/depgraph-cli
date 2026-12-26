@@ -57,7 +57,8 @@ pub use diff::{
 };
 pub use graph_rows::GraphRecordIdentity;
 pub use health_dependency::{
-    DEFAULT_MANIFEST_PATHS, HealthDependencyUsage, health_package_name, is_health_go_node,
+    DEFAULT_MANIFEST_PATHS, HealthDependencyUsage, RUST_MACRO_SITE_KINDS, WEB_IMPORT_SITE_KINDS,
+    health_package_name, is_health_go_node, web_import_package_name,
 };
 pub use health_range::{
     CountingHealthWorkBudget, HEALTH_RANGE_ESTIMATE_PER_EDGE, HEALTH_RANGE_ESTIMATE_PER_GO_PROFILE,

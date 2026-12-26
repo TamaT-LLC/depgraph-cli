@@ -1229,6 +1229,55 @@ test("Yarn classic and Berry lock scalars preserve quoted and unquoted versions"
   assert.equal(versions(modern).get("modern-quoted"), "1.2.3");
 });
 
+test("pnpm aliases of one package share its node, and the sites keep each alias", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-alias-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const imported = (name: string, specifier: string, version: string) => `      ${name}:\n        specifier: '${specifier}'\n        version: '${version}'\n`;
+  const sources: Record<string, string> = {
+    "package.json": JSON.stringify({
+      name: "app",
+      version: "1.0.0",
+      packageManager: "pnpm@10.33.0",
+      dependencies: { core: "catalog:", "core-next": "npm:other-core@8.4.0", "other-core": "^7.0.0", "core-unlocked": "npm:other-core@8.4.0" },
+    }),
+    "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+${imported("core", "catalog:", "other-core@8.4.0")}${imported("core-next", "npm:other-core@8.4.0", "other-core@8.4.0")}${imported("other-core", "^7.0.0", "7.2.0")}
+packages:
+
+  other-core@7.2.0:
+    resolution: {integrity: sha512-a}
+
+  other-core@8.4.0:
+    resolution: {integrity: sha512-b}
+`,
+    "src/index.ts": 'import { a } from "core";\nimport { b } from "core-next/plugin";\nimport { c } from "other-core";\nexport const all = [a, b, c];\n',
+    "node_modules/core/package.json": JSON.stringify({ name: "other-core", version: "8.4.0", exports: "./index.js" }),
+    "node_modules/core/index.js": "export const a = 1;\n",
+  };
+  for (const [relative, source] of Object.entries(sources)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+
+  const { events } = await run("pnpm-aliases", root);
+  const nodes = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node]));
+  const targetsOf = (kind: string) => Object.fromEntries(events
+    .filter((event) => event.site?.kind === kind)
+    .map(({ site }) => [site.specifier, site.target_ids.map((id: string) => [nodes.get(id)?.locator, nodes.get(id)?.properties.name])]));
+  const next = [["package://pnpm:other-core@8.4.0", "other-core"]];
+  const stable = [["package://pnpm:other-core@7.2.0", "other-core"]];
+  const { "core-unlocked": unlocked, ...declared } = targetsOf("package_dependency");
+  assert.deepEqual(declared, { core: next, "core-next": next, "other-core": stable });
+  // Without an importer entry, only the manifest says what the alias is.
+  assert.deepEqual(unlocked, [["package://pnpm:core-unlocked@npm:other-core@8.4.0", "core-unlocked"]]);
+  assert.deepEqual(targetsOf("import"), { core: next, "core-next/plugin": next, "other-core": stable });
+});
+
 test("workspace package selection respects explicit local references and incompatible external locks", async (context) => {
   const parent = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-workspace-selection-"));
   context.after(async () => rm(parent, { recursive: true, force: true }));

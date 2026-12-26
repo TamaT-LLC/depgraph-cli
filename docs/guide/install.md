@@ -5,11 +5,12 @@
 [README](../../README.md)には最短の導入コマンドだけを載せています。
 このガイドでは、配布経路ごとの導入方法、アーカイブの検証、ソースからのビルドを説明します。
 
-以下のダウンロード例は、公開済みの `v0.6.4` を使います。
+以下のダウンロード例は、公開済みの `v0.8.0` を使います。
 
 ## 対応ターゲット
 
-`v0.6.4`は、Linux x86-64、Linux ARM64、macOS Apple Silicon、Windows x86-64の4ターゲットを提供します。
+`v0.8.0`は、Linux x86-64、Linux ARM64、macOS Apple Silicon、Windows x86-64の4ターゲットを提供します。
+macOSではGoワーカーをGo 1.27でビルドするため、macOS 13以降が必要です。
 Intel macOSには対応していません。
 公式Releaseと公開後証跡がそろった版を使ってください。
 
@@ -30,6 +31,7 @@ tapを追加済みで信頼設定がない場合は、先に`brew trust --formul
 Node.js 24系と、ワーカー・schema・ライセンスを含む公式パッケージが入ります。
 HomebrewのNode.jsが検証済みの`24.18.0`と異なる場合、Web解析は診断付きのbest-effortになります。
 Go / Rustの解析には、対象プロジェクトのツールチェーンとオフラインの依存関係が必要です。
+Pythonの静的解析にはPATH上の`python3`（3.11以降）を使います（外部パッケージや仮想環境は不要で、Windowsでは非対応です）。
 `depgraph-mcp`の起動には、後述する同じ版・ターゲットのcompiler packも必要です。
 公開・更新の手順は[Homebrewリリース手順](../50_test/homebrew-release-procedure.md)を参照してください。
 
@@ -58,7 +60,7 @@ npm版のランチャーにはNode.js 24以上が必要です。
 macOSまたはLinuxでは、GitHub CLIでアーカイブとチェックサムを取得できます。
 
 ```sh
-VERSION=0.6.4
+VERSION=0.8.0
 TARGET=aarch64-apple-darwin
 ARCHIVE="depgraph-${VERSION}-${TARGET}.tar.gz"
 
