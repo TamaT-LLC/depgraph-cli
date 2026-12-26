@@ -8,7 +8,7 @@
 ## 結論
 
 PR に「この変更で影響を受けるルートとパッケージ」を根拠つきで自動コメントする Action を、現行の CLI だけで試作できる。
-既定では depgraph 0.7.8 を取得し、`impact-mode: changed-set` で変更ファイル全体の影響を 1 回の `depgraph impact --changed=<merge-base> --json` で調べる。
+既定では depgraph 0.8.0 を取得し、`impact-mode: changed-set` で変更ファイル全体の影響を 1 回の `depgraph impact --changed=<merge-base> --json` で調べる。
 古い CLI がセレクターを要求する場合、scan を `attempt:` で読む場合、またはサービスのリソース上限を超えた場合は、警告を出してファイル単位の `per-file` に切り替える。
 
 fork PR では `pull_request_target` を使わない。
@@ -154,7 +154,7 @@ per-file との違いは 2 つある。
 切り替えた場合は `impact_mode.used` が `per-file` になり、`max-files` の上限が適用される。
 
 - 取得した depgraph が、セレクター省略の `impact --changed` に対応していない（v0.6.4 など）。判定はバージョン番号ではなく機能で行う。`depgraph impact --help` の Usage 行で、セレクターが `[SELECTOR]`（省略可）か `<SELECTOR>`（必須）かを見る（`supportsChangedSetImpact`）。main からビルドしたバイナリは、次のリリースまで前のバージョン番号を名乗るためである。念のため、呼び出しが clap の「必須引数が無い」エラー（exit 2）を返したときも同じく戻す。
-- scan が部分結果（exit 3）や strict 違反（exit 1）で、`--scan-id=attempt:<scan_id>` でしか読めない。`impact --changed` は current snapshot でしか動かない（`service_graph.rs` の `impact_changed_set` が `is_current()` 以外を `InvalidInput` にする）。per-file は `--changed` を使わないので attempt を読める。
+- scan が部分結果（exit 3）や strict 違反（exit 1）で、`--scan-id=attempt:<scan_id>` でしか読めない。現行 CLI（v0.8.0 以降）の `service_graph.rs` は `attempt:` スナップショットでも `impact --changed` を許可するが、Action は非対応の旧 CLI との互換性を保つため `per-file` へフォールバックする（`collect.mjs` の `resolveImpactMode`）。
 - 呼び出しが exit 3 の上限超過（`request exhausted a service resource limit`）で終わった。現行の `path_node_index_cancellable` は、変更パスとそれに一致した索引項目を作業量に数える。snapshot の全レコード数だけで上限超過が決まるわけではない。
 
 ## Action の入出力
@@ -166,7 +166,7 @@ per-file との違いは 2 つある。
 | `base-ref` | 比較元。PR の `base.sha` を推奨する。merge-base を取るため `fetch-depth: 0` か、base までの履歴が要る |
 | `strict` | true で `scan --strict`。exit 1 はコメントで報告するだけで、ジョブは落とさない |
 | `profiles` | 改行区切りで `impact` の `--profile` に渡す。scan 側のプロファイル指定は CLI の不足機能（後述） |
-| `version` / `depgraph-path` | 使う CLI のバージョン（既定 `0.7.8`）、または用意済みバイナリのパス。後者を指定すると取得しない |
+| `version` / `depgraph-path` | 使う CLI のバージョン（既定 `0.8.0`）、または用意済みバイナリのパス。後者を指定すると取得しない |
 | `impact-mode` | `changed-set`（既定）は変更集合を一括で照会する。`per-file` を指定すると最初からファイルごとに照会する。それ以外の値は Validate inputs で exit 2 |
 | `max-files` / `max-nodes` / `max-edges` | per-file で照会するファイル数の上限（既定 200。フォールバック時も適用）と、`impact` の探索上限。探索上限は CLI と同じ 1〜1,000,000 で、範囲外は collect の開始前に失敗させる |
 | `post-comment` / `github-token` | 同一リポジトリの PR で、同じジョブからコメントするとき（既定は false）。トークンに `pull-requests: write` が要る。`github-token` はリリース取得にも使う |
@@ -295,7 +295,7 @@ PR の作者がパスやノード名を通じて、リンクやメンション�
 </details>
 
 ---
-<sub>depgraph 0.7.8 による静的解析の結果です。プロジェクトのコードは実行していません。 base 89abcde → head 0123abc</sub>
+<sub>depgraph 0.8.0 による静的解析の結果です。プロジェクトのコードは実行していません。 base 89abcde → head 0123abc</sub>
 ````
 
 コメントの上限は 65536 文字だが、実装は余裕を見て 60000 文字を上限にしている。
@@ -380,7 +380,7 @@ CLI との結合は、Action の `version` 入力で CLI のバージョンを�
 
 優先度の高い順に並べる。1 番は対応済みで、2 番と 3 番が入れば試作の補正の大半が要らなくなる。
 
-1. 変更集合全体を起点にする `impact --changed`（セレクター省略）は v0.7.0 で公開され、Action の既定になった。`--scan-id=attempt:` と組み合わせられないことと、変更ファイル自身が別の変更から届くことを depth 0 以外で表せないことが課題として残る。
+1. 変更集合全体を起点にする `impact --changed`（セレクター省略）は v0.7.0 で公開され、Action の既定になった。`--scan-id=attempt:` との組み合わせは v0.8.0 の CLI（`service_graph.rs`）で許可された（Action 側は旧 CLI との互換維持のため引き続き `per-file` にフォールバックする）。変更ファイル自身が別の変更から届くことを depth 0 以外で表せないことが課題として残る。
 2. 完全一致のファイルセレクター（`file:` など）、またはサフィックス一致のフォールバックを無効にするオプション。
 3. strict 違反や部分結果の scan に対する impact。`attempt:` を自動で参照するか、採用する scan id を明示できるようにする。Action は現在、`per-file` で `--scan-id=attempt:<scan_id>` を指定する。
 4. 上限超過や部分結果でも `complete=false` で結果を返し、ドキュメントとの食い違いを解消する。部分結果時、Go のファイル単位 impact が import 先へ伝わらない問題も含む。
@@ -407,9 +407,9 @@ CLI との結合は、Action の `version` 入力で CLI のバージョンを�
 
 ## `changed-set` への既定の切り替え手順
 
-`action.yml` の既定値は `version: "0.7.8"` と `impact-mode: changed-set` に切り替えた。次の手順で確認する。
+`action.yml` の既定値は `version: "0.8.0"` と `impact-mode: changed-set` に切り替えた。次の手順で確認する。
 
-1. [v0.7.8 のリリース](https://github.com/TamaT-LLC/depgraph-cli/releases/tag/v0.7.8) で対応する target の `.tar.gz` と同名の `.tar.gz.sha256` を確認する。`DEPGRAPH_VERSION=0.7.8 bash .github/actions/pr-impact/install.sh` で取得とチェックサム検証を行い、`depgraph 0.7.8` と表示されることを確かめる。
+1. [v0.8.0 のリリース](https://github.com/TamaT-LLC/depgraph-cli/releases/tag/v0.8.0) で対応する target の `.tar.gz` と同名の `.tar.gz.sha256` を確認する。`DEPGRAPH_VERSION=0.8.0 bash .github/actions/pr-impact/install.sh` で取得とチェックサム検証を行い、`depgraph 0.8.0` と表示されることを確かめる。
 2. `node --test scripts/tests/pr-impact.test.mjs` と `cargo xtask test` を実行する。Action の既定値と、`collectReport` が `impactMode` 省略時に一括照会し、`per-file` 指定時にファイルごとに照会することを検証する。
 3. このリポジトリの dry-run は Action を base から取得する。マージ後の最初の PR で Step Summary の件数と artifact の `report.json` を照合する。`impact_mode.requested` と通常時の `used` は `changed-set` になる。`used` が `per-file` なら、警告と `fallback_reason` を確認する。
 
