@@ -986,7 +986,16 @@ function addLockInstance(result: Map<string, LockInstance[]>, name: string, vers
 
 /** The keys of an `overrides` object at any depth, as npm nests them. */
 function nestedKeys(value: unknown): string[] {
-  return objectEntries(value).flatMap(([key, nested]) => [key, ...nestedKeys(nested)]);
+  const keys: string[] = [];
+  // Not recursive, because the manifest sets the depth. The loop also visits what it adds.
+  const pending = [value];
+  for (const current of pending) {
+    for (const [key, nested] of objectEntries(current)) {
+      keys.push(key);
+      pending.push(nested);
+    }
+  }
+  return keys;
 }
 
 /**
@@ -1081,7 +1090,8 @@ function bunInstallName(key: string): string {
 }
 
 /** The directory in `name@workspace:directory`, as Bun and Yarn write it. */
-function linkedDirectory(resolution: string): string | null {
+function linkedDirectory(resolution: unknown): string | null {
+  if (typeof resolution !== "string") return null;
   return resolution.match(/^(?:@[^/]+\/)?[^@/]+@workspace:(.+)$/u)?.[1] ?? null;
 }
 
@@ -1089,7 +1099,7 @@ function linkedDirectory(resolution: string): string | null {
 function bunLinkedPackages(source: string): LinkedPackages {
   const lock = source.includes("@workspace:") ? parseStaticJsonc(source) : null;
   const installs = objectEntries(lock?.packages).map(([key, entry]) => (
-    { key, name: bunInstallName(key), workspacePath: linkedDirectory(Array.isArray(entry) ? String(entry[0]) : "") }
+    { key, name: bunInstallName(key), workspacePath: linkedDirectory(Array.isArray(entry) ? entry[0] : null) }
   ));
   return linkedPackagesOf(installs, lockedImporters(objectEntries(lock?.workspaces)));
 }
