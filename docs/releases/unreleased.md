@@ -28,4 +28,12 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `package-lock.json` と `npm-shrinkwrap.json` の `packages` で、import 元のパッケージに最も近い `node_modules` にあるものだけを `exact` にします（#728）。これまでは、同じ版が 2 か所に入っていると、使わないほうの置き場所も候補に残していました。`npm:` の別名の依存も、同じ規則で `exact` になります。
 - ルートの `package.json` の `overrides` で、宣言した範囲の外の版に固定した依存も、lockfile にある版に結び付けます。理由は `package_instance_from_lockfile_override` です。これまでは `npm:ms@^2.1.0` のように、宣言の範囲を版にした、実在しないパッケージを出していました。範囲に合う版を選んだときの理由は `package_instance_from_lockfile_importer` です。
-- `package.json` の範囲を変えたあとに lockfile を更新していないとき、範囲に合う同じ名前のパッケージが workspace にあるとき、lockfileVersion 1 のときの扱いは変わりません。`overrides` にあるパッケージは、`overrides` のすべての値が lockfile の版と合わなければ、この規則を使いません。どの import 元のどの範囲に向けた値かは見分けません。`<=2` や `1.0.0 - 2.0.0` のように読めない範囲は、合うものとして扱います。
+- `package.json` の範囲を変えたあとに lockfile を更新していないとき、範囲に合う同じ名前のパッケージが workspace にあるとき、lockfileVersion 1 のときの扱いは変わりません。その import 元の依存に届く `overrides` の値が、どれも lockfile の版と合わないときも同じです。`<=2` や `1.0.0 - 2.0.0` のように読めない範囲は、合うものとして扱います。`name@^1` のように範囲の付いた鍵の値は、宣言した範囲の外の版を選ぶ根拠にだけ使います。
+
+## Bun の lockfile が記録したパッケージを 1 件に決める
+
+- `bun.lock` を構造で読み、`packages` の鍵（`packages/app` の名前が `app` なら `app/is-number`、なければ `is-number`）が指すものだけを `exact` にします（#729）。`catalog:`、`npm:` の別名、`overrides` か `resolutions` で範囲の外の版に固定した依存も 1 件に決まります。これまでは、同じ名前のすべての版を候補にしたり、`bun:ms@^2.1.0` のように実在しないパッケージを出したりしていました。
+- `npm:` の別名のロケーターは `bun:num6@npm:is-number@6.0.0` のように、別名、実際の名前、版を並べた形です。
+- `overrides` の鍵 `"is-odd@^3"` を、版が `^3` のパッケージとして数えなくなりました。
+- `package.json` の範囲、`catalog`、`overrides` を変えたあとに `bun.lock` を更新していないときは、npm と同じく、この規則では決めません。
+- JSON（コメントと末尾のカンマを許す）として読めない `bun.lock` は、`web.lockfile_invalid` として報告します。
