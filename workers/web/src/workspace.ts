@@ -1142,9 +1142,9 @@ function npmPlacedInstall(
   return [[pnpmImporterKey(importer, name), { importerName, name, range: installRange, instance, isOverridden }]];
 }
 
-/** npm leaves out a name that is the same as the directory. */
+/** npm leaves out a name that is the same as the directory, such as `packages/@scope/name`. */
 function npmImporterName(importer: string, manifest: unknown): string {
-  return isJsonObject(manifest) && typeof manifest.name === "string" ? manifest.name : path.posix.basename(importer);
+  return isJsonObject(manifest) && typeof manifest.name === "string" ? manifest.name : trailingPackageName(importer);
 }
 
 function npmPlacedInstalls(entries: readonly [string, unknown][], importers: LockedImporters): PlacedInstalls {
@@ -1158,11 +1158,23 @@ function npmLocator(name: string, version: string, location: string): string {
   return `npm:${name}@${version}#${normalizeRelative(location)}`;
 }
 
-/** The values in npm's `overrides` for `name` or `name@range`, whether or not the range is the declared one. */
-function overrideValues(overrides: unknown, name: string): unknown[] {
-  return objectEntries(overrides).flatMap(([selector, value]) => (
-    parsePnpmOverrideSelector(selector).name === name ? [value] : []
-  ));
+interface NpmOverride {
+  readonly selector: PnpmOverrideSelector;
+  readonly value: unknown;
+}
+
+/** The entries of npm's `overrides` for `name` or `name@range`. */
+function npmOverridesOf(overrides: unknown, name: string): NpmOverride[] {
+  return objectEntries(overrides)
+    .map(([key, value]) => ({ selector: parsePnpmOverrideSelector(key), value }))
+    .filter(({ selector }) => selector.name === name);
+}
+
+/** The range that an override gives, or `undefined` for one that only changes what the package itself depends on. */
+function npmOverrideRange({ selector, value }: NpmOverride): string | undefined {
+  // Without `.`, npm keeps the range of the key.
+  const range = isJsonObject(value) ? value["."] ?? selector.range : value;
+  return typeof range === "string" ? range : undefined;
 }
 
 /** Reads `$name`, which stands for the range that the root manifest declares. */
@@ -1170,13 +1182,14 @@ function dereferenced(range: string, manifest: Record<string, unknown>): string 
   return range.startsWith("$") ? dependenciesOf(manifest).get(range.slice(1))?.installRange ?? range : range;
 }
 
-/** The ranges that overrides may give the importer's own dependency, at the top or below the importer. */
-function overrideRanges(manifest: Record<string, unknown>, { importerName, name }: PlacedInstall): string[] {
-  return [manifest.overrides, ...overrideValues(manifest.overrides, importerName)]
-    .flatMap((overrides) => overrideValues(overrides, name))
-    // One without its own range only changes what the package itself depends on.
-    .map((override) => isJsonObject(override) ? override["."] : override)
-    .flatMap((range) => typeof range === "string" ? [dereferenced(range, manifest)] : []);
+/** The ranges that overrides give the importer's own dependency, at the top or below the importer. */
+function overrideRanges(manifest: Record<string, unknown>, { importerName, name, range: installRange }: PlacedInstall): string[] {
+  const ofImporter = npmOverridesOf(manifest.overrides, importerName).map(({ value }) => value);
+  return [manifest.overrides, ...ofImporter]
+    .flatMap((overrides) => npmOverridesOf(overrides, name))
+    .filter(({ selector }) => selector.range === null || rangesShareVersion(selector.range, installRange))
+    .flatMap((override) => npmOverrideRange(override) ?? [])
+    .map((range) => dereferenced(range, manifest));
 }
 
 /**
@@ -1197,12 +1210,15 @@ function explainedInstalls(installs: PlacedInstalls = new Map(), manifest: Recor
 function isOutside(range: string, version: string): boolean {
   if (hasPartialBound(range)) return false;
   const expanded = expandPartialCaretsAndTildes(range);
-  // `semverSatisfies` does not read a prerelease in most ranges, but no range reaches one whose release is outside.
-  return (semverSatisfies(version, expanded) ?? semverSatisfies(version.replace(/[-+].*$/u, ""), expanded)) === false;
+  const accepts = semverSatisfies(version, expanded);
+  if (accepts !== null) return !accepts;
+  // A range that can be read without a prerelease in it admits none.
+  const release = version.replace(/[-+].*$/u, "");
+  return release !== version && semverSatisfies(release, expanded) !== null;
 }
 
-/** The name that the importer uses, which for an alias is not the name of the installed package. */
-function bunInstallName(key: string): string {
+/** The package name at the end of a path, such as `@scope/name` in `owner/@scope/name`. */
+function trailingPackageName(key: string): string {
   return key.match(/(?:@[^/]+\/)?[^/]+$/u)?.[0] ?? key;
 }
 
@@ -1212,11 +1228,11 @@ function workspaceProtocolPath(resolution: unknown): string | null {
   return resolution.match(/^(?:@[^/]+\/)?[^@/]+@workspace:(.+)$/u)?.[1] ?? null;
 }
 
-/** Bun names an install by its place, such as `owner/name`. */
+/** Bun names an install by its place, such as `owner/name`, with the name that the importer uses for an alias. */
 function bunLinkedPackages(source: string): LinkedPackages {
   const lock = source.includes("@workspace:") ? parseStaticJsonc(source) : null;
   const installs = objectEntries(lock?.packages).map(([key, entry]) => (
-    { key, name: bunInstallName(key), workspacePath: workspaceProtocolPath(Array.isArray(entry) ? entry[0] : null) }
+    { key, name: trailingPackageName(key), workspacePath: workspaceProtocolPath(Array.isArray(entry) ? entry[0] : null) }
   ));
   return linkedPackagesOf(installs, lockedImporters(objectEntries(lock?.workspaces)));
 }
