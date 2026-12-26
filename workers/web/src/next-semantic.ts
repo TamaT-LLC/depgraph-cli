@@ -783,6 +783,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const leadsToUnlinkedDefinition = ({ targets }: TypeScriptRawDependencyDelta["sites"][number]): boolean => targets.some((target) => (
     target.kind === "definition" && definitions.has(target.key) && !canBeComponent(target.key)
   ));
+  const renderedNamesByPath = new Map<string, ReadonlySet<string | null>>();
   // The loop below reports a relative import without a target, but no import by alias or package name.
   for (const site of input.dependencies.sites) {
     const context = routeContextByPath.get(site.evidence.relativePath);
@@ -790,7 +791,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     if (site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToUnlinkedDefinition(site)) continue;
     const { relativePath, startOffset, endOffset } = site.evidence;
     const source = input.sources.get(relativePath) ?? "";
-    if (!renderedComponentNames(context.metadata.sourceFile).has(site.localName)) continue;
+    const renderedNames = renderedNamesByPath.get(relativePath) ?? renderedComponentNames(context.metadata.sourceFile);
+    renderedNamesByPath.set(relativePath, renderedNames);
+    if (!renderedNames.has(site.localName)) continue;
     addDiagnostic({
       severity: "warning",
       code: "web.next_component_import_unresolved",
