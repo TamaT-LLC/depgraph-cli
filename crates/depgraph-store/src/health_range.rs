@@ -3,39 +3,46 @@
 //! The whole-snapshot health path materializes every node, edge, site, and
 //! evidence record before a single subject is analyzed. This module lets the
 //! core health analyzer plan a partition of the subject id space from SQL
-//! aggregates only, then load the inbound side of each range directly by
-//! target. Range boundaries are an execution partition, not a semantic one:
+//! aggregates only, then load each range with everything that targets its
+//! subjects. Range boundaries are an execution partition, not a semantic one:
 //! every subject still sees all of its inbound edges and sites regardless of
 //! which range the sources belong to, so a target used only from a later range
 //! is never mistaken for an unused subject.
 //!
 //! All loaders charge one budget step per materialized row through
 //! [`HealthWorkBudget`], so a caller can bound each phase independently and
-//! fail fast before a range is fully resident.
+//! stops before the records of a range are complete. The stored rows of the
+//! next ranges may wait in memory uncharged; [`HealthRangeReader`] bounds them
+//! by their size.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    CoverageRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord,
-    ProfileRecord, ScanRecord, SiteRecord, Store, incremental,
+    CoverageRecord, EdgeRecord, NodeRecord, ProfileMatrixRecord, ProfileRecord, ScanRecord,
+    SiteRecord, Store,
+    health_dependency::load_graph_without_records,
+    health_rows::HealthRangeReader,
+    incremental,
     profile_matrix::refresh_profile_matrix,
-    read::{EVIDENCE, evidence_record, load_profiles},
-    row_scan::RowBatch,
-    snapshot::load_completed_snapshot_record,
+    query_graph::IdTable,
+    read::{EDGES, NODES, SITES, edge_record, node_record, site_record},
+    row_scan::{RecordTable, RowCells, select_records, visit_rows},
+    snapshot::{load_completed_snapshot_record, load_scan_record},
 };
 
 /// Contract version of [`HealthRangePlan`] and of the digests derived from it.
 pub const HEALTH_RANGE_PLAN_CONTRACT_VERSION: &str = "depgraph-health-range-plan-v1";
 
 /// Node kinds that become health subjects.
-const SUBJECT_KINDS_SQL: &str = "('file', 'symbol', 'type')";
+pub(crate) const SUBJECT_KINDS: [&str; 3] = ["file", "symbol", "type"];
+pub(crate) const SUBJECT_KINDS_SQL: &str = "('file', 'symbol', 'type')";
 
 /// Estimated work per subject, inbound edge, inbound site, and Go profile.
 ///
@@ -217,6 +224,13 @@ pub struct HealthRange {
     pub split_reason: RangeSplitReason,
 }
 
+impl HealthRange {
+    /// About how many edges and sites reach the range.
+    pub(crate) fn expected_inbound_rows(&self) -> u64 {
+        self.inbound_edge_count + self.inbound_site_count
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthRangePlan {
@@ -331,102 +345,6 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
-}
-
-fn load_scan_record(connection: &Connection, scan_id: &str) -> Result<ScanRecord> {
-    connection
-        .query_row(
-            "SELECT id, root, status, strict, started_at, completed_at,
-                    project_code_executed, error, parent_snapshot_id, source_revision,
-                    health_policy_config_digest, health_analyzer_version,
-                    health_finding_contract_version
-               FROM scans WHERE id=?1",
-            [scan_id],
-            |row| {
-                Ok(ScanRecord {
-                    id: row.get(0)?,
-                    root: row.get(1)?,
-                    status: row.get(2)?,
-                    strict: row.get(3)?,
-                    started_at: row.get(4)?,
-                    completed_at: row.get(5)?,
-                    project_code_executed: row.get(6)?,
-                    error: row.get(7)?,
-                    parent_snapshot_id: row.get(8)?,
-                    source_revision: row.get(9)?,
-                    health_policy_config_digest: row.get(10)?,
-                    health_analyzer_version: row.get(11)?,
-                    health_finding_contract_version: row.get(12)?,
-                })
-            },
-        )
-        .optional()?
-        .with_context(|| format!("scan {scan_id} was not found"))
-}
-
-/// The coverage record a whole-snapshot load derives (`read::observed_coverage`),
-/// computed from SQL counts instead of materialized sites.
-fn observed_coverage_sql(
-    connection: &Connection,
-    scan_id: &str,
-    project_code_executed: bool,
-) -> Result<CoverageRecord> {
-    let stored = connection
-        .query_row(
-            "SELECT json FROM coverage WHERE scan_id=?1",
-            [scan_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|raw| serde_json::from_str::<CoverageRecord>(&raw))
-        .transpose()?;
-    let had_final_coverage = stored.is_some();
-    let mut coverage = stored.unwrap_or_else(|| CoverageRecord {
-        reasons: vec!["final worker coverage unavailable".to_owned()],
-        ..CoverageRecord::default()
-    });
-    (
-        coverage.dependency_sites,
-        coverage.resolved,
-        coverage.candidates,
-        coverage.external,
-        coverage.unresolved,
-    ) = connection.query_row(
-        "SELECT COUNT(*),
-                COALESCE(SUM(resolution_status='resolved'), 0),
-                COALESCE(SUM(resolution_status='candidates'), 0),
-                COALESCE(SUM(resolution_status='external'), 0),
-                COALESCE(SUM(resolution_status='unresolved'), 0)
-           FROM sites WHERE scan_id=?1",
-        [scan_id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        },
-    )?;
-    let (profiles, files, skipped): (u64, u64, u64) = connection.query_row(
-        "SELECT
-            (SELECT COUNT(*) FROM profiles WHERE scan_id=?1),
-            (SELECT COUNT(*) FROM file_coverage WHERE scan_id=?1),
-            (SELECT COALESCE(SUM(CASE WHEN skipped THEN 1 ELSE 0 END), 0)
-               FROM file_coverage WHERE scan_id=?1)",
-        [scan_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    coverage.profiles = profiles;
-    coverage.files_discovered = files;
-    coverage.files_skipped = skipped;
-    coverage.files_analyzed = files.saturating_sub(skipped);
-    coverage.project_code_executed |= project_code_executed;
-    if !had_final_coverage {
-        coverage.completeness.clear();
-    }
-    Ok(coverage)
 }
 
 fn analysis_plan_identity(
@@ -609,155 +527,132 @@ impl CountCursor<'_> {
     }
 }
 
-const SITE_TARGETS_TABLE: &str = "temp.health_site_targets";
+/// What one pass over the sites of a scan finds.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct SiteFacts {
+    sites: u64,
+    targets: u64,
+    manifest_sites: u64,
+    targetless_sites: u64,
+    /// Whether some site without targets is a candidate, unresolved, or of a
+    /// kind that loads dynamically.
+    targetless: HealthTargetlessSiteFlags,
+}
 
-fn has_site_target_projection(connection: &Connection, scan_id: &str) -> Result<Option<u64>> {
-    let existing = connection
+/// The facts that this connection has recorded for the scan, if any.
+fn recorded_site_facts(connection: &Connection, scan_id: &str) -> Result<Option<SiteFacts>> {
+    let is_recorded = connection
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='health_site_facts'",
+        )?
+        .exists([])?;
+    if !is_recorded {
+        return Ok(None);
+    }
+    connection
         .query_row(
-            "SELECT name FROM sqlite_temp_master WHERE type='table' AND name='health_site_targets_scan'",
-            [],
+            "SELECT facts_json FROM temp.health_site_facts WHERE scan_id=?1",
+            [scan_id],
             |row| row.get::<_, String>(0),
         )
-        .optional()?;
-    if existing.is_some() {
-        let current = connection
-            .query_row(
-                "SELECT scan_id, row_count FROM temp.health_site_targets_scan",
-                [],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
-            )
-            .optional()?;
-        if let Some((current_scan, rows)) = current
-            && current_scan == scan_id
-        {
-            return Ok(Some(rows));
-        }
-    }
-    Ok(None)
+        .optional()?
+        .map(|facts| Ok(serde_json::from_str(&facts)?))
+        .transpose()
 }
 
-/// Build (or reuse) the temporary `site_id -> target_id` projection for one
-/// scan. Sites store their targets as a JSON array without an index, so the
-/// projection turns per-range site fetches into index range scans.
+/// The number of site targets, if the site facts are recorded.
+#[cfg(test)]
+fn has_site_target_projection(connection: &Connection, scan_id: &str) -> Result<Option<u64>> {
+    Ok(recorded_site_facts(connection, scan_id)?.map(|facts| facts.targets))
+}
+
+/// Reads the site facts, hands every target to `on_target`, and records the
+/// facts for later requests on this connection.
 ///
-/// Every projected row is one step of `budget`; a budget failure drops the
-/// partial projection before the error is returned. A projection that already
-/// exists for `scan_id` is reused without charging; callers that must account
-/// for its rows (the planner) do so from the reported row count.
-fn ensure_site_target_projection(
+/// Every target is one step of `budget`, taken before it is handed over. When
+/// the budget fails, nothing is recorded.
+fn read_site_facts(
     connection: &Connection,
     scan_id: &str,
     budget: &mut dyn HealthWorkBudget,
-) -> Result<SiteTargetProjection> {
-    if let Some(rows) = has_site_target_projection(connection, scan_id)? {
-        return Ok(SiteTargetProjection { rows, reused: true });
-    }
-    connection.execute_batch(&format!(
-        "DROP TABLE IF EXISTS {SITE_TARGETS_TABLE};
-         DROP TABLE IF EXISTS temp.health_site_targets_scan;
-         CREATE TEMP TABLE health_site_targets (target_id TEXT NOT NULL, site_id TEXT NOT NULL);
-         CREATE TEMP TABLE health_site_targets_scan (scan_id TEXT NOT NULL, row_count INTEGER NOT NULL);"
-    ))?;
-    let inserted = match project_site_targets(connection, scan_id, budget) {
-        Ok(inserted) => inserted,
-        Err(error) => {
-            // Never leave a half-built projection behind; a later request
-            // would otherwise trust its row count.
-            let _ = release_site_target_projection(connection);
-            return Err(error);
-        }
-    };
+    on_target: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<SiteFacts> {
+    let facts = visit_site_facts(connection, scan_id, &mut |target_id, _| {
+        charge(budget)?;
+        on_target(target_id)
+    })?;
+    release_site_facts(connection)?;
     connection.execute_batch(
-        "CREATE INDEX temp.health_site_targets_target ON health_site_targets(target_id, site_id);",
+        "CREATE TEMP TABLE health_site_facts (scan_id TEXT NOT NULL, facts_json TEXT NOT NULL);",
     )?;
     connection.execute(
-        "INSERT INTO temp.health_site_targets_scan(scan_id, row_count) VALUES (?1, ?2)",
-        params![scan_id, inserted],
+        "INSERT INTO temp.health_site_facts(scan_id, facts_json) VALUES (?1, ?2)",
+        params![scan_id, serde_json::to_string(&facts)?],
     )?;
-    Ok(SiteTargetProjection {
-        rows: inserted,
-        reused: false,
-    })
+    Ok(facts)
 }
 
-struct SiteTargetProjection {
-    rows: u64,
-    /// The table already existed for this scan, so no row was charged.
-    reused: bool,
-}
-
-#[derive(Deserialize)]
-struct BorrowedTargetId<'a>(#[serde(borrow)] Cow<'a, str>);
-
-/// Fill the projection in primary-key order in a single streaming pass over
-/// `sites`. Each target row is charged to `budget` before insertion so an
-/// exhausted budget fails fast and rolls back the partial projection.
-fn project_site_targets(
+/// Passes over the sites of a scan and hands each of their targets to
+/// `on_target`, with the rowid of the site.
+pub(crate) fn visit_site_facts(
     connection: &Connection,
     scan_id: &str,
-    budget: &mut dyn HealthWorkBudget,
-) -> Result<u64> {
-    let mut scan_statement = connection.prepare(
-        "SELECT id, target_ids_json FROM sites
-          WHERE scan_id=?1
-          ORDER BY id",
+    on_target: &mut dyn FnMut(&str, i64) -> Result<()>,
+) -> Result<SiteFacts> {
+    let mut facts = SiteFacts::default();
+    visit_rows(
+        connection,
+        "sites",
+        "rowid, kind, resolution_status, target_ids_json",
+        scan_id,
+        &mut |row| {
+            let rowid = row.get(0)?;
+            let kind = row.get_ref(1)?.as_str()?;
+            let targets_before = facts.targets;
+            visit_site_targets(connection, row.get_ref(3)?.as_str()?, &mut |target_id| {
+                facts.targets += 1;
+                on_target(target_id, rowid)
+            })?;
+            facts.sites += 1;
+            facts.manifest_sites += u64::from(MANIFEST_SITE_KINDS.contains(&kind));
+            if facts.targets == targets_before {
+                let resolution_status = row.get_ref(2)?.as_str()?;
+                facts.targetless_sites += 1;
+                facts.targetless.candidate |= resolution_status == "candidates";
+                facts.targetless.unresolved |= resolution_status == "unresolved";
+                facts.targetless.dynamic |= matches!(kind, "dynamic_import" | "dynamic-load");
+            }
+            Ok(())
+        },
     )?;
-    let mut insert_statement = connection.prepare(&format!(
-        "INSERT INTO {SITE_TARGETS_TABLE}(target_id, site_id) VALUES (?1, ?2)"
-    ))?;
-    let mut fallback_count_statement = connection.prepare("SELECT json_array_length(?1)")?;
-    let mut fallback_insert_statement = connection.prepare(&format!(
-        "INSERT INTO {SITE_TARGETS_TABLE}(target_id, site_id)
-         SELECT CAST(target.value AS TEXT), ?2
-           FROM json_each(?1) AS target"
-    ))?;
-
-    connection.execute_batch("SAVEPOINT health_project_site_targets;")?;
-    let result = (|| -> Result<u64> {
-        let mut inserted = 0_u64;
-        let mut rows = scan_statement.query([scan_id])?;
-        while let Some(row) = rows.next()? {
-            let site_id = row.get_ref(0)?.as_str()?;
-            let target_ids_json = row.get_ref(1)?.as_str()?;
-            if target_ids_json == "[]" {
-                continue;
-            }
-            if let Ok(targets) = serde_json::from_str::<Vec<BorrowedTargetId<'_>>>(target_ids_json)
-            {
-                for target in &targets {
-                    charge(budget)?;
-                    insert_statement.execute(params![target.0.as_ref(), site_id])?;
-                    inserted += 1;
-                }
-            } else {
-                let count = fallback_count_statement
-                    .query_row([target_ids_json], |row| row.get::<_, Option<u64>>(0))?
-                    .unwrap_or(0);
-                for _ in 0..count {
-                    charge(budget)?;
-                }
-                inserted +=
-                    fallback_insert_statement.execute(params![target_ids_json, site_id])? as u64;
-            }
-        }
-        Ok(inserted)
-    })();
-    match result {
-        Ok(inserted) => {
-            connection.execute_batch("RELEASE SAVEPOINT health_project_site_targets;")?;
-            Ok(inserted)
-        }
-        Err(error) => {
-            let _ = connection.execute_batch(
-                "ROLLBACK TO SAVEPOINT health_project_site_targets;
-                 RELEASE SAVEPOINT health_project_site_targets;",
-            );
-            Err(error)
-        }
-    }
+    Ok(facts)
 }
 
-/// Planner-side budget: counts projected rows toward `planner_rows` and polls
+/// Hands every element of a site's `target_ids_json` to `visit`.
+pub(crate) fn visit_site_targets(
+    connection: &Connection,
+    target_ids_json: &str,
+    visit: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct TargetId<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    if target_ids_json == "[]" {
+        return Ok(());
+    }
+    if let Ok(target_ids) = serde_json::from_str::<Vec<TargetId<'_>>>(target_ids_json) {
+        return target_ids.iter().try_for_each(|id| visit(&id.0));
+    }
+    let mut statement =
+        connection.prepare_cached("SELECT CAST(value AS TEXT) FROM json_each(?1)")?;
+    let mut rows = statement.query([target_ids_json])?;
+    while let Some(row) = rows.next()? {
+        visit(row.get_ref(0)?.as_str()?)?;
+    }
+    Ok(())
+}
+
+/// Planner-side budget: counts site targets toward `planner_rows` and polls
 /// cancellation at the same 4,096-row cadence as the rest of the planner.
 struct PlannerRowBudget<'a> {
     rows_read: &'a mut u64,
@@ -778,317 +673,46 @@ impl HealthWorkBudget for PlannerRowBudget<'_> {
     }
 }
 
-fn release_site_target_projection(connection: &Connection) -> Result<()> {
-    connection.execute_batch(&format!(
-        "DROP TABLE IF EXISTS {SITE_TARGETS_TABLE};
-         DROP TABLE IF EXISTS temp.health_site_targets_scan;"
-    ))?;
+fn release_site_facts(connection: &Connection) -> Result<()> {
+    connection.execute_batch("DROP TABLE IF EXISTS temp.health_site_facts;")?;
     Ok(())
 }
 
-fn node_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(String, String, String, String, String)> {
-    Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?,
-        row.get::<_, String>(4)?,
-    ))
-}
-
-fn finish_node(
-    (id, kind, locator, display_name, properties): (String, String, String, String, String),
-) -> Result<NodeRecord> {
-    Ok(NodeRecord {
-        id,
-        kind,
-        locator,
-        display_name,
-        properties: serde_json::from_str(&properties)?,
-    })
-}
-
-const NODE_COLUMNS: &str = "id, kind, locator, display_name, properties_json";
-const EDGE_COLUMNS: &str = "id, site_id, source, target, kind, phase, environment, profile_id,
-                resolution_status, precision, condition_json, generated";
-const SITE_COLUMNS: &str = "id, source, kind, specifier, profile_id, resolution_status, precision,
-                condition_json, target_ids_json, reason";
-
-const DEPENDENCY_SITE_KINDS_SQL: &str = "('cargo_dependency', 'module_requirement',
-    'package_dependency', 'package_peer_dependency', 'package_optional_dependency')";
-
-/// Edges other than a declaration or a structural relation.
-const USAGE_EDGE_SQL: &str =
-    "kind NOT IN ('depends_on', 'build_depends_on', 'contains', 'declares')";
-
-/// Sites of Rust macros and derives, which the worker does not expand.
-pub const RUST_MACRO_SITE_KINDS: &[&str] = &["macro_expansion", "proc_macro_expansion"];
-
-/// Import sites of the Web worker. The specifier is the module string, or the source
-/// text of a computed one.
-pub const WEB_IMPORT_SITE_KINDS: &[&str] = &[
-    "import",
-    "side_effect_import",
-    "type_import",
-    "type_import_equals",
-    "dynamic_import",
-    "require",
-    "reexport",
-    "type_reexport",
+/// The kinds of the sites that declare a dependency in a manifest.
+pub const MANIFEST_SITE_KINDS: [&str; 5] = [
+    "cargo_dependency",
+    "module_requirement",
+    "package_dependency",
+    "package_peer_dependency",
+    "package_optional_dependency",
 ];
 
-/// The npm package that a specifier names: `name` or `@scope/name` without a subpath.
-const NPM_PACKAGE_NAME_SQL: &str = "CASE WHEN specifier LIKE '@%'
-    THEN substr(specifier, 1, instr(specifier, '/')
-                + instr(substr(specifier, instr(specifier, '/') + 1) || '/', '/') - 1)
-    ELSE substr(specifier, 1, instr(specifier || '/', '/') - 1) END";
-
-fn dependency_string_property(key: &str) -> String {
+/// The subjects of a scan, found through the indexes alone.
+fn all_subjects_condition() -> String {
     format!(
-        "CASE WHEN json_type(properties_json, '$.{key}')='text'
-              THEN json_extract(properties_json, '$.{key}') END"
+        "scan_id=?1 AND +rowid IN (
+             SELECT rowid FROM nodes WHERE scan_id=?1 AND kind IN {SUBJECT_KINDS_SQL})"
     )
 }
 
-/// Mirrors the dependency analyzer's string-only package-name precedence.
-/// Differential core tests exercise this SQL path against the full analyzer.
-fn dependency_package_name_sql() -> String {
-    let go = ["import_path", "package_path", "module_path"]
-        .map(dependency_string_property)
-        .join(",");
-    let fallback = [
-        "name",
-        "package",
-        "package_name",
-        "module_path",
-        "import_path",
-    ]
-    .map(dependency_string_property)
-    .join(",");
-    format!(
-        "COALESCE(CASE WHEN json_extract(properties_json, '$.language')='go'
-                            OR json_extract(properties_json, '$.ecosystem')='go'
-                       THEN COALESCE({go}) END, {fallback})"
-    )
-}
-
-/// Manifest discovery observes every manifest_path; drift only consults
-/// hashes attached to those paths, the manifests that made a declaration, or
-/// the three default manifest names.
-/// Keep real representatives of distinct relevant observations, plus every
-/// declaration source/target, without materializing unrelated graph nodes.
-fn dependency_metadata_nodes_sql() -> String {
-    let manifest = dependency_string_property("manifest_path");
-    let path = dependency_string_property("path");
-    let hash = format!(
-        "COALESCE({}, {})",
-        dependency_string_property("content_hash"),
-        dependency_string_property("content_digest")
-    );
-    format!(
-        "WITH observations AS NOT MATERIALIZED (
-             SELECT id, {manifest} AS manifest_path, {path} AS path, {hash} AS content_hash
-               FROM nodes WHERE scan_id=?1
-         ), manifest_paths(path) AS (
-             SELECT manifest_path FROM observations WHERE manifest_path IS NOT NULL
-             UNION SELECT 'Cargo.toml' UNION SELECT 'go.mod' UNION SELECT 'package.json'
-             UNION SELECT evidence.path FROM sites JOIN evidence
-                       ON evidence.scan_id=sites.scan_id AND evidence.owner_type='site'
-                      AND evidence.owner_id=sites.id
-               WHERE sites.scan_id=?1 AND sites.kind IN {DEPENDENCY_SITE_KINDS_SQL}
-         ), relevant AS NOT MATERIALIZED (
-             SELECT id, manifest_path, content_hash,
-                    CASE WHEN content_hash IS NOT NULL AND path IN (SELECT path FROM manifest_paths)
-                         THEN path END AS hash_path
-               FROM observations
-         )
-         SELECT {NODE_COLUMNS} FROM nodes WHERE scan_id=?1 AND id IN (
-             SELECT MIN(id) FROM relevant WHERE manifest_path IS NOT NULL OR hash_path IS NOT NULL
-               GROUP BY manifest_path, content_hash, hash_path
-             UNION SELECT source FROM sites WHERE scan_id=?1 AND kind IN {DEPENDENCY_SITE_KINDS_SQL}
-             UNION SELECT CAST(target.value AS TEXT) FROM sites, json_each(target_ids_json) AS target
-               WHERE scan_id=?1 AND kind IN {DEPENDENCY_SITE_KINDS_SQL}
-         ) ORDER BY id"
-    )
-}
-
-type EdgeRow = (
-    String,
-    Option<String>,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    bool,
-);
-
-fn edge_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-    ))
-}
-
-fn finish_edge(row: EdgeRow) -> Result<EdgeRecord> {
-    let (
-        id,
-        site_id,
-        source,
-        target,
-        kind,
-        phase,
-        environment,
-        profile_id,
-        resolution_status,
-        precision,
-        condition,
-        generated,
-    ) = row;
-    Ok(EdgeRecord {
-        id,
-        site_id,
-        source,
-        target,
-        kind,
-        phase,
-        environment,
-        profile_id,
-        resolution_status,
-        precision,
-        condition: serde_json::from_str(&condition)?,
-        generated,
-    })
-}
-
-type SiteRow = (
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-);
-
-fn site_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SiteRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-    ))
-}
-
-fn finish_site(row: SiteRow) -> Result<SiteRecord> {
-    let (
-        id,
-        source,
-        kind,
-        specifier,
-        profile_id,
-        resolution_status,
-        precision,
-        condition,
-        target_ids,
-        reason,
-    ) = row;
-    Ok(SiteRecord {
-        id,
-        source,
-        kind,
-        specifier,
-        profile_id,
-        resolution_status,
-        precision,
-        condition: serde_json::from_str(&condition)?,
-        target_ids: serde_json::from_str(&target_ids)?,
-        reason,
-    })
-}
-
-fn query_nodes_charged(
+/// Hands the subject ids from `first` to `last` to `visit`, in order. It passes
+/// over all subjects of the scan, so it is for ranges that hold most of them.
+pub(crate) fn visit_subject_ids(
     connection: &Connection,
-    sql: &str,
-    parameters: &[&dyn rusqlite::ToSql],
-    budget: &mut dyn HealthWorkBudget,
-    out: &mut Vec<NodeRecord>,
+    scan_id: &str,
+    first: &str,
+    last: &str,
+    visit: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let mut statement = connection.prepare(sql)?;
-    let mut rows = statement.query(parameters)?;
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT id FROM nodes WHERE {} AND id BETWEEN ?2 AND ?3 ORDER BY id",
+        all_subjects_condition()
+    ))?;
+    let mut rows = statement.query([scan_id, first, last])?;
     while let Some(row) = rows.next()? {
-        charge(budget)?;
-        out.push(finish_node(node_from_row(row)?)?);
+        visit(row.get_ref(0)?.as_str()?)?;
     }
     Ok(())
-}
-
-fn query_edges_charged(
-    connection: &Connection,
-    sql: &str,
-    parameters: &[&dyn rusqlite::ToSql],
-    budget: &mut dyn HealthWorkBudget,
-    out: &mut Vec<EdgeRecord>,
-) -> Result<()> {
-    let mut statement = connection.prepare(sql)?;
-    let mut rows = statement.query(parameters)?;
-    while let Some(row) = rows.next()? {
-        charge(budget)?;
-        out.push(finish_edge(edge_from_row(row)?)?);
-    }
-    Ok(())
-}
-
-fn query_sites_charged(
-    connection: &Connection,
-    sql: &str,
-    parameters: &[&dyn rusqlite::ToSql],
-    budget: &mut dyn HealthWorkBudget,
-    out: &mut Vec<SiteRecord>,
-) -> Result<()> {
-    let mut statement = connection.prepare(sql)?;
-    let mut rows = statement.query(parameters)?;
-    while let Some(row) = rows.next()? {
-        charge(budget)?;
-        out.push(finish_site(site_from_row(row)?)?);
-    }
-    Ok(())
-}
-
-fn placeholders(count: usize) -> String {
-    let mut out = String::with_capacity(count * 3);
-    for index in 0..count {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push('?');
-    }
-    out
 }
 
 /// Planner bound: `rows_read` aggregate/index rows may not exceed
@@ -1206,7 +830,7 @@ impl Store {
         })? {
             let (kind, count) = row?;
             rows_read += 1;
-            if matches!(kind.as_str(), "file" | "symbol" | "type") {
+            if SUBJECT_KINDS.contains(&kind.as_str()) {
                 stats.subjects += count;
             }
             stats.nodes_by_kind.insert(kind, count);
@@ -1217,19 +841,6 @@ impl Store {
                     (SELECT COUNT(*) FROM evidence WHERE scan_id=?1)",
             [scan_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        (stats.sites, stats.targetless_sites, stats.manifest_sites) = connection.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN json_array_length(target_ids_json)=0 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN kind IN (
-                        'cargo_dependency', 'module_requirement',
-                        'package_dependency', 'package_peer_dependency',
-                        'package_optional_dependency'
-                    ) THEN 1 ELSE 0 END), 0)
-               FROM sites
-              WHERE scan_id=?1",
-            [scan_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         (stats.profiles, stats.go_profiles) = connection.query_row(
             "SELECT COUNT(*),
@@ -1257,69 +868,69 @@ impl Store {
         rows_read += 5;
         planner_check(cancelled, rows_read, planner_rows)?;
 
-        // Site targets are a JSON array without an index; project them once so
-        // both the planner and the range loader can seek by target id. The
-        // projection charges the planner budget row by row, so an input with
-        // more targets than the budget fails before the table is built.
-        let projection = {
-            let mut projection_budget = PlannerRowBudget {
+        // Site targets are a JSON array without an index, so they are counted in
+        // one pass. It charges the planner budget target by target, so an input
+        // with more targets than the budget fails early.
+        let mut site_targets = IdTable::default();
+        let mut sites_of_target = Vec::<u64>::new();
+        let site_facts = read_site_facts(
+            connection,
+            scan_id,
+            &mut PlannerRowBudget {
                 rows_read: &mut rows_read,
                 limit: planner_rows,
                 cancelled,
-            };
-            ensure_site_target_projection(connection, scan_id, &mut projection_budget)?
-        };
-        stats.site_targets = projection.rows;
-        if projection.reused {
-            // Account for the reused rows so a repeated plan on the same
-            // connection reports the same work and digest as the first one.
-            rows_read += projection.rows;
-        }
+            },
+            &mut |target_id| {
+                let target = site_targets.insert(target_id)?;
+                if target == sites_of_target.len() {
+                    sites_of_target.push(0);
+                }
+                sites_of_target[target] += 1;
+                Ok(())
+            },
+        )?;
+        stats.sites = site_facts.sites;
+        stats.targetless_sites = site_facts.targetless_sites;
+        stats.manifest_sites = site_facts.manifest_sites;
+        stats.site_targets = site_facts.targets;
         planner_check(cancelled, rows_read, planner_rows)?;
 
         let go_profile_cost = HEALTH_RANGE_ESTIMATE_PER_GO_PROFILE * stats.go_profiles;
         let cut_at = (limits.per_range_work / HEALTH_RANGE_ESTIMATE_SAFETY_DIVISOR).max(1);
 
         let mut subject_statement = connection.prepare(&format!(
-            "SELECT id,
-                    CASE WHEN kind='file'
-                          AND json_extract(properties_json, '$.language')='go'
-                         THEN 1 ELSE 0 END
-               FROM nodes
-              WHERE scan_id=?1 AND kind IN {SUBJECT_KINDS_SQL}
-              ORDER BY id"
+            "SELECT id, rowid IN (
+                    SELECT rowid FROM nodes
+                     WHERE scan_id=?1 AND kind='file'
+                       AND json_extract(properties_json, '$.language')='go')
+               FROM nodes WHERE {} ORDER BY id",
+            all_subjects_condition()
         ))?;
         let mut edge_statement = connection.prepare(
             "SELECT target, COUNT(*) FROM edges WHERE scan_id=?1
               GROUP BY target ORDER BY target",
         )?;
-        let mut site_statement = connection.prepare(&format!(
-            "SELECT target_id, COUNT(*) FROM {SITE_TARGETS_TABLE}
-              GROUP BY target_id ORDER BY target_id"
-        ))?;
         let mut edges = CountCursor {
             rows: edge_statement.query([scan_id])?,
             current: None,
         };
         edges.advance()?;
-        let mut sites = CountCursor {
-            rows: site_statement.query([])?,
-            current: None,
-        };
-        sites.advance()?;
 
         let mut ranges = Vec::<HealthRange>::new();
         let mut open: Option<HealthRange> = None;
         let mut subjects = subject_statement.query([scan_id])?;
         while let Some(row) = subjects.next()? {
             let id = row.get::<_, String>(0)?;
-            let is_go_file = row.get::<_, i64>(1)? == 1;
+            let is_go_file = row.get::<_, bool>(1)?;
             rows_read += 1;
             if rows_read.is_multiple_of(4096) {
                 planner_check(cancelled, rows_read, planner_rows)?;
             }
             let inbound_edges = edges.count_for(&id, &mut rows_read)?;
-            let inbound_sites = sites.count_for(&id, &mut rows_read)?;
+            let inbound_sites = site_targets
+                .lookup(&id)
+                .map_or(0, |target| sites_of_target[target]);
             let estimate = HEALTH_RANGE_ESTIMATE_PER_SUBJECT
                 + HEALTH_RANGE_ESTIMATE_PER_EDGE * inbound_edges
                 + HEALTH_RANGE_ESTIMATE_PER_SITE * inbound_sites
@@ -1348,6 +959,13 @@ impl Store {
                 }
             }
         }
+        // The planner used to merge the ordered targets with the subjects, and
+        // its work is part of the output.
+        if let Some(last) = open.as_ref().or(ranges.last()) {
+            rows_read += (0..site_targets.len())
+                .filter(|&target| site_targets.get(target) <= last.last_subject_id.as_str())
+                .count() as u64;
+        }
         if let Some(tail) = open.take() {
             ranges.push(tail);
             if ranges.len() > limits.max_ranges as usize {
@@ -1371,7 +989,8 @@ impl Store {
 
     /// Load the snapshot-wide context every range shares. Only profiles,
     /// coverage metadata, Go module identities, and the edges/sites that
-    /// target Go modules are materialized.
+    /// target Go modules are materialized. The scan must not have changed since
+    /// it was planned.
     pub fn load_health_global_context(
         &self,
         plan: &HealthRangePlan,
@@ -1380,38 +999,17 @@ impl Store {
         let connection = &self.connection;
         let scan_id = plan.identity.base_scan_id.as_str();
         let mut work = WorkCounter::new(budget);
-        let scan = load_scan_record(connection, scan_id)?;
-        work.charge()?;
-        let profiles = load_profiles(connection, scan_id)?;
-        for _ in &profiles {
-            work.charge()?;
-        }
-        let coverage = observed_coverage_sql(connection, scan_id, scan.project_code_executed)?;
-        work.charge()?;
-        let mut profile_snapshot = GraphSnapshot {
-            scan: scan.clone(),
-            profiles: profiles.clone(),
-            nodes: Vec::new(),
-            sites: Vec::new(),
-            edges: Vec::new(),
-            evidence: Vec::new(),
-            diagnostics: Vec::new(),
-            file_coverage: Vec::new(),
-            adapter_logs: Vec::new(),
-            coverage: coverage.clone(),
-            profile_matrix: ProfileMatrixRecord::default(),
-            analysis_dependency_coverage: None,
-        };
+        let mut graph = load_graph_without_records(connection, scan_id, &mut work)?;
+        // The scan and its coverage.
+        work.charge_all(2)?;
         // Matrix entries (ids, languages, member profile ids) are a function of
         // the profile records alone; sites and edges only contribute phase
         // coverage that health never reads.
-        refresh_profile_matrix(&mut profile_snapshot, false);
-        let profile_matrix = profile_snapshot.profile_matrix;
+        refresh_profile_matrix(&mut graph, false);
+        let profile_matrix = graph.profile_matrix;
         for entry in &profile_matrix.entries {
             work.charge()?;
-            for _ in &entry.profile_ids {
-                work.charge()?;
-            }
+            work.charge_all(entry.profile_ids.len())?;
         }
 
         let mut coverage_omitted_paths = Vec::new();
@@ -1427,116 +1025,67 @@ impl Store {
         }
         drop(rows);
 
-        let mut subject_languages = Vec::new();
-        let mut statement = connection.prepare(&format!(
-            "SELECT DISTINCT CASE WHEN json_type(properties_json, '$.language')='text'
-                                  THEN json_extract(properties_json, '$.language')
-                                  ELSE NULL END AS language
-               FROM nodes WHERE scan_id=?1 AND kind IN {SUBJECT_KINDS_SQL}
-              ORDER BY language"
-        ))?;
-        let mut rows = statement.query([scan_id])?;
-        while let Some(row) = rows.next()? {
-            work.charge()?;
-            subject_languages.push(row.get::<_, Option<String>>(0)?);
-        }
-        drop(rows);
+        let subject_languages = self.health_node_facts(scan_id)?.subject_languages.clone();
+        work.charge_all(subject_languages.len())?;
 
-        let mut go_module_nodes = Vec::new();
-        query_nodes_charged(
+        let go_module_nodes = work.select(
             connection,
-            &format!(
-                "SELECT {NODE_COLUMNS} FROM nodes
-                  WHERE scan_id=?1 AND kind='module'
-                    AND json_extract(properties_json, '$.language')='go'
-                  ORDER BY id"
-            ),
-            &[&scan_id],
-            &mut work,
-            &mut go_module_nodes,
+            &NODES,
+            // The sign keeps SQLite from walking all nodes in ID order instead.
+            "scan_id=?1 AND kind='module'
+                AND json_extract(properties_json, '$.language')='go'
+              ORDER BY +id",
+            [[scan_id]],
+            node_record,
         )?;
-        let module_ids = go_module_nodes
-            .iter()
-            .map(|node| node.id.clone())
-            .collect::<Vec<_>>();
         let mut go_package_edges = Vec::new();
         let mut go_candidate_sites = BTreeMap::<String, SiteRecord>::new();
-        let reuse_site_target_projection =
-            !module_ids.is_empty() && has_site_target_projection(connection, scan_id)?.is_some();
-        for batch in module_ids.chunks(SQL_BATCH_SIZE) {
-            let marks = placeholders(batch.len());
-            let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&scan_id];
-            parameters.extend(batch.iter().map(|id| id as &dyn rusqlite::ToSql));
-            query_edges_charged(
+        // A site is charged once for every chunk that has a target of it.
+        for modules in go_module_nodes.chunks(SQL_BATCH_SIZE) {
+            let module_ids = modules.iter().map(|node| &node.id).collect::<Vec<_>>();
+            let module_ids = serde_json::to_string(&module_ids)?;
+            let parameters = [[scan_id, module_ids.as_str()]];
+            go_package_edges.append(&mut work.select(
                 connection,
-                &format!(
-                    "SELECT {EDGE_COLUMNS} FROM edges INDEXED BY edges_scan_target
-                      WHERE scan_id=?1 AND target IN ({marks}) ORDER BY id"
-                ),
-                &parameters,
-                &mut work,
-                &mut go_package_edges,
-            )?;
-            let mut sites = Vec::new();
-            let candidate_sites_sql = if reuse_site_target_projection {
-                format!(
-                    "SELECT {SITE_COLUMNS} FROM sites AS site
-                      WHERE site.scan_id=?1 AND site.resolution_status='candidates'
-                        AND site.id IN (
-                            SELECT DISTINCT projection.site_id
-                              FROM {SITE_TARGETS_TABLE} AS projection
-                             WHERE projection.target_id IN ({marks})
-                        )
-                      ORDER BY site.id"
-                )
-            } else {
-                format!(
-                    "SELECT {SITE_COLUMNS} FROM sites AS site
-                      WHERE site.scan_id=?1 AND site.resolution_status='candidates'
-                        AND EXISTS (SELECT 1 FROM json_each(site.target_ids_json) AS target
-                                     WHERE CAST(target.value AS TEXT) IN ({marks}))
-                      ORDER BY site.id"
-                )
-            };
-            query_sites_charged(
+                &INBOUND_EDGES,
+                "scan_id=?1 AND target IN (SELECT value FROM json_each(?2))",
+                parameters,
+                edge_record,
+            )?);
+            let sites = work.select(
                 connection,
-                &candidate_sites_sql,
-                &parameters,
-                &mut work,
-                &mut sites,
+                &SITES,
+                "scan_id=?1 AND resolution_status='candidates'
+                    AND EXISTS (SELECT 1 FROM json_each(target_ids_json) AS target
+                                 WHERE CAST(target.value AS TEXT)
+                                       IN (SELECT value FROM json_each(?2)))",
+                parameters,
+                site_record,
             )?;
-            for site in sites {
-                go_candidate_sites.insert(site.id.clone(), site);
-            }
+            go_candidate_sites.extend(sites.into_iter().map(|site| (site.id.clone(), site)));
         }
         go_package_edges.sort_by(|left, right| left.id.cmp(&right.id));
 
-        let (candidate, unresolved, dynamic_kind): (u64, u64, u64) = connection.query_row(
-            "SELECT COALESCE(SUM(resolution_status='candidates'), 0),
-                    COALESCE(SUM(resolution_status='unresolved'), 0),
-                    COALESCE(SUM(kind IN ('dynamic_import', 'dynamic-load')), 0)
-               FROM sites WHERE scan_id=?1 AND json_array_length(target_ids_json)=0",
-            [scan_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        work.charge()?;
-        let dynamic_evidence: bool = connection.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM sites AS site
-                  JOIN evidence AS item
-                    ON item.scan_id=site.scan_id AND item.owner_type='site'
-                   AND item.owner_id=site.id
-                 WHERE site.scan_id=?1 AND json_array_length(site.target_ids_json)=0
-                   AND json_extract(item.raw_json, '$.properties.occurrence_kind')='dynamic_import')",
-            [scan_id],
-            |row| row.get(0),
-        )?;
-        work.charge()?;
-        let targetless_sites = HealthTargetlessSiteFlags {
-            candidate: candidate > 0,
-            unresolved: unresolved > 0,
-            dynamic: dynamic_kind > 0 || dynamic_evidence,
+        let site_facts = match recorded_site_facts(connection, scan_id)? {
+            Some(facts) => facts,
+            None => visit_site_facts(connection, scan_id, &mut |_, _| Ok(()))?,
         };
+        work.charge()?;
+        let mut targetless_sites = site_facts.targetless;
+        if site_facts.targetless_sites > 0 && !targetless_sites.dynamic {
+            targetless_sites.dynamic = connection.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sites AS site
+                      JOIN evidence AS item
+                        ON item.scan_id=site.scan_id AND item.owner_type='site'
+                       AND item.owner_id=site.id
+                     WHERE site.scan_id=?1 AND json_array_length(site.target_ids_json)=0
+                       AND json_extract(item.raw_json, '$.properties.occurrence_kind')='dynamic_import')",
+                [scan_id],
+                |row| row.get(0),
+            )?;
+        }
+        work.charge()?;
 
         let ledger_incomplete_unit_count: u64 = connection.query_row(
             "SELECT COUNT(*) FROM analysis_unit_ledger WHERE scan_id=?1 AND status<>'completed'",
@@ -1572,10 +1121,10 @@ impl Store {
         };
         let work_used = work.used;
         Ok(HealthGlobalInput {
-            scan,
-            profiles,
+            scan: graph.scan,
+            profiles: graph.profiles,
             profile_matrix,
-            coverage,
+            coverage: graph.coverage,
             coverage_omitted_paths,
             subject_languages,
             go_module_nodes,
@@ -1590,541 +1139,72 @@ impl Store {
     }
 
     /// Load one range: its subjects plus every edge and site that targets a
-    /// subject in the range, whichever range the sources belong to.
+    /// subject in the range, whichever range the sources belong to. A
+    /// [`HealthRangeReader`] loads several ranges of a plan with less reading.
     pub fn load_health_range(
         &self,
         plan: &HealthRangePlan,
         range: &HealthRange,
         budget: &mut dyn HealthWorkBudget,
     ) -> Result<HealthRangeInput> {
-        let connection = &self.connection;
-        let scan_id = plan.identity.base_scan_id.as_str();
         let mut work = WorkCounter::new(budget);
-        // Normally reused from planning on this connection; rebuilding it on a
-        // fresh connection is charged to this range like any other row load.
-        ensure_site_target_projection(connection, scan_id, &mut work)?;
-        let lo = range.first_subject_id.as_str();
-        let hi = range.last_subject_id.as_str();
-        let mut subjects = Vec::new();
-        query_nodes_charged(
-            connection,
-            &format!(
-                "SELECT {NODE_COLUMNS} FROM nodes
-                  WHERE scan_id=?1 AND kind IN {SUBJECT_KINDS_SQL}
-                    AND id BETWEEN ?2 AND ?3
-                  ORDER BY id"
-            ),
-            &[&scan_id, &lo, &hi],
-            &mut work,
-            &mut subjects,
-        )?;
-        // Non-subject node ids (modules, packages) can sort inside the
-        // interval; only edges and sites that target a subject are part of the
-        // range, exactly as the planner counted them.
-        let mut inbound_edges = Vec::new();
-        query_edges_charged(
-            connection,
-            &load_health_range_inbound_edges_sql(),
-            &[&scan_id, &lo, &hi],
-            &mut work,
-            &mut inbound_edges,
-        )?;
-        let range_site_ids = format!(
-            "SELECT DISTINCT projection.site_id FROM {SITE_TARGETS_TABLE} AS projection
-              WHERE projection.target_id BETWEEN ?2 AND ?3
-                AND EXISTS (SELECT 1 FROM nodes AS subject
-                             WHERE subject.scan_id=?1 AND subject.id=projection.target_id
-                               AND subject.kind IN {SUBJECT_KINDS_SQL})"
-        );
-        let mut inbound_sites = Vec::new();
-        query_sites_charged(
-            connection,
-            &format!(
-                "SELECT {SITE_COLUMNS} FROM sites AS site
-                  WHERE site.scan_id=?1 AND site.id IN ({range_site_ids})
-                  ORDER BY site.id"
-            ),
-            &[&scan_id, &lo, &hi],
-            &mut work,
-            &mut inbound_sites,
-        )?;
-        let mut dynamic_site_ids = BTreeSet::new();
-        if !inbound_sites.is_empty() {
-            for batch in inbound_sites.chunks(SQL_BATCH_SIZE) {
-                let marks = placeholders(batch.len());
-                let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&scan_id];
-                parameters.extend(batch.iter().map(|site| &site.id as &dyn rusqlite::ToSql));
-                let mut statement = connection.prepare(&format!(
-                    "SELECT DISTINCT item.owner_id FROM evidence AS item
-                      WHERE item.scan_id=?1 AND item.owner_type='site'
-                        AND item.owner_id IN ({marks})
-                        AND json_extract(item.raw_json, '$.properties.occurrence_kind')='dynamic_import'
-                      ORDER BY item.owner_id"
-                ))?;
-                let mut rows = statement.query(parameters.as_slice())?;
-                while let Some(row) = rows.next()? {
-                    work.charge()?;
-                    dynamic_site_ids.insert(row.get::<_, String>(0)?);
-                }
-            }
+        // Normally known from planning on this connection; reading the site
+        // targets on a fresh connection is charged to this range like any other
+        // row load.
+        let scan_id = plan.identity.base_scan_id.as_str();
+        if recorded_site_facts(&self.connection, scan_id)?.is_none() {
+            read_site_facts(&self.connection, scan_id, &mut work, &mut |_| Ok(()))?;
         }
-        let work_used = work.used;
+        let input =
+            HealthRangeReader::new(self, plan).load(range, std::iter::empty(), &mut work)?;
         Ok(HealthRangeInput {
-            range: range.clone(),
-            subjects,
-            inbound_edges,
-            inbound_sites,
-            dynamic_site_ids,
-            work_used,
+            work_used: work.used(),
+            ..input
         })
     }
 
-    /// Load every node, edge, and site for the dependency analyzer (manifest scopes
-    /// are resolved over the structural forest), but no evidence, diagnostics, file
-    /// coverage, or adapter logs. The evidence of a declaration that names its
-    /// manifest is loaded by [`Self::load_health_dependency_site_evidence`].
-    pub fn load_health_dependency_input(
-        &self,
-        identity: &HealthInputIdentity,
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<(GraphSnapshot, u64)> {
-        self.load_health_dependency_rows(identity, budget, true)
-    }
-
-    /// Load dependency declarations and relevant manifest observations before
-    /// selecting usage. Unrelated node and edge records are not materialized.
-    pub fn load_health_dependency_metadata(
-        &self,
-        identity: &HealthInputIdentity,
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<(GraphSnapshot, u64)> {
-        self.load_health_dependency_rows(identity, budget, false)
-    }
-
-    fn load_health_dependency_rows(
-        &self,
-        identity: &HealthInputIdentity,
-        budget: &mut dyn HealthWorkBudget,
-        full: bool,
-    ) -> Result<(GraphSnapshot, u64)> {
-        if !identity.is_plain() {
-            bail!("health dependency input can only be loaded for a plain scan input");
-        }
-        let connection = &self.connection;
-        let scan_id = identity.base_scan_id.as_str();
-        let mut work = WorkCounter::new(budget);
-        let scan = load_scan_record(connection, scan_id)?;
-        let profiles = load_profiles(connection, scan_id)?;
-        for _ in &profiles {
-            work.charge()?;
-        }
-        let coverage = observed_coverage_sql(connection, scan_id, scan.project_code_executed)?;
-        let mut nodes = Vec::new();
-        let node_sql = if full {
-            format!("SELECT {NODE_COLUMNS} FROM nodes WHERE scan_id=?1 ORDER BY id")
-        } else {
-            dependency_metadata_nodes_sql()
-        };
-        query_nodes_charged(connection, &node_sql, &[&scan_id], &mut work, &mut nodes)?;
-        let mut sites = Vec::new();
-        let site_filter = if full {
-            String::new()
-        } else {
-            format!(" AND kind IN {DEPENDENCY_SITE_KINDS_SQL}")
-        };
-        query_sites_charged(
-            connection,
-            &format!("SELECT {SITE_COLUMNS} FROM sites WHERE scan_id=?1{site_filter} ORDER BY id"),
-            &[&scan_id],
-            &mut work,
-            &mut sites,
-        )?;
-        let mut edges = Vec::new();
-        if full {
-            query_edges_charged(
-                connection,
-                &format!("SELECT {EDGE_COLUMNS} FROM edges WHERE scan_id=?1 ORDER BY id"),
-                &[&scan_id],
-                &mut work,
-                &mut edges,
-            )?;
-        }
-        let work_used = work.used;
-        Ok((
-            GraphSnapshot {
-                scan,
-                profiles,
-                nodes,
-                sites,
-                edges,
-                evidence: Vec::new(),
-                diagnostics: Vec::new(),
-                file_coverage: Vec::new(),
-                adapter_logs: Vec::new(),
-                coverage,
-                profile_matrix: ProfileMatrixRecord::default(),
-                analysis_dependency_coverage: None,
-            },
-            work_used,
-        ))
-    }
-
-    /// Target nodes whose package identity can satisfy a declaration and
-    /// which have a usage edge. OFFSET 0 prevents flattening the subquery:
-    /// SQLite streams one computed package name at a time instead of repeating
-    /// JSON extraction for every possible module prefix or buffering all nodes.
-    pub fn load_health_dependency_target_nodes(
-        &self,
-        identity: &HealthInputIdentity,
-        exact: &BTreeSet<String>,
-        modules: &BTreeSet<String>,
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<Vec<NodeRecord>> {
-        if !identity.is_plain() {
-            bail!("health dependency targets require a plain scan input");
-        }
-        let mut nodes = Vec::new();
-        if exact.is_empty() && modules.is_empty() {
-            return Ok(nodes);
-        }
-        let exact_json = serde_json::to_string(exact)?;
-        let modules_json = serde_json::to_string(modules)?;
-        query_nodes_charged(
-            &self.connection,
-            &format!(
-                "SELECT {NODE_COLUMNS} FROM (
-                     SELECT {NODE_COLUMNS}, {} AS dependency_package FROM nodes
-                       WHERE scan_id=?1 LIMIT -1 OFFSET 0
-                 ) AS candidate
-                 WHERE (dependency_package IN (SELECT value FROM json_each(?2))
-                    OR EXISTS (SELECT 1 FROM json_each(?3) AS module
-                         WHERE substr(CAST(dependency_package AS BLOB), 1, length(CAST(module.value AS BLOB))+1)
-                               =CAST(module.value || '/' AS BLOB)))
-                   AND EXISTS (SELECT 1 FROM edges INDEXED BY edges_scan_target
-                         WHERE scan_id=?1 AND target=candidate.id
-                           AND kind NOT IN ('depends_on', 'build_depends_on', 'contains', 'declares'))",
-                dependency_package_name_sql()
-            ),
-            &[&identity.base_scan_id, &exact_json, &modules_json],
-            budget,
-            &mut nodes,
-        )?;
-        Ok(nodes)
-    }
-
-    /// Load only the known IDs needed by one ownership-traversal batch.
-    pub fn load_health_dependency_nodes(
-        &self,
-        identity: &HealthInputIdentity,
-        ids: &[String],
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<Vec<NodeRecord>> {
-        if !identity.is_plain() || ids.len() > SQL_BATCH_SIZE {
-            bail!("invalid health dependency node batch");
-        }
-        let mut nodes = Vec::new();
-        if ids.is_empty() {
-            return Ok(nodes);
-        }
-        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
-        parameters.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
-        query_nodes_charged(
-            &self.connection,
-            &format!(
-                "SELECT {NODE_COLUMNS} FROM nodes WHERE scan_id=? AND id IN ({}) ORDER BY id",
-                placeholders(ids.len())
-            ),
-            &parameters,
-            budget,
-            &mut nodes,
-        )?;
-        Ok(nodes)
-    }
-
-    /// Load only the known sites of one batch of usage edges.
-    pub fn load_health_dependency_sites(
-        &self,
-        identity: &HealthInputIdentity,
-        ids: &[String],
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<Vec<SiteRecord>> {
-        if !identity.is_plain() || ids.len() > SQL_BATCH_SIZE {
-            bail!("invalid health dependency site batch");
-        }
-        let mut sites = Vec::new();
-        if ids.is_empty() {
-            return Ok(sites);
-        }
-        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
-        parameters.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
-        query_sites_charged(
-            &self.connection,
-            &format!(
-                "SELECT {SITE_COLUMNS} FROM sites WHERE scan_id=? AND id IN ({}) ORDER BY id",
-                placeholders(ids.len())
-            ),
-            &parameters,
-            budget,
-            &mut sites,
-        )?;
-        Ok(sites)
-    }
-
-    /// Import sites whose specifiers can contribute requested Go module usage.
-    /// Exact keys include non-Go declarations because a Go usage may still
-    /// satisfy an unscoped dependency declaration in a mixed-language graph.
-    pub fn load_health_dependency_import_sites(
-        &self,
-        identity: &HealthInputIdentity,
-        exact: &BTreeSet<String>,
-        modules: &BTreeSet<String>,
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<Vec<SiteRecord>> {
-        if !identity.is_plain() {
-            bail!("health dependency imports require a plain scan input");
-        }
-        let mut sites = Vec::new();
-        if exact.is_empty() && modules.is_empty() {
-            return Ok(sites);
-        }
-        let exact_json = serde_json::to_string(exact)?;
-        let modules_json = serde_json::to_string(modules)?;
-        query_sites_charged(
-            &self.connection,
-            &format!(
-                "SELECT {SITE_COLUMNS} FROM sites
-                  WHERE scan_id=?1 AND kind IN ('import', 'side_effect_import')
-                    AND (specifier IN (SELECT value FROM json_each(?2))
-                         OR EXISTS (SELECT 1 FROM json_each(?3) AS module
-                                     WHERE substr(CAST(specifier AS BLOB), 1, length(CAST(module.value AS BLOB))+1)
-                                           =CAST(module.value || '/' AS BLOB)))
-                  ORDER BY id"
-            ),
-            &[&identity.base_scan_id, &exact_json, &modules_json],
-            budget,
-            &mut sites,
-        )?;
-        Ok(sites)
-    }
-
-    /// Sites of the kinds that Web imports have whose specifier names one of `packages`.
-    pub fn load_health_dependency_web_imports(
-        &self,
-        identity: &HealthInputIdentity,
-        packages: &BTreeSet<String>,
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<Vec<SiteRecord>> {
-        if !identity.is_plain() {
-            bail!("health dependency Web imports require a plain scan input");
-        }
-        let mut sites = Vec::new();
-        if packages.is_empty() {
-            return Ok(sites);
-        }
-        let kinds_json = serde_json::to_string(WEB_IMPORT_SITE_KINDS)?;
-        let packages_json = serde_json::to_string(packages)?;
-        query_sites_charged(
-            &self.connection,
-            &format!(
-                "SELECT {SITE_COLUMNS} FROM sites
-                  WHERE scan_id=?1 AND kind IN (SELECT value FROM json_each(?2))
-                    AND {NPM_PACKAGE_NAME_SQL} IN (SELECT value FROM json_each(?3))
-                  ORDER BY id"
-            ),
-            &[&identity.base_scan_id, &kinds_json, &packages_json],
-            budget,
-            &mut sites,
-        )?;
-        Ok(sites)
-    }
-
-    /// Evidence of a batch of declarations, which names the manifest that made
-    /// each one.
-    pub fn load_health_dependency_site_evidence(
-        &self,
-        identity: &HealthInputIdentity,
-        site_ids: &[String],
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<Vec<EvidenceRecord>> {
-        if !identity.is_plain() || site_ids.len() > SQL_BATCH_SIZE {
-            bail!("invalid health dependency evidence batch");
-        }
-        if site_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut evidence = RowBatch::new(&EVIDENCE);
-        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
-        parameters.extend(site_ids.iter().map(|id| id as &dyn rusqlite::ToSql));
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT {} FROM evidence
-              WHERE scan_id=? AND owner_type='site' AND owner_id IN ({})
-              ORDER BY owner_id, ordinal",
-            EVIDENCE.column_list(),
-            placeholders(site_ids.len())
-        ))?;
-        let mut rows = statement.query(parameters.as_slice())?;
-        while let Some(row) = rows.next()? {
-            charge(budget)?;
-            evidence.push(row)?;
-        }
-        evidence.decode(evidence_record)
-    }
-
-    /// Read a bounded batch of usage edges by target (or by import site), or
-    /// structural parents by child. Callers maintain the traversal frontier;
-    /// the indexed queries never load unrelated edge records.
-    pub fn load_health_dependency_edges(
-        &self,
-        identity: &HealthInputIdentity,
-        ids: &[String],
-        by_site: bool,
-        structural: bool,
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<Vec<EdgeRecord>> {
-        if !identity.is_plain() || ids.len() > SQL_BATCH_SIZE || (by_site && structural) {
-            bail!("invalid health dependency edge batch");
-        }
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let column = if by_site { "site_id" } else { "target" };
-        let index = if by_site {
-            "edges_scan_site"
-        } else {
-            "edges_scan_target"
-        };
-        let kinds = if structural {
-            "kind IN ('contains', 'declares')"
-        } else {
-            USAGE_EDGE_SQL
-        };
-        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
-        parameters.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
-        let mut edges = Vec::new();
-        query_edges_charged(
-            &self.connection,
-            &format!(
-                "SELECT {EDGE_COLUMNS} FROM edges INDEXED BY {index} WHERE scan_id=? AND {kinds}
-                   AND {column} IN ({}) ORDER BY id",
-                placeholders(ids.len())
-            ),
-            &parameters,
-            budget,
-            &mut edges,
-        )?;
-        Ok(edges)
-    }
-
-    /// One usage edge for each external Cargo crate, because a crate can have very
-    /// many and only their presence counts. `targets` holds the IDs of the nodes that
-    /// declarations resolve to. `crate_names` holds the crates, with `_` for `-`,
-    /// that Rust HIR can name on a node of its own and that the qualified path of an
-    /// unexpanded macro can start with. The name on the node of a call without a path
-    /// is only a method name that equals a crate.
-    pub fn load_health_dependency_cargo_usage(
-        &self,
-        identity: &HealthInputIdentity,
-        targets: &BTreeSet<String>,
-        crate_names: &BTreeSet<String>,
-        budget: &mut dyn HealthWorkBudget,
-    ) -> Result<(Vec<EdgeRecord>, Vec<SiteRecord>)> {
-        if !identity.is_plain() {
-            bail!("health dependency Cargo usage requires a plain scan input");
-        }
-        let mut edges = Vec::new();
-        let mut sites = Vec::new();
-        if targets.is_empty() {
-            return Ok((edges, sites));
-        }
-        let targets_json = serde_json::to_string(targets)?;
-        let crate_names_json = serde_json::to_string(crate_names)?;
-        let macro_kinds_json = serde_json::to_string(RUST_MACRO_SITE_KINDS)?;
-        // An unfinished scan can hold a site before its edge and an edge before its
-        // nodes. The analyzer ignores both, so they must not stand for a crate.
-        let has_node = |column: &str| {
-            format!(
-                "EXISTS (SELECT 1 FROM nodes WHERE nodes.scan_id=?1 AND nodes.id=edges.{column})"
-            )
-        };
-        let has_source = has_node("source");
-        let has_target = has_node("target");
-        let usage_of = |node: &str| {
-            format!(
-                "SELECT id FROM edges INDEXED BY edges_scan_target
-                  WHERE scan_id=?1 AND target={node} AND {USAGE_EDGE_SQL} AND {has_source} LIMIT 1"
-            )
-        };
-        query_edges_charged(
-            &self.connection,
-            &format!(
-                "WITH named(id, crate_name) AS (
-                     SELECT id, replace({}, '-', '_') FROM nodes
-                      WHERE scan_id=?1
-                        AND NOT ({} IS 'call' AND instr(COALESCE({}, ''), '::')=0)
-                 ), used(id) AS (
-                     SELECT ({}) FROM json_each(?2) AS declared
-                     UNION SELECT MIN(({})) FROM named
-                       WHERE crate_name IN (SELECT value FROM json_each(?3)) GROUP BY crate_name
-                 )
-                 SELECT {EDGE_COLUMNS} FROM edges WHERE scan_id=?1 AND id IN (SELECT id FROM used)
-                  ORDER BY id",
-                dependency_string_property("external_name"),
-                dependency_string_property("target_kind"),
-                dependency_string_property("specifier"),
-                usage_of("declared.value"),
-                usage_of("named.id"),
-            ),
-            &[&identity.base_scan_id, &targets_json, &crate_names_json],
-            budget,
-            &mut edges,
-        )?;
-        query_sites_charged(
-            &self.connection,
-            &format!(
-                "WITH macros(id, path) AS (
-                     SELECT id, replace(ltrim(specifier, ':'), 'r#', '') FROM sites
-                      WHERE scan_id=?1 AND kind IN (SELECT value FROM json_each(?2))
-                 ), named(id, crate_name) AS (
-                     SELECT id, substr(path, 1, instr(path, '::') - 1) FROM macros
-                 )
-                 SELECT {SITE_COLUMNS} FROM sites WHERE scan_id=?1 AND id IN (
-                     SELECT MIN(id) FROM named
-                      WHERE crate_name IN (SELECT value FROM json_each(?3))
-                        AND EXISTS (SELECT 1 FROM edges INDEXED BY edges_scan_site
-                                     WHERE scan_id=?1 AND site_id=named.id AND {USAGE_EDGE_SQL}
-                                       AND {has_source} AND {has_target})
-                      GROUP BY crate_name
-                 ) ORDER BY id"
-            ),
-            &[&identity.base_scan_id, &macro_kinds_json, &crate_names_json],
-            budget,
-            &mut sites,
-        )?;
-        let site_ids: Vec<_> = sites.iter().map(|site| site.id.clone()).collect();
-        for batch in site_ids.chunks(SQL_BATCH_SIZE) {
-            edges.extend(self.load_health_dependency_edges(identity, batch, true, false, budget)?);
-        }
-        Ok((edges, sites))
-    }
-
-    /// Drop the temporary site-target projection created by range planning.
-    pub fn release_health_range_projection(&self) -> Result<()> {
-        release_site_target_projection(&self.connection)
+    /// Forget what planning and loading ranges left on this connection.
+    pub fn release_health_facts(&self) -> Result<()> {
+        self.health_node_facts.take();
+        release_site_facts(&self.connection)
     }
 }
 
-struct WorkCounter<'b> {
+pub(crate) struct WorkCounter<'b> {
     budget: &'b mut dyn HealthWorkBudget,
     used: u64,
 }
 
 impl<'b> WorkCounter<'b> {
-    fn new(budget: &'b mut dyn HealthWorkBudget) -> Self {
+    pub(crate) fn new(budget: &'b mut dyn HealthWorkBudget) -> Self {
         Self { budget, used: 0 }
     }
 
-    fn charge(&mut self) -> Result<()> {
+    pub(crate) fn charge(&mut self) -> Result<()> {
         charge(self)
+    }
+
+    pub(crate) fn charge_all(&mut self, rows: usize) -> Result<()> {
+        (0..rows).try_for_each(|_| self.charge())
+    }
+
+    /// [`select_records`], charging every record before it is decoded.
+    pub(crate) fn select<T, P: Params>(
+        &mut self,
+        connection: &Connection,
+        table: &RecordTable,
+        condition: &str,
+        parameters: impl IntoIterator<Item = P>,
+        decode: fn(RowCells<'_>) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        select_records(connection, table, condition, parameters, |row| {
+            self.charge()?;
+            decode(row)
+        })
+    }
+
+    pub(crate) fn used(&self) -> u64 {
+        self.used
     }
 }
 
@@ -2152,52 +1232,56 @@ pub fn health_range_plan_digest(plan: &HealthRangePlan) -> String {
     sha256_hex(depgraph_protocol::canonical_json(&payload).as_bytes())
 }
 
-/// Split a range in half by its loaded subject ids after an overrun.
+/// Split a range in half by its subject ids after an overrun.
 ///
 /// The split is deterministic (median of the sorted subject ids) so an
 /// interrupted run and a fresh run converge on identical range boundaries.
-#[must_use]
-pub fn resplit_health_range(
+pub(crate) fn resplit_health_range(
     range: &HealthRange,
-    subject_ids: &[String],
+    subject_ids: &[&str],
     next_index: u32,
     depth: u8,
 ) -> Option<(HealthRange, HealthRange)> {
     if subject_ids.len() < 2 {
         return None;
     }
-    let middle = subject_ids.len() / 2;
-    let reason = RangeSplitReason::ResplitAfterOverrun {
-        parent: range.index,
-        depth,
-    };
-    let left = HealthRange {
-        index: next_index,
-        first_subject_id: subject_ids[0].clone(),
-        last_subject_id: subject_ids[middle - 1].clone(),
-        subject_count: middle as u64,
-        inbound_edge_count: 0,
-        inbound_site_count: 0,
+    let (left, right) = subject_ids.split_at(subject_ids.len() / 2);
+    let half = |index, ids: &[&str]| HealthRange {
+        index,
+        first_subject_id: ids[0].to_owned(),
+        last_subject_id: ids[ids.len() - 1].to_owned(),
+        subject_count: ids.len() as u64,
+        inbound_edge_count: range.inbound_edge_count / 2,
+        inbound_site_count: range.inbound_site_count / 2,
         estimated_work: range.estimated_work / 2,
-        split_reason: reason,
+        split_reason: RangeSplitReason::ResplitAfterOverrun {
+            parent: range.index,
+            depth,
+        },
     };
-    let right = HealthRange {
-        index: next_index + 1,
-        first_subject_id: subject_ids[middle].clone(),
-        last_subject_id: subject_ids[subject_ids.len() - 1].clone(),
-        subject_count: (subject_ids.len() - middle) as u64,
-        inbound_edge_count: 0,
-        inbound_site_count: 0,
-        estimated_work: range.estimated_work / 2,
-        split_reason: reason,
-    };
-    Some((left, right))
+    Some((half(next_index, left), half(next_index + 1, right)))
 }
 
-fn load_health_range_inbound_edges_sql() -> String {
+/// Holds for the subjects of a scan between two ids.
+pub(crate) fn subjects_condition() -> String {
+    format!("scan_id=?1 AND kind IN {SUBJECT_KINDS_SQL} AND id BETWEEN ?2 AND ?3")
+}
+
+/// The edges, read through the index of their targets. Its name holds more than
+/// a table, so it only fits [`RecordTable::select`].
+pub(crate) const INBOUND_EDGES: RecordTable = RecordTable {
+    name: "edges AS edge INDEXED BY edges_scan_target",
+    ..EDGES
+};
+
+/// Holds for the edges to the subjects between two ids.
+///
+/// Non-subject node ids (modules, packages) can sort inside the interval; only
+/// edges and sites that target a subject are part of a range, exactly as the
+/// planner counts them.
+pub(crate) fn inbound_edges_condition() -> String {
     format!(
-        "SELECT {EDGE_COLUMNS} FROM edges AS edge INDEXED BY edges_scan_target
-          WHERE edge.scan_id=?1 AND edge.target BETWEEN ?2 AND ?3
+        "edge.scan_id=?1 AND edge.target BETWEEN ?2 AND ?3
             AND EXISTS (SELECT 1 FROM nodes AS subject
                          WHERE subject.scan_id=edge.scan_id AND subject.id=edge.target
                            AND subject.kind IN {SUBJECT_KINDS_SQL})
@@ -2205,29 +1289,9 @@ fn load_health_range_inbound_edges_sql() -> String {
     )
 }
 
-/// Subject ids of one range without loading properties; used to re-split a
-/// range that overran its budget before any of its rows were retained.
-pub fn health_range_subject_ids(
-    store: &Store,
-    plan: &HealthRangePlan,
-    range: &HealthRange,
-) -> Result<Vec<String>> {
-    let mut statement = store.connection.prepare(&format!(
-        "SELECT id FROM nodes
-          WHERE scan_id=?1 AND kind IN {SUBJECT_KINDS_SQL} AND id BETWEEN ?2 AND ?3
-          ORDER BY id"
-    ))?;
-    statement
-        .query_map(
-            params![
-                plan.identity.base_scan_id,
-                range.first_subject_id,
-                range.last_subject_id
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+#[cfg(test)]
+fn load_health_range_inbound_edges_sql() -> String {
+    INBOUND_EDGES.select(&inbound_edges_condition())
 }
 
 #[cfg(test)]

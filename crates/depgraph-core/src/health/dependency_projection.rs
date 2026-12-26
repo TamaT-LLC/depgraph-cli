@@ -4,16 +4,34 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use depgraph_store::{
-    EdgeRecord, GraphSnapshot, HealthInputIdentity, HealthWorkBudget, NodeRecord, Store,
+    EdgeRecord, GraphSnapshot, HealthInputIdentity, HealthWorkBudget, MANIFEST_SITE_KINDS,
+    NodeRecord, Store, rust_crate_name,
 };
 
 use crate::analysis_plan::web_import_package_name;
 
 use super::dependency::{
-    MANIFEST_SITE_KINDS, aliased_targets, canonical_manifest_scope, is_cargo_node,
-    is_go_module_path, is_npm_package, is_package_declaration, is_python_distribution,
-    needs_declaration_evidence, package_directory, package_name, rust_crate_name, usage_key,
+    aliased_targets, canonical_manifest_scope, is_cargo_node, is_go_module_path, is_npm_package,
+    is_package_declaration, is_python_distribution, needs_declaration_evidence, package_directory,
+    package_name, usage_key,
 };
+
+/// The names under which packages are requested.
+#[derive(Default)]
+struct RequestedPackages {
+    exact: BTreeSet<String>,
+    /// Go modules, which also request every package below them.
+    modules: BTreeSet<String>,
+}
+
+impl RequestedPackages {
+    fn contains(&self, package: &str) -> bool {
+        self.exact.contains(package)
+            || package
+                .match_indices('/')
+                .any(|(index, _)| self.modules.contains(&package[..index]))
+    }
+}
 
 /// Keep the same usage keys as the full analyzer, including Go subpackages,
 /// requested module paths from replacement targets, the crates that Rust code
@@ -24,9 +42,8 @@ pub(super) fn load(
     identity: &HealthInputIdentity,
     budget: &mut dyn HealthWorkBudget,
 ) -> Result<GraphSnapshot> {
-    let (mut snapshot, _) = store.load_health_dependency_metadata(identity, budget)?;
-    let mut exact = BTreeSet::new();
-    let mut modules = BTreeSet::new();
+    let (mut snapshot, usage) = store.load_health_dependency_metadata(identity, budget)?;
+    let mut requested = RequestedPackages::default();
     let mut requested_targets = BTreeSet::new();
     let mut crate_names = BTreeSet::new();
     let mut retained = BTreeSet::new();
@@ -57,9 +74,9 @@ pub(super) fn load(
             }
         }
         if let Some(specifier) = &site.specifier {
-            exact.insert(specifier.clone());
+            requested.exact.insert(specifier.clone());
             if site.kind == "module_requirement" {
-                modules.insert(specifier.clone());
+                requested.modules.insert(specifier.clone());
             }
             if site.kind == "cargo_dependency" {
                 crate_names.insert(rust_crate_name(specifier));
@@ -84,19 +101,17 @@ pub(super) fn load(
             .and_then(|v| v.as_str())
             && is_go_module_path(path)
         {
-            exact.insert(path.to_owned());
-            modules.insert(path.to_owned());
+            requested.exact.insert(path.to_owned());
+            requested.modules.insert(path.to_owned());
         }
     }
     snapshot
         .sites
-        .extend(store.load_health_dependency_import_sites(identity, &exact, &modules, budget)?);
-    let matches = |package: &str| {
-        exact.contains(package)
-            || package
-                .match_indices('/')
-                .any(|(index, _)| modules.contains(&package[..index]))
-    };
+        .extend(store.load_health_dependency_import_sites(
+            &usage,
+            |name| requested.contains(name),
+            budget,
+        )?);
     let mut nodes = BTreeMap::new();
     let mut cargo_nodes = BTreeSet::new();
     let mut targets = BTreeSet::new();
@@ -120,29 +135,24 @@ pub(super) fn load(
     .map(str::to_owned)
     .collect();
     targets.extend(aliased.iter().cloned());
-    for batch in unlocated.chunks(512) {
-        snapshot
-            .evidence
-            .extend(store.load_health_dependency_site_evidence(identity, batch, budget)?);
-    }
-    for node in store.load_health_dependency_target_nodes(identity, &exact, &modules, budget)? {
+    snapshot.evidence = store.load_health_dependency_site_evidence(identity, &unlocated, budget)?;
+    for node in store.load_health_dependency_target_nodes(
+        &usage,
+        |name| requested.contains(name),
+        budget,
+    )? {
         budget.step()?;
-        if package_name(&node).is_some_and(|name| matches(&name)) {
-            targets.insert(node.id.clone());
-        }
+        targets.insert(node.id.clone());
         nodes.insert(node.id.clone(), node);
     }
     let targets: Vec<_> = targets.into_iter().collect();
     let web_imports =
-        store.load_health_dependency_web_imports(identity, &workspace_packages, budget)?;
+        store.load_health_dependency_web_imports(&usage, &workspace_packages, budget)?;
     let mut imports: BTreeSet<_> = web_imports.iter().map(|site| site.id.clone()).collect();
     for site in &snapshot.sites {
         budget.step()?;
         if matches!(site.kind.as_str(), "import" | "side_effect_import")
-            && site
-                .specifier
-                .as_deref()
-                .is_some_and(|specifier| is_go_module_path(specifier) && matches(specifier))
+            && site.specifier.as_deref().is_some_and(is_go_module_path)
         {
             imports.insert(site.id.clone());
         }
@@ -155,32 +165,30 @@ pub(super) fn load(
     // The npm packages of each import site, whose specifier can name an alias.
     let mut import_sites = BTreeMap::<String, BTreeSet<String>>::new();
     for (ids, by_site) in [(&targets, false), (&imports, true)] {
-        for batch in ids.chunks(512) {
-            let batch_edges =
-                store.load_health_dependency_edges(identity, batch, by_site, false, budget)?;
-            load_edge_nodes(store, identity, &batch_edges, &mut nodes, budget)?;
-            for edge in batch_edges {
-                budget.step()?;
-                let Some(target) = nodes.get(&edge.target) else {
-                    continue;
-                };
-                if !nodes.contains_key(&edge.source) || (!by_site && usage_key(target).is_none()) {
-                    continue;
-                }
-                retained.insert(edge.source.clone());
-                retained.insert(edge.target.clone());
-                frontier.insert(edge.source.clone());
-                if let Some(site) = &edge.site_id {
-                    usage_sites.insert(site.clone());
-                    if is_npm_package(target) || aliased.contains(&edge.target) {
-                        import_sites
-                            .entry(site.clone())
-                            .or_default()
-                            .insert(edge.target.clone());
-                    }
-                }
-                edges.insert(edge.id.clone(), edge);
+        let loaded_edges =
+            store.load_health_dependency_edges(identity, ids, by_site, false, budget)?;
+        load_edge_nodes(store, identity, &loaded_edges, &mut nodes, budget)?;
+        for edge in loaded_edges {
+            budget.step()?;
+            let Some(target) = nodes.get(&edge.target) else {
+                continue;
+            };
+            if !nodes.contains_key(&edge.source) || (!by_site && usage_key(target).is_none()) {
+                continue;
             }
+            retained.insert(edge.source.clone());
+            retained.insert(edge.target.clone());
+            frontier.insert(edge.source.clone());
+            if let Some(site) = &edge.site_id {
+                usage_sites.insert(site.clone());
+                if is_npm_package(target) || aliased.contains(&edge.target) {
+                    import_sites
+                        .entry(site.clone())
+                        .or_default()
+                        .insert(edge.target.clone());
+                }
+            }
+            edges.insert(edge.id.clone(), edge);
         }
     }
     for site in &snapshot.sites {
@@ -188,21 +196,23 @@ pub(super) fn load(
         import_sites.remove(&site.id);
     }
     let site_ids: Vec<_> = import_sites.keys().cloned().collect();
-    for batch in site_ids.chunks(512) {
-        let loaded = store.load_health_dependency_sites(identity, batch, budget)?;
-        // An import under the name of the package itself says nothing more than its edge.
-        snapshot.sites.extend(loaded.into_iter().filter(|site| {
-            let name = site.specifier.as_deref().map(web_import_package_name);
-            import_sites[&site.id].iter().any(|target| {
-                aliased.contains(target)
-                    || name != nodes.get(target).and_then(package_name).as_deref()
-            })
-        }));
-    }
+    let loaded = store.load_health_dependency_sites(identity, &site_ids, budget)?;
+    // An import under the name of the package itself says nothing more than its edge.
+    snapshot.sites.extend(loaded.into_iter().filter(|site| {
+        let name = site.specifier.as_deref().map(web_import_package_name);
+        import_sites[&site.id].iter().any(|target| {
+            aliased.contains(target) || name != nodes.get(target).and_then(package_name).as_deref()
+        })
+    }));
     // The analyzer ignores who uses an external crate, so the owners of these edges
     // are not loaded.
-    let (cargo_edges, macro_sites) =
-        store.load_health_dependency_cargo_usage(identity, &cargo_nodes, &crate_names, budget)?;
+    let (cargo_edges, macro_sites) = store.load_health_dependency_cargo_usage(
+        identity,
+        &usage,
+        &cargo_nodes,
+        &crate_names,
+        budget,
+    )?;
     load_edge_nodes(store, identity, &cargo_edges, &mut nodes, budget)?;
     usage_sites.extend(macro_sites.iter().map(|site| site.id.clone()));
     snapshot.sites.extend(macro_sites);
@@ -231,19 +241,17 @@ pub(super) fn load(
                 children.push(id);
             }
         }
-        for batch in children.chunks(512) {
-            let batch_edges =
-                store.load_health_dependency_edges(identity, batch, false, true, budget)?;
-            load_edge_nodes(store, identity, &batch_edges, &mut nodes, budget)?;
-            for edge in batch_edges {
-                budget.step()?;
-                if !nodes.contains_key(&edge.source) {
-                    continue;
-                }
-                retained.insert(edge.source.clone());
-                frontier.insert(edge.source.clone());
-                edges.insert(edge.id.clone(), edge);
+        let loaded_edges =
+            store.load_health_dependency_edges(identity, &children, false, true, budget)?;
+        load_edge_nodes(store, identity, &loaded_edges, &mut nodes, budget)?;
+        for edge in loaded_edges {
+            budget.step()?;
+            if !nodes.contains_key(&edge.source) {
+                continue;
             }
+            retained.insert(edge.source.clone());
+            frontier.insert(edge.source.clone());
+            edges.insert(edge.id.clone(), edge);
         }
     }
     for id in retained {
@@ -282,11 +290,9 @@ fn load_edge_nodes(
         }
     }
     let ids: Vec<_> = missing.into_iter().collect();
-    for batch in ids.chunks(512) {
-        for node in store.load_health_dependency_nodes(identity, batch, budget)? {
-            budget.step()?;
-            nodes.insert(node.id.clone(), node);
-        }
+    for node in store.load_health_dependency_nodes(identity, &ids, budget)? {
+        budget.step()?;
+        nodes.insert(node.id.clone(), node);
     }
     Ok(())
 }

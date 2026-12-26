@@ -21,7 +21,9 @@ mod cache;
 mod diff;
 mod foreign_keys;
 mod graph_rows;
+mod health_dependency;
 mod health_range;
+mod health_rows;
 mod impact_cache;
 mod incremental;
 mod parallel;
@@ -54,16 +56,21 @@ pub use diff::{
     SNAPSHOT_DIFF_SCHEMA_VERSION, diff_graph_snapshots,
 };
 pub use graph_rows::GraphRecordIdentity;
+pub use health_dependency::{
+    DEFAULT_MANIFEST_PATHS, HealthDependencyUsage, RUST_MACRO_SITE_KINDS, WEB_IMPORT_SITE_KINDS,
+    external_crate_name, health_package_name, is_health_go_node, macro_crate_name, rust_crate_name,
+    web_import_package_name,
+};
 pub use health_range::{
     CountingHealthWorkBudget, HEALTH_RANGE_ESTIMATE_PER_EDGE, HEALTH_RANGE_ESTIMATE_PER_GO_PROFILE,
     HEALTH_RANGE_ESTIMATE_PER_SITE, HEALTH_RANGE_ESTIMATE_PER_SUBJECT,
     HEALTH_RANGE_PLAN_CONTRACT_VERSION, HealthGlobalInput, HealthInputIdentity,
     HealthInputSelector, HealthLayer, HealthLedgerUnit, HealthRange, HealthRangeInput,
     HealthRangeLimits, HealthRangePlan, HealthTargetStats, HealthTargetlessSiteFlags,
-    HealthWorkBudget, HealthWorkError, RUST_MACRO_SITE_KINDS, RangeSplitReason,
-    WEB_IMPORT_SITE_KINDS, health_range_plan_digest, health_range_subject_ids, health_work_error,
-    resplit_health_range,
+    HealthWorkBudget, HealthWorkError, MANIFEST_SITE_KINDS, RangeSplitReason,
+    health_range_plan_digest, health_work_error,
 };
+pub use health_rows::HealthRangeReader;
 pub use impact_cache::{
     IMPACT_QUERY_CACHE_CONTRACT_VERSION, IMPACT_QUERY_CACHE_MAX_ENTRIES,
     IMPACT_QUERY_CACHE_MAX_PAYLOAD_BYTES,
@@ -423,6 +430,7 @@ pub struct Store {
     connection: Connection,
     snapshot_roots_json: Option<String>,
     prospective_identity_cache: RefCell<Option<CachedProspectiveIdentity>>,
+    health_node_facts: RefCell<Option<health_dependency::CachedHealthNodeFacts>>,
 }
 
 impl Store {
@@ -438,6 +446,7 @@ impl Store {
             connection,
             snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
+            health_node_facts: RefCell::new(None),
         };
         store.migrate()?;
         Ok(store)
@@ -475,6 +484,7 @@ impl Store {
             connection,
             snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
+            health_node_facts: RefCell::new(None),
         };
         let current = store.schema_version()?;
         if !(minimum_schema..=maximum_schema).contains(&current) {
@@ -492,6 +502,7 @@ impl Store {
             connection,
             snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
+            health_node_facts: RefCell::new(None),
         };
         store.migrate()?;
         Ok(store)

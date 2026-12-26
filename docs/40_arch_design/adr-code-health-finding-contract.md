@@ -257,12 +257,19 @@ into ranges whose estimated load, index, and analysis work fits the unchanged
 per-phase budget of 1,000,000 steps (`MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS`).
 The planner itself is bounded by `MAX_HEALTH_PLANNER_ROWS` (4,000,000 rows) and
 `MAX_HEALTH_RANGES` (256); exceeding either is `RESOURCE_EXHAUSTED`, never a
-partial plan. The temporary site-target projection the planner and the range
-loader seek through counts toward the same row bound: it is filled in batches
-of sites whose target rows are charged before they are inserted, cancellation
-is polled between batches, and a projection that does not fit is dropped rather
-than left on the connection. The plan digest binds identity, limits,
-statistics, and range boundaries.
+partial plan. The planner counts the sites of every target in one pass over the
+sites; each target counts toward the same row bound and polls cancellation, and
+a pass that does not fit leaves nothing on the connection. The plan digest binds
+identity, limits, statistics, and range boundaries.
+
+`HealthRangeReader` loads the ranges. The rows that reach one range lie anywhere
+in their tables, so it passes over the edges and the sites once for several
+planned ranges and keeps their stored rows until each range is analyzed: about
+256 MiB at most besides the next range. A range that few rows reach is read
+through the index of the edge targets and a list of the site targets instead,
+and so is one that more rows reach than its budget covers. When the analysis of
+a loaded range overruns, its halves are taken from the loaded records and count
+as if they were loaded again.
 
 Execution charges four independent budgets of the same size: the snapshot-wide
 context (profiles, profile matrix, coverage, coverage-omitted paths, Go
@@ -336,7 +343,9 @@ digest, the range's first and last subject IDs, the shared-context digest, the
 analyzer version, and the finding-contract version; a foreign or stale key is a
 miss, an unwritable checkpoint directory degrades to no checkpoints, and reuse
 never changes a finding, fingerprint, or collection digest. Resume therefore
-reuses completed ranges and recomputes the rest.
+reuses completed ranges and recomputes the rest. A range that was split leaves a
+`.overrun.json` file under the same key, so that a later request splits it
+without analyzing it first; it only saves time.
 
 Ranges that fail after the maximum re-split depth, or ranges left unanalysed by
 cancellation, make the collection fail closed with `RESOURCE_EXHAUSTED` /

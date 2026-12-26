@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use depgraph_protocol::Condition;
-use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, SiteRecord};
+use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, SiteRecord, update_all};
 use serde::Deserialize as _;
 
 use super::{
@@ -60,14 +60,16 @@ pub fn analyze_unused_measured(
     Ok((findings, budget.used() as u64))
 }
 
-fn analyze_subject<'a>(
+/// Returns what finishes the finding of `node`, if there is one. Its ID and
+/// fingerprint take most of the time, so the caller spreads that over threads.
+fn analyze_subject<'a, C: FnMut() -> bool>(
     index: &'a GlobalIndex<'a>,
     local: &LocalIndex<'a>,
     node: &'a NodeRecord,
     kind: FindingKind,
     budget: &mut HealthAnalysisBudget,
-    is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<Option<HealthFinding>, HealthAnalysisError> {
+    is_cancelled: &mut C,
+) -> Result<Option<impl FnOnce() -> HealthFinding + Send + use<'a, C>>, HealthAnalysisError> {
     if kind == FindingKind::UnusedExport && classify_surface(node).role == SurfaceRole::Internal {
         return Ok(None);
     }
@@ -262,11 +264,6 @@ fn analyze_subject<'a>(
             .then(left.detail.cmp(&right.detail))
     });
     blockers.dedup();
-    let location = subject_location(node);
-    let path = location
-        .as_ref()
-        .map(|value| value.path.clone())
-        .unwrap_or_else(|| node.locator.clone());
     let mut evidence = Vec::with_capacity(usage.len());
     for edge in &usage {
         budget.step(is_cancelled)?;
@@ -277,30 +274,37 @@ fn analyze_subject<'a>(
             path: edge.profile_id.clone(),
         });
     }
-    Ok(Some(finish_finding(
-        FindingIdentity {
-            kind,
-            subject_id: node.id.clone(),
-            profile_scope: None,
-            witness_key: serde_json::json!({ "path": path, "subject_id": node.id }),
-        },
-        node.kind.clone(),
-        location,
-        format!(
-            "{} {} has no incoming usage edges across applicable profiles",
-            kind.as_str(),
-            node.display_name
-        ),
-        blockers,
-        evidence,
-        vec![Remediation {
-            kind: "manual-review".to_owned(),
-            detail: "review blockers before deleting or unexporting the subject".to_owned(),
-        }],
-        Vec::new(),
-        !unused_across_profiles,
-        profiles_complete,
-    )))
+    Ok(Some(move || {
+        let location = subject_location(node);
+        let path = location
+            .as_ref()
+            .map(|value| value.path.clone())
+            .unwrap_or_else(|| node.locator.clone());
+        finish_finding(
+            FindingIdentity {
+                kind,
+                subject_id: node.id.clone(),
+                profile_scope: None,
+                witness_key: serde_json::json!({ "path": path, "subject_id": node.id }),
+            },
+            node.kind.clone(),
+            location,
+            format!(
+                "{} {} has no incoming usage edges across applicable profiles",
+                kind.as_str(),
+                node.display_name
+            ),
+            blockers,
+            evidence,
+            vec![Remediation {
+                kind: "manual-review".to_owned(),
+                detail: "review blockers before deleting or unexporting the subject".to_owned(),
+            }],
+            Vec::new(),
+            !unused_across_profiles,
+            profiles_complete,
+        )
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -1370,6 +1374,7 @@ pub(crate) fn analyze_subjects<'a>(
     budget: &mut HealthAnalysisBudget,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<HealthFinding>, HealthAnalysisError> {
+    // Each finding, once it is finished, beside what finishes it.
     let mut findings = Vec::new();
     for node in subjects {
         budget.step(is_cancelled)?;
@@ -1379,14 +1384,23 @@ pub(crate) fn analyze_subjects<'a>(
             "type" => FindingKind::UnusedType,
             _ => continue,
         };
-        if let Some(finding) = analyze_subject(global, local, node, kind, budget, is_cancelled)? {
+        if let Some(finish) = analyze_subject(global, local, node, kind, budget, is_cancelled)? {
             if findings.len() >= maximum_findings {
                 return Err(HealthAnalysisError::FindingLimit);
             }
-            findings.push(finding);
+            findings.push((None, Some(finish)));
         }
     }
     budget.step(is_cancelled)?;
+    update_all(
+        &mut findings,
+        || (),
+        |(), (finding, finish)| *finding = finish.take().map(|finish| finish()),
+    );
+    let mut findings = findings
+        .into_iter()
+        .filter_map(|(finding, _)| finding)
+        .collect::<Vec<_>>();
     findings.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(findings)
 }
