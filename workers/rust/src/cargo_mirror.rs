@@ -1,4 +1,4 @@
-use crate::manifest::{ManifestDocument, normalize_path, slash_path};
+use crate::manifest::{ManifestDocument, is_excluded_from_workspace, normalize_path, slash_path};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -1043,7 +1043,9 @@ fn workspace_document_for_entry<'a>(
     documents
         .iter()
         .filter(|document| {
-            document.value.get("workspace").is_some() && entry.dir.starts_with(&document.dir)
+            document.value.get("workspace").is_some()
+                && entry.dir.starts_with(&document.dir)
+                && !is_excluded_from_workspace(document, entry)
         })
         .max_by_key(|document| document.dir.components().count())
         .map_or(Ok(entry), Ok)

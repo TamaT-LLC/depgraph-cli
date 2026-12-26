@@ -508,11 +508,7 @@ impl CargoMetadata {
         // `cargo metadata --no-deps` omits path packages that are not workspace
         // members. Complete only the transitive, root-confined path closure
         // from manifests that passed the same admitted inventory preflight.
-        let static_packages = parse_packages(documents);
-        let static_by_dir: BTreeMap<_, _> = static_packages
-            .into_iter()
-            .map(|package| (normalize_path(&package.dir), package))
-            .collect();
+        let mut static_by_dir = None;
         loop {
             let included_dirs: BTreeSet<_> = packages
                 .iter()
@@ -528,6 +524,12 @@ impl CargoMetadata {
             if required_paths.is_empty() {
                 break;
             }
+            let static_by_dir = static_by_dir.get_or_insert_with(|| {
+                parse_packages(documents)
+                    .into_iter()
+                    .map(|package| (normalize_path(&package.dir), package))
+                    .collect::<BTreeMap<_, _>>()
+            });
             let mut added = false;
             for path in required_paths {
                 let mut package = static_by_dir.get(&path).cloned().ok_or_else(|| {

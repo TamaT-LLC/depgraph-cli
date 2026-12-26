@@ -44,6 +44,24 @@ Cargo fallback remains syntax-only and is recorded as a crate-graph-unavailable
 diagnostic and coverage reason; it is never silently treated as equivalent HIR
 input.
 
+### Independent workspaces
+
+One scan root can hold any number of Cargo workspaces. Each `[workspace]`
+manifest, each package that its workspace excludes, and each package without a
+workspace above it is a workspace of its own, and the worker reads all of them.
+The primary workspace is that of the root `Cargo.toml`, or else that of the
+first manifest; repository identity comes from it alone. `cargo metadata` runs
+once per workspace, so a workspace that falls back to its static manifests
+leaves the others on confined metadata. The packages of all workspaces with
+usable metadata go into one HIR project model.
+
+Cargo refuses to build a package below a workspace that neither lists nor
+excludes it. The worker does not analyze such a package unless another
+workspace uses it as a path dependency. It reports the manifest as
+`CARGO_PACKAGE_NOT_IN_WORKSPACE` and counts the manifest and the Rust files
+below it as skipped, which `scan --strict` treats as a violation. Add the
+package to `members` or `exclude`, or exclude its directory from the scan.
+
 The metadata command uses `env_clear`, a sanitized absolute `PATH`, neutral
 worker-owned writable homes, Cargo home, temporary and target directories,
 empty compiler wrappers, offline/frozen mode, and `RUSTUP_AUTO_INSTALL=0`.
@@ -258,7 +276,8 @@ tree is additionally required for exact standard-library resolution and
 | Another Rust release declared (`stable`, `beta`, `nightly`, `1.93`, `1.101.0`, optionally with a date), exact baseline already installed | The installed verified pair emits the import/type/call graph; `RUST_TOOLCHAIN_BEST_EFFORT` names the declared channel | Never `semantic-complete`: coverage records `rust-toolchain-differs-from-baseline`, because the declared release and its standard library can differ from the baseline |
 | Any other channel name declared, such as a custom toolchain | `RUST_TOOLCHAIN_BEST_EFFORT` and `RUST_HIR_TOOLCHAIN_UNSUPPORTED`; static syntax graph | Syntax fallback; never HIR-eligible, because the language and standard library behind the name are unknown |
 | Malformed declaration, unreadable file, or external symlink | Static syntax graph with `RUST_TOOLCHAIN_INVALID` and `RUST_HIR_TOOLCHAIN_UNSUPPORTED` | Fail-closed syntax fallback; never HIR-eligible |
-| Cargo preflight rejects the input, mirror/DTO validation fails, or frozen/offline Cargo is unavailable | `CARGO_METADATA_FALLBACK`; static manifest, syntax graph, and file ledger are retained | Syntax fallback with a stable coverage reason; raw Cargo stderr and temporary paths are not exposed |
+| Cargo preflight rejects the input, mirror/DTO validation fails, or frozen/offline Cargo is unavailable | `CARGO_METADATA_FALLBACK`; static manifest, syntax graph, and file ledger are retained | Syntax fallback for the packages of that workspace only, with a stable coverage reason; raw Cargo stderr and temporary paths are not exposed |
+| A package below a workspace that neither lists nor excludes it | `CARGO_PACKAGE_NOT_IN_WORKSPACE`; the manifest and its Rust files are skipped | Files counted as skipped, so no completeness level is claimed |
 | A built-in attribute has no attribute-specific shape/value/placement validator | `unsupported_attribute` site plus `RUST_ATTRIBUTE_UNSUPPORTED`; nested expression-shaped macro arguments are still inventoried | Conservative incomplete ledger; generic `Meta` parsing never proves compiler validity |
 | An unqualified bang macro or derive identity cannot be proven built-in/non-procedural | Generic `macro_expansion` or `proc_macro_expansion` unresolved site; nested expression-shaped `include!` / `env!` arguments are inventoried recursively | Conservative incomplete ledger; names are not trusted because local/imported macros can shadow built-ins |
 | `#![no_std]`, active `cfg_attr(..., no_std)`, or `#![no_core]` changes implicit sysroot injection | `no_std` receives only `core` plus active root-level explicit sysroot crates; `no_core` keeps syntax output and rejects the HIR project model | Never attach `std`/`alloc` merely because the bundled crates exist; unsupported `no_core` never claims `semantic-complete` |

@@ -113,65 +113,25 @@ pub(crate) fn parse_packages(documents: &[ManifestDocument]) -> Vec<Package> {
         .collect()
 }
 
-/// Selects the manifests that Cargo's static workspace fallback would own.
-/// An explicit `members` list is authoritative, while `exclude` is applied to
-/// both direct paths and wildcard members. The workspace manifest itself is
-/// retained as evidence even when it is virtual.
-pub(crate) fn select_static_documents(documents: &[ManifestDocument]) -> Vec<ManifestDocument> {
-    let Some(workspace_document) = documents
-        .iter()
-        .find(|document| document.rel_path == "Cargo.toml")
-        .or_else(|| {
-            documents
-                .iter()
-                .find(|document| document.value.get("workspace").is_some())
-        })
-    else {
-        return documents.to_vec();
-    };
-    let Some(workspace) = workspace_document
-        .value
-        .get("workspace")
-        .and_then(Value::as_table)
-    else {
-        return documents.to_vec();
-    };
-    let members: Vec<_> = workspace
-        .get("members")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(normalize_pattern)
+/// Selects the manifests that the workspace of a root manifest would own when
+/// Cargo cannot tell. `exclude` applies to members and to path dependencies.
+/// The root manifest itself is retained as evidence even when it is virtual.
+pub(crate) fn select_static_documents(
+    workspace_root: &ManifestDocument,
+    documents: &[ManifestDocument],
+) -> Vec<ManifestDocument> {
+    let base = Path::new(&workspace_root.rel_dir);
+    let members: Vec<_> = workspace_patterns(workspace_root, "members")
+        .map(|pattern| slash_path(&normalize_path(&base.join(normalize_pattern(pattern)))))
         .collect();
-    let excludes: Vec<_> = workspace
-        .get("exclude")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(normalize_pattern)
-        .collect();
-    let base = Path::new(&workspace_document.rel_dir);
-    let mut selected_paths = BTreeSet::new();
+    let mut selected_paths = BTreeSet::from([workspace_root.rel_path.as_str()]);
     for document in documents {
-        if document.rel_path == workspace_document.rel_path {
-            selected_paths.insert(document.rel_path.clone());
-            continue;
-        }
-        let candidate = Path::new(&document.rel_dir)
-            .strip_prefix(base)
-            .map(slash_path)
-            .unwrap_or_else(|_| document.rel_dir.clone());
-        let included = members.is_empty()
-            || members
-                .iter()
-                .any(|pattern| wildcard_match(pattern, &candidate));
-        let excluded = excludes
+        if members
             .iter()
-            .any(|pattern| wildcard_match(pattern, &candidate));
-        if included && !excluded {
-            selected_paths.insert(document.rel_path.clone());
+            .any(|pattern| wildcard_match(pattern, &document.rel_dir))
+            && !is_excluded_from_workspace(workspace_root, document)
+        {
+            selected_paths.insert(&document.rel_path);
         }
     }
     // Cargo automatically promotes in-workspace path dependencies to members,
@@ -181,11 +141,11 @@ pub(crate) fn select_static_documents(documents: &[ManifestDocument]) -> Vec<Man
         let mut added = false;
         let selected_documents: Vec<_> = documents
             .iter()
-            .filter(|document| selected_paths.contains(&document.rel_path))
+            .filter(|document| selected_paths.contains(document.rel_path.as_str()))
             .collect();
         for document in selected_documents {
             for (dependency_base, dependency_path) in
-                manifest_dependency_paths(document, workspace_document)
+                manifest_dependency_paths(document, workspace_root)
             {
                 let dependency_dir = normalize_path(&dependency_base.join(dependency_path));
                 let Some(dependency_document) = documents
@@ -194,14 +154,9 @@ pub(crate) fn select_static_documents(documents: &[ManifestDocument]) -> Vec<Man
                 else {
                     continue;
                 };
-                let candidate = Path::new(&dependency_document.rel_dir)
-                    .strip_prefix(base)
-                    .map(slash_path)
-                    .unwrap_or_else(|_| dependency_document.rel_dir.clone());
-                let excluded = excludes
-                    .iter()
-                    .any(|pattern| wildcard_match(pattern, &candidate));
-                if !excluded && selected_paths.insert(dependency_document.rel_path.clone()) {
+                if !is_excluded_from_workspace(workspace_root, dependency_document)
+                    && selected_paths.insert(&dependency_document.rel_path)
+                {
                     added = true;
                 }
             }
@@ -212,11 +167,44 @@ pub(crate) fn select_static_documents(documents: &[ManifestDocument]) -> Vec<Man
     }
     let mut selected: Vec<_> = documents
         .iter()
-        .filter(|document| selected_paths.contains(&document.rel_path))
+        .filter(|document| selected_paths.contains(document.rel_path.as_str()))
         .cloned()
         .collect();
     selected.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     selected
+}
+
+/// Whether `[workspace] exclude` keeps a package out of the workspace. As in
+/// Cargo, an entry also excludes everything below its directory, unless
+/// `members` names the package itself.
+pub(crate) fn is_excluded_from_workspace(
+    workspace_document: &ManifestDocument,
+    document: &ManifestDocument,
+) -> bool {
+    let names_directory = |pattern: &str| {
+        document
+            .dir
+            .starts_with(normalize_path(&workspace_document.dir.join(pattern)))
+    };
+    let base = Path::new(&workspace_document.rel_dir);
+    workspace_patterns(workspace_document, "exclude").any(|pattern| {
+        let absolute_pattern = slash_path(&normalize_path(&base.join(normalize_pattern(pattern))));
+        names_directory(pattern) || wildcard_match(&absolute_pattern, &document.rel_dir)
+    }) && !workspace_patterns(workspace_document, "members").any(names_directory)
+}
+
+fn workspace_patterns<'a>(
+    workspace_document: &'a ManifestDocument,
+    key: &str,
+) -> impl Iterator<Item = &'a str> {
+    workspace_document
+        .value
+        .get("workspace")
+        .and_then(|workspace| workspace.get(key))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
 fn manifest_dependency_paths<'a>(
@@ -1185,7 +1173,9 @@ fn workspace_dependencies(
     dependencies
 }
 
-fn workspace_document_for_package<'a>(
+/// The workspace that Cargo looks for a package in, whether or not it lists
+/// the package. A package that every workspace above it excludes has none.
+pub(crate) fn workspace_document_for_package<'a>(
     package_document: &ManifestDocument,
     documents: &'a [ManifestDocument],
 ) -> Option<&'a ManifestDocument> {
@@ -1216,6 +1206,7 @@ fn workspace_document_for_package<'a>(
         .filter(|workspace_document| {
             workspace_document.value.get("workspace").is_some()
                 && package_document.dir.starts_with(&workspace_document.dir)
+                && !is_excluded_from_workspace(workspace_document, package_document)
         })
         .max_by_key(|workspace_document| workspace_document.dir.components().count())
 }
