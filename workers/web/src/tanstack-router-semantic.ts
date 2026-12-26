@@ -1296,8 +1296,12 @@ export function collectTanStackRouterSemanticDelta(
     });
   }
 
+  // `createRoute` can make the exported route of a file, which no tree has to register.
+  const exportedFileRoute = (route: RouteDeclaration): SemanticRoute | undefined => (
+    [...fileRoutes.values()].find(({ entry, relativePath }) => relativePath === route.relativePath && entry?.routeVariable === route.name)
+  );
   const declaredRoutes = [...declarations.values()].map((route) => ({
-    node: routeForDeclaration.get(route)?.node ?? null, relativePath: route.relativePath, declaration: route.node, options: route.options,
+    node: (routeForDeclaration.get(route) ?? exportedFileRoute(route))?.node ?? null, relativePath: route.relativePath, declaration: route.node, options: route.options,
   }));
   return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes };
 }

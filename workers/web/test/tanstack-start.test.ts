@@ -120,6 +120,24 @@ test("a route calls the server functions of its loader when its component is imp
   assert.deepEqual(relations(model, "rpc_call"), ["/called -> getPosts", "/passed -> getPosts"]);
 });
 
+test("the file route is the exported route also beside another one that createRoute makes", async (context) => {
+  const model = await scanApp(context, {
+    "src/routes/list.tsx": `import { createRoute } from "@tanstack/react-router"; import { getPosts } from "../fn/posts"; import { Route as root } from "./__root";
+      export const Route = createRoute({ getParentRoute: () => root, path: "list", loader: () => getPosts() });
+      const detail = createRoute({ getParentRoute: () => Route, path: "$id" });`,
+  });
+  assert.deepEqual(relations(model, "rpc_call"), ["/list -> getPosts"]);
+});
+
+test("the first form of createServerFn takes the method and the handler", async (context) => {
+  const model = await scanApp(context, {
+    "src/fn/first.ts": 'import { createServerFn } from "@tanstack/react-start"; export const save = createServerFn("POST", async () => 1);',
+    ...route("first", 'import { save } from "../fn/first";', "loader: () => save()"),
+  });
+  assert.deepEqual(relations(model, "rpc_call"), ["/first -> save"]);
+  assert.deepEqual(serverFunctions(model), [["getPosts", "GET"], ["save", "POST"]]);
+});
+
 test("a server function is found through the files that export it again", async (context) => {
   const barrel = (name: string, source: string, imported = "list"): Files => ({
     [`src/barrel/${name}.ts`]: source,

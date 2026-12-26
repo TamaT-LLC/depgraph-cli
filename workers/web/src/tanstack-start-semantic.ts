@@ -154,6 +154,12 @@ function optionsOf(step: ChainStep | undefined): ObjectLiteralExpression | null 
   return options && isObjectLiteralExpression(options) ? options : null;
 }
 
+/** The function that runs on the server. Before `.handler()` existed, it was the second argument: `createServerFn("GET", fn)`. */
+function handlerOf(steps: readonly ChainStep[]): Expression | undefined {
+  const step = stepNamed(steps, "handler");
+  return step ? step.call.arguments[0] : steps[0]?.call.arguments[1];
+}
+
 /** The method of an object: undefined without one, null where only running the code tells it. */
 function methodOf({ properties }: ObjectLiteralExpression): string | null | undefined {
   // A spread can replace a method before it.
@@ -164,7 +170,7 @@ function methodOf({ properties }: ObjectLiteralExpression): string | null | unde
 function statedMethod({ call: { arguments: [options] } }: ChainStep): string | null | undefined {
   if (!options) return undefined;
   const value = withoutTypes(options);
-  return isObjectLiteralExpression(value) ? methodOf(value) : null;
+  return isObjectLiteralExpression(value) ? methodOf(value) : literal(value);
 }
 
 /** The last options with a method win: `authedFn({ method: "POST" })` changes the method of its factory. */
@@ -470,7 +476,7 @@ export function collectTanStackStartSemanticDelta(
   };
   const factoryOf = ({ relativePath, root: name }: ChainDeclaration): ChainDeclaration | null => {
     const factory = declared(chainByName, { relativePath, name });
-    return factory?.isConstant && !stepNamed(factory.steps, "handler") ? factory : null;
+    return factory?.isConstant && !handlerOf(factory.steps) ? factory : null;
   };
   const startFactory = ({ relativePath, root }: ChainDeclaration): string | undefined => startImports.get(relativePath)?.get(root);
   /** The steps of a server function or of a factory for them, after those of the factory that it starts from. */
@@ -543,7 +549,7 @@ export function collectTanStackStartSemanticDelta(
     }
     const symbol = definitionNode(definitionNamed(relativePath, name));
     // Without a handler it is a factory, which no code can call as a server function.
-    const handler = stepNamed(chain.steps, "handler")?.call.arguments[0];
+    const handler = handlerOf(chain.steps);
     if (isMiddleware) addMiddleware(chain, symbol);
     else if (functionSteps && handler) addServerFunction(chain, functionSteps, handler, symbol);
   }
