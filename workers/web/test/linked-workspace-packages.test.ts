@@ -432,7 +432,9 @@ test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lac
     ["is-odd", { root: { resolutions: { "other/is-odd": "3.0.0" } } }],
     ["is-odd", { root: { resolutions: { "is-odd@npm:^2.0.0": "3.0.0" } } }],
     // A form that is not read.
-    ["is-odd", { root: { resolutions: { "is-*/is-odd/is-odd": "3.0.0" } } }],
+    ["is-odd", { root: { resolutions: { "@fx/app@workspace:packages/app/is-odd": "3.0.0", "is-odd": "3.0.0" } } }],
+    // Yarn 4.19.0 warns about the glob and ignores it.
+    ["is-odd", { root: { resolutions: { "**/is-odd": "3.0.0" } } }],
   ];
   for (const [name, change] of cases) {
     assert.notEqual((await selectYarn(context, name, change)).precision, "exact", `${name} ${JSON.stringify(change)}`);
@@ -441,7 +443,7 @@ test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lac
 
 test("Yarn applies a resolution for the importer, and the first one that matches", async (context) => {
   for (const resolutions of [
-    { "@fx/app/is-odd": "3.0.0" }, { "**/is-odd": "3.0.0" }, { "is-odd@^3.0.1": "npm:3.0.0" }, { "is-odd": "3.0.0", "@fx/app/is-odd": "3.1.0" },
+    { "@fx/app/is-odd": "3.0.0" }, { "@fx/app/is-odd@npm:^3.0.1": "3.0.0" }, { "is-odd@^3.0.1": "npm:3.0.0" }, { "is-odd": "3.0.0", "@fx/app/is-odd": "3.1.0" },
   ]) {
     const selection = await selectYarn(context, "is-odd", { root: { resolutions } });
     assert.deepEqual(selection, placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN), JSON.stringify(resolutions));
@@ -456,6 +458,12 @@ test("Yarn 1 takes the entry of the declared range", async (context) => {
   const root = { resolutions: { "@fx/app/@fx/ext": "^1.1.0" } };
   const app = { dependencies: { "@fx/ext": "^1.0.0" } };
   assert.deepEqual(await selectYarn(context, "@fx/ext", { lock, app, root }), selection);
+  // A resolution leads out of the declared range only while the manifest has it.
+  const pinned = lock.replace('"@fx/ext@^1.1.0":', '"@fx/ext@^1.1.0", "@fx/ext@^2.0.0":');
+  const outside = { lock: pinned, app: { dependencies: { "@fx/ext": "^2.0.0" } } };
+  const override = placed("yarn:@fx/ext@1.3.0#resolved:https://registry.example/ext-1.3.0.tgz", OVERRIDDEN);
+  assert.deepEqual(await selectYarn(context, "@fx/ext", { ...outside, root: { resolutions: { "**/@fx/ext": "1.3.0" } } }), override);
+  assert.notEqual((await selectYarn(context, "@fx/ext", { ...outside, root: {} })).precision, "exact");
 });
 
 test("the keys of yarn.lock lead to the patch that Yarn installs", () => {

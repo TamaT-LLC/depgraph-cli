@@ -1231,15 +1231,20 @@ function overriddenName(selector: string): string {
   return trailingPackageName(target.replace(/(?<=[^/])@.*$/u, ""));
 }
 
+function overrideFields({ overrides, resolutions }: Record<string, unknown>, manager: string): unknown {
+  if (manager === "yarn") return resolutions;
+  // Bun reads `resolutions` only without `overrides`.
+  return manager === "bun" ? overrides ?? resolutions : overrides;
+}
+
 /**
  * Keeps the installs that the root manifest still leads to, because it may have
  * changed after the lockfile was written. A version outside the declared range
  * needs an override that admits it. One inside the range needs nothing more.
  */
-function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string, manifest: Record<string, unknown> | null): PlacedInstalls {
+function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string, manifest: Record<string, unknown> | null | undefined): PlacedInstalls {
   const root = manifest ?? {};
-  // Bun reads `resolutions` only without `overrides`.
-  const fields = manager === "bun" ? root.overrides ?? root.resolutions : root.overrides;
+  const fields = overrideFields(root, manager);
   const overrides = Map.groupBy(overrideRanges(fields, root), ({ name }) => name);
   const catalogs = manifestCatalogs(root);
   return new Map([...installs].filter(([, { name, range, catalogRange, instance, isOverridden }]) => (
@@ -1832,12 +1837,16 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
 type ScopeManifests = ReadonlyMap<string, Record<string, unknown> | null>;
 
 /** `yarn.lock` does not say which importer an entry is for, so this follows the manifests of the scope, by their directory in it. */
-async function yarnPlacedInstalls(directory: string, installs: ReadonlyMap<string, LockInstance>, manifests: ScopeManifests, isClassic: boolean): Promise<PlacedInstalls> {
+async function yarnPlacedInstalls(directory: string, installs: ReadonlyMap<string, LockInstance>, manifests: ScopeManifests): Promise<PlacedInstalls> {
   const catalogs = parseYarnCatalogs(await readUtf8(directory, path.join(directory, ".yarnrc.yml")));
-  // The keys that Yarn 1 writes already hold every range that a resolution replaced.
-  const resolutions = isClassic ? [] : objectEntries(manifests.get(".")?.resolutions);
-  const importers = lockedImporters(isClassic ? [...manifests] : withDevPrecedence(manifests));
-  return placedInstalls(importers, catalogs, yarnInstanceLookup(installs, catalogs, resolutions));
+  const lookup = yarnInstanceLookup(installs, catalogs, objectEntries(manifests.get(".")?.resolutions));
+  return placedInstalls(lockedImporters(withDevPrecedence(manifests)), catalogs, lookup);
+}
+
+/** The keys that Yarn 1 writes already hold every range that a resolution replaced. */
+function yarnClassicInstalls(installs: ReadonlyMap<string, LockInstance>, manifests: ScopeManifests): PlacedInstalls {
+  const placed = placedInstalls(lockedImporters([...manifests]), {}, yarnInstanceLookup(installs, {}, []));
+  return explainedInstalls(placed, "yarn", manifests.get("."));
 }
 
 /** From Yarn 2, `devDependencies` win where another section lists the package too. */
@@ -1849,10 +1858,9 @@ function withDevPrecedence(manifests: ScopeManifests): [string, Record<string, u
 }
 
 async function currentInstalls(directory: string, manager: string, loaded: LockLoadResult, manifests: ScopeManifests): Promise<PlacedInstalls> {
-  const { yarnInstalls = new Map(), isYarnClassic = false } = loaded;
-  return yarnInstalls.size > 0
-    ? yarnPlacedInstalls(directory, yarnInstalls, manifests, isYarnClassic)
-    : explainedInstalls(loaded.placedInstalls, manager, manifests.get(".") ?? null);
+  const { yarnInstalls, isYarnClassic } = loaded;
+  if (!yarnInstalls?.size) return explainedInstalls(loaded.placedInstalls, manager, manifests.get("."));
+  return isYarnClassic ? yarnClassicInstalls(yarnInstalls, manifests) : yarnPlacedInstalls(directory, yarnInstalls, manifests);
 }
 
 export async function discoverWorkspace(root: string, allFiles: string[]): Promise<Workspace> {

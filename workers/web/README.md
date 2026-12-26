@@ -250,6 +250,7 @@ Safe mode may read inventory-approved source files plus a narrow allowlist of me
 
 - TypeScript/JavaScript/Astro source bytes needed for lexical or syntactic analysis.
 - Workspace `package.json` files, supported text lockfiles, `.pnp.data.json`, and `.git/config` repository identity data.
+- `.yarnrc.yml` beside a `yarn.lock`, of which only `catalog` and `catalogs` are used.
 - In-root installed-package manifests needed for package export resolution or project-local TypeScript version metadata.
 - JSON/JSONC TypeScript configuration and recognized framework configuration source needed for static literal extraction.
 - Existing generated evidence such as TanStack `routeTree.gen.*`.

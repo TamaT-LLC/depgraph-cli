@@ -53,7 +53,8 @@ export function yarnDescriptors(name: string, range: string): string[] {
   return [`${name}@${withProtocol(range)}`, `${name}@${range}`];
 }
 
-const RESOLUTION_PATTERN = /^(?:\*\*\/)*(?:(?<parent>(?:@[^/@]+\/)?[^/@*]+)\/)?(?<name>(?:@[^/@]+\/)?[^/@*]+)(?:@(?<range>.+))?$/u;
+/** Without the longer forms, such as `parent@workspace:directory/name`. */
+const RESOLUTION_PATTERN = /^(?:(?<parent>(?:@[^/@]+\/)?[^/@*]+)\/)?(?<name>(?:@[^/@]+\/)?[^/@*]+)(?:@(?<range>[^/]+))?$/u;
 
 /** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read. */
 export function resolvedYarnRange(
@@ -62,7 +63,8 @@ export function resolvedYarnRange(
   name: string,
   declared: string,
 ): string | null {
-  const related = resolutions.filter(([pattern]) => pattern.includes(name));
+  // Yarn ignores a pattern with a glob, such as `**/name`.
+  const related = resolutions.filter(([pattern]) => pattern.includes(name) && !/(?:^|\/)\*+\//u.test(pattern));
   if (related.some(([pattern, range]) => !RESOLUTION_PATTERN.test(pattern) || typeof range !== "string")) return null;
   // Yarn applies the first one that matches.
   const applied = related.find(([pattern]) => resolutionApplies(pattern, owner, name, declared));
