@@ -136,10 +136,10 @@ impl Part {
 
     /// Adds what selecting tests by the impact from the nodes `roots` reads.
     /// `mappings` are those of a changed set.
-    fn add_test_records<'a>(
+    fn add_test_records(
         &mut self,
         source: &QueryGraphSource<'_>,
-        roots: impl IntoIterator<Item = &'a String>,
+        roots: &[String],
         mappings: &[ChangedNodeMapping],
         cancellation: &CancellationToken,
     ) -> anyhow::Result<()> {
@@ -296,9 +296,8 @@ pub(crate) fn load_impact_graph(
         let Some(mut part) = part else {
             return Ok(None);
         };
-        // Without one node to start from, the query only reports an error.
-        if with_tests && root.is_some() {
-            part.add_test_records(source, &root, &[], cancellation)?;
+        if with_tests {
+            part.add_test_records(source, root.as_slice(), &[], cancellation)?;
         }
         Ok(Some(part.graph))
     })
@@ -381,7 +380,7 @@ pub(crate) fn load_changed_set_graph(
             return Ok(None);
         };
         if with_tests {
-            part.add_test_records(source, &ids, &mappings, cancellation)?;
+            part.add_test_records(source, &roots, &mappings, cancellation)?;
         }
         Ok(Some(Ok(ChangedSetGraph {
             graph: part.graph,

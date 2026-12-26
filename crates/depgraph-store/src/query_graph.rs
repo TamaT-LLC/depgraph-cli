@@ -533,9 +533,6 @@ impl QueryGraphSource<'_> {
         paths: &BTreeSet<&str>,
         is_named: impl Fn(&Value) -> bool + Sync,
     ) -> Result<GraphSnapshot> {
-        if paths.is_empty() {
-            return self.graph_of_nodes(Vec::new());
-        }
         let nodes = self.nodes_naming(paths, |node| is_named(&node.properties))?;
         let mut graph = self.graph_of_nodes(nodes)?;
         graph.evidence =
@@ -745,12 +742,22 @@ impl QueryGraphSource<'_> {
         index: &EdgeIndex,
         edges: &[usize],
     ) -> Result<()> {
-        let rowids = edges.iter().map(|&edge| index.edges[edge].rowid);
+        let known = graph.edges.iter().map(|edge| edge.id.as_str());
+        let known = known.collect::<HashSet<_>>();
+        let missing = edges
+            .iter()
+            .copied()
+            .filter(|&edge| !known.contains(index.edge_ids.get(edge)))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let rowids = missing.iter().map(|&edge| index.edges[edge].rowid);
         let mut added = self.records_by_rowid(&EDGES, rowids, edge_record)?;
         graph.edges.append(&mut added);
         graph.edges.sort_by(|left, right| left.id.cmp(&right.id));
         graph.edges.dedup_by(|left, right| left.id == right.id);
-        let endpoints = edges
+        let endpoints = missing
             .iter()
             .flat_map(|&edge| [index.edges[edge].source, index.edges[edge].target])
             .collect::<BTreeSet<_>>();
@@ -780,8 +787,11 @@ impl QueryGraphSource<'_> {
         Ok(())
     }
 
-    /// Adds to `graph` the coverage of every file.
+    /// Adds to `graph` the coverage of every file, unless it has it.
     pub fn add_file_coverage(&self, graph: &mut GraphSnapshot) -> Result<()> {
+        if !graph.file_coverage.is_empty() {
+            return Ok(());
+        }
         graph.file_coverage = load_file_coverage(self.connection, &self.scan_id)?;
         Ok(())
     }
