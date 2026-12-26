@@ -292,6 +292,15 @@ not do for build scripts, and a crate whose library name differs from its packag
 name is not matched. So a used Cargo dependency can still be reported as unused, and
 an external one is never reported as `test-only-dependency`.
 
+An external Python node carries no package name either, so a Python dependency is
+matched only by the node it resolves to: the distribution whose normalized name an
+import has. The analyzer knows neither the modules nor the commands that a
+distribution provides, so `unused-dependency` and `test-only-dependency` of Python
+always carry `incomplete-coverage`. Projects share the node of a distribution, so one
+that a project uses is not reported for another that declares it. An entry of
+`requirements*.txt` is never reported as `test-only-dependency`, because the file does
+not say what is only for development.
+
 An iterative traversal retains every structural ancestor needed to determine
 the usage owner's manifest scope, including ambiguous parents and cycles.
 Distinct manifest paths and content hashes remain available for discovery and
@@ -415,6 +424,12 @@ the same way as a mismatched or unavailable manifest. Drift adds
 `manifest-drift` and forces `indeterminate`. Reads use the repository's
 bounded, no-follow file primitive so symlink components and read-time swaps
 fail closed. The digest enters the collection digest and pagination cursor.
+
+The manifest of a declaration is the `manifest_path` of its package node. A
+Python directory can hold `pyproject.toml`, `setup.cfg`, and several
+`requirements*.txt` files, so its package node has none and the evidence path of
+the site names the manifest. A Python manifest that declared nothing at scan time has
+no such site, so a dependency added to it is not compared until the next scan.
 
 `manifest-mismatch` compares both directions: a site whose name the manifest no
 longer declares, and a declaration without a site. Only the sections that workers

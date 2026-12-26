@@ -33,7 +33,7 @@ use crate::{
         contract::collection_digest_with_policy,
         finding_fingerprint,
         hotspot::score_hotspots_filtered_cancellable,
-        is_hotspot_subject_kind,
+        is_hotspot_subject_kind, python_manifest,
         range_checkpoint::HealthRangeCheckpointStore,
         ranged::{
             HealthRangeDiagnostics, RangeOrder, RangedHealthError, RangedUnusedOptions,
@@ -1266,8 +1266,8 @@ fn collect_ranged(
     .map_err(map_ranged_error)?;
     let mut diagnostics = unused.diagnostics;
 
-    // Dependency findings read the trimmed projection (no evidence or
-    // diagnostics) under two more budgets: one for loading, one for matching.
+    // Dependency findings read the trimmed projection (no diagnostics, and only
+    // the evidence that names a manifest) under two more budgets: one for loading, one for matching.
     let projection = load_dependency_projection(store, identity, &limits, &diagnostics, || {
         cancellation.is_cancelled()
     })
@@ -1580,6 +1580,9 @@ fn parse_declared_dependencies(path: &str, bytes: &[u8]) -> Option<BTreeSet<Stri
         Some("Cargo.toml") => parse_cargo_dependencies(text),
         Some("go.mod") => parse_go_mod(text),
         Some("package.json") => parse_package_json(text),
+        _ if python_manifest::is_python_manifest(path) => {
+            python_manifest::parse_declared_dependencies(path, text)
+        }
         _ if text.trim_start().starts_with('{') => parse_package_json(text),
         _ if text.lines().any(|line| {
             let line = line.trim();

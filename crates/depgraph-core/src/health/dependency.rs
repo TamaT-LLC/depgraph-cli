@@ -7,7 +7,11 @@ use super::{
     BlockerKind, FindingBlocker, FindingEvidenceRef, FindingIdentity, FindingKind, HealthFinding,
     Remediation, SourceLocation, finding_fingerprint, finish_finding,
 };
-use super::{HealthAnalysisError, budget::HealthAnalysisBudget};
+use super::{
+    HealthAnalysisError,
+    budget::HealthAnalysisBudget,
+    python_manifest::{is_requirements_file, normalize_distribution_name},
+};
 
 pub(super) const MANIFEST_SITE_KINDS: &[&str] = &[
     "cargo_dependency",
@@ -45,13 +49,14 @@ pub(crate) fn manifest_paths_cancellable(
             paths.insert(path.to_owned());
         }
     }
+    let declaration_paths = declaration_paths(snapshot, &nodes, &mut budget, &mut is_cancelled)?;
     for site in &snapshot.sites {
         budget.step(&mut is_cancelled)?;
         if !MANIFEST_SITE_KINDS.contains(&site.kind.as_str()) {
             continue;
         }
         if let Some(source) = nodes.get(site.source.as_str()) {
-            paths.insert(manifest_path_for(source, &site.kind));
+            paths.insert(manifest_path_for(source, site, &declaration_paths));
         }
     }
     Ok(paths)
@@ -109,6 +114,7 @@ pub(crate) fn analyze_dependencies_with_budget(
         budget.step(&mut is_cancelled)?;
         manifests_by_path.insert(manifest.path.as_str(), manifest);
     }
+    let declaration_paths = declaration_paths(snapshot, &nodes, budget, &mut is_cancelled)?;
     let manifest_scopes = manifest_scope_index(snapshot, &nodes, budget, &mut is_cancelled)?;
     let usage = package_usage(
         snapshot,
@@ -129,11 +135,12 @@ pub(crate) fn analyze_dependencies_with_budget(
         let Some(source) = nodes.get(site.source.as_str()).copied() else {
             continue;
         };
-        let manifest_path = manifest_path_for(source, &site.kind);
+        let manifest_path = manifest_path_for(source, site, &declaration_paths);
+        let declared_name = declared_name(source, specifier);
         graph_names_by_manifest
             .entry(manifest_path.clone())
             .or_default()
-            .insert(specifier.to_owned());
+            .insert(declared_name.clone());
         let matching_manifest = manifests_by_path.get(manifest_path.as_str()).copied();
         let drift = matching_manifest.is_none_or(|manifest| manifest.drifted);
         // A module requirement is only comparable to usage owners inside the
@@ -149,6 +156,8 @@ pub(crate) fn analyze_dependencies_with_budget(
         let cargo_targets = external_cargo_targets(site, &nodes);
         let usage_paths = if site.kind == "module_requirement" {
             go_requirement_usage_paths(site, &nodes, budget, &mut is_cancelled)?
+        } else if is_python_node(source) {
+            site.target_ids.clone()
         } else if cargo_targets.is_empty() {
             vec![specifier.to_owned()]
         } else {
@@ -198,7 +207,7 @@ pub(crate) fn analyze_dependencies_with_budget(
                 break;
             }
         }
-        let production_declared = is_production_declaration(site);
+        let production_declared = is_production_declaration(site, &manifest_path);
         let profile_coverage = dependency_profile_coverage(
             profiles.get(site.profile_id.as_str()).copied(),
             budget,
@@ -240,7 +249,7 @@ pub(crate) fn analyze_dependencies_with_budget(
             )?;
         }
         if let Some(manifest) = matching_manifest
-            && !manifest.declared.contains(specifier)
+            && !manifest.declared.contains(&declared_name)
         {
             push_finding(
                 &mut findings,
@@ -607,7 +616,7 @@ fn package_usage<'a>(
         } else if is_cargo_node(target) {
             usage.cargo_nodes.insert(target.id.as_str());
         }
-        let Some(package) = package_name(target) else {
+        let Some(package) = usage_key(target) else {
             continue;
         };
         let owner = UsageOwner {
@@ -833,8 +842,11 @@ fn is_test_node(node: &NodeRecord, edge: &EdgeRecord) -> bool {
             == Some("test")
 }
 
-fn is_production_declaration(site: &SiteRecord) -> bool {
+fn is_production_declaration(site: &SiteRecord, manifest_path: &str) -> bool {
+    // A Python requirements file lists an environment and does not say which
+    // entries are only for development.
     !matches!(site.kind.as_str(), "package_peer_dependency")
+        && !is_requirements_file(manifest_path)
         && site.condition.get("dev").and_then(|value| value.as_bool()) != Some(true)
         && site.condition.get("kind").and_then(|value| value.as_str()) != Some("dev")
 }
@@ -866,15 +878,80 @@ pub(super) fn package_name(node: &NodeRecord) -> Option<String> {
     None
 }
 
-fn manifest_path_for(node: &NodeRecord, site_kind: &str) -> String {
-    if let Some(path) = node
-        .properties
-        .get("manifest_path")
-        .and_then(|value| value.as_str())
+/// What the usages of a package are grouped by. A Python distribution carries no
+/// package name, so its node stands for it.
+pub(super) fn usage_key(node: &NodeRecord) -> Option<String> {
+    if is_python_distribution(node) {
+        Some(node.id.clone())
+    } else {
+        package_name(node)
+    }
+}
+
+pub(super) fn is_python_distribution(node: &NodeRecord) -> bool {
+    node.kind == "external_system" && string_property(node, "ecosystem") == Some("pypi")
+}
+
+fn is_python_node(node: &NodeRecord) -> bool {
+    string_property(node, "language") == Some("python")
+}
+
+/// The name under which a declaration is compared with its manifest.
+fn declared_name(package: &NodeRecord, specifier: &str) -> String {
+    if is_python_node(package) {
+        normalize_distribution_name(specifier)
+    } else {
+        specifier.to_owned()
+    }
+}
+
+/// A Python directory can hold several manifests, so its package names none and only
+/// the evidence of a declaration does.
+pub(super) fn needs_declaration_evidence(site: &SiteRecord, package: &NodeRecord) -> bool {
+    MANIFEST_SITE_KINDS.contains(&site.kind.as_str())
+        && string_property(package, "manifest_path").is_none()
+}
+
+/// The manifests that only the evidence of a declaration names, by site ID. Work is
+/// charged for these declarations alone, so other languages do not pay for them.
+fn declaration_paths<'a>(
+    snapshot: &'a GraphSnapshot,
+    nodes: &BTreeMap<&str, &NodeRecord>,
+    budget: &mut HealthAnalysisBudget,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<BTreeMap<&'a str, &'a str>, HealthAnalysisError> {
+    let mut declarations = BTreeSet::new();
+    for site in snapshot.sites.iter().filter(|site| {
+        nodes
+            .get(site.source.as_str())
+            .is_some_and(|package| needs_declaration_evidence(site, package))
+    }) {
+        budget.step(is_cancelled)?;
+        declarations.insert(site.id.as_str());
+    }
+    let mut paths = BTreeMap::new();
+    for evidence in snapshot.evidence.iter().filter(|evidence| {
+        evidence.owner_type == "site" && declarations.contains(evidence.owner_id.as_str())
+    }) {
+        budget.step(is_cancelled)?;
+        paths
+            .entry(evidence.owner_id.as_str())
+            .or_insert(evidence.path.as_str());
+    }
+    Ok(paths)
+}
+
+fn manifest_path_for(
+    package: &NodeRecord,
+    site: &SiteRecord,
+    declaration_paths: &BTreeMap<&str, &str>,
+) -> String {
+    if let Some(path) = string_property(package, "manifest_path")
+        .or_else(|| declaration_paths.get(site.id.as_str()).copied())
     {
         return path.to_owned();
     }
-    match site_kind {
+    match site.kind.as_str() {
         "cargo_dependency" => "Cargo.toml".to_owned(),
         "module_requirement" => "go.mod".to_owned(),
         _ => "package.json".to_owned(),
@@ -932,6 +1009,14 @@ fn dependency_finding(
             kind: BlockerKind::IncompleteCoverage,
             detail: format!(
                 "manifest scope for dependency usage in {manifest_path} is missing or ambiguous"
+            ),
+        });
+    }
+    if kind != FindingKind::ManifestMismatch && is_python_node(source) {
+        blockers.push(FindingBlocker {
+            kind: BlockerKind::IncompleteCoverage,
+            detail: format!(
+                "the modules and commands that {specifier} provides are unknown, so a use under another name is not visible"
             ),
         });
     }
@@ -1027,8 +1112,8 @@ fn dependency_profile_coverage(
 #[cfg(test)]
 mod tests {
     use depgraph_store::{
-        CoverageRecord, EdgeRecord, GraphSnapshot, NodeRecord, ProfileRecord, ScanRecord,
-        SiteRecord,
+        CoverageRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, ProfileRecord,
+        ScanRecord, SiteRecord,
     };
     use serde_json::json;
 
@@ -1087,6 +1172,16 @@ mod tests {
                     "adapter": "dependency-fixture", "adapter_version": "1.0", "seq": seq,
                 });
                 payload[key] = record.clone();
+                if key == "site" {
+                    payload[key]["evidence"] = snapshot
+                        .evidence
+                        .iter()
+                        .filter(|evidence| {
+                            evidence.owner_type == "site" && record["id"] == evidence.owner_id
+                        })
+                        .map(|evidence| serde_json::to_value(evidence).unwrap())
+                        .collect();
+                }
                 store.ingest_event(&payload).unwrap();
             }
         }
@@ -2784,5 +2879,138 @@ mod tests {
                 .all(|edge| edge.source != "file:0" && edge.target != "hir:bare-call")
         );
         assert_eq!(super::analyze_dependencies(&projected, &[]), []);
+    }
+
+    #[test]
+    fn issue_829_python_declarations_belong_to_the_manifest_in_their_evidence() {
+        let mut project = ecosystem_file("project", ".", "python");
+        project.kind = "package_instance".to_owned();
+        let distribution = |id: &str| {
+            let mut node = ecosystem_file(id, "", "python");
+            node.kind = "external_system".to_owned();
+            node.properties = json!({"language": "python", "ecosystem": "pypi"});
+            node
+        };
+        let mut manifest_file = ecosystem_file("manifest", "pyproject.toml", "python");
+        manifest_file.properties["content_hash"] = json!("sha256:a");
+        let declarations = [
+            ("used", "Used_Lib", "pypi:used-lib", "pyproject.toml"),
+            ("idle", "idle", "pypi:idle", "pyproject.toml"),
+            ("gone", "gone", "pypi:gone", "pyproject.toml"),
+            ("checker", "checker", "pypi:checker", "pyproject.toml"),
+            ("runner", "runner", "pypi:runner", "requirements-dev.txt"),
+        ];
+        let mut snapshot = ecosystem_graph(
+            ecosystem_profile("python", "python"),
+            vec![
+                project,
+                manifest_file,
+                distribution("pypi:used-lib"),
+                distribution("pypi:idle"),
+                distribution("pypi:gone"),
+                distribution("pypi:checker"),
+                distribution("pypi:runner"),
+                ecosystem_package("npm:idle", "idle", "node_modules/idle/package.json", "web"),
+                ecosystem_file("main", "src/main.py", "python"),
+                ecosystem_file("test", "tests/test_main.py", "python"),
+            ],
+            declarations
+                .iter()
+                .map(|(id, specifier, target, _)| {
+                    ecosystem_site(
+                        id,
+                        "project",
+                        "package_dependency",
+                        "python",
+                        specifier,
+                        target,
+                        json!({}),
+                    )
+                })
+                .collect(),
+            vec![
+                ecosystem_usage_edge("used", "main", "pypi:used-lib", "python"),
+                ecosystem_usage_edge("gone", "main", "pypi:gone", "python"),
+                ecosystem_usage_edge("checker", "test", "pypi:checker", "python"),
+                ecosystem_usage_edge("runner", "test", "pypi:runner", "python"),
+                ecosystem_usage_edge("npm", "main", "npm:idle", "python"),
+            ],
+        );
+        snapshot.evidence = declarations
+            .iter()
+            .map(|(id, _, _, path)| EvidenceRecord {
+                owner_type: "site".to_owned(),
+                owner_id: (*id).to_owned(),
+                ordinal: 0,
+                kind: "source".to_owned(),
+                extractor: "fixture".to_owned(),
+                extractor_version: "1".to_owned(),
+                path: (*path).to_owned(),
+                start_line: 1,
+                start_column: 1,
+                end_line: 1,
+                end_column: 1,
+                detail: None,
+                properties: json!({}),
+            })
+            .collect();
+        let projected = project_snapshot(&snapshot, 500);
+        assert!(
+            projected.nodes.iter().any(|node| node.id == "manifest"),
+            "the drift check needs the manifest's content hash"
+        );
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let manifest = |path: &str, declared: &[&str]| ManifestIdentity {
+            path: path.to_owned(),
+            digest: "fixed".to_owned(),
+            declared: names(declared),
+            drifted: false,
+        };
+        let manifests = [
+            manifest("pyproject.toml", &["used-lib", "idle", "checker", "added"]),
+            manifest("requirements-dev.txt", &["runner"]),
+        ];
+        for snapshot in [&snapshot, &projected] {
+            let paths: BTreeSet<_> = manifest_paths_cancellable(snapshot, 500, || false)
+                .unwrap()
+                .into_iter()
+                .filter(|path| !path.starts_with("node_modules/"))
+                .collect();
+            assert_eq!(paths, names(&["pyproject.toml", "requirements-dev.txt"]));
+            let findings = analyze_dependencies(snapshot, &manifests);
+            assert!(
+                findings
+                    .iter()
+                    .all(|finding| finding.location.as_ref().unwrap().path == "pyproject.toml")
+            );
+            let reasons: BTreeSet<_> = findings
+                .iter()
+                .map(|finding| finding.reason.as_str())
+                .collect();
+            assert_eq!(
+                reasons,
+                BTreeSet::from([
+                    "declared dependency has no graph usage edges: idle",
+                    "production dependency is only referenced from test code: checker",
+                    "graph dependency site is absent from the request-fixed manifest: gone",
+                    "manifest pyproject.toml declares added but the snapshot has no matching site",
+                ])
+            );
+            // A distribution can provide a module of another name.
+            for name in ["idle", "checker"] {
+                let finding = findings
+                    .iter()
+                    .find(|finding| finding.reason.ends_with(&format!(": {name}")))
+                    .unwrap();
+                assert_eq!(finding.confidence, Confidence::Indeterminate);
+                assert_eq!(finding.blockers.len(), 1);
+                assert_eq!(finding.blockers[0].kind, BlockerKind::IncompleteCoverage);
+                assert!(
+                    finding.blockers[0]
+                        .detail
+                        .contains(&format!("that {name} provides"))
+                );
+            }
+        }
     }
 }
