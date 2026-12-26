@@ -1104,6 +1104,59 @@ test("Next JSX import correlation preserves CRLF offsets", async (context) => {
   assert.equal(rawSiteIdentity[3], pageSource.indexOf("SecondWidget"));
 });
 
+test("a Next render stays a candidate when only some projects have the alias of its import", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-next-projects-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const app = path.join(root, "app");
+  await mkdir(app);
+  const server = { include: ["app"], compilerOptions: { jsx: "preserve" } };
+  const contents = {
+    "package.json": { name: "next-projects", version: "1.0.0", type: "module", dependencies: { next: "16.2.10" } },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { ...server, compilerOptions: { ...server.compilerOptions, paths: { "@/*": ["./app/*"] } } },
+    "tsconfig.server.json": server,
+  };
+  await Promise.all([
+    ...Object.entries(contents).map(([name, content]) => writeFile(path.join(root, name), JSON.stringify(content))),
+    writeFile(path.join(app, "page.tsx"), 'import { Widget } from "@/Widget";\nimport { Known } from "./Known";\nexport default function Page(): unknown { return <><Widget /><Known /></>; }\n'),
+    writeFile(path.join(app, "Widget.tsx"), '"use client";\nexport function Widget(): unknown { return null; }\n'),
+    writeFile(path.join(app, "Known.tsx"), "export function Known(): unknown { return null; }\n"),
+  ]);
+  const { events } = await run("next-projects", root);
+  const renders = events
+    .filter(({ site }) => site?.kind === "renders" && ["@/Widget", "./Known"].includes(site.specifier))
+    .map(({ site }) => [site.specifier, site.resolution_status, site.reason])
+    .sort();
+  const boundaries = events.filter(({ site }) => site?.kind === "client_boundary").map(({ site }) => site.specifier);
+  assert.deepEqual(boundaries, ["@/Widget"]);
+  assert.deepEqual(renders, [["./Known", "resolved", null], ["@/Widget", "candidates", "path_alias_differs_between_projects"]]);
+});
+
+test("an Astro component chosen in frontmatter keeps the targets of uncertain imports", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-astro-projects-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const pages = path.join(root, "src", "pages");
+  await mkdir(pages, { recursive: true });
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "astro-projects", version: "1.0.0", type: "module", dependencies: { astro: "5.0.0" } })),
+    // The package that it extends may replace the aliases of the first config.
+    writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ extends: ["./tsconfig.paths.json", "astro/tsconfigs/strict"] })),
+    writeFile(path.join(root, "tsconfig.paths.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } })),
+    writeFile(path.join(root, "src", "A.astro"), "<p>a</p>\n"),
+    writeFile(path.join(root, "src", "B.astro"), "<p>b</p>\n"),
+    writeFile(path.join(pages, "index.astro"), '---\nimport A from "@/A.astro";\nimport B from "@/B.astro";\nconst Chosen = Astro.url.search ? A : B;\n---\n<Chosen />\n<A server:defer />\n<Chosen server:defer />\n'),
+  ]);
+  const { events } = await run("astro-projects", root);
+  const renders = events
+    .filter(({ site }) => site?.kind === "renders" && site.specifier === "Chosen")
+    .map(({ site }) => [site.resolution_status, site.reason, site.target_ids.length]);
+  assert.deepEqual(renders, Array(2).fill(["candidates", "path_alias_config_unresolved", 2]));
+  const boundaries = events.filter(({ site }) => site?.kind === "server_boundary").map(({ site }) => [site.specifier, site.target_ids.length]);
+  assert.deepEqual(boundaries, [["A", 1]]);
+  const omitted = events.filter(({ diagnostic }) => diagnostic?.code === "web.astro_hydration_candidates_unresolved").map(({ diagnostic }) => diagnostic.message);
+  assert.deepEqual(omitted.map((message) => message.includes("server:defer for component Chosen")), [true]);
+});
+
 test("stable IDs and events are independent of checkout directory", async (context) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-checkouts-"));
   context.after(async () => rm(temp, { recursive: true, force: true }));
@@ -3978,4 +4031,111 @@ test("TanStack slash navigation resolves with a base path and either registered 
     assert.equal(sites.length, 3);
     assert.ok(sites.every((site) => site.resolution_status === "resolved"), registered);
   }
+});
+
+test("Astro processed scripts and template expressions reach the files they load", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-astro-scripts-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "site", private: true, workspaces: ["packages/*"], dependencies: { astro: "7.5.3", "@site/env": "workspace:*", "@site/server-only": "workspace:*", "@site/browser-only": "workspace:*" }, imports: { "#client": { browser: "./src/scripts/client.ts" } } }),
+    "src/scripts/client.ts": "export {};\n",
+    "packages/docs/package.json": JSON.stringify({ name: "@site/docs", version: "1.0.0", dependencies: { astro: "7.5.3" } }),
+    "packages/docs/public/analytics.js": "",
+    "packages/docs/src/scripts/entry.ts": 'import "/shared/setup";\n',
+    // The root is also an Astro project, but the package is closer to its own source.
+    "astro.config.mjs": "export default {};\n",
+    "src/scripts/entry.ts": "export {};\n",
+    "shared/setup.ts": "export {};\n",
+    // This manifest only configures its directory.
+    "packages/docs/src/pages/package.json": JSON.stringify({ type: "module" }),
+    "packages/docs/src/pages/index.astro": '<script src="/src/scripts/entry.ts"></script>\n<script src="/analytics.js"></script>\n',
+    // This project has no manifest of its own.
+    "examples/basic/astro.config.mjs": "export default {};\n",
+    "examples/basic/src/scripts/card.ts": "export {};\n",
+    "examples/basic/src/pages/index.astro": '<script src="/src/scripts/card.ts"></script>\n',
+    "packages/browser-only/package.json": JSON.stringify({ name: "@site/browser-only", version: "1.0.0", exports: { ".": { browser: "./index.js" } } }),
+    "packages/browser-only/index.js": "export {};\n",
+    "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }),
+    "packages/env/package.json": JSON.stringify({ name: "@site/env", version: "1.0.0", exports: { ".": { browser: "./browser.js", node: "./server.js" } } }),
+    "packages/server-only/package.json": JSON.stringify({ name: "@site/server-only", version: "1.0.0", exports: { ".": { browser: null, node: "./index.js" } } }),
+    "packages/server-only/index.js": "export {};\n",
+    "packages/env/browser.js": "export const env = 'browser';\n",
+    "packages/env/server.js": "export const env = 'server';\n",
+    "src/scripts/track.ts": "export const track = () => {};\n",
+    "src/scripts/card.ts": "console.log('card');\n",
+    "src/scripts/alias.ts": "console.log('alias');\n",
+    "src/scripts/lazy.ts": "export const lazy = 1;\n",
+    "packages/duplicate-a/package.json": JSON.stringify({ name: "@site/duplicate", version: "1.0.0", exports: { ".": { browser: "./browser.js", node: "./server.js" } } }),
+    "packages/duplicate-a/browser.js": "export {};\n",
+    "packages/duplicate-a/server.js": "export {};\n",
+    "packages/duplicate-b/package.json": JSON.stringify({ name: "@site/duplicate", version: "1.0.0", exports: { ".": "./missing.js" } }),
+    "src/scripts/inline.ts": "export {};\n",
+    "src/components/Card.astro": '<b>card</b>\n<script src="../scripts/card.ts"></script>\n<script src="@/scripts/alias.ts"></script>\n',
+    "src/pages/index.astro": [
+      "---",
+      'import Card from "../components/Card.astro";',
+      "---",
+      "<Card />",
+      '<p>{(await import("../scripts/lazy")).lazy}</p>',
+      "<script>",
+      '  import { track } from "../scripts/track";',
+      '  import { env } from "@site/env";',
+      '  import "@site/server-only";',
+      '  import "@site/browser-only";',
+      '  import "@site/duplicate";',
+      '  import "#client";',
+      "  track(env);",
+      "</script>",
+      '<script is:inline>import "../scripts/inline";</script>',
+    ].join("\n"),
+  };
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+
+  const { events } = await run("astro-scripts", root);
+  const paths = new Map(events.filter((event) => event.node?.kind === "file").map((event) => [event.node.id, event.node.properties.path]));
+  const sourceEdges = events
+    .filter((event) => event.edge?.phase === "source" && String(paths.get(event.edge.source)).endsWith(".astro") && paths.has(event.edge.target))
+    .map(({ edge }) => ({ edge, label: `${edge.kind} ${paths.get(edge.source)} -> ${paths.get(edge.target)}` }));
+  assert.deepEqual(sourceEdges.map(({ label }) => label).sort(), [
+    "imports src/pages/index.astro -> packages/env/browser.js",
+    "imports src/pages/index.astro -> src/components/Card.astro",
+    "imports src/pages/index.astro -> src/scripts/track.ts",
+    "lazy_imports src/pages/index.astro -> src/scripts/lazy.ts",
+    "side_effect_imports examples/basic/src/pages/index.astro -> examples/basic/src/scripts/card.ts",
+    "side_effect_imports packages/docs/src/pages/index.astro -> packages/docs/src/scripts/entry.ts",
+    "side_effect_imports src/components/Card.astro -> src/scripts/alias.ts",
+    "side_effect_imports src/components/Card.astro -> src/scripts/card.ts",
+    "side_effect_imports src/pages/index.astro -> packages/browser-only/index.js",
+    "side_effect_imports src/pages/index.astro -> packages/duplicate-a/browser.js",
+    "side_effect_imports src/pages/index.astro -> src/scripts/client.ts",
+  ]);
+  // The application can also be rooted at the repository.
+  assert.ok(events.some((event) => (
+    event.edge?.kind === "side_effect_imports" && paths.get(event.edge.source) === "packages/docs/src/scripts/entry.ts" && paths.get(event.edge.target) === "shared/setup.ts"
+  )));
+  const edgesTo = (target: string) => sourceEdges.filter(({ edge }) => paths.get(edge.target) === target).map(({ edge }) => edge);
+  assert.deepEqual(edgesTo("src/scripts/lazy.ts").map((edge) => edge.environment), ["server"]);
+  // Two packages have this name, and leaving out the server files does not tell which one is meant.
+  assert.deepEqual(edgesTo("packages/duplicate-a/browser.js").map((edge) => edge.resolution_status), ["candidates"]);
+  const browserOnly = sourceEdges.filter(({ edge }) => /(?:track|card|alias|client|env\/browser|browser-only\/index)\.[jt]s$/u.test(paths.get(edge.target)));
+  assert.equal(browserOnly.length, 7);
+  for (const { edge, label } of browserOnly) {
+    assert.equal(edge.environment, "browser", label);
+    assert.equal(edge.resolution_status, "resolved", label);
+    assert.equal(edge.precision, "exact", label);
+    assert.ok(edge.condition.conditions.some((condition: Record<string, unknown>) => (
+      condition.op === "eq" && condition.key === "environment" && condition.value === "browser"
+    )), label);
+  }
+  const serverOnly = events.filter((event) => event.site?.kind === "side_effect_import" && event.site.specifier === "@site/server-only").map((event) => event.site);
+  assert.deepEqual(serverOnly.map((site) => [site.resolution_status, site.reason]), [["unresolved", "package_subpath_blocked"]]);
+  assert.deepEqual(
+    events.filter((event) => event.diagnostic?.severity === "warning").map((event) => event.diagnostic.code)
+      // This one depends on the Node.js that runs the test.
+      .filter((code) => code !== "web.best_effort_node_version"),
+    [],
+  );
 });

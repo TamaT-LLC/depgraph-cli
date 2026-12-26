@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isWithinRoot, normalizeRelative, readUtf8 } from "./fs";
+import { ASTRO_COMPILER_VERSION } from "./imports";
 import { sourceSpan } from "./source-positions";
 import { compareUtf8, type Evidence } from "./types";
 import type { PackageRecord, Workspace } from "./workspace";
@@ -565,7 +566,7 @@ function discoverAstro(record: PackageRecord, fileIndex: RouteFileIndex, root: s
         relativeFile,
         entryKind: extension === ".js" || extension === ".ts" ? "endpoint" : "page",
         generated: false,
-        evidence: evidence(relativeFile, "astro-filesystem-routes", false, `${extension === ".astro" ? "frontmatter=astro-compiler-4.0.0;" : ""}base=${config.astroBasePath || "/"}`),
+        evidence: evidence(relativeFile, "astro-filesystem-routes", false, `${extension === ".astro" ? `frontmatter=astro-compiler-${ASTRO_COMPILER_VERSION};` : ""}base=${config.astroBasePath || "/"}`),
       });
     }
   }

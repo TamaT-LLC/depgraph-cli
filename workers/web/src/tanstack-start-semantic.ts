@@ -29,6 +29,7 @@ import {
   frameworkEnvironmentCondition as condition,
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
+  frameworkSemanticResult,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
@@ -36,6 +37,7 @@ import type { RouteEntry } from "./routes";
 import { collectTanStackRouterSemanticDelta } from "./tanstack-router-semantic";
 import type { TypeScriptRawDefinition, TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
+import { hasModifier } from "./typescript-dependency-contract";
 import {
   compareUtf8,
   preferredWebEnvironment,
@@ -234,11 +236,6 @@ function identifierText(expression: Expression | null): string | null {
   if (!expression) return null;
   const value = unwrap(expression);
   return isIdentifier(value) ? value.text : null;
-}
-
-function hasModifier(node: Node, kind: SyntaxKind): boolean {
-  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
-  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
 }
 
 
@@ -927,13 +924,5 @@ export function collectTanStackStartSemanticDelta(
     }
   }
 
-  diagnostics.sort((left, right) => compareUtf8(`${left.path ?? ""}\0${left.code}\0${left.message}`, `${right.path ?? ""}\0${right.code}\0${right.message}`));
-  return {
-    delta: {
-      nodes: [...nodes.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      sites: [...sites.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      edges: [...edges.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-    },
-    diagnostics,
-  };
+  return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
 }

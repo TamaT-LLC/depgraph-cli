@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import {
   SyntaxKind,
   type SyntaxKind as SyntaxKindValue,
 } from "typescript/unstable/ast";
+import { contentHash } from "./ids";
 import { canContainJsx, scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
 import { sourceLineStarts } from "./source-positions";
 
@@ -48,13 +50,16 @@ function isIncludedInFingerprint(kind: SyntaxKindValue, text: string): boolean {
  * the same byte-independent UTF-16 offset and line/column. This keeps stored
  * evidence spans valid while allowing harmless trailing comments. Triple-slash
  * directives, tag-bearing comments, and quoted comment strings remain inputs
- * because worker collectors can interpret them.
+ * because worker collectors can interpret them. The whole text of an Astro
+ * file is an input.
  */
 export function analysisContentHash(
   source: string,
   filePath: string,
   preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
 ): string {
+  // Text in Astro markup can look like a comment, such as a URL, and hide code.
+  if (path.extname(filePath).toLowerCase() === ".astro") return contentHash(source);
   const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(source, canContainJsx(filePath));
   const hash = createHash("sha256");
   const lineStarts = sourceLineStarts(source);

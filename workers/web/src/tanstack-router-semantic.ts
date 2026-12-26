@@ -37,6 +37,7 @@ import {
   frameworkEnvironmentCondition as condition,
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
+  frameworkSemanticResult,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
@@ -1082,13 +1083,5 @@ export function collectTanStackRouterSemanticDelta(
     });
   }
 
-  diagnostics.sort((left, right) => compareUtf8(`${left.path ?? ""}\0${left.code}\0${left.message}`, `${right.path ?? ""}\0${right.code}\0${right.message}`));
-  return {
-    delta: {
-      nodes: [...nodes.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      sites: [...sites.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      edges: [...edges.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-    },
-    diagnostics,
-  };
+  return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
 }

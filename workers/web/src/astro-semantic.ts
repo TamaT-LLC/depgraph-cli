@@ -6,6 +6,7 @@ import type {
   Node as AstroNode,
 } from "@astrojs/compiler/types";
 import { SyntaxKind } from "typescript/unstable/ast";
+import { frontmatterStart } from "./astro-template";
 import {
   WEB_FRAMEWORK_SEMANTIC_CAPABILITY,
   WEB_FRAMEWORK_SEMANTIC_EXTRACTOR_VERSION,
@@ -13,9 +14,11 @@ import {
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
   frameworkNodeSpan,
+  frameworkSemanticResult,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import {
+  ASTRO_COMPILER_VERSION,
   parseAstroCached,
   scanTypeScriptSyntaxTokens,
   type RawDependency,
@@ -46,7 +49,6 @@ import {
 import type { PackageRecord } from "./workspace";
 
 const ASTRO_EXTRACTOR = "astro-static-adapter";
-const ASTRO_COMPILER_VERSION = "4.0.0";
 export const ASTRO_HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ALL"] as const;
 const ASTRO_COMPONENT_EXTENSIONS = new Set([".astro", ".md", ".mdx", ".html"]);
 const ASTRO_SCRIPT_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
@@ -496,7 +498,7 @@ function parseFrontmatter(source: string, frontmatter: FrontmatterNode | null): 
     contentCalls: [],
   };
   if (!frontmatter) return result;
-  const valueStart = source.indexOf(frontmatter.value, Math.max(0, frontmatter.position?.start.offset ?? 0));
+  const valueStart = frontmatterStart(source, frontmatter);
   if (valueStart < 0) return result;
   const tokens = scanTypeScriptSyntaxTokens(frontmatter.value, true);
   for (let index = 0; index < tokens.length; index += 1) {
@@ -617,6 +619,38 @@ function directiveFor(node: AstroComponentNode): { directive: AstroDirective | n
     directive: { name: attribute.name, value: attribute.value.slice(0, 512), valueKind: attribute.kind },
     multiple: false,
   };
+}
+
+function hasKnownTargets(tag: ResolvedTag | null): tag is ResolvedTag {
+  return tag?.status === "resolved" || tag?.status === "candidates";
+}
+
+/** What a frontmatter value leads to when it is one of several components. */
+function closedFlow(tags: readonly ResolvedTag[]): Omit<ResolvedTag, "properties"> {
+  const targets = [...new Map(tags.flatMap((tag) => tag.targets).map((target) => [target.id, target])).values()]
+    .sort((left, right) => compareUtf8(left.id, right.id));
+  // Only an uncertain target has a reason.
+  const reasons = tags.flatMap(({ reason }) => reason ?? []);
+  if (targets.length === 1 && reasons.length === 0) {
+    return { status: "resolved", precision: "exact", targets, reason: null, algorithm: null };
+  }
+  return {
+    status: "candidates",
+    precision: "overapprox",
+    targets,
+    reason: reasons[0] ?? "multiple_closed_frontmatter_component_targets",
+    algorithm: "astro-closed-frontmatter-component-flow-v1",
+  };
+}
+
+/**
+ * The tag as the target of a boundary, which has no candidates. The one target of
+ * an uncertain import counts, so that a `runtime_boundary` policy does not miss it.
+ */
+function boundaryTag(tag: ResolvedTag): ResolvedTag | null {
+  if (["resolved", "external"].includes(tag.status)) return tag;
+  if (tag.status !== "candidates" || tag.targets.length !== 1) return null;
+  return { ...tag, status: "resolved", precision: "exact", reason: null, algorithm: null };
 }
 
 function normalizedStatus(status: ResolutionStatus, count: number): ResolutionStatus {
@@ -922,23 +956,14 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     const resolved = await Promise.all(references.map(async (reference) => (
       await resolveReference(relativePath, parsed, reference, environment)
     )));
-    if (resolved.some((target) => target === null || target.status !== "resolved")) {
+    if (!resolved.every(hasKnownTargets)) {
       return {
         status: "unresolved", precision: "heuristic", targets: [input.unknownTarget()],
         reason: "astro_dynamic_component_flow_incomplete", algorithm: null,
         properties: { local_name: name, candidate_references: references },
       };
     }
-    const targets = [...new Map(resolved.flatMap((target) => target!.targets).map((target) => [target.id, target])).values()]
-      .sort((left, right) => compareUtf8(left.id, right.id));
-    return {
-      status: targets.length === 1 ? "resolved" : "candidates",
-      precision: targets.length === 1 ? "exact" : "overapprox",
-      targets,
-      reason: targets.length === 1 ? null : "multiple_closed_frontmatter_component_targets",
-      algorithm: targets.length === 1 ? null : "astro-closed-frontmatter-component-flow-v1",
-      properties: { local_name: name, candidate_references: references },
-    };
+    return { ...closedFlow(resolved), properties: { local_name: name, candidate_references: references } };
   };
 
   for (const [relativePath, source] of [...input.sources].sort(([left], [right]) => compareUtf8(left, right))) {
@@ -1037,18 +1062,19 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
           properties: { framework_semantic_issue: true },
         });
       }
-      if (rendered.status === "candidates" && isClient) {
+      const boundary = boundaryTag(rendered);
+      if (rendered.status === "candidates" && boundary === null && (isClient || directive?.name === "server:defer")) {
         addDiagnostic({
           severity: "warning", code: "web.astro_hydration_candidates_unresolved",
-          message: `Astro hydration for dynamic component ${occurrence.name} retained render candidates but was not promoted to exact hydration edges`,
+          message: `Astro ${directive!.name} for component ${occurrence.name} retained render candidates but was not promoted to exact hydration or boundary edges`,
           path: relativePath, profile_id: PROFILE_ID,
           evidence: [evidence(relativePath, span, occurrenceKind, { tag_name: occurrence.name })[1]!],
           properties: { framework_semantic_issue: true },
         });
       }
-      if (isClient && (rendered.status === "resolved" || rendered.status === "external")) {
-        const browser = await resolveTag(relativePath, parsed, occurrence.name, preferredWebEnvironment("browser"));
-        if (browser.status === rendered.status && browser.targets.length === 1) {
+      if (isClient && boundary !== null) {
+        const browser = boundaryTag(await resolveTag(relativePath, parsed, occurrence.name, preferredWebEnvironment("browser")));
+        if (browser?.status === boundary.status && browser.targets.length === 1) {
           const condition = astroCondition(preferredWebEnvironment("browser"), directive);
           for (const kind of ["hydrates", "client_boundary"] as const) {
             addRelation(
@@ -1066,17 +1092,17 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
             );
           }
         }
-      } else if (directive?.name === "server:defer" && (rendered.status === "resolved" || rendered.status === "external")) {
+      } else if (directive?.name === "server:defer" && boundary !== null) {
         addRelation(
-          sourceComponent, rendered.targets, "server_boundary", occurrence.name, relativePath, span,
+          sourceComponent, boundary.targets, "server_boundary", occurrence.name, relativePath, span,
           astroCondition(preferredWebEnvironment("server"), directive), preferredWebEnvironment("server"),
-          "astro_server_defer_boundary", rendered.status, rendered.reason, null,
+          "astro_server_defer_boundary", boundary.status, boundary.reason, null,
           {
             tag_name: occurrence.name,
             directive: directive.name,
-            ...rendered.properties,
+            ...boundary.properties,
           },
-          rendered.precision,
+          boundary.precision,
         );
       }
     }
@@ -1158,15 +1184,5 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     }
   }
 
-  return {
-    delta: {
-      nodes: [...nodes.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      sites: [...sites.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      edges: [...edges.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-    },
-    diagnostics: diagnostics.sort((left, right) => compareUtf8(
-      `${left.path ?? ""}\0${left.code}\0${left.message}`,
-      `${right.path ?? ""}\0${right.code}\0${right.message}`,
-    )),
-  };
+  return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
 }
