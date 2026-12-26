@@ -3135,41 +3135,40 @@ export class ModuleResolver {
     return [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".woff", ".woff2", ".ttf", ".otf"].includes(path.extname(file).toLowerCase());
   }
 
-  /** The first candidate of each suffix that is a file. */
-  #firstFiles(candidates: readonly string[], moduleSuffixes: readonly string[]): string[] {
-    return moduleSuffixes.map((moduleSuffix) => candidates
-      .map((file) => withModuleSuffix(file, moduleSuffix))
-      .find((file) => isWithinRoot(this.#root, file) && this.#fileSet.has(file))).filter((file) => file !== undefined);
+  /** As in TypeScript, every suffix is tried for one extension before the next one. */
+  #firstFile(candidates: readonly string[], moduleSuffixes: readonly string[]): string[] {
+    const file = candidates
+      .flatMap((candidate) => moduleSuffixes.map((moduleSuffix) => withModuleSuffix(candidate, moduleSuffix)))
+      .find((name) => isWithinRoot(this.#root, name) && this.#fileSet.has(name));
+    return file === undefined ? [] : [file];
   }
 
-  /**
-   * What the path leads to for each module suffix. As in TypeScript, every suffix
-   * is tried for a file, then for the entry that the package.json of a directory
-   * names, and then for its index.
-   */
+  /** A file comes first, then the entry that the package.json of a directory names, and then its index. */
   #resolveFileBase(base: string, isRuntime = true, moduleSuffixes: readonly string[] = DEFAULT_FILE_LOOKUP.moduleSuffixes, seen: ReadonlySet<string> = new Set()): string[] {
     const absolute = path.resolve(base);
     if (seen.size > 16 || seen.has(absolute) || !isWithinRoot(this.#root, absolute)) return [];
     const candidates = fileBaseCandidates(absolute, false, isRuntime, !isRuntime);
     const indexes = fileBaseCandidates(absolute, true, isRuntime, !isRuntime).slice(candidates.length);
     const searches = [
-      () => this.#firstFiles(candidates, moduleSuffixes),
+      () => this.#firstFile(candidates, moduleSuffixes),
       ...this.#directoryManifestTargets(absolute).map((target) => () => (
         this.#resolveFileBase(target, isRuntime, moduleSuffixes, new Set([...seen, absolute]))
       )),
-      () => this.#firstFiles(indexes, moduleSuffixes),
+      () => this.#firstFile(indexes, moduleSuffixes),
     ];
     return firstNonEmpty(searches);
   }
 
-  /** The files that the first base with any leads to. */
+  /**
+   * What the first base with a file leads to in a build for each module suffix,
+   * which falls back to the names without one. So every file that some platform
+   * reads is there.
+   */
   #filesOfFirstBase(bases: readonly string[], { moduleSuffixes }: FileLookupOptions, isRuntime: boolean): SuffixedFiles {
-    const filesFor = (suffixes: readonly string[]): string[] => {
-      const found = firstNonEmpty(bases.map((base) => () => this.#resolveFileBase(base, isRuntime, suffixes)));
-      return [...new Set(found)].sort(compareUtf8);
-    };
-    const files = filesFor(moduleSuffixes);
-    return { files, needsModuleSuffix: moduleSuffixes.length > 1 && files.join("\0") !== filesFor(DEFAULT_FILE_LOOKUP.moduleSuffixes).join("\0") };
+    const filesFor = (suffixes: readonly string[]): string[] => firstNonEmpty(bases.map((base) => () => this.#resolveFileBase(base, isRuntime, suffixes)));
+    const plain = filesFor(DEFAULT_FILE_LOOKUP.moduleSuffixes);
+    const suffixed = moduleSuffixes.filter((moduleSuffix) => moduleSuffix !== "").flatMap((moduleSuffix) => filesFor([moduleSuffix, ""]));
+    return { files: [...new Set([...suffixed, ...plain])].sort(compareUtf8), needsModuleSuffix: suffixed.some((file) => !plain.includes(file)) };
   }
 
   /** The base itself, and then the same path in every other directory of `rootDirs`. */

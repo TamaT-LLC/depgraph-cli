@@ -307,7 +307,11 @@ impl PathOptions {
             for (index, path) in paths.clone().enumerate() {
                 if let Some(owner) = source_owner(&path, files, units) {
                     // An earlier target may have the file under a suffixed name.
-                    if index > 0 && self.has_module_suffixes {
+                    let is_elsewhere = |earlier: String| {
+                        most_specific_executable(&earlier, AnalysisAdapter::Web, units)
+                            .is_none_or(|unit| unit.id != owner)
+                    };
+                    if self.has_module_suffixes && paths.clone().take(index).any(is_elsewhere) {
                         return Some((None, AnalysisDependencyResolution::Unknown));
                     }
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
@@ -358,16 +362,15 @@ pub(super) fn resolve_in_root_dirs(
         return None;
     }
     // `files` leaves out an image, so its path decides.
-    let name = path.rsplit('/').next().unwrap_or(&path);
-    let is_module = name
+    let is_asset = path
         .rsplit_once('.')
-        .is_none_or(|(_, extension)| MODULE_EXTENSIONS.contains(&extension));
+        .is_some_and(|(_, extension)| ASSET_EXTENSIONS.contains(&extension));
     // The plan reads neither a suffixed name nor the entry in the manifest of a directory.
     let has_unread_name = root_dirs.iter().any(|roots| roots.has_module_suffixes)
         || std::iter::once(&path)
             .chain(paths.iter().flatten())
             .any(|directory| files.contains_key(&format!("{directory}/package.json")));
-    if is_module && has_unread_name {
+    if !is_asset && has_unread_name {
         return Some((None, AnalysisDependencyResolution::Unknown));
     }
     let owners = paths
@@ -384,8 +387,10 @@ pub(super) fn resolve_in_root_dirs(
     Some(shared_owner(owners))
 }
 
-const MODULE_EXTENSIONS: [&str; 10] = [
-    "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "astro",
+/// The assets that the worker takes for files without types.
+const ASSET_EXTENSIONS: [&str; 16] = [
+    "css", "scss", "sass", "less", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico",
+    "woff", "woff2", "ttf", "otf",
 ];
 
 /// `path` in every directory of `root_dirs` but the one that contains it.
@@ -393,7 +398,7 @@ fn paths_in_other_root_dirs(path: &str, root_dirs: &[String]) -> Vec<String> {
     let Some(containing) = root_dirs
         .iter()
         .filter(|directory| is_within(path, directory))
-        .max_by_key(|directory| directory.len())
+        .max_by_key(|directory| (*directory != REPOSITORY_ROOT, directory.len()))
     else {
         return Vec::new();
     };

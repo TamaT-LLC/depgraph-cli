@@ -1130,6 +1130,31 @@ fn a_relative_import_reaches_the_other_root_dirs_only_without_a_file_of_its_own(
 }
 
 #[test]
+fn module_suffixes_leave_an_alias_open_only_between_units() -> Result<()> {
+    let plan_for = |first: &str, second: &str| {
+        let config = format!(
+            r#"{{"compilerOptions":{{"moduleSuffixes":[".ios",""],"paths":{{"@/*":["{first}/*","{second}/*"]}}}}}}"#
+        );
+        plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", &config),
+            ("apps/web/generated/value.ts", "export const value = 1;"),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])
+    };
+    let plan = plan_for("./src", "./generated")?;
+    let web = executable(&plan, "apps/web").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(web), AnalysisDependencyResolution::Resolved)
+    );
+    assert_eq!(
+        only_web_import(&plan_for("./src", "../../packages/one")?),
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> {
     let plan = plan_with_web_configs(&[
         (
