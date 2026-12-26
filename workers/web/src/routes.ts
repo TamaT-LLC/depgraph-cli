@@ -3,7 +3,7 @@ import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
 import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
-import { readPlaceConfig, tanStackPlaces, withoutPlaces, type FileNameSetting, type PlaceConfig, type StatedPlace, type TanStackPlaces } from "./tanstack-route-config";
+import { readPlaceConfig, tanStackPlaces, withoutPlaces, type PlaceConfig, type StatedPlace, type TanStackPlaces } from "./tanstack-route-config";
 import { readPluginSettings, type PluginSettings } from "./tanstack-plugin-settings";
 import {
   readExportedTanStackRoute,
@@ -427,22 +427,21 @@ interface RouteFileNames {
   ignorePattern: RegExp | null;
 }
 
-function regularExpression(pattern: string): RegExp | null {
+function ignorePatternOf(settings: TanStackPlaces["literals"], diagnostics: RouteConfigDiagnostic[]): RegExp | null {
+  const setting = settings.get("routeFileIgnorePattern");
+  if (!setting?.value) return null;
   try {
-    return new RegExp(pattern);
+    return new RegExp(setting.value);
   } catch {
+    diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack routeFileIgnorePattern is no regular expression", path: setting.relativeFile });
     return null;
   }
 }
 
-function routeFileNames(settings: TanStackPlaces["fileNames"], diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
-  const textOf = (name: FileNameSetting, unset: string): string => settings.get(name)?.value ?? unset;
-  const pattern = textOf("routeFileIgnorePattern", "");
-  const ignorePattern = pattern === "" ? null : regularExpression(pattern);
-  if (pattern !== "" && ignorePattern === null) {
-    diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack routeFileIgnorePattern is no regular expression", path: settings.get("routeFileIgnorePattern")!.relativeFile });
-  }
-  return { prefix: textOf("routeFilePrefix", ""), ignorePrefix: textOf("routeFileIgnorePrefix", "-"), ignorePattern };
+function routeFileNames(settings: TanStackPlaces["literals"], diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
+  const { value: prefix } = settings.get("routeFilePrefix") ?? { value: "" };
+  const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: "-" };
+  return { prefix, ignorePrefix, ignorePattern: ignorePatternOf(settings, diagnostics) };
 }
 
 /** Whether the generator reads a file or a directory with this name. */
@@ -502,7 +501,7 @@ function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceC
     if (resolved) diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack ${name}=${value}`, path: relativeFile });
     return resolved;
   };
-  return { routes: resolvePlace(places.routes), generated: resolvePlace(places.generatedTree), fileNames: routeFileNames(places.fileNames, diagnostics) };
+  return { routes: resolvePlace(places.routes), generated: resolvePlace(places.generatedTree), fileNames: routeFileNames(places.literals, diagnostics) };
 }
 
 /** With `disableTypes` the generator writes a `.js` file in place of the `.ts` file that the setting names. */
@@ -834,8 +833,8 @@ function escapedRouteId(parts: string[]): string {
   return id || "/";
 }
 
-function tanstackFilesystemRouteId(parts: string[]): string {
-  return escapedRouteId(parts).replace(/\[([^\]]*)\]/gu, "$1");
+function withoutBrackets(escapedId: string): string {
+  return escapedId.replace(/\[([^\]]*)\]/gu, "$1");
 }
 
 /** `[_]under` and `[_under]`, whose underscore is a part of the URL. */
@@ -1051,7 +1050,8 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
     if (!rootMatch) continue;
     if (!rootMatch.every((name) => isRouteFileName(name, config.tanstackFileNames))) continue;
     const parts = rootMatch.map((name) => name.replaceAll(config.tanstackFileNames.prefix, ""));
-    const pathRouteId = tanstackFilesystemRouteId(parts);
+    const escapedId = escapedRouteId(parts);
+    const pathRouteId = withoutBrackets(escapedId);
     const relativeFile = normalizeRelative(path.relative(root, file));
     const source = await readUtf8(root, file);
     const exported = source === null ? undefined : readExportedTanStackRoute(source, path.extname(file) !== ".ts");
@@ -1061,7 +1061,7 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
     const treeRouteId = tanstackTreeRouteId(pathRouteId, relativeFile, exported, explicit[0]?.pattern);
     for (const item of patterns) {
       const routeId = item.evidence.detail === "source_route_literal" ? item.pattern : undefined;
-      const url = item.pattern === pathRouteId ? tanStackRouteUrl(pathRouteId, escapedRouteId(parts)) : tanStackRouteUrl(item.pattern);
+      const url = tanStackRouteUrl(item.pattern, item.pattern === pathRouteId ? escapedId : undefined);
       const routeEvidence = item.evidence.kind === "build"
         ? { ...item.evidence, kind: "source" as const, extractor: "tanstack-file-route-literal" }
         : item.evidence;

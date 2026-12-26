@@ -1274,12 +1274,10 @@ export function collectTanStackRouterSemanticDelta(
     }, null);
   }
   const routeIdKey = (relativePath: string, routeId: string): string => `${input.ownerForPath(relativePath).id}\0${routeId}`;
-  const urlsByRouteId = (isKind: (route: RouteDeclaration) => boolean, urlOf: (position: RoutePosition, key: string) => string): Array<[string, string]> => (
+  const urlsByRouteId = (isKind: (route: RouteDeclaration) => boolean, urlOf: (position: RoutePosition) => string): Array<[string, string]> => (
     [...declarations.values()].filter(isKind).flatMap((route) => {
       const position = declarationPosition(route, []);
-      if (!position) return [];
-      const key = routeIdKey(route.relativePath, position.id);
-      return [[key, urlOf(position, key)]];
+      return position ? [[routeIdKey(route.relativePath, position.id), urlOf(position)]] : [];
     })
   );
   const isCodeRoute = ({ kind }: RouteDeclaration): boolean => kind === "code";
@@ -1292,9 +1290,9 @@ export function collectTanStackRouterSemanticDelta(
   const fileUrls = new Map(input.repositoryEntries.flatMap(({ routeId, relativeFile, url }) => (
     routeId === undefined || url === undefined ? [] : [[routeIdKey(relativeFile, routeId), url] as const]
   )));
-  const fileUrl = (key: string, id: string): string => fileUrls.get(key) ?? tanStackRouteUrl(id);
   const statedUrls = withoutConflicts([
-    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }, key) => fileUrl(key, id)).filter(isIdOfUrl),
+    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)).filter(isIdOfUrl)
+      .map(([key, url]): [string, string] => [key, fileUrls.get(key) ?? url]),
     ...virtualUrls,
     ...urlsByRouteId(isCodeRoute, ({ url }) => url),
   ]);

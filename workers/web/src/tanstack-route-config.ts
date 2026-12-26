@@ -4,7 +4,7 @@ import type { PluginSettings } from "./tanstack-plugin-settings";
 /** The settings of TanStack that say where the routes are. */
 type PlaceSetting = "srcDirectory" | "routesDirectory" | "generatedRouteTree";
 /** The settings that say which files below the routes directory can be routes. */
-export type FileNameSetting = "routeFilePrefix" | "routeFileIgnorePrefix" | "routeFileIgnorePattern";
+type FileNameSetting = "routeFilePrefix" | "routeFileIgnorePrefix" | "routeFileIgnorePattern";
 type RouteSetting = PlaceSetting | FileNameSetting;
 const FILE_NAME_SETTINGS: readonly FileNameSetting[] = ["routeFilePrefix", "routeFileIgnorePrefix", "routeFileIgnorePattern"];
 
@@ -33,7 +33,7 @@ export interface TanStackPlaces {
   generatedTree: StatedPlace | null;
   /** The settings that only running their config can tell. */
   unread: Array<{ name: RouteSetting; relativeFile: string }>;
-  fileNames: ReadonlyMap<FileNameSetting, { value: string; relativeFile: string }>;
+  literals: ReadonlyMap<RouteSetting, { value: string; relativeFile: string }>;
 }
 
 /** The defaults of `tanstackStart()`. */
@@ -72,7 +72,7 @@ export function tanStackPlaces(configs: readonly PlaceConfig[]): TanStackPlaces 
   };
   const placeOfPlugin = (name: PlaceSetting): StatedPlace | null => placeOf(name, stated.get(name)?.config.isBelowSource ? sourceDirectory : ".");
   return {
-    fileNames: new Map(FILE_NAME_SETTINGS.flatMap((name) => (literals.has(name) ? [[name, literals.get(name)!] as const] : []))),
+    literals,
     routes: stated.has("routesDirectory") ? placeOfPlugin("routesDirectory") : placeOf("srcDirectory", ".", START_ROUTES_DIRECTORY),
     generatedTree: placeOfPlugin("generatedRouteTree"),
     unread: [...stated].filter(([, { value }]) => value === null).map(([name, { config }]) => ({ name, relativeFile: config.relativeFile })),
