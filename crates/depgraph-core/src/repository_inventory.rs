@@ -930,7 +930,8 @@ mod tests {
                 .status()?;
             assert!(status.success());
         }
-        let committed = git_inventory(root.path())?.context("not a Git repository")?;
+        let committed =
+            git_inventory(&root.path().canonicalize()?)?.context("not a Git repository")?;
         assert_eq!(committed, expected);
         Ok(())
     }
