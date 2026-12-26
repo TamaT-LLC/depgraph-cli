@@ -1,7 +1,7 @@
 import path from "node:path";
 import { isWithinRoot, normalizeRelative, readUtf8 } from "./fs";
-import { sourcePosition, sourceSpan } from "./source-positions";
-import { readExportedTanStackRoute, type ExportedTanStackRoute } from "./tanstack-route-source";
+import { sourceSpan } from "./source-positions";
+import { readExportedTanStackRoute, scanCertainComments, type ExportedTanStackRoute } from "./tanstack-route-source";
 import { compareUtf8, type Evidence } from "./types";
 import { owningPackage, type PackageRecord, type Workspace } from "./workspace";
 
@@ -738,6 +738,7 @@ export function tanStackRouteUrl(routeId: string): string {
 
 interface LiteralRoute {
   pattern: string;
+  startOffset: number;
   evidence: Evidence;
 }
 
@@ -748,6 +749,7 @@ function literalGeneratedRoutes(source: string, relativeFile: string): LiteralRo
     const span = sourceSpan(source, startOffset, endOffset);
     result.push({
       pattern: pattern === "" ? "/" : pattern,
+      startOffset,
       evidence: {
         kind: "build",
         extractor: "tanstack-generated-route-tree",
@@ -775,14 +777,14 @@ function literalGeneratedRoutes(source: string, relativeFile: string): LiteralRo
 
 /**
  * The routes that a file under a route directory states by a literal. One that
- * exports a route is that route alone, although a comment or a helper in it can
- * state other IDs.
+ * exports a route is that route alone, although a helper in it can state other
+ * IDs. In any other file, each literal outside the comments counts.
  */
 function literalSourceRoutes(source: string, relativeFile: string, route: ExportedTanStackRoute | null | undefined): LiteralRoute[] {
   const stated = literalGeneratedRoutes(source, relativeFile).filter((item) => item.evidence.detail === "source_route_literal");
-  if (!route) return stated;
-  const { line, column } = sourcePosition(source, route.literal?.startOffset ?? 0);
-  return stated.filter(({ evidence: { start_line, start_column } }) => start_line === line && start_column === column);
+  if (route) return stated.filter(({ startOffset }) => startOffset === route.literal?.startOffset);
+  const comments = stated.length === 0 ? [] : scanCertainComments(source, path.extname(relativeFile) !== ".ts");
+  return stated.filter(({ startOffset }) => !comments.some(({ start, end }) => start < startOffset && startOffset < end));
 }
 
 /**
