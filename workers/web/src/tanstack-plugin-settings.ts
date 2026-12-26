@@ -15,6 +15,7 @@ export interface PluginSettings {
   has: (name: string) => boolean;
 }
 
+const CHOICE_OPERATORS: Kinds = new Set([SyntaxKind.QuestionToken, SyntaxKind.ColonToken, SyntaxKind.AmpersandAmpersandToken]);
 const OPENERS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken]);
 const CLOSERS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken]);
 /** A string before another token is a part of an expression. */
@@ -119,13 +120,20 @@ function sourceName(tokens: Tokens, index: number): string {
   return kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken ? "" : tokens[index]?.text ?? "";
 }
 
+/** The indexes of the values that `(isTest && options)` and `(isTest ? options : {})` choose from. */
+function choices(tokens: Tokens, openIndex: number): number[] {
+  if (kindAt(tokens, openIndex) !== SyntaxKind.OpenParenToken) return [openIndex];
+  return tokens.flatMap(({ kind }, index) => (CHOICE_OPERATORS.has(kind) && enclosingIndex(tokens, index) === openIndex ? [index + 1] : []));
+}
+
 /** The names of the objects that options take their settings from: `options`, `{ ...options }` and `{ router: options }`. */
 function optionSources(options: Tokens): string[] {
   if (options.length === 0) return [];
   const nested = NESTED_OPTIONS.filter((name) => hasShorthand(options, name));
   const indexes = [0, ...settingSpreads(options).map((index) => index + 1), ...NESTED_OPTIONS.flatMap((name) => valueIndexes(options, name))];
+  const values = indexes.flatMap((index) => choices(options, index));
   // An object in the options, also in `...(isTest ? { ... } : {})`, is a part of them.
-  return [...nested, ...indexes.map((index) => sourceName(options, index))].filter((name) => name !== "{" && name !== "(");
+  return [...nested, ...values.map((index) => sourceName(options, index))].filter((name) => name !== "{");
 }
 
 /** The tokens of the object in `const name = { ... }`. */
@@ -162,11 +170,11 @@ function namedObjects(tokens: Tokens, options: Tokens): NamedObjects {
   };
 }
 
-/** Whether a spread behind a property in the same object can replace its value. */
+/** Whether a spread behind a property, in the same object or one around it, can replace its value. */
 function isReplaceable(options: Tokens, name: string): boolean {
   const spreads = settingSpreads(options);
   return valueIndexes(options, name).some((property) => (
-    spreads.some((spread) => spread > property && enclosingIndex(options, spread) === enclosingIndex(options, property))
+    spreads.some((spread) => spread > property && enclosingIndex(options, spread) <= enclosingIndex(options, property))
   ));
 }
 
