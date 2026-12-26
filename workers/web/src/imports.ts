@@ -884,7 +884,8 @@ export function extractDependencies(
     const importOpenIndex = importCallOpenIndex(tokens, index);
     if (importOpenIndex !== null && !isMemberName(tokens, index)) {
       const close = matchingParen(tokens, importOpenIndex);
-      if (isMethodDeclaration(tokens, close)) {
+      // Only a bare `import(...) {` can be a method that is named `import`.
+      if (importOpenIndex === index + 1 && isMethodDeclaration(tokens, close)) {
         index = close!;
         continue;
       }

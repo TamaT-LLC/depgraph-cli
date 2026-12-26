@@ -971,6 +971,8 @@ test("import.defer and import.source are module loads that keep the rest of the 
       'export const source = () => import.source("./defs");',
       "export const computed = (name: string) => import.defer(name);",
       "export const missing = () => import.defer();",
+      'import.defer("./" + "defs")',
+      "{ const block = 1; }",
       "",
     ].join("\n"),
     "src/phases-broken.ts": 'export const broken = import.defer("./defs") +;\n',
@@ -983,6 +985,7 @@ test("import.defer and import.source are module loads that keep the rest of the 
   assert.deepStrictEqual(sitesIn("src/phases.ts"), [
     { specifier: "name", reason: "computed_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
     { specifier: "<missing>", reason: "missing_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
+    { specifier: '"./" + "defs"', reason: "computed_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
     { specifier: "./defs", reason: null, status: "resolved", occurrenceKind: "dynamic_import" },
     // The bundled compiler does not resolve the module of `import.source` yet.
     { specifier: "./defs", reason: "typechecker_target_unresolved", status: "unresolved", occurrenceKind: "dynamic_import" },

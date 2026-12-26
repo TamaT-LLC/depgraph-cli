@@ -1519,6 +1519,8 @@ const deferred = () => import.defer("./deferred");
 const source = () => import.source("./module.wasm", { with: {} });
 const computed = () => import.defer(name);
 const missing = () => import . defer();
+import.defer("./before-block")
+{ const block = 1; }
 const member = loader.import.defer("./member")
 const required = require("./required")
 const meta = import.meta("./meta");
@@ -1532,6 +1534,7 @@ import defer * as namespace from "./static";
     { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./module.wasm", literal: true, start: 22, end: 66 },
     { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "name", literal: false, start: 24, end: 42 },
     { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "", literal: false, start: 23, end: 39 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./before-block", literal: true, start: 1, end: 31 },
     { kind: "require", edgeKind: "imports", specifier: "./required", literal: true, start: 18, end: 39 },
     { kind: "import", edgeKind: "imports", specifier: "./static", literal: true, start: 1, end: 44 },
   ]);

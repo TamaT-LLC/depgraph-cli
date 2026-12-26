@@ -44,6 +44,7 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         let import = token.word("import");
         // `import.defer(...)` and `import.source(...)` load a module like `import(...)`.
         if import
+            && !jsdoc
             && let [dot, phase, open, ..] = rest
             && dot.punct(b'.')
             && (phase.word("defer") || phase.word("source"))
@@ -416,6 +417,7 @@ mod tests {
         let imports = extract(
             r#"
             // import missing from 'comment-only';
+            /** @example await import.defer('jsdoc-example-only') */
             const example = "import missing from 'string-only'";
             const template = `import missing from 'template-only'`;
             const pattern = /import\("regex-only"\)/;
