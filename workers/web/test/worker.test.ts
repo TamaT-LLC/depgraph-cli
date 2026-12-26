@@ -1282,6 +1282,70 @@ test("Yarn classic and Berry lock scalars preserve quoted and unquoted versions"
   assert.equal(versions(modern).get("modern-quoted"), "1.2.3");
 });
 
+test("files that a URL or a resolve call names get an edge that is told from an import", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-module-references-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const target = "export const value = 1;\n";
+  const sources: Record<string, string> = {
+    "package.json": JSON.stringify({
+      name: "app",
+      version: "1.0.0",
+      type: "module",
+      imports: { "#entry": { import: "./src/entry.mts", require: "./src/entry.cts" } },
+    }),
+    "src/entry.mts": target,
+    "src/entry.cts": target,
+    "src/worker.ts": target,
+    "src/resolved.ts": target,
+    "src/required.ts": target,
+    "src/tools/index.ts": target,
+    "src/data.json": "{}\n",
+    "src/client.ts": target,
+    "src/logo.svg": "<svg />\n",
+    "src/page.astro": `<p>it's <img src={new URL("./logo.svg", import.meta.url).href} /></p>
+<script>new Worker(new URL("./client.ts", import.meta.url));</script>
+`,
+    "src/main.ts": `import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const name = process.argv[2];
+export const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+export const data = new URL("./data.json", import.meta.url);
+export const tools = new URL("./tools", import.meta.url);
+export const missing = new URL("./missing.wasm", import.meta.url);
+export const computed = new URL(name, import.meta.url);
+export const resolved = import.meta.resolve("./resolved");
+export const required = require.resolve("./required");
+export const entries = [import.meta.resolve("#entry"), require.resolve("#entry")];
+export const itself = [new URL("./main.js", import.meta.url), import.meta.resolve("./main.ts"), require.resolve("./main")];
+`,
+  };
+  for (const [relative, source] of Object.entries(sources)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+
+  const { events } = await run("module-references", root);
+  const locators = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.locator]));
+  const sites = new Map(events.filter((event) => event.site).map((event) => [event.site.id, event.site]));
+  const references = events
+    .map((event) => ({ edge: event.edge, site: sites.get(event.edge?.site_id) }))
+    .filter(({ site }) => ["module_url", "import_meta_resolve", "require_resolve"].includes(site?.kind))
+    .map(({ edge, site }) => [edge.kind, site.kind, site.specifier, locators.get(edge.target), site.reason, edge.environment]);
+  const unknown = "unknown://web/unresolved-dependency";
+  assert.deepEqual(references.sort((left, right) => left.join().localeCompare(right.join())), [
+    ["lazy_imports", "import_meta_resolve", "./resolved", "file://src/resolved.ts", null, "browser,server"],
+    ["lazy_imports", "import_meta_resolve", "#entry", "file://src/entry.mts", "package_import_conditions=import", "browser,server"],
+    ["lazy_imports", "module_url", "./client.ts", "file://src/client.ts", null, "browser"],
+    ["lazy_imports", "module_url", "./data.json", "file://src/data.json", null, "browser,server"],
+    ["lazy_imports", "module_url", "./logo.svg", "file://src/logo.svg", null, "server"],
+    ["lazy_imports", "module_url", "./missing.wasm", unknown, "relative_target_not_found", "browser,server"],
+    ["lazy_imports", "module_url", "./worker.ts", "file://src/worker.ts", null, "browser,server"],
+    ["lazy_imports", "module_url", "name", unknown, "computed_specifier", "browser,server"],
+    ["lazy_imports", "require_resolve", "./required", "file://src/required.ts", null, "browser,server"],
+    ["lazy_imports", "require_resolve", "#entry", "file://src/entry.cts", "package_import_conditions=require", "browser,server"],
+  ]);
+});
+
 test("workspace package selection respects explicit local references and incompatible external locks", async (context) => {
   const parent = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-workspace-selection-"));
   context.after(async () => rm(parent, { recursive: true, force: true }));

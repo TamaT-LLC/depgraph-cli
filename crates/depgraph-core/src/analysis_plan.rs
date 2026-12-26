@@ -2684,12 +2684,14 @@ fn add_static_source_imports(
                 .or_default()
                 .extend(web_inputs.source_config(path));
         }
-        let imports = match adapter {
-            AnalysisAdapter::Go => extract_go_imports(root, path)?,
-            AnalysisAdapter::Web => extract_web_imports(root, path)?,
-            AnalysisAdapter::Rust => Vec::new(),
+        let (imports, references_only) = match adapter {
+            AnalysisAdapter::Go => (extract_go_imports(root, path)?, Vec::new()),
+            AnalysisAdapter::Web => {
+                extract_web_imports(root, path, web_inputs.tries_other_paths(path))?
+            }
+            AnalysisAdapter::Rust => Default::default(),
         };
-        if imports.is_empty() {
+        if imports.is_empty() && references_only.is_empty() {
             continue;
         }
         let go_resolution = GoImportResolutionContext {
@@ -2711,8 +2713,13 @@ fn add_static_source_imports(
         } else {
             Vec::new()
         };
-        for specifier in imports {
-            if adapter == AnalysisAdapter::Web
+        let imports = imports.into_iter().map(|specifier| (specifier, true));
+        let references_only = references_only
+            .into_iter()
+            .map(|specifier| (specifier, false));
+        for (specifier, is_loaded) in imports.chain(references_only) {
+            if is_loaded
+                && adapter == AnalysisAdapter::Web
                 && let Some(directory) = specifier.strip_suffix("/*")
             {
                 let mut targets: Vec<_> = globbed_directories(path, directory, files, units)
@@ -2760,7 +2767,12 @@ fn add_static_source_imports(
                     web_resolution::resolve_alias(&path_options, &specifier, files, units, named)
                 })
                 .flatten();
-            let in_root_dirs = (adapter == AnalysisAdapter::Web && specifier.starts_with('.'))
+            let names_existing_file = !is_loaded
+                && specifier.starts_with('.')
+                && is_existing_file(root, path, &specifier);
+            let in_root_dirs = (adapter == AnalysisAdapter::Web
+                && specifier.starts_with('.')
+                && !names_existing_file)
                 .then(|| {
                     web_resolution::resolve_in_root_dirs(&root_dirs, path, &specifier, files, units)
                 })
@@ -2797,7 +2809,8 @@ fn add_static_source_imports(
                                     // npm names cannot contain `:`, so a scheme
                                     // specifier such as a runtime module's
                                     // subpath never matches a declaration.
-                                    !package.contains(':')
+                                    reference.kind != AnalysisDependencyKind::SourceImport
+                                        && !package.contains(':')
                                         && (reference.specifier == package
                                             || reference.specifier == types)
                                 });
@@ -2805,6 +2818,9 @@ fn add_static_source_imports(
                             None,
                             if specifier.contains("://")
                                 || web_inputs.external(&owner.unit_root, package)
+                                // A source can ask for a package that may not be
+                                // installed. No unit has that name.
+                                || (!is_loaded && !package.starts_with('#'))
                                 || declared.is_some_and(|reference| {
                                     reference.resolution == AnalysisDependencyResolution::External
                                 })
@@ -2816,6 +2832,9 @@ fn add_static_source_imports(
                         )
                     }
                 }
+            } else if !is_loaded && specifier.starts_with('/') {
+                // The path leads out of the repository until a project root has the file.
+                (None, AnalysisDependencyResolution::External)
             } else {
                 resolve_source_import(
                     adapter,
@@ -2825,6 +2844,14 @@ fn add_static_source_imports(
                     package_root_index,
                     &go_resolution,
                 )
+            };
+            // Without loading it, a source often names an asset or a fixture
+            // outside every Web project. Nothing about a file that exists is unknown.
+            let resolution = match resolution {
+                AnalysisDependencyResolution::Unknown if names_existing_file => {
+                    AnalysisDependencyResolution::External
+                }
+                resolution => resolution,
             };
             references
                 .entry(owner_id.clone())
@@ -3032,22 +3059,94 @@ fn extract_go_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     Ok(imports)
 }
 
-fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
+fn metadata_beside(root: &Path, source_path: &str, relative: &str) -> Option<fs::Metadata> {
+    let path = join_relative(parent_directory(source_path), relative)?;
+    fs::symlink_metadata(root.join(path)).ok()
+}
+
+fn is_existing_file(root: &Path, source_path: &str, relative: &str) -> bool {
+    metadata_beside(root, source_path, relative).is_some_and(|metadata| metadata.is_file())
+}
+
+/// What the Web worker can take for the file that a relative path names: the file
+/// itself, or one that a bundler or TypeScript puts in its place. The plan names
+/// those that exist, so that the unit runs again when one appears or goes away.
+fn module_files(root: &Path, source_path: &str, named: &str) -> Vec<String> {
+    let mut files = web_resolution::file_candidates(named);
+    files.retain(|candidate| is_existing_file(root, source_path, candidate));
+    files
+}
+
+/// The specifiers of the imports, and those that a source names without loading them.
+/// `tries_other_paths` says that a relative path can lead to a file it does not spell.
+fn extract_web_imports(
+    root: &Path,
+    path: &str,
+    tries_other_paths: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
     // Plain Markdown is still an owned source, but fenced documentation is
     // not an executable JavaScript module. MDX keeps its real ESM imports.
     if path.ends_with(".md") {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
-    if path.ends_with(".astro") {
-        web_imports::extract_astro(&text)
-    } else {
-        let is_javascript = [".js", ".jsx", ".mjs", ".cjs"]
+    let extension = path.rsplit_once('.').map(|(_, extension)| extension);
+    let is_javascript = matches!(extension, Some("js" | "jsx" | "mjs" | "cjs"));
+    let imports = match extension {
+        Some("astro") => web_imports::extract_astro(&text)?,
+        _ => web_imports::extract(&text, is_javascript)?,
+    };
+    let web_imports::ModuleReferences { modules, urls } = match extension {
+        Some("astro") => web_imports::extract_astro_module_references(&text)?,
+        Some("tsx" | "jsx" | "js" | "mjs" | "cjs") => {
+            web_imports::extract_jsx_module_references(&text)?
+        }
+        // The Web worker reads no code in these files.
+        Some("vue" | "svelte" | "mdx" | "html") => Default::default(),
+        _ => web_imports::extract_module_references(&text)?,
+    };
+    // `MAX_IMPORTS_PER_FILE` does not apply: a generated list of assets can be long.
+    let modules = modules.into_iter().flat_map(|module| {
+        if !module.starts_with('.') {
+            return vec![without_module_query(&module).to_owned()];
+        }
+        let without_query = module.split(['?', '#']).next().unwrap_or(&module);
+        // A directory can have an entry or an index file. Nothing else is named until
+        // it is there, so that the unit runs again when it appears.
+        let is_directory =
+            metadata_beside(root, path, without_query).is_some_and(|metadata| !metadata.is_file());
+        // A `#` or `?` can also belong to the name.
+        let has_query = without_query != module;
+        let files = std::iter::once(module.as_str())
+            .chain(has_query.then_some(without_query))
+            .map(|named| module_files(root, path, named))
+            .find(|files| !files.is_empty())
+            .unwrap_or_default();
+        let names_a_file = files
             .iter()
-            .any(|extension| path.ends_with(extension));
-        web_imports::extract(&text, is_javascript)
+            .any(|file| [module.as_str(), without_query].contains(&file.as_str()));
+        // Without this very file, the worker looks where the options of a config lead.
+        let is_open = is_directory || (tries_other_paths && !names_a_file);
+        files
+            .into_iter()
+            .chain(is_open.then(|| module.clone()))
+            .collect()
+    });
+    let files = urls.iter().flat_map(|url| module_files(root, path, url));
+    let references_only = modules.chain(files).collect();
+    Ok((imports, references_only))
+}
+
+/// Drops a query or a fragment, as `withoutQuery` in the Web worker does.
+fn without_module_query(specifier: &str) -> &str {
+    if specifier.contains([':', '!']) {
+        return specifier;
     }
+    // A `#` at the start names an import of the package itself.
+    let mut rest = specifier.char_indices().skip(1);
+    let end = rest.find(|(_, character)| matches!(character, '?' | '#'));
+    end.map_or(specifier, |(end, _)| &specifier[..end])
 }
 
 fn web_import_package_name(specifier: &str) -> &str {

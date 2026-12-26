@@ -1155,6 +1155,40 @@ fn module_suffixes_leave_an_alias_open_only_between_units() -> Result<()> {
 }
 
 #[test]
+fn a_resolve_call_follows_root_dirs_and_module_suffixes_to_another_unit() -> Result<()> {
+    for (options, call) in [
+        (
+            r#"{"rootDirs":["./src","../../packages/one"]}"#,
+            "require.resolve('./value')",
+        ),
+        (
+            r#"{"moduleSuffixes":[".ios"]}"#,
+            "import.meta.resolve('../../../packages/one/native')",
+        ),
+        // The file is there, so the options do not matter.
+        (
+            r#"{"rootDirs":["./src","../../packages/one"],"moduleSuffixes":[".ios",""]}"#,
+            "new URL('../../../packages/one/engine.wasm', import.meta.url)",
+        ),
+    ] {
+        let config = format!(r#"{{"compilerOptions":{options}}}"#);
+        let plan = plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", &config),
+            ("packages/one/native.ios.ts", "export const value = 1;"),
+            ("packages/one/engine.wasm", ""),
+            ("apps/web/src/main.ts", call),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        assert_eq!(
+            only_web_import(&plan),
+            (Some(one), AnalysisDependencyResolution::Resolved),
+            "{call}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> {
     let plan = plan_with_web_configs(&[
         (
@@ -1430,5 +1464,342 @@ fn a_glob_depends_on_every_package_that_can_hold_its_files() -> Result<()> {
         ["packages/app", "packages/app/esm"]
     );
     assert!(!app.unknown_dependencies);
+    Ok(())
+}
+
+#[test]
+fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "web/package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )?;
+    for name in ["app", "lib", "my lib"] {
+        write(
+            temp.path(),
+            &format!("web/packages/{name}/package.json"),
+            &format!(
+                r#"{{"name":"{}","version":"1.0.0"}}"#,
+                name.replace(' ', "-")
+            ),
+        )?;
+    }
+    for source in [
+        "lib/src/worker.ts",
+        "my lib/src/worker.ts",
+        "app/src/beside.ts",
+    ] {
+        write(
+            temp.path(),
+            &format!("web/packages/{source}"),
+            "export const v = 1;\n",
+        )?;
+    }
+    write(
+        temp.path(),
+        "web/packages/app/src/main.ts",
+        r#"
+        new Worker(new URL("../../lib/src/worker.ts?worker", import.meta.url), { type: "module" });
+        new URL("beside.js", import.meta.url,);
+        new URL("../../my%20lib/package.json", import.meta.url);
+        import.meta.resolve("lib/resolved");
+        import.meta.resolve("lib/assets/");
+        import.meta.resolve("lib?query");
+        import.meta.resolve("../../my%20lib/src/worker.js");
+        require.resolve("lib/required",);
+        [...require.resolve("lib/spread").split("/")];
+        loader.require.resolve("lib/member");
+        new URL("../../lib/package.json", location.href);
+        new URL("../package.json", import.meta.url.replace("dist", "src"));
+        new URL("../../lib/", import.meta.url);
+        new URL("https://example.test/a.ts", import.meta.url);
+        new URL("/public.png", import.meta.url);
+        new URL("?raw", import.meta.url);
+        import.meta.resolve("data:text/javascript,1");
+        import.meta.resolve("../../../../");
+        require.resolve("lib/elsewhere", { paths: [name] });
+        "#,
+    )?;
+    write(
+        temp.path(),
+        "web/packages/app/src/view.tsx",
+        r#"
+        export const View = () => <p>Don't `wait` ` {require.resolve('lib/after-text')}</p>;
+        export const Wide = () => <a class="
+            wide" href={require.resolve("lib/after-attribute")} />;
+        "#,
+    )?;
+    write(
+        temp.path(),
+        "web/packages/app/src/lazy.tsx",
+        r#"
+        export const Text = () => <p>Don't wait</p>;
+        export const lazy = <a class="
+            wide" onClick={() => import("lib/after-line")} />;
+        export const End = () => <p>That's it</p>;
+        "#,
+    )?;
+    write(
+        temp.path(),
+        "web/packages/app/src/view.js",
+        r#"export const View = () => <p>Don't `wait` ` {require.resolve("lib/after-js-text")}</p>;
+        export const own = <a title="it's">` {my_require.resolve("lib/other-function")}</a>;"#,
+    )?;
+    write(
+        temp.path(),
+        "web/packages/app/src/page.astro",
+        r#"<p>Don't `wait` ` {require.resolve("lib/astro-template")}</p>"#,
+    )?;
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, "web/packages/app");
+    let lib = executable(&plan, "web/packages/lib");
+    let my_lib = executable(&plan, "web/packages/my lib");
+    assert!(!app.unknown_dependencies, "{:?}", app.dependency_references);
+    let imports: BTreeMap<_, _> = app
+        .dependency_references
+        .iter()
+        .filter(|reference| reference.kind == AnalysisDependencyKind::SourceImport)
+        .map(|reference| {
+            (
+                reference.specifier.as_str(),
+                reference.target_unit_id.as_ref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        imports,
+        BTreeMap::from([
+            ("../../lib/src/worker.ts", Some(&lib.id)),
+            ("../../my lib/package.json", Some(&my_lib.id)),
+            ("../../my lib/src/worker.ts", Some(&my_lib.id)),
+            ("./beside.ts", Some(&app.id)),
+            ("lib", Some(&lib.id)),
+            ("lib/after-attribute", Some(&lib.id)),
+            ("lib/after-js-text", Some(&lib.id)),
+            ("lib/after-line", Some(&lib.id)),
+            ("lib/after-text", Some(&lib.id)),
+            ("lib/assets/", Some(&lib.id)),
+            ("lib/astro-template", Some(&lib.id)),
+            ("lib/required", Some(&lib.id)),
+            ("lib/resolved", Some(&lib.id)),
+            ("lib/spread", Some(&lib.id)),
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn the_plan_changes_when_a_file_that_a_url_names_appears_or_goes_away() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    )?;
+    write(
+        temp.path(),
+        "web/main.ts",
+        r#"
+        new URL("../fixtures/a%23b.png?raw", import.meta.url);
+        new URL("../fixtures/built.js", import.meta.url);
+        new URL("../fixtures/image.worker", import.meta.url);
+        new URL("./native.rs", import.meta.url);
+        new URL("../fixtures/missing.png", import.meta.url);
+        new URL("../dist", import.meta.url);
+        new URL("../../outside.png", import.meta.url);
+        "#,
+    )?;
+    let references = || -> Result<_> {
+        let plan = plan(temp.path())?;
+        let web = executable(&plan, "web");
+        assert!(!web.unknown_dependencies, "{:?}", web.dependency_references);
+        let references = web.dependency_references.iter();
+        Ok(references
+            .map(|reference| (reference.specifier.clone(), reference.resolution))
+            .collect::<Vec<_>>())
+    };
+    // A directory is no target, and neither is anything that is not there.
+    fs::create_dir(temp.path().join("dist"))?;
+    assert_eq!(references()?, []);
+    for (file, specifier, resolution) in [
+        (
+            "fixtures/a#b.png",
+            "../fixtures/a#b.png",
+            AnalysisDependencyResolution::External,
+        ),
+        (
+            "fixtures/built.ts",
+            "../fixtures/built.ts",
+            AnalysisDependencyResolution::External,
+        ),
+        (
+            "fixtures/image.worker.ts",
+            "../fixtures/image.worker.ts",
+            AnalysisDependencyResolution::External,
+        ),
+        (
+            "web/native.rs",
+            "./native.rs",
+            AnalysisDependencyResolution::Resolved,
+        ),
+    ] {
+        write(temp.path(), file, "")?;
+        assert_eq!(references()?, [(specifier.to_owned(), resolution)]);
+        fs::remove_file(temp.path().join(file))?;
+    }
+    // The worker takes `built.ts` when Git ignores `built.js`.
+    write(temp.path(), "fixtures/built.js", "")?;
+    let only_output = references()?;
+    write(temp.path(), "fixtures/built.ts", "")?;
+    assert_ne!(references()?, only_output);
+    Ok(())
+}
+
+#[test]
+fn only_a_resolve_call_that_cannot_be_located_leaves_the_plan_unsure() -> Result<()> {
+    for (call, is_unknown) in [
+        (r##"require("not-declared");"##, true),
+        (r##"require.resolve("not-declared");"##, false),
+        (r##"import.meta.resolve("not-declared/sub");"##, false),
+        // The file `web/#not-declared` is not what this names.
+        (r##"import.meta.resolve("#not-declared");"##, true),
+        (r##"require("../fixtures/plugin.js");"##, true),
+        (r##"require.resolve("../fixtures/plugin.js");"##, false),
+        (r##"require.resolve("../fixtures/plugin");"##, false),
+        (
+            r##"import.meta.resolve("../fixtures/plugin.js?x");"##,
+            false,
+        ),
+        // The plan changes when the file appears.
+        (r##"require.resolve("../fixtures/missing");"##, false),
+        (r##"require.resolve("../fixtures");"##, true),
+        (r##"require.resolve("/opt/tool/index.js");"##, false),
+    ] {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "web/package.json",
+            r#"{"name":"web","version":"1.0.0"}"#,
+        )?;
+        write(temp.path(), "fixtures/plugin.js", "")?;
+        write(temp.path(), "web/#not-declared", "")?;
+        write(temp.path(), "web/main.ts", call)?;
+        write(
+            temp.path(),
+            "web/page.html",
+            r##"<script>import.meta.resolve("#not-read")</script>"##,
+        )?;
+        let plan = plan(temp.path())?;
+        let web = executable(&plan, "web");
+        assert_eq!(web.unknown_dependencies, is_unknown, "{call}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_plan_changes_when_a_file_that_a_resolve_call_names_appears() -> Result<()> {
+    for (specifier, before, added) in [
+        (
+            "../fixtures/plugin.js",
+            "fixtures/plugin.js",
+            "fixtures/plugin.ts",
+        ),
+        ("./a#b.js", "web/a.js", "web/a#b.js"),
+        ("./logo.png", "web/other.png", "web/logo.png"),
+        (
+            "../fixtures/logo.png",
+            "fixtures/other.png",
+            "fixtures/logo.png",
+        ),
+        ("./tools?x", "web/other.txt", "web/tools/index.txt"),
+        // Only a URL takes `tools.mjs` before the directory.
+        ("./tools", "web/tools.mjs", "web/tools/index.ts"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "web/package.json",
+            r#"{"name":"web","version":"1.0.0"}"#,
+        )?;
+        let call = format!(r#"require.resolve("{specifier}");"#);
+        write(temp.path(), "web/main.ts", &call)?;
+        write(temp.path(), before, "")?;
+        let references = || -> Result<_> {
+            let plan = plan(temp.path())?;
+            Ok(executable(&plan, "web").dependency_references.clone())
+        };
+        let first = references()?;
+        write(temp.path(), added, "")?;
+        assert_ne!(references()?, first, "{specifier}");
+    }
+    Ok(())
+}
+
+#[test]
+fn module_suffixes_leave_a_resolve_call_open_until_its_exact_file_exists() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for (path, text) in [
+        ("web/package.json", r#"{"name":"web","version":"1.0.0"}"#),
+        (
+            "web/tsconfig.json",
+            r#"{"compilerOptions":{"moduleSuffixes":[".ios",""]}}"#,
+        ),
+        (
+            "web/main.ts",
+            r#"require.resolve("../fixtures/button"); require.resolve("../fixtures/exact.js");"#,
+        ),
+        ("fixtures/button.ts", ""),
+        ("fixtures/exact.js", ""),
+    ] {
+        write(temp.path(), path, text)?;
+    }
+    let plan = plan(temp.path())?;
+    let unknown: Vec<_> = executable(&plan, "web")
+        .dependency_references
+        .iter()
+        .filter(|reference| reference.resolution == AnalysisDependencyResolution::Unknown)
+        .map(|reference| reference.specifier.as_str())
+        .collect();
+    assert_eq!(unknown, ["../fixtures/button"]);
+    Ok(())
+}
+
+#[test]
+fn a_resolve_call_does_not_make_an_import_of_the_same_package_known() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    )?;
+    write(
+        temp.path(),
+        "web/a.ts",
+        r#"require.resolve("not-declared");"#,
+    )?;
+    write(temp.path(), "web/b.ts", r#"import "not-declared";"#)?;
+    assert!(executable(&plan(temp.path())?, "web").unknown_dependencies);
+    Ok(())
+}
+
+#[test]
+fn a_long_list_of_module_urls_does_not_stop_the_plan() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    )?;
+    write(temp.path(), "web/icon.svg.ts", "")?;
+    let urls: String = (0..=MAX_IMPORTS_PER_FILE)
+        .map(|index| format!("new URL('./{index}.svg', import.meta.url);\n"))
+        .chain(["new URL('./icon.svg', import.meta.url);".to_owned()])
+        .collect();
+    write(temp.path(), "web/main.ts", &urls)?;
+    let plan = plan(temp.path())?;
+    let references = &executable(&plan, "web").dependency_references;
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0].specifier, "./icon.svg.ts");
     Ok(())
 }
