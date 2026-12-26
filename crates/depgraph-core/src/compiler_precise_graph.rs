@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{
@@ -163,17 +166,20 @@ struct EvidenceContext<'a> {
 
 impl EvidenceContext<'_> {
     /// The compiler records repository paths from the build root. The scanned
-    /// graph has them from the scan root.
-    fn source_path_in_scan(&self, source_path: &str) -> String {
-        source_path.strip_prefix("repo://").map_or_else(
-            || source_path.to_owned(),
-            |path| format!("repo://{}", path_in_scan(self.root_in_scan, path)),
-        )
+    /// graph has them from the scan root. Package IDs stay as they are, because
+    /// the unit IDs are digests of them.
+    fn source_path_in_scan<'a>(&self, source_path: &'a str) -> Cow<'a, str> {
+        match source_path.strip_prefix("repo://") {
+            Some(path) if !self.root_in_scan.is_empty() => {
+                Cow::Owned(format!("repo://{}", path_in_scan(self.root_in_scan, path)))
+            }
+            _ => Cow::Borrowed(source_path),
+        }
     }
 
     fn span_in_scan(&self, span: &RustCompilerMirSpan) -> RustCompilerMirSpan {
         RustCompilerMirSpan {
-            source_path: self.source_path_in_scan(&span.source_path),
+            source_path: self.source_path_in_scan(&span.source_path).into_owned(),
             ..span.clone()
         }
     }
@@ -183,8 +189,9 @@ impl EvidenceContext<'_> {
         definition: &RustCompilerMirDefinition,
     ) -> RustCompilerMirDefinition {
         RustCompilerMirDefinition {
+            definition_id: definition.definition_id.clone(),
+            path: definition.path.clone(),
             span: self.span_in_scan(&definition.span),
-            ..definition.clone()
         }
     }
 
@@ -195,16 +202,12 @@ impl EvidenceContext<'_> {
         unit: Option<&RustCompilerMirUnit>,
         span: Option<&RustCompilerMirSpan>,
     ) -> Vec<Evidence> {
-        let span = span.map(|span| self.span_in_scan(span));
-        let span = span.as_ref();
+        let source_path = span.map(|span| self.source_path_in_scan(&span.source_path));
         let primary = Evidence {
             kind: EvidenceKind::Build,
             extractor: self.audit.adapter.clone(),
             extractor_version: self.audit.adapter_version.clone(),
-            path: Some(span.map_or_else(
-                || logical_path.to_owned(),
-                |value| value.source_path.clone(),
-            )),
+            path: Some(source_path.as_deref().unwrap_or(logical_path).to_owned()),
             start_line: span.map(|value| value.start_line),
             start_column: span.map(|value| value.start_column),
             end_line: span.map(|value| value.end_line),
@@ -218,7 +221,7 @@ impl EvidenceContext<'_> {
                 kind: EvidenceKind::Source,
                 extractor: "compiler-source-correlation".to_owned(),
                 extractor_version: COMPILER_PRECISE_GRAPH_CONTRACT_VERSION.to_owned(),
-                path: Some(span.source_path.clone()),
+                path: source_path.map(Cow::into_owned),
                 start_line: Some(span.start_line),
                 start_column: Some(span.start_column),
                 end_line: Some(span.end_line),
@@ -614,7 +617,9 @@ pub fn compiler_precise_graph_events(
                 (
                     "cargo_target".to_owned(),
                     serde_json::to_value(RustCargoTarget {
-                        src_path: context.source_path_in_scan(&unit.target.src_path),
+                        src_path: context
+                            .source_path_in_scan(&unit.target.src_path)
+                            .into_owned(),
                         ..unit.target.clone()
                     })?,
                 ),
@@ -1809,16 +1814,10 @@ mod tests {
             display_name: "apps/app/src/lib.rs".to_owned(),
             ..parent.clone()
         });
-        let other_path = |path: &str| {
-            ["repo://src/lib.rs", "repo://apps/app/src/lib.rs"]
-                .into_iter()
-                .find(|other| *other != path)
-                .unwrap()
-                .to_owned()
-        };
-        for (root_in_scan, source, path) in [
-            ("", parent.id.as_str(), "repo://src/lib.rs"),
-            ("apps/app", "file:child", "repo://apps/app/src/lib.rs"),
+        let paths = ["\"repo://src/lib.rs\"", "\"repo://apps/app/src/lib.rs\""];
+        for (root_in_scan, source, [path, other_path]) in [
+            ("", parent.id.as_str(), paths),
+            ("apps/app", "file:child", [paths[1], paths[0]]),
         ] {
             let events = compiler_precise_graph_events(
                 &base,
@@ -1841,8 +1840,8 @@ mod tests {
             assert_eq!(sources, [source]);
             // Every node, evidence, and source span names the same file.
             let events = serde_json::to_string(&events)?;
-            assert!(events.contains(&format!("\"{path}\"")));
-            assert!(!events.contains(&format!("\"{}\"", other_path(path))));
+            assert!(events.contains(path));
+            assert!(!events.contains(other_path));
         }
         Ok(())
     }

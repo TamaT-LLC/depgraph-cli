@@ -413,7 +413,6 @@ pub(crate) fn validate_scan_cache_hit_inputs(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildCacheInput {
     pub base_snapshot_id: String,
-    /// The build root below the scanned root, empty when they are the same.
     pub root_in_scan: String,
     pub adapter: String,
     pub adapter_version: String,
@@ -433,7 +432,6 @@ pub struct BuildCacheInput {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CompilerPreciseCacheInput {
     pub base_snapshot_id: String,
-    /// The build root below the scanned root, empty when they are the same.
     pub root_in_scan: String,
     pub profile_selection_plan_id: String,
     pub repository_content_digest: String,

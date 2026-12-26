@@ -194,6 +194,9 @@ pub struct BuildExecutionPlan {
     pub compiler_pack: Option<CompilerPackRequirement>,
     pub compiler_unit_graph: Option<RustCargoUnitGraph>,
     pub expected_source_root_digest: Option<String>,
+    /// The source root below the root of the base scan, empty when they are the
+    /// same. The scanned graph has its paths from the scan root.
+    pub root_in_scan: String,
 }
 
 const MISSING_WEB_BUILD_PLAN: &str = "package.json has no versioned depgraph.build execution plan; add a string-valued object such as {\"depgraph\":{\"build\":{\"adapter\":\"next\",\"entrypoint\":\"scripts/depgraph-build.mjs\",\"version\":\"16.2.3\",\"timeout_seconds\":900}}} and see `depgraph resolve --help`";
@@ -237,6 +240,7 @@ pub fn create_build_execution_request(source_root: &Path) -> Result<BuildExecuti
                 compiler_pack: None,
                 compiler_unit_graph: None,
                 expected_source_root_digest: None,
+                root_in_scan: String::new(),
             },
         });
     }
@@ -307,6 +311,7 @@ pub fn create_build_execution_request(source_root: &Path) -> Result<BuildExecuti
                 compiler_pack: None,
                 compiler_unit_graph: None,
                 expected_source_root_digest: None,
+                root_in_scan: String::new(),
             },
         });
     }
@@ -356,6 +361,7 @@ pub fn create_compiler_precise_unit_graph_request(
             compiler_pack: Some(compiler_pack),
             compiler_unit_graph: None,
             expected_source_root_digest: None,
+            root_in_scan: String::new(),
         },
     })
 }
@@ -413,6 +419,7 @@ pub fn create_compiler_precise_invocation_request(
             compiler_pack: Some(compiler_pack),
             compiler_unit_graph: Some(unit_graph),
             expected_source_root_digest: Some(expected_source_root_digest),
+            root_in_scan: String::new(),
         },
     })
 }
@@ -436,7 +443,6 @@ where
 pub async fn prepare_build_cache_input(
     request: &BuildExecutionRequest,
     base_snapshot_id: &str,
-    root_in_scan: &str,
 ) -> Result<Option<BuildCacheInput>> {
     let plan = &request.plan;
     plan.validate()?;
@@ -505,7 +511,7 @@ pub async fn prepare_build_cache_input(
     ))?;
     Ok(Some(BuildCacheInput {
         base_snapshot_id: base_snapshot_id.to_owned(),
-        root_in_scan: root_in_scan.to_owned(),
+        root_in_scan: plan.root_in_scan.clone(),
         adapter: plan.adapter.clone(),
         adapter_version: plan.adapter_version.clone(),
         adapter_artifact_digest,
@@ -525,7 +531,6 @@ pub async fn prepare_build_cache_input(
 pub fn prepare_compiler_precise_cache_input(
     request: &BuildExecutionRequest,
     base_snapshot_id: &str,
-    root_in_scan: &str,
     profile_selection_plan_id: &str,
 ) -> Result<CompilerPreciseCacheInput> {
     let plan = &request.plan;
@@ -608,7 +613,7 @@ pub fn prepare_compiler_precise_cache_input(
     }))?;
     Ok(CompilerPreciseCacheInput {
         base_snapshot_id: base_snapshot_id.to_owned(),
-        root_in_scan: root_in_scan.to_owned(),
+        root_in_scan: plan.root_in_scan.clone(),
         profile_selection_plan_id: profile_selection_plan_id.to_owned(),
         repository_content_digest,
         source_root_digest,
@@ -634,7 +639,6 @@ pub fn validate_compiler_precise_cache_input(
     let observed = prepare_compiler_precise_cache_input(
         request,
         &expected.base_snapshot_id,
-        &expected.root_in_scan,
         profile_selection_plan_id,
     )?;
     if &observed != expected {
@@ -1362,7 +1366,12 @@ where
         }
     }
     if matches!(outcome, BuildOutcomeKind::Completed) && plan.adapter == RUST_BUILD_OBSERVER {
-        match collect_rust_build_observation(&stdout, &run.workspace, &run.output) {
+        match collect_rust_build_observation(
+            &stdout,
+            &run.workspace,
+            &plan.root_in_scan,
+            &run.output,
+        ) {
             Ok(observation) => rust_observation = Some(observation),
             Err(_) => {
                 outcome = BuildOutcomeKind::SecurityFailed;
@@ -3300,8 +3309,7 @@ fn validate_logical_path(path: &Path, allow_empty: bool) -> Result<()> {
     Ok(())
 }
 
-/// Turns a path below the build root into one below the scanned root.
-/// `root_in_scan` is empty when both roots are the same.
+/// Turns a path below the build root into one below the scan root.
 pub(crate) fn path_in_scan(root_in_scan: &str, path: &str) -> String {
     if root_in_scan.is_empty() {
         path.to_owned()
@@ -3496,6 +3504,7 @@ mod tests {
             compiler_pack: None,
             compiler_unit_graph: None,
             expected_source_root_digest: None,
+            root_in_scan: String::new(),
         }
     }
 
@@ -3632,13 +3641,11 @@ mod tests {
         let first = prepare_compiler_precise_cache_input(
             &request,
             "snapshot:safe",
-            "",
             "profile-plan:fixture",
         )?;
         let repeated = prepare_compiler_precise_cache_input(
             &request,
             "snapshot:safe",
-            "",
             "profile-plan:fixture",
         )?;
         assert_eq!(first, repeated);
@@ -3647,7 +3654,6 @@ mod tests {
         let changed = prepare_compiler_precise_cache_input(
             &request,
             "snapshot:safe",
-            "",
             "profile-plan:fixture",
         )?;
         assert_ne!(
@@ -3749,6 +3755,7 @@ mod tests {
             compiler_pack: Some(requirement),
             compiler_unit_graph: None,
             expected_source_root_digest: None,
+            root_in_scan: String::new(),
         };
         let outcome = supervise_build(&project, &plan).await?;
         assert_eq!(outcome.audit.outcome, BuildOutcomeKind::SecurityFailed);

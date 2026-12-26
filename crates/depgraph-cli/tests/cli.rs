@@ -3684,6 +3684,17 @@ fn write_buildable_crate(directory: &Path) {
     fs::write(directory.join("src/lib.rs"), "").unwrap();
 }
 
+fn resolve_build(store_path: &Path, root: &Path) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("depgraph")
+        .unwrap()
+        .arg("--store")
+        .arg(store_path)
+        .args(["resolve", "--build"])
+        .arg(root)
+        .args(["--allow-project-code", "--json"])
+        .assert()
+}
+
 #[test]
 fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
     let temporary = tempfile::tempdir().unwrap();
@@ -3694,24 +3705,13 @@ fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
     for directory in [&monorepo, &package, &sibling] {
         write_buildable_crate(directory);
     }
-    let resolve = |store_path: &Path, root: &Path| {
-        Command::cargo_bin("depgraph")
-            .unwrap()
-            .arg("--store")
-            .arg(store_path)
-            .args(["resolve", "--build"])
-            .arg(root)
-            .args(["--allow-project-code", "--json"])
-            .assert()
-    };
-
     let store_path = temporary.path().join("monorepo.sqlite");
     seed_safe_rust_scan(
         &store_path,
         &monorepo.canonicalize().unwrap(),
         "apps/app/Cargo.toml",
     );
-    let inside = resolve(&store_path, &package).code(0);
+    let inside = resolve_build(&store_path, &package).code(0);
     let report: serde_json::Value = serde_json::from_slice(&inside.get_output().stdout).unwrap();
     assert_eq!(report["data"]["status"], "completed", "{report}");
     assert_eq!(report["data"]["build_evidence"], "promoted", "{report}");
@@ -3735,7 +3735,7 @@ fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
         let current = |store: &depgraph_store::Store| store.current_snapshot_id().unwrap();
         let before = current(&depgraph_store::Store::open_read_only(&store_path).unwrap());
         assert!(before.is_some());
-        resolve(&store_path, target)
+        resolve_build(&store_path, target)
             .code(2)
             .stderr(predicate::str::contains("not found"));
         let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
@@ -3770,15 +3770,7 @@ fn build_below_the_scanned_root_is_linked_to_the_built_package() {
         ("macro", &["package:app", "package:macro"]),
         ("apps/app", &["package:app", "package:macro"]),
     ] {
-        Command::cargo_bin("depgraph")
-            .unwrap()
-            .arg("--store")
-            .arg(&store_path)
-            .args(["resolve", "--build"])
-            .arg(monorepo.join(directory))
-            .args(["--allow-project-code", "--json"])
-            .assert()
-            .code(0);
+        resolve_build(&store_path, &monorepo.join(directory)).code(0);
         let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
         let current = store.current_snapshot_id().unwrap().unwrap();
         let snapshot = store.load_completed_snapshot(&current).unwrap();

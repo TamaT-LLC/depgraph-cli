@@ -178,7 +178,7 @@ async fn resolve_build_inner(
         .map(|requirement| create_compiler_precise_unit_graph_request(root, requirement.clone()))
         .transpose()?;
     let _store_writer_lock = acquire_store_writer_lock(store_path)?;
-    let request = if let Some(request) = compiler_precise_request {
+    let mut request = if let Some(request) = compiler_precise_request {
         request
     } else {
         create_build_execution_request(root)?
@@ -188,7 +188,7 @@ async fn resolve_build_inner(
     // が current の間は古い親に戻って build を重ねることも許可しない。
     let base_scan_id = store.latest_successful_id()?;
     let current = store.current_snapshot_id()?;
-    let root_in_scan = service.bind_build_base(&mut store, base_scan_id.as_deref())?;
+    request.plan.root_in_scan = service.bind_build_base(&mut store, base_scan_id.as_deref())?;
     if let Some(id) = &base_scan_id
         && store.scan(id)?.is_none()
     {
@@ -213,7 +213,6 @@ async fn resolve_build_inner(
                 match prepare_compiler_precise_cache_input(
                     &request,
                     &base_snapshot_id,
-                    &root_in_scan,
                     &profile_plan_id,
                 ) {
                     Ok(input) => {
@@ -237,7 +236,6 @@ async fn resolve_build_inner(
                             let confirmed = prepare_compiler_precise_cache_input(
                                 &request,
                                 &base_snapshot_id,
-                                &root_in_scan,
                                 &profile_plan_id,
                             )
                             .map(|confirmed| compiler_precise_cache_key(&confirmed));
@@ -324,15 +322,14 @@ async fn resolve_build_inner(
         }
     } else if let Some(base_scan_id) = base_scan_id.as_deref()
         && let Some(base_snapshot_id) = store.build_cache_base_snapshot_id(base_scan_id)?
-        && let Some(input) =
-            prepare_build_cache_input(&request, &base_snapshot_id, &root_in_scan).await?
+        && let Some(input) = prepare_build_cache_input(&request, &base_snapshot_id).await?
     {
         let key = build_cache_key(&input);
         let lookup = store.lookup_build_cache(&key)?;
         cache_lookup_status = lookup.result.outcome.clone();
         cache_lookup_reason = lookup.result.reason.clone();
         if lookup.result.outcome == "hit" {
-            let confirmed = prepare_build_cache_input(&request, &base_snapshot_id, &root_in_scan)
+            let confirmed = prepare_build_cache_input(&request, &base_snapshot_id)
                 .await?
                 .map(|input| build_cache_key(&input));
             let cached_audit = lookup
@@ -465,7 +462,7 @@ async fn resolve_build_inner(
                     };
                     let ndjson = compiler_precise_graph_ndjson(
                         &snapshot,
-                        &root_in_scan,
+                        &request.plan.root_in_scan,
                         &outcome.audit,
                         outcome.compiler_pack_attestation.as_ref().context(
                             "completed compiler-precise attempt has no pack attestation",
@@ -587,7 +584,7 @@ async fn resolve_build_inner(
                     let ndjson = if let Some(observation) = outcome.rust_observation.as_ref() {
                         rust_build_protocol_ndjson(
                             &snapshot,
-                            &root_in_scan,
+                            &request.plan.root_in_scan,
                             &outcome.audit,
                             observation,
                         )
