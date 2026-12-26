@@ -68,7 +68,7 @@ interface YarnDependency {
   readonly declared: string;
 }
 
-/** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read. */
+/** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read, or the range is a directory. */
 export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions, dependency: YarnDependency): string | null {
   // Yarn ignores a pattern with a glob, such as `**/name`.
   const related = entries.filter(([pattern]) => pattern.includes(dependency.name) && !/(?:^|\/)\*+\//u.test(pattern));
@@ -76,7 +76,11 @@ export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions,
   const spelled = isRangeVerbatim ? (range: string) => range : withProtocol;
   // Yarn applies the first one that matches.
   const applied = related.find(([pattern]) => resolutionApplies(pattern, dependency, spelled));
-  return applied === undefined ? dependency.declared : String(applied[1]);
+  return applied === undefined ? dependency.declared : publishedRange(String(applied[1]));
+}
+
+function publishedRange(range: string): string | null {
+  return /^(?:file|link|portal|workspace):/u.test(range) ? null : range;
 }
 
 function resolutionApplies(pattern: string, { owner, name, declared }: YarnDependency, spelled: (range: string) => string): boolean {
@@ -92,7 +96,7 @@ const BUILTIN_PATCH = /^(?:@[^/]+\/)?[^@/]+@patch:(?<source>[^#]+)#(?:~|optional
  * Yarn patches some packages by itself, and then installs the patched one for
  * the descriptor that the key of the patch quotes.
  */
-export function yarnInstallsOf<Install>(entries: readonly (readonly [descriptor: string, install: Install])[]): Map<string, Install | undefined> {
+export function yarnInstallsOf<Install extends { readonly locator: string }>(entries: readonly (readonly [descriptor: string, install: Install])[]): Map<string, Install | undefined> {
   const patched = entries.flatMap(([descriptor, install]) => {
     const source = descriptor.match(BUILTIN_PATCH)?.groups?.source;
     return source === undefined ? [] : [[patchedDescriptor(source), install] as const];
@@ -104,9 +108,9 @@ export function yarnInstallsOf<Install>(entries: readonly (readonly [descriptor:
  * The locator names the package that a relative path starts from. The manifest
  * does not spell it, so two packages with the same path are left out.
  */
-function unboundInstalls<Install>(entries: readonly (readonly [string, Install])[]): (readonly [string, Install | undefined])[] {
+function unboundInstalls<Install extends { readonly locator: string }>(entries: readonly (readonly [string, Install])[]): (readonly [string, Install | undefined])[] {
   return [...Map.groupBy(entries, ([descriptor]) => descriptor.replace(/::locator=.*$/u, ""))]
-    .map(([descriptor, group]) => [descriptor, group.length === 1 ? group[0]![1] : undefined]);
+    .map(([descriptor, group]) => [descriptor, new Set(group.map(([, { locator }]) => locator)).size === 1 ? group[0]![1] : undefined]);
 }
 
 /** Yarn 2 and 3 quote the range without `npm:`. */

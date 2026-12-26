@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
-import { yarnInstallsOf } from "../src/yarn-installs";
+import { resolvedYarnRange, yarnInstallsOf } from "../src/yarn-installs";
 
 type Manifest = Record<string, unknown>;
 
@@ -19,7 +19,7 @@ interface WorkspaceFixture {
   /** The settings file of the package manager and its content. */
   settings?: readonly [string, string];
   /** A file that is there, but that the inventory left out. */
-  unlisted?: string;
+  unlisted?: string | undefined;
 }
 
 /** The manifest of `@fx/app` when neither a test nor a lockfile says otherwise. */
@@ -394,7 +394,7 @@ interface YarnCase {
   root?: Manifest;
   app?: Manifest;
   lock?: string;
-  unlisted?: string;
+  unlisted?: string | undefined;
 }
 
 async function selectYarn(context: TestContext, name: string, { settings = YARNRC, root = YARN_ROOT, app = YARN_APP, lock = YARN_4_LOCK, unlisted }: YarnCase = {}) {
@@ -481,6 +481,12 @@ test("Yarn 1 takes the entry of the declared range", async (context) => {
   assert.notEqual((await selectYarn(context, "@fx/ext", { ...outside, root: {} })).precision, "exact");
 });
 
+test("a resolution to a directory leads to no published package", () => {
+  const dependency = { owner: "app", name: "lib", declared: "^1.0.0" };
+  const resolved = (range: string) => resolvedYarnRange({ entries: [["lib", range]], isRangeVerbatim: false }, dependency);
+  assert.deepEqual(["portal:./vendor/lib", "file:./vendor/lib", "2.0.0"].map(resolved), [null, null, "2.0.0"]);
+});
+
 test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
   const entries = [
     // Yarn 3.8.7
@@ -490,6 +496,9 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
     ["typescript@npm:5.4.5", "typescript"],
     ["typescript@patch:typescript@npm%3A5.4.5#./p.patch::locator=root%40workspace%3A.", "p.patch"],
     ["typescript@patch:typescript@patch%3Atypescript@npm%253A5.4.5%23./p.patch#optional!builtin<compat/typescript>", "patched p.patch"],
+    // Yarn 3.8.7, with one entry for both spellings
+    ["fsevents@patch:fsevents@^2.3.0#~builtin<compat/fsevents>", "patched fsevents"],
+    ["fsevents@patch:fsevents@npm%3A^2.3.0#~builtin<compat/fsevents>", "patched fsevents"],
     // Yarn 4.19.0, with the patch in `resolutions`
     ["resolve@patch:resolve@npm%3A1.22.14#./r.patch::locator=root%40workspace%3A.", "r.patch"],
     ["resolve@patch:resolve@patch%3Aresolve@npm%253A1.22.14%23./r.patch%3A%3Alocator=root%2540workspace%253A.#optional!builtin<compat/resolve>", "patched r.patch"],
@@ -497,12 +506,13 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
     ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=a%40workspace%3Aa", "a"],
     ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=b%40workspace%3Ab", "b"],
   ] as const;
-  const installs = yarnInstallsOf(entries);
-  assert.equal(installs.get("resolve@npm:^1.22.0"), "patched resolve");
-  assert.equal(installs.get("typescript@npm:5.4.5"), "typescript");
-  assert.equal(installs.get("typescript@patch:typescript@npm%3A5.4.5#./p.patch"), "patched p.patch");
-  assert.equal(installs.get("resolve@patch:resolve@npm%3A1.22.14#./r.patch"), "patched r.patch");
-  assert.equal(installs.get("ms@patch:ms@npm%3A2.1.3#./ms.patch"), undefined);
+  const installs = yarnInstallsOf(entries.map(([descriptor, locator]) => [descriptor, { locator }]));
+  assert.equal(installs.get("resolve@npm:^1.22.0")?.locator, "patched resolve");
+  assert.equal(installs.get("fsevents@npm:^2.3.0")?.locator, "patched fsevents");
+  assert.equal(installs.get("typescript@npm:5.4.5")?.locator, "typescript");
+  assert.equal(installs.get("typescript@patch:typescript@npm%3A5.4.5#./p.patch")?.locator, "patched p.patch");
+  assert.equal(installs.get("resolve@patch:resolve@npm%3A1.22.14#./r.patch")?.locator, "patched r.patch");
+  assert.equal(installs.get("ms@patch:ms@npm%3A2.1.3#./ms.patch")?.locator, undefined);
 });
 
 test("a link from before a change of the declaration does not stand for the new one", async (context) => {
