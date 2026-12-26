@@ -224,9 +224,14 @@ test("npm takes a prerelease that the range does not admit only when an override
     assert.deepEqual(await selectLib(context, { lock, root }), placed(`npm:@fx/lib@${version}#node_modules/@fx/lib`, OVERRIDDEN));
     assert.notEqual((await selectLib(context, { lock })).precision, "exact", version);
   }
-  const app = { dependencies: { "@fx/lib": "^2.0.0-rc.1" } };
-  const lock = npmLock({ "node_modules/@fx/lib": { version: "2.0.0-rc.2" } }, {}, app);
-  assert.deepEqual(await selectLib(context, { lock, app }), placed("npm:@fx/lib@2.0.0-rc.2#node_modules/@fx/lib"));
+  const selectPrerelease = (range: string) => {
+    const app = { dependencies: { "@fx/lib": range } };
+    return selectLib(context, { app, lock: npmLock({ "node_modules/@fx/lib": { version: "2.0.0-rc.2" } }, {}, app) });
+  };
+  for (const range of ["^2.0.0-rc.1", "^2.0.0 || ^2.0.0-rc.1", "*"]) {
+    assert.deepEqual(await selectPrerelease(range), placed("npm:@fx/lib@2.0.0-rc.2#node_modules/@fx/lib"), range);
+  }
+  for (const range of ["^2", "2.x"]) assert.doesNotMatch((await selectPrerelease(range)).reason ?? "", /from_lockfile/u, range);
 });
 
 test("an npm override for another range does not hide the nearest install", async (context) => {
@@ -258,6 +263,7 @@ test("npm does not take an install from before a change of the manifests", async
     { app: { dependencies: { "@fx/lib": "^1.4.0" } } },
     { root: { overrides: { "@fx/lib": "1.6.0" } } },
     { root: { overrides: { "@fx/lib@^1.0.0": "1.6.0" } } },
+    { root: { overrides: { "@fx/lib@>1": "1.6.0" } } },
     { root: { overrides: { "@fx/lib@>=1.0.0 <1.4.0": { other: "1.0.0" } } } },
     { root: { overrides: { "@fx/app": { "@fx/lib": "1.6.0" } } } },
   ]) {

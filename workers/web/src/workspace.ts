@@ -1182,12 +1182,16 @@ function dereferenced(range: string, manifest: Record<string, unknown>): string 
   return range.startsWith("$") ? dependenciesOf(manifest).get(range.slice(1))?.installRange ?? range : range;
 }
 
+function mayShareVersion(left: string, right: string): boolean {
+  return left === "*" || hasPartialBound(left) || hasPartialBound(right) || rangesShareVersion(left, right);
+}
+
 /** The ranges that overrides give the importer's own dependency, at the top or below the importer. */
 function overrideRanges(manifest: Record<string, unknown>, { importerName, name, range: installRange }: PlacedInstall): string[] {
   const ofImporter = npmOverridesOf(manifest.overrides, importerName).map(({ value }) => value);
   return [manifest.overrides, ...ofImporter]
     .flatMap((overrides) => npmOverridesOf(overrides, name))
-    .filter(({ selector }) => selector.range === null || rangesShareVersion(selector.range, installRange))
+    .filter(({ selector }) => mayShareVersion(selector.range ?? "*", installRange))
     .flatMap((override) => npmOverrideRange(override) ?? [])
     .map((range) => dereferenced(range, manifest));
 }
@@ -1210,11 +1214,14 @@ function explainedInstalls(installs: PlacedInstalls = new Map(), manifest: Recor
 function isOutside(range: string, version: string): boolean {
   if (hasPartialBound(range)) return false;
   const expanded = expandPartialCaretsAndTildes(range);
-  const accepts = semverSatisfies(version, expanded);
-  if (accepts !== null) return !accepts;
-  // A range that can be read without a prerelease in it admits none.
-  const release = version.replace(/[-+].*$/u, "");
-  return release !== version && semverSatisfies(release, expanded) !== null;
+  if (!isUnadmittedPrerelease(range, version)) return semverSatisfies(version, expanded) === false;
+  // Outside of any range that can be read.
+  return semverSatisfies(version.replace(/-.*$/u, ""), expanded) !== null;
+}
+
+/** Whether the version is a prerelease and the range spells none. npm installs one for `*` when no release exists. */
+function isUnadmittedPrerelease(range: string, version: string): boolean {
+  return /^[\d.]+-/u.test(version) && !/\d-[\da-z]/iu.test(range) && range.trim() !== "*";
 }
 
 /** The package name at the end of a path, such as `@scope/name` in `owner/@scope/name`. */
