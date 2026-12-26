@@ -26,6 +26,10 @@ pub enum TestMatchReason {
 pub enum TestRunHint {
     Cargo {
         package: Option<String>,
+        /// パッケージの `Cargo.toml`。リポジトリには独立したワークスペースが複数あり、
+        /// 同じ名前のパッケージもあるので、`cargo test --manifest-path` に渡して区別する。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_path: Option<String>,
         integration_test: Option<String>,
     },
     Go {
@@ -182,6 +186,7 @@ fn hint(
     language: &str,
     path: Option<&str>,
     package: Option<&str>,
+    manifest_path: Option<&str>,
     workspace: Option<&str>,
 ) -> Option<TestRunHint> {
     let field = |key| node.and_then(|n| property(n, key));
@@ -192,6 +197,7 @@ fn hint(
                 .or_else(|| path.and_then(integration_target));
             (target.is_some() || package.is_some()).then(|| TestRunHint::Cargo {
                 package: package.map(str::to_owned),
+                manifest_path: manifest_path.map(str::to_owned),
                 integration_test: target.map(str::to_owned),
             })
         }
@@ -216,6 +222,18 @@ fn hint(
         }),
         _ => None,
     }
+}
+
+/// ファイルに最も近い `Cargo.toml`。
+fn cargo_manifest_of<'a>(manifests: &BTreeSet<&'a str>, path: &str) -> Option<&'a str> {
+    let mut directory = path;
+    while let Some((parent, _)) = directory.rsplit_once('/') {
+        if let Some(manifest) = manifests.get(format!("{parent}/Cargo.toml").as_str()) {
+            return Some(manifest);
+        }
+        directory = parent;
+    }
+    manifests.get("Cargo.toml").copied()
 }
 
 struct Candidate<'a> {
@@ -354,10 +372,14 @@ pub fn select_affected_tests(
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
+    let mut cargo_manifests = BTreeSet::new();
     for node in &snapshot.nodes {
         check_impact_cancellation(cancellation)?;
         if matches!(node.kind.as_str(), "package" | "package_instance") {
             packages.insert(node.id.as_str(), node);
+            if property(node, "ecosystem") == Some("cargo") {
+                cargo_manifests.extend(property(node, "manifest_path"));
+            }
         }
         if !removed.is_empty()
             && node.kind == "file"
@@ -426,6 +448,7 @@ pub fn select_affected_tests(
             &test.language,
             path,
             test.package_name.as_deref(),
+            path.and_then(|path| cargo_manifest_of(&cargo_manifests, path)),
             test.workspace.as_deref(),
         ));
         tests.insert((test.depth, id), test);
@@ -449,7 +472,8 @@ pub fn select_affected_tests(
         if language != "unknown" {
             files.insert(path.to_owned());
             unmapped.insert(path.to_owned());
-            hints.extend(hint(None, language, Some(path), None, None));
+            let manifest_path = cargo_manifest_of(&cargo_manifests, path);
+            hints.extend(hint(None, language, Some(path), None, manifest_path, None));
         }
     }
     check_impact_cancellation(cancellation)?;
@@ -624,6 +648,39 @@ mod tests {
     }
 
     #[test]
+    fn cargo_hints_tell_packages_with_the_same_name_apart() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = fixture();
+        for manifest_path in ["Cargo.toml", "tools/app/Cargo.toml"] {
+            let mut package = node(manifest_path, "package_instance", None);
+            package.properties = serde_json::from_value(json!({
+                "ecosystem": "cargo", "name": "app", "manifest_path": manifest_path
+            }))?;
+            graph.nodes.push(package);
+        }
+        let result = impact_paths_set(
+            &graph,
+            ["tests/smoke.rs", "tools/app/tests/smoke.rs"],
+            ImpactFilters::new(None, vec![], vec![], 20, 20)?,
+        )?;
+        let selection = select_affected_tests(
+            &graph,
+            TestImpact::ChangedSet(&result),
+            &CancellationToken::new(),
+        )?;
+        let manifests: Vec<_> = selection
+            .run_hints
+            .into_iter()
+            .filter_map(|hint| match hint {
+                TestRunHint::Cargo { manifest_path, .. } => manifest_path,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(manifests, ["Cargo.toml", "tools/app/Cargo.toml"]);
+        Ok(())
+    }
+
+    #[test]
     fn cargo_unit_modules_do_not_create_integration_targets() {
         assert_eq!(integration_target("src/tests/mod.rs"), None);
         assert_eq!(integration_target("crates/a/src/net/tests/client.rs"), None);
@@ -633,9 +690,17 @@ mod tests {
             Some("api")
         );
         assert_eq!(
-            hint(None, "rust", Some("src/tests/mod.rs"), Some("a"), None),
+            hint(
+                None,
+                "rust",
+                Some("src/tests/mod.rs"),
+                Some("a"),
+                None,
+                None
+            ),
             Some(TestRunHint::Cargo {
                 package: Some("a".into()),
+                manifest_path: None,
                 integration_test: None
             })
         );
@@ -752,10 +817,12 @@ mod tests {
             [
                 TestRunHint::Cargo {
                     package: Some("a".into()),
+                    manifest_path: None,
                     integration_test: None
                 },
                 TestRunHint::Cargo {
                     package: Some("a".into()),
+                    manifest_path: None,
                     integration_test: Some("smoke".into())
                 },
                 TestRunHint::Go {

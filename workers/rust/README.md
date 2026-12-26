@@ -73,8 +73,8 @@ own, its dependency versions come from that of a workspace that depends on it.
 A package that belongs to its dependents uses their lockfile, as Cargo does, and
 its own only when they have none. All its targets are analyzed, except when the
 primary workspace uses it: then only its library is, and only when a dependency
-that is active in the profile reaches it. A package that only the primary
-workspace uses, through `[patch]` or `[replace]`, stays on syntax analysis.
+that is active in the profile reaches it. A package that is used only
+through `[patch]` or `[replace]` stays on syntax analysis.
 The packages that the primary workspace builds always use its lockfile, so that
 the lockfile of another workspace does not change the IDs of their dependencies.
 

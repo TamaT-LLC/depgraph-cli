@@ -57,6 +57,9 @@ pub(crate) struct CargoWorkspaces {
 struct ResolvedWorkspace {
     metadata_succeeded: bool,
     packages: Vec<Package>,
+    /// Local packages that replace a registry dependency, and what they depend
+    /// on.
+    patched_packages: Vec<Package>,
     documents: Vec<ManifestDocument>,
     lock: LockIndex,
 }
@@ -133,7 +136,15 @@ pub(crate) fn resolve_cargo_workspaces(
         for document in workspace.documents {
             used_documents.insert(document.rel_path.clone(), document);
         }
-        for mut package in workspace.packages {
+        let packages = workspace
+            .packages
+            .into_iter()
+            .map(|package| (package, false));
+        let patched_packages = workspace
+            .patched_packages
+            .into_iter()
+            .map(|package| (package, true));
+        for (mut package, is_patched_in) in packages.chain(patched_packages) {
             // Cargo has a package in one workspace at most, its own first.
             let own_root = roots_by_manifest[package.manifest_path.as_str()];
             package.workspace_member &= own_root.rel_path == workspace_root.rel_path
@@ -142,7 +153,9 @@ pub(crate) fn resolve_cargo_workspaces(
             let resolved = resolved_packages
                 .entry(package.rel_dir.clone())
                 .or_insert_with(|| package.clone());
-            resolved.user_workspaces.push(index);
+            if !is_patched_in {
+                resolved.user_workspaces.push(index);
+            }
             if !package.workspace_member || resolved.workspace_member {
                 continue;
             }
@@ -173,10 +186,10 @@ pub(crate) fn resolve_cargo_workspaces(
     let mut package_lock_paths = Vec::new();
     for mut package in resolved_packages.into_values() {
         package.is_in_primary_workspace = primary_package_dirs.contains(&package.rel_dir);
-        if !package.is_in_primary_workspace && package.workspace_index == PRIMARY_WORKSPACE_INDEX {
-            // The primary workspace only patches it in, so another user comes
-            // first.
-            package.workspace_index = package.user_workspaces.get(1).copied().unwrap_or_default();
+        if let Some(first_user) = package.user_workspaces.first()
+            && !package.user_workspaces.contains(&package.workspace_index)
+        {
+            package.workspace_index = *first_user;
         }
         package.is_shared = if package.is_in_primary_workspace {
             shared_manifests.contains(package.manifest_path.as_str())
@@ -271,19 +284,22 @@ fn shared_manifests<'a>(
 /// The root manifest of each workspace, with those of shared packages apart.
 /// The primary one, which is that of the root `Cargo.toml` or else of the first
 /// manifest, comes first even when it is shared. Vendored copies are left out,
-/// unless the scan root is one itself.
+/// unless there is nothing else or the scan root is one itself.
 fn workspace_roots<'a>(
     roots_by_manifest: &BTreeMap<&str, &'a ManifestDocument>,
     documents: &[ManifestDocument],
     shared_manifests: &BTreeSet<&str>,
 ) -> (Vec<&'a ManifestDocument>, Vec<&'a ManifestDocument>) {
+    let has_own_package = documents.iter().any(|document| !is_vendored(document));
     let mut seen = BTreeSet::new();
     let mut roots = std::iter::once("Cargo.toml")
         .chain(documents.iter().map(|document| document.rel_path.as_str()))
         .filter_map(|manifest_path| roots_by_manifest.get(manifest_path).copied())
         .filter(|workspace_root| seen.insert(workspace_root.rel_path.as_str()))
         .filter(|workspace_root| {
-            workspace_root.rel_path == "Cargo.toml" || !is_vendored(workspace_root)
+            workspace_root.rel_path == "Cargo.toml"
+                || !has_own_package
+                || !is_vendored(workspace_root)
         });
     let primary = roots.next();
     let (dependency_roots, mut other_roots): (Vec<_>, Vec<_>) = roots
@@ -352,6 +368,7 @@ fn resolve_with_cargo(
     Ok(ResolvedWorkspace {
         metadata_succeeded: true,
         packages,
+        patched_packages: Vec::new(),
         documents,
         lock,
     })
@@ -381,13 +398,15 @@ fn resolve_from_manifests(
     ResolvedWorkspace {
         metadata_succeeded: false,
         packages,
+        patched_packages: Vec::new(),
         documents: selected,
         lock,
     }
 }
 
-/// Adds the path dependencies outside the workspace and the local packages that
-/// replace a registry dependency. Cargo builds them, but not as members.
+/// Adds the path dependencies outside the workspace, and the local packages that
+/// replace a registry dependency apart from them. Cargo builds them, but not as
+/// members.
 fn add_dependency_packages(
     workspace: &mut ResolvedWorkspace,
     workspace_root: &ManifestDocument,
@@ -395,14 +414,30 @@ fn add_dependency_packages(
     documents: &[ManifestDocument],
     static_packages: &BTreeMap<PathBuf, Package>,
 ) {
-    let dirs = workspace
+    let dependency_dirs: Vec<_> = workspace
         .packages
         .iter()
         .flat_map(Package::path_dependency_dirs)
-        .chain(patched_package_dirs(workspace_root));
-    let (non_members, _) =
-        non_member_packages(&workspace.packages, dirs, static_packages, build_settings);
-    for package in &non_members {
+        .collect();
+    let known_packages = workspace.packages.len();
+    let (dependencies, _) = non_member_packages(
+        &workspace.packages,
+        dependency_dirs,
+        static_packages,
+        build_settings,
+    );
+    workspace.packages.extend(dependencies);
+    let (patched_packages, _) = non_member_packages(
+        &workspace.packages,
+        patched_package_dirs(workspace_root),
+        static_packages,
+        build_settings,
+    );
+    workspace.patched_packages = patched_packages;
+    for package in workspace.packages[known_packages..]
+        .iter()
+        .chain(&workspace.patched_packages)
+    {
         workspace.documents.extend(
             documents
                 .iter()
@@ -410,5 +445,4 @@ fn add_dependency_packages(
                 .cloned(),
         );
     }
-    workspace.packages.extend(non_members);
 }

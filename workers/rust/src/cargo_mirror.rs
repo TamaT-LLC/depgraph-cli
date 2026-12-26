@@ -1089,7 +1089,10 @@ fn collect_implicit_targets(
             .unwrap_or(!(edition_2015 && has_manual_target))
     };
     collect_inferred_manual_targets(root, document, package, placeholders, edition_2015)?;
-    if auto_enabled("autolib") || document.value.get("lib").is_some() {
+    // Unlike the other kinds, a library is also found beside manual targets in
+    // the 2015 edition.
+    let finds_library = package.get("autolib").and_then(Value::as_bool) != Some(false);
+    if finds_library || document.value.get("lib").is_some() {
         collect_optional_regular_file(
             root,
             &document.dir.join("src/lib.rs"),
@@ -1157,7 +1160,7 @@ fn collect_inferred_manual_targets(
                 document.dir.join(directory).join(format!("{name}.rs")),
                 document.dir.join(directory).join(name).join("main.rs"),
             ];
-            if key == "bin" && name == package_name {
+            if key == "bin" && (edition_2015 || name == package_name) {
                 candidates.push(document.dir.join("src/main.rs"));
             }
             if edition_2015 {

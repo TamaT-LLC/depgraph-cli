@@ -31,8 +31,9 @@ pub(crate) struct Package {
     pub proc_macro: bool,
     pub cfg_profile_overrides: BTreeSet<String>,
     pub workspace_member: bool,
-    /// Every workspace that uses the package, its own included. Set once all
-    /// are known.
+    /// Every workspace that uses the package, its own included. One that only
+    /// patches it in does not count, so that a copy of a registry package cannot
+    /// keep the workspace out of the project model. Set once all are known.
     pub user_workspaces: Vec<usize>,
     /// The workspace that has the package as a member, or else the first one
     /// that uses it. Set once all workspaces are known.
@@ -611,6 +612,8 @@ fn parse_package(
     targets.sort_by(|left, right| {
         (&left.kind, &left.name, &left.src_path).cmp(&(&right.kind, &right.name, &right.src_path))
     });
+    // The sort is stable, so an entry of the manifest stays before the target
+    // that was found on disk.
     targets.dedup_by(|left, right| {
         left.kind == right.kind && left.name == right.name && left.src_path == right.src_path
     });
@@ -768,8 +771,13 @@ fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str)
             .unwrap_or(!(edition == "2015" && has_manual_target))
     };
     let lib_table = document.value.get("lib").and_then(Value::as_table);
-    if lib_table.is_some() || (auto_enabled("autolib") && document.dir.join("src/lib.rs").is_file())
-    {
+    // Unlike the other kinds, a library is also found beside manual targets in
+    // the 2015 edition.
+    let finds_library = package
+        .and_then(|package| package.get("autolib"))
+        .and_then(Value::as_bool)
+        != Some(false);
+    if lib_table.is_some() || (finds_library && document.dir.join("src/lib.rs").is_file()) {
         let name = lib_table
             .and_then(|table| table.get("name"))
             .and_then(Value::as_str)
@@ -822,6 +830,39 @@ fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str)
             proc_macro,
         });
     }
+    parse_target_array(
+        document,
+        package_name,
+        edition,
+        "bin",
+        "src/bin",
+        &mut targets,
+    );
+    parse_target_array(
+        document,
+        package_name,
+        edition,
+        "example",
+        "examples",
+        &mut targets,
+    );
+    parse_target_array(
+        document,
+        package_name,
+        edition,
+        "test",
+        "tests",
+        &mut targets,
+    );
+    parse_target_array(
+        document,
+        package_name,
+        edition,
+        "bench",
+        "benches",
+        &mut targets,
+    );
+
     if auto_enabled("autobins") && document.dir.join("src/main.rs").is_file() {
         targets.push(Target {
             name: package_name.into(),
@@ -833,11 +874,6 @@ fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str)
             proc_macro: false,
         });
     }
-    parse_target_array(document, package_name, "bin", "src/bin", &mut targets);
-    parse_target_array(document, package_name, "example", "examples", &mut targets);
-    parse_target_array(document, package_name, "test", "tests", &mut targets);
-    parse_target_array(document, package_name, "bench", "benches", &mut targets);
-
     if auto_enabled("autobins") {
         discover_implicit_targets(document, "bin", "src/bin", &mut targets);
     }
@@ -856,6 +892,7 @@ fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str)
 fn parse_target_array(
     document: &ManifestDocument,
     package_name: &str,
+    edition: &str,
     key: &str,
     default_dir: &str,
     targets: &mut Vec<Target>,
@@ -868,7 +905,8 @@ fn parse_target_array(
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or(package_name);
-        let default_path = default_target_path(document, package_name, name, key, default_dir);
+        let default_path =
+            default_target_path(document, package_name, edition, name, key, default_dir);
         let path = entry
             .get("path")
             .and_then(Value::as_str)
@@ -896,12 +934,14 @@ fn parse_target_array(
 fn default_target_path(
     document: &ManifestDocument,
     package_name: &str,
+    edition: &str,
     name: &str,
     kind: &str,
     default_dir: &str,
 ) -> String {
     let file = format!("{default_dir}/{name}.rs");
-    let is_main = kind == "bin" && name == package_name;
+    // In the 2015 edition the name can be any.
+    let is_main = kind == "bin" && (edition == "2015" || name == package_name);
     [format!("{default_dir}/{name}/main.rs")]
         .into_iter()
         .chain(is_main.then(|| "src/main.rs".to_owned()))
@@ -1677,8 +1717,12 @@ mod tests {
         let legacy = parse_packages(&[make_document(
             "[package]\nname='legacy'\nversion='1.0.0'\nedition='2015'\n\n[[bin]]\nname='manual'\npath='src/main.rs'\n",
         )]);
-        assert_eq!(legacy[0].targets.len(), 1);
-        assert_eq!(legacy[0].targets[0].name, "manual");
+        let legacy_targets: Vec<_> = legacy[0]
+            .targets
+            .iter()
+            .map(|target| (target.kind.as_str(), target.name.as_str()))
+            .collect();
+        assert_eq!(legacy_targets, [("bin", "manual"), ("lib", "legacy")]);
 
         let explicit_lib = parse_packages(&[make_document(
             "[package]\nname='explicit'\nversion='1.0.0'\nedition='2021'\nautolib=false\n\n[lib]\npath='src/lib.rs'\n",

@@ -4816,16 +4816,12 @@ fn model_packages(
     let mut packages = Vec::new();
     let mut model_indices = BTreeMap::new();
     for (index, package) in cargo.packages.iter().enumerate() {
-        // What the primary workspace only patches in stays on syntax analysis.
-        // It has never been in the model, and it can keep the model from being
-        // built.
-        let is_user = |workspace: &usize| {
-            workspaces.contains(workspace)
-                && (package.is_in_primary_workspace || *workspace != PRIMARY_WORKSPACE_INDEX)
+        let is_in_model = |workspace: &usize| {
+            workspaces.contains(workspace) && package.user_workspaces.contains(workspace)
         };
-        let model_package = if is_user(&package.workspace_index) {
+        let model_package = if is_in_model(&package.workspace_index) {
             package.clone()
-        } else if let Some(user) = package.user_workspaces.iter().copied().find(is_user) {
+        } else if let Some(user) = package.user_workspaces.iter().copied().find(is_in_model) {
             // Without its own workspace it is only a path dependency, unless it
             // is shared and so has none.
             Package {

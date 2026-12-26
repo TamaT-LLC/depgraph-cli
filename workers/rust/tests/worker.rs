@@ -5051,6 +5051,103 @@ fn issue_795_the_directory_of_a_workspace_is_not_a_pattern() {
 }
 
 #[test]
+fn issue_795_a_patched_package_does_not_stop_the_hir_of_its_workspace() {
+    // HIR supports neither this cfg nor this edition.
+    for (source, edition) in [
+        ("#![cfg_attr(docsrs, feature(doc_cfg))]\n", "2024"),
+        ("", "2099"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["app", "tool"] {
+            let package = temp.path().join(name);
+            write_independent_package(
+                &package,
+                name,
+                "[patch.crates-io]\npatched = { path = \"patched\" }\n[workspace]\n",
+            );
+            let patched = package.join("patched");
+            write_independent_package(&patched, "patched", "");
+            fs::write(patched.join("src/lib.rs"), source).unwrap();
+            let manifest = fs::read_to_string(patched.join("Cargo.toml")).unwrap();
+            assert!(manifest.contains("2021"));
+            fs::write(
+                patched.join("Cargo.toml"),
+                manifest.replace("2021", edition),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            files_with_resolved_calls(&scan(temp.path()).unwrap()),
+            BTreeSet::from(["app/src/lib.rs", "tool/src/lib.rs"]),
+            "{edition}"
+        );
+    }
+}
+
+#[test]
+fn issue_795_a_directory_of_vendored_packages_is_still_analyzed() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        let package = temp.path().join(name);
+        write_independent_package(&package, name, "");
+        fs::write(package.join(".cargo-checksum.json"), "{}").unwrap();
+    }
+    assert_eq!(
+        package_locators(&scan(temp.path()).unwrap()),
+        ["cargo:a@0.1.0#a", "cargo:b@0.1.0#b"]
+    );
+}
+
+#[test]
+fn issue_795_a_shared_package_keeps_the_settings_of_its_main_binary() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(
+        &shared,
+        "shared",
+        "[[bin]]\nname = \"shared\"\nrequired-features = [\"cli\"]\n[features]\ncli = []\n",
+    );
+    fs::write(shared.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let result = scan(temp.path()).unwrap();
+    let binary = result
+        .nodes
+        .iter()
+        .find(|node| node.locator == "cargo-target:shared@0.1.0#shared:bin:shared")
+        .unwrap();
+    assert_eq!(
+        binary.properties["required_features"],
+        serde_json::json!(["cli"])
+    );
+    assert_eq!(binary.properties["src_path"], "shared/src/main.rs");
+}
+
+#[test]
+fn issue_795_a_shared_package_of_the_2015_edition_can_name_its_binary_freely() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "");
+    fs::write(
+        shared.join("Cargo.toml"),
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"cli\"\n",
+    )
+    .unwrap();
+    fs::write(shared.join("src/main.rs"), "fn main() {}\n").unwrap();
+    assert!(files_with_resolved_calls(&scan(temp.path()).unwrap()).contains("shared/src/lib.rs"));
+}
+
+#[test]
 fn issue_795_a_shared_package_turns_on_features_for_each_workspace_that_uses_it() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(&temp.path().join("aaa"), "aaa", "");
