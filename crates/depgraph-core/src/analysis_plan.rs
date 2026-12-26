@@ -2686,11 +2686,11 @@ fn add_static_source_imports(
                 .extend(web_inputs.config_sources(path).cloned());
         }
         let imports = match adapter {
-            AnalysisAdapter::Go => SourceImports::certain(extract_go_imports(root, path)?),
+            AnalysisAdapter::Go => extract_go_imports(root, path)?,
             AnalysisAdapter::Web => extract_web_imports(root, path)?,
-            AnalysisAdapter::Rust => SourceImports::default(),
+            AnalysisAdapter::Rust => Vec::new(),
         };
-        if imports.certain.is_empty() && imports.possible.is_empty() {
+        if imports.is_empty() {
             continue;
         }
         let go_resolution = GoImportResolutionContext {
@@ -2702,46 +2702,35 @@ fn add_static_source_imports(
             active_workspace_member_ids: context.active_go_workspace,
             source_unit_id: &owner_id,
         };
-        let certain = imports
-            .certain
-            .into_iter()
-            .map(|specifier| (specifier, true));
-        let possible = imports
-            .possible
-            .into_iter()
-            .map(|specifier| (specifier, false));
-        for (specifier, is_certain) in certain.chain(possible) {
-            let is_web_package =
-                adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']);
-            let alias = is_web_package
+        for specifier in imports {
+            let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
                 .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
-                .flatten();
-            let same_name_units = is_web_package
-                .then(|| {
-                    let scope = context
-                        .web
-                        .scopes
-                        .get(&owner_id)
-                        .unwrap_or(&owner.unit_root);
-                    let package = web_import_package_name(&specifier).to_owned();
-                    context.web.name_index.get(&(scope.clone(), package))
-                })
-                .flatten();
-            let project_root_owner = (adapter == AnalysisAdapter::Web)
-                .then(|| project_root_import_owner(path, &specifier, files, units))
                 .flatten();
             let (target, resolution) = if let Some(alias) = alias {
                 alias
-            } else if let Some(owner) = project_root_owner.clone() {
+            } else if let Some(owner) = (adapter == AnalysisAdapter::Web)
+                .then(|| project_root_import_owner(path, &specifier, files, units))
+                .flatten()
+            {
                 owner
             } else if adapter == AnalysisAdapter::Web
                 && (web_imports::node_builtin(&specifier)
                     || web_imports::runtime_provided_module(&specifier))
             {
                 (None, AnalysisDependencyResolution::External)
-            } else if is_web_package {
+            } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {
                 let package = web_import_package_name(&specifier);
-                match same_name_units.map(Vec::as_slice) {
+                let scope = context
+                    .web
+                    .scopes
+                    .get(&owner_id)
+                    .unwrap_or(&owner.unit_root);
+                match context
+                    .web
+                    .name_index
+                    .get(&(scope.clone(), package.to_owned()))
+                    .map(Vec::as_slice)
+                {
                     Some([id]) => (Some(id.clone()), AnalysisDependencyResolution::Resolved),
                     Some(_) => (None, AnalysisDependencyResolution::Unknown),
                     None => {
@@ -2788,21 +2777,6 @@ fn add_static_source_imports(
                     &go_resolution,
                 )
             };
-            let is_local_name = || {
-                same_name_units.is_some()
-                    || project_root_owner.is_some()
-                    || (is_web_package && web_inputs.has_alias_for(path, &specifier, files, units))
-                    || specifier.starts_with("/src/")
-                    || specifier.starts_with('#')
-            };
-            // Text that only looks like an import must not count as an unknown
-            // dependency. It counts when the repository has something of that name.
-            if !is_certain
-                && resolution != AnalysisDependencyResolution::Resolved
-                && !is_local_name()
-            {
-                continue;
-            }
             references
                 .entry(owner_id.clone())
                 .or_default()
@@ -2957,39 +2931,21 @@ fn extract_go_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     Ok(imports)
 }
 
-#[derive(Default)]
-struct SourceImports {
-    certain: Vec<String>,
-    /// Read from text that may not be code, so these count only when they
-    /// name something in the repository. At worst that reruns more than needed.
-    possible: Vec<String>,
-}
-
-impl SourceImports {
-    fn certain(certain: Vec<String>) -> Self {
-        Self {
-            certain,
-            possible: Vec::new(),
-        }
-    }
-}
-
-fn extract_web_imports(root: &Path, path: &str) -> Result<SourceImports> {
+fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     // Plain Markdown is still an owned source, but fenced documentation is
     // not an executable JavaScript module. MDX keeps its real ESM imports.
     if path.ends_with(".md") {
-        return Ok(SourceImports::default());
+        return Ok(Vec::new());
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
-    Ok(SourceImports {
-        certain: web_imports::extract(&text)?,
-        possible: if path.ends_with(".astro") {
-            web_imports::extract_astro_template(&text)?
-        } else {
-            Vec::new()
-        },
-    })
+    let mut imports = web_imports::extract(&text)?;
+    if path.ends_with(".astro") {
+        imports.extend(web_imports::extract_astro_template(&text)?);
+        imports.sort();
+        imports.dedup();
+    }
+    Ok(imports)
 }
 
 fn web_import_package_name(specifier: &str) -> &str {

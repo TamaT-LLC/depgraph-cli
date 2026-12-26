@@ -30,29 +30,116 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
     sorted_within_limit(imports)
 }
 
-/// Collects what the template of an Astro file may load. An apostrophe in the
+/// Collects what the template of an Astro file loads. An apostrophe in the
 /// markup looks like the start of a string and hides code from [`extract`], so
-/// scripts, `import()` and `require()` calls are read on their own. Prose and
-/// scripts that Astro does not process can match too.
+/// scripts and expressions are read on their own. Commented markup counts too,
+/// which at worst reruns more than needed.
 pub(super) fn extract_astro_template(text: &str) -> Result<Vec<String>> {
     let mut imports = Vec::new();
-    for script in text.split("<script").skip(1) {
-        imports.extend(leading_src_value(script).map(str::to_owned));
-        if let Some((_, body)) = script.split_once('>') {
-            imports.extend(extract(
-                body.split_once("</script").map_or(body, |(code, _)| code),
-            )?);
+    for tag in text.split("<script").skip(1) {
+        match processed_script(tag) {
+            Some(AstroScript::Source(source)) => imports.push(source.to_owned()),
+            Some(AstroScript::Body(body)) => imports.extend(extract(body)?),
+            None => {}
         }
     }
-    imports.extend(
-        ["import", "require"]
-            .into_iter()
-            .flat_map(|keyword| text.match_indices(keyword))
-            .filter_map(|(at, keyword)| skip_trivia(&text[at + keyword.len()..]).strip_prefix('('))
-            .filter_map(|argument| leading_quoted_value(skip_trivia(argument)))
-            .map(str::to_owned),
-    );
+    imports.extend(expression_loads(text).map(str::to_owned));
     sorted_within_limit(imports)
+}
+
+/// The specifiers of `import()` and `require()` calls between braces. Text
+/// outside of them is prose.
+fn expression_loads(text: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0_usize;
+    text.char_indices().filter_map(move |(at, character)| {
+        match character {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            'i' | 'r' if depth > 0 => {
+                let rest = &text[at..];
+                let after = rest
+                    .strip_prefix("import")
+                    .or_else(|| rest.strip_prefix("require"))?;
+                let argument = skip_trivia(after).strip_prefix('(')?;
+                return leading_quoted_value(skip_trivia(argument));
+            }
+            _ => {}
+        }
+        None
+    })
+}
+
+enum AstroScript<'a> {
+    Source(&'a str),
+    Body(&'a str),
+}
+
+/// What Astro bundles for the script whose tag name ends where `text` starts.
+/// It leaves a script alone that has an attribute other than `src` and `hoist`.
+fn processed_script(text: &str) -> Option<AstroScript<'_>> {
+    let (mut attributes, content) = tag_attributes(text)?;
+    attributes.retain(|(name, _)| *name != "hoist");
+    match attributes[..] {
+        [] => Some(AstroScript::Body(
+            content
+                .split_once("</script")
+                .map_or(content, |(body, _)| body),
+        )),
+        [("src", source)] => is_bundled_source(source).then_some(AstroScript::Source(source)),
+        _ => None,
+    }
+}
+
+/// Astro bundles neither remote scripts, files of `public/` nor computed sources.
+fn is_bundled_source(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let is_remote = ["http:", "https:", "data:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme));
+    let is_public = source.starts_with('/') && !lower.starts_with("/src/");
+    let is_computed = source.starts_with('{') || source.contains("${");
+    !(source.is_empty() || is_remote || is_public || is_computed)
+}
+
+/// The attributes of the tag whose name ends where `text` starts, and the text
+/// after the tag. `None` when the name goes on, as in `<script-list>`.
+fn tag_attributes(text: &str) -> Option<(Vec<(&str, &str)>, &str)> {
+    if !text.starts_with(|character: char| {
+        character.is_ascii_whitespace() || matches!(character, '>' | '/')
+    }) {
+        return None;
+    }
+    let mut attributes = Vec::new();
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches(|character: char| {
+            character.is_ascii_whitespace() || character == '/'
+        });
+        if let Some(content) = rest.strip_prefix('>') {
+            return Some((attributes, content));
+        }
+        let end = rest.find(|character: char| {
+            character.is_ascii_whitespace() || matches!(character, '=' | '>' | '/')
+        })?;
+        let (name, after_name) = rest.split_at(end);
+        let after_space = after_name.trim_start();
+        let (value, after_value) = match after_space.strip_prefix('=') {
+            Some(after_equals) => attribute_value(after_equals.trim_start())?,
+            None => ("", after_space),
+        };
+        // A stray `=` has no name, and skipping its value moves on.
+        attributes.push((name, value));
+        rest = after_value;
+    }
+}
+
+/// The attribute value that `text` starts with, and the text after it.
+fn attribute_value(text: &str) -> Option<(&str, &str)> {
+    if let Some(value) = leading_quoted_value(text) {
+        return Some((value, &text[value.len() + 2..]));
+    }
+    let end = text.find(|character: char| character.is_ascii_whitespace() || character == '>')?;
+    Some(text.split_at(end))
 }
 
 /// Skips white space and comments.
@@ -76,37 +163,6 @@ fn leading_quoted_value(text: &str) -> Option<&str> {
         .next()
         .filter(|character| matches!(character, '"' | '\'' | '`'))?;
     text[1..].split_once(quote).map(|(value, _)| value)
-}
-
-/// Skips the value of the attribute whose name ends where `text` starts.
-fn skip_attribute_value(text: &str) -> &str {
-    let text = text.trim_start();
-    let Some(value) = text.strip_prefix('=').map(str::trim_start) else {
-        return text;
-    };
-    let end = leading_quoted_value(value).map_or_else(
-        || value.find(|character: char| character.is_ascii_whitespace() || character == '>'),
-        |quoted| Some(quoted.len() + 2),
-    );
-    end.map_or("", |end| value[end..].trim_start())
-}
-
-fn leading_src_value(attributes: &str) -> Option<&str> {
-    let attributes = attributes
-        .strip_prefix(|character: char| character.is_ascii_whitespace())?
-        .trim_start();
-    let value = attributes
-        .strip_prefix("hoist")
-        .map_or(attributes, skip_attribute_value)
-        .strip_prefix("src")?
-        .trim_start()
-        .strip_prefix('=')?
-        .trim_start();
-    leading_quoted_value(value).or_else(|| {
-        value
-            .split(|character: char| character.is_ascii_whitespace() || character == '>')
-            .next()
-    })
 }
 
 fn sorted_within_limit(mut imports: Vec<String>) -> Result<Vec<String>> {
@@ -539,6 +595,13 @@ mod tests {
 <script hoist="" src="./hoisted-empty.ts"></script>
 <script hoist=true src="./hoisted-true.ts"></script>
 <script is:inline src="./inline.js"></script>
+<script src="./deferred.js" defer></script>
+<script type="module">import "./typed";</script>
+<script src="https://example.com/remote.js"></script>
+<script src="/public.js"></script>
+<script src={computed}></script>
+<script src="/src/root.ts"></script>
+<p>Call import("./prose") later</p>
 <script-list src="./element.ts"></script-list>
 {(await import("./expression")).value}
 {import ("./spaced")}
@@ -564,7 +627,8 @@ mod tests {
                 "./spaced",
                 "./template.ts",
                 "./track",
-                "./unquoted.ts"
+                "./unquoted.ts",
+                "/src/root.ts"
             ]
         );
         Ok(())

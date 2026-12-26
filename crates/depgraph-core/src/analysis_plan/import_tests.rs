@@ -291,45 +291,27 @@ fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() ->
 }
 
 #[test]
-fn astro_scripts_keep_aliases_that_the_plan_cannot_follow() -> Result<()> {
+fn astro_imports_that_the_plan_cannot_follow_stay_unknown() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(temp.path(), "package.json", r#"{"name":"site"}"#)?;
     write(
         temp.path(),
-        "src/pages/index.astro",
-        "<p>Don't</p>\n<script src=\"@ui/client.ts\"></script>\n",
+        "tsconfig.json",
+        r#"{"extends":"astro/tsconfigs/strict"}"#,
     )?;
-    write(temp.path(), "packages/@ui/client.ts", "export {};\n")?;
-    for (config, is_kept) in [
-        (
-            r#"{"extends":"astro/tsconfigs/strict","compilerOptions":{"paths":{"*":["./packages/*"]}}}"#,
-            true,
-        ),
-        (
-            r#"{"extends":"astro/tsconfigs/strict","compilerOptions":{"paths":{"*":["./types/*"]}}}"#,
-            false,
-        ),
-        (r#"{"extends":"astro/tsconfigs/strict"}"#, false),
-        (
-            r#"{"extends":"astro/tsconfigs/strict","compilerOptions":{"paths":{"@ui/*":["./ui/*"]}}}"#,
-            true,
-        ),
-        (
-            r#"{"compilerOptions":{"paths":{"@ui/*":["./ui/*"]}}}"#,
-            true,
-        ),
-        (
-            r#"{"compilerOptions":{"paths":{"@app/*":["./app/*"]}}}"#,
-            false,
-        ),
+    for template in [
+        "<script src=\"@ui/client.ts\"></script>",
+        "<script>import \"@ui/client\";</script>",
+        "<script>import \"/packages/ui\";</script>",
+        "{(await import(\"@ui/client\")).value}",
     ] {
-        write(temp.path(), "tsconfig.json", config)?;
+        write(
+            temp.path(),
+            "src/pages/index.astro",
+            &format!("<p>Don't</p>\n{template}\n"),
+        )?;
         let plan = plan(temp.path())?;
-        assert_eq!(
-            executable(&plan, ".").unknown_dependencies,
-            is_kept,
-            "{config}"
-        );
+        assert!(executable(&plan, ".").unknown_dependencies, "{template}");
     }
     Ok(())
 }

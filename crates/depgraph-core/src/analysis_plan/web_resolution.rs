@@ -18,36 +18,6 @@ struct Paths {
     patterns_defined: bool,
 }
 
-impl Paths {
-    fn substitutions<'a>(
-        &'a self,
-        targets: &'a [String],
-        wildcard: &'a str,
-    ) -> impl Iterator<Item = String> + Clone + 'a {
-        let base = self.base_url.as_deref().unwrap_or(&self.origin);
-        targets
-            .iter()
-            .filter_map(move |target| join_relative(base, &target.replace('*', wildcard)))
-    }
-
-    /// The bare `*` covers every name, so it counts only when it finds a file.
-    fn lead_to(
-        &self,
-        specifier: &str,
-        files: &BTreeMap<String, FileKind>,
-        units: &[AnalysisUnit],
-    ) -> bool {
-        self.patterns.iter().any(|(pattern, targets)| {
-            match_alias(pattern, specifier).is_some_and(|(_, wildcard)| {
-                pattern != "*"
-                    || self
-                        .substitutions(targets, wildcard)
-                        .any(|path| source_owner(&path, files, units).is_some())
-            })
-        })
-    }
-}
-
 /// A config with the parents its `extends` reaches.
 #[derive(Clone, Default)]
 struct ConfigChain {
@@ -55,8 +25,6 @@ struct ConfigChain {
     sources: BTreeSet<String>,
     /// `None` when a part of the chain could not be interpreted.
     paths: Option<Paths>,
-    /// The options of the files read, also when `paths` is `None`.
-    known_paths: Paths,
 }
 
 pub(super) struct WebInputs {
@@ -173,21 +141,6 @@ impl WebInputs {
             .is_some_and(|(_, packages)| packages.contains(package) || packages.contains(&types))
     }
 
-    /// Whether a path alias of the project leads to `specifier`, also when a
-    /// part of the config could not be interpreted.
-    pub(super) fn has_alias_for(
-        &self,
-        source: &str,
-        specifier: &str,
-        files: &BTreeMap<String, FileKind>,
-        units: &[AnalysisUnit],
-    ) -> bool {
-        self.nearest(source, |_| true)
-            .into_iter()
-            .chain(self.nearest(source, |chain| chain.paths.is_some()))
-            .any(|chain| chain.known_paths.lead_to(specifier, files, units))
-    }
-
     pub(super) fn resolve_alias(
         &self,
         source: &str,
@@ -200,16 +153,26 @@ impl WebInputs {
             .patterns
             .iter()
             .filter_map(|(pattern, targets)| {
-                let (length, matched) = match_alias(pattern, specifier)?;
-                Some((length, matched, targets))
+                if pattern == specifier {
+                    return Some((usize::MAX, "", targets));
+                }
+                let (prefix, suffix) = pattern.split_once('*')?;
+                if suffix.contains('*') {
+                    return None;
+                }
+                let matched = specifier.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                Some((prefix.len(), matched, targets))
             })
             .collect::<Vec<_>>();
         matches.sort_by_key(|(length, _, _)| std::cmp::Reverse(*length));
+        let base = config.base_url.as_deref().unwrap_or(&config.origin);
         if let Some((length, wildcard, targets)) = matches.first() {
             if matches.get(1).is_some_and(|(other, _, _)| other == length) {
                 return Some((None, AnalysisDependencyResolution::Unknown));
             }
-            let paths = config.substitutions(targets, wildcard);
+            let paths = targets
+                .iter()
+                .filter_map(|target| join_relative(base, &target.replace('*', wildcard)));
             for path in paths.clone() {
                 if let Some(owner) = source_owner(&path, files, units) {
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
@@ -234,19 +197,6 @@ impl WebInputs {
         }
         None
     }
-}
-
-/// How specific a `paths` pattern is for `specifier`, and the text its `*` stands for.
-fn match_alias<'a>(pattern: &str, specifier: &'a str) -> Option<(usize, &'a str)> {
-    if pattern == specifier {
-        return Some((usize::MAX, ""));
-    }
-    let (prefix, suffix) = pattern.split_once('*')?;
-    if suffix.contains('*') {
-        return None;
-    }
-    let matched = specifier.strip_prefix(prefix)?.strip_suffix(suffix)?;
-    Some((prefix.len(), matched))
 }
 
 /// The unit of the file that an import of `path` names.
@@ -336,7 +286,7 @@ fn read_config_chain(
     let Some(value) = jsonc(&bytes) else {
         return Ok(ConfigChain {
             sources,
-            ..ConfigChain::default()
+            paths: None,
         });
     };
     let directory = parent_directory(path);
@@ -396,8 +346,10 @@ fn read_config_chain(
         let parent_chain =
             load_config_chain(root, &parent_path, files, units, web, cache, visiting)?;
         sources.extend(parent_chain.sources);
-        interpreted &= parent_chain.paths.is_some();
-        let parent_config = parent_chain.known_paths;
+        let Some(parent_config) = parent_chain.paths else {
+            interpreted = false;
+            continue;
+        };
         if parent_config.base_url.is_some() {
             config.base_url = parent_config.base_url;
         }
@@ -432,8 +384,7 @@ fn read_config_chain(
     }
     Ok(ConfigChain {
         sources,
-        paths: interpreted.then(|| config.clone()),
-        known_paths: config,
+        paths: interpreted.then_some(config),
     })
 }
 
