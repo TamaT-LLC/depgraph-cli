@@ -335,9 +335,9 @@ function fileRouteDeclaration(entry: RouteEntry, declarations: readonly RouteDec
   return declarations.find(({ kind, name }) => kind !== "code" && (routeVariable === undefined || name === routeVariable)) ?? null;
 }
 
-/** The virtual route trees in a config of the router. The same property in another source sets up nothing. */
+/** The virtual route trees in a config of any bundler. The same property in another source sets up nothing. */
 function virtualRouteConfigs(relativePath: string, sourceFile: SourceFile): ObjectLiteralExpression[] {
-  if (!isTanStackConfigFile(relativePath)) return [];
+  if (!/\.config\.[^./]+$/u.test(relativePath)) return [];
   const configs: ObjectLiteralExpression[] = [];
   visit(sourceFile, (node) => {
     if (!isPropertyAssignment(node) || propertyName(node.name) !== "virtualRouteConfig") return;
@@ -353,7 +353,7 @@ function declaresCodeRoutes(relativePath: string, sourceFile: SourceFile): boole
 }
 
 function declaresVirtualRoutes(relativePath: string, sourceFile: SourceFile): boolean {
-  return virtualRouteConfigs(relativePath, sourceFile).length > 0;
+  return isTanStackConfigFile(relativePath) && virtualRouteConfigs(relativePath, sourceFile).length > 0;
 }
 
 /** Whether a source declares routes outside the file-based tree. Only Router reads virtual routes from its config. */
