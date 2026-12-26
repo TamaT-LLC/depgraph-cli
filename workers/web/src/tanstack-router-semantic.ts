@@ -21,6 +21,7 @@ import {
   isPropertyAssignment,
   isReturnStatement,
   isShorthandPropertyAssignment,
+  isSpreadAssignment,
   isStringLiteral,
   isVariableDeclaration,
   isVariableStatement,
@@ -48,6 +49,7 @@ import {
   isTanStackFileRoute,
   isTanStackRootFile,
   tanStackDependency,
+  tanStackRouteUrl,
   type RouteEntry,
   type RouteTree,
   type TanStackFramework,
@@ -99,12 +101,10 @@ interface RouteDeclaration {
   relativePath: string;
   sourceFile: SourceFile;
   node: Node;
-  call: CallExpression;
+  call: Expression;
   kind: "root" | "code" | "file" | "lazy-file";
   /** Where the route sits below its parent, or null when the source does not say so in literals. */
   segment: RouteSegment | null;
-  /** The argument of `.lazy()`. */
-  lazyOptions: Expression | null;
   parentName: string | null;
   parentNode: Node | null;
   options: ObjectLiteralExpression | null;
@@ -340,31 +340,41 @@ function entrySpan(entry: RouteEntry): Span {
   return { start_line, start_column, end_line, end_column };
 }
 
-function routeSegment(id: string | null, path: string | null): RouteSegment | null {
-  return id ? { id, path } : null;
+function hasSpread(options: ObjectLiteralExpression | null): boolean {
+  return options?.properties.some(isSpreadAssignment) ?? false;
+}
+
+/** Whether the options have a path whose value cannot be read. */
+function hidesPath(options: ObjectLiteralExpression | null, path: string | null): boolean {
+  return path === null && (property(options, "path") !== null || hasSpread(options));
 }
 
 /** The segment of a code route, in which a custom ID replaces the path in the route ID. */
 function declaredSegment(options: ObjectLiteralExpression | null): RouteSegment | null {
   const path = literal(propertyExpression(options, "path"));
-  if (path === null && property(options, "path") !== null) return null;
-  return routeSegment(literal(propertyExpression(options, "id")) || path, path);
+  if (hidesPath(options, path)) return null;
+  const id = literal(propertyExpression(options, "id")) || path;
+  return id ? { id, path } : null;
 }
 
-function routeChain(expression: Expression): { receiver: Expression; methods: CallExpression[] } {
-  const methods: CallExpression[] = [];
+function factorySegment({ kind, options, routePath }: NonNullable<ReturnType<typeof routeFactory>>): RouteSegment | null {
+  if (kind === "code") return declaredSegment(options);
+  return routePath === null ? null : { id: routePath, path: tanStackRouteUrl(routePath) };
+}
+
+/** The expression behind which calls such as `.addChildren([...])` and `.lazy(...)` are chained. */
+function routeChainReceiver(expression: Expression): Expression {
   let receiver = unwrap(expression);
   while (isCallExpression(receiver) && isPropertyAccessExpression(receiver.expression)
     && ROUTE_CHAIN_METHODS.has(receiver.expression.name.text)) {
-    methods.push(receiver);
     receiver = unwrap(receiver.expression.expression);
   }
-  return { receiver, methods };
+  return receiver;
 }
 
 /** The variable of the route that an expression such as `postsRoute.addChildren([...])` returns. */
 function routeReference(expression: Expression): string | null {
-  const { receiver } = routeChain(expression);
+  const receiver = routeChainReceiver(expression);
   return isIdentifier(receiver) ? receiver.text : null;
 }
 
@@ -414,13 +424,10 @@ function childRegistrations(call: CallExpression): ChildRegistration[] {
   return [unresolvedChild(children ?? call)];
 }
 
-/** The route that an initializer creates, with or without `.lazy()` behind it. */
-function declaredRoute(initializer: Expression, bindings: ReadonlyMap<string, string>) {
-  const { receiver, methods } = routeChain(initializer);
-  if (!isCallExpression(receiver)) return null;
-  const factory = routeFactory(receiver, bindings);
-  const lazyCall = methods.find((method) => calledMethod(method) === "lazy");
-  return factory && { ...factory, call: receiver, lazyOptions: lazyCall?.arguments[0] ?? null };
+/** The variable of the route that a method such as `addChildren` is called on. */
+function calledRoute(call: CallExpression, declarations: readonly RouteDeclaration[]): string | null {
+  const receiver = routeChainReceiver(call);
+  return isIdentifier(receiver) ? receiver.text : declarations.find((declaration) => declaration.call === receiver)?.name ?? null;
 }
 
 function declaredParent(options: ObjectLiteralExpression | null): Pick<RouteDeclaration, "parentName" | "parentNode"> {
@@ -435,12 +442,13 @@ function routeDeclarations(
   bindings: ReadonlyMap<string, string>,
 ): RouteDeclaration[] {
   const declarationOf = (name: string, node: Node, initializer: Expression): RouteDeclaration[] => {
-    const identified = declaredRoute(initializer, bindings);
+    const call = routeChainReceiver(initializer);
+    const identified = isCallExpression(call) ? routeFactory(call, bindings) : null;
     if (!identified) return [];
-    const { kind, options, routePath, call, lazyOptions } = identified;
+    const { kind, options } = identified;
     return [{
-      name, relativePath, sourceFile, node, call, kind, options, lazyOptions,
-      segment: kind === "code" ? declaredSegment(options) : routeSegment(routePath, routePath),
+      name, relativePath, sourceFile, node, call, kind, options,
+      segment: factorySegment(identified),
       ...declaredParent(options),
     }];
   };
@@ -687,6 +695,7 @@ export function collectTanStackRouterSemanticDelta(
   };
   const declarationsByPath = new Map<string, RouteDeclaration[]>();
   const registrations: Registration[] = [];
+  const lazyCalls: Array<{ routeName: string; relativePath: string; call: CallExpression }> = [];
   const maskCalls: Array<{ relativePath: string; call: CallExpression; options: ObjectLiteralExpression }> = [];
   const navigationCalls: Array<{ relativePath: string; node: Node; options: ObjectLiteralExpression; occurrence: string }> = [];
 
@@ -706,8 +715,12 @@ export function collectTanStackRouterSemanticDelta(
 
     visit(sourceFile, (node) => {
       if (!isCallExpression(node)) return;
-      const parentName = calledMethod(node) === "addChildren" ? routeReference(node) : null;
-      if (parentName !== null) registrations.push(...childRegistrations(node).map((child) => ({ ...child, parentName, relativePath })));
+      const method = calledMethod(node);
+      const routeName = ROUTE_CHAIN_METHODS.has(method ?? "") ? calledRoute(node, localDeclarations) : null;
+      if (routeName !== null && method === "addChildren") {
+        registrations.push(...childRegistrations(node).map((child) => ({ ...child, parentName: routeName, relativePath })));
+      }
+      if (routeName !== null && method === "lazy") lazyCalls.push({ routeName, relativePath, call: node });
       if (isIdentifier(node.expression) && bindings.get(node.expression.text) === "createRouteMask") {
         const options = node.arguments[0];
         if (options && isObjectLiteralExpression(options)) maskCalls.push({ relativePath, call: node, options });
@@ -924,6 +937,11 @@ export function collectTanStackRouterSemanticDelta(
     });
   }
 
+  // One child can be registered below several parents, but it declares one.
+  const declaredParentOf = ({ parentName, relativePath }: RouteDeclaration): SemanticRoute | undefined => {
+    const parent = parentName === null ? undefined : declarationNamed(relativePath, parentName);
+    return parent && declarationRoutes.get(declarationKey(parent.relativePath, parent.name));
+  };
   for (const registration of registrations) {
     const parentDeclaration = declarationNamed(registration.relativePath, registration.parentName);
     const parent = parentDeclaration
@@ -980,11 +998,12 @@ export function collectTanStackRouterSemanticDelta(
         status === "candidates" ? "finite-conditional-route-reference-set-v1" : null,
       );
       const declaration = child.declaration;
-      if (declaration?.parentNode && declaration.parentName) addRelation(
+      const declaredParentRoute = declaration && declaredParentOf(declaration);
+      if (declaration?.parentNode && declaredParentRoute) addRelation(
         child.node,
-        [parent.node],
+        [declaredParentRoute.node],
         "parent_route",
-        parent.pattern,
+        declaredParentRoute.pattern,
         declaration.relativePath,
         spanFor(input.sources.get(declaration.relativePath) ?? "", declaration.parentNode),
         condition("server", { "tanstack.parent_basis": "declared" }),
@@ -1073,9 +1092,13 @@ export function collectTanStackRouterSemanticDelta(
       reason,
     );
   };
+  for (const { routeName, relativePath, call } of lazyCalls) {
+    const declaration = declarationNamed(relativePath, routeName);
+    const route = declaration && routeForDeclaration.get(declaration);
+    if (route) addLazyModule(route, relativePath, call.arguments[0] ?? call);
+  }
   for (const route of semanticRoutes.values()) {
     const declaration = route.declaration;
-    if (declaration?.lazyOptions) addLazyModule(route, declaration.relativePath, declaration.lazyOptions);
     if (!declaration?.options) continue;
     const source = input.sources.get(declaration.relativePath) ?? "";
     const component = propertyExpression(declaration.options, "component");
@@ -1196,7 +1219,7 @@ export function collectTanStackRouterSemanticDelta(
     const targets = exact?.filter((candidate) => candidate.node.properties.package_locator === owner.locator)
       .sort((left, right) => compareUtf8(left.node.id, right.node.id)) ?? [];
     // `/posts` shows the index route `/posts/` inside its parent.
-    const indexes = targets.filter(({ pattern }) => pattern !== "/" && pattern.endsWith("/"));
+    const indexes = targets.filter(({ declaration, pattern }) => declaration?.kind === "code" && pattern !== "/" && pattern.endsWith("/"));
     return indexes.length > 0 ? indexes : targets;
   };
   const navigationSource = (relativePath: string, node: Node): GraphNode | null => {
