@@ -2421,10 +2421,9 @@ fn collect_assumed_dependency_cfgs(
             .target
             .as_deref()
             .map(parse_cargo_target_predicate)
+            && let Ok(result) = evaluate_cfg(&predicate, dependency_cfg_scope(target_cfg))
         {
-            if let Ok(result) = evaluate_cfg(&predicate, dependency_cfg_scope(target_cfg)) {
-                assumed.extend(result.assumed);
-            }
+            assumed.extend(result.assumed);
         }
     }
 }
