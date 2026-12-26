@@ -140,7 +140,8 @@ meaningful fingerprint change. Changing hotspot weights changes the finding ID
 and collection digest as well as the fingerprint; this is intentional
 fail-closed provenance, rather than an in-place baseline change. Issue #440
 bumped the analyzer version to `1.0.2`. The subsequent non-unused confidence
-guard fix used `1.0.3`, and adapter-scoped dependency coverage uses `1.0.4`.
+guard fix used `1.0.3`, adapter-scoped dependency coverage used `1.0.4`, and the
+fixes to dependency and entry-point detection after v0.8.0 use `1.0.5`.
 Operators that want a clean baseline may regenerate fingerprints, while
 retaining old records is safe because matching
 continues by stable ID and no automatic rewrite is performed.
