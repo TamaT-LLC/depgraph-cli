@@ -8,6 +8,7 @@ use super::{
     Remediation, SourceLocation, finding_fingerprint, finish_finding,
 };
 use super::{HealthAnalysisError, budget::HealthAnalysisBudget};
+use crate::analysis_plan::web_import_package_name;
 
 pub(super) const MANIFEST_SITE_KINDS: &[&str] = &[
     "cargo_dependency",
@@ -16,6 +17,15 @@ pub(super) const MANIFEST_SITE_KINDS: &[&str] = &[
     "package_peer_dependency",
     "package_optional_dependency",
 ];
+
+const PACKAGE_JSON_SITE_KINDS: &[&str] = &[
+    "package_dependency",
+    "package_peer_dependency",
+    "package_optional_dependency",
+];
+
+/// Every reason in the Web worker's `LOCKFILE_IMPORTER_REASONS` starts with this.
+const LOCKFILE_IMPORTER_REASON_PREFIX: &str = "package_instance_from_lockfile_";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestIdentity {
@@ -109,10 +119,16 @@ pub(crate) fn analyze_dependencies_with_budget(
         manifests_by_path.insert(manifest.path.as_str(), manifest);
     }
     let manifest_scopes = manifest_scope_index(snapshot, &nodes, budget, &mut is_cancelled)?;
+    let aliased_targets = aliased_targets(
+        &snapshot.sites,
+        |target| nodes.get(target).copied().and_then(package_name),
+        || budget.step(&mut is_cancelled),
+    )?;
     let usage_targets = package_usage_targets(
         snapshot,
         &nodes,
         &manifest_scopes,
+        &aliased_targets,
         budget,
         &mut is_cancelled,
     )?;
@@ -559,10 +575,78 @@ fn manifest_scope_index<'a>(
     Ok(scopes)
 }
 
+/// The names that npm manifests declare each target under, by node ID.
+pub(super) type DeclaredNames<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+/// Only the targets with an alias such as `"old-lib": "npm:lib@^1"`, where the
+/// node has the name of the installed package instead of the declared one.
+pub(super) fn aliased_targets<'a, E>(
+    sites: &'a [SiteRecord],
+    installed_name: impl Fn(&str) -> Option<String>,
+    mut step: impl FnMut() -> Result<(), E>,
+) -> Result<DeclaredNames<'a>, E> {
+    let mut targets = DeclaredNames::new();
+    for site in sites {
+        step()?;
+        let Some(declared) = site.specifier.as_deref() else {
+            continue;
+        };
+        if !PACKAGE_JSON_SITE_KINDS.contains(&site.kind.as_str()) {
+            continue;
+        }
+        for target in &site.target_ids {
+            step()?;
+            targets.entry(target.as_str()).or_default().insert(declared);
+        }
+    }
+    targets.retain(|target, declared| {
+        installed_name(target).is_some_and(|name| declared.iter().any(|alias| *alias != name))
+    });
+    Ok(targets)
+}
+
+/// The dependency names that a usage of the package counts for. An import says
+/// which name it means; any other usage may mean each of them.
+fn used_names(
+    package: String,
+    declared: Option<&BTreeSet<&str>>,
+    site: Option<&SiteRecord>,
+) -> BTreeSet<String> {
+    if let Some(name) = site.and_then(imported_package_name) {
+        if name == package || declared.is_some_and(|declared| declared.contains(name)) {
+            return BTreeSet::from([name.to_owned()]);
+        }
+        // The lockfile proves that the import means another declaration, such
+        // as one in `devDependencies`, which has no site.
+        if site.is_some_and(is_locked_import) {
+            return BTreeSet::new();
+        }
+    }
+    declared
+        .into_iter()
+        .flatten()
+        .map(|name| (*name).to_owned())
+        .chain([package])
+        .collect()
+}
+
+fn imported_package_name(site: &SiteRecord) -> Option<&str> {
+    let specifier = site.specifier.as_deref()?;
+    // `#name` is an entry of `imports`, which can lead to any package.
+    (!specifier.starts_with('#')).then(|| web_import_package_name(specifier))
+}
+
+fn is_locked_import(site: &SiteRecord) -> bool {
+    site.reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains(LOCKFILE_IMPORTER_REASON_PREFIX))
+}
+
 fn package_usage_targets(
     snapshot: &GraphSnapshot,
     nodes: &BTreeMap<&str, &NodeRecord>,
     manifest_scopes: &BTreeMap<&str, ManifestScope>,
+    aliased_targets: &DeclaredNames<'_>,
     budget: &mut HealthAnalysisBudget,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<BTreeMap<String, Vec<UsageOwner>>, HealthAnalysisError> {
@@ -596,6 +680,11 @@ fn package_usage_targets(
                 .cloned()
                 .unwrap_or(ManifestScope::Unknown),
         };
+        let site = edge
+            .site_id
+            .as_deref()
+            .and_then(|site_id| sites.get(site_id))
+            .copied();
         // A local Go replacement can resolve an import of the requested module
         // to a package whose declared module path is different. Retain the
         // import site's specifier as a usage key so the requirement is credited
@@ -603,8 +692,7 @@ fn package_usage_targets(
         // import of the replacement module must not hide an unused requirement.
         if is_go_node(target)
             && matches!(edge.kind.as_str(), "imports" | "side_effect_imports")
-            && let Some(site_id) = edge.site_id.as_deref()
-            && let Some(site) = sites.get(site_id)
+            && let Some(site) = site
             && matches!(site.kind.as_str(), "import" | "side_effect_import")
             && let Some(specifier) = site.specifier.as_deref()
             && is_go_module_path(specifier)
@@ -615,7 +703,9 @@ fn package_usage_targets(
                 .or_default()
                 .push(owner.clone());
         }
-        usage.entry(package).or_default().push(owner);
+        for name in used_names(package, aliased_targets.get(target.id.as_str()), site) {
+            usage.entry(name).or_default().push(owner.clone());
+        }
     }
     Ok(usage)
 }
@@ -709,6 +799,11 @@ pub(super) fn is_go_node(node: &NodeRecord) -> bool {
             .get("ecosystem")
             .and_then(serde_json::Value::as_str)
             == Some("go")
+}
+
+/// Only the Web worker records the package manager of a package.
+pub(super) fn is_npm_package(node: &NodeRecord) -> bool {
+    node.properties.get("package_manager").is_some()
 }
 
 /// Return only package usage keys below a Go module path.
@@ -2531,5 +2626,135 @@ mod tests {
         assert!(!findings.iter().any(|finding| {
             finding.kind == FindingKind::UnusedDependency && finding.reason.contains("mismatch-web")
         }));
+    }
+
+    #[test]
+    fn issue_718_alias_usage_counts_for_the_name_that_the_import_means() {
+        let profile_id = "profile:web-alias";
+        let manifest = "package.json";
+        let site = |kind: &str, source: &str, specifier: &str, target: &str| {
+            let id = format!("{kind}:{source}:{specifier}");
+            ecosystem_site(&id, source, kind, profile_id, specifier, target, json!({}))
+        };
+        let declare =
+            |name: &str, target: &str| site("package_dependency", "web:app", name, target);
+        let installed = |id: &str, name: &str| {
+            let mut node = ecosystem_package(id, name, manifest, "web");
+            node.kind = "external_system".to_owned();
+            node.properties["package_manager"] = json!("pnpm");
+            node
+        };
+        let mut sites = vec![
+            // The installed package has its own name, whatever it is declared as.
+            declare("old-lib", "web:lib@1"),
+            declare("lib", "web:lib@2"),
+            declare("core", "web:other-core"),
+            declare("core-next", "web:other-core"),
+            declare("other-core", "web:other-core"),
+            declare("test-tool", "web:tool"),
+            declare("unused-util", "web:util"),
+            declare("hash-a", "web:hash"),
+            declare("shared", "web:shared@2"),
+            // Another package declares the same name for development only.
+            declare("shared-dev", "web:devkit"),
+            declare("called", "web:other-called"),
+            declare("other-called", "web:other-called"),
+        ];
+        let mut edges = vec![ecosystem_usage_edge(
+            "edge:without-a-site",
+            "web:main",
+            "web:other-called",
+            profile_id,
+        )];
+        for (kind, source, specifier, target) in [
+            ("import", "web:main", "old-lib", "web:lib@1"),
+            (
+                "dynamic_import",
+                "web:main",
+                "core-next/plugin",
+                "web:other-core",
+            ),
+            ("import", "web:test", "test-tool", "web:tool"),
+            // Nothing declares `util`, so this import uses no dependency.
+            ("import", "web:main", "util", "web:util"),
+            // `imports` in package.json can lead to any name of the package.
+            ("import", "web:main", "#hash", "web:hash"),
+            // `devDependencies` declare these, which only the lockfile shows.
+            ("import", "web:main", "lib-dev", "web:lib@1"),
+            ("import", "web:main", "shared-dev/plugin", "web:shared@1"),
+        ] {
+            let mut usage = site(kind, source, specifier, target);
+            if specifier.contains("-dev") || specifier.starts_with('#') {
+                usage.reason = Some(
+                    "package_instance_from_lockfile_importer,external_package_files_unavailable"
+                        .to_owned(),
+                );
+            }
+            let id = format!("edge:{}", usage.id);
+            edges.push(ecosystem_usage_edge_with_site(
+                &id, &usage.id, source, target, profile_id,
+            ));
+            sites.push(usage);
+        }
+        let snapshot = ecosystem_graph(
+            ecosystem_profile(profile_id, "web"),
+            vec![
+                ecosystem_package("web:app", "app", manifest, "web"),
+                installed("web:lib@1", "lib"),
+                installed("web:lib@2", "lib"),
+                installed("web:other-core", "other-core"),
+                installed("web:other-called", "other-called"),
+                installed("web:tool", "tool"),
+                installed("web:util", "util"),
+                installed("web:hash", "hash"),
+                installed("web:shared@1", "shared"),
+                installed("web:devkit", "devkit"),
+                installed("web:shared@2", "shared"),
+                ecosystem_file("web:main", "src/main.ts", "typescript"),
+                ecosystem_file("web:test", "src/main.test.ts", "typescript"),
+            ],
+            sites,
+            edges,
+        );
+        let findings = analyze_dependencies(
+            &snapshot,
+            &[ManifestIdentity {
+                path: manifest.to_owned(),
+                digest: "sha256:web-alias".to_owned(),
+                declared: [
+                    "old-lib",
+                    "lib",
+                    "core",
+                    "core-next",
+                    "other-core",
+                    "test-tool",
+                    "unused-util",
+                    "hash-a",
+                    "shared",
+                    "shared-dev",
+                    "called",
+                    "other-called",
+                ]
+                .map(str::to_owned)
+                .into(),
+                drifted: false,
+            }],
+        );
+        let reasons: BTreeSet<_> = findings
+            .iter()
+            .map(|finding| finding.reason.as_str())
+            .collect();
+        assert_eq!(
+            reasons,
+            BTreeSet::from([
+                "declared dependency has no graph usage edges: core",
+                "declared dependency has no graph usage edges: lib",
+                "declared dependency has no graph usage edges: other-core",
+                "declared dependency has no graph usage edges: shared",
+                "declared dependency has no graph usage edges: shared-dev",
+                "declared dependency has no graph usage edges: unused-util",
+                "production dependency is only referenced from test code: test-tool",
+            ])
+        );
     }
 }

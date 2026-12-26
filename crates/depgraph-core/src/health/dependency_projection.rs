@@ -7,8 +7,11 @@ use depgraph_store::{
     EdgeRecord, GraphSnapshot, HealthInputIdentity, HealthWorkBudget, NodeRecord, Store,
 };
 
+use crate::analysis_plan::web_import_package_name;
+
 use super::dependency::{
-    MANIFEST_SITE_KINDS, canonical_manifest_scope, is_go_module_path, is_go_node, package_name,
+    MANIFEST_SITE_KINDS, aliased_targets, canonical_manifest_scope, is_go_module_path, is_go_node,
+    is_npm_package, package_name,
 };
 
 /// Keep the same usage keys as the full analyzer, including Go subpackages and
@@ -74,14 +77,23 @@ pub(super) fn load(
         retained.insert(node.id.clone());
         nodes.insert(node.id.clone(), node);
     }
-    let mut targets = Vec::new();
+    let aliased: BTreeSet<_> = aliased_targets(
+        &snapshot.sites,
+        |target| nodes.get(target).and_then(package_name),
+        || budget.step(),
+    )?
+    .into_keys()
+    .map(str::to_owned)
+    .collect();
+    let mut targets = aliased.clone();
     for node in store.load_health_dependency_target_nodes(identity, &exact, &modules, budget)? {
         budget.step()?;
         if package_name(&node).is_some_and(|name| matches(&name)) {
-            targets.push(node.id.clone());
+            targets.insert(node.id.clone());
         }
         nodes.insert(node.id.clone(), node);
     }
+    let targets: Vec<_> = targets.into_iter().collect();
     let mut aliases = Vec::new();
     for site in &snapshot.sites {
         budget.step()?;
@@ -97,6 +109,8 @@ pub(super) fn load(
     let mut edges = BTreeMap::new();
     let mut frontier = BTreeSet::new();
     let mut usage_sites = BTreeSet::new();
+    // The npm packages of each import site, whose specifier can name an alias.
+    let mut import_sites = BTreeMap::<String, BTreeSet<String>>::new();
     for (ids, by_site) in [(&targets, false), (&aliases, true)] {
         for batch in ids.chunks(512) {
             let batch_edges =
@@ -120,10 +134,32 @@ pub(super) fn load(
                 frontier.insert(edge.source.clone());
                 if let Some(site) = &edge.site_id {
                     usage_sites.insert(site.clone());
+                    if is_npm_package(target) || aliased.contains(&edge.target) {
+                        import_sites
+                            .entry(site.clone())
+                            .or_default()
+                            .insert(edge.target.clone());
+                    }
                 }
                 edges.insert(edge.id.clone(), edge);
             }
         }
+    }
+    for site in &snapshot.sites {
+        budget.step()?;
+        import_sites.remove(&site.id);
+    }
+    let site_ids: Vec<_> = import_sites.keys().cloned().collect();
+    for batch in site_ids.chunks(512) {
+        let loaded = store.load_health_dependency_sites(identity, batch, budget)?;
+        // An import under the name of the package itself says nothing more than its edge.
+        snapshot.sites.extend(loaded.into_iter().filter(|site| {
+            let name = site.specifier.as_deref().map(web_import_package_name);
+            import_sites[&site.id].iter().any(|target| {
+                aliased.contains(target)
+                    || name != nodes.get(target).and_then(package_name).as_deref()
+            })
+        }));
     }
     let mut visited = BTreeSet::new();
     while !frontier.is_empty() {
