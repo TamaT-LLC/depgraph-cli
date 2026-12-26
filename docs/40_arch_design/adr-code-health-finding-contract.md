@@ -278,6 +278,20 @@ Dependency loading selects the references that can match a declaration before
 materializing edges. It reads node metadata and manifest sites, resolves the
 requested Go module paths, and loads usage edges by matching target or import
 site. Matching uses exact package names and slash-delimited Go module prefixes.
+An external Cargo node carries no package name, so a dependency on one is matched
+by the node it resolves to, which covers `package = "…"` renames, and by the crate
+that Rust HIR names on an external path or that a qualified macro, derive, or
+attribute path starts with (`log::info!`, `serde::Serialize`). The expansion of a
+macro stays unresolved. Cargo usage is matched across the whole graph: a dependency
+that one crate uses is not reported for another crate that declares it under the
+same name or resolves it to the same node.
+
+The Rust worker does not record every path into an external crate. A path without a
+`use`, such as `hex::encode(…)`, is a usage only when HIR resolves it, which it does
+not do for build scripts, and a crate whose library name differs from its package
+name is not matched. So a used Cargo dependency can still be reported as unused, and
+an external one is never reported as `test-only-dependency`.
+
 An iterative traversal retains every structural ancestor needed to determine
 the usage owner's manifest scope, including ambiguous parents and cycles.
 Distinct manifest paths and content hashes remain available for discovery and

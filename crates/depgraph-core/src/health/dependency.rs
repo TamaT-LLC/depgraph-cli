@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, SiteRecord};
+use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord, RUST_MACRO_SITE_KINDS, SiteRecord};
 use serde_json::json;
 
 use super::{
@@ -110,7 +110,7 @@ pub(crate) fn analyze_dependencies_with_budget(
         manifests_by_path.insert(manifest.path.as_str(), manifest);
     }
     let manifest_scopes = manifest_scope_index(snapshot, &nodes, budget, &mut is_cancelled)?;
-    let usage_targets = package_usage_targets(
+    let usage = package_usage(
         snapshot,
         &nodes,
         &manifest_scopes,
@@ -146,15 +146,19 @@ pub(crate) fn analyze_dependencies_with_budget(
         let usage_scope_path = usage_scope.as_ref().and_then(|scope| scope.as_deref());
         let scope_enforced = site.kind == "module_requirement";
         let mut scope_uncertain = scope_enforced && usage_scope_path.is_none();
+        let cargo_targets = external_cargo_targets(site, &nodes);
         let usage_paths = if site.kind == "module_requirement" {
             go_requirement_usage_paths(site, &nodes, budget, &mut is_cancelled)?
-        } else {
+        } else if cargo_targets.is_empty() {
             vec![specifier.to_owned()]
+        } else {
+            // An equal package name belongs to another ecosystem.
+            Vec::new()
         };
-        let mut used_from_production = false;
+        let mut used_from_production = is_used_cargo_dependency(&usage, specifier, &cargo_targets);
         let mut used_from_test = false;
         for usage_path in usage_paths {
-            if let Some(owners) = usage_targets.get(&usage_path) {
+            if let Some(owners) = usage.by_name.get(&usage_path) {
                 collect_usage_owners(
                     owners,
                     usage_scope_path,
@@ -173,7 +177,7 @@ pub(crate) fn analyze_dependencies_with_budget(
                 // matching packages), and stops at the first key outside the
                 // prefix. The slash boundary avoids treating a similarly named
                 // module (for example foo/barista) as a use of foo/bar.
-                for (_, owners) in go_module_usage_targets(&usage_targets, &usage_path) {
+                for (_, owners) in go_module_usage_targets(&usage.by_name, &usage_path) {
                     budget.step(&mut is_cancelled)?;
                     collect_usage_owners(
                         owners,
@@ -560,19 +564,29 @@ fn manifest_scope_index<'a>(
     Ok(scopes)
 }
 
-fn package_usage_targets(
-    snapshot: &GraphSnapshot,
-    nodes: &BTreeMap<&str, &NodeRecord>,
+#[derive(Default)]
+struct PackageUsage<'a> {
+    by_name: BTreeMap<String, Vec<UsageOwner>>,
+    /// The external nodes that Cargo dependencies resolve to and code uses. They
+    /// carry no package name.
+    cargo_nodes: BTreeSet<&'a str>,
+    /// The crates that Rust HIR or a qualified macro path names.
+    rust_crates: BTreeSet<String>,
+}
+
+fn package_usage<'a>(
+    snapshot: &'a GraphSnapshot,
+    nodes: &BTreeMap<&str, &'a NodeRecord>,
     manifest_scopes: &BTreeMap<&str, ManifestScope>,
     budget: &mut HealthAnalysisBudget,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<BTreeMap<String, Vec<UsageOwner>>, HealthAnalysisError> {
+) -> Result<PackageUsage<'a>, HealthAnalysisError> {
     let mut sites = BTreeMap::new();
     for site in &snapshot.sites {
         budget.step(is_cancelled)?;
         sites.insert(site.id.as_str(), site);
     }
-    let mut usage = BTreeMap::<String, Vec<UsageOwner>>::new();
+    let mut usage = PackageUsage::default();
     for edge in &snapshot.edges {
         budget.step(is_cancelled)?;
         if matches!(
@@ -587,6 +601,12 @@ fn package_usage_targets(
         let Some(source) = nodes.get(edge.source.as_str()) else {
             continue;
         };
+        let site = edge.site_id.as_deref().and_then(|id| sites.get(id));
+        if let Some(crate_name) = external_crate_name(target).or_else(|| macro_crate_name(site?)) {
+            usage.rust_crates.insert(rust_crate_name(crate_name));
+        } else if is_cargo_node(target) {
+            usage.cargo_nodes.insert(target.id.as_str());
+        }
         let Some(package) = package_name(target) else {
             continue;
         };
@@ -604,21 +624,82 @@ fn package_usage_targets(
         // import of the replacement module must not hide an unused requirement.
         if is_go_node(target)
             && matches!(edge.kind.as_str(), "imports" | "side_effect_imports")
-            && let Some(site_id) = edge.site_id.as_deref()
-            && let Some(site) = sites.get(site_id)
+            && let Some(site) = site
             && matches!(site.kind.as_str(), "import" | "side_effect_import")
             && let Some(specifier) = site.specifier.as_deref()
             && is_go_module_path(specifier)
             && specifier != package.as_str()
         {
             usage
+                .by_name
                 .entry(specifier.to_owned())
                 .or_default()
                 .push(owner.clone());
         }
-        usage.entry(package).or_default().push(owner);
+        usage.by_name.entry(package).or_default().push(owner);
     }
     Ok(usage)
+}
+
+fn external_cargo_targets<'a>(
+    declaration: &'a SiteRecord,
+    nodes: &BTreeMap<&str, &NodeRecord>,
+) -> Vec<&'a str> {
+    let targets = declaration.target_ids.iter().map(String::as_str);
+    targets
+        .filter(|target| nodes.get(target).is_some_and(|node| is_cargo_node(node)))
+        .collect()
+}
+
+/// Whether code uses an external Cargo dependency, by the node it resolves to or by
+/// the name that code gives it. This counts as production usage even in a test: the
+/// Rust worker does not record every path, so production code may use it too.
+fn is_used_cargo_dependency(
+    usage: &PackageUsage<'_>,
+    dependency: &str,
+    cargo_targets: &[&str],
+) -> bool {
+    !cargo_targets.is_empty()
+        && (usage.rust_crates.contains(&rust_crate_name(dependency))
+            || cargo_targets
+                .iter()
+                .any(|target| usage.cargo_nodes.contains(target)))
+}
+
+/// An external Cargo package. It has a version requirement and no name.
+pub(super) fn is_cargo_node(node: &NodeRecord) -> bool {
+    node.kind == "external_system" && string_property(node, "ecosystem") == Some("cargo")
+}
+
+/// The dependency name that Rust HIR gives a path into an external crate. For a call
+/// it cannot resolve, the worker compares the bare name with the dependencies too, so
+/// `response.bytes()` gets the name of the `bytes` crate. That is not a usage.
+fn external_crate_name(node: &NodeRecord) -> Option<&str> {
+    let is_bare_call = string_property(node, "target_kind") == Some("call")
+        && !string_property(node, "specifier").is_some_and(|path| path.contains("::"));
+    string_property(node, "external_name").filter(|_| !is_bare_call)
+}
+
+/// The crate that a qualified macro path starts with, such as `log::info!` or a
+/// derived `serde::Serialize`. The macro is not expanded, so its edge ends at an
+/// unknown target. An unqualified name does not say where it comes from: when it
+/// comes from a dependency, the `use` that brought it in is a usage of its own.
+fn macro_crate_name(site: &SiteRecord) -> Option<&str> {
+    if !RUST_MACRO_SITE_KINDS.contains(&site.kind.as_str()) {
+        return None;
+    }
+    let path = site.specifier.as_deref()?.trim_start_matches(':');
+    let (crate_name, _) = path.split_once("::")?;
+    Some(crate_name.strip_prefix("r#").unwrap_or(crate_name))
+}
+
+/// Cargo exposes a dependency to source code under its name with `-` as `_`.
+pub(super) fn rust_crate_name(dependency: &str) -> String {
+    dependency.replace('-', "_")
+}
+
+fn string_property<'a>(node: &'a NodeRecord, key: &str) -> Option<&'a str> {
+    node.properties.get(key).and_then(serde_json::Value::as_str)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2532,5 +2613,176 @@ mod tests {
         assert!(!findings.iter().any(|finding| {
             finding.kind == FindingKind::UnusedDependency && finding.reason.contains("mismatch-web")
         }));
+    }
+
+    #[test]
+    fn issue_805_cargo_dependency_is_used_through_its_target_hir_name_or_macro_path() {
+        let external = |id: &str, properties: serde_json::Value| {
+            let mut node = file(id, "");
+            node.kind = "external_system".to_owned();
+            node.properties = properties;
+            node
+        };
+        let mut unknown = external("unknown", json!({"language": "rust"}));
+        unknown.kind = "unknown_target".to_owned();
+        let mut nodes = vec![
+            package("app", "app", "Cargo.toml"),
+            file("lib", "src/lib.rs"),
+            file("test", "tests/test.rs"),
+            external(
+                "hir",
+                json!({"ecosystem": "cargo", "external_name": "hir-only"}),
+            ),
+            external(
+                "path-call",
+                json!({"ecosystem": "cargo", "external_name": "called",
+                       "target_kind": "call", "specifier": "called::run"}),
+            ),
+            external(
+                "method-call",
+                json!({"ecosystem": "cargo", "external_name": "idle",
+                       "target_kind": "call", "specifier": "idle"}),
+            ),
+            external("npm", json!({"name": "idle"})),
+            unknown,
+        ];
+        let mut sites = Vec::new();
+        for name in [
+            "imported",
+            "hir-only",
+            "called",
+            "macro-only",
+            "gen",
+            "test-only",
+            "idle",
+        ] {
+            // A renamed dependency resolves to the package under its own name.
+            let target = format!("cargo:package-of-{name}");
+            nodes.push(external(&target, json!({"ecosystem": "cargo"})));
+            sites.push(ecosystem_site(
+                name,
+                "app",
+                "cargo_dependency",
+                "rust:lib",
+                name,
+                &target,
+                json!({}),
+            ));
+        }
+        // The crates of the workspace keep their usage in tests apart.
+        nodes.push(package("local", "local", "local/Cargo.toml"));
+        sites.push(dep_site("local", "app", "local"));
+        sites.last_mut().unwrap().target_ids = vec!["local".to_owned()];
+        for (id, kind, specifier) in [
+            ("bang", "macro_expansion", "::macro_only::log!"),
+            ("raw", "macro_expansion", "r#gen::make!"),
+            ("bare", "proc_macro_expansion", "idle"),
+            ("local-macro", "macro_expansion", "local::check!"),
+        ] {
+            sites.push(ecosystem_site(
+                id,
+                "lib",
+                kind,
+                "rust:lib",
+                specifier,
+                "unknown",
+                json!({}),
+            ));
+        }
+        let mut edges = vec![
+            usage_edge("lib", "cargo:package-of-imported"),
+            usage_edge("lib", "hir"),
+            usage_edge("lib", "path-call"),
+            usage_edge("lib", "method-call"),
+            usage_edge("lib", "npm"),
+            usage_edge("test", "cargo:package-of-test-only"),
+            usage_edge("test", "local"),
+        ];
+        for id in ["bang", "raw", "bare", "local-macro"] {
+            let mut expands = ecosystem_usage_edge_with_site(id, id, "lib", "unknown", "rust:lib");
+            expands.kind = "expands".to_owned();
+            edges.push(expands);
+        }
+        let snapshot = graph(nodes, sites, edges);
+        for snapshot in [&snapshot, &project_snapshot(&snapshot, 500)] {
+            let findings: BTreeSet<_> = analyze_dependencies(snapshot, &[])
+                .into_iter()
+                .map(|finding| (finding.kind, finding.reason))
+                .collect();
+            assert_eq!(
+                findings,
+                BTreeSet::from([
+                    (
+                        FindingKind::UnusedDependency,
+                        "declared dependency has no graph usage edges: idle".to_owned()
+                    ),
+                    (
+                        FindingKind::TestOnlyDependency,
+                        "production dependency is only referenced from test code: local".to_owned()
+                    ),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn issue_805_projection_loads_one_usage_of_an_external_crate() {
+        let mut unknown = file("unknown", "");
+        unknown.kind = "unknown_target".to_owned();
+        let external = |id: &str, name: Option<&str>| {
+            let mut node = file(id, "");
+            node.kind = "external_system".to_owned();
+            node.properties = json!({"ecosystem": "cargo", "external_name": name});
+            node
+        };
+        let mut nodes = vec![
+            package("app", "app", "Cargo.toml"),
+            unknown,
+            external("cargo:serde", None),
+            external("hir:Serialize", Some("serde")),
+            external("hir:Deserialize", Some("serde")),
+            external("hir:bare-call", Some("serde")),
+        ];
+        for (key, value) in [("target_kind", "call"), ("specifier", "serde")] {
+            nodes.last_mut().unwrap().properties[key] = json!(value);
+        }
+        let mut declaration = dep_site("serde", "app", "serde");
+        declaration.target_ids = vec!["cargo:serde".to_owned()];
+        let mut without_edge = dep_site("macro:", "app", "serde::Serialize");
+        without_edge.kind = "macro_expansion".to_owned();
+        let mut sites = vec![declaration, without_edge];
+        let mut bare_call = usage_edge("app", "hir:bare-call");
+        bare_call.id = "bare-call".to_owned();
+        let mut edges = vec![bare_call];
+        for index in 0..500 {
+            let source = format!("file:{index}");
+            // The first rows lack their source node, as in an unfinished scan.
+            if index > 0 {
+                nodes.push(file(&source, &format!("src/{index}.rs")));
+            }
+            let mut expansion = dep_site(&format!("macro:{index}"), &source, "serde::Serialize");
+            expansion.kind = "macro_expansion".to_owned();
+            expansion.target_ids = vec!["unknown".to_owned()];
+            let mut expands = usage_edge(&source, "unknown");
+            expands.id = format!("expands:{index}");
+            expands.site_id = Some(expansion.id.clone());
+            sites.push(expansion);
+            edges.push(expands);
+            for target in ["cargo:serde", "hir:Serialize", "hir:Deserialize"] {
+                let mut edge = usage_edge(&source, target);
+                edge.id = format!("{target}:{index}");
+                edges.push(edge);
+            }
+        }
+        let snapshot = graph(nodes, sites, edges);
+        let projected = project_snapshot(&snapshot, 100);
+        assert_eq!(projected.edges.len(), 3);
+        assert!(
+            projected
+                .edges
+                .iter()
+                .all(|edge| edge.source != "file:0" && edge.target != "hir:bare-call")
+        );
+        assert_eq!(super::analyze_dependencies(&projected, &[]), []);
     }
 }
