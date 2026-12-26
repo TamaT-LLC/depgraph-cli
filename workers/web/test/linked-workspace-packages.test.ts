@@ -145,7 +145,6 @@ test("an external install for another package does not blur the link", async (co
 
 test("a nearer external install, or a range the link does not cover, keeps both candidates", async (context) => {
   const cases = [
-    [npmLock({ "packages/app/node_modules/@fx/lib": { version: "1.5.0" } }), "npm:@fx/lib@1.5.0#packages/app/node_modules/@fx/lib"],
     [bunLock('    "@fx/app/@fx/lib": ["@fx/lib@1.5.0", "", {}, "sha512-fixture"],\n'), "bun:@fx/lib@1.5.0"],
     [yarnLock("@fx/lib@npm:^1.0.1, @fx/lib@workspace:packages/lib"), "yarn:@fx/lib@^1.0.0"],
   ] as const;
@@ -160,13 +159,67 @@ test("a nearer external install, or a range the link does not cover, keeps both 
 test("a nearer alias of another package hides the link", async (context) => {
   const app = { dependencies: { "@fx/lib": "npm:@other/lib@^1.0.0" } };
   const locks = [
-    npmLock({ "packages/app/node_modules/@fx/lib": { name: "@other/lib", version: "1.2.0" } }, {}, app),
     bunLock('    "@fx/app/@fx/lib": ["@other/lib@1.2.0", "", {}, "sha512-fixture"],\n', app),
   ];
   for (const lock of locks) {
     const selection = await selectLib(context, { lock, app });
     assert.equal(selection.externalInstances.length, 1, lock[1]);
     assert.notEqual(selection.precision, "exact", lock[1]);
+  }
+});
+
+/** The one instance that npm's layout gives, chosen by the lockfile alone or because of an override. */
+function placed(locator: string, reason = "package_instance_from_lockfile_importer") {
+  return { workspacePackages: [], externalInstances: [locator], declaredLocal: false, precision: "exact", reason };
+}
+
+const OVERRIDDEN = "package_instance_from_lockfile_override";
+const NEAREST = "packages/app/node_modules/@fx/lib";
+
+test("npm takes the nearest install of an importer, not every one that fits the range", async (context) => {
+  const duplicates = {
+    "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" },
+    [NEAREST]: { version: "1.5.0" },
+  };
+  const expected = placed(`npm:@fx/lib@1.5.0#${NEAREST}`);
+  assert.deepEqual(await selectLib(context, { lock: npmLock(duplicates) }), expected);
+  assert.deepEqual(await selectLib(context, { lock: npmLock(duplicates), directory: "apps/frontend" }), expected);
+  // Without an install of its own, the importer finds the one at the root.
+  const hoisted = npmLock({ "node_modules/@fx/lib": { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
+  assert.deepEqual(await selectLib(context, { lock: hoisted }), placed("npm:@fx/lib@1.5.0#node_modules/@fx/lib"));
+});
+
+test("npm takes the nearest alias of another package", async (context) => {
+  const app = { dependencies: { "@fx/lib": "npm:@other/lib@^1.0.0" } };
+  const lock = npmLock({ [NEAREST]: { name: "@other/lib", version: "1.2.0" } }, {}, app);
+  assert.deepEqual(await selectLib(context, { lock, app }), placed(`npm:@fx/lib@1.2.0#${NEAREST}`));
+});
+
+test("npm takes a version outside the range only when an override explains it", async (context) => {
+  const lock = npmLock({ "node_modules/@fx/lib": { version: "2.0.0" } });
+  const overridden = placed("npm:@fx/lib@2.0.0#node_modules/@fx/lib", OVERRIDDEN);
+  const explained = [
+    { "@fx/lib": "2.0.0" }, { "@fx/lib": "^2" }, { "@fx/lib": "$@fx/lib" }, { "@fx/lib": { ".": "2.0.0" } },
+    { "@fx/lib@^1.0.0": "2.0.0" }, { "@fx/app": { "@fx/lib": "2.0.0" } },
+  ];
+  for (const overrides of explained) {
+    assert.deepEqual(await selectLib(context, { lock, root: { overrides } }), overridden, JSON.stringify(overrides));
+  }
+  // The lockfile is older than these manifests.
+  for (const overrides of [undefined, { other: "2.0.0" }, { "@fx/lib": "3.0.0" }, { "@fx/lib": { ".": "3.0.0" } }]) {
+    const selection = await selectLib(context, { lock, root: { overrides } });
+    assert.notEqual(selection.precision, "exact", JSON.stringify(overrides));
+  }
+});
+
+test("npm does not take an install from before a change of the manifests", async (context) => {
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
+  for (const change of [
+    { app: { dependencies: { "@fx/lib": "^1.4.0" } } },
+    { root: { overrides: { "@fx/lib": "1.6.0" } } },
+  ]) {
+    const selection = await selectLib(context, { lock, ...change });
+    assert.notEqual(selection.precision, "exact", JSON.stringify(change));
   }
 });
 
