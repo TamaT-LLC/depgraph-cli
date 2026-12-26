@@ -1,7 +1,9 @@
 import {
   isArrowFunction,
   isBindingElement,
+  isBinaryExpression,
   isCallExpression,
+  isConditionalExpression,
   isFunctionExpression,
   isIdentifier,
   isJsxAttribute,
@@ -90,7 +92,11 @@ const MADE_ROLES: ReadonlyMap<ToolRole, ToolRole> = new Map([["hook", "navigate"
 const ROUTE_TOOLS: ReadonlyMap<string, ToolRole> = new Map([["useNavigate", "hook"], ["redirect", "redirect"], ["Link", "link"]]);
 /** The members of a route that give its place. */
 const ROUTE_PLACES: ReadonlySet<string> = new Set(["fullPath", "to"]);
-const CALL_OCCURRENCES: ReadonlyMap<ToolRole, string> = new Map([["navigate", "tanstack_navigation_call"], ["redirect", "tanstack_redirect"]]);
+/** The kinds of evidence of a call and of its mask. */
+const CALL_OCCURRENCES: ReadonlyMap<ToolRole, readonly [string, string]> = new Map([
+  ["navigate", ["tanstack_navigation_call", "tanstack_navigation_mask"]],
+  ["redirect", ["tanstack_redirect", "tanstack_redirect_mask"]],
+]);
 
 type OptionItem = { name: string | null; value: Expression | null } | { spread: Expression };
 /** An option and the file that states it, or null when nothing states it. The expression is null when `linkOptions` hides it. */
@@ -123,6 +129,11 @@ function jsxItems({ attributes }: JsxOpening): OptionItem[] {
 
 function argumentItems(call: CallExpression): OptionItem[] {
   return call.arguments.slice(0, 1).map((options) => ({ spread: options }));
+}
+
+function choices(value: Expression): Expression[] {
+  if (isConditionalExpression(value)) return [value.whenTrue, value.whenFalse];
+  return isBinaryExpression(value) ? [value.left, value.right] : [];
 }
 
 function isWithin(node: Node, container: Node): boolean {
@@ -338,8 +349,13 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     return readOnce(value, () => {
       if (isObjectLiteralExpression(value)) return statedOption(relativePath, objectItems(value), name);
       if (isCallExpression(value)) return sharedOption(relativePath, value, name);
-      return isIdentifier(value) ? variableOption(relativePath, value, name) : null;
+      return isIdentifier(value) ? variableOption(relativePath, value, name) : choiceOption(relativePath, value, name);
     });
+  }
+  /** The option of `ok ? { to: "/posts" } : other` and of `ok && { to: "/posts" }`. The source does not say which one applies. */
+  function choiceOption(relativePath: string, value: Expression, name: string): StatedOption {
+    const isStated = choices(value).some((expression) => objectOption({ relativePath, expression }, name) !== null);
+    return isStated ? { relativePath, expression: null } : null;
   }
   const itemOption = (relativePath: string, item: OptionItem, name: string): StatedOption => {
     if ("spread" in item) return objectOption({ relativePath, expression: item.spread }, name);
@@ -384,8 +400,8 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const callNavigations = (relativePath: string, call: CallExpression): Navigation[] => {
     if (call.arguments.length === 0) return [];
     const tool = calledTool(relativePath, call);
-    const occurrence = tool && CALL_OCCURRENCES.get(tool.role);
-    return occurrence ? navigations(relativePath, call, argumentItems(call), tool, [occurrence, "tanstack_navigation_mask"]) : [];
+    const occurrences = tool && CALL_OCCURRENCES.get(tool.role);
+    return occurrences ? navigations(relativePath, call, argumentItems(call), tool, occurrences) : [];
   };
   const jsxNavigations = (relativePath: string, opening: JsxOpening): Navigation[] => {
     if (isIntrinsic(opening)) return [];

@@ -55,7 +55,7 @@ test("reads redirects, and the navigation of routes and route APIs", async (cont
       import { getRouteApi, redirect, useNavigate } from ${ROUTER};
       import { Route } from "./routes/posts/$id";
       const api = getRouteApi("/posts/$id");
-      export function plain() { throw redirect({ to: "/login" }); }
+      export function plain() { throw redirect({ to: "/login", mask: { to: "/posts" } }); }
       export function ofRoute() { return Route.redirect({ to: "/login" }); }
       export function ofApi() { const local = getRouteApi("/login"); throw local.redirect({ to: "/posts" }); }
       export function routeHook() { const go = Route.useNavigate(); go({ to: "/login" }); }
@@ -70,10 +70,10 @@ test("reads redirects, and the navigation of routes and route APIs", async (cont
     "ofRoute -> /login", "plain -> /login", "routeHook -> /login",
   ]);
   assert.deepEqual(occurrences(model).filter((kind) => kind === "tanstack_redirect").length, 4);
-  const environments = model.sites.filter(({ kind }) => kind === "navigates_to").map(({ evidence, condition }) => (
+  const environments = model.sites.filter(({ kind }) => kind.endsWith("s_to")).map(({ evidence, condition }) => (
     `${evidence[0]?.properties?.occurrence_kind} ${JSON.stringify(condition).includes('"value":"server"') ? "server" : "browser"}`
   ));
-  assert.deepEqual([...new Set(environments)].sort(), ["tanstack_jsx_navigation browser", "tanstack_navigation_call browser", "tanstack_redirect server"]);
+  assert.deepEqual([...new Set(environments)].sort(), ["tanstack_jsx_navigation browser", "tanstack_navigation_call browser", "tanstack_redirect server", "tanstack_redirect_mask server"]);
 });
 
 test("a relative target starts from the route or the path that the code states", async (context) => {
@@ -236,6 +236,8 @@ test("reads linkOptions where they are used", async (context) => {
       export function Imported() { return <Link {...shared}>x</Link>; }
       export function call() { const go = useNavigate(); go(opts); }
       export function thrown() { throw redirect({ ...opts, replace: true }); }
+      export function chosen(ok: boolean) { const go = useNavigate(); go(ok ? { to: "/login" } : { to: "/posts" }); }
+      export function Added({ ok }: any) { return <Link to="/login" {...(ok && { to: "/posts" })}>x</Link>; }
       export function Later() { return <Link {...opts} to="/posts">x</Link>; }
       export function Earlier() { return <Link to="/posts" {...opts}>x</Link>; }
       export function Hidden() { return <Link {...dynamic}>x</Link>; }
@@ -245,7 +247,7 @@ test("reads linkOptions where they are used", async (context) => {
     `,
   });
   assert.deepEqual(navigations(model), [
-    "Changing -> ?", "Earlier -> /login", "Extended -> /posts", "Hidden -> ?", "Imported -> /posts", "Later -> /posts", "Partly -> ?", "PassedLast -> /login", "Spread -> /login", "call -> /login", "thrown -> /login",
+    "Added -> ?", "Changing -> ?", "Earlier -> /login", "Extended -> /posts", "Hidden -> ?", "Imported -> /posts", "Later -> /posts", "Partly -> ?", "PassedLast -> /login", "Spread -> /login", "call -> /login", "chosen -> ?", "thrown -> /login",
   ]);
   assert.deepEqual(navigations(model, "masks_to"), ["Imported -> /login"]);
 });

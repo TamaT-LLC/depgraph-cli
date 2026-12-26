@@ -1216,7 +1216,7 @@ export function collectTanStackRouterSemanticDelta(
     if (!source) return;
     const sourceText = input.sources.get(relativePath) ?? "";
     // As the hooks that throw a redirect, such as `beforeLoad`.
-    const environment = occurrence === "tanstack_redirect" ? "server" : "browser";
+    const environment = occurrence.startsWith("tanstack_redirect") ? "server" : "browser";
     const values = target ? literalTargets(target) : [];
     const paths = values.flatMap((value) => resolveNavigationPath(origin, value) ?? []);
     // A branch without a known origin can lead anywhere.
