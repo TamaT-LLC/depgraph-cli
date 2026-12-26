@@ -696,7 +696,8 @@ impl Store {
                     AND {condition} LIMIT 1"
             )
         };
-        // Such a macro uses the crate that its path names instead of the target.
+        // A macro with a qualified path uses the crate that the path names, not the
+        // target of its edge.
         let names_no_crate = format!(
             "NOT EXISTS (SELECT 1 FROM sites
                           WHERE sites.scan_id=?1 AND sites.id=edges.site_id
