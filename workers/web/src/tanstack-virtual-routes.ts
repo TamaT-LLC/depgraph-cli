@@ -70,6 +70,8 @@ interface VirtualRoutePosition {
   routeId: string;
   /** Leaves out layouts and groups such as `(auth)`. An underscore in a path is part of it. */
   url: string;
+  /** Adds nothing to the URL, so nothing navigates to the route. */
+  isPathless: boolean;
 }
 
 export interface VirtualRoute extends VirtualRoutePosition {
@@ -169,11 +171,13 @@ function exportedConstants(statement: Statement): Array<[string, string]> {
   return statement.declarationList.declarations.flatMap(({ name }) => (isIdentifier(name) ? [[name.text, name.text]] : []));
 }
 
-/** The same names for `export { a as b }`. */
+/** The same names for `export { a as b }`. A name that another module gives has no local one. */
 function listedExports(statement: Statement): Array<[string, string]> {
-  const clause = isExportDeclaration(statement) ? statement.exportClause : undefined;
+  if (!isExportDeclaration(statement)) return [];
+  const { exportClause: clause, moduleSpecifier } = statement;
+  const localName = (name: string): string => (moduleSpecifier ? "" : name);
   return clause && isNamedExports(clause)
-    ? clause.elements.map(({ name, propertyName: local }) => [name.text, (local ?? name).text])
+    ? clause.elements.map(({ name, propertyName: local }) => [name.text, localName((local ?? name).text)])
     : [];
 }
 
@@ -309,10 +313,10 @@ function joinPath(parent: string, segment: string): string {
 
 /** Only a root is at the top of a tree. */
 function rootPosition({ type }: RouteParts): VirtualRoutePosition | null {
-  return type === "root" ? { routeId: "/", url: "/" } : null;
+  return type === "root" ? { routeId: "/", url: "/", isPathless: false } : null;
 }
 
-function isPathless({ type }: RouteParts, segment: string): boolean {
+function isPathlessSegment({ type }: RouteParts, segment: string): boolean {
   return type === "layout" || (segment !== "" && segment.replace(ROUTE_GROUP, "") === "");
 }
 
@@ -324,9 +328,11 @@ function childPosition(
 ): VirtualRoutePosition | null {
   const segment = childSegment(parts, file, reader);
   if (segment === null) return null;
+  const isPathless = isPathlessSegment(parts, segment);
   return {
+    isPathless,
     routeId: joinPath(parent.routeId, segment),
-    url: isPathless(parts, segment) ? parent.url : joinPath(parent.url, segment.replace(ROUTE_GROUP, "")),
+    url: isPathless ? parent.url : joinPath(parent.url, segment.replace(ROUTE_GROUP, "")),
   };
 }
 

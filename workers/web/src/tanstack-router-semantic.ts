@@ -688,6 +688,11 @@ export function collectTanStackRouterSemanticDelta(
   }
 
   const baseByPackage = new Map<string, string>();
+  /** The base of a package without a `__root` file. */
+  const configuredBase = (owner: ReturnType<typeof input.ownerForPath>): string => (
+    input.virtualRouteSources.find((source) => source.basePath !== "/" && input.ownerForPath(source.relativePath) === owner)?.basePath
+    ?? basePath(input.sources, owner.relativePath)
+  );
   const packageBaseFor = (relativePath: string): string => {
     const owner = input.ownerForPath(relativePath);
     const cached = baseByPackage.get(owner.locator);
@@ -697,7 +702,7 @@ export function collectTanStackRouterSemanticDelta(
       && isTanStackRootFile(entry.relativeFile)
       && input.ownerForPath(entry.relativeFile).locator === owner.locator
     ));
-    const value = rootEntry?.pattern ?? basePath(input.sources, owner.relativePath);
+    const value = rootEntry?.pattern ?? configuredBase(owner);
     baseByPackage.set(owner.locator, value);
     return value;
   };
@@ -1110,9 +1115,9 @@ export function collectTanStackRouterSemanticDelta(
     );
   };
   const fileRoutePatterns = new Set(input.repositoryEntries.filter(isTanStackFileRoute).map(({ relativeFile, pattern }) => `${relativeFile}\0${pattern}`));
-  /** A layout has the URL of its parent. A virtual route and the file route of its file are one route, and the file defines it. */
-  const isNavigable = ({ type }: VirtualRoute, { pattern }: SemanticRoute, file: GraphNode | null): boolean => (
-    type !== "layout" && !fileRoutePatterns.has(`${String(file?.properties.path)}\0${pattern}`)
+  /** A virtual route and the file route of its file are one route, and the file defines it. */
+  const isNavigable = ({ isPathless }: VirtualRoute, { pattern }: SemanticRoute, file: GraphNode | null): boolean => (
+    !isPathless && !fileRoutePatterns.has(`${String(file?.properties.path)}\0${pattern}`)
   );
   const addVirtualParent = ({ node, relativePath }: SemanticRoute, parent: { route: SemanticRoute; id: string }, span: Span): void => {
     // The index of `route("/")` has the ID and the URL of that route.

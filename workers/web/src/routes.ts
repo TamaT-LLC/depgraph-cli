@@ -828,7 +828,7 @@ function generatedParentIds(source: string): Map<string, string> {
 
 /** Whether the file name is one of the configs that can set up TanStack routes. */
 export function isTanStackConfigFile(file: string): boolean {
-  return /^(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file));
+  return /^(?:vite|tanstack|router)\.config\./u.test(path.posix.basename(file));
 }
 
 export type TanStackFramework = "tanstack-router" | "tanstack-start";
@@ -847,8 +847,8 @@ function isVirtualSubtreeFile(file: string): boolean {
 }
 
 function repositoryModule(fileIndex: RouteFileIndex, target: string): string | null {
-  // A declaration file states no value.
-  const candidates = fileBaseCandidates(target).filter((file) => !/\.d\.[cm]?ts$/u.test(file));
+  // A declaration file states no value, and the compiler has no AST of a JSON file.
+  const candidates = fileBaseCandidates(target).filter((file) => /(?<!\.d)\.[cm]?[jt]sx?$/u.test(file));
   return candidates.find((file) => fileIndex.byDir.get(path.dirname(file))?.includes(file)) ?? null;
 }
 
@@ -903,6 +903,9 @@ async function configuredVirtualRoutes(
   return { sources, diagnostics };
 }
 
+/** The configs that a scan parses. A unit does not get `vite.config.mts` and `webpack.config.js`. */
+const VIRTUAL_ROUTE_CONFIG_FILE = /^(?:vite|tanstack|router|rsbuild|rspack)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
+
 /** Finds the files that hold virtual routes. Units of a Start package do not read its configs, so only Router has them. */
 async function discoverVirtualRoutes(
   record: PackageRecord,
@@ -911,7 +914,7 @@ async function discoverVirtualRoutes(
   config: StaticRouteConfig,
 ): Promise<VirtualRouteDiscovery> {
   const configFiles = tanStackDependency(record) === "tanstack-router"
-    ? (fileIndex.byDir.get(record.absolutePath) ?? []).filter(isTanStackConfigFile)
+    ? (fileIndex.byDir.get(record.absolutePath) ?? []).filter((file) => VIRTUAL_ROUTE_CONFIG_FILE.test(path.basename(file)))
     : [];
   const configured = await Promise.all(configFiles.map(async (file) => configuredVirtualRoutes(file, record, fileIndex, workspace, config)));
   return {

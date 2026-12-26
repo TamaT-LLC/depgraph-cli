@@ -916,6 +916,7 @@ test("a tree of virtual routes is the same however the config states it", async 
       'import { layout as l, rootRoute as root, route as r } from "@tanstack/virtual-file-routes";',
     ) },
     path: { "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'), "routes.ts": routesFile },
+    "another bundler": { "rsbuild.config.ts": routerConfig(`virtualRouteConfig: ${virtualAppTree}`, builderImport) },
     "default export of a path": {
       "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'), "routes.ts": `${builderImport}\nexport default ${virtualAppTree};`,
     },
@@ -1015,6 +1016,10 @@ test("what only running a virtual route config can tell is reported beside the r
       "vite.config.ts": `${builderImport}\nconst tree = ${virtualAppTree};\nexport default ({ tree }) => tanstackRouter({ virtualRouteConfig: tree });`,
       subjects: ["a route"], positions: [],
     },
+    "export of another file with the name of a constant": {
+      "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'),
+      "routes.ts": `${builderImport}\nconst tree = ${virtualAppTree};\nexport { tree as routes } from "./tree";`, subjects: ["an export"], positions: [],
+    },
     "preferred export of another file": {
       "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'),
       "routes.ts": `${builderImport}\nexport { routes } from "./tree";\nexport default ${virtualAppTree};`, subjects: ["an export"], positions: [],
@@ -1039,9 +1044,9 @@ test("what only running a virtual route config can tell is reported beside the r
     const file = "routes.ts" in files ? "routes.ts" : "vite.config.ts";
     assert.deepEqual(unreadVirtualRoutes(model), subjects.map((subject) => [file, message(subject)]), label);
   }
-  for (const options of ['virtualRouteConfig: "./missing.ts"', 'virtualRouteConfig: "../../outside.ts"', "virtualRouteConfig: routes"]) {
+  for (const options of ['virtualRouteConfig: "./missing.ts"', 'virtualRouteConfig: "./routes.json"', 'virtualRouteConfig: "../../outside.ts"', "virtualRouteConfig: routes"]) {
     const model = await scanWhole(await project(context, {
-      ...virtualAppFiles, "vite.config.ts": routerConfig(options, 'import { routes } from "shared-routes";'),
+      ...virtualAppFiles, "routes.json": "{}", "vite.config.ts": routerConfig(options, 'import { routes } from "shared-routes";'),
     }));
     assert.deepEqual(virtualPositions(model), [], options);
     assert.deepEqual(unreadVirtualRoutes(model), [["vite.config.ts", "TanStack virtualRouteConfig does not name a file of this package"]], options);
@@ -1160,13 +1165,14 @@ test("a navigation to a virtual route has the file route as its only target", as
     ...virtualAppFiles,
     "src/nav.tsx": 'import { useNavigate } from "@tanstack/react-router"; export function Nav() { const go = useNavigate(); go({ to: "/dash" }); go({ to: "/group" }); go({ to: "/" }); }',
     "src/home.tsx": "export const element = null;",
-    "vite.config.ts": routerConfig('virtualRouteConfig: rootRoute("root.tsx", [layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx")]), route("/group", []), index("../home.tsx")])', builderImport),
+    "vite.config.ts": routerConfig('virtualRouteConfig: rootRoute("root.tsx", [layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx")]), route("/group", [route("/(part)", [])]), index("../home.tsx")]), basepath: "/base"', builderImport),
+    "src/api.ts": 'export const api = { basePath: "/api" };',
   }));
   assert.deepEqual(model.sites.filter(({ kind }) => kind === "navigates_to").map(({ specifier, resolution_status: status }) => [specifier, status]).sort(), [
     // The root, the layout and the index have the URL `/`. A file outside the routes directory has no file route.
     ["/", "candidates"], ["/dash", "resolved"], ["/group", "resolved"],
   ]);
   assert.ok(model.edges.some((edge) => edge.kind === "navigates_to" && model.nodes.some(({ id, properties }) => (
-    id === edge.target && properties.route_kind === "tanstack-virtual-route" && properties.route_pattern === "/"
+    id === edge.target && properties.route_kind === "tanstack-virtual-route" && properties.route_pattern === "/base"
   ))));
 });
