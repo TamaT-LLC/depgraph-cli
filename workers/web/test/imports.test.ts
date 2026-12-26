@@ -2174,6 +2174,7 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
     ["npm:2.x", "2.1.3"],
     ["npm:2||3", "2.1.3"],
     ["npm:x", "2.1.3"],
+    ["npm:2.1.x-0", "2.1.3"],
     ["npm:^3.0.0-beta.1", "3.0.0-canary.1"],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
@@ -2200,6 +2201,8 @@ test("pnpm importers name the package behind an alias", async (context) => {
     ["npm:7zip-bin", "7zip-bin@5.2.0", "7zip-bin", "5.2.0"],
     ["npm:2.js@^1.0.0", "2.js@1.0.0", "2.js", "1.0.0"],
     ["npm:2.4-lib@^1", "2.4-lib@1.0.0", "2.4-lib", "1.0.0"],
+    ["npm:x", "x@1.0.0", "x", "1.0.0"],
+    ["1.2.3-other.tgz", "other@file:1.2.3-other.tgz", "other", "file:1.2.3-other.tgz"],
     ["~/pkgs/other.tgz", "other@file:../pkgs/other.tgz", "other", "file:../pkgs/other.tgz"],
     ["jsr:^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6", "@std/path"],
     ["jsr:@std/path@^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6"],

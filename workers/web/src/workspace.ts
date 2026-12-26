@@ -401,25 +401,26 @@ function lockedPackage(alias: string, version: string): { name: string; version:
 }
 
 /** npm's name for the package in `jsr:@scope/name@range`, or for the alias in `jsr:range`. */
-function jsrPackage(alias: string, specifier: string): string | null {
+function jsrPackages(alias: string, specifier: string): string[] {
   const [jsr, name = alias] = specifier.match(/^jsr:(@[^@]+)?/u) ?? [];
-  return jsr === undefined ? null : name.replace(/^@([^/]+)\//u, "@jsr/$1__");
+  return jsr === undefined ? [] : [name.replace(/^@([^/]+)\//u, "@jsr/$1__")];
 }
 
-/** Whether the whole text is a semver range. The names `7zip-bin` and `2.js` and the path `~/ms.tgz` are not. */
+/** Whether the whole text is a semver range. The names `7zip-bin` and `2.js` and the file `1.0.0-ms.tgz` are not. */
 function isVersionRange(text: string): boolean {
-  return /^(?:[\s~^<>=|-]|v?(?:\d+\.\d+\.\d+(?:[-+][\w.+-]+)?|(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2})(?=[\s|]|$))+$/u.test(text);
+  return !/\.(?:tgz|tar|tar\.gz)$/u.test(text)
+    && /^(?:[\s~^<>=|-]|v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:[-+][\w.+-]+)?)?)?(?=[\s|]|$))+$/u.test(text);
 }
 
 /**
- * The package that a specifier asks for. A range names no package, so it asks for
- * the alias itself, and since pnpm 11 `npm:range` does too. `null` when only the
- * lockfile knows the name, as for `catalog:`, a dist-tag, or a URL.
+ * The packages that a specifier can ask for. A range asks for the alias itself.
+ * pnpm 11 reads `npm:2` as such a range too, but pnpm 10 as a package named `2`.
+ * Empty when only the lockfile knows the name, as for `catalog:`, a dist-tag, or a URL.
  */
-function specifiedPackage(alias: string, specifier: string): string | null {
+function specifiedPackages(alias: string, specifier: string): string[] {
   const target = specifier.replace(/^npm:/u, "");
-  if (isVersionRange(target)) return alias;
-  return target === specifier ? jsrPackage(alias, specifier) : target.replace(/(?<=.)@.*$/u, "");
+  const named = target === specifier ? jsrPackages(alias, specifier) : [target.replace(/(?<=.)@.*$/u, "")];
+  return isVersionRange(target) ? [alias, ...named] : named;
 }
 
 /** The range in `npm:name@range`, `npm:range`, or either with `jsr:`. */
@@ -441,7 +442,8 @@ function contradictsRange(version: string, range: string): boolean {
 
 /** Whether an importer's specifier asks for another package than `name`, or for another version. */
 function contradictsSpecifier(alias: string, specifier: string, name: string, version: string): boolean {
-  return (specifiedPackage(alias, specifier) ?? name) !== name || contradictsRange(version, rangeOfSpecifier(specifier));
+  const names = specifiedPackages(alias, specifier);
+  return (names.length > 0 && !names.includes(name)) || contradictsRange(version, rangeOfSpecifier(specifier));
 }
 
 /** The instances that the entry's version means, unless its name or version contradicts the specifier. */
