@@ -2068,6 +2068,25 @@ fn add_web_workspace_members(
     }
 }
 
+fn is_package_archive(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".tgz", ".tar", ".tar.gz"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
+/// The path in a declaration of a local directory or archive. Package managers
+/// read `../lib` as `file:../lib`, while a bare `./lib.tgz` stays external.
+/// `declaredLocalPath` in the Web worker applies the same rule.
+fn web_local_path(specifier: &str) -> Option<&str> {
+    if matches!(specifier.split('/').next(), Some("." | "..")) {
+        return (!is_package_archive(specifier)).then_some(specifier);
+    }
+    ["file:", "link:", "portal:"]
+        .iter()
+        .find_map(|protocol| specifier.strip_prefix(protocol))
+}
+
 fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
     let value: Value = serde_json::from_str(text)
         .with_context(|| format!("failed to parse Web manifest {path}"))?;
@@ -2108,10 +2127,7 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                 let Some(specifier) = spec.as_str() else {
                     continue;
                 };
-                let local_path = specifier
-                    .strip_prefix("file:")
-                    .or_else(|| specifier.strip_prefix("link:"))
-                    .map(str::to_owned);
+                let local_path = web_local_path(specifier).map(str::to_owned);
                 dependencies.push(RawDependency {
                     specifier: name.clone(),
                     version: None,
@@ -2119,11 +2135,9 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .as_ref()
                         .map(|_| AnalysisDependencyKind::LocalPath)
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
+                    external_hint: local_path.is_none() && !specifier.starts_with("workspace:"),
                     local_path,
                     evidence_path: path.to_owned(),
-                    external_hint: !specifier.starts_with("workspace:")
-                        && !specifier.starts_with("file:")
-                        && !specifier.starts_with("link:"),
                 });
             }
         }
@@ -2348,15 +2362,14 @@ fn resolve_manifest_dependency(
         target = match manifest.adapter {
             AnalysisAdapter::Rust => manifest_to_package_id.get(&manifest_path).cloned(),
             AnalysisAdapter::Go => manifest_to_go_module_id.get(&manifest_path).cloned(),
+            // Members of a workspace also list its root manifest, so compare
+            // the directory. A root without sources stays unknown: its exports
+            // can lead to any member.
             AnalysisAdapter::Web => units
                 .iter()
                 .find(|unit| {
-                    unit.adapter == AnalysisAdapter::Web
-                        && unit.kind == AnalysisUnitKind::WebProject
-                        && unit
-                            .manifest_paths
-                            .iter()
-                            .any(|path| path == &manifest_path)
+                    unit.kind == AnalysisUnitKind::WebProject
+                        && unit.unit_root == parent_directory(&manifest_path)
                 })
                 .map(|unit| unit.id.clone()),
         };
