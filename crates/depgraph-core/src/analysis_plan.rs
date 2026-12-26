@@ -24,6 +24,9 @@ use crate::{config::Config, repository_inventory::build_repository_file_inventor
 mod import_tests;
 mod web_imports;
 mod web_resolution;
+mod workspace_globs;
+
+use workspace_globs::{workspace_globs, workspace_includes, workspace_may_include};
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
 pub const ANALYSIS_UNIT_WORKER_CONTRACT_VERSION: &str = "depgraph-analysis-unit-v1";
@@ -1995,6 +1998,12 @@ fn attach_web_workspace_manifests(
             entry.0 = manifest;
         }
     }
+    let workspaces = workspaces
+        .into_iter()
+        .map(|(root, (manifest, paths))| {
+            (root, (workspace_globs(&manifest.workspace_members), paths))
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut scopes = BTreeMap::new();
     for unit in units
         .iter_mut()
@@ -2004,7 +2013,7 @@ fn attach_web_workspace_manifests(
             .iter()
             .filter(|(root, _)| is_within(&unit.unit_root, root))
             .max_by_key(|(root, _)| root.len());
-        let Some((root, (workspace, paths))) = owner else {
+        let Some((root, (globs, paths))) = owner else {
             scopes.insert(unit.id.clone(), unit.unit_root.clone());
             continue;
         };
@@ -2017,47 +2026,18 @@ fn attach_web_workspace_manifests(
                 .strip_prefix(&(root.clone() + "/"))
                 .unwrap_or_default()
         };
-        if relative == REPOSITORY_ROOT
-            || web_workspace_includes(&workspace.workspace_members, relative)
-        {
-            scopes.insert(unit.id.clone(), root.clone());
+        let is_member = relative == REPOSITORY_ROOT || workspace_includes(globs, relative);
+        let scope = if is_member { root } else { &unit.unit_root };
+        scopes.insert(unit.id.clone(), scope.clone());
+        // A pattern that was not applied may select this package, so its
+        // result depends on the declaration too.
+        if is_member || workspace_may_include(globs, relative) {
             unit.manifest_paths.extend(paths.iter().cloned());
             unit.manifest_paths.sort();
             unit.manifest_paths.dedup();
-        } else {
-            scopes.insert(unit.id.clone(), unit.unit_root.clone());
         }
     }
     scopes
-}
-
-fn web_workspace_includes(patterns: &[String], path: &str) -> bool {
-    let matches = |pattern: &str| {
-        if let Some(open) = pattern.find('{')
-            && let Some(close) = pattern[open..].find('}')
-        {
-            let close = open + close;
-            pattern[open + 1..close].split(',').any(|choice| {
-                glob_matches(
-                    &format!(
-                        "{}{}{}",
-                        &pattern[..open],
-                        choice.trim(),
-                        &pattern[close + 1..]
-                    ),
-                    path,
-                )
-            })
-        } else {
-            glob_matches(pattern, path)
-        }
-    };
-    patterns
-        .iter()
-        .any(|pattern| !pattern.starts_with('!') && matches(pattern))
-        && !patterns
-            .iter()
-            .any(|pattern| pattern.strip_prefix('!').is_some_and(matches))
 }
 
 fn add_web_workspace_members(
@@ -4244,6 +4224,38 @@ mod tests {
     }
 
     #[test]
+    fn an_ignored_workspace_pattern_keeps_the_declaration_as_an_input() -> Result<()> {
+        for (pattern, reads_declaration) in [
+            ("packages/@(a|b)", true),
+            ("!packages/@(a|b)", false),
+            ("apps/*", false),
+        ] {
+            let root = tempfile::tempdir()?;
+            let package = root.path().join("packages/a");
+            fs::create_dir_all(&package)?;
+            fs::write(package.join("package.json"), r#"{"name":"a"}"#)?;
+            fs::write(package.join("index.ts"), "export const value = 42;\n")?;
+            fs::write(
+                root.path().join("pnpm-workspace.yaml"),
+                format!("packages:\n  - '{pattern}'\n"),
+            )?;
+            let plan = discover_analysis_plan(root.path(), &Config::default(), &input())?;
+            let unit = plan
+                .units
+                .iter()
+                .find(|unit| unit.unit_root == "packages/a" && unit.is_executable())
+                .context("packages/a has no unit")?;
+            assert_eq!(
+                unit.manifest_paths
+                    .contains(&"pnpm-workspace.yaml".to_owned()),
+                reads_declaration,
+                "{pattern}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nested_pnpm_scopes_bind_all_members_and_isolate_names_and_inputs() -> Result<()> {
         let root = tempfile::tempdir()?;
         fs::write(
@@ -4364,13 +4376,11 @@ mod tests {
 catalog: {}
 "#,
         )?;
-        assert!(web_workspace_includes(&patterns, "packages/shared"));
-        assert!(web_workspace_includes(
-            &patterns,
-            "packages/with\"quote/lib"
-        ));
-        assert!(web_workspace_includes(&patterns, "packages/with,comma/lib"));
-        assert!(!web_workspace_includes(&patterns, "packages/excluded"));
+        let globs = workspace_globs(&patterns);
+        assert!(workspace_includes(&globs, "packages/shared"));
+        assert!(workspace_includes(&globs, "packages/with\"quote/lib"));
+        assert!(workspace_includes(&globs, "packages/with,comma/lib"));
+        assert!(!workspace_includes(&globs, "packages/excluded"));
         assert!(!glob_matches("packages/shared", "packages/not-shared"));
         assert!(glob_matches(
             "packages/**/src/*",
