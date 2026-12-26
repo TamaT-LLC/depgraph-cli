@@ -106,6 +106,8 @@ export interface TypeScriptStaticConfig {
   paths: Readonly<Record<string, readonly string[]>>;
   /** User-declared safe path patterns; worker-internal package mappings excluded. */
   pathMappings?: number;
+  /** Relative to the repository. */
+  rootDirs?: readonly string[];
 }
 
 export interface TypeScriptAnalysisOptions {
@@ -901,6 +903,7 @@ async function analyzeTypeScriptProjectInner(
         pattern,
         replacements.map((replacement) => compilerPathReplacement(replacement, options.externalDeclarations)),
       ])),
+      rootDirs: (staticConfig.rootDirs ?? []).map((directory) => `./${directory}`),
       plugins: [],
       skipLibCheck: true,
       target: "esnext",

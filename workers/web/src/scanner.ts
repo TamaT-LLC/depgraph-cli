@@ -1517,31 +1517,39 @@ function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencyS
   return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
 }
 
+/** Identifies what a specifier means in one file. */
+function importKey(relativePath: string, moduleSpecifier: string | null): string {
+  return JSON.stringify([relativePath, moduleSpecifier]);
+}
+
 /** When no import of a specifier is certain and none can lead to a package, a call through its binding leads to no package either. */
 function withoutCallsToImpossiblePackages(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
-  const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
-  const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
+  const imports = Map.groupBy(sites, (site) => importKey(site.evidence.relativePath, site.moduleSpecifier));
   // Only the modules that no import settles, with the reason of the first one.
   const uncertain = new Map([...imports]
     .filter(([, ofModule]) => ofModule.every((site) => isUncertainWithoutPackage(site) && namesNoPackage(site)))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
-    const reason = isCallToAssumedPackage(call) ? uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
+    const reason = isCallToAssumedPackage(call) ? uncertain.get(importKey(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
     if (reason === undefined) return call;
-    return {
-      ...call,
-      dispatch: "dynamic",
-      status: "unresolved",
-      precision: "heuristic",
-      reason,
-      targets: [{ kind: "unknown" }],
-      targetConditions: [call.condition],
-      evidence: { ...call.evidence, targetBasis: "unresolved" },
-    };
+    return unresolvedCall(call, reason);
   });
+}
+
+function unresolvedCall(call: TypeScriptRawCallSite, reason: string | null): TypeScriptRawCallSite {
+  return {
+    ...call,
+    dispatch: "dynamic",
+    status: "unresolved",
+    precision: "heuristic",
+    reason,
+    targets: [{ kind: "unknown" }],
+    targetConditions: [call.condition],
+    evidence: { ...call.evidence, targetBasis: "unresolved" },
+  };
 }
 
 async function refineTypeScriptDependencyDelta(
@@ -1561,6 +1569,8 @@ async function refineTypeScriptDependencyDelta(
     proof.definitionKeys,
   ]));
   const refined: TypeScriptRawDependencySite[] = [];
+  // The compiler may have read another file for these imports.
+  const suffixedImports = new Set<string>();
   for (const site of delta.sites) {
     const source = sources.get(site.evidence.relativePath);
     if (source === undefined || !site.evidence.occurrenceKind) {
@@ -1614,6 +1624,7 @@ async function refineTypeScriptDependencyDelta(
       ...(effectiveResolutionMode === null ? {} : { resolutionMode: effectiveResolutionMode }),
       evidence: syntaxEvidence(source, site.evidence.relativePath, site.evidence.startOffset, site.evidence.endOffset),
     }, absoluteSource, owner));
+    if (resolution.needsModuleSuffix) suffixedImports.add(importKey(site.evidence.relativePath, site.moduleSpecifier));
     if (resolution.targetConditions !== undefined && resolution.targetConditions.length !== resolution.targets.length) {
       throw new Error("TypeScript module resolution target conditions do not align with targets");
     }
@@ -1821,7 +1832,12 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined, calls: withoutCallsToImpossiblePackages(delta.calls, refined) };
+  const calls = withoutCallsToImpossiblePackages(delta.calls, refined).map((call) => (
+    suffixedImports.has(importKey(call.evidence.relativePath, call.moduleSpecifier)) && !call.targets.some(isProvenExternal)
+      ? unresolvedCall(call, "tsconfig_module_suffix_not_followed")
+      : call
+  ));
+  const result = { ...delta, sites: refined, calls };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,
