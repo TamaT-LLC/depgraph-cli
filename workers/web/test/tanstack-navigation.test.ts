@@ -195,25 +195,27 @@ test("follows a link that createLink makes, also through a component and another
       export const LoginLink = (props: any) => <Created {...props} to="/login" />;
       export const FixedLink = (props: any) => <Created {...props} from="/posts/$id" />;
       export const OwnFrom = ({ from, ...rest }: any) => <Created title={from} {...rest} />;
+      export const Either = (props: any) => props.admin ? <Created from="/team/edit" {...props} /> : <Created from="/posts/$id" {...props} />;
       export const Menu = (props: any) => <ul>{props.items.map((props: any) => <Created {...props} />)}</ul>;
       export const PostLink = (props: any) => <Created from="/posts/$id" {...props} />;
     `,
     "src/ui/index.ts": 'export * from "./link";',
     "src/nav.tsx": `
-      import { AdminLink, AppLink, FixedLink, LoginLink, Menu, Other, OwnFrom, PostLink, RestLink, Tile } from "./ui";
+      import { AdminLink, AppLink, Either, FixedLink, LoginLink, Menu, Other, OwnFrom, PostLink, RestLink, Tile } from "./ui";
       export function App() { return <AppLink to="/login" />; }
       export function Rest() { return <RestLink to="/posts">x</RestLink>; }
       export function Admin() { return <AdminLink to="/posts" />; }
       export function Login() { return <LoginLink to="/posts" />; }
       export function Fixed() { return <FixedLink from="/login" to=".." />; }
       export function Own() { return <OwnFrom from="/posts/$id" to=".." />; }
+      export function Both() { return <><Either to=".." /><Either to="/login" /></>; }
       export function List() { return <Menu to="/login" items={[]} />; }
       export function Up() { return <PostLink to=".." />; }
       export function Tiled() { return <Tile to="/login" linkProps={{ to: "/posts" }} />; }
       export function Plain() { return <Other to="/login" />; }
     `,
   });
-  assert.deepEqual(navigations(model), ["App -> /login", "Rest -> /posts", "Up -> /posts", "anonymous function -> /login", "anonymous function -> ?"]);
+  assert.deepEqual(navigations(model), ["App -> /login", "Both -> /login", "Both -> ?", "Rest -> /posts", "Up -> /posts", "anonymous function -> /login", "anonymous function -> ?"]);
 });
 
 test("reads linkOptions where they are used", async (context) => {
@@ -261,6 +263,8 @@ test("a variable navigates only in the function that has it", async (context) =>
       export function second(go: (options: { to: string }) => void) { go({ to: "/posts" }); }
       export function third() { const go = (options: { to: string }) => options; return go({ to: "/posts" }); }
       const tab = { to: "/login" };
+      const lastOf = ([, value]: [string, string]) => value;
+      lastOf(["a", "b"]);
       export function loop(tabs: Array<typeof tab>) { const go = useNavigate(); for (const tab of tabs) go(tab); }
       export function choice(kind: string) { const go = useNavigate(); switch (kind) { case "a": const tab = { to: "/posts" }; go(tab); } }
     `,

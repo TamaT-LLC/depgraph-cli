@@ -11,6 +11,7 @@ import {
   isJsxOpeningElement,
   isJsxSelfClosingElement,
   isJsxSpreadAttribute,
+  isObjectBindingPattern,
   isObjectLiteralExpression,
   isPropertyAccessExpression,
   isPropertyAssignment,
@@ -157,6 +158,8 @@ const DESTINATION_OPTIONS: ReadonlySet<string> = new Set(["to", "from", "mask", 
 /** `props`, or `rest` of `{ size, ...rest }`. With `{ to, ...rest }` the component decides about the destination itself. */
 function passedName(parameter: BindingName): string[] {
   if (isIdentifier(parameter)) return [parameter.text];
+  // The elements of `([, value]) => value` can lack a name.
+  if (!isObjectBindingPattern(parameter)) return [];
   const elements = [...parameter.elements].filter(isBindingElement);
   if (elements.some(({ propertyName: taken, name }) => DESTINATION_OPTIONS.has(propertyName(taken ?? name!) ?? ""))) return [];
   return elements.filter(({ dotDotDotToken }) => dotDotDotToken).flatMap(({ name }) => boundNames(name!));
@@ -262,14 +265,15 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     const role = maker && MADE_ROLES.get(maker.role);
     return role ? { role, origin: originOf(relativePath, argumentItems(call), maker) } : null;
   };
-  /** The tool of `(props) => <CreatedLink {...props} />`. */
-  const componentTool = (relativePath: string, component: Expression): Tool | null => (
-    elementsWithPassedProperties(component)
+  /** The tool of `(props) => <CreatedLink {...props} />`. With two links the origin depends on the one that it renders. */
+  const componentTool = (relativePath: string, component: Expression): Tool | null => {
+    const links = elementsWithPassedProperties(component)
       .filter(({ laterItems }) => ![...DESTINATION_OPTIONS].some((name) => statedOption(relativePath, laterItems, name)))
       .map(({ element }) => ({ element, tool: toolOf({ relativePath, expression: element.tagName as Expression }) }))
       .filter(({ tool }) => tool?.role === "link")
-      .map(({ element, tool }): Tool => ({ role: "link", origin: originOf(relativePath, jsxItems(element), tool!) }))[0] ?? null
-  );
+      .map(({ element, tool }): Tool => ({ role: "link", origin: originOf(relativePath, jsxItems(element), tool!) }));
+    return links.length > 1 ? { role: "link", origin: { kind: "unknown" } } : links[0] ?? null;
+  };
   function toolOf({ relativePath, expression }: Located): Tool | null {
     const value = withoutTypes(expression);
     if (isIdentifier(value)) return readOnce(value, () => namedTool(relativePath, value));
