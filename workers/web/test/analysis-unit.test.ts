@@ -106,7 +106,7 @@ test("assigned TanStack configuration retains virtual routes without native depe
   const config = "apps/router/vite.config.ts";
   const request = parseAnalysisUnitRequest({
     contract_version: "depgraph-analysis-unit-v2", unit_id: "web:router", adapter: "web",
-    unit_root: "apps/router", source_paths: [source], context_paths: [source],
+    unit_root: "apps/router", source_paths: [source], context_paths: [source, config],
     auxiliary_paths: ["apps/router/package.json", config, "package.json"],
     stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
     context_fingerprint: "c".repeat(64),
@@ -120,10 +120,72 @@ test("assigned TanStack configuration retains virtual routes without native depe
   assert.ok(registration?.evidence.some((item) => item.path === config));
   assert.equal(model.sites.some((site) => site.evidence.some((item) => item.path === config
     && item.extractor === "typescript-native-typechecker")), false);
-  const sibling = await scan(root, files, [], undefined, parseAnalysisUnitRequest({
-    ...request, chunk_id: "chunk-1", chunk_index: 1, auxiliary_paths: [],
-  }));
+  const siblingRequest = { ...request, chunk_id: "chunk-1", chunk_index: 1, auxiliary_paths: [] };
+  const sibling = await scan(root, files, [], undefined, parseAnalysisUnitRequest(siblingRequest));
   assert.equal(sibling.nodes.some((node) => node.properties.route_kind === "tanstack-virtual-route"), false);
+  // The core joins the batches of a unit only when they compiled the same project.
+  assert.deepEqual([model, sibling].map((batch) => batch.typeScriptProject.rootFiles), [2, 2]);
+  assert.equal(sibling.files.some((file) => file.path === config), false);
+  const missingRelations = "relations_between_source_batches_not_emitted";
+  const whole = await scan(root, files, [], undefined, parseAnalysisUnitRequest({ ...request, chunk_count: 1 }));
+  assert.deepEqual([model, whole].map((batch) => batch.frameworkSemantic.completionLedger
+    .map((entry) => [entry.framework, entry.reasons.includes(missingRelations)])), [[["tanstack-router", true]], [["tanstack-router", false]]]);
+});
+
+test("a Router package without route files names the Router in each batch that uses it", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-router-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const sources = {
+    "link.tsx": 'import { Link } from "@tanstack/react-router";\nexport const Nav = () => <Link to="/about" />;\n',
+    "plain.ts": "export const plain = 1;\n",
+    "router.ts": 'import { createRootRoute, createRoute } from "@tanstack/react-router";\n'
+      + "const root = createRootRoute();\n"
+      + 'const about = createRoute({ getParentRoute: () => root, path: "/about" });\n'
+      + "export const tree = root.addChildren([about]);\n",
+  };
+  const config = 'export default { virtualRouteConfig: { type: "root", children: [] } };\n';
+  await writeFile(path.join(root, "package.json"), '{"name":"app","dependencies":{"@tanstack/react-router":"1.0.0"}}');
+  await writeFile(path.join(root, "vite.config.ts"), config);
+  for (const [name, source] of Object.entries(sources)) await writeFile(path.join(root, name), source);
+  const files = await walkFiles(root);
+  const batch = async (sourcePaths: string[], chunkIndex: number, chunkCount: number) => {
+    const model = await scan(root, files, [], undefined, parseAnalysisUnitRequest({
+      contract_version: "depgraph-analysis-unit-v2", unit_id: "web:app", adapter: "web",
+      unit_root: ".", source_paths: sourcePaths, context_paths: [...Object.keys(sources), "vite.config.ts"],
+      auxiliary_paths: chunkIndex === 0 ? ["vite.config.ts"] : [],
+      stage: "semantic", chunk_id: `chunk-${chunkIndex}`, chunk_index: chunkIndex, chunk_count: chunkCount,
+      context_fingerprint: "c".repeat(64),
+    }));
+    return {
+      frameworks: model.detectedFrameworks,
+      status: model.frameworkSemantic.status,
+      reported: model.coverage.reasons.includes("framework_semantic_incomplete"),
+      routes: model.nodes.filter((node) => node.kind === "route").map((node) => node.properties.route_kind).sort(),
+      links: model.sites.filter((site) => site.kind === "navigates_to").map((site) => site.resolution_status),
+    };
+  };
+  const router = { frameworks: ["tanstack-router"], status: "emitted", reported: true };
+  const codeRoutes = ["tanstack-code-root-route", "tanstack-code-route"];
+  const virtualRoutes = ["tanstack-virtual-root-route"];
+  assert.deepEqual(await batch(Object.keys(sources), 0, 1), { ...router, routes: [...codeRoutes, ...virtualRoutes], links: ["resolved"] });
+  assert.deepEqual(await batch(["link.tsx"], 0, 3), { ...router, routes: virtualRoutes, links: ["unresolved"] });
+  assert.deepEqual(await batch(["plain.ts"], 1, 3), { frameworks: [], status: "not-emitted", reported: false, routes: [], links: [] });
+  assert.deepEqual(await batch(["router.ts"], 2, 3), { ...router, routes: codeRoutes, links: [] });
+});
+
+test("a context config that cannot declare Router routes stays out of the project", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-config-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, "package.json"), '{"name":"app","dependencies":{"react":"19.0.0"}}');
+  await writeFile(path.join(root, "vite.config.ts"), "export default {};\n");
+  await writeFile(path.join(root, "a.ts"), "export const a = 1;\n");
+  const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:app", adapter: "web",
+    unit_root: ".", source_paths: ["a.ts"], context_paths: ["a.ts", "vite.config.ts"], auxiliary_paths: ["vite.config.ts"],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1,
+    context_fingerprint: "c".repeat(64),
+  }));
+  assert.equal(model.typeScriptProject.rootFiles, 1);
 });
 
 test("an isolated Astro endpoint obtains its own export proof without another import site", async () => {

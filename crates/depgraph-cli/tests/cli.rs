@@ -11018,6 +11018,136 @@ fn scan_text_reports_unit_reasons_and_examples() {
     assert!(!rescanned.contains("re-run "), "{rescanned}");
 }
 
+/// Only the batch that holds the routes detects the framework, and only one
+/// batch owns a config that can declare virtual routes.
+#[test]
+fn a_framework_package_split_into_source_batches_joins_into_one_profile() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    for (dependency, route, route_source, config, config_source, routes, reusable) in [
+        (
+            "next",
+            "app/page.tsx",
+            "export default function Page() { return null; }\n",
+            "next.config.ts",
+            "export default {};\n",
+            2,
+            2,
+        ),
+        (
+            "astro",
+            "src/pages/index.astro",
+            "<p>home</p>\n",
+            "astro.config.ts",
+            "export default {};\n",
+            2,
+            2,
+        ),
+        (
+            "@tanstack/react-router",
+            "src/routes/index.tsx",
+            "import { createFileRoute } from \"@tanstack/react-router\";\nexport const Route = createFileRoute(\"/\")({});\n",
+            "vite.config.ts",
+            "export default { virtualRouteConfig: { type: \"root\", children: [{ type: \"route\", path: \"virtual\", file: \"./src/lib/label.ts\" }] } };\n",
+            4,
+            0,
+        ),
+        (
+            "@tanstack/react-router",
+            "src/router.ts",
+            "import { createRootRoute } from \"@tanstack/react-router\";\nexport const root = createRootRoute();\nroot.addChildren([]);\n",
+            "vite.config.ts",
+            "export default {};\n",
+            1,
+            1,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let manifest = format!(
+            r#"{{"name":"site","private":true,"dependencies":{{"{dependency}":"1.0.0"}}}}"#
+        );
+        for (path, contents) in [
+            ("package.json", manifest.as_str()),
+            (config, config_source),
+            (route, route_source),
+            ("src/lib/label.ts", "export const label = \"a\";\n"),
+        ] {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        // Returns the semantic batches, whether the framework is complete, and the graph.
+        let scan = |max_unit_source_files: u32| {
+            fs::write(
+                root.path().join(".depgraph.toml"),
+                format!(
+                    "schema_version = 1\n[scan]\nmax_unit_source_files = {max_unit_source_files}\n"
+                ),
+            )
+            .unwrap();
+            let store = cache.path().join(format!("{max_unit_source_files}.sqlite"));
+            let scan = workers_scan(&worker, root.path(), &store, &["--no-cache"], 0);
+            let batches = scan.report["analysis"]["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|unit| unit["stage"] == "semantic")
+                .count();
+            let graph = scan.graph.unwrap();
+            let ids = ["nodes", "edges"].map(|records| {
+                graph[records]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|record| record["id"].as_str().unwrap().to_owned())
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
+            let framework_complete = !scan.report["coverage"]["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("framework_semantic_incomplete"));
+            let route_nodes = graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|node| node["kind"] == "route")
+                .count();
+            assert_eq!(route_nodes, routes, "{dependency}");
+            (batches, framework_complete, ids)
+        };
+        let (whole_batches, whole_complete, whole_graph) = scan(100);
+        let (split_batches, split_complete, split_graph) = scan(1);
+        assert_eq!((whole_batches, split_batches), (1, 2), "{dependency}");
+        // The Router package is not installed, so its scan is never complete.
+        assert_eq!(whole_complete, dependency != "@tanstack/react-router");
+        assert!(!split_complete, "{dependency}");
+        assert_eq!(split_graph, whole_graph, "{dependency}");
+
+        // The gap that the split itself causes does not re-run a batch, but the
+        // missing Router package re-runs the batches that use it.
+        let rescan = || {
+            workers_scan(
+                &worker,
+                root.path(),
+                &cache.path().join("rescan.sqlite"),
+                &[],
+                0,
+            )
+            .report
+        };
+        rescan();
+        let reused = rescan()["analysis"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|unit| unit["stage"] == "semantic" && unit["reused"] == true)
+            .count();
+        assert_eq!(reused, reusable, "{dependency}");
+    }
+}
+
 /// A file system error other than absence can hide a package that exists, so
 /// the semantic result of that run is not stored even when its incompleteness
 /// would otherwise be reusable.

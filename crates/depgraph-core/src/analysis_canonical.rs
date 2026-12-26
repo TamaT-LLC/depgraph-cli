@@ -577,9 +577,10 @@ fn rewrite_profile_references(value: &mut Value, aliases: &BTreeMap<String, Stri
 }
 
 /// Merge attestations carried by different slices of one logical profile. All
-/// known configuration and identity fields must remain identical. Bounded
-/// failure fallbacks are treated as unknown, while incomplete attestations in
-/// either slice remain incomplete after joining.
+/// known configuration and identity fields must remain identical, except that
+/// Web slices contribute the frameworks they detected. Bounded failure
+/// fallbacks are treated as unknown, while incomplete attestations in either
+/// slice remain incomplete after joining.
 pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> Result<()> {
     ensure!(
         previous["properties"]["analysis_unit_contract"] == V2
@@ -622,6 +623,10 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
         "typescript_path_mappings",
         "typescript_standard_library_files",
     ];
+    // Each Web slice names only the frameworks of its own ledger, so a slice
+    // without routes lists fewer than its siblings.
+    let has_ledger = |profile: &Value| profile["properties"].get(OBSERVATIONS[2]).is_some();
+    let joins_framework_features = has_ledger(previous) && has_ledger(incoming);
     let mut left_axes = previous.clone();
     let mut right_axes = incoming.clone();
     for profile in [&mut left_axes, &mut right_axes] {
@@ -641,6 +646,9 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
             properties.remove(key);
         }
         properties.remove(TYPESCRIPT_PROJECT_METADATA_AVAILABLE);
+        if joins_framework_features {
+            remove_profile_field(profile, "features");
+        }
     }
     for key in ["features", "package_manager", "lockfile"] {
         if failed_project_metadata_fallback(previous, key, &previous_metadata)
@@ -671,6 +679,15 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
             properties.insert(key.into(), value);
         }
         return Ok(());
+    }
+    if joins_framework_features {
+        let features = [&previous["features"], &incoming["features"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<BTreeSet<_>>();
+        incoming["features"] = json!(features);
     }
     let left = &previous["properties"];
     let right = &incoming["properties"];
@@ -920,15 +937,17 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct FrameworkLedgerEntry {
+pub(crate) struct FrameworkLedgerEntry {
     framework: String,
     required_capabilities: BTreeSet<String>,
     emitted_capabilities: BTreeSet<String>,
     status: String,
-    reasons: BTreeSet<String>,
+    pub(crate) reasons: BTreeSet<String>,
 }
 
-fn parse_framework_ledger(value: &Value) -> Result<BTreeMap<String, FrameworkLedgerEntry>> {
+pub(crate) fn parse_framework_ledger(
+    value: &Value,
+) -> Result<BTreeMap<String, FrameworkLedgerEntry>> {
     let text = value.as_str().context("framework ledger is missing")?;
     let entries: Vec<FrameworkLedgerEntry> = serde_json::from_str(text)?;
     let mut result = BTreeMap::new();
@@ -1229,6 +1248,64 @@ mod tests {
         assert_eq!(
             joined["properties"]["web_framework_completeness_status"],
             "complete"
+        );
+        let slice = |frameworks: &[&str]| {
+            let ledger = frameworks
+                .iter()
+                .map(|framework| {
+                    json!({
+                        "framework":framework, "required_capabilities":[framework],
+                        "emitted_capabilities":[framework], "status":"complete", "reasons":[],
+                    })
+                })
+                .collect::<Vec<_>>();
+            let (status, completeness) = if frameworks.is_empty() {
+                ("not-emitted", "not-detected")
+            } else {
+                ("emitted", "complete")
+            };
+            let mut slice = profile(status, completeness, json!(ledger));
+            slice["features"] = json!(frameworks);
+            slice
+        };
+        let expected = slice(&["astro", "next"]);
+        let (astro, next, plain) = (slice(&["astro"]), slice(&["next"]), slice(&[]));
+        for order in [
+            [&next, &plain, &astro],
+            [&astro, &next, &plain],
+            [&plain, &astro, &next],
+        ] {
+            let mut joined = order[0].clone();
+            for incoming in &order[1..] {
+                let mut incoming = (*incoming).clone();
+                merge_logical_profile(&joined, &mut incoming)?;
+                joined = incoming;
+            }
+            assert_eq!(joined["features"], expected["features"]);
+            for key in [
+                "web_framework_semantic_status",
+                "web_framework_completeness_status",
+                "web_framework_completeness_ledger",
+            ] {
+                assert_eq!(
+                    joined["properties"][key], expected["properties"][key],
+                    "{key}"
+                );
+            }
+        }
+        let without_ledger = |frameworks: &[&str]| {
+            let mut slice = slice(frameworks);
+            slice["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("web_framework_completeness_ledger");
+            slice
+        };
+        let error = merge_logical_profile(&without_ledger(&["next"]), &mut without_ledger(&[]))
+            .expect_err("features without a ledger are configuration");
+        assert!(
+            error.to_string().contains("configuration changed"),
+            "{error}"
         );
         let mut forward = incomplete.clone();
         merge_logical_profile(&complete, &mut forward)?;

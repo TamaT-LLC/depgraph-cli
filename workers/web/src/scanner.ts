@@ -2496,15 +2496,25 @@ function projectAnalysisUnitFrameworkSemantic(
   return projectAnalysisUnitFrameworkSemanticStage(model, ownedFrameworks, nodes, sites, edges);
 }
 
+/** Static configs that can declare virtual routes. */
+const ROUTE_CONFIG_PATH = /(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
+
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
-  return new Set(unit.auxiliary_paths.filter((relative) => {
-    if (!/(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(relative)) return false;
+  return new Set([...unit.context_paths, ...unit.auxiliary_paths].filter((relative) => {
+    if (!ROUTE_CONFIG_PATH.test(relative)) return false;
     const dependencies = owningPackage(workspace, path.resolve(root, relative)).dependencies;
     const router = ["@tanstack/react-router", "@tanstack/router-core"].some((name) => dependencies.has(name));
     const start = ["@tanstack/start", "@tanstack/react-start"].some((name) => dependencies.has(name));
     return router && !start;
   }));
+}
+
+/** The sources one batch compiles. Of the route configs, only those of Router packages count. */
+function compilerScope(unit: AnalysisUnitRequest, contextConfigPaths: ReadonlySet<string>): Set<string> {
+  if (unit.stage === "syntax") return new Set(unit.source_paths);
+  const otherContextPaths = unit.context_paths.filter((relative) => !ROUTE_CONFIG_PATH.test(relative));
+  return new Set([...unit.source_paths, ...otherContextPaths, ...contextConfigPaths]);
 }
 
 function astroEndpointExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
@@ -3051,10 +3061,12 @@ export async function scan(
     routeEntriesByFile.set(absolute, entries);
   }
   const routeFiles = new Set(routeEntriesByFile.keys());
-  const analysisContextPaths = analysisUnit === null ? null : new Set(analysisUnit.context_paths);
   const analysisSourcePaths = analysisUnit === null ? null : new Set(analysisUnit.source_paths);
   const analysisAuxiliaryPaths = analysisUnit === null ? null : new Set(analysisUnit.auxiliary_paths);
-  const frameworkConfigPaths = tanStackRouterConfigPaths(root, workspace, analysisUnit);
+  // Every batch of a unit compiles the same configs, because the core joins only
+  // batches that agree on the project. One of them emits the configs.
+  const contextConfigPaths = tanStackRouterConfigPaths(root, workspace, analysisUnit);
+  const frameworkConfigPaths = new Set([...contextConfigPaths].filter((relative) => analysisAuxiliaryPaths?.has(relative)));
   const discoveredSourceFiles = allFiles
     .filter((file) => PARSED_EXTENSIONS.has(path.extname(file).toLowerCase()) || routeFiles.has(path.resolve(file)));
   const requestedSourceFiles = analysisUnit === null
@@ -3083,12 +3095,12 @@ export async function scan(
   const sourceCache = new Map<string, string | null>();
   const compilerSources = new Map<string, string>();
   const astroSources = new Map<string, string>();
-  const compilerScopePaths = analysisUnit?.stage === "syntax" ? analysisSourcePaths : analysisContextPaths;
+  const compilerScopePaths = analysisUnit === null ? null : compilerScope(analysisUnit, contextConfigPaths);
   const compilerFiles = sourceFiles.filter((file) => {
     if (!TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase())) return false;
     if (compilerScopePaths === null) return true;
     const relative = normalizeRelative(path.relative(root, file));
-    return compilerScopePaths.has(relative) || frameworkConfigPaths.has(relative);
+    return compilerScopePaths.has(relative);
   });
   const scanFiles = analysisUnit === null
     ? sourceFiles
@@ -3635,13 +3647,16 @@ export async function scan(
     }
   }
   const tanstackRouterEntries = outputRouteEntries.filter((entry) => entry.framework === "tanstack-router");
-  if (tanstackRouterEntries.length > 0 || frameworkConfigPaths.size > 0) {
+  // Virtual and code-based routes need no route file, so only the collector can
+  // tell whether a package with a route config has them.
+  let routerFound = tanstackRouterEntries.length > 0;
+  if (routerFound || contextConfigPaths.size > 0) {
     frameworkAttempted = true;
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
         const result = collectTanStackRouterSemanticDelta({
           entries: tanstackRouterEntries,
-          configurationPaths: frameworkConfigPaths,
+          configurationPaths: contextConfigPaths,
           sources: compilerSources,
           sourceFiles: new Map([...nativeTypeScript.semanticSourceFiles, ...nativeTypeScript.frameworkConfigSourceFiles]),
           definitions: nativeTypeScript.definitionGraph,
@@ -3651,7 +3666,9 @@ export async function scan(
           unknownTarget: () => graph.unknownNode(),
         });
         mergeFrameworkResult("tanstack-router", result);
+        routerFound ||= result.delta.nodes.length + result.delta.sites.length + result.diagnostics.length > 0;
       } catch (error) {
+        routerFound = true;
         markFrameworkIssue("tanstack-router", "collector_delta_discarded");
         graph.addDiagnostic({
           severity: "warning",
@@ -3714,6 +3731,12 @@ export async function scan(
       });
     }
   }
+  const ledgerFrameworks = routerFound ? [...routeDiscovery.frameworks, "tanstack-router"] : routeDiscovery.frameworks;
+  // A batch sees only its own routes, so it cannot relate its files to the routes
+  // of another batch, such as a route and its parent or a link and its route.
+  if (analysisUnit !== null && analysisUnit.chunk_count > 1) {
+    for (const framework of ledgerFrameworks) markFrameworkIssue(framework, "relations_between_source_batches_not_emitted");
+  }
   const emitted = [...emittedFrameworks].sort(compareUtf8);
   const typeScriptPrerequisiteReady = semanticGraphEmitted
     && nativeTypeScript.project.definitionGraphStatus === "ready"
@@ -3726,7 +3749,7 @@ export async function scan(
     emittedFrameworks: emitted,
     pendingFrameworks: routeDiscovery.frameworks.filter((framework) => !emittedFrameworks.has(framework)),
     ...buildFrameworkCompleteness(
-      routeDiscovery.frameworks,
+      ledgerFrameworks,
       emittedFrameworks,
       frameworkIssues,
       typeScriptPrerequisiteReady,
@@ -3930,11 +3953,10 @@ export async function scan(
   };
   const ownedFrameworks = analysisUnit === null
     ? new Set<string>()
-    : new Set(
-      outputRouteEntries
-        .filter((entry) => analysisUnit.source_paths.includes(entry.relativeFile))
-        .map((entry) => entry.framework),
-    );
+    : new Set([
+      ...outputRouteEntries.map((entry) => entry.framework),
+      ...(routerFound ? ["tanstack-router"] : []),
+    ]);
   const projectedModel = analysisUnit === null
     ? model
     : {

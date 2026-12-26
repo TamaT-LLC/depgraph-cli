@@ -424,6 +424,17 @@ leg of full CI. These public regressions supplement the original-target completi
 The Web integration fixture also checks projects with several frameworks.
 Each source-batch profile declares only the frameworks in its projected
 completeness ledger; TypeChecker counters exclude framework-specific records.
+Joining the batches of a split package takes the union of their frameworks.
+A framework collector runs only in batches with a route of that framework; the
+TanStack Router collector also runs in every batch of a package with a route
+config, because virtual and code-based routes need no route file. Each batch
+sees only its own routes. A relation to a route of another batch is missing or
+unresolved, links and server functions in a batch without a collector are
+missing, a code-based route is missing when another batch registers it, a
+generated route tree can add generated-only routes, and a batch whose framework
+records name a file of another batch discards them with a diagnostic. The basic
+route nodes of route files remain. Every batch of a split package that has
+framework records therefore reports an incomplete ledger.
 An incomplete framework ledger prevents semantic-complete coverage and keeps
 its diagnostic reason. Nested units accept repository-root workspace manifests
 while rejecting sibling manifests and traversal paths. The worker, core, and
@@ -436,6 +447,8 @@ semantic batch, including batches without a file route.
 Assigned TanStack configuration ASTs remain available to the virtual route
 collector within the existing AST budget, without adding native dependency
 occurrences from auxiliary files or emitting their routes in sibling batches.
+Sibling batches receive the same configurations in `context_paths` and compile
+them, because only batches that report the same TypeScript project can be joined.
 Build observations select the matching framework semantic profile among v2
 logical units; syntax and unrelated framework profiles are excluded, while
 multiple matching semantic parents still reject the observation.

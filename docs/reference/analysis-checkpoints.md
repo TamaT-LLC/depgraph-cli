@@ -133,7 +133,10 @@ stored as a **partial** checkpoint only when all of the following hold:
   `typescript_emitted_semantic_diagnostics_present`,
   `typescript_semantic_diagnostics_present` and
   `unresolved_dependency_sites`. These reasons depend only on the inputs the
-  key binds.
+  key binds. `framework_semantic_incomplete` is also allowed when the only
+  reason in the framework ledger is
+  `relations_between_source_batches_not_emitted`, which every framework batch
+  of a split package has.
 - No diagnostic's code or `reason` property mentions a failure (such as
   `web.file_read_failed`), a limit, a budget, a timeout, truncation (other
   than the sorted TypeScript diagnostic emission cap) or an unreadable file. The worker keeps at most 128 external declaration issues
