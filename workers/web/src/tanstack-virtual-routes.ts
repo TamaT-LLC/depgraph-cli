@@ -1,7 +1,6 @@
 import path from "node:path";
 import {
   isArrayLiteralExpression,
-  isAsExpression,
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
@@ -16,7 +15,6 @@ import {
   isParameterDeclaration,
   isPropertyAccessExpression,
   isSpreadAssignment,
-  isSatisfiesExpression,
   isSpreadElement,
   isVariableDeclaration,
   isVariableStatement,
@@ -37,8 +35,8 @@ import {
   NodeFlags,
   SyntaxKind,
 } from "typescript/unstable/ast";
-import { literal, namedImports, propertyExpression, unwrap, visit } from "./tanstack-ast";
-import { exportedNames } from "./tanstack-module-names";
+import { literal, namedImports, propertyExpression, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { exportedNames, isStarExport } from "./tanstack-module-names";
 
 /** A segment such as `/(auth)`. */
 const ROUTE_GROUP = /(?:^|\/)\([^/]+\)(?=\/|$)/gu;
@@ -168,12 +166,6 @@ function topLevelConstants(sourceFile: SourceFile): Map<string, Expression> {
     .filter(([name]) => !ambiguous.has(name)));
 }
 
-/** Whether a statement can export any name: `export * from "./tree"` or `export const { routes } = trees`. */
-function exportsUnknownNames(statement: Statement): boolean {
-  if (isExportDeclaration(statement)) return !statement.exportClause;
-  return isVariableStatement(statement) && statement.declarationList.declarations.some(({ name }) => !isIdentifier(name));
-}
-
 /** The expressions that a file exports, by exported name. It is undefined when the file does not state it. */
 function exportedExpressions({ statements }: SourceFile, { constants }: VirtualRouteReader): Map<string, Expression | undefined> {
   const defaults = statements.filter(isExportAssignment).map(({ expression }) => ["default", expression] as const);
@@ -181,7 +173,7 @@ function exportedExpressions({ statements }: SourceFile, { constants }: VirtualR
     .flatMap(exportedNames)
     .map(([exportedName, source]) => [exportedName, typeof source === "string" ? constants.get(source) : undefined] as const);
   // The generator prefers this name, so another export is not chosen in its place.
-  const unknown = statements.filter(exportsUnknownNames).map(() => ["routes", undefined] as const);
+  const unknown = statements.filter(isStarExport).map(() => ["routes", undefined] as const);
   return new Map([...unknown, ...named, ...defaults]);
 }
 
@@ -201,11 +193,6 @@ function configuredExpressions(sourceFile: SourceFile): Expression[] {
     if (value && !namesFile(value)) configured.push(value);
   });
   return configured;
-}
-
-function withoutTypes(expression: Expression): Expression {
-  const value = unwrap(expression);
-  return isAsExpression(value) || isSatisfiesExpression(value) ? withoutTypes(value.expression) : value;
 }
 
 /** Follows constants of the same file to the value of an expression. */

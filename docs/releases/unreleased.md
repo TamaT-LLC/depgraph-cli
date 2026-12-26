@@ -41,7 +41,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## TanStack Start のサーバー関数の呼び出しを、公式の書き方でたどる
 
 - `~/fn/posts` のような別名の import と、`export { getPosts as listPosts } from "./posts"` や `export *` を通したサーバー関数の呼び出しからも、`rpc_call` を出します。これまでは、`./` や `../` で始まり、宣言のあるファイルを直接指す import だけを読み、ほかは診断も出さずに無視していました。ミドルウェアの import も同じです。
-- `loader: getPosts`、`beforeLoad: getPosts` のように関数をそのまま渡したルートと、`useServerFn(getPosts)` を使う部品からも、`rpc_call` を出します。`useQuery({ queryFn: getPosts })` のように、ほかの関数へ渡しただけのものは、呼ぶかどうか分からないので `rpc_call` にしません。
+- `loader: getPosts`、`loader: { handler: getPosts }`、`beforeLoad: getPosts` のように関数をそのまま渡したルートと、`useServerFn(getPosts)` を使う部品からも、`rpc_call` を出します。`useQuery({ queryFn: getPosts })` のように、ほかの関数へ渡しただけのものは、呼ぶかどうか分からないので `rpc_call` にしません。
 - `const authedFn = createServerFn().middleware([auth])` のように `handler` のない宣言は、サーバー関数を作るための関数として扱い、`server_function` のノードを出しません。これまでは、呼び出せるサーバー関数として出していました。
-- `authedFn({ method: "POST" }).handler(...)` のように作ったサーバー関数を出します。HTTP メソッド、バリデーター、ミドルウェアは、もとの `authedFn` のものを受け継ぎます。受け継いだミドルウェアへの `uses_middleware` は、条件 `tanstack.start.middleware_scope` の値が `handler-inherited` です。`.middleware()` を続けて何度か呼んだときは、すべてのミドルウェアを出します。
+- `authedFn({ method: "POST" }).handler(...)` のように作ったサーバー関数を出します。HTTP メソッド、バリデーター、ミドルウェアは、もとの `authedFn` のものを受け継ぎます。変数やスプレッドで渡した HTTP メソッドは、`GET` とみなさず、`http_method` を `null` にします。受け継いだミドルウェアへの `uses_middleware` は、条件 `tanstack.start.middleware_scope` の値が `handler-inherited` です。`.middleware()` を続けて何度か呼んだときは、すべてのミドルウェアを出します。
 - 大きなパッケージを複数の解析単位に分けたとき、別の単位にあるサーバー関数と `authedFn` はこれまでどおりたどれません。

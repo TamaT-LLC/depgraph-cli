@@ -56,6 +56,7 @@ test("a server function is found however a route takes it", async (context) => {
   const model = await scanApp(context, {
     ...route("relative", getPosts, "loader: () => getPosts()"),
     ...route("passed", getPosts, "loader: getPosts"),
+    ...route("handler", getPosts, 'loader: { handler: getPosts, staleReloadMode: "blocking" }'),
     ...route("guard", getPosts, "beforeLoad: getPosts"),
     ...route("alias", 'import { getPosts } from "~/fn/posts";', "loader: () => getPosts()"),
     ...route("extension", 'import { getPosts } from "../fn/posts.js";', "loader: () => getPosts()"),
@@ -64,9 +65,19 @@ test("a server function is found however a route takes it", async (context) => {
     ...route("query", `${getPosts} import { useQuery } from "@tanstack/react-query";`, "component: Query", "function Query() { useQuery({ queryFn: getPosts }); return null; }"),
   });
   assert.deepEqual(relations(model, "rpc_call"), [
-    "/alias -> getPosts", "/extension -> getPosts", "/guard -> getPosts", "/passed -> getPosts", "/relative -> getPosts", "Page -> getPosts",
+    "/alias -> getPosts", "/extension -> getPosts", "/guard -> getPosts", "/handler -> getPosts", "/passed -> getPosts", "/relative -> getPosts", "Page -> getPosts",
   ]);
   assert.deepEqual(startWarnings(model), []);
+});
+
+test("a server function that a code route takes is found", async (context) => {
+  const model = await scanApp(context, {
+    "src/router.ts": `import { createRootRoute, createRoute } from "@tanstack/react-router"; import { getPosts } from "./fn/posts";
+      const rootRoute = createRootRoute();
+      export const postsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/posts", loader: getPosts });
+      rootRoute.addChildren([postsRoute]);`,
+  });
+  assert.equal(relations(model, "rpc_call").length, 1);
 });
 
 test("a server function is found through the files that export it again", async (context) => {
@@ -83,10 +94,35 @@ test("a server function is found through the files that export it again", async 
     ...barrel("starred-default", 'export * from "./default";', "default as list"),
     ...barrel("cycle", 'export * from "./cycle-end";'),
     "src/barrel/cycle-end.ts": 'export * from "./cycle";',
+    // The name that a file declares hides that of `export *`.
+    ...barrel("function", 'export * from "./renamed"; export function list() { return []; }'),
+    ...barrel("pattern", 'export * from "./renamed"; export const { list } = { list: () => [] };'),
     ...barrel("private", 'import { getPosts } from "../fn/posts"; const list = getPosts; export const other = list;'),
   });
   assert.deepEqual(relations(model, "rpc_call"), ["/default -> getPosts", "/imported -> getPosts", "/renamed -> getPosts", "/star -> getPosts"]);
   assert.deepEqual(startWarnings(model), []);
+});
+
+test("many files that export each other are searched once", async (context) => {
+  const names = Array.from({ length: 14 }, (_, index) => `all${index}`);
+  const model = await scanApp(context, {
+    ...Object.fromEntries(names.map((name) => [`src/${name}.ts`, names.filter((other) => other !== name).map((other) => `export * from "./${other}";`).join("\n")])),
+    ...route("all", 'import { missing } from "../all0";', "loader: () => missing()"),
+  });
+  assert.deepEqual(relations(model, "rpc_call"), []);
+});
+
+test("a method that only running the code tells is not taken from the factory", async (context) => {
+  const model = await scanApp(context, {
+    "src/fn/methods.ts": `import { createServerFn } from "@tanstack/react-start"; const method = "GET"; const options = { method };
+      const post = createServerFn({ method: "POST" });
+      export const typed = post({ method: "GET" as const }).handler(async () => 1);
+      export const strict = post({ strict: false }).handler(async () => 1);
+      export const constant = post({ method }).handler(async () => 1);
+      export const spread = post({ ...options }).handler(async () => 1);
+      export const variable = post(options).handler(async () => 1);`,
+  });
+  assert.deepEqual(serverFunctions(model), [["constant", null], ["getPosts", "GET"], ["spread", null], ["strict", "POST"], ["typed", "GET"], ["variable", null]]);
 });
 
 test("a server function takes the method, the validator and the middleware of its factory", async (context) => {

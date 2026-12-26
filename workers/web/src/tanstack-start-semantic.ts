@@ -5,6 +5,7 @@ import {
   isCallExpression,
   isIdentifier,
   isObjectLiteralExpression,
+  isSpreadAssignment,
   isVariableStatement,
   NodeFlags,
   type CallExpression,
@@ -24,7 +25,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { literal, namedImports, propertyExpression, unwrap, visit } from "./tanstack-ast";
+import { literal, namedImports, propertyExpression, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, callChain, type CallChain, type ChainStep } from "./tanstack-call-chain";
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
@@ -45,6 +46,7 @@ import type { PackageRecord } from "./workspace";
 const FRAMEWORK = "tanstack-start" as const;
 const EXTRACTOR = "tanstack-start-static-adapter";
 const START_MODULES = new Set(["@tanstack/react-start", "@tanstack/start"]);
+const ROUTE_FACTORIES = new Set(["createFileRoute", "createRootRoute", "createRootRouteWithContext", "createRoute"]);
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
 
 type Span = {
@@ -134,6 +136,13 @@ function chainDeclarations(relativePath: string, sourceFile: SourceFile): ChainD
   }));
 }
 
+/** The functions that the router calls to load a route. `loader` can also be an object with a `handler`. */
+function routeHooks(options: ObjectLiteralExpression | null): Expression[] {
+  const loader = propertyExpression(options, "loader");
+  const handler = loader && isObjectLiteralExpression(loader) ? propertyExpression(loader, "handler") : loader;
+  return [handler, propertyExpression(options, "beforeLoad")].filter((value) => value !== null);
+}
+
 function stepNamed<Step extends ChainStep>(steps: readonly Step[], ...names: string[]): Step | undefined {
   return steps.findLast(({ name }) => names.includes(name));
 }
@@ -144,12 +153,23 @@ function optionsOf(step: ChainStep | undefined): ObjectLiteralExpression | null 
   return options && isObjectLiteralExpression(options) ? options : null;
 }
 
+function methodProperty(options: ObjectLiteralExpression): string | null | undefined {
+  const method = propertyExpression(options, "method");
+  return method ? literal(withoutTypes(method)) : undefined;
+}
+
+/** The method that one step states: undefined without one, null where only running the code tells it. */
+function statedMethod({ call: { arguments: [options] } }: ChainStep): string | null | undefined {
+  if (!options) return undefined;
+  const value = withoutTypes(options);
+  return isObjectLiteralExpression(value) && !value.properties.some(isSpreadAssignment) ? methodProperty(value) : null;
+}
+
 /** The last options with a method win: `authedFn({ method: "POST" })` changes the method of its factory. */
-function httpMethod(steps: readonly ChainStep[]): string {
-  const methods = steps
-    .filter(({ name }) => name === CALLED)
-    .map((step) => literal(propertyExpression(optionsOf(step), "method")));
-  return (methods.findLast((method) => method !== null) ?? "GET").toUpperCase();
+function httpMethod(steps: readonly ChainStep[]): string | null {
+  const methods = steps.filter(({ name }) => name === CALLED).map(statedMethod);
+  const last = methods.findLast((method) => method !== undefined);
+  return last === undefined ? "GET" : last && last.toUpperCase();
 }
 
 /** Each `middleware()` of a chain adds to those before it. */
@@ -167,7 +187,7 @@ function serverFunctionNode(
   symbol: GraphNode | null,
   relativePath: string,
   name: string,
-  method: string,
+  method: string | null,
   handler: GraphNode | null,
   validator: GraphNode | null,
   declarationSpan: Span,
@@ -650,12 +670,10 @@ export function collectTanStackStartSemanticDelta(
   const routerImports = new Map([...supportedSourceFiles].map(([relativePath, sourceFile]) => [relativePath, namedImports(sourceFile, ROUTER_MODULES)]));
   for (const { relativePath, root, steps } of chains) {
     const factory = routerImports.get(relativePath)?.get(root) ?? "";
-    if (!["createFileRoute", "createRootRoute", "createRootRouteWithContext"].includes(factory)) continue;
+    if (!ROUTE_FACTORIES.has(factory)) continue;
     const options = optionsOf(stepNamed(steps, CALLED));
-    for (const hook of ["loader", "beforeLoad"]) {
-      const value = propertyExpression(options, hook);
-      if (value) addRpcCall(relativePath, value, value);
-    }
+    for (const value of routeHooks(options)) addRpcCall(relativePath, value, value);
+    if (factory === "createRoute") continue;
     const server = propertyExpression(options, "server");
     const serverOptions = server && isObjectLiteralExpression(server) ? server : null;
     const middlewareExpression = propertyExpression(serverOptions, "middleware");

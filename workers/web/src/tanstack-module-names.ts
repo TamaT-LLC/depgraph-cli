@@ -1,16 +1,25 @@
 import {
   SyntaxKind,
+  isBindingElement,
+  isClassDeclaration,
+  isEnumDeclaration,
   isExportAssignment,
   isExportDeclaration,
+  isFunctionDeclaration,
   isIdentifier,
   isImportDeclaration,
   isNamedExports,
   isNamedImports,
   isStringLiteral,
   isVariableStatement,
+  type BindingName,
+  type ClassDeclaration,
+  type EnumDeclaration,
   type ExportDeclaration,
   type Expression,
+  type FunctionDeclaration,
   type ImportClause,
+  type Node,
   type SourceFile,
   type Statement,
 } from "typescript/unstable/ast";
@@ -69,26 +78,45 @@ function listedNames({ exportClause, moduleSpecifier }: ExportDeclaration): Arra
   });
 }
 
-function declaredNames(statement: Statement): Array<[string, string]> {
-  if (!isVariableStatement(statement) || !statement.modifiers?.some(({ kind }) => kind === SyntaxKind.ExportKeyword)) return [];
-  return statement.declarationList.declarations.flatMap(({ name }) => (isIdentifier(name) ? [[name.text, name.text]] : []));
+function boundNames(name: BindingName): string[] {
+  if (isIdentifier(name)) return [name.text];
+  return name.elements.flatMap((element) => (isBindingElement(element) && element.name ? boundNames(element.name) : []));
+}
+
+const isNamedDeclaration = (statement: Statement): statement is FunctionDeclaration | ClassDeclaration | EnumDeclaration => (
+  isFunctionDeclaration(statement) || isClassDeclaration(statement) || isEnumDeclaration(statement)
+);
+
+/** The names that a declaration adds to its file. */
+function declaredNames(statement: Statement): string[] {
+  if (isVariableStatement(statement)) return statement.declarationList.declarations.flatMap(({ name }) => boundNames(name));
+  return isNamedDeclaration(statement) && statement.name ? [statement.name.text] : [];
+}
+
+function exportedDeclarations(statement: Statement): Array<[string, string]> {
+  const { modifiers = [] } = statement as Statement & { readonly modifiers?: readonly Node[] };
+  const hasModifier = (kind: SyntaxKind): boolean => modifiers.some((modifier) => modifier.kind === kind);
+  // A default export has a local name that other files cannot use.
+  if (!hasModifier(SyntaxKind.ExportKeyword) || hasModifier(SyntaxKind.DefaultKeyword)) return [];
+  return declaredNames(statement).map((name) => [name, name]);
+}
+
+export function isStarExport(statement: Statement): statement is ExportDeclaration {
+  return isExportDeclaration(statement) && !statement.exportClause;
 }
 
 /** `[exported name, source]` of a statement. A string is a local name. */
 export function exportedNames(statement: Statement): Array<[string, string | ModuleName]> {
   if (isExportDeclaration(statement)) return listedNames(statement);
   if (isExportAssignment(statement) && isIdentifier(statement.expression)) return [["default", statement.expression.text]];
-  return declaredNames(statement);
+  return exportedDeclarations(statement);
 }
 
 function fileNames({ statements }: SourceFile): FileNames {
   return {
     imports: new Map(statements.flatMap(importedNames)),
     exports: new Map(statements.flatMap(exportedNames)),
-    starExports: statements
-      .filter(isExportDeclaration)
-      .filter(({ exportClause }) => !exportClause)
-      .map(({ moduleSpecifier }) => specifierOf(moduleSpecifier)),
+    starExports: statements.filter(isStarExport).map(({ moduleSpecifier }) => specifierOf(moduleSpecifier)),
   };
 }
 
@@ -108,11 +136,11 @@ export function declarationFinder(
     namesByPath.set(relativePath, names);
     return names;
   };
-  const inModule = (fromPath: string, { specifier, name }: ModuleName, visited: ReadonlySet<string>): FileName | null => {
+  const inModule = (fromPath: string, { specifier, name }: ModuleName, visited: Set<string>): FileName | null => {
     const relativePath = moduleFile(fromPath, specifier);
     return relativePath === null ? null : exported({ relativePath, name }, visited);
   };
-  const starExported = ({ relativePath, name }: FileName, { starExports }: FileNames, visited: ReadonlySet<string>): FileName | null => {
+  const starExported = ({ relativePath, name }: FileName, { starExports }: FileNames, visited: Set<string>): FileName | null => {
     // `export *` leaves out the default export.
     if (name === "default") return null;
     for (const specifier of starExports) {
@@ -121,21 +149,30 @@ export function declarationFinder(
     }
     return null;
   };
-  const fromSource = (relativePath: string, source: string | ModuleName, visited: ReadonlySet<string>): FileName | null => (
+  const fromSource = (relativePath: string, source: string | ModuleName, visited: Set<string>): FileName | null => (
     typeof source === "string" ? local({ relativePath, name: source }, visited) : inModule(relativePath, source, visited)
   );
-  const exported = (used: FileName, visited: ReadonlySet<string>): FileName | null => {
+  const exported = (used: FileName, visited: Set<string>): FileName | null => {
     const { relativePath, name } = used;
     const names = namesOf(relativePath);
+    // One search visits a name once: a second visit finds nothing that the first one missed.
     if (!names || visited.has(fileNameKey(used))) return null;
-    const within = new Set([...visited, fileNameKey(used)]);
+    visited.add(fileNameKey(used));
     const source = names.exports.get(name);
-    if (source === undefined) return starExported(used, names, within);
-    return fromSource(relativePath, source, within);
+    if (source === undefined) return starExported(used, names, visited);
+    return fromSource(relativePath, source, visited);
   };
-  const local = (used: FileName, visited: ReadonlySet<string>): FileName | null => {
+  const local = (used: FileName, visited: Set<string>): FileName | null => {
     const imported = namesOf(used.relativePath)?.imports.get(used.name);
     return imported ? inModule(used.relativePath, imported, visited) : used;
   };
-  return (used) => local(used, new Set());
+  const found = new Map<string, FileName | null>();
+  return (used) => {
+    const key = fileNameKey(used);
+    const known = found.get(key);
+    if (known !== undefined) return known;
+    const declaration = local(used, new Set());
+    found.set(key, declaration);
+    return declaration;
+  };
 }
