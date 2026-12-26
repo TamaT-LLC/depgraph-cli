@@ -1754,6 +1754,10 @@ fn file_cfg_is_uncertain(
     let Some(HirSyntaxFacts::Parsed { condition, .. }) = &source.syntax_facts else {
         return false;
     };
+    // Most files have no cfg of their own.
+    if matches!(condition, CfgPredicate::All(predicates) if predicates.is_empty()) {
+        return false;
+    }
     crates.iter().any(|krate| {
         evaluate_cfg(condition, inputs.cfg_scope(krate))
             .map_or(true, |result| !result.assumed.is_empty())
@@ -2355,31 +2359,40 @@ fn inspect_compiled_cfgs(
         let scope = inputs.cfg_scope(krate);
         for source_index in compiled_files(inputs, database, hir_crate, scope) {
             let source = &inputs.inventory[source_index];
+            // Only the compiling package cannot be loaded with a file of another
+            // package. Its owner has a model without the file.
+            let is_own_file = source.package_index == Some(krate.package_index);
+            let mut leave_out_package = |reason: String| {
+                report
+                    .undetermined
+                    .entry(krate.package_index)
+                    .or_insert_with(|| UndeterminedCfg {
+                        path: source.rel_path.clone(),
+                        reason,
+                    });
+            };
             let Some(HirSyntaxFacts::Parsed { cfg_items, .. }) = &source.syntax_facts else {
-                return Err(ProjectModelError::incomplete(
-                    Some(&source.rel_path),
-                    "Rust source cfg could not be safely inventoried",
-                ));
+                let reason = "Rust source cfg could not be safely inventoried";
+                if is_own_file {
+                    return Err(ProjectModelError::incomplete(
+                        Some(&source.rel_path),
+                        reason,
+                    ));
+                }
+                leave_out_package(reason.into());
+                continue;
             };
             let assumed = report.assumed.entry(krate.package_index).or_default();
             for item in cfg_items {
                 match validate_cfg_item(item, scope, assumed) {
                     Ok(()) => {}
-                    Err(CfgEvaluationError::Undetermined(reason)) => {
-                        report
-                            .undetermined
-                            .entry(krate.package_index)
-                            .or_insert_with(|| UndeterminedCfg {
-                                path: source.rel_path.clone(),
-                                reason,
-                            });
-                    }
-                    Err(CfgEvaluationError::Malformed(reason)) => {
+                    Err(CfgEvaluationError::Malformed(reason)) if is_own_file => {
                         return Err(ProjectModelError::unsupported(
                             Some(&source.rel_path),
                             reason,
                         ));
                     }
+                    Err(error) => leave_out_package(error.into_reason()),
                 }
             }
         }

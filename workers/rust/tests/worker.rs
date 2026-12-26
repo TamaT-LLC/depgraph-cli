@@ -7065,3 +7065,39 @@ fn issue_795_the_rules_of_a_single_workspace_apply_to_every_workspace() {
     );
     assert_eq!(result.profile.properties["rust_hir_project_model"], "ready");
 }
+
+#[test]
+fn issue_795_an_unusable_file_of_another_workspace_only_stops_the_package_that_compiles_it() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["aaa", "bbb", "ccc"] {
+        write_independent_package(&temp.path().join(name), name, "");
+    }
+    // `zzz` uses only the library of `bbb`.
+    write_independent_package(
+        &temp.path().join("zzz"),
+        "zzz",
+        "[dependencies]\nbbb = { path = \"../bbb\" }\n",
+    );
+    fs::write(
+        temp.path().join("bbb/src/lib.rs"),
+        "#[path = \"../../ccc/templates/t.rs\"] mod t;\npub fn u() { t::f(); }\n",
+    )
+    .unwrap();
+    for unusable in [
+        "#[cfg(version(\"1.80\"))] pub fn g() {}\npub fn f() {}\n",
+        "pub fn f( {}\n",
+    ] {
+        write_files(temp.path(), &[("ccc/templates/t.rs", unusable)]);
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            files_with_resolved_calls(&result),
+            BTreeSet::from(["aaa/src/lib.rs", "ccc/src/lib.rs", "zzz/src/lib.rs"]),
+            "{unusable}"
+        );
+        assert_eq!(
+            diagnostic_paths(&result, "RUST_HIR_PACKAGE_CFG_UNDETERMINED"),
+            ["ccc/templates/t.rs"],
+            "{unusable}"
+        );
+    }
+}
