@@ -6,12 +6,13 @@ The [README](../../README.en.md) shows the shortest install commands. This
 guide covers each distribution channel, archive verification, and building from
 source.
 
-The download example below uses the verified `v0.6.4` release.
+The download example below uses the verified `v0.8.0` release.
 
 ## Supported targets
 
-`v0.6.4` targets Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows
-x86-64. Intel macOS is not supported.
+`v0.8.0` targets Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows
+x86-64. macOS requires macOS 13 or later because the Go worker is built with
+Go 1.27. Intel macOS is not supported.
 Use a version with its official Release and public post-publish evidence.
 
 ## Homebrew (macOS Apple Silicon / Linux)
@@ -33,6 +34,8 @@ Homebrew installs Node.js 24 and the complete native package, including workers,
 schemas, and license inventories. A Homebrew Node.js version different from the
 verified `24.18.0` baseline produces a best-effort Web analysis diagnostic.
 Go/Rust analysis needs the project's existing toolchains and offline dependencies.
+Python static analysis uses `python3` (3.11 or later) on `PATH` (no external
+packages or virtual environment are required; Windows is not supported).
 Starting `depgraph-mcp` additionally requires the matching compiler pack below.
 See the [Homebrew release procedure](../50_test/homebrew-release-procedure.md).
 
@@ -45,7 +48,7 @@ under TamaT LLC's `@tamat-llc` organization scope.
 `npm i -g @tamat-llc/depgraph` installs verified native packages for macOS Apple
 Silicon, Linux x86-64 / ARM64, and Windows x86-64 without an install-time
 external download. Intel macOS
-packages are not provided for `v0.6.4`. The npm launcher
+packages are not provided for `v0.8.0`. The npm launcher
 requires Node.js 24 or later. The `depgraph` CLI runs entirely from the npm
 package. `depgraph-mcp` is included as well, but starting the MCP server also
 requires the compiler pack for the same version and target from the GitHub
@@ -65,7 +68,7 @@ environment below.
 Use GitHub CLI on macOS or Linux to download the archive and checksum.
 
 ```sh
-VERSION=0.6.4
+VERSION=0.8.0
 TARGET=aarch64-apple-darwin
 ARCHIVE="depgraph-${VERSION}-${TARGET}.tar.gz"
 
