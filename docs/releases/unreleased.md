@@ -79,7 +79,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## `baseUrl` がないと届かない import を、npm のパッケージとして数えない
 
-- `baseUrl: "./src"` のプロジェクトで `import "lib/x"` が `src/lib/x.ts` を指すとき、理由 `tsconfig_base_url_not_applied` を付けて未解決にします（#744）。これまでは `npm:lib@unknown` という実在しないパッケージへの辺でした。`baseUrl` を起点に書いた `paths` に一致して、ファイルが見つからない import も同じです。
-- 対象は、`package.json` の依存にも lockfile にも `node_modules` にもない名前だけです。
+- `baseUrl: "./src"` のプロジェクトで `import "lib/x"` が `src/lib/x.ts` を指すとき、理由 `tsconfig_base_url_not_applied` を付けて未解決にします（#744）。これまでは `npm:lib@unknown` という実在しないパッケージへの辺でした。`baseUrl` を起点に書いた `paths` でファイルに届く import も同じです。
+- 対象は、`baseUrl` を適用すればファイルに届き、`package.json` の依存にも lockfile にも `node_modules` にもない名前だけです。
 - `baseUrl` は TypeScript 7 で廃止されたので、これまでどおり適用しません。適用しなかったことを、設定ファイルごとに info の診断 `web.static_config_runtime_ignored` で知らせます。`paths` を設定ファイルからの相対で書くと、import がファイルにつながります。
 - 未解決が増えるので、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。

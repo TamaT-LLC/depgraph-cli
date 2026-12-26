@@ -152,7 +152,9 @@ test("an import that needs baseUrl is unresolved, not a published package", asyn
     return { status, reason, files: unlocated?.files };
   };
   assert.deepEqual(await outcomeOf("src/main.ts", "lib/x"), { status: "unresolved", reason: "tsconfig_base_url_not_applied", files: ["src/lib/x.ts"] });
-  assert.deepEqual(await outcomeOf("src/main.ts", "app/lib/x"), { status: "unresolved", reason: "path_alias_target_not_found,tsconfig_base_url_not_applied", files: [] });
+  assert.deepEqual(await outcomeOf("src/main.ts", "app/lib/x"), { status: "unresolved", reason: "path_alias_target_not_found,tsconfig_base_url_not_applied", files: ["src/lib/x.ts"] });
+  // `baseUrl` would not help here.
+  assert.deepEqual(await resolve("src/main.ts", "app/missing"), ["external"]);
   // `paths` starts from the config, as in TypeScript 7.
   assert.deepEqual(await resolve("src/main.ts", "near/x"), ["resolved", "src/lib/x.ts"]);
   assert.deepEqual(await resolve("src/main.ts", "unlisted/x"), ["external"]);
