@@ -83,6 +83,47 @@ pub(crate) fn store_path(explicit: Option<PathBuf>, root: &std::path::Path) -> R
     explicit.map(Ok).unwrap_or_else(|| default_store_path(root))
 }
 
+/// cwd を root とする照会で使う Store。`--store` で明示された専用 Store は、
+/// スキャンした root の外からも照会できる。
+pub(crate) struct InvocationStore {
+    path: PathBuf,
+    explicit: bool,
+}
+
+impl InvocationStore {
+    pub(crate) fn select(explicit_store: Option<PathBuf>, root: &Path) -> Result<Self> {
+        Ok(Self {
+            explicit: explicit_store.is_some(),
+            path: store_path(explicit_store, root)?,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn read_service(&self, root: &Path) -> Result<DepgraphService> {
+        self.service(root, DepgraphCapabilitySet::read_only())
+    }
+
+    pub(crate) fn store_write_service(&self, root: &Path) -> Result<DepgraphService> {
+        self.service(root, store_write_capabilities()?)
+    }
+
+    pub(crate) fn repository_write_service(&self, root: &Path) -> Result<DepgraphService> {
+        self.service(root, repository_write_capabilities()?)
+    }
+
+    fn service(&self, root: &Path, capabilities: DepgraphCapabilitySet) -> Result<DepgraphService> {
+        let config = service_config(root, &self.path, capabilities)?;
+        Ok(DepgraphService::new(if self.explicit {
+            config.with_dedicated_store_reads()
+        } else {
+            config
+        }))
+    }
+}
+
 pub(crate) fn graph_snapshot_request(
     explicit_store: Option<PathBuf>,
     requested_scan_id: Option<&str>,
@@ -103,12 +144,12 @@ fn snapshot_request(
     bind_repository_root: bool,
 ) -> Result<(DepgraphService, SnapshotReadRequest)> {
     let invocation_root = canonical_directory(std::env::current_dir()?)?;
-    let store_path = store_path(explicit_store, &invocation_root)?;
+    let store = InvocationStore::select(explicit_store, &invocation_root)?;
     // Resolve the snapshot before constructing the service used by the query.
     // A caller may intentionally point --store at a repository other than the
     // current working directory; health analyzers must read manifests, policy,
     // and Git state from the repository recorded by that snapshot.
-    let bootstrap_service = snapshot_read_service(&invocation_root, &store_path)?;
+    let bootstrap_service = store.read_service(&invocation_root)?;
     let cancellation = CancellationToken::new();
     let mut request = match requested_scan_id {
         Some(selector) if selector.starts_with("attempt:") => bootstrap_service
@@ -132,72 +173,70 @@ fn snapshot_request(
         .scan(&scan_id)?
         .with_context(|| format!("scan {scan_id} was not found in the selected store"))?;
     let repository_root = canonical_directory(PathBuf::from(snapshot_scan.root))?;
-    let service = snapshot_read_service(&repository_root, &store_path)?;
+    let service = snapshot_read_service(&repository_root, store.path())?;
     Ok((service, request))
 }
 
-pub(crate) fn snapshot_read_service(root: &Path, store_path: &Path) -> Result<DepgraphService> {
+fn service_config(
+    root: &Path,
+    store_path: &Path,
+    capabilities: DepgraphCapabilitySet,
+) -> Result<DepgraphServiceConfig> {
     let store_path = std::path::absolute(store_path).context("store path is unavailable")?;
-    let config = DepgraphServiceConfig::new(
+    Ok(DepgraphServiceConfig::new(
         root,
         &store_path,
-        DepgraphCapabilitySet::read_only(),
+        capabilities,
         DepgraphServiceLimits::default(),
-    )?;
+    )?)
+}
+
+fn store_write_capabilities() -> Result<DepgraphCapabilitySet> {
+    Ok(DepgraphCapabilitySet::try_new([
+        DepgraphCapability::Read,
+        DepgraphCapability::StoreWrite,
+    ])?)
+}
+
+fn repository_write_capabilities() -> Result<DepgraphCapabilitySet> {
+    Ok(DepgraphCapabilitySet::try_new([
+        DepgraphCapability::Read,
+        DepgraphCapability::RepositoryWrite,
+    ])?)
+}
+
+pub(crate) fn snapshot_read_service(root: &Path, store_path: &Path) -> Result<DepgraphService> {
+    let config = service_config(root, store_path, DepgraphCapabilitySet::read_only())?;
     Ok(DepgraphService::new(config))
 }
 
 pub(crate) fn store_write_service(root: &Path, store_path: &Path) -> Result<DepgraphService> {
-    let store_path = std::path::absolute(store_path).context("store path is unavailable")?;
-    let config = DepgraphServiceConfig::new(
-        root,
-        &store_path,
-        DepgraphCapabilitySet::try_new([DepgraphCapability::Read, DepgraphCapability::StoreWrite])?,
-        DepgraphServiceLimits::default(),
-    )?;
+    let config = service_config(root, store_path, store_write_capabilities()?)?;
     Ok(DepgraphService::new(config))
 }
 
 pub(crate) fn daemon_control_service(root: &Path, store_path: &Path) -> Result<DepgraphService> {
-    let store_path = std::path::absolute(store_path).context("store path is unavailable")?;
-    let config = DepgraphServiceConfig::new(
-        root,
-        &store_path,
-        DepgraphCapabilitySet::try_new([
-            DepgraphCapability::Read,
-            DepgraphCapability::StoreWrite,
-            DepgraphCapability::DaemonControl,
-        ])?,
-        DepgraphServiceLimits::default(),
-    )?;
+    let capabilities = DepgraphCapabilitySet::try_new([
+        DepgraphCapability::Read,
+        DepgraphCapability::StoreWrite,
+        DepgraphCapability::DaemonControl,
+    ])?;
+    let config = service_config(root, store_path, capabilities)?;
     Ok(DepgraphService::new(config))
 }
 
 pub(crate) fn repository_write_service(root: &Path, store_path: &Path) -> Result<DepgraphService> {
-    let store_path = std::path::absolute(store_path).context("store path is unavailable")?;
-    let config = DepgraphServiceConfig::new(
-        root,
-        &store_path,
-        DepgraphCapabilitySet::try_new([
-            DepgraphCapability::Read,
-            DepgraphCapability::RepositoryWrite,
-        ])?,
-        DepgraphServiceLimits::default(),
-    )?;
+    let config = service_config(root, store_path, repository_write_capabilities()?)?;
     Ok(DepgraphService::new(config))
 }
 
 pub(crate) fn project_exec_service(root: &Path, store_path: &Path) -> Result<DepgraphService> {
-    let store_path = std::path::absolute(store_path).context("store path is unavailable")?;
-    let config = DepgraphServiceConfig::new(
-        root,
-        &store_path,
-        DepgraphCapabilitySet::try_new([
-            DepgraphCapability::Read,
-            DepgraphCapability::StoreWrite,
-            DepgraphCapability::ProjectExec,
-        ])?,
-        DepgraphServiceLimits::default(),
-    )?;
+    let capabilities = DepgraphCapabilitySet::try_new([
+        DepgraphCapability::Read,
+        DepgraphCapability::StoreWrite,
+        DepgraphCapability::ProjectExec,
+    ])?;
+    // `resolve --build` は、スキャン済みモノレポの配下のパッケージも対象にできる。
+    let config = service_config(root, store_path, capabilities)?.with_enclosing_build_base();
     Ok(DepgraphService::new(config))
 }
