@@ -1197,6 +1197,11 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
             wide" href={require.resolve("lib/after-attribute")} />;
         "#,
     )?;
+    write(
+        temp.path(),
+        "web/packages/app/src/page.astro",
+        r#"<p>Don't `wait` ` {require.resolve("lib/astro-template")}</p>"#,
+    )?;
     let plan = plan(temp.path())?;
     let app = executable(&plan, "web/packages/app");
     let lib = executable(&plan, "web/packages/lib");
@@ -1223,6 +1228,7 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
             ("lib/after-attribute", Some(&lib.id)),
             ("lib/after-text", Some(&lib.id)),
             ("lib/assets/", Some(&lib.id)),
+            ("lib/astro-template", Some(&lib.id)),
             ("lib/required", Some(&lib.id)),
             ("lib/resolved", Some(&lib.id)),
         ])

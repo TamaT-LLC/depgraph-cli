@@ -1,10 +1,13 @@
 import path from "node:path";
 import { SyntaxKind } from "typescript/unstable/ast";
 import {
+  inAstroTemplate,
   isMemberName,
   isStringToken,
+  limitToEnvironment,
   matchingParen,
   span,
+  tokenizeAstroTemplate,
   tokenizeSource,
   type RawDependency,
   type Resolution,
@@ -130,18 +133,24 @@ export function extractModuleReferences(
   preScannedTokens?: readonly Token[],
 ): RawDependency[] {
   const { prepared, tokens } = tokenizeSource(absoluteFile, source, preScannedTokens);
-  const references = tokens.flatMap((_, index) => moduleReferenceAt(tokens, index) ?? []);
-  return references.flatMap((reference) => {
-    const target = referencedTarget(reference, source);
-    return target === null ? [] : [{
-      ...target,
-      kind: reference.form.kind,
-      edgeKind: "lazy_imports" as const,
-      typeOnly: false,
-      evidence: span(source, reference.start, reference.end, relativePath, prepared.extractor, prepared.extractorVersion),
-      ...(prepared.precisionHint ? { precisionHint: prepared.precisionHint } : {}),
-    }];
-  });
+  const referencesIn = (code: readonly Token[]): RawDependency[] => (
+    code.flatMap((_, index) => moduleReferenceAt(code, index) ?? []).flatMap((reference) => {
+      const target = referencedTarget(reference, source);
+      return target === null ? [] : [{
+        ...target,
+        kind: reference.form.kind,
+        edgeKind: "lazy_imports" as const,
+        typeOnly: false,
+        evidence: span(source, reference.start, reference.end, relativePath, prepared.extractor, prepared.extractorVersion),
+        ...(prepared.precisionHint ? { precisionHint: prepared.precisionHint } : {}),
+      }];
+    })
+  );
+  const template = tokenizeAstroTemplate(source, prepared.astroRoot);
+  return [
+    ...referencesIn(tokens),
+    ...template.code.flatMap((code) => referencesIn(code.tokens).map((reference) => inAstroTemplate(code.kind, reference))),
+  ];
 }
 
 /** What a bundler adds to `./worker`. */
@@ -231,9 +240,10 @@ export function createModuleReferenceResolver(allFiles: readonly string[]): Modu
     if (source !== undefined) return resolvedTo(source, "heuristic", "module_url_names_source_of_file");
     return mayNameDirectory(named) ? null : unresolved("relative_target_not_found");
   };
-  const resolveFile = ({ literal }: RawDependency, named: string): Resolution | null => (
-    literal ? resolveUrl(named) : unresolved("computed_specifier")
-  );
+  const resolveFile = (reference: RawDependency, named: string): Resolution | null => {
+    const resolution = reference.literal ? resolveUrl(named) : unresolved("computed_specifier");
+    return resolution === null ? null : limitToEnvironment(resolution, reference);
+  };
   /** An import prefers `./tool.d.ts` to `./tool.js` for its types, but the other calls give the path of the file itself. */
   const namesFile = ({ kind, literal }: RawDependency, specifier: string, named: string): boolean => (
     kind === "module_url" || (literal && specifier.startsWith(".") && files.has(named))

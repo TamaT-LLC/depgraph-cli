@@ -1300,6 +1300,11 @@ test("files that a URL or a resolve call names get an edge that is told from an 
     "src/required.ts": target,
     "src/tools/index.ts": target,
     "src/data.json": "{}\n",
+    "src/client.ts": target,
+    "src/logo.svg": "<svg />\n",
+    "src/page.astro": `<p>it's <img src={new URL("./logo.svg", import.meta.url).href} /></p>
+<script>new Worker(new URL("./client.ts", import.meta.url));</script>
+`,
     "src/main.ts": `import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const name = process.argv[2];
@@ -1330,7 +1335,9 @@ export const itself = [new URL("./main.js", import.meta.url), import.meta.resolv
   assert.deepEqual(references.sort((left, right) => left.join().localeCompare(right.join())), [
     ["lazy_imports", "import_meta_resolve", "./resolved", "file://src/resolved.ts", null],
     ["lazy_imports", "import_meta_resolve", "#entry", "file://src/entry.mts", "package_import_conditions=import"],
+    ["lazy_imports", "module_url", "./client.ts", "file://src/client.ts", null],
     ["lazy_imports", "module_url", "./data.json", "file://src/data.json", null],
+    ["lazy_imports", "module_url", "./logo.svg", "file://src/logo.svg", null],
     ["lazy_imports", "module_url", "./missing.wasm", unknown, "relative_target_not_found"],
     ["lazy_imports", "module_url", "./worker.ts", "file://src/worker.ts", null],
     ["lazy_imports", "module_url", "name", unknown, "computed_specifier"],

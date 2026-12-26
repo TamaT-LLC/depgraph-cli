@@ -1026,30 +1026,43 @@ function templateCodeTokens(source: string, { kind, parts }: AstroTemplateCode):
     .map((token) => ({ ...token, start: token.start + start, end: token.end + start }));
 }
 
-function templateCodeDependencies(source: string, relativePath: string, code: AstroTemplateCode): ExtractedDependencies {
-  // The compiler removes the types from scripts and expressions, so both are TypeScript.
-  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], templateCodeTokens(source, code));
-  const isScript = code.kind === "script";
-  const extractor = isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR;
-  // Astro evaluates the expressions while it renders the page on the server.
-  const environment = runsOnlyIn(isScript ? "browser" : "server");
+/** A dependency of template code, with the extractor that found the code and the environment that runs it. */
+export function inAstroTemplate(kind: AstroTemplateCode["kind"], dependency: RawDependency): RawDependency {
+  const isScript = kind === "script";
   return {
-    dependencies: dependencies.map((dependency) => ({
-      ...dependency,
-      ...environment,
-      evidence: { ...dependency.evidence, ...extractor },
-    })),
+    ...dependency,
+    // Astro evaluates the expressions while it renders the page on the server.
+    ...runsOnlyIn(isScript ? "browser" : "server"),
+    evidence: { ...dependency.evidence, ...(isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR) },
+  };
+}
+
+interface TokenizedAstroTemplate {
+  readonly code: ReadonlyArray<Pick<AstroTemplateCode, "kind"> & { readonly tokens: readonly Token[] }>;
+  readonly scriptSources: readonly AstroScriptSource[];
+}
+
+/** The code outside the frontmatter. Empty unless the Astro compiler could read the source. */
+export function tokenizeAstroTemplate(source: string, root: RootNode | undefined): TokenizedAstroTemplate {
+  if (root === undefined) return { code: [], scriptSources: [] };
+  const { code, scriptSources } = collectAstroTemplateSources(root, source);
+  return { code: code.map((item) => ({ kind: item.kind, tokens: templateCodeTokens(source, item) })), scriptSources };
+}
+
+function templateCodeDependencies(source: string, relativePath: string, { kind, tokens }: TokenizedAstroTemplate["code"][number]): ExtractedDependencies {
+  // The compiler removes the types from scripts and expressions, so both are TypeScript.
+  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], tokens);
+  return {
+    dependencies: dependencies.map((dependency) => inAstroTemplate(kind, dependency)),
     // Astro markup is not quite JSX, so errors in an expression say nothing.
-    parseErrors: isScript
-      ? parseErrors.map((error) => ({ ...error, evidence: { ...error.evidence, ...extractor } }))
+    parseErrors: kind === "script"
+      ? parseErrors.map((error) => ({ ...error, evidence: { ...error.evidence, ...ASTRO_SCRIPT_EXTRACTOR } }))
       : [],
   };
 }
 
-/** What the source loads outside the frontmatter. Empty unless the Astro compiler could read it. */
 function extractAstroTemplate(source: string, relativePath: string, root: RootNode | undefined): ExtractedDependencies {
-  if (root === undefined) return { dependencies: [], parseErrors: [] };
-  const { code, scriptSources } = collectAstroTemplateSources(root, source);
+  const { code, scriptSources } = tokenizeAstroTemplate(source, root);
   const extracted = code.map((item) => templateCodeDependencies(source, relativePath, item));
   return {
     dependencies: [
@@ -2313,9 +2326,9 @@ function conditionInEnvironment(condition: Condition, environment: ExecutionEnvi
   return combineConditions(frameworkEnvironmentCondition(environment), condition === WEB_CONDITION ? undefined : condition);
 }
 
-/** Records that only this environment loads the targets. */
-function limitToEnvironment(resolution: Resolution, environment: ExecutionEnvironment): Resolution {
-  return {
+/** Records that only the environment of the dependency, if it has one, uses the targets. */
+export function limitToEnvironment(resolution: Resolution, { environment }: RawDependency): Resolution {
+  return environment === undefined ? resolution : {
     ...resolution,
     condition: conditionInEnvironment(resolution.condition ?? WEB_CONDITION, environment),
     targetConditions: targetConditionsOf(resolution).map((condition) => conditionInEnvironment(condition, environment)),
@@ -3631,8 +3644,7 @@ export class ModuleResolver {
   }
 
   async resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
-    const resolution = await this.#resolveCached(dependency, sourceFile, owner);
-    return dependency.environment === undefined ? resolution : limitToEnvironment(resolution, dependency.environment);
+    return limitToEnvironment(await this.#resolveCached(dependency, sourceFile, owner), dependency);
   }
 
   /**

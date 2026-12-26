@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { frameworkEnvironmentCondition } from "../src/framework-semantic";
 import type { Resolution } from "../src/imports";
 import { createModuleReferenceResolver, extractModuleReferences } from "../src/module-references";
 
@@ -91,9 +92,32 @@ test("module references leave out what names no file beside the module", () => {
   ]) assert.deepEqual(referencesOf(source), [], source);
 });
 
-test("module references are read from Astro frontmatter only", () => {
-  const astro = '---\nconst w = new URL("./worker.ts", import.meta.url);\n---\n<p>new URL("./text.ts", import.meta.url)</p>\n';
-  assert.deepEqual(referencesOf(astro, path.join(root, "src", "page.astro")), ["module_url ./worker.ts"]);
+test("module references are read from the code of an Astro file", async () => {
+  const page = path.join(root, "src", "page.astro");
+  const astro = `---
+const w = new URL("./worker.ts", import.meta.url);
+---
+<p>it's new URL("./text.ts", import.meta.url)</p>
+<img src={new URL("./logo.png", import.meta.url).href} />
+{ready && <b>{import.meta.resolve("pkg")}</b>}
+<script>
+  const text = "it's";
+  new Worker(new URL("./client.ts", import.meta.url));
+</script>
+<script is:inline>new URL("./inline.ts", import.meta.url);</script>
+`;
+  const references = extractModuleReferences(page, "src/page.astro", astro);
+  assert.deepEqual(references.map(({ kind, specifier, environment, evidence }) => [
+    kind, specifier, environment, evidence.extractor, `${evidence.start_line}:${evidence.start_column}`,
+  ]), [
+    ["module_url", "./worker.ts", undefined, "astro-compiler-frontmatter", "2:11"],
+    ["module_url", "./logo.png", "server", "astro-compiler-expression", "5:11"],
+    ["import_meta_resolve", "pkg", "server", "astro-compiler-expression", "6:15"],
+    ["module_url", "./client.ts", "browser", "astro-compiler-script", "9:14"],
+  ]);
+  const resolve = createModuleReferenceResolver([path.join(root, "src", "client.ts")]);
+  const client = await resolve(references.at(-1)!, page, async () => importRules);
+  assert.deepEqual(client?.condition, frameworkEnvironmentCondition("browser"));
 });
 
 const importRules: Resolution = { status: "resolved", precision: "exact", targets: [], reason: null };

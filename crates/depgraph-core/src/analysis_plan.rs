@@ -3013,7 +3013,10 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
     let has_references = ![".vue", ".svelte", ".mdx", ".html"]
         .iter()
         .any(|suffix| path.ends_with(suffix));
-    let web_imports::ModuleReferences { modules, urls } = if has_references {
+    let is_astro = path.ends_with(".astro");
+    let web_imports::ModuleReferences { modules, urls } = if is_astro {
+        web_imports::extract_astro_module_references(&text)?
+    } else if has_references {
         web_imports::extract_module_references(&text)?
     } else {
         Default::default()
@@ -3033,7 +3036,7 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
     });
     let files = urls.iter().flat_map(|url| module_files(root, path, url));
     let references_only = modules.chain(files).collect();
-    let imports = if path.ends_with(".astro") {
+    let imports = if is_astro {
         web_imports::extract_astro(&text)?
     } else {
         web_imports::extract(&text)?
