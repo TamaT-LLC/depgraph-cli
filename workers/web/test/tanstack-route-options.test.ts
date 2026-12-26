@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { parseAnalysisUnitRequest } from "../src/analysis-unit";
+import { walkFiles } from "../src/fs";
+import { scan } from "../src/scanner";
+import type { DependencySite, ScanModel } from "../src/types";
+
+type Files = Readonly<Record<string, string>>;
+
+const OPTION_KINDS = ["renders", "loads", "before_load"];
+
+async function project(context: TestContext, files: Files, dependencies: Files = {}): Promise<string> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-tanstack-options-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const manifest = JSON.stringify({ name: "app", private: true, dependencies: { "@tanstack/react-router": "1.172.1", react: "19.3.1", ...dependencies } });
+  for (const [relative, source] of Object.entries({ "package.json": manifest, ...files })) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+  return root;
+}
+
+const scanWhole = async (root: string): Promise<ScanModel> => scan(root, await walkFiles(root));
+
+/** Scans each source as a unit of its own. */
+async function scanSplit(root: string): Promise<ScanModel[]> {
+  const files = await walkFiles(root);
+  const sources = files.map((file) => path.relative(root, file)).filter((file) => /\.tsx?$/u.test(file)).sort();
+  return Promise.all(sources.map((source, index) => scan(root, files, [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:split", adapter: "web", unit_root: ".",
+    source_paths: [source], context_paths: sources, auxiliary_paths: [], stage: "semantic",
+    chunk_id: `chunk-${index}`, chunk_index: index, chunk_count: sources.length, context_fingerprint: "a".repeat(64),
+  }))));
+}
+
+const isOption = ({ kind, evidence }: DependencySite): boolean => OPTION_KINDS.includes(kind) && evidence[0]?.kind === "semantic";
+
+/** `option kind -> target`, or the reason without a target. */
+function optionRelations(...models: ScanModel[]): string[] {
+  return models.flatMap(({ nodes, sites }) => {
+    const names = new Map(nodes.map((node) => [node.id, node.kind === "file" ? String(node.locator) : node.display_name]));
+    return sites.filter(isOption).map(({ kind, evidence, reason, target_ids: targets }) => (
+      `${String(evidence[0]?.properties?.occurrence_kind).replace("tanstack_", "")} ${kind} -> ${reason ?? targets.map((id) => names.get(id)).join()}`
+    ));
+  }).sort();
+}
+
+const route = (imports: string, options: string, rest = ""): string => [
+  'import { createFileRoute } from "@tanstack/react-router";', imports,
+  `export const Route = createFileRoute("/about")({ ${options} });`, rest,
+].join("\n");
+
+const parts: Files = {
+  "src/hero.tsx": "export function Hero() { return null; }\nexport default function Page() { return null; }\nexport function List() { return null; }",
+  "src/index.ts": 'export { Hero as Banner } from "./hero";',
+  "src/api.ts": "export async function fetchHome() { return 1; }\nexport function guard() {}\nexport const start = () => 1;",
+};
+
+test("a route is linked to components and functions of other files, also when another unit has them", async (context) => {
+  const root = await project(context, {
+    ...parts,
+    "src/routes/about.tsx": route(
+      'import Page from "../hero"; import { Banner } from "../index"; import { fetchHome as load, guard, start } from "../api";',
+      "component: Page, errorComponent: Banner, loader: load, beforeLoad: guard, context: start",
+    ),
+  });
+  const expected = [
+    "before_load before_load -> guard", "context loads -> start", "loader loads -> fetchHome",
+    "route_component renders -> Page", "route_error_component renders -> Hero",
+  ];
+  const whole = await scanWhole(root);
+  assert.deepEqual(optionRelations(whole), expected);
+  const units = await scanSplit(root);
+  // The contract of a component needs its file, which another unit has.
+  assert.deepEqual(optionRelations(...units), [
+    ...expected.slice(0, 3),
+    "route_component renders -> tanstack_route_component_in_another_unit",
+    "route_error_component renders -> tanstack_route_component_in_another_unit",
+  ]);
+  assert.deepEqual([whole, ...units].flatMap(({ diagnostics }) => diagnostics.filter(({ code }) => code.includes("discarded"))), []);
+});
+
+test("every component option of a route is a relation that tells the options apart", async (context) => {
+  const model = await scanWhole(await project(context, {
+    "src/routes/__root.tsx": [
+      'import { createRootRoute } from "@tanstack/react-router";',
+      "export const Route = createRootRoute({ component: Same, shellComponent: Shell, notFoundComponent: Same, errorComponent: Same, pendingComponent: Same });",
+      "function Same() { return null; }", "function Shell() { return null; }",
+    ].join("\n"),
+  }));
+  assert.deepEqual(optionRelations(model), [
+    "route_component renders -> Same", "route_error_component renders -> Same", "route_not_found_component renders -> Same",
+    "route_pending_component renders -> Same", "route_shell_component renders -> Shell",
+  ]);
+  const conditions = model.sites.filter(isOption).map(({ condition }) => JSON.stringify(condition));
+  assert.equal(new Set(conditions).size, 5);
+});
+
+test("a loader can be an object or a method", async (context) => {
+  for (const [loader, target] of [
+    ['loader: { handler: fetchHome, staleReloadMode: "blocking" }', "fetchHome"],
+    ["loader: { handler() { return 1; } }", "handler"],
+    ["loader() { return 1; }", "loader"],
+    ["loader: () => fetchHome()", "anonymous function"],
+    ["loader: (fetchHome as () => unknown)", "fetchHome"],
+  ] as const) {
+    const model = await scanWhole(await project(context, { ...parts, "src/routes/about.tsx": route('import { fetchHome } from "../api";', loader) }));
+    assert.deepEqual(optionRelations(model), [`loader loads -> ${target}`], loader);
+  }
+});
+
+test("a function without a name stands for the components that it renders", async (context) => {
+  for (const [component, targets] of [
+    ["() => <Hero />", ["Hero"]],
+    ["() => <section><Hero /><Hero /><Outlet /><List>text</List></section>", ["Hero", "List"]],
+    ["function () { return <Hero />; }", ["Hero"]],
+    ["() => <Local />", ["Local"]],
+    ["() => <main />", []],
+    ["() => <Gone />", ["tanstack_route_component_definition_unresolved"]],
+  ] as const) {
+    const model = await scanWhole(await project(context, {
+      ...parts,
+      "src/routes/about.tsx": route(
+        'import { Hero, List } from "../hero"; import { Outlet } from "@tanstack/react-router"; import { Gone } from "../gone";',
+        `component: ${component}`, "function Local() { return null; }",
+      ),
+    }));
+    assert.deepEqual(optionRelations(model), targets.map((target) => `route_component renders -> ${target}`), component);
+  }
+});
+
+test("an option without one definition is recorded as unresolved, and never leads to the file of the route", async (context) => {
+  const model = await scanWhole(await project(context, {
+    ...parts,
+    "src/routes/about.tsx": route(
+      'import { Outlet } from "@tanstack/react-router"; import { missing } from "../api"; import { load } from "../gone";',
+      "component: Outlet, pendingComponent: wrap(Outlet), errorComponent: false, notFoundComponent: undefined, loader: missing, context: load, beforeLoad: wrap(load)",
+      "function wrap<Value>(value: Value): Value { return value; }",
+    ),
+  }));
+  assert.deepEqual(optionRelations(model), [
+    "before_load before_load -> tanstack_route_hook_definition_unresolved",
+    "context loads -> tanstack_route_hook_definition_unresolved",
+    "loader loads -> tanstack_route_hook_definition_unresolved",
+    "route_component renders -> tanstack_route_component_definition_unresolved",
+    "route_pending_component renders -> tanstack_route_component_definition_unresolved",
+  ]);
+});
+
+test("a name of the route file wins over a method with the same name", async (context) => {
+  const model = await scanWhole(await project(context, {
+    "src/routes/about.tsx": route("const api = { load() {} };", "loader: load", "async function load() { return api; }"),
+  }));
+  const [site] = model.sites.filter(isOption);
+  const target = model.nodes.find(({ id }) => id === site?.target_ids[0]);
+  assert.equal(target?.properties.symbol_kind ?? (target?.properties.canonical_identity as Record<string, unknown> | undefined)?.symbol_kind, "function");
+});

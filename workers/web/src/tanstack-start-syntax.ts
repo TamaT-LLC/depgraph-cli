@@ -65,7 +65,7 @@ export interface RouteHandler {
 
 type FunctionNode = ArrowFunction | FunctionExpression | FunctionDeclaration | MethodDeclaration;
 
-const isFunctionNode = (node: Node): node is FunctionNode => (
+export const isFunctionNode = (node: Node): node is FunctionNode => (
   isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node) || isMethodDeclaration(node)
 );
 
@@ -193,7 +193,7 @@ export function listItems(expression: Expression | null | undefined): Expression
 }
 
 /** The value of `{ name: value }`, or the method of `{ name() {} }`. */
-function member(object: ObjectLiteralExpression, name: string): Node | null {
+export function member(object: ObjectLiteralExpression, name: string): Node | null {
   const value = propertyExpression(object, name);
   if (value) return withoutTypes(value);
   return object.properties.find((item) => isMethodDeclaration(item) && propertyName(item.name) === name) ?? null;

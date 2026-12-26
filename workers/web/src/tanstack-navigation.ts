@@ -106,7 +106,7 @@ type OptionItem = { name: string | null; value: Expression | null } | { spread: 
 type StatedOption = { relativePath: string; expression: Expression | null } | null;
 type JsxOpening = JsxOpeningElement | JsxSelfClosingElement;
 
-const isJsxOpening = (node: Node): node is JsxOpening => isJsxOpeningElement(node) || isJsxSelfClosingElement(node);
+export const isJsxOpening = (node: Node): node is JsxOpening => isJsxOpeningElement(node) || isJsxSelfClosingElement(node);
 
 /** Whether an element is of HTML, such as `<div>`, and not a component. */
 const isIntrinsic = ({ tagName }: JsxOpening): boolean => isIdentifier(tagName) && /^[a-z]/u.test(tagName.text);

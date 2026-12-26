@@ -17,6 +17,7 @@ import {
   isVariableStatement,
   type CallExpression,
   type Expression,
+  type Identifier,
   type Node,
   type ObjectLiteralExpression,
   type SourceFile,
@@ -33,9 +34,12 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
+import { definitionLookup } from "./tanstack-definitions";
 import { declarationFinder, fileNameKey, type ModuleFile } from "./tanstack-module-names";
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, routeOption } from "./tanstack-route-options";
+import { isFunctionNode, isLocalName } from "./tanstack-start-syntax";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
   isGeneratedParent,
@@ -51,7 +55,7 @@ import {
   type TanStackFramework,
 } from "./routes";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
-import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
+import type { TypeScriptRawDefinition, TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import {
   compareUtf8,
   preferredWebEnvironment,
@@ -66,6 +70,9 @@ import {
   type ResolutionStatus,
 } from "./types";
 import type { PackageRecord } from "./workspace";
+
+type ImportSite = TypeScriptRawDependencyDelta["sites"][number];
+type ComponentOption = (typeof COMPONENT_OPTIONS)[number];
 
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
 /** Methods that return the route they are called on. */
@@ -345,7 +352,7 @@ function calledMethod(call: CallExpression): string | null {
 }
 
 /** Every `import()` in an expression. The expression itself stands for a loader that has none. */
-function dynamicImports(expression: Expression): Array<{ node: Node; specifier: string | null }> {
+function dynamicImports(expression: Node): Array<{ node: Node; specifier: string | null }> {
   const imports: Array<{ node: Node; specifier: string | null }> = [];
   visit(expression, (node) => {
     if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) imports.push({ node, specifier: literal(node.arguments[0]) });
@@ -501,6 +508,8 @@ function routeNode(
   };
 }
 
+const snakeCase = (name: string): string => name.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`);
+
 function componentNode(framework: TanStackFramework, symbol: GraphNode, componentKind: string): GraphNode | null {
   const resolverIdentity = symbol.properties.resolver_identity;
   const packageLocator = symbol.properties.package_locator;
@@ -586,15 +595,10 @@ export function collectTanStackRouterSemanticDelta(
     occurrenceKind: string,
     properties: Record<string, JsonValue> = {},
   ): Evidence[] => evidence(framework, relativePath, span, occurrenceKind, properties);
-  const definitionsByPath = new Map<string, TypeScriptRawDefinitionDelta["definitions"]>();
-  for (const definition of input.definitions.definitions) {
-    if (definition.graphKind !== "symbol") continue;
-    const current = definitionsByPath.get(definition.relativePath) ?? [];
-    current.push(definition);
-    definitionsByPath.set(definition.relativePath, current);
-  }
-  for (const values of definitionsByPath.values()) {
-    values.sort((left, right) => left.startOffset - right.startOffset || left.endOffset - right.endOffset || compareUtf8(left.key, right.key));
+  /** What the TypeChecker says about each imported name, by file and local name. */
+  const importSites = new Map<string, ImportSite>();
+  for (const site of input.dependencies.sites) {
+    if (site.localName !== null) importSites.set(fileNameKey({ relativePath: site.evidence.relativePath, name: site.localName }), site);
   }
   const addNode = (node: GraphNode): GraphNode => {
     const existing = nodes.get(node.id);
@@ -643,19 +647,29 @@ export function collectTanStackRouterSemanticDelta(
     );
   };
 
-  const definitionFor = (relativePath: string, reference: Node): GraphNode | null => {
-    const sourceFile = input.sourceFiles.get(relativePath);
-    if (!sourceFile) return null;
-    const start = reference.getStart(sourceFile);
-    const end = reference.getEnd();
-    const referenceName = isIdentifier(reference) ? reference.text : null;
-    const definitions = definitionsByPath.get(relativePath) ?? [];
-    const exactName = referenceName === null ? [] : definitions.filter((definition) => definition.displayName === referenceName);
-    const containing = definitions.filter((definition) => definition.startOffset <= start && definition.endOffset >= end);
-    const selected = [...exactName, ...containing]
-      .sort((left, right) => (left.endOffset - left.startOffset) - (right.endOffset - right.startOffset) || compareUtf8(left.key, right.key))[0];
-    return selected ? input.definitionNode(selected.key) : null;
+  const { definitionNamed, containingDefinitions } = definitionLookup(input.definitions.definitions, input.sourceFiles);
+  const definitionNodeOf = (definition: TypeScriptRawDefinition | null | undefined): GraphNode | null => (
+    definition ? input.definitionNode(definition.key) : null
+  );
+  const importedDefinition = ({ targets: [target] }: ImportSite): GraphNode | null => (
+    target?.kind === "definition" ? input.definitionNode(target.key) : null
+  );
+  /** The definition that a top-level or an imported name stands for, if there is exactly one. */
+  const namedDefinition = (relativePath: string, identifier: Identifier): GraphNode | null => {
+    const name = identifier.text;
+    if (isLocalName(identifier, name)) return null;
+    const site = importSites.get(fileNameKey({ relativePath, name }));
+    if (!site) return definitionNodeOf(definitionNamed(relativePath, name));
+    return site.status === "resolved" ? importedDefinition(site) : null;
   };
+  /** The definition of a function that is stated in place. Of `wrap(run)` only the definition around it is known. */
+  const statedDefinition = (relativePath: string, node: Node): GraphNode | null => {
+    const definition = isFunctionNode(node) ? containingDefinitions(relativePath, node)[0] : undefined;
+    return definition?.endOffset === node.getEnd() ? definitionNodeOf(definition) : null;
+  };
+  const functionDefinition = (relativePath: string, value: Node): GraphNode | null => (
+    isIdentifier(value) ? namedDefinition(relativePath, value) : statedDefinition(relativePath, value)
+  );
 
   const declarationKey = (relativePath: string, name: string): string => `${relativePath}\0${name}`;
   const declarations = new Map<string, RouteDeclaration>();
@@ -1015,10 +1029,7 @@ export function collectTanStackRouterSemanticDelta(
 
   const codeLinks = frameworkCodeLinkEmitter({ sites, edges }, PROFILE_ID, (relativePath) => input.fileNode(relativePath), semanticEvidence, "TanStack Router semantic collector");
   const componentCache = new Map<string, GraphNode>();
-  const componentFor = (relativePath: string, expression: Expression, kind: string): GraphNode | null => {
-    const reference = isIdentifier(unwrap(expression)) ? unwrap(expression) : expression;
-    const symbol = definitionFor(relativePath, reference);
-    if (!symbol) return null;
+  const componentOf = (symbol: GraphNode, kind: string): GraphNode | null => {
     const cacheKey = `${symbol.id}\0${kind}`;
     const cached = componentCache.get(cacheKey);
     if (cached) return cached;
@@ -1029,11 +1040,14 @@ export function collectTanStackRouterSemanticDelta(
     emitFrameworkCodeLinks(codeLinks, added, symbol);
     return added;
   };
-  const isLazyRouteComponent = (relativePath: string, expression: Expression): boolean => {
-    const value = unwrap(expression);
-    return isCallExpression(value) && isIdentifier(value.expression)
-      && bindingsByPath.get(relativePath)?.get(value.expression.text) === "lazyRouteComponent";
-  };
+  const isLazyRouteComponent = (relativePath: string, value: Node): boolean => (
+    isCallExpression(value) && isIdentifier(value.expression)
+      && bindingsByPath.get(relativePath)?.get(value.expression.text) === "lazyRouteComponent"
+  );
+  /** `found` is the reason when there is no target. */
+  const resolutionOf = (found: GraphNode | string): { target: GraphNode; status: ResolutionStatus; reason: string | null } => (
+    typeof found === "string" ? { target: input.unknownTarget(), status: "unresolved", reason: found } : { target: found, status: "resolved", reason: null }
+  );
   const lazyModuleKey = (relativePath: string, specifier: string): string => `${relativePath}\0${specifier}`;
   const lazyModules = new Map(input.dependencies.sites
     .filter(({ evidence, status }) => evidence.occurrenceKind === "dynamic_import" && status === "resolved")
@@ -1043,12 +1057,12 @@ export function collectTanStackRouterSemanticDelta(
     return target?.kind === "file" ? input.fileNode(target.relativePath) : null;
   };
   /** Links a route to the modules from which it loads its component on demand. */
-  const addLazyModules = (route: SemanticRoute, relativePath: string, expression: Expression): void => {
+  const addLazyModules = (route: SemanticRoute, relativePath: string, expression: Node): void => {
     for (const { node, specifier } of dynamicImports(expression)) {
-      const module = lazyModuleNode(relativePath, specifier);
+      const { target, status, reason } = resolutionOf(lazyModuleNode(relativePath, specifier) ?? "tanstack_lazy_module_file_not_determined");
       addRelation(
         route.node,
-        [module ?? input.unknownTarget()],
+        [target],
         "loads",
         specifier || "<dynamic-import>",
         relativePath,
@@ -1056,8 +1070,8 @@ export function collectTanStackRouterSemanticDelta(
         condition("browser", { "tanstack.component": "lazy" }),
         "browser",
         "tanstack_lazy_module",
-        module ? "resolved" : "unresolved",
-        module ? null : "tanstack_lazy_module_file_not_determined",
+        status,
+        reason,
       );
     }
   };
@@ -1066,42 +1080,69 @@ export function collectTanStackRouterSemanticDelta(
     const route = declaration && routeForDeclaration.get(declaration);
     if (route) addLazyModules(route, relativePath, call.arguments[0] ?? call);
   }
+  /** Links a route to the component that `value` names. `component` is the reason when there is none. */
+  const addRendered = (route: SemanticRoute, { relativePath, kind }: RouteDeclaration, option: ComponentOption, value: Node, component: GraphNode | string): void => {
+    const { target, status, reason } = resolutionOf(component);
+    const [loading, prefix] = kind === "lazy-file" ? ["lazy", "lazy"] as const : ["eager", "route"] as const;
+    const optionCondition = option === "component" ? {} : { "tanstack.component_option": option };
+    addRelation(
+      route.node,
+      [target],
+      "renders",
+      status === "resolved" ? target.display_name : `<${option}>`,
+      relativePath,
+      spanFor(input.sources.get(relativePath)!, value),
+      condition("browser", { "tanstack.component": loading, ...optionCondition }),
+      "browser",
+      `tanstack_${prefix}_${snakeCase(option)}`,
+      status,
+      reason,
+    );
+  };
+  const isExternalName = (relativePath: string, name: Identifier | null): boolean => (
+    name !== null && importSites.get(fileNameKey({ relativePath, name: name.text }))?.status === "external"
+  );
+  const addComponent = (route: SemanticRoute, declaration: RouteDeclaration, option: ComponentOption, value: Node): void => {
+    const { relativePath } = declaration;
+    const componentKind = declaration.kind === "lazy-file" ? "tanstack-lazy-route-component" : "tanstack-route-component";
+    const componentFor = (named: Node): GraphNode | string => {
+      const symbol = functionDefinition(relativePath, named);
+      // Only the unit of a file can say where its components are declared.
+      if (symbol && !input.sourceFiles.has(String(symbol.properties.source_path))) return "tanstack_route_component_in_another_unit";
+      return (symbol && componentOf(symbol, componentKind)) ?? "tanstack_route_component_definition_unresolved";
+    };
+    // A function without a name has no component of its own, so the route renders what the function renders.
+    const isNameless = isFunctionNode(value) && typeof componentFor(value) === "string";
+    const rendered = isNameless ? componentTags(value).filter(({ root }) => !isExternalName(relativePath, root)).map(({ node }) => node) : [value];
+    for (const node of rendered) addRendered(route, declaration, option, node, componentFor(node));
+  };
+  const addHook = (route: SemanticRoute, { relativePath }: RouteDeclaration, option: string, kind: string, value: Node): void => {
+    const { target, status, reason } = resolutionOf(functionDefinition(relativePath, value) ?? "tanstack_route_hook_definition_unresolved");
+    addRelation(
+      route.node,
+      [target],
+      kind,
+      option,
+      relativePath,
+      spanFor(input.sources.get(relativePath) ?? "", value),
+      condition("server", { "tanstack.hook": option }),
+      "server",
+      `tanstack_${snakeCase(option)}`,
+      status,
+      reason,
+    );
+  };
   for (const [declaration, route] of routeForDeclaration) {
-    if (!declaration.options) continue;
-    const source = input.sources.get(declaration.relativePath) ?? "";
-    const component = propertyExpression(declaration.options, "component");
-    if (component && isLazyRouteComponent(declaration.relativePath, component)) addLazyModules(route, declaration.relativePath, component);
-    else if (component) {
-      const target = componentFor(declaration.relativePath, component, declaration.kind === "lazy-file" ? "tanstack-lazy-route-component" : "tanstack-route-component");
-      if (target) addRelation(
-        route.node,
-        [target],
-        "renders",
-        target.display_name,
-        declaration.relativePath,
-        spanFor(source, component),
-        condition("browser", { "tanstack.component": declaration.kind === "lazy-file" ? "lazy" : "eager" }),
-        "browser",
-        declaration.kind === "lazy-file" ? "tanstack_lazy_component" : "tanstack_route_component",
-      );
+    const { options } = declaration;
+    if (!options) continue;
+    for (const option of COMPONENT_OPTIONS) {
+      const value = routeOption(options, option);
+      if (value && isLazyRouteComponent(declaration.relativePath, value)) addLazyModules(route, declaration.relativePath, value);
+      else if (value) addComponent(route, declaration, option, value);
     }
-    for (const [optionName, edgeKind] of [["loader", "loads"], ["context", "loads"], ["beforeLoad", "before_load"]] as const) {
-      const option = propertyExpression(declaration.options, optionName);
-      if (!option) continue;
-      const symbol = definitionFor(declaration.relativePath, isIdentifier(unwrap(option)) ? unwrap(option) : option);
-      const target = symbol ?? input.fileNode(declaration.relativePath);
-      if (!target || (edgeKind === "before_load" && target.kind !== "symbol" && target.kind !== "server_function")) continue;
-      addRelation(
-        route.node,
-        [target],
-        edgeKind,
-        optionName,
-        declaration.relativePath,
-        spanFor(source, option),
-        condition("server", { "tanstack.hook": optionName }),
-        "server",
-        `tanstack_${optionName.replace(/[A-Z]/gu, (value) => `_${value.toLowerCase()}`)}`,
-      );
+    for (const [option, kind] of HOOK_OPTIONS) {
+      const value = routeOption(options, option);
+      if (value) addHook(route, declaration, option, kind, value);
     }
   }
 
@@ -1223,7 +1264,7 @@ export function collectTanStackRouterSemanticDelta(
       .sort((left, right) => compareUtf8(left.node.id, right.node.id)) ?? [];
   };
   const navigationSource = (relativePath: string, node: Node): GraphNode | null => {
-    const definition = definitionFor(relativePath, node);
+    const definition = definitionNodeOf(containingDefinitions(relativePath, node)[0]);
     return definition ?? routesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.node.id, right.node.id))[0]?.node ?? null;
   };
   /** The origin is the URL on which a relative target is based. */
