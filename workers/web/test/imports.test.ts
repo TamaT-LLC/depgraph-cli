@@ -1628,6 +1628,115 @@ test("extracts ESM, CJS, re-export, type-only, literal and computed imports", ()
   assert.ok(result.dependencies.every((dependency) => dependency.evidence.start_line > 0 && dependency.evidence.start_column > 0));
 });
 
+test("Flow type imports with a name list keep their dependency", () => {
+  for (const clause of ["import typeof { Foo }", "import type { Foo }"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/source.js", "source.js", `${clause} from "./foo";`);
+    assert.deepEqual([dependencies.map(({ specifier }) => specifier), parseErrors], [["./foo"], []], clause);
+  }
+});
+
+test("module clauses of any length keep their file dependency", () => {
+  const names = Array.from({ length: 2_000 }, (_, index) => `n${index}`);
+  const clause = (count: number, name: (value: string) => string): string => (
+    `{\n${names.slice(0, count).map((value) => `  ${name(value)},\n`).join("")}}`
+  );
+  const source = [
+    ...[62, 63, 64, 2_000].flatMap((count) => [
+      `import ${clause(count, (value) => value)} from "./import-${count}"`,
+      `export ${clause(count, (value) => value)} from "./export-${count}"`,
+    ]),
+    `import ${clause(100, (value) => `${value} as local_${value}`)} from "./renamed"`,
+    `import ${clause(100, (value) => `type ${value}`)} from "./types"`,
+    `import fallback, ${clause(100, (value) => value)} from "./default-and-named"`,
+    "",
+  ].join("\n");
+  const result = extractDependencies("/repo/long.ts", "long.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, specifier }) => [kind, specifier]), [
+    ...[62, 63, 64, 2_000].flatMap((count) => [["import", `./import-${count}`], ["reexport", `./export-${count}`]]),
+    ["import", "./renamed"],
+    ["type_import", "./types"],
+    ["import", "./default-and-named"],
+  ]);
+  assert.deepEqual(result.parseErrors, []);
+});
+
+test("module clauses accept keywords and strings as names", () => {
+  const source = [
+    'import { from as origin, import as load, "a-b" as dashed } from "./names"',
+    'export { default as import, load as export } from "./keywords"',
+    'export * as "every thing" from "./namespace"',
+    "",
+  ].join("\n");
+  const result = extractDependencies("/repo/names.ts", "names.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, specifier, evidence }) => [kind, specifier, evidence.start_column]), [
+    ["import", "./names", 1],
+    ["reexport", "./keywords", 1],
+    ["reexport", "./namespace", 1],
+  ]);
+  assert.deepEqual(result.parseErrors, []);
+});
+
+test("a malformed module clause still leads to its module", () => {
+  const clauses = ["import foo-bar", "import foo.bar", "import [a]", "import a: b", "export [a]", "import { a: b }"];
+  for (const clause of clauses) {
+    const { dependencies } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./module"], clause);
+  }
+  // Where the clause cannot go on, the file is not reported as fully analyzed. The compiler reports an `export`.
+  for (const clause of ["import foo()", "import a = b", "import foo { a }"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/malformed.ts", "malformed.ts", `${clause} from "./module"\n`);
+    assert.deepEqual(dependencies, [], clause);
+    assert.match(parseErrors[0]?.message ?? "", /expected/u, clause);
+  }
+});
+
+test("a template literal names no module", () => {
+  for (const clause of ["import foo", "import { a }", "export *", "export type * as a", "export { a }", "export type { a as b }"]) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/template.ts", "template.ts", `${clause} from \`./module\`\n`);
+    assert.deepEqual(dependencies, [], clause);
+    assert.deepEqual(parseErrors.map(({ message }) => /module string literal expected/u.test(message)), clause.startsWith("import") ? [true] : [], clause);
+  }
+  const tagged = extractDependencies("/repo/tagged.ts", "tagged.ts", "export default from`./module`\n");
+  assert.deepEqual([tagged.dependencies, tagged.parseErrors], [[], []]);
+  // `export` is also the name of a member, a field or an attribute.
+  for (const source of ["const total = rates.export * quantity;", "class Rates { export\n* names() {} }", 'const link = <Link export {...props} from="a" />;']) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/member.tsx", "member.tsx", `${source}\nexport {};\n`);
+    assert.deepEqual([dependencies, parseErrors], [[], []], source);
+  }
+});
+
+test("the body of an exported declaration is not a list of names", () => {
+  const source = [
+    "export class C {",
+    "  label = from`not-a-module`",
+    '  loaded = require("./loaded")',
+    '  render() { return <p>from "./text"</p> }',
+    "}",
+    "",
+  ].join("\n");
+  const { dependencies } = extractDependencies("/repo/body.tsx", "body.tsx", source);
+  assert.deepEqual(dependencies.map(({ kind, specifier }) => [kind, specifier]), [["require", "./loaded"]]);
+});
+
+test("a module clause does not reach a later statement", () => {
+  const source = [
+    "import Alias = Outer.Inner",
+    'const loaded = require("./loaded")',
+    "export const list = [1]",
+    'label: from "./not-a-module"',
+    'import { malformed: name } from "./malformed"',
+    "import { unfinished",
+    'import { next } from "./next"',
+    "",
+  ].join("\n");
+  const result = extractDependencies("/repo/statements.ts", "statements.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, specifier, evidence }) => [kind, specifier, evidence.start_line]), [
+    ["require", "./loaded", 2],
+    ["import", "./malformed", 5],
+    ["import", "./next", 7],
+  ]);
+});
+
 test("dynamic import options do not change whether the first argument is literal", () => {
   const source = `
 const json = import("./data.json", { with: { type: "json" } });
