@@ -102,6 +102,8 @@ export interface Workspace {
   issues: WorkspaceIssue[];
   /** Valid manifests excluded by a workspace glob, retained as standalone scopes. */
   standaloneManifestPaths: string[];
+  /** Packages that a workspace pattern which was not applied may select. */
+  readonly possibleMemberPaths: ReadonlySet<string>;
   ignoredManifestPaths: string[];
 }
 
@@ -1327,7 +1329,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
       code: "web.workspace_pattern_unsupported",
       path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),
-      reason: `workspace pattern ${JSON.stringify(pattern.slice(0, 256))} was ignored: it is too large, leaves the workspace, or is read differently by package managers`,
+      reason: `workspace pattern ${JSON.stringify(pattern.slice(0, 256))} was not fully applied: it is too large, leaves the workspace, or is read differently by package managers`,
     })));
   }
   const containingWorkspaceRule = (relative: string): WorkspaceRule | undefined => workspaceRules
@@ -1342,6 +1344,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   // candidate for the containing workspace or a sibling workspace.
   const packageScopeRoots = new Map<string, string>();
   const standalonePackagePaths = new Set<string>();
+  const possibleMemberPaths = new Set<string>();
   for (const candidate of manifestCandidates) {
     const rule = containingWorkspaceRule(candidate.relative);
     if (rule === undefined) {
@@ -1352,7 +1355,9 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     const local = normalizeRelative(path.relative(rule.root, candidate.relative));
     const included = local === "." || rule.globs.includes(local);
     packageScopeRoots.set(candidate.relative, included ? rule.root : candidate.relative);
-    if (!included) standalonePackagePaths.add(candidate.relative);
+    if (included) continue;
+    standalonePackagePaths.add(candidate.relative);
+    if (rule.globs.unsupported.length > 0) possibleMemberPaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
@@ -1570,6 +1575,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     workspaceNode,
     issues: issues.sort((left, right) => compareUtf8(`${left.path}\0${left.code}`, `${right.path}\0${right.code}`)),
     standaloneManifestPaths,
+    possibleMemberPaths,
     ignoredManifestPaths,
   };
 }

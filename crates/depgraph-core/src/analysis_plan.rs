@@ -2026,13 +2026,15 @@ fn attach_web_workspace_manifests(
                 .strip_prefix(&(root.clone() + "/"))
                 .unwrap_or_default()
         };
-        if relative == REPOSITORY_ROOT || workspace_includes(globs, relative) {
-            scopes.insert(unit.id.clone(), root.clone());
+        let is_member = relative == REPOSITORY_ROOT || workspace_includes(globs, relative);
+        let scope = if is_member { root } else { &unit.unit_root };
+        scopes.insert(unit.id.clone(), scope.clone());
+        // A pattern that was not applied may select this package, so its
+        // result depends on the declaration too.
+        if is_member || globs.has_unsupported {
             unit.manifest_paths.extend(paths.iter().cloned());
             unit.manifest_paths.sort();
             unit.manifest_paths.dedup();
-        } else {
-            scopes.insert(unit.id.clone(), unit.unit_root.clone());
         }
     }
     scopes
@@ -4206,6 +4208,34 @@ mod tests {
 
     fn input() -> AnalysisPlanInput {
         AnalysisPlanInput::new(["profile:web:source"], "web-worker@unit-test")
+    }
+
+    #[test]
+    fn an_ignored_workspace_pattern_keeps_the_declaration_as_an_input() -> Result<()> {
+        for (pattern, reads_declaration) in [("packages/@(a|b)", true), ("apps/*", false)] {
+            let root = tempfile::tempdir()?;
+            let package = root.path().join("packages/a");
+            fs::create_dir_all(&package)?;
+            fs::write(package.join("package.json"), r#"{"name":"a"}"#)?;
+            fs::write(package.join("index.ts"), "export const value = 42;\n")?;
+            fs::write(
+                root.path().join("pnpm-workspace.yaml"),
+                format!("packages:\n  - '{pattern}'\n"),
+            )?;
+            let plan = discover_analysis_plan(root.path(), &Config::default(), &input())?;
+            let unit = plan
+                .units
+                .iter()
+                .find(|unit| unit.unit_root == "packages/a" && unit.is_executable())
+                .context("packages/a has no unit")?;
+            assert_eq!(
+                unit.manifest_paths
+                    .contains(&"pnpm-workspace.yaml".to_owned()),
+                reads_declaration,
+                "{pattern}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

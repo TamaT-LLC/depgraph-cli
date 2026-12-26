@@ -13,19 +13,25 @@ const MAX_EXPANDED_LENGTH: usize = 131_072;
 pub(super) struct WorkspaceGlobs {
     included: Vec<Vec<String>>,
     excluded: Vec<Vec<String>>,
+    /// Whether a pattern was ignored, at least in part.
+    pub(super) has_unsupported: bool,
 }
 
 pub(super) fn workspace_globs(patterns: &[String]) -> WorkspaceGlobs {
     let mut globs = WorkspaceGlobs {
         included: Vec::new(),
         excluded: Vec::new(),
+        has_unsupported: false,
     };
     for pattern in patterns {
         let (paths, pattern) = match excluded_pattern(pattern) {
             Some(pattern) => (&mut globs.excluded, pattern),
             None => (&mut globs.included, pattern.as_str()),
         };
-        paths.extend(expanded_paths(pattern).into_iter().flatten());
+        for path in expanded_paths(pattern) {
+            globs.has_unsupported |= path.is_none();
+            paths.extend(path);
+        }
     }
     globs
 }
@@ -46,15 +52,21 @@ pub(super) fn workspace_includes(globs: &WorkspaceGlobs, path: &str) -> bool {
     matches(&globs.included) && !matches(&globs.excluded)
 }
 
-/// `None` when the pattern, without its `!`, is not supported.
-fn expanded_paths(pattern: &str) -> Option<Vec<Vec<String>>> {
-    if is_unsupported(pattern) {
-        return None;
-    }
-    expand_braces(pattern)?
-        .iter()
-        .map(|pattern| pattern_segments(pattern))
-        .collect()
+/// The paths of one pattern without its `!`, with `None` for each part that is
+/// not supported.
+fn expanded_paths(pattern: &str) -> Vec<Option<Vec<String>>> {
+    let expanded = (!is_unsupported(pattern))
+        .then(|| expand_braces(pattern))
+        .flatten();
+    expanded.map_or_else(
+        || vec![None],
+        |patterns| {
+            patterns
+                .iter()
+                .map(|pattern| pattern_segments(pattern))
+                .collect()
+        },
+    )
 }
 
 /// Package managers, or their versions, disagree on extglobs, ranges such as
@@ -260,7 +272,7 @@ fn segments_match(segments: &[String], path: &[&str]) -> bool {
 mod tests {
     use serde::Deserialize;
 
-    use super::{excluded_pattern, expanded_paths, workspace_globs, workspace_includes};
+    use super::{workspace_globs, workspace_includes};
 
     #[derive(Deserialize)]
     struct Table {
@@ -297,9 +309,7 @@ mod tests {
             assert_eq!(selected, members.iter().collect::<Vec<_>>(), "{patterns:?}");
             let ignored = patterns
                 .iter()
-                .filter(|pattern| {
-                    expanded_paths(excluded_pattern(pattern).unwrap_or(pattern)).is_none()
-                })
+                .filter(|pattern| workspace_globs(&[(*pattern).clone()]).has_unsupported)
                 .collect::<Vec<_>>();
             assert_eq!(ignored, unsupported.iter().collect::<Vec<_>>());
         }
@@ -320,8 +330,9 @@ mod tests {
             (format!("{}b", "*a".repeat(1_000)), true),
             ("a".repeat(131_073), false),
         ] {
-            assert_eq!(expanded_paths(&pattern).is_some(), is_supported);
-            assert!(!workspace_includes(&workspace_globs(&[pattern]), &name));
+            let globs = workspace_globs(&[pattern]);
+            assert_eq!(!globs.has_unsupported, is_supported);
+            assert!(!workspace_includes(&globs, &name));
         }
     }
 }

@@ -139,18 +139,16 @@ function isUnsupported(pattern: string): boolean {
     || AMBIGUOUS.test(pattern);
 }
 
-/** Matches one pattern without its `!`, or `null` when the pattern is not supported. */
-function patternMatcher(pattern: string): ((path: string) => boolean) | null {
-  if (isUnsupported(pattern)) return null;
-  const paths = expandBraces(pattern)?.map(patternSegments) ?? [null];
-  const matchers = paths.flatMap((segments) => segments === null ? [] : [pathMatcher(segments)]);
-  return matchers.length < paths.length ? null : (path) => matchers.some((matches) => matches(path));
+/** The paths of one pattern without its `!`, with `null` for each part that is not supported. */
+function patternPaths(pattern: string): readonly (readonly string[] | null)[] {
+  if (isUnsupported(pattern)) return [null];
+  return expandBraces(pattern)?.map(patternSegments) ?? [null];
 }
 
 export interface WorkspaceGlobs {
   /** Whether a directory, relative to the workspace root, is a member. */
   readonly includes: (path: string) => boolean;
-  /** Patterns that were ignored: too large, outside the workspace, or read differently by package managers. */
+  /** Patterns that were ignored, at least in part: too large, outside the workspace, or read differently by package managers. */
   readonly unsupported: readonly string[];
 }
 
@@ -161,12 +159,14 @@ export interface WorkspaceGlobs {
 export function workspaceGlobs(patterns: readonly string[]): WorkspaceGlobs {
   const rules = patterns.map((pattern) => {
     const isExclusion = pattern.startsWith("!") && !pattern.startsWith("!(");
-    return { pattern, isExclusion, matches: patternMatcher(isExclusion ? pattern.slice(1) : pattern) };
+    return { pattern, isExclusion, paths: patternPaths(isExclusion ? pattern.slice(1) : pattern) };
   });
-  const matchesRule = (path: string, exclusion: boolean) => rules
-    .some(({ isExclusion, matches }) => isExclusion === exclusion && matches?.(path) === true);
+  const matchersOf = (exclusion: boolean) => rules
+    .filter(({ isExclusion }) => isExclusion === exclusion)
+    .flatMap(({ paths }) => paths.filter((segments) => segments !== null).map(pathMatcher));
+  const [included, excluded] = [matchersOf(false), matchersOf(true)];
   return {
-    includes: (path) => matchesRule(path, false) && !matchesRule(path, true),
-    unsupported: rules.filter(({ matches }) => matches === null).map(({ pattern }) => pattern),
+    includes: (path) => included.some((matches) => matches(path)) && !excluded.some((matches) => matches(path)),
+    unsupported: rules.filter(({ paths }) => paths.includes(null)).map(({ pattern }) => pattern),
   };
 }

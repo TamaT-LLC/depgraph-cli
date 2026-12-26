@@ -2557,9 +2557,10 @@ function projectAnalysisUnitModel(
   };
 }
 
-/** Whether the package reads a lockfile or TypeScript config that could not be interpreted. */
+/** Whether the package reads a manifest, lockfile or TypeScript config that could not be interpreted. */
 function hasUnresolvedMetadata(workspace: Workspace, resolver: ModuleResolver, record: PackageRecord): boolean {
   return resolver.hasUnresolvedConfig(record)
+    || workspace.possibleMemberPaths.has(record.relativePath)
     || workspace.issues.some((issue) => path.posix.dirname(issue.path) === record.workspaceRoot);
 }
 
