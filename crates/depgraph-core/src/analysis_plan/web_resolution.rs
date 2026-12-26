@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 #[derive(Clone, Default)]
 pub(super) struct PathOptions {
-    base_url: Option<String>,
+    /// The directory of the config that sets `paths`. As in TypeScript 7 and the
+    /// worker, the targets start from it, and `baseUrl` has no effect.
     origin: String,
     /// Shared by every config that inherits it.
     patterns: Rc<BTreeMap<String, Vec<String>>>,
@@ -253,14 +254,13 @@ impl PathOptions {
             })
             .collect::<Vec<_>>();
         matches.sort_by_key(|(length, _, _)| std::cmp::Reverse(*length));
-        let base = self.base_url.as_deref().unwrap_or(&self.origin);
         if let Some((length, wildcard, targets)) = matches.first() {
             if matches.get(1).is_some_and(|(other, _, _)| other == length) {
                 return Some((None, AnalysisDependencyResolution::Unknown));
             }
             let paths = targets
                 .iter()
-                .filter_map(|target| join_relative(base, &target.replace('*', wildcard)));
+                .filter_map(|target| join_relative(&self.origin, &target.replace('*', wildcard)));
             for path in paths.clone() {
                 if let Some(owner) = source_owner(&path, files, units) {
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
@@ -276,12 +276,6 @@ impl PathOptions {
                 return None;
             }
             return Some((None, AnalysisDependencyResolution::Unknown));
-        }
-        if let Some(base) = &self.base_url
-            && let Some(path) = join_relative(base, specifier)
-            && let Some(owner) = source_owner(&path, files, units)
-        {
-            return Some((Some(owner), AnalysisDependencyResolution::Resolved));
         }
         None
     }
@@ -490,9 +484,6 @@ impl ProjectLoader<'_> {
                 interpreted = false;
                 continue;
             };
-            if parent_config.base_url.is_some() {
-                config.base_url = parent_config.base_url;
-            }
             if parent_config.patterns_defined {
                 // These replace whatever an earlier parent sets, read or not.
                 interpreted = true;
@@ -507,10 +498,6 @@ impl ProjectLoader<'_> {
             config.patterns_defined = true;
             config.patterns = Rc::new(patterns);
             config.origin = directory.to_owned();
-        }
-        if let Some(base) = value["compilerOptions"]["baseUrl"].as_str() {
-            config.base_url = join_relative(directory, base);
-            interpreted &= config.base_url.is_some();
         }
         Ok(ConfigChain {
             sources,
@@ -737,5 +724,6 @@ fn jsonc(bytes: &[u8]) -> Option<Value> {
     if clean.trim_ascii().is_empty() {
         return Some(Value::Object(serde_json::Map::new()));
     }
-    serde_json::from_slice(&clean).ok()
+    // Like the worker, reject `[]` and `null`, which would contain every file by default.
+    serde_json::from_slice(&clean).ok().filter(Value::is_object)
 }
