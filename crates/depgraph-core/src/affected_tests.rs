@@ -1,7 +1,7 @@
 //! 逆方向の影響経路からテストを選ぶ。実行コマンドは生成しない。
 use std::collections::{BTreeMap, BTreeSet};
 
-use depgraph_store::NodeRecord;
+use depgraph_store::{EdgeAxes, EdgeIndex, EdgeReach, NodeRecord, QueryGraphSource};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -10,6 +10,10 @@ use crate::{
     RepositoryRelativePath, deleted_impact::deleted_path, query::PathStep,
     service_graph::check_impact_cancellation,
 };
+
+const TEST_ENVIRONMENT: &str = "test";
+const BUILD_UNIT: &str = "build_unit";
+const CONTAINS: &str = "contains";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,7 +126,7 @@ pub fn test_match_reason(
         return None;
     }
     // Cargo の test は通常の lib / bin でも有効なため、ターゲット種別で判定する。
-    if node.kind == "build_unit"
+    if node.kind == BUILD_UNIT
         && property(node, "language") == Some("rust")
         && let Some(kind) = property(node, "target_kind")
     {
@@ -338,6 +342,42 @@ fn removed_test_paths<'a>(
     Ok(removed)
 }
 
+/// 選択時に名前を引くパッケージのノード ID。
+fn package_id(node: &NodeRecord) -> Option<&str> {
+    property(node, "package_id")
+}
+
+/// `graph` 上の影響から [`select_affected_tests`] が選ぶときに読む行を足す。
+/// 選び方を変えるときは、ここで読む行も合わせる。
+pub(crate) fn add_test_records(
+    source: &QueryGraphSource<'_>,
+    index: &EdgeIndex,
+    graph: &mut GraphSnapshot,
+    mappings: &[ChangedNodeMapping],
+    cancellation: &CancellationToken,
+) -> anyhow::Result<()> {
+    let edges_from = |kind: Option<&str>, follows: fn(&EdgeAxes) -> bool| {
+        let nodes = graph.nodes.iter();
+        let sources = nodes.filter(|node| kind.is_none_or(|kind| node.kind == kind));
+        let one_step = EdgeReach {
+            depth: Some(1),
+            ..EdgeReach::default()
+        };
+        index.reachable(sources.map(|node| node.id.as_str()), one_step, follows)
+    };
+    let mut edges = edges_from(None, |axes| axes.environment == TEST_ENVIRONMENT);
+    // One edge shows that its source is a test.
+    let mut test_sources = BTreeSet::new();
+    edges.retain(|&edge| test_sources.insert(index.source(edge)));
+    if !removed_test_paths(mappings, cancellation)?.is_empty() {
+        edges.extend(edges_from(Some(BUILD_UNIT), |axes| axes.kind == CONTAINS));
+    }
+    let packages = graph.nodes.iter().filter_map(package_id);
+    let packages = packages.map(str::to_owned).collect::<BTreeSet<_>>();
+    source.add_edges(graph, index, &edges)?;
+    source.add_nodes(graph, packages.iter().map(String::as_str))
+}
+
 /// 同じノードへの複数経路は最短を残し、到達元はすべて保持する。
 pub fn select_affected_tests(
     snapshot: &GraphSnapshot,
@@ -371,12 +411,12 @@ pub fn select_affected_tests(
     let mut go_unit_has_tests = BTreeMap::new();
     for edge in &snapshot.edges {
         check_impact_cancellation(cancellation)?;
-        if edge.environment == "test" && candidates.contains_key(edge.source.as_str()) {
+        if edge.environment == TEST_ENVIRONMENT && candidates.contains_key(edge.source.as_str()) {
             test_sources.insert(edge.source.as_str());
         }
         // Go のテスト用 build_unit は自身にパスを持たず、通常のソースも含む。
         // 収録済みのテストがすべて消えた場合だけ、この単位の実行候補を外す。
-        if edge.kind == "contains"
+        if edge.kind == CONTAINS
             && let Some(&present) = go_test_files.get(edge.target.as_str())
         {
             *go_unit_has_tests.entry(edge.source.as_str()).or_default() |= present;
@@ -393,11 +433,11 @@ pub fn select_affected_tests(
         };
         let path = path_of(node).filter(|p| RepositoryRelativePath::parse(p).is_ok());
         if path.is_some_and(|path| removed.contains(path))
-            || (node.kind == "build_unit" && go_unit_has_tests.get(id) == Some(&false))
+            || (node.kind == BUILD_UNIT && go_unit_has_tests.get(id) == Some(&false))
         {
             continue;
         }
-        let package = property(node, "package_id").and_then(|id| packages.get(id));
+        let package = package_id(node).and_then(|id| packages.get(id));
         let package_name = property(node, "package_name")
             .or_else(|| property(node, "package"))
             .or_else(|| package.and_then(|p| property(p, "name")))

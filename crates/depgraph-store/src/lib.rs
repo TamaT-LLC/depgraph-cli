@@ -84,8 +84,8 @@ pub use profile_matrix::{
     refresh_profile_matrix_view,
 };
 pub use query_graph::{
-    DetailOwners, EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, NodeCandidates,
-    NodeColumns, QueryGraphSource,
+    EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, NodeCandidates, NodeColumns,
+    QueryGraphSource,
 };
 use read::{
     load_adapter_logs, load_diagnostics, load_edges, load_evidence, load_file_coverage, load_nodes,

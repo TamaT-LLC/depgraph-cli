@@ -22,7 +22,7 @@ use rusqlite::{Connection, Row};
 use serde_json::Value;
 
 use crate::{
-    EdgeRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord, SiteRecord, Store,
+    EdgeRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord, ScanRecord, SiteRecord, Store,
     plain_scan_of_snapshot,
     profile_matrix::{
         EffectiveProfile, FirstEvidence, PhaseTally, ProfileTallies, correlate_sites,
@@ -33,8 +33,10 @@ use crate::{
         sort_evidence,
     },
     read_cache,
-    row_scan::{RecordTable, RowBatch, RowCells, select_records, visit_rows},
-    snapshot::load_empty_graph,
+    row_scan::{
+        RecordTable, RowBatch, RowCells, load_some_records, select_many_records, visit_rows,
+    },
+    snapshot::{load_empty_graph, load_scan_record},
 };
 
 /// Numbers strings in the order they are first added, keeping them in one
@@ -119,6 +121,7 @@ impl IdTable {
 pub struct EdgeAxes {
     pub kind: String,
     pub phase: String,
+    pub environment: String,
     pub profile_id: String,
 }
 
@@ -140,7 +143,7 @@ pub struct EdgeIndex {
     site_hasher: RandomState,
 }
 
-/// Which of the edges on the paths from a node a query visits.
+/// Which of the edges on the paths from its nodes a query visits.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EdgeReach<'a> {
     /// Follow edges from their target to their source.
@@ -151,26 +154,34 @@ pub struct EdgeReach<'a> {
     pub until: Option<&'a str>,
     /// Stop after this many edges; `None` for any number.
     pub limit: Option<usize>,
+    /// After stopping at `limit`, still visit the other edges of the nodes
+    /// found so far.
+    pub finish_nodes: bool,
 }
 
 impl EdgeIndex {
     /// The numbers of the edges that `reach` describes and `follows` accepts, on
-    /// the paths from the node `from`, in ascending order.
+    /// the paths from the nodes `from`, in ascending order.
     ///
     /// The search goes breadth first, and through the edges of a node by the ID
-    /// of the other node and then of the edge, as the queries do. So the edges
-    /// before `until` or `limit` are those that a query visits.
-    pub fn reachable(
+    /// of the other node and then of the edge, as the queries do. So a query
+    /// that stops at `until` or `limit` visits none but these edges.
+    pub fn reachable<'a>(
         &self,
-        from: &str,
+        from: impl IntoIterator<Item = &'a str>,
         reach: EdgeReach<'_>,
         follows: impl Fn(&EdgeAxes) -> bool,
     ) -> Vec<usize> {
-        let Some(from) = self.node_ids.lookup(from) else {
-            return Vec::new();
-        };
+        let mut seen = vec![false; self.node_ids.len()];
+        let mut level = Vec::new();
+        for node in from.into_iter().filter_map(|id| self.node_ids.lookup(id)) {
+            if !seen[node] {
+                seen[node] = true;
+                level.push(node);
+            }
+        }
         let until = reach.until.and_then(|id| self.node_ids.lookup(id));
-        if until == Some(from) {
+        if level.is_empty() || until.is_some_and(|until| seen[until]) {
             return Vec::new();
         }
         let followed = self.axes.iter().map(follows).collect::<Vec<_>>();
@@ -211,10 +222,7 @@ impl EdgeIndex {
             *slot += 1;
         }
 
-        let mut seen = vec![false; self.node_ids.len()];
-        seen[from] = true;
         let mut reached = Vec::new();
-        let mut level = vec![from];
         let mut depth = 0;
         'search: while !level.is_empty() && reach.depth.is_none_or(|maximum| depth < maximum) {
             let mut following = Vec::new();
@@ -226,6 +234,13 @@ impl EdgeIndex {
                 });
                 for &mut edge in edges {
                     if reach.limit.is_some_and(|limit| reached.len() >= limit) {
+                        if reach.finish_nodes {
+                            reached = (0..seen.len())
+                                .filter(|&node| seen[node])
+                                .flat_map(|node| &outgoing[offsets[node]..offsets[node + 1]])
+                                .copied()
+                                .collect();
+                        }
                         break 'search;
                     }
                     reached.push(edge);
@@ -251,7 +266,14 @@ impl EdgeIndex {
         self.edge_ids.lookup(id)
     }
 
-    /// The combinations of kind, phase and profile that the edges have.
+    /// The ID of the source of the edge numbered `edge`.
+    #[must_use]
+    pub fn source(&self, edge: usize) -> &str {
+        self.node_ids.get(self.edges[edge].source as usize)
+    }
+
+    /// The combinations of kind, phase, environment and profile that the edges
+    /// have.
     #[must_use]
     pub fn axes(&self) -> &[EdgeAxes] {
         &self.axes
@@ -266,20 +288,28 @@ impl EdgeIndex {
     }
 }
 
-/// The source and the target of every edge of a scan.
+#[derive(Clone, Copy)]
+struct EndpointsRow {
+    source: u32,
+    target: u32,
+    is_runtime: bool,
+}
+
+/// The source and the target of every edge of a scan, and whether its phase is
+/// `runtime`.
 pub struct EdgeEndpoints {
     nodes: IdTable,
-    edges: Vec<(u32, u32)>,
+    edges: Vec<EndpointsRow>,
 }
 
 impl EdgeEndpoints {
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.edges.iter().map(|&(source, target)| {
-            (
-                self.nodes.get(source as usize),
-                self.nodes.get(target as usize),
-            )
-        })
+    /// The source and the target of each edge, and whether its phase is
+    /// `runtime`.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &str, bool)> {
+        let id = |node: u32| self.nodes.get(node as usize);
+        self.edges
+            .iter()
+            .map(move |edge| (id(edge.source), id(edge.target), edge.is_runtime))
     }
 }
 
@@ -320,9 +350,20 @@ pub struct QueryGraphSource<'a> {
     scan_id: String,
 }
 
+/// Whether one of the strings in the JSON text `properties` can be in `paths`.
+fn may_name(properties: &str, paths: &BTreeSet<&str>) -> bool {
+    // Without an escape, every string stands between two quotes.
+    properties.contains('\\')
+        || properties
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .any(|string| paths.contains(string))
+}
+
 /// Whose evidence and correlations a query reads.
 #[derive(Clone, Copy, Debug)]
-pub enum DetailOwners<'a> {
+enum DetailOwners<'a> {
     /// These edges of the graph, by their numbers in the edge index.
     Edges(&'a [usize]),
     /// Every site of the graph.
@@ -416,13 +457,82 @@ impl QueryGraphSource<'_> {
         &self,
         ids: impl IntoIterator<Item = &'b str>,
     ) -> Result<Vec<NodeRecord>> {
-        select_records(
+        self.records_by_id(&NODES, ids, node_record)
+    }
+
+    fn records_by_id<'b, T: Send>(
+        &self,
+        table: &RecordTable,
+        ids: impl IntoIterator<Item = &'b str>,
+        decode: impl Fn(RowCells<'_>) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        self.records_with(table, "id", ids, decode)
+    }
+
+    /// The records for which the column named by `filter` has one of `values`.
+    fn records_with<'b, T: Send>(
+        &self,
+        table: &RecordTable,
+        filter: &str,
+        values: impl IntoIterator<Item = &'b str>,
+        decode: impl Fn(RowCells<'_>) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        select_many_records(
             self.connection,
-            &NODES,
-            "scan_id=?1 AND id=?2",
-            ids.into_iter().map(|id| [self.scan_id.as_str(), id]),
-            node_record,
+            table,
+            &format!("scan_id=?1 AND {filter}=?2"),
+            values
+                .into_iter()
+                .map(|value| [self.scan_id.as_str(), value]),
+            decode,
         )
+    }
+
+    /// The nodes of these kinds, by ID.
+    pub fn nodes_of_kinds(&self, kinds: &[&str]) -> Result<Vec<NodeRecord>> {
+        let mut nodes = self.records_with(&NODES, "kind", kinds.iter().copied(), node_record)?;
+        nodes.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        Ok(nodes)
+    }
+
+    /// The part of the graph that names `paths`: the nodes that hold one of them
+    /// as a string in their properties and whose properties `is_named` accepts,
+    /// and the evidence at these paths with the sites and edges that it belongs
+    /// to.
+    pub fn graph_of_paths(
+        &self,
+        paths: &BTreeSet<&str>,
+        is_named: impl Fn(&Value) -> bool + Sync,
+    ) -> Result<GraphSnapshot> {
+        if paths.is_empty() {
+            return self.graph_of_nodes(Vec::new());
+        }
+        let nodes = load_some_records(self.connection, &NODES, &self.scan_id, |row| {
+            // Decoding every node takes far longer than searching its text.
+            if !may_name(row.text(4)?, paths) {
+                return Ok(None);
+            }
+            Ok(Some(node_record(row)?).filter(|node| is_named(&node.properties)))
+        })?;
+        let mut graph = self.graph_of_nodes(nodes)?;
+        graph.evidence =
+            self.records_with(&EVIDENCE, "path", paths.iter().copied(), evidence_record)?;
+        let owners = |owner_type: &str| {
+            graph
+                .evidence
+                .iter()
+                .filter(|evidence| evidence.owner_type == owner_type)
+                .map(|evidence| evidence.owner_id.as_str())
+                .collect::<BTreeSet<_>>()
+        };
+        graph.sites = self.records_by_id(&SITES, owners("site"), site_record)?;
+        graph.edges = self.records_by_id(&EDGES, owners("edge"), edge_record)?;
+        Ok(graph)
+    }
+
+    /// The scan that the snapshot is of.
+    pub fn scan(&self) -> Result<ScanRecord> {
+        load_scan_record(self.connection, &self.scan_id)
     }
 
     /// The part of the graph with only these nodes.
@@ -487,22 +597,47 @@ impl QueryGraphSource<'_> {
     }
 
     pub fn edge_endpoints(&self) -> Result<EdgeEndpoints> {
+        self.read_edge_endpoints(|_| ())
+    }
+
+    /// Passes the rowid of each edge to `visit`, in ascending order.
+    fn read_edge_endpoints(&self, mut visit: impl FnMut(i64)) -> Result<EdgeEndpoints> {
         let mut nodes = IdTable::default();
         let mut edges = Vec::new();
         visit_rows(
             self.connection,
             "edges",
-            "source, target",
+            "rowid, source, target, phase",
             &self.scan_id,
             &mut |row| {
-                edges.push((
-                    u32::try_from(nodes.insert(text(row, 0)?)?)?,
-                    u32::try_from(nodes.insert(text(row, 1)?)?)?,
-                ));
+                visit(row.get(0)?);
+                edges.push(EndpointsRow {
+                    source: u32::try_from(nodes.insert(text(row, 1)?)?)?,
+                    target: u32::try_from(nodes.insert(text(row, 2)?)?)?,
+                    is_runtime: text(row, 3)? == "runtime",
+                });
                 Ok(())
             },
         )?;
         Ok(EdgeEndpoints { nodes, edges })
+    }
+
+    /// [`Self::edge_endpoints`] in the order of the edge IDs.
+    pub fn edge_endpoints_by_id(&self) -> Result<EdgeEndpoints> {
+        let mut read = Vec::new();
+        let mut endpoints = self.read_edge_endpoints(|rowid| read.push(rowid))?;
+        // The index over the IDs holds the rowids too.
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT rowid FROM edges WHERE scan_id=?1 ORDER BY id")?;
+        let mut rowids = statement.query([self.scan_id.as_str()])?;
+        let mut ordered = Vec::with_capacity(endpoints.edges.len());
+        while let Some(row) = rowids.next()? {
+            let place = read.binary_search(&row.get::<_, i64>(0)?);
+            ordered.push(endpoints.edges[place.ok().context("a graph record disappeared")?]);
+        }
+        endpoints.edges = ordered;
+        Ok(endpoints)
     }
 
     pub fn edge_index(&self) -> Result<EdgeIndex> {
@@ -519,25 +654,31 @@ impl QueryGraphSource<'_> {
         visit_rows(
             self.connection,
             "edges",
-            "rowid, id, site_id, source, target, kind, phase, profile_id",
+            "rowid, id, site_id, source, target, kind, phase, environment, profile_id",
             &self.scan_id,
             &mut |row| {
-                let (kind, phase, profile_id) = (text(row, 5)?, text(row, 6)?, text(row, 7)?);
+                let (kind, phase) = (text(row, 5)?, text(row, 6)?);
+                let (environment, profile_id) = (text(row, 7)?, text(row, 8)?);
                 let is_same = |axes: &EdgeAxes| {
-                    axes.kind == kind && axes.phase == phase && axes.profile_id == profile_id
+                    axes.kind == kind
+                        && axes.phase == phase
+                        && axes.environment == environment
+                        && axes.profile_id == profile_id
                 };
                 let axes = match index.edges.last().map(|edge| edge.axes as usize) {
                     Some(last) if is_same(&index.axes[last]) => last,
                     _ => {
                         key.clear();
                         // The lengths tell where the names end.
-                        let (kind_len, phase_len) = (kind.len(), phase.len());
-                        write!(key, "{kind_len} {phase_len} {kind}{phase}{profile_id}")?;
+                        for name in [kind, phase, environment, profile_id] {
+                            write!(key, "{} {name}", name.len())?;
+                        }
                         let number = axes_keys.insert(&key)?;
                         if number == index.axes.len() {
                             index.axes.push(EdgeAxes {
                                 kind: kind.to_owned(),
                                 phase: phase.to_owned(),
+                                environment: environment.to_owned(),
                                 profile_id: profile_id.to_owned(),
                             });
                         }
@@ -569,70 +710,114 @@ impl QueryGraphSource<'_> {
         edges: &[usize],
     ) -> Result<GraphSnapshot> {
         let mut graph = self.graph_of_nodes(nodes)?;
-        graph.edges = self.records_by_rowid(
-            &EDGES,
-            edges.iter().map(|&edge| index.edges[edge].rowid),
-            edge_record,
-        )?;
+        self.add_edges(&mut graph, index, edges)?;
+        Ok(graph)
+    }
+
+    /// Adds to `graph` the edges numbered `edges` and their nodes, unless it has
+    /// them.
+    pub fn add_edges(
+        &self,
+        graph: &mut GraphSnapshot,
+        index: &EdgeIndex,
+        edges: &[usize],
+    ) -> Result<()> {
+        let rowids = edges.iter().map(|&edge| index.edges[edge].rowid);
+        let mut added = self.records_by_rowid(&EDGES, rowids, edge_record)?;
+        graph.edges.append(&mut added);
         graph.edges.sort_by(|left, right| left.id.cmp(&right.id));
+        graph.edges.dedup_by(|left, right| left.id == right.id);
         let endpoints = edges
             .iter()
             .flat_map(|&edge| [index.edges[edge].source, index.edges[edge].target])
             .collect::<BTreeSet<_>>();
+        self.add_nodes(
+            graph,
+            endpoints
+                .into_iter()
+                .map(|endpoint| index.node_ids.get(endpoint as usize)),
+        )
+    }
+
+    /// Adds to `graph` the nodes with the different IDs `ids`, unless it has
+    /// them.
+    pub fn add_nodes<'b>(
+        &self,
+        graph: &mut GraphSnapshot,
+        ids: impl IntoIterator<Item = &'b str>,
+    ) -> Result<()> {
         let known = graph
             .nodes
             .iter()
             .map(|node| node.id.as_str())
             .collect::<HashSet<_>>();
-        let mut added = self.nodes_by_id(
-            endpoints
-                .into_iter()
-                .map(|endpoint| index.node_ids.get(endpoint as usize))
-                .filter(|id| !known.contains(id)),
-        )?;
+        let missing = ids.into_iter().filter(|id| !known.contains(id));
+        let mut added = self.nodes_by_id(missing)?;
         graph.nodes.append(&mut added);
         graph.nodes.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(graph)
+        Ok(())
     }
 
     /// The part of the graph with the sites that have `resolution_status` and
-    /// that `keep` accepts, and their edges, without evidence and profile
-    /// matrix.
+    /// that `keep` accepts, their edges, their evidence, and the profile matrix
+    /// as in [`Self::add_edge_details`]. Also returns the size of the whole
+    /// snapshot.
     pub fn graph_of_sites(
         &self,
         index: &EdgeIndex,
         resolution_status: &str,
         keep: impl Fn(&SiteRecord) -> bool,
-    ) -> Result<GraphSnapshot> {
+    ) -> Result<(GraphSnapshot, GraphSize)> {
         let mut graph = self.graph_of_nodes(Vec::new())?;
-        graph.sites = select_records(
-            self.connection,
+        graph.sites = self.records_with(
             &SITES,
-            "scan_id=?1 AND resolution_status=?2",
-            [[self.scan_id.as_str(), resolution_status]],
+            "resolution_status",
+            [resolution_status],
             site_record,
         )?;
         graph.sites.retain(keep);
         graph.sites.sort_by(|left, right| left.id.cmp(&right.id));
-        graph.edges = self.edges_of_sites(index, &graph.sites)?;
-        Ok(graph)
+        let (size, mut edges) = self.add_details(&mut graph, index, DetailOwners::Sites)?;
+        // The correlated sites include those of the graph.
+        edges.retain(|edge| {
+            edge.site_id.as_deref().is_some_and(|id| {
+                let sites = &graph.sites;
+                sites
+                    .binary_search_by(|site| site.id.as_str().cmp(id))
+                    .is_ok()
+            })
+        });
+        graph.edges = edges;
+        Ok((graph, size))
     }
 
-    /// Adds to `graph` the evidence of `owners`, and the profile matrix with
-    /// their correlations. The other correlations and the condition unions of
-    /// the matrix entries are left out. Without any owner, `graph` stays as it
-    /// is.
+    /// Adds to `graph` the evidence of its edges numbered `edges`, and the
+    /// profile matrix with their correlations. The other correlations and the
+    /// condition unions of the matrix entries are left out. Without any edge,
+    /// `graph` stays as it is.
     ///
     /// Returns the size of the whole snapshot.
-    pub fn add_details(
+    pub fn add_edge_details(
+        &self,
+        graph: &mut GraphSnapshot,
+        index: &EdgeIndex,
+        edges: &[usize],
+    ) -> Result<GraphSize> {
+        if edges.is_empty() {
+            return self.size();
+        }
+        let (size, _) = self.add_details(graph, index, DetailOwners::Edges(edges))?;
+        Ok(size)
+    }
+
+    /// Adds the evidence and the profile matrix. Returns the size of the whole
+    /// snapshot and the edges of the correlated sites.
+    fn add_details(
         &self,
         graph: &mut GraphSnapshot,
         index: &EdgeIndex,
         owners: DetailOwners<'_>,
-    ) -> Result<GraphSize> {
-        if matches!(owners, DetailOwners::Edges([])) {
-            return self.size();
-        }
+    ) -> Result<(GraphSize, Vec<EdgeRecord>)> {
         let effective = effective_profiles(&graph.profiles);
         let mut sites = self.site_index(&effective)?;
         let mut wanted = WantedEvidence {
@@ -714,13 +899,14 @@ impl QueryGraphSource<'_> {
             evidence_record,
         )?;
         sort_evidence(&mut graph.evidence);
-        Ok(GraphSize {
+        let size = GraphSize {
             nodes: self.node_count()?,
             sites: sites.sites.len(),
             edges: index.edges.len(),
             evidence: evidence.records,
             evidence_per_owner: evidence.per_owner as usize,
-        })
+        };
+        Ok((size, correlated_edges))
     }
 
     fn site_index(&self, effective: &BTreeMap<&str, EffectiveProfile>) -> Result<SiteIndex> {
@@ -840,19 +1026,14 @@ impl QueryGraphSource<'_> {
         Ok(edges)
     }
 
-    fn records_by_rowid<T>(
+    fn records_by_rowid<T: Send>(
         &self,
         table: &RecordTable,
         rowids: impl Iterator<Item = i64>,
-        decode: impl Fn(RowCells<'_>) -> Result<T>,
+        decode: impl Fn(RowCells<'_>) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
-        select_records(
-            self.connection,
-            table,
-            "rowid=?1",
-            rowids.map(|rowid| [rowid]),
-            decode,
-        )
+        let rowids = rowids.map(|rowid| [rowid]);
+        select_many_records(self.connection, table, "rowid=?1", rowids, decode)
     }
 }
 

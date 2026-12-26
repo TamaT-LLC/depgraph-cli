@@ -368,25 +368,59 @@ pub(crate) fn select_records<T, P: Params>(
     parameters: impl IntoIterator<Item = P>,
     mut decode: impl FnMut(RowCells<'_>) -> Result<T>,
 ) -> Result<Vec<T>> {
-    let mut statement = connection.prepare_cached(&table.select(condition))?;
     let mut records = Vec::new();
-    in_batches(
-        table,
-        &mut |batch| {
-            records.append(&mut batch.decode(&mut decode)?);
-            Ok(())
-        },
-        |visit| {
-            for parameters in parameters {
-                let mut rows = statement.query(parameters)?;
-                while let Some(row) = rows.next()? {
-                    visit(row)?;
-                }
-            }
-            Ok(())
-        },
-    )?;
+    select_batches(connection, table, condition, parameters, &mut |batch| {
+        records.append(&mut batch.decode(&mut decode)?);
+        Ok(())
+    })?;
     Ok(records)
+}
+
+/// [`select_records`], decoding on several threads when the table is large.
+pub(crate) fn select_many_records<T: Send, P: Params>(
+    connection: &Connection,
+    table: &RecordTable,
+    condition: &str,
+    parameters: impl IntoIterator<Item = P>,
+    decode: impl Fn(RowCells<'_>) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    produce_then_map(
+        most_rows(connection, table)?,
+        |hand_over| select_batches(connection, table, condition, parameters, hand_over),
+        |batch| batch.decode(&decode),
+        Vec::new(),
+        |records, mut batch| {
+            records.append(&mut batch);
+            Ok(())
+        },
+    )
+}
+
+fn select_batches<P: Params>(
+    connection: &Connection,
+    table: &RecordTable,
+    condition: &str,
+    parameters: impl IntoIterator<Item = P>,
+    hand_over: &mut dyn FnMut(RowBatch) -> Result<()>,
+) -> Result<()> {
+    let mut statement = connection.prepare_cached(&table.select(condition))?;
+    in_batches(table, hand_over, |visit| {
+        for parameters in parameters {
+            let mut rows = statement.query(parameters)?;
+            while let Some(row) = rows.next()? {
+                visit(row)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// At least the number of rows of `table`, known without counting them.
+fn most_rows(connection: &Connection, table: &RecordTable) -> Result<usize> {
+    let last = connection
+        .prepare_cached(&format!("SELECT ifnull(max(rowid), 0) FROM {}", table.name))?
+        .query_row([], |row| row.get::<_, i64>(0))?;
+    Ok(usize::try_from(last).unwrap_or_default())
 }
 
 /// Maps the rows of `scan_id` that fulfil `filter`, a further SQL condition
@@ -401,22 +435,10 @@ pub(crate) fn map_ordered_rows<R: Send, O: Send>(
     output: O,
     consume: impl FnMut(&mut O, R) -> Result<()> + Send,
 ) -> Result<O> {
-    let most_rows = connection
-        .prepare_cached(&format!("SELECT ifnull(max(rowid), 0) FROM {}", table.name))?
-        .query_row([], |row| row.get::<_, i64>(0))?;
-    let ordered = table.select(&format!("scan_id=?1 {filter} ORDER BY {}", table.key));
+    let ordered = format!("scan_id=?1 {filter} ORDER BY {}", table.key);
     produce_then_map(
-        usize::try_from(most_rows).unwrap_or_default(),
-        |hand_over| {
-            in_batches(table, hand_over, |visit| {
-                let mut statement = connection.prepare_cached(&ordered)?;
-                let mut rows = statement.query([scan_id])?;
-                while let Some(row) = rows.next()? {
-                    visit(row)?;
-                }
-                Ok(())
-            })
-        },
+        most_rows(connection, table)?,
+        |hand_over| select_batches(connection, table, &ordered, [[scan_id]], hand_over),
         |batch| map(&batch),
         output,
         consume,

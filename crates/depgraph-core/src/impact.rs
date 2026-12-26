@@ -1342,6 +1342,43 @@ fn map_changed_set_with_limit(
     Ok(mappings)
 }
 
+/// The paths of the changed set that nodes and evidence can have. `step` is
+/// called for each path.
+///
+/// Index keys are always valid normalized paths, and `normalize_git_path`
+/// returns its input unchanged when it accepts it, so a lookup by a raw change
+/// path can only hit a key equal to that raw path.
+pub(crate) fn indexed_paths(
+    changed_set: &GitChangedSet,
+    mut step: impl FnMut() -> Result<()>,
+) -> Result<BTreeSet<&str>> {
+    let mut paths = BTreeSet::new();
+    for change in &changed_set.changes {
+        for path in [change.old_path.as_deref(), change.new_path.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            step()?;
+            if normalize_git_path(path).is_ok() {
+                paths.insert(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// The paths by which a node with these properties is found.
+pub(crate) fn node_paths(properties: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let own = ["path", "source_path", "manifest_path", "relative_path"]
+        .into_iter()
+        .map(|key| properties.get(key));
+    let identity = properties.get("canonical_identity");
+    let of_identity = ["path", "source_path", "relative_path"]
+        .into_iter()
+        .map(move |key| identity?.get(key));
+    own.chain(of_identity).filter_map(|path| path?.as_str())
+}
+
 /// Builds the path-to-node index only for the paths named by the changed set.
 ///
 /// The snapshot is already in memory, so scanning its records is a filter that
@@ -1353,22 +1390,7 @@ fn path_node_index_cancellable(
     changed_set: &GitChangedSet,
     work: &mut ImpactChangedSetWork<'_>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    // Index keys are always valid normalized paths, and `normalize_git_path`
-    // returns its input unchanged when it accepts it, so a lookup by a raw
-    // change path can only hit a key equal to that raw path.
-    let mut changed_paths = BTreeSet::<&str>::new();
-    for change in &changed_set.changes {
-        for path in [change.old_path.as_deref(), change.new_path.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            work.step()?;
-            if normalize_git_path(path).is_ok() {
-                changed_paths.insert(path);
-            }
-        }
-    }
-
+    let changed_paths = indexed_paths(changed_set, || work.step())?;
     let mut index = BTreeMap::<String, BTreeSet<String>>::new();
     if changed_paths.is_empty() {
         return Ok(index);
@@ -1377,17 +1399,8 @@ fn path_node_index_cancellable(
         work.check_cancelled()?;
         #[cfg(test)]
         PATH_NODE_INDEX_NODE_VISITS.fetch_add(1, Ordering::Relaxed);
-        for key in ["path", "source_path", "manifest_path", "relative_path"] {
-            if let Some(path) = node.properties.get(key).and_then(serde_json::Value::as_str) {
-                index_changed_node_path(&mut index, &changed_paths, path, &node.id, work)?;
-            }
-        }
-        if let Some(identity) = node.properties.get("canonical_identity") {
-            for key in ["path", "source_path", "relative_path"] {
-                if let Some(path) = identity.get(key).and_then(serde_json::Value::as_str) {
-                    index_changed_node_path(&mut index, &changed_paths, path, &node.id, work)?;
-                }
-            }
+        for path in node_paths(&node.properties) {
+            index_changed_node_path(&mut index, &changed_paths, path, &node.id, work)?;
         }
     }
 
@@ -1908,6 +1921,18 @@ pub fn impact_changed_set(
 pub(crate) fn impact_changed_set_cancellable(
     snapshot: &GraphSnapshot,
     changed_set: &GitChangedSet,
+    filters: ImpactFilters,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<ChangedSetImpactResult> {
+    let mappings = map_changed_set_cancellable(snapshot, changed_set, &mut is_cancelled)?;
+    impact_of_mappings_cancellable(snapshot, changed_set, mappings, filters, is_cancelled)
+}
+
+/// The impact of a changed set whose changes have these `mappings`.
+pub(crate) fn impact_of_mappings_cancellable(
+    snapshot: &GraphSnapshot,
+    changed_set: &GitChangedSet,
+    mappings: Vec<ChangedNodeMapping>,
     mut filters: ImpactFilters,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<ChangedSetImpactResult> {
@@ -1924,7 +1949,6 @@ pub(crate) fn impact_changed_set_cancellable(
         check_cancelled(&mut is_cancelled)?;
         edge_map.insert(edge.id.as_str(), edge);
     }
-    let mappings = map_changed_set_cancellable(snapshot, changed_set, &mut is_cancelled)?;
     let changed_ids = changed_node_ids_cancellable(&mappings, &mut is_cancelled)?;
     let mut changed_nodes = Vec::new();
     for id in &changed_ids {
@@ -2070,7 +2094,7 @@ pub(crate) fn impact_changed_set_cancellable(
     })
 }
 
-fn changed_node_ids_cancellable(
+pub(crate) fn changed_node_ids_cancellable(
     mappings: &[ChangedNodeMapping],
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<BTreeSet<String>> {
