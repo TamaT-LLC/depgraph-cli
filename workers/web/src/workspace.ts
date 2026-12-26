@@ -321,15 +321,6 @@ export function selectPackageInstallCandidates(
   };
 }
 
-/** The versions of a dependency that the workspace or the lockfile has, where its range does not name one. */
-export function installedVersions(workspace: Workspace, owner: PackageRecord, name: string): string[] {
-  const { workspacePackages, externalInstances } = selectPackageInstallCandidates(workspace, owner, name);
-  const versioned = workspacePackages.filter(({ manifest }) => typeof manifest.version === "string");
-  // Without a lock entry, the selection has the range in place of a version.
-  const versions = [...versioned, ...externalInstances].map(({ version }) => version).filter((version) => version !== owner.dependencies.get(name)?.range);
-  return [...new Set(versions)].sort(compareUtf8);
-}
-
 function pnpmImporterKey(importer: string, name: string): string {
   return JSON.stringify([importer, name]);
 }

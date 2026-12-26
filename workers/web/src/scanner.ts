@@ -37,6 +37,7 @@ import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic"
 import { collectNextSemanticDelta } from "./next-semantic";
 import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
+import { installedVersions } from "./tanstack-start-version";
 import {
   analyzeTypeScriptProject,
   TYPESCRIPT_COMPILER_VERSION,
@@ -90,7 +91,6 @@ import {
   owningPackage,
   onlyConfiguresDirectory,
   packageProperties,
-  installedVersions,
   selectPackageInstallCandidates,
   type DependencySection,
   type PackageRecord,

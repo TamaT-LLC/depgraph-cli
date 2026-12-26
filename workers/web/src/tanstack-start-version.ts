@@ -1,4 +1,5 @@
-import type { PackageRecord } from "./workspace";
+import { compareUtf8 } from "./types";
+import { selectPackageInstallCandidates, type PackageRecord, type Workspace } from "./workspace";
 
 /** The versions of a declared dependency that the workspace or the lockfile has. */
 export type PackageVersions = (owner: PackageRecord, name: string) => string[];
@@ -50,6 +51,15 @@ function rangeSupport(declared: string): StartVersion["support"] {
   const alternatives = range.split("||").map((alternative) => rangeMajors(alternative.trim()));
   if (alternatives.every(([first, last]) => first === 1 && last === 1)) return "supported";
   return alternatives.some(([first, last]) => first <= 1 && last >= 1) ? "assumed" : "unsupported";
+}
+
+/** The versions of a dependency that the workspace or the lockfile has, where its range does not name one. */
+export function installedVersions(workspace: Workspace, owner: PackageRecord, name: string): string[] {
+  const { workspacePackages, externalInstances } = selectPackageInstallCandidates(workspace, owner, name);
+  const versioned = workspacePackages.filter(({ manifest }) => typeof manifest.version === "string");
+  // Without a lock entry, the selection has the range in place of a version.
+  const versions = [...versioned, ...externalInstances].map(({ version }) => version).filter((version) => version !== owner.dependencies.get(name)?.range);
+  return [...new Set(versions)].sort(compareUtf8);
 }
 
 /** Decides whether a package uses v1 of TanStack Start: from the range that it declares, or from the lockfile where the range leaves it open. */
