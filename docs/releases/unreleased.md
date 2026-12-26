@@ -70,3 +70,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 実行時の import では、`@w/source` のような条件が成り立つかどうかは `--conditions` 次第なので、これまでどおり両方の行き先を候補にします。片方のファイルがないときは、サイト全体を未解決にせず、見つかったファイルを候補（`heuristic`）に残し、理由に `package_export_target_partially_unavailable` を記録します。`package.json` の `imports`（`#lib` など）が同じ形で分かれるときは、これまでどおり未解決です。
 - `browser` や `node` のような条件だけで分かれる `exports` で行き先が欠けているときは、これまでどおり未解決です。
 - 条件の違うファイルが同じパッケージを import するときや、`import` と `require` で行き先が違うときの呼び出しの型は、`customConditions` を使わない行き先（`dist/index.d.ts` など）から読みます。import の行き先は、ファイルごとの条件で決まります。
+
+## tsconfig の `extends` で、workspace のパッケージと `${configDir}` を読む
+
+- `"extends": "@repo/tsconfig/app.json"` のように、同じ workspace のパッケージにある設定を読みます（#741）。サブパスを省いたときは、パッケージの `package.json` の `tsconfig`、なければ `tsconfig.json` を読みます。`exports` があるときは、文字列で書いた行き先だけを読みます。条件やパターンで書いたものは読まず、`web.static_config_unresolved` を出します。
+- `paths` の値の先頭にある `${configDir}` を、継承した側の設定のディレクトリに置き換えます。これまでは文字どおりのディレクトリ名として扱い、共有の設定に置いた alias の import が外部パッケージになっていました。
+- `node_modules` にだけある設定のパッケージは、これまでどおり読まず、`web.static_config_unresolved` を出します。

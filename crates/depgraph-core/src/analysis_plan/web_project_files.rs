@@ -96,20 +96,29 @@ impl FileLists {
 impl PathPattern {
     /// `None` for a path outside the repository, which matches no file of it.
     fn segments(&self, config_directory: &str) -> Option<Vec<String>> {
-        let (directory, pattern) = match self.pattern.strip_prefix(CONFIG_DIRECTORY_VARIABLE) {
-            Some(rest) => (config_directory, rest.trim_start_matches('/')),
-            None => (self.directory.as_str(), self.pattern.as_str()),
-        };
-        repository_segments(directory, pattern)
+        declared_path(config_directory, &self.directory, &self.pattern)
+            .map(|path| path_segments(&path))
+    }
+}
+
+/// The repository path that the config in `directory` declares. `${configDir}`
+/// means the directory of the config that inherits it.
+pub(super) fn declared_path(config_directory: &str, directory: &str, path: &str) -> Option<String> {
+    match path.strip_prefix(CONFIG_DIRECTORY_VARIABLE) {
+        Some(rest) => join_relative(config_directory, rest.trim_start_matches('/')),
+        None => join_relative(directory, path),
     }
 }
 
 fn repository_segments(directory: &str, path: &str) -> Option<Vec<String>> {
-    let joined = join_relative(directory, path)?;
-    let segments = joined
-        .split('/')
-        .filter(|segment| *segment != REPOSITORY_ROOT);
-    Some(segments.map(str::to_owned).collect())
+    join_relative(directory, path).map(|path| path_segments(&path))
+}
+
+fn path_segments(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|segment| *segment != REPOSITORY_ROOT)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// As in TypeScript, `src` means `src/**/*`, and an `include` that ends in

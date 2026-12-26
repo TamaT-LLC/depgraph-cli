@@ -1085,6 +1085,94 @@ fn a_nearest_config_with_unknown_aliases_hides_the_outer_config() -> Result<()> 
 }
 
 #[test]
+fn a_parent_in_a_workspace_package_sets_aliases_and_file_lists_of_the_inheriting_config()
+-> Result<()> {
+    let shared = r#"{"include":["${configDir}/src"],"compilerOptions":{"paths":{"@/*":["${configDir}/../../packages/one/*"]}}}"#;
+    for (manifest, file, parent) in [
+        (r#"{"name":"config"}"#, "app.json", "config/app.json"),
+        (
+            r#"{"name":"config"}"#,
+            "tsconfig.app.json",
+            "config/tsconfig.app",
+        ),
+        (r#"{"name":"config"}"#, "tsconfig.json", "config"),
+        (
+            r#"{"name":"config","tsconfig":"./app.json"}"#,
+            "app.json",
+            "config",
+        ),
+        (
+            r#"{"name":"config","exports":{"./app":"./configs/app.json"}}"#,
+            "configs/app.json",
+            "config/app",
+        ),
+        (
+            r#"{"name":"config","exports":{"./decoy.json":"./configs/app.json"}}"#,
+            "configs/app.json",
+            "config/decoy.json",
+        ),
+        (
+            r#"{"name":"config","exports":"./app.json"}"#,
+            "app.json",
+            "config",
+        ),
+        (r#"{"name":"config"}"#, "app.json", r"config\\app.json"),
+    ] {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}],"compilerOptions":{"paths":{"@/*":["../../packages/two/*"]}}}"#,
+            ),
+            (
+                "apps/web/tsconfig.app.json",
+                &format!(r#"{{"extends":"{parent}"}}"#),
+            ),
+            ("packages/config/package.json", manifest),
+            ("packages/config/decoy.json", "{}"),
+            (&format!("packages/config/{file}"), shared),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        assert_eq!(
+            only_web_import(&plan),
+            (Some(one), AnalysisDependencyResolution::Resolved),
+            "{parent}"
+        );
+        for path in ["package.json", file] {
+            let read = format!("packages/config/{path}");
+            assert!(
+                executable(&plan, "apps/web").config_paths.contains(&read),
+                "{parent}: {read}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_workspace_root_without_sources_can_extend_a_workspace_package() -> Result<()> {
+    let plan = plan_with_web_configs(&[
+        ("tsconfig.json", r#"{"extends":"config/base.json"}"#),
+        (
+            "apps/web/tsconfig.json",
+            r#"{"extends":"../../tsconfig.json"}"#,
+        ),
+        ("packages/config/package.json", r#"{"name":"config"}"#),
+        (
+            "packages/config/base.json",
+            r#"{"compilerOptions":{"paths":{"@/*":["../one/*"]}}}"#,
+        ),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ])?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
 fn file_lists_are_inherited_only_from_parents_that_the_worker_reads() -> Result<()> {
     for (parent, target) in [
         ("./base/tsconfig.json", "two"),
