@@ -2930,12 +2930,10 @@ fn supported_target_cfg(target: &str) -> std::result::Result<TargetCfg, ProjectM
         ("target_endian".into(), BTreeSet::from(["little".into()])),
         ("target_abi".into(), BTreeSet::from([String::new()])),
         ("target_has_atomic".into(), atomic_values.clone()),
+        // The compiler no longer sets this earlier name of the next key, so every
+        // value is false. The key is here because its name is known.
+        ("target_has_atomic_equal_alignment".into(), BTreeSet::new()),
         // Every supported target aligns its atomics like the primitive types.
-        // `equal` is the unstable name that Rust 1.93 and earlier used.
-        (
-            "target_has_atomic_equal_alignment".into(),
-            atomic_values.clone(),
-        ),
         (
             "target_has_atomic_primitive_alignment".into(),
             atomic_values,

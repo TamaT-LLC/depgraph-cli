@@ -5234,20 +5234,26 @@ fn issue_797_uses_of_a_left_out_package_are_unresolved() {
 
 #[test]
 fn issue_797_atomic_alignment_cfgs_need_no_assumption() {
-    for key in [
-        "target_has_atomic_primitive_alignment",
-        "target_has_atomic_equal_alignment",
+    // Rust 1.93.1 set `equal`. The pinned compiler sets only `primitive`.
+    for (key, called) in [
+        ("target_has_atomic_primitive_alignment", "set"),
+        ("target_has_atomic_equal_alignment", "unset"),
     ] {
         let temp = tempfile::tempdir().unwrap();
         write_workspace_with_sibling(
             temp.path(),
             SIBLING_MANIFEST,
-            &format!("#[cfg({key} = \"64\")] pub fn g() {{}}\n"),
+            &format!(
+                "fn set() {{}}\nfn unset() {{}}\n\
+                 #[cfg({key} = \"64\")] pub fn g() {{ set(); }}\n\
+                 #[cfg(not({key} = \"64\"))] pub fn g() {{ unset(); }}\n"
+            ),
         );
         let result = scan(temp.path()).unwrap();
         assert_eq!(cfg_diagnostics(&result), Vec::<String>::new(), "{key}");
         assert_eq!(
-            result.profile.properties["rust_hir_project_crate_count"], 2,
+            resolved_calls(&result),
+            [("a/src/lib.rs", "dep::f"), ("b/src/lib.rs", called)],
             "{key}"
         );
     }
