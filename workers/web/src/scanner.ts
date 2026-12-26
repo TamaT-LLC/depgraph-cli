@@ -2507,6 +2507,13 @@ function implementationFile(file: string, sources: ReadonlyMap<string, string>):
   return [script, `${script}x`].find((candidate) => sources.has(candidate)) ?? file;
 }
 
+/** TypeScript needs these extensions in an import, but Vite finds the file without them. */
+function viteOnlyFile(relativePath: string, specifier: string, sources: ReadonlyMap<string, string>): string | null {
+  if (!specifier.startsWith(".")) return null;
+  const target = path.posix.join(path.posix.dirname(relativePath), specifier);
+  return [".mts", ".mjs", ".cts", ".cjs"].map((extension) => `${target}${extension}`).find((file) => sources.has(file)) ?? null;
+}
+
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
   return new Set(unit.auxiliary_paths.filter((relative) => {
@@ -3749,7 +3756,7 @@ export async function scan(
           routeFiles: tanstackStartFiles,
           moduleFile: (relativePath, specifier) => {
             const file = startModuleFiles.get(`${relativePath}\0${specifier}`);
-            return file ? implementationFile(file, compilerSources) : null;
+            return file ? implementationFile(file, compilerSources) : viteOnlyFile(relativePath, specifier, compilerSources);
           },
           sourceFiles: nativeTypeScript.semanticSourceFiles,
         });

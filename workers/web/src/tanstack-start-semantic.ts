@@ -633,7 +633,7 @@ export function collectTanStackStartSemanticDelta(
   const routeAt = (relativePath: string, node: Node): GraphNode | undefined => {
     const routes = declaredRoutes.filter((route) => route.relativePath === relativePath);
     const containing = routes.find(({ declaration }) => declaration.pos <= node.pos && declaration.end >= node.end);
-    if (containing) return containing.node ?? undefined;
+    if (containing?.node) return containing.node;
     // Code beside several routes belongs to none of them.
     return routes.length > 1 ? undefined : routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0];
   };
@@ -671,7 +671,8 @@ export function collectTanStackStartSemanticDelta(
 
   /** The middleware that the options of a route state, by node ID of the route. */
   const directMiddleware = new Map<string, Array<{ declaration: MiddlewareDeclaration; relativePath: string; span: Span }>>();
-  for (const { node: route, relativePath, options } of declaredRoutes) {
+  for (const { relativePath, declaration, options } of declaredRoutes) {
+    const route = routeAt(relativePath, declaration);
     if (!route || !supportedSourceFiles.has(relativePath)) continue;
     for (const value of routeHooks(options)) addRpcCall(relativePath, value, value);
     const server = propertyExpression(options, "server");
@@ -723,6 +724,9 @@ export function collectTanStackStartSemanticDelta(
     const recordOwner = input.ownerForPath(record.relativePath).locator;
     const recordDirectory = path.posix.dirname(record.relativePath);
     for (const root of rootRoutes) {
+      const isOtherTree = root.relativePath === record.relativePath
+        && root.node.properties.router_instance !== record.node.properties.router_instance;
+      if (isOtherTree) continue;
       if (rootRoutes.includes(record) || root.node.properties.package_locator !== record.node.properties.package_locator) continue;
       for (const inherited of directMiddleware.get(root.node.id) ?? []) addRelation(
         record.node,
@@ -755,13 +759,13 @@ export function collectTanStackStartSemanticDelta(
       );
       continue;
     }
-    for (const inheritedMiddleware of directMiddleware.values()) {
-      const layoutPath = inheritedMiddleware[0]!.relativePath;
+    for (const inherited of [...directMiddleware.values()].flat()) {
+      const layoutPath = inherited.relativePath;
       if (input.ownerForPath(layoutPath).locator !== recordOwner
         || path.posix.dirname(layoutPath) !== recordDirectory) continue;
       const layoutStem = path.posix.basename(layoutPath).replace(/\.[^.]+$/u, "");
       if (!layoutStem.startsWith("_") || layoutStem.endsWith("_") || !basename.startsWith(`${layoutStem}.`)) continue;
-      for (const inherited of inheritedMiddleware) addRelation(
+      addRelation(
         record.node,
         [inherited.declaration.node],
         "uses_middleware",
