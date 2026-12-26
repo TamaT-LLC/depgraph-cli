@@ -506,6 +506,8 @@ fn classify_control_path(path: &str) -> ControlPath {
     match name {
         "Cargo.lock" => ControlPath::Lockfile("rust"),
         "go.sum" | "go.work" | "go.work.sum" => ControlPath::Lockfile("go"),
+        // Holds the catalogs that `catalog:` ranges read.
+        ".yarnrc.yml" => ControlPath::Config(Some("web")),
         "package-lock.json"
         | "npm-shrinkwrap.json"
         | "pnpm-lock.yaml"
@@ -995,6 +997,17 @@ mod tests {
         assert_eq!(
             cargo.replacement_scope.replanned_profile_ids,
             ["rust:a", "rust:b", "rust:d"]
+        );
+
+        let yarn_catalogs = plan_incremental_invalidation(
+            "snapshot:base",
+            &snapshot(),
+            &[IncrementalFileChange::modified(".yarnrc.yml")],
+        )
+        .unwrap();
+        assert_eq!(
+            yarn_catalogs.replacement_scope.replanned_profile_ids,
+            ["web:c"]
         );
 
         let global = plan_incremental_invalidation(

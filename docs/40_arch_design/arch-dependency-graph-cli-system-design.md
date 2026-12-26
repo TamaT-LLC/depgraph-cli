@@ -997,7 +997,7 @@ Web profile は少なくとも次の properties を持つ。値は compiler 選�
 | 操作 | safe scan | 条件 |
 | --- | --- | --- |
 | canonical root 内の regular source file を読む | 許可 | inventory と realpath confinement を通過し、symlink 経由で root 外へ出ないこと |
-| `package.json`、対応 lockfile、`.pnp.data.json`、`.git/config` を読む | 許可 | package / repository identity data として読み、package manager や loader を起動しないこと |
+| `package.json`、対応 lockfile、`.pnp.data.json`、`.yarnrc.yml`（`catalog` と `catalogs` だけを使う）、`.git/config` を読む | 許可 | package / repository identity data として読み、package manager や loader を起動しないこと |
 | root 内の installed-package manifest を読む | 許可 | package exports または TypeScript version metadata に限定し、module / binary を load しないこと |
 | `tsconfig.json` / `jsconfig.json` と framework config source を読む | 許可 | JSON または既知 property の静的 literal だけを解釈すること。dynamic value は unresolved とする |
 | project-local `node_modules/typescript/package.json` を読む | version metadata に限り許可 | compiler code、binary、standard library、package export を解決または load しないこと |
