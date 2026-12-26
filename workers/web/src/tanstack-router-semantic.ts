@@ -602,6 +602,14 @@ function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
   return declaration?.segment?.path === null;
 }
 
+function isCodeIndexRoute({ declaration }: SemanticRoute): boolean {
+  return declaration?.kind === "code" && declaration.segment?.path === "/";
+}
+
+function routerInstance({ node }: SemanticRoute): JsonValue | undefined {
+  return node.properties.router_instance;
+}
+
 export function collectTanStackRouterSemanticDelta(
   input: TanStackRouterSemanticInput,
 ): TanStackRouterSemanticResult {
@@ -897,7 +905,7 @@ export function collectTanStackRouterSemanticDelta(
     const base = packageBaseFor(declaration.relativePath);
     const pattern = position.url === "/" ? base : joinRoutePath(base, position.url);
     const owner = input.ownerForPath(declaration.relativePath);
-    const node = addNode(routeNode(
+    const declared = routeNode(
       framework,
       owner,
       pattern,
@@ -909,7 +917,9 @@ export function collectTanStackRouterSemanticDelta(
         // The URL does not name a pathless layout or tell the routes below it from others.
         ...(position.id === position.url ? {} : { route_id: position.id }),
       },
-    ));
+    );
+    // Two files can each declare the route that one position holds, for example behind a flag.
+    const node = nodes.get(declared.id) ?? addNode(declared);
     const semantic = { node, relativePath: declaration.relativePath, declaration, entry: null, pattern };
     declarationRoutes.set(key, semantic);
     routeForDeclaration.set(declaration, semantic);
@@ -1085,7 +1095,7 @@ export function collectTanStackRouterSemanticDelta(
         "browser",
         "tanstack_lazy_module",
         module ? "resolved" : "unresolved",
-        module ? null : "tanstack_lazy_module_not_a_repository_file",
+        module ? null : "tanstack_lazy_module_file_not_determined",
       );
     }
   };
@@ -1215,9 +1225,9 @@ export function collectTanStackRouterSemanticDelta(
     const exact = routesByPattern.get(withBase(packageBaseFor(relativePath), value)) ?? routesByPattern.get(normalizeUrl(value));
     const targets = exact?.filter((candidate) => candidate.node.properties.package_locator === owner.locator)
       .sort((left, right) => compareUtf8(left.node.id, right.node.id)) ?? [];
-    // `/posts` shows the index route `/posts/` inside its parent. A file route keeps both as candidates, as before.
-    const indexes = targets.filter(({ declaration }) => declaration?.kind === "code" && declaration.segment?.path === "/");
-    return indexes.length > 0 ? indexes : targets;
+    // `/posts` shows the index route `/posts/` of a code tree inside its parent. Other trees keep their targets.
+    const indexedTrees = new Set(targets.filter(isCodeIndexRoute).map(routerInstance));
+    return targets.filter((target) => isCodeIndexRoute(target) || !indexedTrees.has(routerInstance(target)));
   };
   const navigationSource = (relativePath: string, node: Node): GraphNode | null => {
     const definition = definitionFor(relativePath, node);

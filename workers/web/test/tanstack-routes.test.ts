@@ -827,3 +827,30 @@ test("a code route below a pathless file route has the URL of the file route in 
   }));
   assert.deepEqual(codeRoutePositions(model), ["/_auth/settings/tab => /settings/tab"]);
 });
+
+test("two code trees of a package do not share their index routes", async (context) => {
+  const tree = (...lines: string[]): string => codeRoutesOf(...lines)["src/main.tsx"]!;
+  const model = await scanWhole(await project(context, {
+    ...codeRoutesOf(postsRoutes[0]!, "rootRoute.addChildren([postsRoute]);", 'export function Nav() { const navigate = useNavigate(); navigate({ to: "/posts" }); }'),
+    "src/other.tsx": tree(...postsRoutes, "rootRoute.addChildren([postsRoute.addChildren([postsIndexRoute, postRoute])]);"),
+  }));
+  assert.deepEqual(relations(model, "navigates_to"), ["Nav -> /posts", "Nav -> /posts/"]);
+});
+
+test("two files that declare the same position do not discard the other routes", async (context) => {
+  const variant = (name: string): string => [
+    'import { createRoute } from "@tanstack/react-router"; import { rootRoute } from "./main";',
+    `export const ${name} = createRoute({ getParentRoute: () => rootRoute, path: "posts" });`,
+  ].join("\n");
+  const model = await scanWhole(await project(context, {
+    ...codeRoutesOf(
+      'import { newPosts } from "./new"; import { oldPosts } from "./old"; declare const flag: boolean;',
+      'const aboutRoute = createRoute({ getParentRoute: () => rootRoute, path: "about" });',
+      "rootRoute.addChildren([aboutRoute, flag ? newPosts : oldPosts]);",
+    ),
+    "src/new.tsx": variant("newPosts"),
+    "src/old.tsx": variant("oldPosts"),
+  }));
+  assert.deepEqual(codeRoutePositions(model), ["/about", "/posts"]);
+  assert.deepEqual(tanstackDiagnostics(model), []);
+});
