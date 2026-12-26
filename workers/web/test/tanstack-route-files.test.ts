@@ -138,7 +138,7 @@ test("the pattern does not hide the files of a virtual subtree", async (context)
     "src/routes/~admin/settings.tsx": fileRoute("/admin/settings"), "src/routes/_legacy/page.tsx": fileRoute("/legacy"),
   });
   assert.deepEqual(routeUrls(prefixed), ["src/routes/_legacy/page.tsx -> /legacy", "src/routes/~admin/settings.tsx -> /admin/settings"]);
-  const abandoned = await scanFiles(context, { ...router, "tsr.config.json": '{"routeFileIgnorePattern":"shared"}', "src/routes/-old/__virtual.ts": "", "src/routes/shared.tsx": fileRoute("/shared") });
+  const abandoned = await scanFiles(context, { ...router, "tsr.config.json": '{"routeFileIgnorePattern":"shared|legacy"}', "src/routes/-old/__virtual.ts": "", "src/routes/legacy/__virtual.ts": "", "src/routes/shared.tsx": fileRoute("/shared") });
   assert.deepEqual(routeUrls(abandoned), []);
 });
 

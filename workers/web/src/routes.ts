@@ -466,24 +466,21 @@ function hasIgnoredStart(name: string, ignorePrefix: string): boolean {
   return [".", ignorePrefix].some((start) => start !== "" && name.startsWith(start));
 }
 
-const DEFAULT_IGNORE_PREFIX = { value: "-" };
-
-function hasVirtualSubtree(paths: readonly string[][], ignorePrefix: string): boolean {
-  return paths.some((names) => isVirtualSubtreeFile(names.at(-1)!) && !names.some((name) => hasIgnoredStart(name, ignorePrefix)));
-}
-
-/** The settings that say which files are routes. They do not count for the files that a virtual tree names, so a package with one has the defaults. */
-function routeFileNames(settings: TanStackPlaces["literals"], paths: readonly string[][], hasVirtualConfig: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
-  const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? DEFAULT_IGNORE_PREFIX;
-  const isVirtual = [hasVirtualConfig, hasVirtualSubtree(paths, ignorePrefix)].includes(true);
-  if (isVirtual) return { prefix: "", ignorePrefix: DEFAULT_IGNORE_PREFIX.value, ignored: new Set() };
-  const { value: prefix } = settings.get("routeFilePrefix") ?? { value: "" };
-  return { prefix, ignorePrefix, ignored: ignoredNames(settings, [...new Set(paths.flat())], diagnostics) };
-}
-
 /** Whether the generator reads a file or a directory with this name. */
 function isRouteFileName(name: string, { prefix, ignorePrefix, ignored }: RouteFileNames): boolean {
   return !hasIgnoredStart(name, ignorePrefix) && name.startsWith(prefix) && !ignored.has(name);
+}
+
+const DEFAULT_FILE_NAMES: RouteFileNames = { prefix: "", ignorePrefix: "-", ignored: new Set() };
+
+/** The settings that say which files are routes. They do not count for the files that a virtual tree names, so a package with one has the defaults. */
+function routeFileNames(settings: TanStackPlaces["literals"], paths: readonly string[][], hasVirtualConfig: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
+  if (hasVirtualConfig) return DEFAULT_FILE_NAMES;
+  const { value: prefix } = settings.get("routeFilePrefix") ?? { value: DEFAULT_FILE_NAMES.prefix };
+  const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: DEFAULT_FILE_NAMES.ignorePrefix };
+  const fileNames = { prefix, ignorePrefix, ignored: ignoredNames(settings, [...new Set(paths.flat())], diagnostics) };
+  const hasVirtualSubtree = paths.some((names) => isVirtualSubtreeFile(names.at(-1)!) && names.every((name) => isRouteFileName(name, fileNames)));
+  return hasVirtualSubtree ? DEFAULT_FILE_NAMES : fileNames;
 }
 
 const PATTERN_TIMEOUT_MS = 1_000;
