@@ -406,9 +406,9 @@ function jsrPackage(alias: string, specifier: string): string | null {
   return jsr === undefined ? null : name.replace(/^@([^/]+)\//u, "@jsr/$1__");
 }
 
-/** Whether the text starts as a semver range does. `2.x` and `3||4` do; the names `7zip-bin` and `2.js` do not. */
-function startsLikeRange(text: string): boolean {
-  return /^(?:[~^<>=*]|[xX](?:[\s|]|$)|v?\d+(?:\.[\dxX*]|[\s|]|$))/u.test(text);
+/** Whether the whole text is a semver range. The names `7zip-bin` and `2.js` and the path `~/ms.tgz` are not. */
+function isVersionRange(text: string): boolean {
+  return /^(?:[\s~^<>=|-]|v?(?:\d+\.\d+\.\d+(?:[-+][\w.+-]+)?|(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2})(?=[\s|]|$))+$/u.test(text);
 }
 
 /**
@@ -418,7 +418,7 @@ function startsLikeRange(text: string): boolean {
  */
 function specifiedPackage(alias: string, specifier: string): string | null {
   const target = specifier.replace(/^npm:/u, "");
-  if (startsLikeRange(target)) return alias;
+  if (isVersionRange(target)) return alias;
   return target === specifier ? jsrPackage(alias, specifier) : target.replace(/(?<=.)@.*$/u, "");
 }
 

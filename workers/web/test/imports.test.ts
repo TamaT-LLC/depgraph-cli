@@ -2199,6 +2199,8 @@ test("pnpm importers name the package behind an alias", async (context) => {
     ["npm:semver@<=6", "semver@6.3.2", "semver", "6.3.2"],
     ["npm:7zip-bin", "7zip-bin@5.2.0", "7zip-bin", "5.2.0"],
     ["npm:2.js@^1.0.0", "2.js@1.0.0", "2.js", "1.0.0"],
+    ["npm:2.4-lib@^1", "2.4-lib@1.0.0", "2.4-lib", "1.0.0"],
+    ["~/pkgs/other.tgz", "other@file:../pkgs/other.tgz", "other", "file:../pkgs/other.tgz"],
     ["jsr:^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6", "@std/path"],
     ["jsr:@std/path@^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6"],
     ["catalog:", "@scope/other-core@8.4.0(@scope/peer@1.0.0)", "@scope/other-core", "8.4.0"],
