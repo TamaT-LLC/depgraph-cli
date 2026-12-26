@@ -68,7 +68,7 @@ export interface ResolvedSite {
 }
 
 /** What resolution reads of a dependency. */
-type ResolutionRequest = Omit<RawDependency, "edgeKind" | "evidence"> & Partial<RawDependency>;
+export type ResolutionRequest = Omit<RawDependency, "edgeKind" | "evidence"> & Partial<RawDependency>;
 
 /** TypeScript enables `types` for every import that it resolves, type-only or not. */
 function usesTypes({ typeOnly, useTypesCondition }: ResolutionRequest): boolean {
@@ -109,8 +109,14 @@ export interface UnlocatedTargets {
 }
 
 const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: false };
-/** The file is there, but TypeScript does not load it, as for an image or a style sheet. */
-const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
+/** Whether the graph takes no definitions from the file, as from JSON or an image. */
+export function isWithoutDefinitions(file: string): boolean {
+  return !/\.[cm]?[jt]sx?$/iu.test(file);
+}
+
+/** The file is there, but TypeScript does not load it without a declaration, as for an image or a style sheet. */
+export const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
+const MISSING_FILE: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
 export interface Resolution {
@@ -2253,7 +2259,8 @@ function fileBaseCandidates(
   else if (extension === ".mjs") candidates = [`${stem}.mts`, `${stem}.d.mts`, clean];
   else if (extension === ".cjs") candidates = [`${stem}.cts`, `${stem}.d.cts`, clean];
   else if ([".ts", ".tsx", ".mts", ".cts", ".json", ".astro"].includes(extension)) {
-    candidates = !typeScriptLoadableOnly || [".ts", ".tsx", ".mts", ".cts"].includes(extension)
+    // TypeScript loads `./data.json`, and neither `./data.JSON` nor `./Card.astro`.
+    candidates = !typeScriptLoadableOnly || /^\.[cm]?tsx?$/u.test(extension) || clean.endsWith(".json")
       ? [clean]
       : [];
   }
@@ -3159,11 +3166,6 @@ export class ModuleResolver {
     return this.#unresolvedConfigReaders.has(record);
   }
 
-  #isInventoryAsset(file: string): boolean {
-    if (!isWithinRoot(this.#root, file) || !this.#fileSet.has(file)) return false;
-    return [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".woff", ".woff2", ".ttf", ".otf"].includes(path.extname(file).toLowerCase());
-  }
-
   /** As in TypeScript, every suffix is tried for one extension before the next one. */
   #firstFile(candidates: readonly string[], moduleSuffixes: readonly string[]): string[] {
     const file = candidates
@@ -3211,13 +3213,9 @@ export class ModuleResolver {
   #resolveRelative(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
     const base = path.resolve(path.dirname(sourceFile), specifier);
     const options = new Set(this.#projectsOf(path.resolve(sourceFile)).map(({ fileLookup }) => fileLookup));
-    const lookups = [...options].map((fileLookup) => {
-      const bases = this.#basesInRootDirs(base, fileLookup);
-      const names = bases.flatMap((item) => fileLookup.moduleSuffixes.map((moduleSuffix) => withModuleSuffix(item, moduleSuffix)));
-      return { names, ...this.#filesOfFirstBase(bases, fileLookup, !useTypesCondition) };
-    });
+    const lookups = [...options].map((fileLookup) => this.#filesOfFirstBase(this.#basesInRootDirs(base, fileLookup), fileLookup, !useTypesCondition));
     const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
-    if (files.length === 0) return this.#missingFile(lookups.flatMap(({ names }) => names));
+    if (files.length === 0) return MISSING_FILE;
     const isFoundInEveryProject = lookups.every((lookup) => lookup.files.length > 0);
     return {
       ...resolutionOfFiles(files, isFoundInEveryProject && files.length === 1 ? null : SEVERAL_FILES_REASON),
@@ -3226,9 +3224,21 @@ export class ModuleResolver {
     };
   }
 
-  #missingFile(names: readonly string[]): Resolution {
-    if (names.some((name) => this.#isInventoryAsset(name))) return UNTYPED_ASSET;
-    return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
+  /** Tells a file that TypeScript does not load, such as an image, from one that is missing. */
+  #resolvePath(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
+    const resolution = this.#lookUpPath(specifier, sourceFile, useTypesCondition);
+    if (resolution.targets.length > 0 || !useTypesCondition) return resolution;
+    return this.#lookUpPath(specifier, sourceFile, false).targets.length > 0 ? UNTYPED_ASSET : resolution;
+  }
+
+  #lookUpPath(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
+    // Runtime profiles intentionally support bundler resource suffixes.
+    // Semantic/type promotion must mirror TS Bundler, which does not strip
+    // an uncorroborated query/hash before probing the filesystem.
+    if (specifier.startsWith(".")) return this.#resolveRelative(specifier, sourceFile, useTypesCondition);
+    const base = useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile);
+    const files = this.#resolveFileBase(base, !useTypesCondition);
+    return files.length === 0 ? MISSING_FILE : resolutionOfFiles(files, null);
   }
 
   /** Every project of the file counts, because each one decides what the import means in it. */
@@ -4115,15 +4125,7 @@ export class ModuleResolver {
     }
     const nextSeen = new Set(seen);
     nextSeen.add(cycleKey);
-    // Runtime profiles intentionally support bundler resource suffixes.
-    // Semantic/type promotion must mirror TS Bundler, which does not strip
-    // an uncorroborated query/hash before probing the filesystem.
-    if (specifier.startsWith(".")) return this.#resolveRelative(specifier, sourceFile, useTypesCondition);
-    if (specifier.startsWith("/")) {
-      const base = useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile);
-      const files = this.#resolveFileBase(base, !useTypesCondition);
-      return files.length === 0 ? this.#missingFile([base]) : resolutionOfFiles(files, null);
-    }
+    if (specifier.startsWith(".") || specifier.startsWith("/")) return this.#resolvePath(specifier, sourceFile, useTypesCondition);
     const builtin = nodeBuiltinLocator(specifier);
     if (builtin !== null) return builtinResolution(builtin);
     if (specifier.startsWith("node:")) {

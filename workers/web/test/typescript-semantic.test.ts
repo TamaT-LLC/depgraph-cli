@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   API,
   type Checker,
@@ -4261,4 +4261,177 @@ test("semantic asset imports distinguish file dependencies from missing type dec
   for (const specifier of ["./style.css", "./image.png"]) {
     assert.ok(model.sites.some((site) => site.specifier === specifier && site.evidence.every((evidence) => evidence.kind !== "semantic") && site.resolution_status === "resolved"));
   }
+});
+
+/** The semantic outcome of every import, re-export and type use, as `kind specifier line -> target or reason`. */
+async function semanticImportOutcomes(context: TestContext, sources: Record<string, string>): Promise<{ outcomes: string[]; calls: string[] }> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-files-without-definitions-"));
+  context.after(async () => await rm(root, { recursive: true, force: true }));
+  const files = Object.keys(sources).map((relativePath) => path.join(root, relativePath));
+  await Promise.all(Object.values(sources).map((text, index) => writeFile(files[index]!, text)));
+  const model = await scan(root, files);
+  assert.deepEqual(model.diagnostics.filter(({ code }) => code === "web.typescript_semantic_delta_discarded"), []);
+  const nodes = new Map(model.nodes.map((node) => [node.id, node]));
+  const semantic = model.sites.filter((site) => site.evidence.some(({ kind }) => kind === "semantic"));
+  const outcomeOf = (site: (typeof semantic)[number]): string => {
+    const targets = site.target_ids.map((id) => nodes.get(id)!).map((node) => node.kind === "file" ? node.display_name : node.kind);
+    return `${site.kind} ${site.specifier} ${site.evidence[0]!.start_line} -> ${site.reason ?? targets.join(",")}`;
+  };
+  return {
+    outcomes: semantic.filter(({ kind }) => kind !== "call").map(outcomeOf).sort(),
+    calls: semantic.filter(({ kind }) => kind === "call").map(outcomeOf).sort(),
+  };
+}
+
+const PACKAGE_WITH_BUNDLER = {
+  "package.json": '{"name":"files-fixture","version":"1.0.0","type":"module"}',
+  "tsconfig.json": '{"compilerOptions":{"module":"preserve","target":"esnext"}}',
+};
+
+test("an import of JSON leads to the file, with the types of its contents", async (context) => {
+  const { outcomes, calls } = await semanticImportOutcomes(context, {
+    ...PACKAGE_WITH_BUNDLER,
+    "data.json": '{"name":"a","list":[1]}',
+    "bom.json": '\uFEFF{"name":"a"}',
+    "broken.json": "{broken",
+    "hidden.json": `{"a":${"[".repeat(5000)}${"]".repeat(5000)},"a":1}`,
+    "deep.json": `${"[".repeat(5000)}${"]".repeat(5000)}`,
+    "UPPER.JSON": '{"name":"a"}',
+    "index.ts": [
+      'import data, { name } from "./data.json" with { type: "json" };',
+      'import * as all from "./data.json";',
+      'import bom from "./bom.json";',
+      'import broken from "./broken.json";',
+      'import missing from "./missing.json";',
+      'export { default as again } from "./data.json";',
+      "export type Data = typeof data;",
+      "export const values = [all, bom, broken, missing];",
+      "name.trim();",
+      "data.list.map(String);",
+      'import deep from "./deep.json";',
+      'import upper from "./UPPER.JSON";',
+      'import config from "./tsconfig.json";',
+      'import hidden from "./hidden.json";',
+      "export const others = [deep, upper, config, hidden];",
+    ].join("\n"),
+  });
+  assert.deepEqual(outcomes, [
+    "type_use default 7 -> data.json",
+    "web_import ./UPPER.JSON 12 -> asset_type_declaration_unavailable",
+    "web_import ./bom.json 3 -> bom.json",
+    "web_import ./broken.json 4 -> asset_type_declaration_unavailable",
+    "web_import ./data.json 1 -> data.json",
+    "web_import ./data.json 1 -> data.json",
+    "web_import ./data.json 2 -> data.json",
+    "web_import ./deep.json 11 -> asset_type_declaration_unavailable",
+    "web_import ./hidden.json 14 -> hidden.json",
+    "web_import ./missing.json 5 -> relative_target_not_found",
+    "web_import ./tsconfig.json 13 -> asset_type_declaration_unavailable",
+    "web_reexport ./data.json 6 -> data.json",
+  ]);
+  assert.deepEqual(calls, [
+    "call data.list.map 10 -> external_system",
+    "call name.trim 9 -> external_system",
+  ]);
+});
+
+test("the compiler gets the JSON that JSDoc, an alias, or a map names", async (context) => {
+  const { outcomes, calls } = await semanticImportOutcomes(context, {
+    ...PACKAGE_WITH_BUNDLER,
+    "package.json": '{"name":"files-fixture","version":"1.0.0","type":"module","imports":{"#data":"./mapped.json","#modes":{"import":"./mapped.json","require":"./required.json"},"#u":"./u.ts"}}',
+    "tsconfig.json": '{"compilerOptions":{"module":"preserve","target":"esnext","allowJs":true,"paths":{"$config":["./aliased.json"],"config/*":["./*"]}}}',
+    "mapped.json": '{"list":[1]}',
+    "aliased.json": '{"list":[1]}',
+    "required.json": '{"list":[1]}',
+    "documented.json": '{"list":[1]}',
+    "u.ts": "export function u(): void {}",
+    "tagged.json": '{"list":[1]}',
+    "tagged.js": '/**\n * @import {\n *   list\n * } from "./tagged.json"\n */\n/** @type {list} */\nexport const value = null;',
+    "documented.js": '/** @type {import("./documented.json")} */\nexport const value = null;',
+    "index.ts": [
+      'import mapped from "#data";',
+      'import aliased from "$config";',
+      'import named from "config/aliased.json";',
+      'import { version } from "./package.json";',
+      'import { u } from "#u";',
+      "export const values = [mapped, aliased, version];",
+      "named.list.map(String);",
+      "u();",
+      'import type required from "#modes" with { "resolution-mode": "require" };',
+      "export type Required = typeof required;",
+    ].join("\n"),
+  });
+  assert.deepEqual(outcomes, [
+    "type_use default 10 -> required.json",
+    "type_use list 6 -> tagged.json",
+    "web_import #data 1 -> mapped.json",
+    "web_import #modes 9 -> required.json",
+    "web_import #u 5 -> symbol",
+    "web_import $config 2 -> aliased.json",
+    "web_import ./documented.json 1 -> documented.json",
+    "web_import ./package.json 4 -> package.json",
+    "web_import ./tagged.json 3 -> tagged.json",
+    "web_import config/aliased.json 3 -> aliased.json",
+  ]);
+  // The manifest that `index.ts` imports does not change what `#u` means to the compiler.
+  assert.deepEqual(calls, ["call named.list.map 7 -> module_export_not_proven", "call u 8 -> external_package_instance_unavailable"]);
+});
+
+test("a declared module pattern gives a type to a file that TypeScript does not load", async (context) => {
+  const { outcomes, calls } = await semanticImportOutcomes(context, {
+    ...PACKAGE_WITH_BUNDLER,
+    "tsconfig.json": '{"compilerOptions":{"module":"preserve","target":"esnext","paths":{"@/*":["./*"],"@notes/*":["./*.md"]}}}',
+    "package.json": '{"name":"files-fixture","version":"1.0.0","type":"module","imports":{"#note":"./note.md"}}',
+    "env.d.ts": [
+      'declare module "*.txt" { const text: string; export default text; }',
+      'declare module "*.wasm" { export function go(): void; }',
+      'declare module "/*" { const text: string; export default text; }',
+      'declare module "#note" { const text: string; export default text; }',
+      'declare module "@notes/*" { const text: string; export default text; }',
+      'declare module "@/note.md" { const text: string; export default text; }',
+      'declare module "*?raw" { const text: string; export default text; }',
+    ].join("\n"),
+    "note.txt": "note",
+    "reexported.txt": "note",
+    "note.md": "note",
+    "env.md": "note",
+    "code.wasm": "",
+    "other.ts": "export default 1;",
+    "index.ts": [
+      'import note from "./note.txt" with { type: "text" };',
+      'import { go } from "./code.wasm";',
+      'import markdown from "./note.md";',
+      'import raw from "./note.md?raw";',
+      'import source from "./other.ts?raw";',
+      'import gone from "./gone.txt";',
+      'import type noteType from "./note.txt";',
+      "export type Note = typeof note | typeof noteType;",
+      'import rooted from "/note.md";',
+      'import exact from "@/note.md";',
+      'import hidden from "@notes/note";',
+      'import mapped from "#note";',
+      "export const values = [note, markdown, raw, source, gone, rooted, exact, hidden, mapped];",
+      "go();",
+      'export { default as reexported } from "./reexported.txt";',
+      'export { default as env } from "@notes/env";',
+    ].join("\n"),
+  });
+  assert.deepEqual(outcomes, [
+    "type_use default 8 -> note.txt",
+    "type_use default 8 -> note.txt",
+    "web_import #note 12 -> note.md",
+    "web_import ./code.wasm 2 -> code.wasm",
+    "web_import ./gone.txt 6 -> relative_target_not_found",
+    "web_import ./note.md 3 -> asset_type_declaration_unavailable",
+    "web_import ./note.md?raw 4 -> note.md",
+    "web_import ./note.txt 1 -> note.txt",
+    "web_import ./note.txt 7 -> note.txt",
+    "web_import ./other.ts?raw 5 -> asset_type_declaration_unavailable",
+    "web_import /note.md 9 -> note.md",
+    "web_import @/note.md 10 -> note.md",
+    "web_import @notes/note 11 -> note.md",
+    "web_reexport ./reexported.txt 15 -> reexported.txt",
+    "web_reexport @notes/env 16 -> env.md",
+  ]);
+  assert.deepEqual(calls, ["call go 14 -> symbol"]);
 });

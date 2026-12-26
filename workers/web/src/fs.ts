@@ -238,6 +238,17 @@ export async function readUtf8(root: string, file: string): Promise<string | nul
   }
 }
 
+/** Reads a file only when it has at most `maxBytes`. */
+export async function readUtf8Within(root: string, file: string, maxBytes: number): Promise<string | null> {
+  try {
+    if ((await stat(file)).size > maxBytes) return null;
+  } catch (error) {
+    noteFailure(error);
+    return null;
+  }
+  return await readUtf8(root, file);
+}
+
 export async function readJson(root: string, file: string): Promise<Record<string, unknown> | null> {
   const source = await readUtf8(root, file);
   if (source === null) return null;

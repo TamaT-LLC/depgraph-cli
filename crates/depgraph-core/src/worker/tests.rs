@@ -4623,6 +4623,95 @@ fn web_import_equals_accepts_a_repository_module_surrogate() -> Result<()> {
 }
 
 #[test]
+fn web_named_occurrences_accept_only_a_file_without_definitions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    for (language, path) in [("data", "src/data.json"), ("typescript", "src/other.ts")] {
+        for (site_kind, occurrence_kind) in [
+            ("web_import", "named_import"),
+            ("web_reexport", "named_reexport"),
+            ("type_use", "type_reference"),
+        ] {
+            let mut events = test_protocol_values(typescript_import_type_protocol(
+                &root,
+                TYPESCRIPT_RELEASE_GATE_PENDING,
+            )?)?;
+            let (index, mut file) = events
+                .iter()
+                .enumerate()
+                .find(|(_, event)| event["node"]["properties"]["path"] == "src/target.ts")
+                .map(|(index, event)| (index, event.clone()))
+                .expect("target file node");
+            let file_id = depgraph_protocol::stable_id_from_value(
+                "file",
+                &serde_json::json!({ "path": path }),
+            );
+            file["node"]["id"] = serde_json::json!(file_id);
+            file["node"]["locator"] = serde_json::json!(format!("file://{path}"));
+            file["node"]["display_name"] = serde_json::json!(path);
+            file["node"]["properties"]["path"] = serde_json::json!(path);
+            file["node"]["properties"]["language"] = serde_json::json!(language);
+            events.insert(index, file);
+            let site_id = events
+                .iter()
+                .find(|event| {
+                    event["event"] == "dependency_site" && event["site"]["kind"] == site_kind
+                })
+                .expect("Web semantic site")["site"]["id"]
+                .clone();
+            for event in &mut events {
+                let item = if event["event"] == "dependency_site" && event["site"]["id"] == site_id
+                {
+                    event["site"]["target_ids"] = serde_json::json!([file_id]);
+                    &mut event["site"]
+                } else if event["event"] == "edge_upsert" && event["edge"]["site_id"] == site_id {
+                    let identity = serde_json::json!({
+                        "kind": event["edge"]["kind"], "site_id": site_id, "target": file_id,
+                    });
+                    event["edge"]["target"] = serde_json::json!(file_id);
+                    event["edge"]["id"] = serde_json::json!(
+                        depgraph_protocol::stable_id_from_value("edge", &identity)
+                    );
+                    &mut event["edge"]
+                } else {
+                    continue;
+                };
+                item["evidence"][0]["properties"]["target_basis"] =
+                    serde_json::json!("repository_module");
+                item["evidence"][0]["properties"]["occurrence_kind"] =
+                    serde_json::json!(occurrence_kind);
+                item["evidence"][1]["properties"]["occurrence_kind"] =
+                    serde_json::json!(occurrence_kind);
+            }
+            resequence_test_protocol(&mut events);
+            let parsed = parse_events_preserving_prefix(
+                &serialize_test_protocol(events)?,
+                "typescript-gate-scan",
+                "web",
+                &root,
+                64 * 1024,
+                Some(env!("CARGO_PKG_VERSION")),
+                Some(false),
+            );
+            let expected = match (language, site_kind) {
+                ("data", _) => None,
+                (_, "type_use") => Some("must be a type node"),
+                _ => Some("cannot weaken a named binding target"),
+            };
+            let error = parsed.error.as_deref();
+            match expected {
+                None => assert_eq!(error, None, "{language} {site_kind}"),
+                Some(message) => assert!(
+                    error.is_some_and(|error| error.contains(message)),
+                    "{language} {site_kind}: {error:?}"
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn web_literal_binding_scheme_specifier_is_not_reserved() -> Result<()> {
     let root = tempfile::tempdir()?;
     let root = root.path().canonicalize()?;

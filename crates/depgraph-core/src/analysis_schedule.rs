@@ -1437,7 +1437,12 @@ fn batch_context_fingerprint_indexed(
         let owner = belongs.then(|| owner_index.owner(path)).flatten();
         let fingerprint_owned =
             owner.is_some_and(|owner| fingerprint_ids.contains(owner.id.as_str()));
+        // The compiler types an imported JSON file, which can lie outside every Web unit.
+        let unowned_json = unit.adapter == AnalysisAdapter::Web
+            && path.ends_with(".json")
+            && owner.is_none_or(|owner| owner.adapter != AnalysisAdapter::Web);
         if !fingerprint_owned
+            && !unowned_json
             && unit.manifest_paths.binary_search(path).is_err()
             && unit.config_paths.binary_search(path).is_err()
         {
@@ -2070,6 +2075,42 @@ mod tests {
                 "{phase}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn json_outside_every_web_unit_binds_the_web_context() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for (path, text) in [
+            ("package.json", r#"{"name":"root","workspaces":["app"]}"#),
+            ("app/package.json", r#"{"name":"app"}"#),
+            (
+                "app/index.ts",
+                "import data from '../shared/data.json'; data.trim();",
+            ),
+            ("shared/data.json", r#""text""#),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent"))?;
+            std::fs::write(file, text)?;
+        }
+        let config = crate::Config::default();
+        let context = || -> Result<Value> {
+            let plan = plan_analysis_units(root, &config, None)?;
+            let app = plan
+                .executable_units()
+                .into_iter()
+                .find(|unit| unit.unit_root == "app")
+                .expect("app package");
+            let requests = source_batch_requests(root, &config, &plan, app, "semantic", None)?;
+            assert_eq!(requests.len(), 1);
+            Ok(requests[0]["context_fingerprint"].clone())
+        };
+        let before = context()?;
+        assert_eq!(before, context()?);
+        std::fs::write(root.join("shared/data.json"), "1")?;
+        assert_ne!(before, context()?);
         Ok(())
     }
 

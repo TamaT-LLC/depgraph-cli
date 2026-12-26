@@ -1,23 +1,26 @@
-import { externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
+import { commentModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
-import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
+import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, readUtf8Within, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
   BASE_URL_REASON,
   canContainJsx,
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
+  isWithoutDefinitions,
   ModuleResolver,
   packageNameOf,
   scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
+  type ResolutionRequest,
   type ResolvedTarget,
   type TypeScriptPathRequest,
   type TypeScriptSyntaxToken,
   type UnlocatedTargets,
+  UNTYPED_ASSET,
 } from "./imports";
 import { createModuleReferenceResolver, extractModuleReferences, isModuleReference } from "./module-references";
 import { nodeBuiltinCliFlag } from "./node-builtins";
@@ -111,6 +114,11 @@ import {
 
 const PARSED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".astro"]);
 const SOURCE_READ_CONCURRENCY = 64;
+/** The compiler makes a type for every value of a JSON file. */
+const MAX_JSON_MODULE_BYTES = 1024 * 1024;
+const MAX_JSON_MODULES_BYTES = 8 * MAX_JSON_MODULE_BYTES;
+/** The time of the compiler grows with the square of the depth. */
+const MAX_JSON_MODULE_DEPTH = 100;
 const MAX_SEMANTIC_OWNERSHIP_DEPTH = 512;
 const MAX_SEMANTIC_TYPE_DESCRIPTOR_DEPTH = 64;
 const MAX_SEMANTIC_TYPE_DESCRIPTOR_NODES = 2_048;
@@ -783,7 +791,7 @@ class GraphBuilder {
         || (raw.status === "external" && (concreteTargets.length !== 1 || !targetKinds.has("external_system") || (raw.precision !== "exact" && raw.precision !== "heuristic")))
         || (raw.status === "unresolved" && (raw.precision !== "heuristic" || concreteTargets.length !== 1 || !targetKinds.has("unknown_target") || !raw.reason))
       ) throw new Error("TypeScript dependency site has an invalid status/precision/target combination");
-      if (raw.kind === "type_use" && concreteTargets.some(({ node }) => !isTypeUseTargetKind(node.kind, node.properties.type_kind, raw.evidence.occurrenceKind) && node.kind !== "external_system" && node.kind !== "unknown_target")) {
+      if (raw.kind === "type_use" && concreteTargets.some(({ node }) => !isFileWithoutDefinitions(node) && !isTypeUseTargetKind(node.kind, node.properties.type_kind, raw.evidence.occurrenceKind) && node.kind !== "external_system" && node.kind !== "unknown_target")) {
         throw new Error("TypeScript type-use target is not a type or sentinel");
       }
       const span = sourceSpan(startsFor(raw.evidence.relativePath), raw.evidence.startOffset, raw.evidence.endOffset);
@@ -1514,9 +1522,14 @@ function namesNoPackage({ moduleSpecifier, reason }: TypeScriptRawDependencySite
   return !canNamePackage(packageNameOf(moduleSpecifier)) || (reason ?? "").split(",").includes(BASE_URL_REASON);
 }
 
-/** Whether the import leads to no target that is certain, and to no package. */
+/** Whether the import leads to no definition that is certain, and to no package. */
 function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencySite): boolean {
   return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
+}
+
+/** Whether the import leads to files such as JSON, which no name of a package can change. */
+function leadsToFilesWithoutDefinitions({ targets }: TypeScriptRawDependencySite): boolean {
+  return targets.every((target) => target.kind === "file" && isWithoutDefinitions(target.relativePath));
 }
 
 /** Identifies what a specifier means in one file. */
@@ -1532,8 +1545,8 @@ function withoutCallsToImpossiblePackages(
   const imports = Map.groupBy(sites, (site) => importKey(site.evidence.relativePath, site.moduleSpecifier));
   // Only the modules that no import settles, with the reason of the first one.
   const uncertain = new Map([...imports]
-    .filter(([, ofModule]) => ofModule.every((site) => isUncertainWithoutPackage(site) && namesNoPackage(site)))
-    .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
+    .filter(([, ofModule]) => ofModule.every((site) => leadsToFilesWithoutDefinitions(site) || (isUncertainWithoutPackage(site) && namesNoPackage(site))))
+    .map(([key, ofModule]) => [key, ofModule[0]!.reason ?? "module_export_not_proven"]));
   return calls.map((call) => {
     const reason = isCallToAssumedPackage(call) ? uncertain.get(importKey(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
     if (reason === undefined) return call;
@@ -1554,6 +1567,52 @@ function unresolvedCall(call: TypeScriptRawCallSite, reason: string | null): Typ
   };
 }
 
+/** What gives a type to a file that is not a source. */
+interface TypedModules {
+  root: string;
+  jsonModules: ReadonlyMap<string, string>;
+  ambientSpecifiers: ReadonlySet<string>;
+}
+
+/** Drops the JSON files that the compiler did not get, such as one that is too large. */
+function withoutUntypedJson(resolution: Resolution, { root, jsonModules }: TypedModules): Resolution {
+  const files = resolution.targets.filter(isJsonFile).map(({ absolutePath }) => normalizeRelative(path.relative(root, absolutePath)));
+  return files.every((file) => jsonModules.has(file)) ? resolution : UNTYPED_ASSET;
+}
+
+/** The resolution of an import for its types, with the files that the compiler got a type for in another way than from a source. */
+async function resolveTypedModule(
+  resolver: ModuleResolver,
+  request: ResolutionRequest,
+  source: string,
+  owner: PackageRecord,
+  typedModules: TypedModules,
+): Promise<Resolution> {
+  const resolution = withoutUntypedJson(await resolver.resolve(request, source, owner), typedModules);
+  if (resolution.targets.length > 0 || !typedModules.ambientSpecifiers.has(request.specifier)) return resolution;
+  return await resolveDeclaredAsset(resolver, request, source, owner, resolution);
+}
+
+/** Where an import that matches `declare module "*.txt"` leads. The declaration for `./a.ts?raw` does not describe the exports of `a.ts`. */
+async function resolveDeclaredAsset(
+  resolver: ModuleResolver,
+  request: ResolutionRequest,
+  source: string,
+  owner: PackageRecord,
+  fallback: Resolution,
+): Promise<Resolution> {
+  const resolution = await resolver.resolve({ ...request, typeOnly: false, useTypesCondition: false }, source, owner);
+  const isAsset = resolution.targets.every((target) => target.kind === "file" && isWithoutDefinitions(target.absolutePath));
+  return isAsset && resolution.targets.length > 0 ? resolution : fallback;
+}
+
+/** Only the types of an import can lead to a file, so the syntax stage may not have added it. */
+function addFileTargets(graph: GraphBuilder, root: string, { sites }: TypeScriptRawDependencyDelta): void {
+  for (const target of sites.flatMap(({ targets }) => targets)) {
+    if (target.kind === "file") graph.fileNode(path.resolve(root, ...target.relativePath.split("/")));
+  }
+}
+
 async function refineTypeScriptDependencyDelta(
   delta: TypeScriptRawDependencyDelta,
   definitions: TypeScriptRawDefinitionDelta,
@@ -1563,8 +1622,10 @@ async function refineTypeScriptDependencyDelta(
   sources: ReadonlyMap<string, string>,
   validationSources: readonly TypeScriptDependencyValidationSource[],
   repositoryModulePaths: ReadonlySet<string>,
+  jsonModules: ReadonlyMap<string, string>,
   preScannedTokensByPath?: ReadonlyMap<string, readonly TypeScriptSyntaxToken[]>,
 ): Promise<TypeScriptRawDependencyDelta> {
+  const typedModules = { root, jsonModules, ambientSpecifiers: delta.ambientSpecifiers ?? new Set<string>() };
   const definitionByKey = new Map(definitions.definitions.map((definition) => [definition.key, definition]));
   const moduleExportProofs = new Map(delta.moduleExports.map((proof) => [
     JSON.stringify([proof.relativePath, proof.exportPath]),
@@ -1614,7 +1675,7 @@ async function refineTypeScriptDependencyDelta(
     }
     const absoluteSource = path.join(root, ...site.evidence.relativePath.split("/"));
     const owner = owningPackage(workspace, absoluteSource);
-    const resolution = withoutPackagesBesideFiles(await resolver.resolve({
+    const request = {
       kind: site.evidence.occurrenceKind,
       edgeKind: site.kind === "web_reexport" ? "reexports" : "imports",
       specifier: moduleSpecifier,
@@ -1625,7 +1686,8 @@ async function refineTypeScriptDependencyDelta(
       useTypesCondition: true,
       ...(effectiveResolutionMode === null ? {} : { resolutionMode: effectiveResolutionMode }),
       evidence: syntaxEvidence(source, site.evidence.relativePath, site.evidence.startOffset, site.evidence.endOffset),
-    }, absoluteSource, owner));
+    } as const;
+    const resolution = withoutPackagesBesideFiles(await resolveTypedModule(resolver, request, absoluteSource, owner, typedModules));
     if (resolution.needsModuleSuffix) suffixedImports.add(importKey(site.evidence.relativePath, site.moduleSpecifier));
     if (resolution.targetConditions !== undefined && resolution.targetConditions.length !== resolution.targets.length) {
       throw new Error("TypeScript module resolution target conditions do not align with targets");
@@ -1700,7 +1762,8 @@ async function refineTypeScriptDependencyDelta(
       .sort((left, right) => compareUtf8(left.target.locator, right.target.locator));
     let conditionedTargets: Array<{ target: TypeScriptRawDependencyTarget; condition: Condition }>;
     let emptyTargetReason = "repository_binding_not_canonical";
-    const moduleLevel = site.kind !== "type_use" && (
+    // The definitions of the graph come from sources, so JSON and the like have none.
+    const moduleLevel = (fileTargets.length > 0 && fileTargets.every(isWithoutDefinitions)) || site.kind !== "type_use" && (
       imported === null
       || ["namespace_import", "side_effect_import", "empty_import", "import_equals", "namespace_reexport", "empty_reexport", "export_star", "require_call", "dynamic_import", "import_type"]
         .includes(site.evidence.occurrenceKind)
@@ -1809,7 +1872,7 @@ async function refineTypeScriptDependencyDelta(
     const hasRepository = targets.some((target) => target.kind === "definition" || target.kind === "file");
     const hasExternal = targets.some((target) => target.kind === "external");
     if (targets.length === 0 || (hasRepository && hasExternal) || (hasExternal && targets.length !== 1)) {
-      refined.push(unresolvedSite(targets.length === 0 ? (resolution.reason === "asset_type_declaration_unavailable" ? resolution.reason : emptyTargetReason) : "mixed_or_multiple_external_targets"));
+      refined.push(unresolvedSite(targets.length === 0 ? emptyTargetReason : "mixed_or_multiple_external_targets"));
       continue;
     }
     const condition = aggregateConditions(targetConditions);
@@ -1985,6 +2048,11 @@ function baseCoverage(
  */
 function hasFileHashes(node: GraphNode): boolean {
   return typeof node.properties.content_hash === "string" && typeof node.properties.analysis_hash === "string";
+}
+
+/** Whether the node is a file that the graph takes no definitions from, such as JSON. */
+function isFileWithoutDefinitions(node: GraphNode): boolean {
+  return node.kind === "file" && isWithoutDefinitions(String(node.properties.path));
 }
 
 function isUnhashedFileNode(node: GraphNode): boolean {
@@ -3344,6 +3412,7 @@ export async function scan(
       },
     });
   }
+  const jsonModules = analysisUnit?.stage === "syntax" ? new Map<string, string>() : await readJsonModules(root, await importedJsonFiles(root, resolver, workspace, compilerSources, precompilerExtractions));
   const staticCompilerConfig = await resolver.compilerConfigFor(typeScriptPathRequests, moduleRequests);
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
@@ -3351,6 +3420,7 @@ export async function scan(
     progress,
     {
       externalDeclarations: externalDeclarations.files,
+      jsonModules,
       moduleExportPaths: astroEndpointExportPaths(outputRouteEntries),
       frameworkConfigPaths,
       deferDependencyValidation: true,
@@ -3581,9 +3651,11 @@ export async function scan(
         compilerSources,
         buildTypeScriptDependencyValidationSources(compilerSources, nativeTypeScript),
         new Set(allFiles.map((file) => normalizeRelative(path.relative(root, file)))),
+        jsonModules,
         scannedCodeTokensByPath,
       );
       scannedCodeTokensByPath.clear();
+      addFileTargets(graph, root, nativeTypeScript.dependencyGraph);
       const counts = graph.mergeTypeScriptSemanticGraph(
         nativeTypeScript.definitionGraph,
         nativeTypeScript.dependencyGraph,
@@ -4089,6 +4161,67 @@ function semanticLockfileReads(recorder: Workspace["lockfileReads"]): Record<str
   if (hadUnexpectedFailure()) return {};
   const reads = recorder.reads();
   return { web_lockfile_reads: JSON.stringify(reads), web_lockfile_projection: recorder.projection(reads) };
+}
+
+function isJsonFile(target: ResolvedTarget): target is Extract<ResolvedTarget, { kind: "file" }> {
+  return target.kind === "file" && target.absolutePath.endsWith(".json");
+}
+
+/** The modules that a source names, in JSDoc too. An import with a `resolution-mode` attribute can lead to another file. */
+function moduleRequestsOf(text: string, { dependencies }: { dependencies: readonly RawDependency[] } = { dependencies: [] }): ResolutionRequest[] {
+  const inComments = commentModuleRequests(text).map((specifier) => ({ kind: "import_type", specifier, literal: true, typeOnly: true }));
+  const requests = [...dependencies, ...inComments];
+  if (!text.includes("resolution-mode")) return requests;
+  return requests.flatMap((request) => [request, { ...request, resolutionMode: "import" as const }, { ...request, resolutionMode: "require" as const }]);
+}
+
+/** The JSON files that the sources import. An alias or a map such as `exports` can name one without its extension. */
+async function importedJsonFiles(
+  root: string,
+  resolver: ModuleResolver,
+  workspace: Workspace,
+  sources: ReadonlyMap<string, string>,
+  extractions: ReadonlyMap<string, ReturnType<typeof extractDependencies>>,
+): Promise<string[]> {
+  const files = new Set<string>();
+  for (const [relative, text] of sources) {
+    const source = path.join(root, ...relative.split("/"));
+    for (const request of moduleRequestsOf(text, extractions.get(relative))) {
+      const { targets } = await resolver.resolve({ ...request, useTypesCondition: true }, source, owningPackage(workspace, source));
+      for (const { absolutePath } of targets.filter(isJsonFile)) files.add(absolutePath);
+    }
+  }
+  return [...files].sort(compareUtf8);
+}
+
+/** The contents of the files for the compiler. A file that is too large, nested too deeply, or not valid gets no type. */
+async function readJsonModules(root: string, files: readonly string[]): Promise<Map<string, string>> {
+  const modules = new Map<string, string>();
+  let remainingBytes = MAX_JSON_MODULES_BYTES;
+  // The configuration of the worker takes the place of the root `tsconfig.json`.
+  for (const file of files.filter((candidate) => candidate !== path.join(root, "tsconfig.json"))) {
+    const source = await readUtf8Within(root, file, Math.min(MAX_JSON_MODULE_BYTES, remainingBytes));
+    const text = source === null ? null : normalizedJson(source);
+    if (text === null) continue;
+    remainingBytes -= Buffer.byteLength(text, "utf8");
+    modules.set(normalizeRelative(path.relative(root, file)), text);
+  }
+  return modules;
+}
+
+function isNestedWithin(value: unknown, depth: number): boolean {
+  if (typeof value !== "object" || value === null) return true;
+  return depth > 0 && Object.values(value).every((item) => isNestedWithin(item, depth - 1));
+}
+
+/** Writes the value again, so that the depth also holds for the text, such as with a key that occurs twice. */
+function normalizedJson(text: string): string | null {
+  try {
+    const value: unknown = JSON.parse(text.replace(/^\uFEFF/u, ""));
+    return isNestedWithin(value, MAX_JSON_MODULE_DEPTH) ? JSON.stringify(value) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function readUtf8Batch(root: string, files: readonly string[]): Promise<Array<string | null>> {

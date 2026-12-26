@@ -1745,13 +1745,14 @@ fn validate_semantic_maps<'a>(
                     ));
                 }
                 if web_semantic_site
+                    && !is_web_file_without_definitions(target)
                     && !matches!(
                         target.properties.get("language").and_then(Value::as_str),
                         Some("typescript" | "javascript")
                     )
                 {
                     return invariant(format!(
-                        "Web semantic dependency site {} concrete target {} must declare language=typescript or javascript",
+                        "Web semantic dependency site {} concrete target {} must be a file or declare language=typescript or javascript",
                         site.id, target.id
                     ));
                 }
@@ -2153,8 +2154,21 @@ fn is_rust_semantic_dependency_site(site: &DependencySite, source: &GraphNode) -
                 })))
 }
 
+/// Whether the target is a file that the graph takes no definitions from, such
+/// as JSON or an image. An import of one of its names can only lead to the file.
+pub fn is_web_file_without_definitions(target: &GraphNode) -> bool {
+    target.kind == "file"
+        && matches!(
+            target.properties.get("language").and_then(Value::as_str),
+            Some("data" | "astro")
+        )
+}
+
 // A TypeScript typeof query names a value, while ordinary type references name types.
 fn valid_semantic_type_target(site: &DependencySite, target: &GraphNode, web: bool) -> bool {
+    if web && is_web_file_without_definitions(target) {
+        return true;
+    }
     let value_query = web
         && site.evidence.first().is_some_and(|evidence| {
             evidence

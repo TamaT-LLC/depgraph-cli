@@ -15,7 +15,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - npm の名前として正しくても、import 元の `package.json`、lockfile、workspace のどこにもないパッケージは、外部パッケージのまま、理由に `package_not_declared_or_locked` を加えます。`node_modules` で実体を確認できたものには付けません。
 - `dep?raw` や `dep/style.css#x` のように query や fragment が付いた指定子は、それを除いた `dep` を、パッケージの名前として調べます。
 - npm の名前になり得ない指定子の import が未解決のとき、そこから得た名前の呼び出しも、外部パッケージへの辺ではなく未解決にします。
-- `@/logo.svg` や `@/data.json` のように、alias の先のファイルを TypeScript が読み込まないときは、理由 `asset_type_declaration_unavailable` を意味解析の結果に記録します。
+- `@/logo.svg` のように、alias の先のファイルを TypeScript が読み込まないときは、理由 `asset_type_declaration_unavailable` を意味解析の結果に記録します。
 
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
@@ -103,3 +103,11 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - どの式でも、自分自身のファイルを指すときは記録しません。
 - 引数がリテラルでないとき（`https:` か `/` で始まるか `/` で終わることが分かる `new URL` を除く）、`require.resolve` などに第 2 引数があるとき、参照先のファイルがないとき（`node_modules` の中や、Git が無視するビルド結果を指すときを含む）は、未解決のサイトとして残します。そのため、これまで未解決が 0 件だったリポジトリでも `scan --strict` が失敗することがあります。
 - 辺が増えるので、`main.ts` が `worker.ts` を `new URL` で指し、`worker.ts` が `main.ts` を `import` するような組は、`import()` で読み込むときと同じく `depgraph cycles` に出るようになります。
+
+## JSON やテキストの import を、意味解析で「ファイルがない」と数えない
+
+- `import data from "./data.json"` を、意味解析でも `data.json` への確定した依存にします（#751）。JSON の中身をコンパイラーに渡すので、相対パスで import した値の `data.list.map(...)` のような呼び出しも型から読めます。`@/data.json` のような alias やパッケージ名で import した値の呼び出しは、理由 `module_export_not_proven` で未解決になります。`./data` のように拡張子を省いた相対 import は、TypeScript と同じく JSON につなげません。根の `tsconfig.json` は渡しません。`package.json` は、`exports` や `imports` など、ほかの import の解決に影響する項目を除いて渡します。1 ファイル 1 MiB、合わせて 8 MiB、入れ子は 100 段が上限で、超えたものと、JSON として正しくないものは、下の理由で未解決になります。
+- `declare module "*.txt"` のような宣言があるファイルの import も、そのファイルへの確定した依存にします。`./other.ts?raw` のように TypeScript か JavaScript のファイルを指すものは、宣言があっても未解決のままです。
+- どちらでもない、実在するファイル（`.wasm`、`.md`、`.vue` など）の未解決の理由は、`relative_target_not_found` から `asset_type_declaration_unavailable` に変わります。ファイルがないときの理由は `relative_target_not_found` のままです。
+- 意味解析の `imports`、`reexports`、`type_uses` の辺が、名前を指定した import でも、JSON などのファイルを直接指すことがあります。
+- `foo.d.css.ts` のような宣言ファイル（`allowArbitraryExtensions`）は、これまでどおり使いません。

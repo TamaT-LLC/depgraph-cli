@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   ModifierFlags,
   SignatureKind,
@@ -41,7 +42,7 @@ import type {
   TypeScriptSemanticIssue,
   TypeScriptSemanticSource,
 } from "./typescript-semantic";
-import { isRuntimeProvidedModule, packageNameOf, scanTypeScriptSyntaxTokens } from "./imports";
+import { isRuntimeProvidedModule, isWithoutDefinitions, packageNameOf, scanTypeScriptSyntaxTokens } from "./imports";
 import { nodeBuiltinLocator } from "./node-builtins";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
 import {
@@ -1195,7 +1196,8 @@ async function compilerSymbolTargets(
   for (const declaration of unwrapped.declarations) {
     const declaredSource = sourcesByPath.get(compilerPathKey(String(declaration.path)));
     if (declaredSource === undefined) {
-      external = true;
+      // The compiler gets the JSON files of the repository only.
+      external ||= !String(declaration.path).endsWith(".json");
       continue;
     }
     repositoryDeclarations = true;
@@ -1707,6 +1709,31 @@ function boundedBindingName(name: string | null): string | null {
   return name !== null && name.length <= MAX_BINDING_NAME_CHARS && !hasUnpairedSurrogate(name) ? name : null;
 }
 
+/** Remembers a module that a declaration such as `declare module "*.txt"` declares, and not a file of its own. */
+function recordAmbientSpecifier(counter: QueryCounter, moduleSpecifier: string, symbol: CompilerSymbol | undefined): void {
+  if (symbol?.declarations.some(({ kind }) => kind === SyntaxKind.ModuleDeclaration)) counter.ambientSpecifiers?.add(moduleSpecifier);
+}
+
+/** Whether a declaration such as `declare module "*.svg"` may be what the specifier leads to, and not a source such as `./user.service.ts`. */
+function mayNameAsset(moduleSpecifier: string, targets: readonly TypeScriptRawDependencyTarget[], { definitions }: DefinitionIndex): boolean {
+  const sourceName = `${path.posix.basename(moduleSpecifier)}.`;
+  const sources = targets.flatMap((target) => target.kind === "definition" ? [path.posix.basename(definitions.get(target.key)!.relativePath)] : []);
+  if (sources.some((source) => source.startsWith(sourceName) && !/\.d\.[cm]?ts$/u.test(source))) return false;
+  return sources.length > 0 || (path.posix.extname(moduleSpecifier) !== "" && isWithoutDefinitions(moduleSpecifier));
+}
+
+async function recordDeclaredAsset(
+  checker: Checker,
+  counter: QueryCounter,
+  moduleNode: Node,
+  moduleSpecifier: string,
+  targets: readonly TypeScriptRawDependencyTarget[],
+  index: DefinitionIndex,
+): Promise<void> {
+  if (!mayNameAsset(moduleSpecifier, targets, index)) return;
+  recordAmbientSpecifier(counter, moduleSpecifier, await querySymbol(checker, moduleNode, counter, "module"));
+}
+
 async function moduleTargets(
   checker: Checker,
   counter: QueryCounter,
@@ -1718,6 +1745,7 @@ async function moduleTargets(
   if (moduleSpecifier.length === 0) return [];
   const symbol = await querySymbol(checker, moduleNode, counter, "module");
   if (symbol !== undefined) {
+    recordAmbientSpecifier(counter, moduleSpecifier, symbol);
     const resolved = await compilerSymbolTargets(symbol, checker, counter, index, sourcesByPath, false);
     if (resolved.targets.length > 0) return resolved.targets;
     if (resolved.external) return [externalTarget(moduleSpecifier, symbol.name)];
@@ -1750,6 +1778,8 @@ async function bindingTargets(
   if (targets.length === 0) {
     const moduleBoundary = await moduleTargets(checker, counter, moduleNode, moduleSpecifier, index, sourcesByPath);
     if (moduleBoundary.every((target) => target.kind === "external")) targets = moduleBoundary;
+  } else {
+    await recordDeclaredAsset(checker, counter, moduleNode, moduleSpecifier, targets, index);
   }
   if (symbol !== undefined) {
     externalBindings?.set(symbol.id, {
@@ -2467,6 +2497,7 @@ async function collectExportDeclaration(
       const resolved = await compilerSymbolTargets(targetSymbol, checker, counter, index, sourcesByPath, typeOnly);
       targets = resolved.targets.filter((target) => target.kind === "definition" || target.kind === "external");
       if (targets.length === 0 && resolved.external) targets = [externalTarget(moduleSpecifier, targetSymbol.name)];
+      await recordDeclaredAsset(checker, counter, node.moduleSpecifier, moduleSpecifier, targets, index);
     }
     if (targets.length === 0) {
       targets = await bindingTargets(checker, counter, element.name, node.moduleSpecifier, moduleSpecifier, index, sourcesByPath, typeOnly);
@@ -4436,6 +4467,8 @@ export async function extractTypeScriptRawDependencyDelta(
   const counter: QueryCounter = verifyCorrelation
     ? { value: 0, prior: priorTypeCheckerQueries }
     : { value: 0, prior: priorTypeCheckerQueries, session: createTypeCheckerQuerySession(false) };
+  const ambientSpecifiers = new Set<string>();
+  counter.ambientSpecifiers = ambientSpecifiers;
   if (!verifyCorrelation) dependencyCheckerCaches.set(counter, createDependencyCheckerCache());
   const sites: TypeScriptRawDependencySite[] = [];
   const calls: TypeScriptRawCallSite[] = [];
@@ -4929,6 +4962,7 @@ export async function extractTypeScriptRawDependencyDelta(
       sites: uniqueSites,
       calls: uniqueCalls,
       moduleExports,
+      ambientSpecifiers,
       issues,
       typeCheckerQueries: counter.value,
     };

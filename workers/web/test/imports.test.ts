@@ -698,8 +698,10 @@ test("TypeScript file substitutions and directory package entries select only th
   assert.equal(targetPath(await resolver.resolve(rawDependency("./data"), files[2]!, owner)), files[12]);
   assert.equal(targetPath(await resolver.resolve(rawDependency("./asset.md"), files[2]!, owner)), files[13]);
   assert.equal(targetPath(await resolver.resolve(rawDependency("./View.astro"), files[2]!, owner)), files[14]);
-  for (const specifier of ["./data.json", "./data", "./asset.md", "./View.astro", "@asset"]) {
+  assert.equal(targetPath(await resolver.resolve(rawDependency("./data.json", { useTypesCondition: true }), files[2]!, owner)), files[12]);
+  for (const specifier of ["./data", "./asset.md", "./View.astro", "@asset"]) {
     const semantic = await resolver.resolve(rawDependency(specifier, { useTypesCondition: true }), files[2]!, owner);
+    assert.equal(semantic.reason, "asset_type_declaration_unavailable", specifier);
     assert.ok(semantic.targets.every((target) => target.kind !== "file"), specifier);
   }
   assert.ok((await resolver.resolve(rawDependency("@multi/a/b"), files[2]!, owner))
@@ -1254,12 +1256,14 @@ test("an alias to a file that TypeScript does not load has the outcome of an ass
   await writeFile(files[3]!, "export {};\n");
   const workspace = await discoverWorkspace(root, files);
   const resolver = await ModuleResolver.create(workspace, files);
-  for (const specifier of ["./logo.svg", "@/logo.svg", "@/logo.svg?raw", "@/data.json", "logo.svg"]) {
+  for (const specifier of ["./logo.svg", "@/logo.svg", "@/logo.svg?raw", "logo.svg"]) {
     const outcomes = await Promise.all([false, true].map((useTypesCondition) => (
       resolver.resolve(rawDependency(specifier, { useTypesCondition }), files[3]!, workspace.packages[0]!)
     )));
     assert.deepEqual(outcomes.map(({ status, reason }) => [status, reason]), [["resolved", null], ["unresolved", "asset_type_declaration_unavailable"]], specifier);
   }
+  const json = await resolver.resolve(rawDependency("@/data.json", { useTypesCondition: true }), files[3]!, workspace.packages[0]!);
+  assert.deepEqual([json.status, json.targets.map((target) => target.kind === "file" && target.absolutePath)], ["resolved", [files[4]]]);
   for (const name of ["data", "locked"]) {
     assert.equal((await resolver.resolve(rawDependency(name, { useTypesCondition: true }), files[3]!, workspace.packages[0]!)).status, "external", name);
   }

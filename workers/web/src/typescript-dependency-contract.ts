@@ -155,6 +155,8 @@ export interface TypeScriptRawDependencyDelta {
   sites: TypeScriptRawDependencySite[];
   calls: TypeScriptRawCallSite[];
   moduleExports: TypeScriptRawModuleExport[];
+  /** The specifiers that a declaration such as `declare module "*.txt"` gives a type. */
+  ambientSpecifiers?: ReadonlySet<string>;
   issues: TypeScriptSemanticIssue[];
   typeCheckerQueries: number;
 }
@@ -178,6 +180,8 @@ export interface QueryCounter {
   value: number;
   prior: number;
   session?: TypeCheckerQuerySession;
+  /** Filled while dependencies are read. */
+  ambientSpecifiers?: Set<string>;
 }
 
 export function createTypeCheckerQuerySession(verifyCorrelation: boolean): TypeCheckerQuerySession {
@@ -352,7 +356,8 @@ export async function querySymbol(
   }
   if (symbol !== undefined && node.kind === SyntaxKind.Identifier) {
     const requested = (node as Identifier).text;
-    if (symbol.name !== requested) {
+    // The default export of JSON, and of a module with `export =`, is the module itself.
+    if (symbol.name !== requested && !(requested === "default" && symbol.name === "export=")) {
       throw new DependencyContractError(`${purpose} symbol name did not match its requested identifier`);
     }
     const bindingParent = BINDING_PARENT_KINDS.has(node.parent.kind);
