@@ -11,8 +11,6 @@ enum Token<'a> {
     Word(&'a str),
     Literal(String),
     Punct(u8),
-    /// An element inside an expression of an Astro template.
-    Element,
 }
 
 impl Token<'_> {
@@ -109,7 +107,7 @@ fn markup(
                 if element.name == "script" {
                     imports.extend(bundled_script_loads(&element, &text[start..*at])?);
                 }
-                open_elements += usize::from(!(element.is_self_closing || is_void(element.name)));
+                open_elements += usize::from(element.has_content());
             }
             _ => {
                 *at += 1;
@@ -147,9 +145,14 @@ struct OpeningTag<'a> {
 }
 
 impl OpeningTag<'_> {
+    /// Whether braces and tags in the content are text.
     fn has_raw_text(&self) -> bool {
         let is_raw = self.attributes.iter().any(|(name, _)| *name == "is:raw");
-        !self.is_self_closing && (is_raw || matches!(self.name, "script" | "style"))
+        self.has_content() && (is_raw || matches!(self.name, "iframe" | "script" | "style" | "xmp"))
+    }
+
+    fn has_content(&self) -> bool {
+        !(self.is_self_closing || is_void(self.name))
     }
 }
 
@@ -178,9 +181,12 @@ fn ends_name(character: char) -> bool {
     character.is_ascii_whitespace() || matches!(character, '=' | '>' | '/')
 }
 
-/// Whether `text`, which starts with `<`, opens an element or a fragment.
+/// Whether `text`, which starts with `<`, opens an element or a fragment. The
+/// Astro compiler decides by the next character alone, also after a value.
 fn starts_element(text: &str) -> bool {
-    text[1..].starts_with(|character: char| character.is_ascii_alphabetic() || character == '>')
+    text[1..].starts_with(|character: char| {
+        character.is_ascii_alphabetic() || matches!(character, '_' | '$' | '>')
+    })
 }
 
 fn opening_tag<'a>(
@@ -463,10 +469,10 @@ fn code_tokens<'a>(
                 }
             }
             b'`' => template_literal(text, at, context, tokens, imports)?,
-            b'<' if has_markup && can_start_element(tokens) && starts_element(&text[start..]) => {
+            b'<' if has_markup && starts_element(&text[start..]) => {
                 *at = start;
                 markup(text, at, true, depth + 1, imports)?;
-                tokens.push(Token::Element);
+                tokens.push(Token::Literal(String::new()));
             }
             b'<' if has_markup && text[start..].starts_with("<!--") => {
                 skip_past(text, at, "-->");
@@ -575,13 +581,6 @@ fn template_literal<'a>(
         Token::Literal(value)
     });
     Ok(())
-}
-
-/// Whether an element can follow. After a value, `<` compares.
-fn can_start_element(tokens: &[Token<'_>]) -> bool {
-    matches!(tokens, [.., Token::Element | Token::Word("await")])
-        || follows_arrow(tokens)
-        || regex_can_start(tokens.last())
 }
 
 fn follows_arrow(tokens: &[Token<'_>]) -> bool {
@@ -833,6 +832,8 @@ mod tests {
 <script>const tag = "<script>"; import("./after-tag");</script>
 {ok && <p>a</p><p>Don't</p> <script src="./sibling.ts"></script>}
 {(async () => await <p>it's</p>)()} {import("./after-await")}
+{ok && <_Icon>Don't</_Icon>} {(() => { if (ok) { return <b/>; } else <b>Don't</b> })()}
+<img is:raw src="x"><xmp>{</xmp>
 {ok && <div><input></input>Don't {import("./after-void")}</div>}
 { <!-- Don't show twice --> import("./after-comment") }
 <script-list src="./element.ts"></script-list>
