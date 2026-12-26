@@ -105,8 +105,7 @@ export function readGlobImport(args: readonly GlobToken[]): GlobImport | null {
   return patterns === null || isEager === null ? null : { patterns, isEager };
 }
 
-export interface LocatedPattern {
-  readonly isNegated: boolean;
+interface LocatedPattern {
   readonly directory: string;
   /** Relative to the directory, which can have special characters in its name, as `[id]` does. */
   readonly pattern: string;
@@ -114,16 +113,30 @@ export interface LocatedPattern {
   readonly prefix: string;
 }
 
+export interface LocatedGlob {
+  readonly included: readonly LocatedPattern[];
+  readonly excluded: readonly LocatedPattern[];
+}
+
 interface GlobDirectories {
   readonly source: string;
-  readonly repository: string;
   /** Vite's root, taken as the closest directory with an Astro config or a package. */
   readonly project: string;
 }
 
-/** Whether Vite and `matchesGlob` agree on it. They read `[…]` and `(…)` differently, unless escaped as in `\[id\]`. */
+/** `matchesGlob` expands braces for each file, so a pattern that has more alternatives is not read. */
+const MAX_ALTERNATIVES = 256;
+
+function alternativesOf(pattern: string): number {
+  return pattern.split("{").slice(1).reduce((count, group) => count * group.split(",").length, 1);
+}
+
+/**
+ * Whether Vite and `matchesGlob` agree on it. They read `[…]` and `(…)` differently,
+ * unless escaped as in `\[id\]`. In braces, `..` is a range or leaves the directory.
+ */
 function isReadablePattern(pattern: string): boolean {
-  return /^(?:\\[[\]()]|[^\\[(])*$/u.test(pattern);
+  return /^(?:\\[[\]()]|[^\\[(])*$/u.test(pattern) && !/\{.*\.\./u.test(pattern) && alternativesOf(pattern) <= MAX_ALTERNATIVES;
 }
 
 /** `matchesGlob` has no escapes with a backslash. */
@@ -135,24 +148,50 @@ function fixedPrefix(pattern: string): string {
   return /^[^*?[\]{}()!+@|]*/u.exec(pattern)![0];
 }
 
-function locatedPattern(isNegated: boolean, from: string, text: string): LocatedPattern {
+function locatedPattern(from: string, text: string): LocatedPattern {
   const relative = path.posix.normalize(text);
   const climbs = /^(?:\.\.\/)*/u.exec(relative)![0];
   const pattern = relative.slice(climbs.length);
-  return { isNegated, directory: path.resolve(from, climbs), pattern, prefix: fixedPrefix(pattern) };
+  return { directory: path.resolve(from, climbs), pattern, prefix: fixedPrefix(pattern) };
 }
 
-function locateFromRoot(isNegated: boolean, pattern: string, { repository, project }: GlobDirectories): LocatedPattern {
-  // An exclusion that starts with `**` applies everywhere, also outside the project.
-  if (isNegated && pattern.startsWith("**")) return locatedPattern(isNegated, repository, pattern);
-  return locatedPattern(isNegated, project, pattern.replace(/^\/+/u, ""));
+/** `anywhere` is the directory of a pattern that starts with `**`. The result is `null` for an alias. */
+function locatePattern(text: string, { source, project }: GlobDirectories, anywhere: string): LocatedPattern | null {
+  const pattern = withoutEscapes(text);
+  if (/^\.{1,2}\//u.test(pattern)) return locatedPattern(source, pattern);
+  if (pattern.startsWith("/")) return locatedPattern(project, pattern.replace(/^\/+/u, ""));
+  return pattern.startsWith("**") ? locatedPattern(anywhere, pattern) : null;
 }
 
-function locatePattern(text: string, directories: GlobDirectories): LocatedPattern | null {
-  const isNegated = text.startsWith("!");
-  const pattern = withoutEscapes(text.replace(/^!/u, ""));
-  if (/^\.{1,2}\//u.test(pattern)) return locatedPattern(isNegated, directories.source, pattern);
-  return /^(?:\/|\*\*)/u.test(pattern) ? locateFromRoot(isNegated, pattern, directories) : null;
+/** An excluded directory excludes everything in it. */
+function withContents({ directory, pattern, prefix }: LocatedPattern): LocatedPattern {
+  const itself = pattern.replace(/\/$/u, "");
+  return { directory, pattern: `{${itself},${itself}/**}`, prefix: prefix.replace(/\/$/u, "") };
+}
+
+function commonDirectory(left: string, right: string): string {
+  return `${right}${path.sep}`.startsWith(`${left}${path.sep}`) ? left : commonDirectory(path.dirname(left), right);
+}
+
+/** The deepest directory that holds every match. Vite starts from it. */
+function baseOf(included: readonly LocatedPattern[], project: string): string {
+  const directories = included.map(({ directory, prefix }) => path.join(directory, prefix.slice(0, prefix.lastIndexOf("/") + 1), "."));
+  return directories.length === 0 ? project : directories.reduce(commonDirectory);
+}
+
+function locatePatterns(patterns: readonly string[], directories: GlobDirectories, anywhere: string): LocatedPattern[] | null {
+  const located = patterns.map((pattern) => locatePattern(pattern, directories, anywhere));
+  return located.every((item) => item !== null) ? located : null;
+}
+
+/** The places that the patterns name, or the reason why they are unknown. */
+export function locateGlob(patterns: readonly string[], directories: GlobDirectories): LocatedGlob | string {
+  if (!patterns.every(isReadablePattern)) return "glob_pattern_unsupported";
+  const exclusions = patterns.filter((pattern) => pattern.startsWith("!"));
+  const included = locatePatterns(patterns.filter((pattern) => !exclusions.includes(pattern)), directories, directories.project);
+  if (included === null) return "glob_alias_unsupported";
+  const excluded = locatePatterns(exclusions.map((pattern) => pattern.slice(1)), directories, baseOf(included, directories.project));
+  return excluded === null ? "glob_alias_unsupported" : { included, excluded: excluded.map(withContents) };
 }
 
 function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: string): boolean {
@@ -161,23 +200,16 @@ function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: st
   return relative.startsWith(prefix) && path.posix.matchesGlob(relative, pattern);
 }
 
-/** The places that the patterns name, or the reason why they are unknown. */
-export function locatePatterns(patterns: readonly string[], directories: GlobDirectories): LocatedPattern[] | string {
-  if (!patterns.every(isReadablePattern)) return "glob_pattern_unsupported";
-  const located = patterns.map((pattern) => locatePattern(pattern, directories));
-  return located.every((item) => item !== null) ? located : "glob_alias_unsupported";
-}
-
-function isGlobbed(file: string, patterns: readonly LocatedPattern[]): boolean {
-  const matches = (isNegated: boolean): boolean => patterns.some((item) => item.isNegated === isNegated && matchesPattern(item, file));
-  return matches(false) && !matches(true);
+function isGlobbed(file: string, { included, excluded }: LocatedGlob): boolean {
+  const matches = (pattern: LocatedPattern): boolean => matchesPattern(pattern, file);
+  return included.some(matches) && !excluded.some(matches);
 }
 
 /** The matching files, or `null` when there are more than `MAX_GLOB_MATCHES`. */
-export function globbedFiles(files: Iterable<string>, patterns: readonly LocatedPattern[]): string[] | null {
+export function globbedFiles(files: Iterable<string>, glob: LocatedGlob): string[] | null {
   const matched: string[] = [];
   for (const file of files) {
-    if (isGlobbed(file, patterns)) matched.push(file);
+    if (isGlobbed(file, glob)) matched.push(file);
     if (matched.length > MAX_GLOB_MATCHES) return null;
   }
   return matched;

@@ -6,7 +6,7 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
 import { collectAstroTemplateSources, frontmatterStart, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, portableRelativePath, readJson, readUtf8, recordProbe, resolvePortableRepositoryPath, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { frameworkEnvironmentCondition, type ExecutionEnvironment } from "./framework-semantic";
-import { globbedFiles, globCallOpenIndex, locatePatterns, readGlobImport } from "./glob-imports";
+import { globbedFiles, globCallOpenIndex, locateGlob, readGlobImport } from "./glob-imports";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
@@ -3754,9 +3754,8 @@ export class ModuleResolver {
 
   /** The files, or the reason why they are unknown. */
   #filesOfGlob(patterns: readonly string[], sourceFile: string): string[] | string {
-    const located = locatePatterns(patterns, {
+    const located = locateGlob(patterns, {
       source: path.dirname(sourceFile),
-      repository: this.#root,
       project: this.#projectRootsOf(sourceFile)[0]!,
     });
     if (typeof located === "string") return located;

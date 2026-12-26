@@ -2012,7 +2012,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   context.after(() => rm(root, { recursive: true, force: true }));
   const main = "app/src/[id]/main.ts";
   const relatives = [
-    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts",
+    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts", "app/.config/a.ts", "app/.config/a.test.ts",
     "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "app/src/docs/LICENSE", "src/pages/outside.ts",
     "shared/one.ts", "shared/one.test.ts",
   ];
@@ -2041,11 +2041,16 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
   assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
   assert.deepEqual(await sitesOf("../\\[id\\]/*.ts"), ["resolved ./a.ts"]);
-  for (const pattern of ["../[id]/*.ts", "../[!a]*/*.ts", "./*.(ts|js)", "../\\!a/*.ts"]) {
+  for (const pattern of ["../[id]/*.ts", "../[!a]*/*.ts", "./*.(ts|js)", "./{1..99999}.ts", "./{deep,../pages}/*.ts", `./${"{a,b,c}".repeat(6)}.ts`, "../\\!a/*.ts"]) {
     assert.deepEqual(await sitesOf(pattern), ["unresolved glob_pattern_unsupported"], pattern);
   }
   assert.deepEqual(await sitesOf("../../../shared/*.ts", "!**/*.test.ts"), ["resolved ../../../shared/one.ts"]);
   assert.deepEqual(await sitesOf("/shared/one.ts"), [], "a glob from the root of the package does not reach the repository root");
+  assert.deepEqual(await sitesOf("../../.config/*.ts", "!**/*.test.ts"), ["resolved ../../.config/a.ts"]);
+  for (const exclusion of ["!./deep", "!./deep/", "!**/deep"]) {
+    assert.deepEqual(await sitesOf("./**/*.ts", exclusion), ["resolved ./a.ts"], exclusion);
+  }
+  assert.deepEqual(await sitesOf("!./a.ts"), []);
   assert.deepEqual(await sitesOf("./missing/*.ts"), []);
   assert.deepEqual(await sitesOf("./*.ts", "@/pages/*.ts"), ["unresolved glob_alias_unsupported"]);
 });
