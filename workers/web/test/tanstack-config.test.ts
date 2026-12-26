@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { isConfigOf, isMetadataConfig } from "../src/config-files";
+import { compareConfigs, isConfigOf, isMetadataConfig } from "../src/config-files";
 import { walkFiles } from "../src/fs";
 import { scan } from "../src/scanner";
 import type { ScanModel } from "../src/types";
@@ -45,6 +45,11 @@ const configDiagnostics = (model: ScanModel): string[] => model.diagnostics
   .map(({ path: file, message }) => `${file}: ${message}`).sort();
 
 const inDirectory = (directory: string): string[] => [`${directory}/__root.tsx`, `${directory}/page.tsx`];
+
+test("the config that the tool loads comes last", () => {
+  const names = ["vite.config.mts", "vite.config.js", "vite.config.ts", "astro.config.mjs"];
+  assert.deepEqual(names.sort(compareConfigs), ["astro.config.mjs", "vite.config.mts", "vite.config.ts", "vite.config.js"]);
+});
 
 test("knows the config modules of each tool with every extension", () => {
   for (const extension of ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"]) assert.ok(isConfigOf(`a/vite.config.${extension}`, ["vite"]), extension);
@@ -131,6 +136,13 @@ test("a setting that only running the config can tell is reported with the route
 test("the router of another config does not replace the places of Start", async (context) => {
   const files = { ...start, ...routes("web/routes"), "rsbuild.config.ts": routerPlugin('{ routesDirectory: "./src/pages" }'), "vite.config.ts": startPlugin('{ srcDirectory: "web" }') };
   assert.deepEqual(routeFiles(await scanFiles(context, files)), inDirectory("web/routes"));
+});
+
+test("options from another module are reported, and tsr.config.json counts", async (context) => {
+  const config = 'import { tanstackRouter } from "@tanstack/router-plugin/vite"; import { options } from "./options"; export default { plugins: [tanstackRouter(options), docs({ routesDirectory: "./docs" })] };';
+  const model = await scanFiles(context, { ...router, ...routes("src/pages"), "tsr.config.json": '{"routesDirectory":"./src/pages"}', "vite.config.ts": config });
+  assert.deepEqual(routeFiles(model), inDirectory("src/pages"));
+  assert.ok(configDiagnostics(model).includes("vite.config.ts: TanStack plugin options from another module were not read"));
 });
 
 test("an unrelated object does not replace what tsr.config.json states", async (context) => {

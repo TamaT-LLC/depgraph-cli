@@ -1,12 +1,14 @@
 import { SyntaxKind } from "typescript/unstable/ast";
 import { scanTypeScriptSyntaxTokens } from "./imports";
-import { importClauses, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
+import { declarationIndexOf, importClauses, indexAfter, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
 
 /** What the TanStack plugin in a config module gets. */
 export interface PluginSettings {
   /** Whether the config calls the plugin. Without a call, a setting can belong to anything else. */
   isCalled: boolean;
   isStart: boolean;
+  /** Whether a part of the options comes from another module, which is not read. */
+  hasImported: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
   stringOf: (name: string) => string | null | undefined;
   /** Whether the plugin gets the property. */
@@ -91,11 +93,6 @@ const hasObject = (tokens: Tokens, name: string): boolean => (
   valueIndexes(tokens, name).some((index) => kindAt(tokens, index) === SyntaxKind.OpenBraceToken)
 );
 
-/** Whether `{ router }` or `{ router: options }` names an object of the file. */
-function hasNamedObject(tokens: Tokens, name: string): boolean {
-  return hasShorthand(tokens, name) || valueIndexes(tokens, name).some((index) => kindAt(tokens, index) !== SyntaxKind.OpenBraceToken);
-}
-
 /** The index of the bracket that opens around a token. */
 function enclosingIndex(tokens: Tokens, index: number): number {
   let depth = 0;
@@ -117,27 +114,51 @@ function settingSpreads(options: Tokens): number[] {
   return options.flatMap(({ kind }, index) => (kind === SyntaxKind.DotDotDotToken && addsSettings(options, index) ? [index] : []));
 }
 
-/** Whether a call states all its options in place, unlike `tanstackRouter(options)` and `tanstackRouter({ ...options })`. */
-function isInPlace({ options }: PluginCall): boolean {
-  if (options.length === 0) return true;
-  return kindAt(options, 0) === SyntaxKind.OpenBraceToken
-    && settingSpreads(options).length === 0
-    && !NESTED_OPTIONS.some((name) => hasNamedObject(options, name));
+/** The name of an object that is stated elsewhere. That of the result of a call is empty. */
+function sourceName(tokens: Tokens, index: number): string {
+  return kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken ? "" : tokens[index]?.text ?? "";
 }
 
-/** The names of the objects that a call gets, as in `tanstackRouter(options)`, `{ ...options }` and `{ router: options }`. */
+/** The names of the objects that options take their settings from: `options`, `{ ...options }` and `{ router: options }`. */
 function optionSources(options: Tokens): string[] {
-  const nested = NESTED_OPTIONS.flatMap((name) => (hasShorthand(options, name) ? [name] : valueIndexes(options, name).map((index) => options[index]?.text ?? "")));
-  const spreads = settingSpreads(options).map((index) => options[index + 1]?.text ?? "");
-  return [...options.slice(0, 1).map(({ text }) => text), ...spreads, ...nested].filter((text) => text !== "{");
+  if (options.length === 0) return [];
+  const nested = NESTED_OPTIONS.filter((name) => hasShorthand(options, name));
+  const indexes = [0, ...settingSpreads(options).map((index) => index + 1), ...NESTED_OPTIONS.flatMap((name) => valueIndexes(options, name))];
+  return [...nested, ...indexes.map((index) => sourceName(options, index))].filter((name) => name !== "{");
 }
 
-/** Whether all objects that a call gets come from another module. */
-function hasImportedOptions(tokens: Tokens, options: Tokens): boolean {
+/** The tokens of the object in `const name = { ... }`. */
+function declaredObject(tokens: Tokens, name: string): Tokens | null {
+  const declaration = declarationIndexOf(tokens, name);
+  if (declaration === null) return null;
+  const start = indexAfter(tokens, declaration, SyntaxKind.EqualsToken);
+  return kindAt(tokens, start) === SyntaxKind.OpenBraceToken ? tokens.slice(start, start + 2 + argumentTokens(tokens, start).length) : null;
+}
+
+interface NamedObjects {
+  objects: Tokens[];
+  hasImported: boolean;
+  /** Whether a name is neither an object of the file nor an import. */
+  hasUnknown: boolean;
+}
+
+/** Follows the names in the options to the objects that the file states. */
+function namedObjects(tokens: Tokens, options: Tokens): NamedObjects {
+  const objects = new Map<string, Tokens | null>();
+  const names = new Set(optionSources(options));
+  // The loop also visits the names that it adds.
+  for (const name of names) {
+    const object = declaredObject(tokens, name);
+    objects.set(name, object);
+    for (const source of optionSources(object ?? [])) names.add(source);
+  }
   const imported = new Set(importClauses(tokens).flatMap(({ start, end }) => tokens.slice(start, end).map(({ text }) => text)));
-  // The result of an imported function can hold what the file gives to it.
-  const isCall = kindAt(options, 1) === SyntaxKind.OpenParenToken;
-  return !isCall && optionSources(options).every((name) => imported.has(name));
+  const unread = [...names].filter((name) => objects.get(name) === null);
+  return {
+    objects: [...objects.values()].filter((object) => object !== null),
+    hasImported: unread.some((name) => imported.has(name)),
+    hasUnknown: unread.some((name) => !imported.has(name)),
+  };
 }
 
 /** Whether a spread behind a property in the same object can replace its value. */
@@ -160,21 +181,22 @@ function stringsOf(tokens: Tokens, name: string): Array<string | null> {
 }
 
 /**
- * Reads the settings of the plugin from the tokens of a config module. The options that the call states come first. When
- * it names other objects, a property anywhere in the file counts too, unless the file has different values for it. Options
- * from another module are not read.
+ * Reads the settings of the plugin from the tokens of a config module. The options that the call states come first, and
+ * then the objects that they name. A property anywhere in the file counts only when a name leads to no object, or when
+ * the file has no call. Different values for one setting make it unknown.
  */
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
-  // The settings of one router belong together, so those of a second one are left out. Start brings its own router.
   const allCalls = pluginCalls(tokens);
+  // The settings of one router belong together, so those of a second one are left out. Start brings its own router.
   const calls = allCalls.toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left))).slice(0, 1);
   const options = calls.flatMap((call) => call.options);
-  const isComplete = calls.length > 0 && calls.every((call) => isInPlace(call) || hasImportedOptions(tokens, call.options));
-  const others = isComplete ? [] : otherTokens(tokens, allCalls);
+  const { objects, hasImported, hasUnknown } = namedObjects(tokens, options);
+  const others = calls.length === 0 || hasUnknown ? otherTokens(tokens, allCalls) : objects.flat();
   return {
     isCalled: calls.length > 0,
     isStart: calls.some(isStartCall),
+    hasImported,
     has: (name) => hasProperty(options, name) || hasObject(others, name),
     stringOf: (name) => {
       const stated = stringsOf(options, name);

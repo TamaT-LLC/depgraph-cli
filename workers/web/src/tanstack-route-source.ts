@@ -41,12 +41,12 @@ export function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
 }
 
 /** The index after the next token of a kind, or after the end of the file. */
-function indexAfter(tokens: Tokens, from: number, kind: SyntaxKind): number {
+export function indexAfter(tokens: Tokens, from: number, kind: SyntaxKind): number {
   const next = tokens.findIndex((token, index) => index >= from && token.kind === kind);
   return (next < 0 ? tokens.length : next) + 1;
 }
 
-function declarationIndexOf(tokens: Tokens, variable: string): number | null {
+export function declarationIndexOf(tokens: Tokens, variable: string): number | null {
   // A function can declare a variable of the same name.
   const [declaration, ...others] = tokens.flatMap(({ text }, index) => (
     text === variable && DECLARATION_KEYWORDS.has(kindAt(tokens, index - 1)) ? [index] : []

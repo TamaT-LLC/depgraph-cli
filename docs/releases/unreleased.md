@@ -90,8 +90,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## TanStack のルートの場所を、公式の設定から読む
 
 - `tsr.config.json` の `routesDirectory`、`generatedRouteTree`、`virtualRouteConfig` (ファイルのパス) を読みます。同じ項目が Vite などのプラグインの設定にもあるときは、上流と同じくプラグインの側を使います。
-- プラグインに渡す設定が別のファイルにあるときは読まず、`tsr.config.json` か既定の場所を使います。
-- プラグインに変数を渡していて、同じファイルに値の違う同じ名前の設定があるときは、どれかを選ばずに `web.static_config_unresolved` で報告します。プラグインを 2 回呼ぶ設定では、最初の呼び出しの設定だけを使います。
+- プラグインに渡した変数は、同じファイルの宣言をたどって読みます。別のファイルにあるときは読まず、`web.static_config_unresolved` で報告して、`tsr.config.json` か既定の場所を使います。
+- 1 つの設定に違う値がいくつも見つかるときは、どれかを選ばずに `web.static_config_unresolved` で報告します。プラグインを 2 回呼ぶ設定では、最初の呼び出しの設定だけを使います。
+- `vite.config` が拡張子違いでいくつもあるときは、Vite が最初に読むもの (`js`、`mjs`、`ts`、`cjs`、`mts`、`cts` の順) を優先します。
 - `vite.config.mts` と `vite.config.cts` を読みます。`next`、`astro` などの `.mts` と `.cts` の設定も同じです。これまでは、警告も出さずに無視していました。
 - TanStack Start の `srcDirectory` を読みます。`tanstackStart({ router: { routesDirectory } })` と `generatedRouteTree` は、パッケージではなく `srcDirectory` (既定は `src`) からの相対パスとして扱います。初期の版の `tanstackStart({ tsr: { ... } })` に書いた値は、これまでどおりパッケージからの相対パスです。
 - TanStack に依存するパッケージにファイルルートが 1 つも見つからず、同じパッケージのほかの場所のファイルが `createFileRoute` のルートをエクスポートしているときは、`web.tanstack_routes_outside_directory` の警告でそのファイルを示します。

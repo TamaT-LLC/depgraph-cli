@@ -1,10 +1,10 @@
 import path from "node:path";
-import { isConfigOf, TSR_CONFIG_FILE } from "./config-files";
+import { compareConfigs, isConfigOf, TSR_CONFIG_FILE } from "./config-files";
 import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { readPlaceConfig, tanStackPlaces, type PlaceConfig, type StatedPlace } from "./tanstack-route-config";
-import { readPluginSettings } from "./tanstack-plugin-settings";
+import { readPluginSettings, type PluginSettings } from "./tanstack-plugin-settings";
 import {
   readExportedTanStackRoute,
   readVirtualRouteConfigs,
@@ -442,7 +442,11 @@ async function readTsrConfig(file: string, workspaceRoot: string, diagnostics: R
     const value = settings[name];
     return value === undefined || typeof value === "string" ? value : null;
   };
-  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
+  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, hasImported: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
+}
+
+function importedOptions({ hasImported }: PluginSettings, relativeFile: string): RouteConfigDiagnostic[] {
+  return hasImported ? [{ severity: "warning", code: "web.static_config_unresolved", message: "TanStack plugin options from another module were not read", path: relativeFile }] : [];
 }
 
 /** The places from all configs of a package. A module that calls the plugin has the last word, and one that does not the first. */
@@ -484,7 +488,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   const tsrFile = tsrConfigFile(record, fileIndex);
   const tsr = tsrFile === null ? null : await readTsrConfig(tsrFile, workspaceRoot, diagnostics);
   const placeConfigs: PlaceConfig[] = [];
-  for (const file of configs.sort()) {
+  for (const file of configs.sort(compareConfigs)) {
     const rawSource = await readUtf8(workspaceRoot, file);
     const relativeFile = normalizeRelative(path.relative(workspaceRoot, file));
     if (rawSource === null) {
@@ -542,7 +546,9 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
         tanstackBasePath = canonicalBasePath(configuredBase, "basepath", relativeFile, diagnostics);
         diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack basepath=${tanstackBasePath || "/"}`, path: relativeFile });
       } else if (hasProperty(source, "basepath") || hasProperty(source, "basePath")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack basepath is not a static string literal", path: relativeFile });
-      placeConfigs.push(readPlaceConfig(relativeFile, readPluginSettings(rawSource)));
+      const plugin = readPluginSettings(rawSource);
+      placeConfigs.push(readPlaceConfig(relativeFile, plugin));
+      diagnostics.push(...importedOptions(plugin, relativeFile));
     }
   }
   const places = configuredPlaces(tsr?.places, placeConfigs, record, workspaceRoot, diagnostics);
