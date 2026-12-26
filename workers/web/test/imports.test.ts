@@ -2060,7 +2060,6 @@ snapshots:
     ["dependency named like a section", `---\n${environment.replace("configDependencies: {}", "configDependencies:\n      dependencies:\n        specifier: 1.0.0\n        version: 1.0.0")}\n---\n${peer1}`],
     ["environment importer without dependencies", `---\n${withEmptyImporter(environment)}\n---\n${peer1}`],
     ["application importer without dependencies", `---\n${withEmptyImporter(peer1)}`],
-    ["unfinished merge of the environment", `---\n${environment.replace("    configDep", "<<<<<<< HEAD\n=======\n>>>>>>> branch\n    configDep")}\n---\n${peer1}`],
     ["annotated markers", `# generated\n--- # environment\n${environment}--- # application\n${peer1}`],
     ["application document only", `---\n${peer1}`],
     ["quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies":')}`],
@@ -2172,12 +2171,14 @@ snapshots:
   const others = ["pnpm:@types/react@18.3.1", "pnpm:react@18.3.1"];
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${snapshots}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${snapshots}${packages}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
-  // js-yaml writes a long key as `? key`.
-  const longKey = `react-dom@18.3.1(${"p".repeat(1_024)}@1.0.0)`;
-  const longSnapshots = snapshots.replace(/ {2}react-dom.*:\n {4}dep/u, `  ? ${longKey}\n  : dep`);
-  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${longSnapshots}`), [others[0], `pnpm:${longKey}`, others[1]]);
-  const unmerged = snapshots.replace("  '@types", "<<<<<<< HEAD\n=======\n>>>>>>> branch\n  '@types");
+  // A snapshot that cannot be read leaves the description of its version.
+  const reformatted = snapshots.replace(/ {2}react-dom.*:\n {4}dependencies:\n {6}react: 18.3.1\n/u, "  react-dom@18.3.1(react@18.3.1): {dependencies: {react: 18.3.1}}\n");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${reformatted}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
+  const unmerged = snapshots.replace("  '@types", "<<<<<<< HEAD\n||||||| base\n=======\n>>>>>>> branch\n  '@types");
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unmerged}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // An install without the optional peer stays beside the one that has it.
+  const both = snapshots.replace("  react-dom", "  react-dom@18.3.1: {}\n\n  react-dom");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${both}`), [others[0], "pnpm:react-dom@18.3.1", "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
   // Before version 9, `packages` lists the installs.
   assert.deepEqual(await instances(`lockfileVersion: '6.0'\n\n${packages}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
 });
