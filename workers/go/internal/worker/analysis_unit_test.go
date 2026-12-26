@@ -2,8 +2,10 @@ package worker
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -880,6 +882,139 @@ func TestScanAnalysisUnitIgnoresContextPathsOutsideLocalModuleClosure(t *testing
 				if relativeDir == "lib" || strings.HasPrefix(relativeDir, "lib/") {
 					t.Fatalf("out-of-closure module was loaded: %+v", node)
 				}
+			}
+		})
+	}
+}
+
+// workspaceWithoutRequirements builds app -> mid -> leaf, where every import
+// crosses modules and no go.mod requires the module it imports.
+func workspaceWithoutRequirements(t *testing.T, uses ...string) string {
+	t.Helper()
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.work"), "go 1.26.1\n\nuse (\n\t"+strings.Join(uses, "\n\t")+"\n)\n")
+	for _, module := range []string{"app", "mid", "leaf"} {
+		writeTestFile(t, filepath.Join(root, module, "go.mod"), "module example.com/"+module+"\n\ngo 1.26.1\n")
+	}
+	writeTestFile(t, filepath.Join(root, "app", "main.go"), "package main\n\nimport \"example.com/mid\"\n\nvar _ = mid.New()\n\nfunc main() { _ = mid.New().Size() }\n")
+	writeTestFile(t, filepath.Join(root, "mid", "mid.go"), "package mid\n\nimport \"example.com/leaf\"\n\nfunc New() leaf.Value { return leaf.Value{} }\n")
+	writeTestFile(t, filepath.Join(root, "leaf", "leaf.go"), "package leaf\n\ntype Value struct{}\n\nfunc (Value) Size() int { return 1 }\n")
+	return root
+}
+
+func workspaceAppRequest(stage AnalysisUnitStage) AnalysisUnitRequest {
+	request := AnalysisUnitRequest{
+		ContractVersion: AnalysisUnitContractVersion, UnitID: "analysis-unit:app", Adapter: AdapterName,
+		UnitRoot: "app", SourcePaths: []string{"app/main.go"}, Stage: stage,
+		ContextPaths: []string{"app/main.go", "mid/mid.go"},
+		ChunkID:      "chunk-0", ChunkCount: 1, ContextFingerprint: "workspace-context",
+	}
+	if stage == AnalysisUnitStageTyped {
+		// The core names only the owned sources as typed context and carries the
+		// closure in the loader scope.
+		request.Split = splitTestPackageBinding("module", "whole", request.ContextPaths, []string{"app", "mid"}, nil)
+		request.ContextPaths = request.SourcePaths
+	}
+	return request
+}
+
+// Issue #815: every go.work member is a main module, so an import between
+// members resolves locally although no go.mod requires the imported module.
+func TestScanAnalysisUnitResolvesWorkspaceMembersWithoutRequirements(t *testing.T) {
+	root := workspaceWithoutRequirements(t, "./app", "./leaf", "./mid")
+	scanRequest := func(t *testing.T, request AnalysisUnitRequest) Result {
+		t.Helper()
+		result, err := ScanWithAnalysisUnit(root, "", request)
+		if err != nil {
+			t.Fatalf("ScanWithAnalysisUnit() error = %v", err)
+		}
+		for _, diagnostic := range result.Diagnostics {
+			if diagnostic.Severity != "info" && diagnostic.Code != "go_toolchain_best_effort" {
+				t.Fatalf("unexpected diagnostic: %+v", diagnostic)
+			}
+		}
+		return result
+	}
+	ownerNodeIDs := map[string]map[string]bool{}
+	for _, module := range []string{"mid", "leaf"} {
+		writeTestFile(t, filepath.Join(root, module, "init.go"), "package "+module+"\n\nvar _ = register(func() int { return 1 })\n\nfunc register(f func() int) int { return f() }\n")
+		sourcePaths := []string{module + "/init.go", module + "/" + module + ".go"}
+		request := workspaceAppRequest(AnalysisUnitStageSemantic)
+		request.UnitRoot, request.SourcePaths, request.ContextPaths = module, sourcePaths, sourcePaths
+		ownerNodeIDs[module] = map[string]bool{}
+		for _, node := range scanRequest(t, request).Nodes {
+			ownerNodeIDs[module][node.ID] = true
+		}
+	}
+	for _, module := range []string{"mid", "leaf"} {
+		// app never reaches these packages, so their missing import must not cost
+		// app the type data of the packages it does reach.
+		writeTestFile(t, filepath.Join(root, module, "broken", "broken.go"), "package broken\n\nimport \"example.invalid/missing\"\n\nvar _ = missing.Value\n")
+	}
+	t.Run("syntax", func(t *testing.T) {
+		result := scanRequest(t, workspaceAppRequest(AnalysisUnitStageSyntax))
+		assertSiteStatus(t, result.Sites, "import", "example.com/mid", "resolved")
+	})
+	// Size is declared in leaf, which app reaches only through mid and the
+	// planned closure does not name.
+	for _, stage := range []AnalysisUnitStage{AnalysisUnitStageTyped, AnalysisUnitStageSemantic} {
+		packageRequest := workspaceAppRequest(stage)
+		packageRequest.ContextPaths = []string{"app/main.go", "mid/mid.go"}
+		packageRequest.Split = splitTestPackageBinding("package", "whole", []string{"app/main.go"}, []string{"app"}, []string{"mid/mid.go"})
+		for loader, request := range map[string]AnalysisUnitRequest{"module": workspaceAppRequest(stage), "package": packageRequest} {
+			t.Run(string(stage)+" "+loader, func(t *testing.T) {
+				result := scanRequest(t, request)
+				assertSiteStatus(t, result.Sites, "call", "example.com/mid.New", "resolved")
+				assertSiteStatus(t, result.Sites, "call", "example.com/leaf.(Value).Size", "resolved")
+				if status := result.Profile.Properties["go_packages_status"]; status != "loaded" {
+					t.Fatalf("go_packages_status = %q, want loaded", status)
+				}
+				// The core joins the units by node ID, so app has to name every
+				// declaration of mid and leaf as the unit that owns it does.
+				initializers := 0
+				for _, node := range result.Nodes {
+					sourcePath := fmt.Sprint(node.Properties["source_path"])
+					owner, _, _ := strings.Cut(sourcePath, "/")
+					ids, declared := ownerNodeIDs[owner]
+					if !declared {
+						continue
+					}
+					if node.Properties["symbol_kind"] == "package_initializer" {
+						initializers++
+					}
+					if !ids[node.ID] {
+						t.Errorf("%s names %s %q of %s unlike its owner", node.ID, node.Kind, node.DisplayName, sourcePath)
+					}
+				}
+				// Export data has no initializers, so only a module load declares them.
+				if want := map[string]int{"module": 2, "package": 0}[loader]; initializers != want {
+					t.Fatalf("app names %d initializers of other modules, want %d", initializers, want)
+				}
+			})
+		}
+	}
+}
+
+func TestScanAnalysisUnitKeepsModulesOutsideWorkspaceExternal(t *testing.T) {
+	for name, uses := range map[string][]string{
+		"importer is not a member": {"./leaf", "./mid"},
+		"imported is not a member": {"./app", "./leaf"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := workspaceWithoutRequirements(t, uses...)
+			result, err := ScanWithAnalysisUnit(root, "", workspaceAppRequest(AnalysisUnitStageSyntax))
+			if err != nil {
+				t.Fatalf("ScanWithAnalysisUnit() error = %v", err)
+			}
+			assertSiteStatus(t, result.Sites, "import", "example.com/mid", "external")
+			modulePaths := []string{}
+			for _, node := range result.Nodes {
+				if node.Kind == "package_instance" {
+					modulePaths = append(modulePaths, fmt.Sprint(node.Properties["module_path"]))
+				}
+			}
+			if want := []string{"example.com/app"}; !reflect.DeepEqual(modulePaths, want) {
+				t.Fatalf("modules in the unit = %v, want %v", modulePaths, want)
 			}
 		})
 	}

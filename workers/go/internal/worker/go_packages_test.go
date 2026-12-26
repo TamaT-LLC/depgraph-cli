@@ -987,3 +987,70 @@ func environmentValue(environment []string, key string) string {
 	}
 	return ""
 }
+
+// The packages of an unloaded go.work member come from the load of the module
+// that imports them, so losing them there must be visible or made up for.
+func TestLoadGoPackagesInventoryAccountsForReachedWorkspaceMembers(t *testing.T) {
+	loseTypes := func(pkg *packages.Package) { pkg.TypesInfo = nil }
+	addError := func(pkg *packages.Package) {
+		pkg.Errors = append(pkg.Errors, packages.Error{Msg: "undefined: Missing"})
+	}
+	for name, test := range map[string]struct {
+		damaged string
+		damage  func(*packages.Package)
+		status  string
+		// reported is part of the go_packages_typed_incomplete message.
+		reported     string
+		leafPackages int
+	}{
+		"complete load":                 {status: "loaded", leafPackages: 1},
+		"reached package is incomplete": {damaged: "example.com/leaf", damage: loseTypes, status: "fallback", reported: "TypesInfo is unavailable"},
+		"reached package has an error":  {damaged: "example.com/leaf", damage: addError, status: "fallback", reported: "undefined: Missing"},
+		"first module is incomplete":    {damaged: "example.com/app", damage: loseTypes, status: "partial", reported: "TypesInfo is unavailable", leafPackages: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := canonicalTestRoot(t, workspaceWithoutRequirements(t, "./app", "./leaf", "./mid"))
+			modules := []Module{}
+			for _, dir := range []string{"app", "leaf", "mid"} {
+				module, diagnostics := parseGoMod(filepath.Join(root, dir, "go.mod"), root)
+				if len(diagnostics) != 0 {
+					t.Fatalf("unexpected go.mod diagnostics: %#v", diagnostics)
+				}
+				modules = append(modules, module)
+			}
+			work, diagnostics := parseGoWork(filepath.Join(root, "go.work"), root)
+			if len(diagnostics) != 0 {
+				t.Fatalf("unexpected go.work diagnostics: %#v", diagnostics)
+			}
+			loader := func(config *packages.Config, patterns ...string) ([]*packages.Package, error) {
+				loaded, err := packages.Load(config, patterns...)
+				packages.Visit(loaded, nil, func(pkg *packages.Package) {
+					if pkg.PkgPath == test.damaged {
+						test.damage(pkg)
+					}
+				})
+				return loaded, err
+			}
+			loadModules := []Module{modules[0], modules[2]}
+			inventory := loadGoPackagesInventoryWithModulesProgress(root, loadModules, modules, work, nil, loader, goPackagesLoadTimeout, nil, nil)
+			leafPackages := 0
+			for _, typed := range inventory.TypedPackages {
+				if typed.PkgPath == "example.com/leaf" {
+					leafPackages++
+				}
+			}
+			if inventory.Status != test.status || leafPackages != test.leafPackages {
+				t.Fatalf("status = %q with %d leaf packages, want %q with %d; diagnostics: %+v", inventory.Status, leafPackages, test.status, test.leafPackages, inventory.Diagnostics)
+			}
+			messages := []string{}
+			for _, diagnostic := range inventory.Diagnostics {
+				if diagnostic.Code == "go_packages_typed_incomplete" {
+					messages = append(messages, diagnostic.Message)
+				}
+			}
+			if (test.reported == "") != (len(messages) == 0) || !strings.Contains(strings.Join(messages, "\n"), test.reported) {
+				t.Fatalf("go_packages_typed_incomplete messages = %q, want %q", messages, test.reported)
+			}
+		})
+	}
+}
