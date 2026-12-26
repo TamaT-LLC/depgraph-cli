@@ -893,12 +893,14 @@ test("the custom conditions of a tsconfig select the exports for types", async (
       exports: {
         ".": { "@w/source": "./src/index.ts", types: "./dist/index.d.ts", default: "./dist/index.js" },
         "./source-only": { "@w/source": "./src/index.ts" },
+        "./*": { "@w/source": "./src/*.ts", types: "./dist/*.d.ts" },
         "./missing": { "@w/source": "./src/missing.ts", default: "./dist/missing.js" },
       },
     }),
     "packages/lib/src/index.ts": "export const v = 1;\n",
   };
-  const configs = { inherits: { extends: "../../tsconfig.base.json" }, resets: { extends: "../../tsconfig.base.json", compilerOptions: { customConditions: [] } }, lacks: {} };
+  const configs = { inherits: { extends: "../../tsconfig.base.json" }, resets: { extends: "../../tsconfig.base.json", compilerOptions: { customConditions: [] } }, lacks: {}, partly: { files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }] }, unread: { extends: ["../../tsconfig.base.json", "@company/tsconfig"] } };
+  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", files: ["main.ts"] });
   for (const [name, config] of Object.entries(configs)) {
     contents[`packages/${name}/package.json`] = JSON.stringify({ name, version: "1.0.0", dependencies: { "@w/lib": "workspace:*" }, imports: { "#lib": { "@w/source": "@w/lib" } } });
     contents[`packages/${name}/tsconfig.json`] = JSON.stringify(config);
@@ -922,8 +924,8 @@ test("the custom conditions of a tsconfig select the exports for types", async (
       const found = targets.map((target) => target.kind === "file" ? path.relative(root, target.absolutePath) : target.kind);
       return [status, precision, ...found].join(" ");
     };
-    const mappingFor = (...names: string[]): string[] | undefined => (
-      resolver.typeScriptStaticConfig(names.map((name) => ({ specifier: "@w/lib", sourceFile: main(name) }))).paths["@w/lib"]
+    const mappingFor = async (specifier: string, ...names: string[]): Promise<readonly string[] | undefined> => (
+      (await resolver.compilerConfigFor(names.map((name) => ({ specifier, sourceFile: main(name) })))).paths[specifier]
     );
     return { outcomeOf, mappingFor };
   };
@@ -938,15 +940,21 @@ test("the custom conditions of a tsconfig select the exports for types", async (
     assert.equal(await unbuilt.outcomeOf(name, "@w/lib/source-only", false), `candidates heuristic ${source}`, name);
     assert.equal(await unbuilt.outcomeOf(name, "@w/lib/missing", false), "unresolved heuristic", name);
   }
-  assert.deepEqual(unbuilt.mappingFor("inherits"), [source]);
-  assert.equal(unbuilt.mappingFor("inherits", "lacks"), undefined, "one table cannot serve both");
+  assert.deepEqual(await unbuilt.mappingFor("@w/lib", "inherits"), [source]);
+  assert.equal(await unbuilt.mappingFor("@w/lib", "inherits", "lacks"), undefined, "one table cannot serve both");
 
   const declaration = "packages/lib/dist/index.d.ts";
-  const built = await load([...Object.keys(contents), declaration, "packages/lib/dist/index.js"]);
+  const built = await load([...Object.keys(contents), declaration, "packages/lib/dist/generated.d.ts", "packages/lib/dist/index.js"]);
   assert.equal(await built.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
   assert.equal(await built.outcomeOf("lacks", "@w/lib", true), `resolved exact ${declaration}`);
-  assert.deepEqual(built.mappingFor("lacks", "resets"), [declaration]);
-  assert.equal(built.mappingFor("inherits", "lacks"), undefined);
+  assert.deepEqual(await built.mappingFor("@w/lib", "inherits"), [source]);
+  for (const importers of [["lacks", "resets"], ["inherits", "lacks"]]) assert.deepEqual(await built.mappingFor("@w/lib", ...importers), [declaration]);
+  assert.deepEqual(await built.mappingFor("@w/lib/generated", "inherits"), ["packages/lib/dist/generated.d.ts"], "without a source, the next branch applies");
+  for (const name of ["partly", "unread"]) {
+    assert.equal(await built.outcomeOf(name, "@w/lib", true), `candidates heuristic ${declaration} ${source}`, name);
+    assert.equal(await built.outcomeOf(name, "#lib", true), `candidates heuristic ${source}`, name);
+    assert.deepEqual(await built.mappingFor("@w/lib", name), [declaration], name);
+  }
 });
 
 test("package exports use ordered first-match profiles, type fallbacks, and fail-closed partial branches", async (context) => {

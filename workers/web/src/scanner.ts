@@ -3316,7 +3316,7 @@ export async function scan(
       },
     });
   }
-  const staticCompilerConfig = resolver.typeScriptStaticConfig(typeScriptPathRequests);
+  const staticCompilerConfig = await resolver.compilerConfigFor(typeScriptPathRequests);
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
     { ...staticCompilerConfig, paths: { ...externalDeclarations.paths, ...staticCompilerConfig.paths } },
