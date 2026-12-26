@@ -11,7 +11,7 @@ import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
 import { parseStaticJsonc } from "./static-jsonc";
-import { projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
+import { declaredPath, packageConfigNames, projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
 import type { CommentDependency, TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   aggregateConditions,
@@ -159,9 +159,8 @@ interface ProjectAliasLookup extends AliasLookup {
 
 interface AliasRule {
   pattern: string;
+  /** Repository-relative. */
   replacements: string[];
-  virtualReplacements: string[];
-  basePath: string;
 }
 
 /** A TypeScript config with the path aliases that it applies to its files. */
@@ -2477,8 +2476,8 @@ function nearestDirectoryIn(root: string, entries: ReadonlyMap<string, unknown>)
 }
 
 /** Reads `paths`, relative to the config which declares it as in the bundled TS 7 resolver; `baseUrl` is deliberately not applied. */
-function aliasRulesIn(root: string, { config, directory }: ProjectConfig): ParsedAliasRules {
-  const { paths } = config.compilerOptions as Record<string, unknown>;
+function aliasRulesIn(chain: readonly ProjectConfig[], declaration: ProjectConfig): ParsedAliasRules {
+  const { paths } = compilerOptionsOf(declaration);
   if (paths === null || typeof paths !== "object" || Array.isArray(paths)) {
     return { rules: [], reasons: ["compilerOptions.paths is not a static object"] };
   }
@@ -2494,13 +2493,8 @@ function aliasRulesIn(root: string, { config, directory }: ProjectConfig): Parse
       continue;
     }
     const admitted = replacements
-      .map((replacement) => ({
-        replacement: portableRelativePath(replacement),
-        virtual: resolvePortableRepositoryPath(directory, replacement),
-      }))
-      .filter((entry): entry is { replacement: string; virtual: string } => (
-        entry.replacement !== null && entry.virtual !== null
-      ));
+      .map((replacement) => declaredPath(chain, declaration, replacement))
+      .filter((replacement) => replacement !== null);
     if (admitted.length !== replacements.length) {
       reasons.push(`path alias replacement escapes the repository: ${pattern}`);
     }
@@ -2510,12 +2504,7 @@ function aliasRulesIn(root: string, { config, directory }: ProjectConfig): Parse
         reasons.push(`path alias pattern contains multiple wildcards: ${pattern}`);
         continue;
       }
-      rules.push({
-        pattern: normalizedPattern,
-        replacements: admitted.map((entry) => entry.replacement),
-        virtualReplacements: admitted.map((entry) => entry.virtual),
-        basePath: path.join(root, ...directory.split("/")),
-      });
+      rules.push({ pattern: normalizedPattern, replacements: admitted });
     }
   }
   return { rules, reasons };
@@ -2524,8 +2513,8 @@ function aliasRulesIn(root: string, { config, directory }: ProjectConfig): Parse
 /** Repository-relative replacements by pattern, in declaration order. */
 function pathMappingsOf(rules: readonly AliasRule[]): Map<string, string[]> {
   const mappings = new Map<string, string[]>();
-  for (const { pattern, virtualReplacements } of rules) {
-    mappings.set(pattern, [...new Set([...mappings.get(pattern) ?? [], ...virtualReplacements])]);
+  for (const { pattern, replacements } of rules) {
+    mappings.set(pattern, [...new Set([...mappings.get(pattern) ?? [], ...replacements])]);
   }
   return mappings;
 }
@@ -2586,8 +2575,8 @@ export class ModuleResolver {
   /** The projects that apply to at least one source, in the order of the sources. */
   readonly #sourceProjects = new Set<TypeScriptProject>();
   readonly #nearestProjectGroup: DirectoryLookup;
-  /** Keyed by the config that declares `paths`. */
-  readonly #aliasRules = new Map<Record<string, unknown>, ParsedAliasRules>();
+  /** Keyed by the parsed rules. */
+  readonly #aliasRules = new Map<string, readonly AliasRule[]>();
   readonly #staticConfigFiles = new Set<string>();
   readonly #projectPathMappings = new Map<string, string[]>();
   readonly #projectPathMappingOwners = new Map<string, string>();
@@ -2925,32 +2914,44 @@ export class ModuleResolver {
     return this.#projectsOf(path.resolve(sourceFile)).map(({ configPath }) => configPath).join("\0");
   }
 
-  /** The rules are shared by every project that takes `paths` from the same config. */
+  /** Projects with equal rules share one array. */
   #aliasRulesOf(report: ConfigIssueReporter, chain: readonly LoadedConfig[]): readonly AliasRule[] {
     // `compilerOptions.paths` is one option: a child declaration replaces
     // the complete parent object.
     const { declaration } = optionDeclaration(chain, "paths");
     if (declaration === undefined) return NO_ALIAS_RULES;
-    const parsed = this.#aliasRules.get(declaration.config) ?? aliasRulesIn(this.#root, declaration);
-    this.#aliasRules.set(declaration.config, parsed);
-    for (const reason of parsed.reasons) report(declaration.reportPath, reason);
-    return parsed.rules;
+    const { rules, reasons } = aliasRulesIn(chain, declaration);
+    for (const reason of reasons) report(declaration.reportPath, reason);
+    const key = JSON.stringify(rules);
+    const shared = this.#aliasRules.get(key) ?? rules;
+    this.#aliasRules.set(key, shared);
+    return shared;
   }
 
   /** The file that an `extends` entry of a config in the directory names, or why it is not read. */
-  #parentConfigPath(directory: string, parent: string): ExtendedConfig {
+  #parentConfigPath(configPath: string, parent: string): ExtendedConfig {
     const portableParent = portableRelativePath(parent);
     if (portableParent === null) return { reason: "absolute config extends was not loaded in safe mode" };
-    if (!portableParent.startsWith(".")) return { reason: "package-based config extends was not loaded in safe mode" };
-    const named = resolvePortableRepositoryPath(directory, portableParent);
+    if (!portableParent.startsWith(".")) return this.#packageConfigPath(owningPackage(this.#workspace, configPath), portableParent);
+    const named = resolvePortableRepositoryPath(repositoryPath(this.#root, path.dirname(configPath)), portableParent);
     if (named === null) return { reason: "extended config escapes the repository" };
-    return this.#extendedFile(named);
+    // As in TypeScript, `./tsconfig.base` names `tsconfig.base.json`.
+    return this.#extendedFile([named, `${named}.json`]);
   }
 
-  #extendedFile(named: string): ExtendedConfig {
-    // As in TypeScript, `./tsconfig.base` names `tsconfig.base.json`.
-    const file = [named, `${named}.json`]
-      .map((relativePath) => path.join(this.#root, ...relativePath.split("/")))
+  /** Only a package of the same workspace is read, not an installed one. */
+  #packageConfigPath(owner: PackageRecord, parent: string): ExtendedConfig {
+    const name = packageNameOf(parent);
+    const records = this.#workspace.packageByScopeName.get(owner.workspaceRoot)?.get(name) ?? [];
+    const [record] = records.filter(hasPackageName);
+    if (record === undefined || records.length > 1) return { reason: "package-based config extends was not loaded in safe mode" };
+    const names = packageConfigNames(record.manifest, parent.slice(name.length + 1));
+    return this.#extendedFile(names.map((file) => resolvePortableRepositoryPath(record.relativePath, file)));
+  }
+
+  #extendedFile(candidates: readonly (string | null)[]): ExtendedConfig {
+    const file = candidates
+      .flatMap((relativePath) => relativePath === null ? [] : path.join(this.#root, ...relativePath.split("/")))
       .find((candidate) => this.#fileSet.has(candidate));
     return file === undefined ? { reason: "extended config is missing or a symlink" } : { file };
   }
@@ -2987,7 +2988,7 @@ export class ModuleResolver {
       ? [config.extends]
       : Array.isArray(config.extends) ? config.extends.filter((item): item is string => typeof item === "string") : [];
     for (const parent of extended) {
-      const parentPath = this.#parentConfigPath(directory, parent);
+      const parentPath = this.#parentConfigPath(absolute, parent);
       if (parentPath.reason !== undefined) report(`${parentPath.reason}: ${parent}`);
       const parentChain = parentPath.file === undefined
         ? []
@@ -3093,7 +3094,7 @@ export class ModuleResolver {
     }
     if (selected === undefined) return null;
     const bases = selected.rule.replacements.map((replacement) => (
-      path.resolve(selected.rule.basePath, replacement.replaceAll("*", () => selected.capture))
+      path.resolve(this.#root, replacement.replaceAll("*", () => selected.capture))
     ));
     for (const base of bases) {
       const resolved = this.#resolveFileBase(base, new Set(), 0, stripSpecifierSuffix, !stripSpecifierSuffix);

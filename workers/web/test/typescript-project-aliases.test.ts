@@ -94,6 +94,64 @@ test("a config below the package root applies to the files around it", async (co
   assert.deepEqual(await resolve("tools/main.ts", "@/x"), ["resolved", "shared/x.ts"]);
 });
 
+test("a parent in a workspace package sets the aliases of the config that inherits it", async (context) => {
+  const cases: Array<[Record<string, unknown>, string, string]> = [
+    [{}, "app.json", "@repo/config/app.json"],
+    [{}, "tsconfig.app.json", "@repo/config/tsconfig.app"],
+    [{}, "tsconfig.json", "@repo/config"],
+    [{ tsconfig: "./app.json" }, "app.json", "@repo/config"],
+    [{ exports: { "./app": "./configs/app.json" } }, "configs/app.json", "@repo/config/app"],
+  ];
+  for (const [manifest, file, parent] of cases) {
+    const { resolver, resolve } = await resolverFor(context, {
+      "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+      "packages/config/package.json": { name: "@repo/config", version: "1.0.0", ...manifest },
+      [`packages/config/${file}`]: { compilerOptions: aliasTo("${configDir}/src") },
+      ...Object.fromEntries(["one", "two"].flatMap((app) => [
+        [`apps/${app}/package.json`, { name: app, version: "1.0.0" }],
+        [`apps/${app}/tsconfig.json`, { extends: parent }],
+        [`apps/${app}/src/x.ts`, "export {};"],
+        [`apps/${app}/main.ts`, "export {};"],
+      ])),
+    });
+    for (const app of ["one", "two"]) assert.deepEqual(await resolve(`apps/${app}/main.ts`, "@/x"), ["resolved", `apps/${app}/src/x.ts`], parent);
+    assert.deepEqual([...resolver.configIssues()], [], parent);
+  }
+});
+
+test("a parent that no workspace package has is reported", async (context) => {
+  const reasonFor = async (parent: string): Promise<string[]> => {
+    const { resolver } = await resolverFor(context, {
+      "package.json": { name: "root", private: true, workspaces: ["packages/*"] },
+      "tsconfig.json": { extends: parent },
+      "packages/config/package.json": { name: "@repo/config", version: "1.0.0", exports: { "./out": "../../../outside.json" } },
+      "main.ts": "export {};",
+    });
+    return [...resolver.configIssues()].map(({ path: file, reason }) => `${file}: ${reason}`);
+  };
+  assert.deepEqual(await reasonFor("@repo/config/none.json"), ["tsconfig.json: extended config is missing or a symlink: @repo/config/none.json"]);
+  assert.deepEqual(await reasonFor("@repo/config/out"), ["tsconfig.json: extended config is missing or a symlink: @repo/config/out"]);
+  assert.deepEqual(await reasonFor("@tsconfig/node24/tsconfig.json"), ["tsconfig.json: package-based config extends was not loaded in safe mode: @tsconfig/node24/tsconfig.json"]);
+});
+
+test("a shared config takes ${configDir} from the config that inherits it", async (context) => {
+  const { resolve } = await resolverFor(context, {
+    "package.json": PACKAGE,
+    "config/tsconfig.shared.json": { compilerOptions: { paths: { "@/*": ["${configDir}/src/*"], "#shared/*": ["./shared/*"] } } },
+    "app/tsconfig.json": { extends: "../config/tsconfig.shared" },
+    "tool/tsconfig.json": { extends: "../config/tsconfig.shared.json" },
+    "app/src/x.ts": "export {};",
+    "tool/src/x.ts": "export {};",
+    "config/shared/x.ts": "export {};",
+    "app/main.ts": "export {};",
+    "tool/main.ts": "export {};",
+  });
+  for (const directory of ["app", "tool"]) {
+    assert.deepEqual(await resolve(`${directory}/main.ts`, "@/x"), ["resolved", `${directory}/src/x.ts`]);
+    assert.deepEqual(await resolve(`${directory}/main.ts`, "#shared/x"), ["resolved", "config/shared/x.ts"]);
+  }
+});
+
 test("projects that disagree about an alias leave candidates", async (context) => {
   const { resolver, resolve, root } = await resolverFor(context, {
     "package.json": PACKAGE,

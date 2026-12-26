@@ -95,13 +95,20 @@ function inheritedPatterns(chain: readonly ProjectConfig[], option: "files" | "i
   return values.flatMap((value) => patternSegments(chain, declaring, value));
 }
 
-/** The segments of a path that one config of the chain declares. Empty for one outside the repository. */
+/**
+ * The repository-relative path that one config of the chain declares, or `null`
+ * for one outside the repository. `${configDir}` means the directory of the
+ * config that the chain ends with, which inherits the path.
+ */
+export function declaredPath(chain: readonly ProjectConfig[], declaring: ProjectConfig, value: string): string | null {
+  if (!value.startsWith(CONFIG_DIRECTORY_VARIABLE)) return resolvePortableRepositoryPath(declaring.directory, value);
+  return resolvePortableRepositoryPath(chain.at(-1)!.directory, `.${value.slice(CONFIG_DIRECTORY_VARIABLE.length)}`);
+}
+
+/** The segments of a declared path. Empty for one outside the repository. */
 function patternSegments(chain: readonly ProjectConfig[], declaring: ProjectConfig, value: string): string[][] {
-  const isConfigRelative = value.startsWith(CONFIG_DIRECTORY_VARIABLE);
-  const directory = isConfigRelative ? chain.at(-1)!.directory : declaring.directory;
-  const relative = isConfigRelative ? `.${value.slice(CONFIG_DIRECTORY_VARIABLE.length)}` : value;
-  const segments = repositorySegments(directory, relative);
-  return segments === null ? [] : [segments];
+  const relativePath = declaredPath(chain, declaring, value);
+  return relativePath === null ? [] : [pathSegments(relativePath)];
 }
 
 /** Without `exclude`, TypeScript leaves out the directories that the project writes to. */
@@ -116,10 +123,14 @@ function compilerOption({ compilerOptions }: Record<string, unknown>, option: st
   return (compilerOptions as Record<string, unknown> | null | undefined)?.[option];
 }
 
+function pathSegments(relativePath: string): string[] {
+  return relativePath.split("/").filter((segment) => segment !== "" && segment !== ".");
+}
+
 /** `null` for a path outside the repository, which matches no file of it. */
 function repositorySegments(directory: string, value: string): string[] | null {
   const relativePath = resolvePortableRepositoryPath(directory, value);
-  return relativePath?.split("/").filter((segment) => segment !== "" && segment !== ".") ?? null;
+  return relativePath === null ? null : pathSegments(relativePath);
 }
 
 /** As in TypeScript, `src` means `src/**` + `/*`, and an `include` that ends in `**` matches nothing. */
@@ -179,4 +190,14 @@ export function referencedConfigs({ directory, config }: ProjectConfig): ConfigR
     .map((reference) => (reference as { path?: unknown } | null)?.path)
     .filter((name) => typeof name === "string")
     .map((name) => ({ name, relativePath: referencedConfigPath(directory, name) }));
+}
+
+/**
+ * The files of a workspace package that an `extends` entry may name, relative to
+ * the package. A name that no file has can still be a key of its `exports`.
+ */
+export function packageConfigNames(manifest: Record<string, unknown>, subpath: string): string[] {
+  const exported = (manifest.exports as Record<string, unknown> | null | undefined)?.[subpath === "" ? "." : `./${subpath}`];
+  const name = [subpath, manifest.tsconfig, "tsconfig.json"].find((candidate) => typeof candidate === "string" && candidate !== "") as string;
+  return [name, `${name}.json`, `${name}/tsconfig.json`, ...(typeof exported === "string" ? [exported] : [])];
 }

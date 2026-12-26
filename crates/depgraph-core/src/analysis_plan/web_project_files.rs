@@ -7,7 +7,7 @@ use super::{REPOSITORY_ROOT, glob_segments, join_relative, segment_matches};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-const CONFIG_DIRECTORY_VARIABLE: &str = "${configDir}";
+pub(super) const CONFIG_DIRECTORY_VARIABLE: &str = "${configDir}";
 /// Directories that a wildcard in `include` never enters.
 const IMPLICITLY_EXCLUDED: [&str; 3] = ["node_modules", "bower_components", "jspm_packages"];
 
