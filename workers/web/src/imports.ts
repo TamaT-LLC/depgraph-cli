@@ -1351,14 +1351,14 @@ function unresolvedReasons(missedAlias: ProjectAliasLookup | null, reasons: Read
   return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
 }
 
-/** For an import that leads to `files` only with `baseUrl`. */
-function unresolvedWithoutBaseUrl(missedAlias: ProjectAliasLookup | null, files: readonly string[]): Resolution {
+/** For an import that leads to `unlocated` only with `baseUrl`. */
+function unresolvedWithoutBaseUrl(missedAlias: ProjectAliasLookup | null, unlocated: UnlocatedTargets): Resolution {
   return {
     status: "unresolved",
     precision: "heuristic",
     targets: [],
     reason: unresolvedReasons(missedAlias, [BASE_URL_REASON]),
-    unlocated: { ...NO_UNLOCATED_TARGETS, files },
+    unlocated,
   };
 }
 
@@ -3302,13 +3302,22 @@ export class ModuleResolver {
   }
 
   /** The files that an import would lead to if `baseUrl` were applied, also ones that TypeScript does not load. */
-  #filesFromBaseUrl(specifier: string, sourceFile: string, typeOnly: boolean): string[] {
-    const files = this.#projectsOf(path.resolve(sourceFile)).flatMap(({ baseUrlLookups }) => (
-      [!typeOnly, true]
-        .flatMap((isRuntime) => baseUrlLookups.map((rules) => this.#resolveAliasRules(specifier, rules, isRuntime)?.files ?? []))
-        .find(({ length }) => length > 0) ?? []
+  #targetsFromBaseUrl(specifier: string, sourceFile: string, typeOnly: boolean): UnlocatedTargets {
+    const projects = this.#projectsOf(path.resolve(sourceFile));
+    const files = projects.flatMap(({ baseUrlLookups }) => (
+      [!typeOnly, true].map((isRuntime) => this.#filesOfFirstMatch(specifier, baseUrlLookups, isRuntime)).find(({ length }) => length > 0) ?? []
     ));
-    return [...new Set(files.map((file) => repositoryPath(this.#root, file)))].sort(compareUtf8);
+    return {
+      ...NO_UNLOCATED_TARGETS,
+      files: [...new Set(files.map((file) => repositoryPath(this.#root, file)))].sort(compareUtf8),
+      // An option that was not read may lead elsewhere.
+      complete: !projects.some(({ hasIssue }) => hasIssue),
+    };
+  }
+
+  /** A pattern that matches ends the search, whether or not it leads to a file. */
+  #filesOfFirstMatch(specifier: string, lookups: ReadonlyArray<readonly AliasRule[]>, isRuntime: boolean): readonly string[] {
+    return lookups.map((rules) => this.#resolveAliasRules(specifier, rules, isRuntime)).find((lookup) => lookup !== null)?.files ?? [];
   }
 
   async #resolveWorkspacePackages(
@@ -4095,8 +4104,8 @@ export class ModuleResolver {
     // An installation shows that the package exists, although nothing lists it.
     const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
     const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
-    const filesFromBaseUrl = isUnlisted ? this.#filesFromBaseUrl(specifier, sourceFile, useTypesCondition) : [];
-    if (filesFromBaseUrl.length > 0) return unresolvedWithoutBaseUrl(missedAlias, filesFromBaseUrl);
+    const fromBaseUrl = isUnlisted ? this.#targetsFromBaseUrl(specifier, sourceFile, useTypesCondition) : NO_UNLOCATED_TARGETS;
+    if (fromBaseUrl.files.length > 0) return unresolvedWithoutBaseUrl(missedAlias, fromBaseUrl);
     if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
       return {
         status: "unresolved",
