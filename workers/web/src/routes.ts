@@ -187,8 +187,7 @@ export interface RouteDiscovery {
   drifts: RouteDrift[];
   frameworks: string[];
   configDiagnostics: RouteConfigDiagnostic[];
-  /** The files that hold trees of TanStack virtual routes, by repository-relative path. */
-  virtualRouteSources: ReadonlyMap<string, VirtualRouteSource>;
+  virtualRouteSources: readonly VirtualRouteSource[];
 }
 
 export interface RouteConfigDiagnostic {
@@ -879,43 +878,55 @@ interface VirtualRouteDiscovery {
   diagnostics: RouteConfigDiagnostic[];
 }
 
-async function configuredVirtualRoutes(
-  config: string,
-  record: PackageRecord,
-  fileIndex: RouteFileIndex,
-  workspaceRoot: string,
-  routeRoots: readonly string[],
-): Promise<VirtualRouteDiscovery> {
-  const relative = (file: string): string => normalizeRelative(path.relative(workspaceRoot, file));
-  const reference = readVirtualRouteConfig(await readUtf8(workspaceRoot, config) ?? "");
-  if (reference === null) return { sources: [], diagnostics: [] };
-  const { file, exportNames } = virtualRouteModule(reference, config, record, fileIndex);
-  return file === null
-    ? {
-      sources: [],
-      diagnostics: [{
-        severity: "warning",
-        code: "web.static_config_unresolved",
-        message: "TanStack virtualRouteConfig does not name a file of this repository",
-        path: relative(config),
-      }],
-    }
-    : {
-      sources: [{ relativePath: relative(file), exportNames, routesDirectories: routeRoots.map(relative) }],
-      diagnostics: [],
-    };
+/** Another package is another analysis unit, which does not rerun when a config of this one changes. */
+function isPackageFile(file: string | null, record: PackageRecord, workspace: Workspace): file is string {
+  return file !== null && owningPackage(workspace, file) === record;
 }
 
-/** Finds the files that hold virtual routes. Only Router reads them. */
+/** A config that is not at the root of the package can state a directory of its own. */
+function virtualRouteRoots(source: string, record: PackageRecord, { tanstackRouteRoots }: StaticRouteConfig): string[] {
+  const routesDirectory = literalProperty(source, "routesDirectory");
+  return routesDirectory === null ? tanstackRouteRoots : [path.resolve(record.absolutePath, routesDirectory)];
+}
+
+async function configuredVirtualRoutes(
+  configFile: string,
+  record: PackageRecord,
+  fileIndex: RouteFileIndex,
+  workspace: Workspace,
+  config: StaticRouteConfig,
+): Promise<VirtualRouteDiscovery> {
+  const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
+  const source = withoutComments(await readUtf8(workspace.root, configFile) ?? "");
+  const reference = readVirtualRouteConfig(source);
+  if (reference === null) return { sources: [], diagnostics: [] };
+  const { file, exportNames } = virtualRouteModule(reference, configFile, record, fileIndex);
+  if (isPackageFile(file, record, workspace)) {
+    const routesDirectories = virtualRouteRoots(source, record, config).map(relative);
+    return { sources: [{ relativePath: relative(file), exportNames, routesDirectories, basePath: withBasePath(config.tanstackBasePath, "/") }], diagnostics: [] };
+  }
+  return {
+    sources: [],
+    diagnostics: [{
+      severity: "warning",
+      code: "web.static_config_unresolved",
+      message: "TanStack virtualRouteConfig does not name a file of this package",
+      path: relative(configFile),
+    }],
+  };
+}
+
+/** Finds the files that hold virtual routes. */
 async function discoverVirtualRoutes(
   record: PackageRecord,
   fileIndex: RouteFileIndex,
   workspace: Workspace,
-  routeRoots: readonly string[],
+  config: StaticRouteConfig,
 ): Promise<VirtualRouteDiscovery> {
-  if (tanStackDependency(record) !== "tanstack-router") return { sources: [], diagnostics: [] };
-  const configs = fileIndex.tanstackConfigs.filter((file) => owningPackage(workspace, file) === record);
-  const configured = await Promise.all(configs.map(async (config) => configuredVirtualRoutes(config, record, fileIndex, workspace.root, routeRoots)));
+  const configFiles = tanStackDependency(record) === null
+    ? []
+    : fileIndex.tanstackConfigs.filter((file) => owningPackage(workspace, file) === record);
+  const configured = await Promise.all(configFiles.map(async (file) => configuredVirtualRoutes(file, record, fileIndex, workspace, config)));
   return {
     sources: configured.flatMap(({ sources }) => sources),
     diagnostics: configured.flatMap(({ diagnostics }) => diagnostics),
@@ -1026,16 +1037,16 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[]): 
   const frameworks = new Set<string>();
   const configDiagnostics: RouteConfigDiagnostic[] = [];
   const fileIndex = buildRouteFileIndex(allFiles);
-  const virtualRouteSources = new Map<string, VirtualRouteSource>();
+  const virtualRouteSources: VirtualRouteSource[] = [];
   for (const record of workspace.packages) {
     const config = await staticRouteConfig(record, fileIndex, workspace.root);
     configDiagnostics.push(...config.diagnostics);
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
-    const virtual = await discoverVirtualRoutes(record, fileIndex, workspace, config.tanstackRouteRoots);
+    const virtual = await discoverVirtualRoutes(record, fileIndex, workspace, config);
     configDiagnostics.push(...virtual.diagnostics);
-    for (const source of virtual.sources) virtualRouteSources.set(source.relativePath, source);
+    virtualRouteSources.push(...virtual.sources);
     if (next.length > 0) frameworks.add("next");
     if (astro.length > 0) frameworks.add("astro");
     for (const entry of tanstack.entries) frameworks.add(entry.framework);

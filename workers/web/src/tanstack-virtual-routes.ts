@@ -33,6 +33,7 @@ export interface VirtualRouteSource {
   exportNames: readonly string[];
   /** The directories that the `file` of a route can be relative to. */
   routesDirectories: readonly string[];
+  basePath: string;
 }
 
 export interface VirtualRouteFile {
@@ -54,14 +55,15 @@ export interface VirtualRoute extends VirtualRoutePosition {
   children: VirtualRoute[];
 }
 
-interface UnreadablePart {
+interface VirtualRouteProblem {
   node: Node;
-  subject: string;
+  /** Completes a sentence about the config, such as "mounts a directory outside its routes directory". */
+  message: string;
 }
 
 export interface VirtualRouteTree {
   routes: VirtualRoute[];
-  unreadable: UnreadablePart[];
+  problems: VirtualRouteProblem[];
 }
 
 /** The parts of a route before they are read. A builder call and an object literal give the same parts. */
@@ -71,14 +73,16 @@ interface RouteParts {
   path?: Expression | null | undefined;
   file?: Expression | null | undefined;
   children?: Expression | null | undefined;
+  /** The directory of a `physical` mount. */
+  directory?: Expression | null | undefined;
 }
 
 interface VirtualRouteReader {
   constants: ReadonlyMap<string, Expression>;
   /** Imported names of the builder functions, by local name. */
   builders: ReadonlyMap<string, string>;
-  /** Collects what stays unknown. */
-  unreadable: UnreadablePart[];
+  /** Collects what stays out of the tree. */
+  problems: VirtualRouteProblem[];
 }
 
 function topLevelConstants(sourceFile: SourceFile): Map<string, Expression> {
@@ -163,7 +167,7 @@ function calledBuilder({ expression }: CallExpression, { builders }: VirtualRout
 const PARTS_BY_BUILDER = new Map<string, (args: ReadonlyArray<Expression | undefined>) => RouteParts>([
   ["rootRoute", ([file, children]) => ({ type: "root", file, children })],
   ["index", ([file]) => ({ type: "index", file })],
-  ["physical", () => ({ type: "physical" })],
+  ["physical", ([prefix, directory]) => ({ type: "physical", directory: directory ?? prefix })],
   ["route", ([routePath, file, children]) => ({ type: "route", path: routePath, file, children })],
   ["layout", ([id, file, children]) => ({ type: "layout", id, file, children })],
 ]);
@@ -171,9 +175,10 @@ const PARTS_BY_BUILDER = new Map<string, (args: ReadonlyArray<Expression | undef
 const OMITTED_ARGUMENT = new Map([["route", 1], ["layout", 0]]);
 
 function builderArguments(call: CallExpression, builder: string, reader: VirtualRouteReader): Array<Expression | undefined> {
-  const second = call.arguments[1];
-  const omitted = second && isArrayLiteralExpression(resolvedValue(second, reader)) ? OMITTED_ARGUMENT.get(builder) : undefined;
-  return omitted === undefined ? [...call.arguments] : [...call.arguments.slice(0, omitted), undefined, ...call.arguments.slice(omitted)];
+  const args: Array<Expression | undefined> = [...call.arguments];
+  const omitted = OMITTED_ARGUMENT.get(builder);
+  const takesChildren = args.length === 2 && literal(resolvedValue(args[1]!, reader)) === null;
+  return takesChildren && omitted !== undefined ? args.toSpliced(omitted, 0, undefined) : args;
 }
 
 function partsOfCall(call: CallExpression, reader: VirtualRouteReader): RouteParts | null {
@@ -185,13 +190,25 @@ function partsOfRoute(value: Expression, reader: VirtualRouteReader): RouteParts
   if (isCallExpression(value)) return partsOfCall(value, reader);
   if (!isObjectLiteralExpression(value)) return null;
   const part = (name: string): Expression | null => propertyExpression(value, name);
-  return { type: literal(part("type")), id: part("id"), path: part("path"), file: part("file"), children: part("children") };
+  const type = part("type");
+  return {
+    type: type && literal(resolvedValue(type, reader)),
+    id: part("id"),
+    path: part("path"),
+    file: part("file"),
+    children: part("children"),
+    directory: part("directory"),
+  };
+}
+
+function addUnreadable(node: Node, subject: string, reader: VirtualRouteReader): void {
+  reader.problems.push({ node, message: `has ${subject} that cannot be read without running it` });
 }
 
 function readText(expression: Expression | null | undefined, subject: string, reader: VirtualRouteReader): string | null {
   if (!expression) return null;
   const text = literal(resolvedValue(expression, reader));
-  if (text === null) reader.unreadable.push({ node: expression, subject });
+  if (text === null) addUnreadable(expression, subject, reader);
   return text;
 }
 
@@ -258,6 +275,15 @@ function routeFromParts(
   };
 }
 
+/** Adds no virtual route: each file below the routes directory states its route ID, and is a file route. */
+function mountDirectory({ directory }: RouteParts, reader: VirtualRouteReader): VirtualRoute[] {
+  const mounted = readText(directory, "a directory", reader);
+  if (mounted !== null && path.posix.normalize(mounted).startsWith("..")) {
+    reader.problems.push({ node: directory!, message: "mounts a directory outside its routes directory" });
+  }
+  return [];
+}
+
 /** Null when the value is no route that can be read. */
 function routesFromValue(
   value: Expression,
@@ -267,8 +293,7 @@ function routesFromValue(
 ): VirtualRoute[] | null {
   const parts = partsOfRoute(value, reader);
   if (parts === null) return null;
-  // The files of a physical directory name their own route IDs, and are file routes.
-  if (parts.type === "physical") return [];
+  if (parts.type === "physical") return mountDirectory(parts, reader);
   const route = routeFromParts(value, parts, parent, [...ancestors, value], reader);
   return route && [route];
 }
@@ -279,18 +304,18 @@ function readRoute(
   ancestors: readonly Node[],
   reader: VirtualRouteReader,
 ): VirtualRoute[] {
-  const rejected = reader.unreadable.length;
+  const rejected = reader.problems.length;
   const value = resolvedValue(expression, reader);
   const routes = ancestors.includes(value) ? null : routesFromValue(value, parent, ancestors, reader);
   if (routes) return routes;
-  if (reader.unreadable.length === rejected) reader.unreadable.push({ node: expression, subject: "a route" });
+  if (reader.problems.length === rejected) addUnreadable(expression, "a route", reader);
   return [];
 }
 
 function readRoutes(expression: Expression, parent: VirtualRoutePosition, ancestors: readonly Node[], reader: VirtualRouteReader): VirtualRoute[] {
   const value = resolvedValue(expression, reader);
   if (!isArrayLiteralExpression(value) || ancestors.includes(value)) {
-    reader.unreadable.push({ node: expression, subject: "a list of routes" });
+    addUnreadable(expression, "a list of routes", reader);
     return [];
   }
   const within = [...ancestors, value];
@@ -310,13 +335,12 @@ function treeExpressions(sourceFile: SourceFile, exportNames: readonly string[],
 /**
  * Reads the virtual routes of a file from literals, constants of the same file
  * and the builders of `@tanstack/virtual-file-routes`. It runs no project
- * code: `unreadable` lists what stays unknown.
+ * code: `problems` tells what is missing.
  */
 export function readVirtualRoutes(sourceFile: SourceFile, { exportNames }: VirtualRouteSource): VirtualRouteTree {
-  const reader: VirtualRouteReader = { constants: topLevelConstants(sourceFile), builders: builderBindings(sourceFile), unreadable: [] };
+  const reader: VirtualRouteReader = { constants: topLevelConstants(sourceFile), builders: builderBindings(sourceFile), problems: [] };
   const expressions = treeExpressions(sourceFile, exportNames, reader);
-  const { unreadable } = reader;
-  if (expressions.length === 0) unreadable.push({ node: sourceFile.statements[0] ?? sourceFile, subject: "an export" });
+    if (expressions.length === 0) addUnreadable(sourceFile.statements[0] ?? sourceFile, "an export", reader);
   const routes = expressions.flatMap((expression) => readRoute(expression, null, [], reader));
-  return { routes, unreadable };
+  return { routes, problems: reader.problems };
 }

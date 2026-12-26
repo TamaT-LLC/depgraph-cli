@@ -31,6 +31,8 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
 const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
 const PROPERTY_NAME_FOLLOWERS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.ColonToken]);
+/** The tokens after `import` in `import.meta`, `import("a")` and `import "a"`. */
+const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
 function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
@@ -133,30 +135,43 @@ function importedName(clause: readonly string[], localName: string): string | nu
   return index === 0 ? "default" : localName;
 }
 
-function importReference(tokens: Tokens, variable: string): VirtualRouteConfigReference | undefined {
-  return tokens
-    .flatMap(({ kind }, index) => (kind === SyntaxKind.ImportKeyword ? [index + 1] : []))
-    .map((start) => ({ start, end: indexAfter(tokens, start, SyntaxKind.FromKeyword) }))
-    .map(({ start, end }) => ({
-      exportName: importedName(tokens.slice(start, end - 1).map(({ text }) => text), variable),
-      specifier: tokens[end]?.value ?? "",
-    }))
-    .flatMap(({ exportName, specifier }) => (exportName === null ? [] : [{ kind: "import" as const, specifier, exportName }]))[0];
+interface ImportClause {
+  start: number;
+  /** The index of the module specifier. */
+  end: number;
 }
 
-function configuredValue(tokens: Tokens, valueIndex: number): VirtualRouteConfigReference | undefined {
+/** The clauses of `import a, { b as c } from "d"`. Other uses of the keyword bind no name. */
+function importClauses(tokens: Tokens): ImportClause[] {
+  return tokens.flatMap(({ kind }, index) => (
+    kind === SyntaxKind.ImportKeyword && !NO_IMPORT_CLAUSE.has(kindAt(tokens, index + 1))
+      ? [{ start: index + 1, end: indexAfter(tokens, index, SyntaxKind.FromKeyword) }]
+      : []
+  ));
+}
+
+function importReference(tokens: Tokens, clauses: readonly ImportClause[], variable: string): VirtualRouteConfigReference | undefined {
+  return clauses.flatMap(({ start, end }) => {
+    const exportName = importedName(tokens.slice(start, end - 1).map(({ text }) => text), variable);
+    return exportName === null ? [] : [{ kind: "import" as const, specifier: tokens[end]?.value ?? "", exportName }];
+  })[0];
+}
+
+function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], valueIndex: number): VirtualRouteConfigReference | undefined {
   if (!VALUE_ENDS.has(kindAt(tokens, valueIndex + 1))) return undefined;
   const path = literalOf(tokens[valueIndex]);
-  return path ? { kind: "path", path: path.value } : importReference(tokens, tokens[valueIndex]!.text);
+  return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[valueIndex]!.text);
 }
 
 /** Finds the `virtualRouteConfig` of a config file from its tokens. Null means that the file has none. */
 export function readVirtualRouteConfig(source: string): VirtualRouteConfigReference | null {
   const tokens = scanTypeScriptSyntaxTokens(source);
+  const clauses = importClauses(tokens);
   const property = tokens.findIndex(({ value }, index) => (
     value === "virtualRouteConfig" && PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, index + 1))
+    && !clauses.some(({ start, end }) => index >= start && index < end)
   ));
   if (property < 0) return null;
   const valueIndex = kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property;
-  return configuredValue(tokens, valueIndex) ?? { kind: "inline" };
+  return configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" };
 }
