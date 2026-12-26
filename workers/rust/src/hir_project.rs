@@ -1837,14 +1837,17 @@ fn resolve_package_features(
                     continue;
                 }
                 // The package is analyzed as its own workspace builds it. A
-                // dependent in another workspace must not change its cfg,
-                // unless the package is shared. The primary workspace is the
+                // dependent that this workspace does not build must not change
+                // its cfg, unless the package is shared. The primary workspace is the
                 // exception, so that the calls it makes with the features it
                 // turns on are resolved.
                 let dependency_package = &packages[dependency_index];
                 if dependency_package.workspace_member
                     && !dependency_package.is_shared
                     && dependency_package.workspace_index != package.workspace_index
+                    && !package
+                        .user_workspaces
+                        .contains(&dependency_package.workspace_index)
                     && !package.is_in_primary_workspace
                 {
                     continue;
@@ -2420,6 +2423,7 @@ mod tests {
             proc_macro: false,
             cfg_profile_overrides: BTreeSet::new(),
             workspace_member: true,
+            user_workspaces: Vec::new(),
             workspace_index: 0,
             is_shared: false,
             is_in_primary_workspace: false,

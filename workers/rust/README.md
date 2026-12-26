@@ -50,8 +50,8 @@ One scan root can hold any number of Cargo workspaces. Each `[workspace]`
 manifest, each package that its workspace excludes, and each package without a
 workspace above it is a workspace of its own, and the worker reads all of them.
 Two kinds of package without a `[workspace]` of their own are not: one that
-another package depends on by path belongs to the workspace of that package,
-unless all such packages are below it, as `fuzz` is; and the copies that
+another package depends on by path belongs to the workspaces of its dependents,
+unless all of them are below it, as `fuzz` is; and the copies that
 `cargo vendor` writes are left out like other registry packages.
 The primary workspace is that of the root `Cargo.toml`, or else that of the
 first manifest; repository identity comes from it alone. `cargo metadata` runs
@@ -67,6 +67,10 @@ features from all its dependents.
 A package that is both a workspace of its own and a path dependency of another
 one is read through its own manifest. When a package has no `Cargo.lock` of its
 own, its dependency versions come from that of a workspace that depends on it.
+A package that belongs to its dependents uses their lockfile, as Cargo does, and
+its own only when they have none. All its targets are analyzed, except when the
+primary workspace uses it: then only its library is, and only when a dependency
+that is active in the profile reaches it.
 The packages that the primary workspace builds always use its lockfile, so that
 the lockfile of another workspace does not change the IDs of their dependencies.
 

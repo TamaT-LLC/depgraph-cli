@@ -425,7 +425,7 @@ fn scan_with_shared_site_evidence(
     }
     let discovery_started = Instant::now();
     let toolchain_probe = probe_rust_toolchain(&root);
-    let declared_toolchain = declared_rust_toolchain(&root);
+    let declared_toolchain = declared_rust_toolchain(&root, &root);
     let hir_toolchain_status = match &declared_toolchain {
         RustToolchainDeclaration::Valid { channel, .. } if !is_rust_release_channel(channel) => {
             ToolchainProbeStatus::Unsupported
@@ -1020,7 +1020,7 @@ impl State {
                     continue;
                 }
                 Some(PackageUse::Built(index)) => Some(*index),
-                None => None,
+                Some(PackageUse::NoPackage) | None => None,
             };
             if metadata.file_type().is_symlink() {
                 let original = relative_path(&root, &candidate);
@@ -1492,7 +1492,7 @@ impl State {
         let is_declared = |packages: &[Package], feature: &str| {
             packages
                 .iter()
-                .filter(|package| package.workspace_member)
+                .filter(|package| package.workspace_member || package.is_shared)
                 .any(|package| declares_requested_feature(package, feature))
         };
         // A feature of a workspace that is not in the model is no error of the
@@ -2183,6 +2183,9 @@ impl State {
         package_by_dir: &BTreeMap<PathBuf, usize>,
         dependency: &Dependency,
     ) -> Result<TargetResolution> {
+        // Two packages can leave the version out in different ways, and both
+        // get the same external node.
+        let version = dependency.version.as_deref().unwrap_or("*");
         if let Some(path) = &dependency.path
             && let Some(index) = package_by_dir.get(&normalize_path(path))
             && let Some(target) = self.package_nodes.get(index)
@@ -2205,11 +2208,10 @@ impl State {
             let locator = format!(
                 "cargo-path:{}@{}#outside-{}",
                 dependency.package,
-                dependency.version.as_deref().unwrap_or("*"),
+                version,
                 &digest[..16]
             );
-            let target =
-                self.external_node(&locator, &dependency.package, dependency.version.as_deref())?;
+            let target = self.external_node(&locator, &dependency.package, Some(version))?;
             self.add_diagnostic(
                 DiagnosticSeverity::Info,
                 "EXTERNAL_PATH_DEPENDENCY",
@@ -2225,11 +2227,7 @@ impl State {
         }
         // Name-only dependencies are registry/external dependencies. A local
         // workspace package is only selected when Cargo's path form identified it.
-        let mut locator = format!(
-            "cargo:{}@{}",
-            dependency.package,
-            dependency.version.as_deref().unwrap_or("*")
-        );
+        let mut locator = format!("cargo:{}@{}", dependency.package, version);
         if let Some(source) = &dependency.source
             && !source.starts_with("registry+")
         {
@@ -2237,8 +2235,7 @@ impl State {
             let digest = identity.rsplit(':').next().expect("stable ID has a digest");
             locator.push_str(&format!("#source-{}", &digest[..16]));
         }
-        let target =
-            self.external_node(&locator, &dependency.package, dependency.version.as_deref())?;
+        let target = self.external_node(&locator, &dependency.package, Some(version))?;
         if dependency.locked {
             Ok(external(target))
         } else {
@@ -2264,6 +2261,7 @@ impl State {
                     .expect("package node exists");
                 let span = default_span();
                 let evidence = source_evidence(build_script, span, "build script not executed");
+                let known_sites = self.sites.len();
                 let unknown = self.unknown_node(
                     "build_script_output",
                     build_script,
@@ -2280,7 +2278,10 @@ impl State {
                     unresolved(unknown, "safe scan does not execute build scripts"),
                     evidence.clone(),
                 )?;
-                self.increment_file_site(build_script);
+                // Packages can share one build script, which is then one site.
+                if self.sites.len() > known_sites {
+                    self.increment_file_site(build_script);
+                }
                 self.reasons.insert("build-script-not-executed".into());
                 self.add_diagnostic(
                     DiagnosticSeverity::Warning,
@@ -4816,7 +4817,14 @@ fn model_packages(
     for (index, package) in cargo.packages.iter().enumerate() {
         if workspaces.contains(&package.workspace_index) {
             model_indices.insert(index, packages.len());
-            packages.push(package.clone());
+            packages.push(Package {
+                // A shared package is analyzed like a workspace of its own. Those
+                // of the primary workspace stay dependencies, as they have always
+                // been read.
+                workspace_member: package.workspace_member
+                    || (package.is_shared && !package.is_in_primary_workspace),
+                ..package.clone()
+            });
         } else if let Some(user) = workspaces
             .iter()
             .find(|workspace| cargo.workspaces[**workspace].packages.contains(&index))
@@ -5349,12 +5357,16 @@ enum PackageUse {
     Built(usize),
     Vendored,
     Unlisted,
+    /// The manifest has no package, only a workspace.
+    NoPackage,
 }
 
 /// How each package is used, by its directory.
 fn package_uses(cargo: &CargoWorkspaces) -> HashMap<&Path, PackageUse> {
     let mut uses = HashMap::new();
+    // The packages come last, because most of these manifests have one.
     for (documents, package_use) in [
+        (&cargo.documents, PackageUse::NoPackage),
         (&cargo.vendored_documents, PackageUse::Vendored),
         (&cargo.unlisted_documents, PackageUse::Unlisted),
     ] {
@@ -5854,7 +5866,7 @@ fn nested_rust_toolchain(root: &Path, manifest_path: &str) -> RustToolchainDecla
         .ancestors()
         .skip(1)
         .take_while(|directory| *directory != root && directory.starts_with(root))
-        .map(|directory| (directory, declared_rust_toolchain(directory)))
+        .map(|directory| (directory, declared_rust_toolchain(root, directory)))
         .find(|(_, declaration)| *declaration != RustToolchainDeclaration::Absent);
     let Some((directory, mut declaration)) = nearest else {
         return RustToolchainDeclaration::Absent;
@@ -5867,10 +5879,10 @@ fn nested_rust_toolchain(root: &Path, manifest_path: &str) -> RustToolchainDecla
     declaration
 }
 
-fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
+fn declared_rust_toolchain(root: &Path, directory: &Path) -> RustToolchainDeclaration {
     // Rustup prefers the name without an extension when both exist.
     for name in ["rust-toolchain", "rust-toolchain.toml"] {
-        let candidate = root.join(name);
+        let candidate = directory.join(name);
         match fs::symlink_metadata(&candidate) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,

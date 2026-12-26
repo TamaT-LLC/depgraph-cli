@@ -514,6 +514,7 @@ impl CargoMetadata {
                 proc_macro,
                 cfg_profile_overrides: cfg_profile_overrides.clone(),
                 workspace_member: true,
+                user_workspaces: Vec::new(),
                 workspace_index: 0,
                 is_shared: false,
                 is_in_primary_workspace: false,

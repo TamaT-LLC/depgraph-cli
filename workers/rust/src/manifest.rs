@@ -31,6 +31,8 @@ pub(crate) struct Package {
     pub proc_macro: bool,
     pub cfg_profile_overrides: BTreeSet<String>,
     pub workspace_member: bool,
+    /// Every workspace that uses the package. Set once all are known.
+    pub user_workspaces: Vec<usize>,
     /// The workspace that has the package as a member, or else the first one
     /// that uses it. Set once all workspaces are known.
     pub workspace_index: usize,
@@ -586,6 +588,7 @@ fn parse_package(
         proc_macro,
         cfg_profile_overrides: cfg_profile_overrides.clone(),
         workspace_member: true,
+        user_workspaces: Vec::new(),
         workspace_index: 0,
         is_shared: false,
         is_in_primary_workspace: false,

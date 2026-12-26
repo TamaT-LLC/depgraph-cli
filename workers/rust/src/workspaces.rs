@@ -58,14 +58,6 @@ struct ResolvedWorkspace {
     lock: LockIndex,
 }
 
-struct ResolvedPackage {
-    /// As read by the workspace that has the package as a member, or else by
-    /// the first one that uses it.
-    package: Package,
-    /// The workspaces that use the package, its own included.
-    users: Vec<usize>,
-}
-
 /// Reads every Cargo workspace of the scan root, each through its root
 /// manifest. `has_failed_ancestor` tells whether a manifest above the given one
 /// could not be read.
@@ -89,7 +81,7 @@ pub(crate) fn resolve_cargo_workspaces(
     let mut primary_package_dirs = BTreeSet::new();
     let document_index = DocumentIndex::build(root, documents);
     let mut used_documents = BTreeMap::new();
-    let mut resolved_packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
+    let mut resolved_packages: BTreeMap<String, Package> = BTreeMap::new();
     let shared_manifests = shared_manifests(&roots_by_manifest, &static_packages);
     let (roots, dependency_roots) =
         workspace_roots(&roots_by_manifest, documents, &shared_manifests);
@@ -139,13 +131,13 @@ pub(crate) fn resolve_cargo_workspaces(
             package.is_shared = shared_manifests.contains(package.manifest_path.as_str());
             let resolved = resolved_packages
                 .entry(package.rel_dir.clone())
-                .or_insert_with(|| ResolvedPackage {
-                    package: package.clone(),
-                    users: Vec::new(),
-                });
-            resolved.users.push(index);
-            if package.workspace_member && !resolved.package.workspace_member {
-                resolved.package = package;
+                .or_insert_with(|| package.clone());
+            package.user_workspaces = std::mem::take(&mut resolved.user_workspaces);
+            package.user_workspaces.push(index);
+            if package.workspace_member && !resolved.workspace_member {
+                *resolved = package;
+            } else {
+                resolved.user_workspaces = package.user_workspaces;
             }
         }
         workspaces.push(CargoWorkspace {
@@ -160,14 +152,20 @@ pub(crate) fn resolve_cargo_workspaces(
 
     let mut packages = Vec::new();
     let mut package_lock_paths = Vec::new();
-    for (index, ResolvedPackage { mut package, users }) in
-        resolved_packages.into_values().enumerate()
-    {
-        for user in &users {
+    for (index, mut package) in resolved_packages.into_values().enumerate() {
+        for user in &package.user_workspaces {
             workspaces[*user].packages.insert(index);
         }
         package.is_in_primary_workspace = primary_package_dirs.contains(&package.rel_dir);
-        let lock = lock_of_package(&package, &users, &locks);
+        package.is_shared |= !package.workspace_member;
+        let own_lock;
+        let lock = match lock_of_users(&package, &locks) {
+            None if package.is_shared && !package.is_in_primary_workspace => {
+                own_lock = LockIndex::read(root, &package.dir);
+                Some(&own_lock)
+            }
+            lock => lock,
+        };
         if let Some(lock) = lock {
             apply_lock_versions(&mut package, lock);
         }
@@ -190,19 +188,15 @@ pub(crate) fn resolve_cargo_workspaces(
     }
 }
 
-/// The lockfile that the dependency versions of a package come from.
-fn lock_of_package<'a>(
-    package: &Package,
-    users: &[usize],
-    locks: &'a [LockIndex],
-) -> Option<&'a LockIndex> {
+/// The lockfile of the workspaces that build a package.
+fn lock_of_users<'a>(package: &Package, locks: &'a [LockIndex]) -> Option<&'a LockIndex> {
     if package.is_in_primary_workspace {
         return locks.first();
     }
     // A package without a lockfile of its own is built with that of the
     // workspace that depends on it.
     std::iter::once(&package.workspace_index)
-        .chain(users)
+        .chain(&package.user_workspaces)
         .map(|user| &locks[*user])
         .find(|lock| lock.is_present())
 }
