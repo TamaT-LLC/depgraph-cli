@@ -84,11 +84,15 @@ test("a relative target starts from the route or the path that the code states",
       export function routeOrigin() { Route.useNavigate()({ to: "." }); }
       export function pathless() { throw team.redirect({ to: ".." }); }
       export function unknown() { const go = useNavigate(); go({ to: ".." }); }
+      export function hiddenFrom(from: any) { Route.useNavigate()({ from, to: ".." }); }
+      export function Browser() { return <Link from="/posts/$id" unsafeRelative="path" to=".." />; }
+      export function Masked() { return <Link from="/posts/$id" to="." mask={{ from: "/team/edit", to: ".." }} />; }
     `,
   });
   assert.deepEqual(navigations(model), [
-    "LinkFrom -> /posts", "LinkFromRoute -> /posts", "hookFrom -> /posts/$id", "hookFrom -> /team", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
+    "Browser -> ?", "LinkFrom -> /posts", "LinkFromRoute -> /posts", "Masked -> /posts/$id", "hiddenFrom -> ?", "hookFrom -> /posts/$id", "hookFrom -> /team", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
   ]);
+  assert.deepEqual(navigations(model, "masks_to"), ["Masked -> /team"]);
 });
 
 test("a route API with the custom ID of a code route starts from the URL of that route", async (context) => {
@@ -106,6 +110,15 @@ test("a route API with the custom ID of a code route starts from the URL of that
   assert.deepEqual(navigations(model), ["up -> /list"]);
 });
 
+test("a route API of a virtual route starts from the URL that the config states", async (context) => {
+  const model = await scanApp(context, {
+    "vite.config.ts": `import { tanstackRouter } from "@tanstack/router-plugin/vite"; import { index, rootRoute, route } from "@tanstack/virtual-file-routes";
+      export default { plugins: [tanstackRouter({ virtualRouteConfig: rootRoute("__root.tsx", [route("/_internal", "login.tsx", [route("/page", "posts.tsx")])]) })] };`,
+    "src/nav.tsx": `import { getRouteApi } from ${ROUTER}; export function up() { throw getRouteApi("/_internal/page").redirect({ to: ".." }); }`,
+  });
+  assert.deepEqual(navigations(model), ["up -> /_internal"]);
+});
+
 test("resolves a relative target as the router does", () => {
   for (const [origin, target, expected] of [
     ["/posts/$id", "..", "/posts"], ["/posts/$id", ".", "/posts/$id"], ["/posts/", "./new", "/posts/new"], ["/posts", "new", "/posts/new"],
@@ -121,17 +134,21 @@ test("follows a link that createLink makes, also through a component and another
       export const AppLink: LinkComponent<"a"> = (props) => <Created preload="intent" {...props} />;
       export const RestLink = ({ size, ...rest }: any) => { return <Created {...rest} />; };
       export const Other = (props: any) => <a {...props} />;
+      export const Tile = ({ to, linkProps }: any) => <div title={to}><Created {...linkProps} /></div>;
+      export const PostLink = (props: any) => <Created from="/posts/$id" {...props} />;
       export default createLink("b");
     `,
     "src/ui/index.ts": 'export * from "./link";',
     "src/nav.tsx": `
-      import { AppLink, Other, RestLink } from "./ui";
+      import { AppLink, Other, PostLink, RestLink, Tile } from "./ui";
       export function App() { return <AppLink to="/login" />; }
       export function Rest() { return <RestLink to="/posts">x</RestLink>; }
+      export function Up() { return <PostLink to=".." />; }
+      export function Tiled() { return <Tile to="/login" linkProps={{ to: "/posts" }} />; }
       export function Plain() { return <Other to="/login" />; }
     `,
   });
-  assert.deepEqual(navigations(model), ["App -> /login", "Rest -> /posts"]);
+  assert.deepEqual(navigations(model), ["App -> /login", "Rest -> /posts", "Up -> /posts"]);
 });
 
 test("reads linkOptions where they are used", async (context) => {
@@ -142,7 +159,12 @@ test("reads linkOptions where they are used", async (context) => {
       import { shared } from "./options";
       const opts = linkOptions({ to: "/login" });
       const dynamic = linkOptions(makeOptions());
+      const partly = linkOptions({ ...makeOptions(), replace: true });
+      let changing = { to: "/login" };
+      changing = { to: "/posts" };
       declare function makeOptions(): any;
+      export function Partly() { return <Link {...partly}>x</Link>; }
+      export function Changing() { return <Link {...changing}>x</Link>; }
       export function Spread() { return <Link {...opts}>x</Link>; }
       export function Imported() { return <Link {...shared}>x</Link>; }
       export function call() { const go = useNavigate(); go(opts); }
@@ -156,7 +178,7 @@ test("reads linkOptions where they are used", async (context) => {
     `,
   });
   assert.deepEqual(navigations(model), [
-    "Earlier -> /login", "Hidden -> ?", "Imported -> /posts", "Later -> /posts", "PassedLast -> /login", "Spread -> /login", "call -> /login", "thrown -> /login",
+    "Changing -> ?", "Earlier -> /login", "Hidden -> ?", "Imported -> /posts", "Later -> /posts", "Partly -> ?", "PassedLast -> /login", "Spread -> /login", "call -> /login", "thrown -> /login",
   ]);
   assert.deepEqual(navigations(model, "masks_to"), ["Imported -> /login"]);
 });

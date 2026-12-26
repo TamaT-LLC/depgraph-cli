@@ -1,5 +1,6 @@
 import {
   isArrowFunction,
+  isBindingElement,
   isCallExpression,
   isFunctionExpression,
   isIdentifier,
@@ -12,6 +13,8 @@ import {
   isPropertyAccessExpression,
   isPropertyAssignment,
   isSpreadAssignment,
+  NodeFlags,
+  type BindingName,
   type CallExpression,
   type Expression,
   type Identifier,
@@ -38,7 +41,9 @@ export type NavigationOrigin =
   | { kind: "path"; path: string }
   /** The ID that `getRouteApi` takes. */
   | { kind: "route-id"; routeId: string }
-  | { kind: "route"; route: FileName };
+  | { kind: "route"; route: FileName }
+  /** The code states another origin than the default one, in a way that cannot be read. */
+  | { kind: "unknown" };
 
 export interface Navigation {
   relativePath: string;
@@ -117,22 +122,26 @@ function argumentItems(call: CallExpression): OptionItem[] {
   return call.arguments.slice(0, 1).map((options) => ({ spread: options }));
 }
 
-function objectArgument(call: CallExpression): ObjectLiteralExpression | null {
-  const [value] = call.arguments.map(withoutTypes);
-  return value && isObjectLiteralExpression(value) ? value : null;
-}
-
 function isWithin(node: Node, container: Node): boolean {
   let current: Node | undefined = node;
   while (current && current !== container) current = current.parent;
   return current === container;
 }
 
-/** The parameter that a component passes on: `props`, or `rest` of `({ size, ...rest })`. */
+function isConstant({ parent: declaration }: Expression): boolean {
+  return (declaration.parent.flags & NodeFlags.Const) !== 0;
+}
+
+/** `props`, or `rest` of `{ size, ...rest }`. */
+function passedName(parameter: BindingName): string[] {
+  if (isIdentifier(parameter)) return [parameter.text];
+  return [...parameter.elements].filter(isBindingElement).filter(({ dotDotDotToken }) => dotDotDotToken).flatMap(({ name }) => (name ? boundNames(name) : []));
+}
+
+/** The names of the properties that a component passes on. */
 function passedNames(component: Node): string[] {
-  return isArrowFunction(component) || isFunctionExpression(component)
-    ? component.parameters.slice(0, 1).flatMap(({ name }) => boundNames(name))
-    : [];
+  if (!isArrowFunction(component) && !isFunctionExpression(component)) return [];
+  return component.parameters.slice(0, 1).flatMap(({ name }) => passedName(name));
 }
 
 /** The elements to which a component passes its own properties. */
@@ -204,13 +213,14 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const madeTool = (relativePath: string, call: CallExpression): Tool | null => {
     const maker = toolOf({ relativePath, expression: call.expression });
     const role = maker && MADE_ROLES.get(maker.role);
-    return role ? { role, origin: statedOrigin(relativePath, argumentItems(call)) ?? maker.origin } : null;
+    return role ? { role, origin: originOf(relativePath, argumentItems(call), maker) } : null;
   };
   /** The tool of `(props) => <CreatedLink {...props} />`. */
   const componentTool = (relativePath: string, component: Expression): Tool | null => (
     elementsWithPassedProperties(component)
-      .map(({ tagName }) => toolOf({ relativePath, expression: tagName as Expression }))
-      .find((tool) => tool?.role === "link") ?? null
+      .map((element) => ({ element, tool: toolOf({ relativePath, expression: element.tagName as Expression }) }))
+      .filter(({ tool }) => tool?.role === "link")
+      .map(({ element, tool }): Tool => ({ role: "link", origin: originOf(relativePath, jsxItems(element), tool!) }))[0] ?? null
   );
   function toolOf({ relativePath, expression }: Located): Tool | null {
     const value = withoutTypes(expression);
@@ -242,21 +252,41 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     const value = withoutTypes(expression);
     return isPropertyAccessExpression(value) && ROUTE_PLACES.has(value.name.text) ? routeOf({ relativePath, expression: value.expression }) : null;
   };
+  const placeOf = ({ relativePath, expression }: NonNullable<StatedOption>): NavigationOrigin | null => {
+    const path = literal(expression);
+    if (path !== null) return { kind: "path", path };
+    return expression && memberRoute({ relativePath, expression });
+  };
   function statedOrigin(relativePath: string, items: readonly OptionItem[]): NavigationOrigin | null {
+    // The router then starts from the URL in the browser.
+    if (statedOption(relativePath, items, "unsafeRelative")) return { kind: "unknown" };
     const from = statedOption(relativePath, items, "from");
-    if (!from?.expression) return null;
-    const path = literal(from.expression);
-    return path === null ? memberRoute({ relativePath: from.relativePath, expression: from.expression }) : { kind: "path", path };
+    return from && (placeOf(from) ?? { kind: "unknown" });
+  }
+  /** The options of a navigation replace the origin of its tool. */
+  function originOf(relativePath: string, items: readonly OptionItem[], { origin }: Tool): NavigationOrigin | null {
+    return statedOrigin(relativePath, items) ?? origin;
   }
 
+  const isReadable = (relativePath: string, items: readonly OptionItem[]): boolean => (
+    items.every((item) => !("spread" in item) || readOnce(item.spread, () => isReadableObject({ relativePath, expression: item.spread })))
+  );
+  /** Whether the source states every option of an object. */
+  const isReadableObject = ({ relativePath, expression }: Located): boolean => {
+    const value = withoutTypes(expression);
+    if (isObjectLiteralExpression(value)) return isReadable(relativePath, objectItems(value));
+    const declared = isIdentifier(value) ? variableValue(relativePath, value) : null;
+    return declared !== null && isReadableObject(declared);
+  };
   const sharedOption = (relativePath: string, call: CallExpression, name: string): StatedOption => {
     if (!hasRole(relativePath, call, "options")) return null;
-    const options = objectArgument(call);
-    return options ? statedOption(relativePath, objectItems(options), name) : { relativePath, expression: null };
+    const items = argumentItems(call);
+    return statedOption(relativePath, items, name) ?? (isReadable(relativePath, items) ? null : { relativePath, expression: null });
   };
   const variableOption = (relativePath: string, identifier: Identifier, name: string): StatedOption => {
     const value = variableValue(relativePath, identifier);
-    return value && objectOption(value, name);
+    const stated = value && objectOption(value, name);
+    return stated && !isConstant(value.expression) ? { relativePath, expression: null } : stated;
   };
   /** The option in an object that a call takes or that a spread adds. */
   function objectOption({ relativePath, expression }: Located, name: string): StatedOption {
@@ -286,16 +316,20 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const maskTarget = (mask: StatedOption): StatedOption => (
     mask?.expression ? maskOption({ relativePath: mask.relativePath, expression: mask.expression }) : null
   );
+  const maskOrigin = (mask: StatedOption): NavigationOrigin | null => (
+    mask?.expression ? statedOrigin(mask.relativePath, [{ spread: mask.expression }]) : null
+  );
   const navigations = (relativePath: string, node: Node, items: readonly OptionItem[], tool: Tool, occurrences: readonly [string, string]): Navigation[] => {
-    const origin = statedOrigin(relativePath, items) ?? tool.origin;
-    const navigation = (option: StatedOption, kind: Navigation["kind"], occurrence: string): Navigation[] => {
+    const origin = originOf(relativePath, items, tool);
+    const navigation = (option: StatedOption, stated: Pick<Navigation, "kind" | "origin" | "occurrence">): Navigation[] => {
       if (option === null) return [];
       const target = option.expression;
-      return [{ relativePath, node, place: target && isWithin(target, node) ? target : node, kind, target, origin, occurrence }];
+      return [{ relativePath, node, place: target && isWithin(target, node) ? target : node, target, ...stated }];
     };
+    const mask = statedOption(relativePath, items, "mask");
     return [
-      ...navigation(statedOption(relativePath, items, "to"), "navigates_to", occurrences[0]),
-      ...navigation(maskTarget(statedOption(relativePath, items, "mask")), "masks_to", occurrences[1]),
+      ...navigation(statedOption(relativePath, items, "to"), { kind: "navigates_to", origin, occurrence: occurrences[0] }),
+      ...navigation(maskTarget(mask), { kind: "masks_to", origin: maskOrigin(mask) ?? origin, occurrence: occurrences[1] }),
     ];
   };
   /** Any `.navigate({ to })` counts in a file that uses the router, because the router comes from hooks, contexts and arguments. */

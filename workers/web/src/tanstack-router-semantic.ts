@@ -1149,10 +1149,13 @@ export function collectTanStackRouterSemanticDelta(
       "tanstack_virtual_parent_registration",
     );
   };
+  /** The URLs of the virtual routes, by package and route ID. */
+  const virtualUrls = new Map<string, string>();
   /** Adds one route of a virtual tree with the routes below it. */
   const addVirtualRoute = (route: VirtualRoute, parent: VirtualParent | null, source: VirtualRouteSource): void => {
     const { relativePath } = source;
     const semantic = virtualRoute(route, source);
+    virtualUrls.set(`${input.ownerForPath(relativePath).id}\0${route.routeId}`, route.url);
     const span = spanFor(input.sources.get(relativePath)!, route.node);
     const file = virtualRouteFile(route, source);
     if (isNavigable(route, semantic, file)) appendRoute(semantic);
@@ -1251,19 +1254,20 @@ export function collectTanStackRouterSemanticDelta(
       relativePath: mask.relativePath, node: source.declaration?.node ?? mask.call, place: to, target: to, kind: "masks_to", occurrence: "tanstack_route_mask",
     }, null);
   }
-  /** A custom ID of a code route says nothing about its URL. */
+  /** The ID says nothing about the URL of a code route with a custom ID, and of a virtual route such as `route("/_internal")`. */
   const routeIdUrl = (routeId: string, relativePath: string): string => {
     const owner = input.ownerForPath(relativePath);
     const positions = [...declarations.values()]
       .filter((route) => route.kind === "code" && input.ownerForPath(route.relativePath) === owner)
       .map((route) => declarationPosition(route, []));
-    return positions.find((position) => position?.id === routeId)?.url ?? tanStackRouteUrl(routeId);
+    return positions.find((position) => position?.id === routeId)?.url ?? virtualUrls.get(`${owner.id}\0${routeId}`) ?? tanStackRouteUrl(routeId);
   };
   const declaredUrl = (route: RouteDeclaration | undefined): string | null => (route && declarationPosition(route, [])?.url) ?? null;
   /** The URL of the route on which a relative target is based, without the base path. */
   const originUrl = (origin: NavigationOrigin, relativePath: string): string | null => {
     if (origin.kind === "path") return origin.path;
-    return origin.kind === "route-id" ? routeIdUrl(origin.routeId, relativePath) : declaredUrl(declarations.get(fileNameKey(origin.route)));
+    if (origin.kind === "route-id") return routeIdUrl(origin.routeId, relativePath);
+    return origin.kind === "route" ? declaredUrl(declarations.get(fileNameKey(origin.route))) : null;
   };
   const navigationsIn = navigationReader({
     sourceFiles: input.sourceFiles,
