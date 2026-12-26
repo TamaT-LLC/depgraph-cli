@@ -2015,7 +2015,7 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   context.after(() => rm(root, { recursive: true, force: true }));
   const main = "app/src/[id]/main.ts";
   const relatives = [
-    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts", "app/src/x,y.ts", "app/.config/pages/a.ts", "app/.config/pages/a.test.ts",
+    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts", "app/src/x,y.ts", "app/src/@core/ui/Page.ts", "app/.config/pages/a.ts", "app/.config/pages/a.test.ts",
     "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "app/src/docs/LICENSE", "src/pages/outside.ts",
     "shared/one.ts", "shared/one.test.ts",
   ];
@@ -2051,6 +2051,9 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   assert.deepEqual(await sitesOf("/shared/one.ts"), [], "a glob from the root of the package does not reach the repository root");
   assert.deepEqual(await sitesOf("../../.config/pages/*.ts", "!**/*.test.ts"), ["resolved ../../.config/pages/a.ts"]);
   assert.deepEqual(await sitesOf("../*.ts", "!../x,y.ts"), []);
+  assert.deepEqual(await sitesOf("../@core/ui/*.ts", "!**/ui/**"), ["resolved ../@core/ui/Page.ts"]);
+  assert.deepEqual(await sitesOf("../@core/ui/?age.ts", "../@core/ui/*page.ts"), ["resolved ../@core/ui/Page.ts"]);
+  assert.deepEqual(await sitesOf(`${"../".repeat(30)}outside/*.ts`, "./*.ts"), ["resolved ./a.ts"]);
   for (const exclusion of ["!./deep", "!./deep/", "!**/deep"]) {
     assert.deepEqual(await sitesOf("./**/*.ts", exclusion), ["resolved ./a.ts"], exclusion);
   }

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { SyntaxKind } from "typescript/unstable/ast";
-import { normalizeRelative } from "./fs";
+import { isWithinRoot, normalizeRelative } from "./fs";
 
 /** What `import.meta.glob("./pages/*.ts")` of Vite names. */
 export interface GlobImport {
@@ -149,7 +149,7 @@ function withoutEscapes(pattern: string): string {
 }
 
 function fixedPrefix(pattern: string): string {
-  return /^[^*?[\]{}()!+@|]*/u.exec(pattern)![0];
+  return /^[^*?[{]*/u.exec(pattern)![0];
 }
 
 function locatedPattern(from: string, text: string): LocatedPattern {
@@ -174,7 +174,7 @@ function exclusionsOf({ directory, pattern, prefix }: LocatedPattern): LocatedPa
 }
 
 function commonDirectory(left: string, right: string): string {
-  return `${right}${path.sep}`.startsWith(`${left}${path.sep}`) ? left : commonDirectory(path.dirname(left), right);
+  return isWithinRoot(left, right) ? left : commonDirectory(path.dirname(left), right);
 }
 
 /** The fixed directory of the pattern. Vite takes the parent when the name has a dot. */
@@ -203,10 +203,15 @@ export function locateGlob(patterns: readonly string[], directories: GlobDirecto
   return excluded === null ? "glob_alias_unsupported" : { included, excluded: excluded.flatMap(exclusionsOf) };
 }
 
+/** `matchesGlob` ignores case on macOS and Windows, and Vite does not. So capital letters become characters without case. */
+function withoutCase(text: string): string {
+  return text.replace(/[A-Z]/gu, (letter) => String.fromCodePoint(0xe000 + letter.codePointAt(0)!));
+}
+
 function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: string): boolean {
   if (!file.startsWith(`${directory}${path.sep}`)) return false;
   const relative = normalizeRelative(path.relative(directory, file));
-  return relative.startsWith(prefix) && path.posix.matchesGlob(relative, pattern);
+  return relative.startsWith(prefix) && path.posix.matchesGlob(withoutCase(relative), withoutCase(pattern));
 }
 
 function isGlobbed(file: string, { included, excluded }: LocatedGlob): boolean {
