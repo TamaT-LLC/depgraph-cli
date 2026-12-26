@@ -89,7 +89,7 @@ const MADE_ROLES: ReadonlyMap<ToolRole, ToolRole> = new Map([["hook", "navigate"
 /** The members of a route and of a route API that navigate. The route is the origin of a relative target. */
 const ROUTE_TOOLS: ReadonlyMap<string, ToolRole> = new Map([["useNavigate", "hook"], ["redirect", "redirect"], ["Link", "link"]]);
 /** The members of a route that give its place. */
-const ROUTE_PLACES: ReadonlySet<string> = new Set(["fullPath", "id", "to"]);
+const ROUTE_PLACES: ReadonlySet<string> = new Set(["fullPath", "to"]);
 const CALL_OCCURRENCES: ReadonlyMap<ToolRole, string> = new Map([["navigate", "tanstack_navigation_call"], ["redirect", "tanstack_redirect"]]);
 
 type OptionItem = { name: string | null; value: Expression | null } | { spread: Expression };

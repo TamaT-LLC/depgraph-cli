@@ -83,6 +83,7 @@ test("a relative target starts from the route or the path that the code states",
       export function hookFrom() { const go = useNavigate({ from: "/posts" }); go({ to: "./$id" }); go({ from: "/team/edit", to: ".." }); }
       export function routeOrigin() { Route.useNavigate()({ to: "." }); }
       export function pathless() { team.useNavigate()({ to: ".." }); }
+      export function LinkFromId() { return <Link from={Route.id} to="..">x</Link>; }
       export function byId() { throw team.redirect({ to: ".." }); }
       export function named(id: string) { const go = getRouteApi(id).useNavigate(); go({ to: "/login" as const }); go({ to: ".." }); }
       export function unknown() { const go = useNavigate(); go({ to: ".." }); }
@@ -94,7 +95,7 @@ test("a relative target starts from the route or the path that the code states",
     `,
   });
   assert.deepEqual(navigations(model), [
-    "Browser -> ?", "LinkFrom -> /posts", "LinkFromRoute -> /posts", "Masked -> /posts/$id", "byId -> ?", "hiddenFrom -> ?", "hookFrom -> /posts/$id", "hookFrom -> /team", "named -> /login", "named -> ?", "otherRoute -> ?", "partlyKnown -> ?", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
+    "Browser -> ?", "LinkFrom -> /posts", "LinkFromId -> ?", "LinkFromRoute -> /posts", "Masked -> /posts/$id", "byId -> ?", "hiddenFrom -> ?", "hookFrom -> /posts/$id", "hookFrom -> /team", "named -> /login", "named -> ?", "otherRoute -> ?", "partlyKnown -> ?", "pathless -> /team", "routeOrigin -> /posts/$id", "unknown -> ?",
   ]);
   assert.deepEqual(navigations(model, "masks_to"), ["Masked -> /team"]);
 });
@@ -126,6 +127,15 @@ test("a route ID that two routers of a package use has no known URL", async (con
       ${router("a", "/posts-a")} ${router("b", "/users")}
       export function up() { getRouteApi("/detail").useNavigate()({ to: "../posts" }); }
     `,
+  });
+  assert.deepEqual(navigations(model), ["up -> ?"]);
+});
+
+test("a route ID that a virtual tree uses twice has no known URL", async (context) => {
+  const model = await scanApp(context, {
+    "vite.config.ts": `import { tanstackRouter } from "@tanstack/router-plugin/vite"; import { layout, rootRoute, route } from "@tanstack/virtual-file-routes";
+      export default { plugins: [tanstackRouter({ virtualRouteConfig: rootRoute("__root.tsx", [layout("app", "_auth.tsx", []), route("/_app", "login.tsx")]) })] };`,
+    "src/nav.tsx": `import { getRouteApi } from ${ROUTER}; export function up() { getRouteApi("/_app").useNavigate()({ to: "." }); }`,
   });
   assert.deepEqual(navigations(model), ["up -> ?"]);
 });

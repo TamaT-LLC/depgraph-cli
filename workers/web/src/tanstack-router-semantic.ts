@@ -551,6 +551,13 @@ function literalTargets(expression: Expression): string[] {
   return branches.map(literal).filter((candidate) => candidate !== null);
 }
 
+/** Two trees of one package can use the same route ID for different URLs. Such an ID gets null. */
+function withoutConflicts(urls: ReadonlyArray<readonly [string, string]>): ReadonlyMap<string, string | null> {
+  const known = new Map<string, string | null>();
+  for (const [key, url] of urls) known.set(key, known.has(key) && known.get(key) !== url ? null : url);
+  return known;
+}
+
 interface VirtualParent {
   semantic: SemanticRoute;
   route: VirtualRoute;
@@ -1151,12 +1158,12 @@ export function collectTanStackRouterSemanticDelta(
     );
   };
   /** The URLs of the virtual routes, by package and route ID. */
-  const virtualUrls = new Map<string, string>();
+  const virtualUrls: Array<[string, string]> = [];
   /** Adds one route of a virtual tree with the routes below it. */
   const addVirtualRoute = (route: VirtualRoute, parent: VirtualParent | null, source: VirtualRouteSource): void => {
     const { relativePath } = source;
     const semantic = virtualRoute(route, source);
-    virtualUrls.set(`${input.ownerForPath(relativePath).id}\0${route.routeId}`, route.url);
+    virtualUrls.push([`${input.ownerForPath(relativePath).id}\0${route.routeId}`, route.url]);
     const span = spanFor(input.sources.get(relativePath)!, route.node);
     const file = virtualRouteFile(route, source);
     if (isNavigable(route, semantic, file)) appendRoute(semantic);
@@ -1266,15 +1273,11 @@ export function collectTanStackRouterSemanticDelta(
   );
   const isCodeRoute = ({ kind }: RouteDeclaration): boolean => kind === "code";
   /** The ID says nothing about the URL of a code route with a custom ID, and of a virtual route such as `route("/_internal")`. */
-  const statedUrls = new Map<string, string | null>([
+  const statedUrls = new Map([
     ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)),
-    ...virtualUrls,
+    ...withoutConflicts(virtualUrls),
+    ...withoutConflicts(urlsByRouteId(isCodeRoute, ({ url }) => url)),
   ]);
-  const codeUrls = urlsByRouteId(isCodeRoute, ({ url }) => url);
-  const lastCodeUrls = new Map(codeUrls);
-  for (const [key, url] of lastCodeUrls) statedUrls.set(key, url);
-  // Two routers of one package can use the same ID for different URLs.
-  for (const [key, url] of codeUrls) if (lastCodeUrls.get(key) !== url) statedUrls.set(key, null);
   /** Null for a route that these files do not declare, or declare twice. */
   const routeIdUrl = (routeId: string, relativePath: string): string | null => statedUrls.get(routeIdKey(relativePath, routeId)) ?? null;
   const declaredUrl = (route: RouteDeclaration): string | null => {
