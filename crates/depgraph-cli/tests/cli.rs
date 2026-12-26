@@ -3684,6 +3684,18 @@ fn write_buildable_crate(directory: &Path) {
     fs::write(directory.join("src/lib.rs"), "").unwrap();
 }
 
+fn write_generating_build_script(directory: &Path) {
+    fs::write(
+        directory.join("build.rs"),
+        r#"fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/generated.rs"), "").unwrap();
+}
+"#,
+    )
+    .unwrap();
+}
+
 fn resolve_build(store_path: &Path, root: &Path) -> assert_cmd::assert::Assert {
     Command::cargo_bin("depgraph")
         .unwrap()
@@ -3753,34 +3765,72 @@ fn build_below_the_scanned_root_is_linked_to_the_built_package() {
     for directory in ["apps/app", "macro"] {
         let directory = monorepo.join(directory);
         write_buildable_crate(&directory);
-        fs::write(
-            directory.join("build.rs"),
-            "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(format!(\"{out}/generated.rs\"), \"\").unwrap();\n}\n",
-        )
-        .unwrap();
+        write_generating_build_script(&directory);
     }
     seed_safe_rust_scan(
         &store_path,
         &monorepo.canonicalize().unwrap(),
         "apps/app/Cargo.toml",
     );
-    // 最後に最初のパッケージへ戻り、スキャンし直さなくてもビルドできることも確かめる。
+    // 最初のパッケージに戻っても、スキャンし直さずにビルドできる。ビルドの結果は
+    // 置き換わらず、重なっていく。
     for (directory, expected) in [
         ("apps/app", ["package:app"].as_slice()),
         ("macro", &["package:app", "package:macro"]),
-        ("apps/app", &["package:app", "package:macro"]),
+        ("apps/app", &["package:app", "package:app", "package:macro"]),
     ] {
         resolve_build(&store_path, &monorepo.join(directory)).code(0);
         let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
         let current = store.current_snapshot_id().unwrap().unwrap();
         let snapshot = store.load_completed_snapshot(&current).unwrap();
-        let sources = snapshot
+        let mut sources = snapshot
             .edges
             .iter()
             .filter(|edge| edge.kind == "executes_build_script")
             .map(|edge| edge.source.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert!(sources.iter().eq(expected), "{directory}: {sources:?}");
+            .collect::<Vec<_>>();
+        sources.sort_unstable();
+        assert_eq!(sources, expected, "{directory}");
+    }
+}
+
+#[test]
+fn a_workspace_and_its_member_can_be_built_from_one_scan() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    let store_path = temporary.path().join("workspace.sqlite");
+    let member = workspace.join("member");
+    write_buildable_crate(&workspace);
+    write_buildable_crate(&member);
+    write_generating_build_script(&member);
+    // 名前をディレクトリと変えると、Cargo はどちらのビルドでも同じ名前を報告する。
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='app-core'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app-core\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers=['member']\n\n[package]\nname='supervisor-fixture'\nversion='0.1.0'\nedition='2024'\n\n[dependencies]\napp-core={path='member'}\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app-core\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"supervisor-fixture\"\nversion = \"0.1.0\"\ndependencies = [\n \"app-core\",\n]\n",
+    )
+    .unwrap();
+    seed_safe_rust_scan(
+        &store_path,
+        &workspace.canonicalize().unwrap(),
+        "member/Cargo.toml",
+    );
+    for root in [&workspace, &member, &workspace] {
+        resolve_build(&store_path, root).code(0);
     }
 }
 

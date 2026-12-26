@@ -962,8 +962,8 @@ pub fn rust_build_protocol_events(
         .iter()
         .map(|node| (node.id.as_str(), node))
         .collect::<BTreeMap<_, _>>();
-    // The ID of an artifact has no build run. Another build of the same source keeps
-    // the node of the earlier build.
+    // The ID of an artifact has the build root but no build run. Another build of the
+    // same source keeps the node of the earlier build.
     let reuse_unchanged_artifact = |node: GraphNode| match existing_nodes.get(node.id.as_str()) {
         Some(existing)
             if existing.properties["build_provenance"]["source_root_digest"]
@@ -1074,6 +1074,7 @@ pub fn rust_build_protocol_events(
                 json!({
                     "observer": RUST_BUILD_OBSERVER,
                     "package_key": script.package_key,
+                    "root_in_scan": root_in_scan,
                     "logical_path": artifact.logical_path,
                     "artifact_digest": artifact.digest,
                     "profile_id": audit.profile_id,
@@ -1272,6 +1273,7 @@ pub fn rust_build_protocol_events(
                 json!({
                     "observer": RUST_BUILD_OBSERVER,
                     "package_key": observed.package_key,
+                    "root_in_scan": root_in_scan,
                     "logical_path": artifact.logical_path,
                     "artifact_digest": artifact.digest,
                     "profile_id": audit.profile_id,
