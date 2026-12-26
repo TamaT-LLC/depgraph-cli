@@ -3378,9 +3378,9 @@ export async function scan(
     if (extension === ".astro") astroSources.set(relative, source);
     const typeOnlyRanges = nativeTypeScript.typeOnlyDependencyRanges.get(relative) ?? [];
     const commentDependencies = nativeTypeScript.commentDependencies.get(relative) ?? [];
-    const extraction = typeOnlyRanges.length + commentDependencies.length === 0
-      ? precompilerExtractions.get(relative) ?? extractDependencies(file, relative, source, [], scannedCodeTokensByPath.get(relative))
-      : extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative), commentDependencies);
+    const cachedExtraction = typeOnlyRanges.length + commentDependencies.length === 0 ? precompilerExtractions.get(relative) : undefined;
+    const extraction = cachedExtraction
+      ?? extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative), commentDependencies);
     if (extraction.fallbackReason) {
       graph.addDiagnostic({
         severity: "warning",

@@ -497,8 +497,19 @@ function isEntirelyTypeOnlyExport(node: ExportDeclaration): boolean {
     && node.exportClause.elements.every((element) => element.isTypeOnly);
 }
 
-function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRange[] {
+function jsDocImportDependency(node: Node): CommentDependency[] {
+  if (!isJSDocImportTag(node) || !isStringLiteral(node.moduleSpecifier)) return [];
+  return [{ startOffset: node.pos, endOffset: node.moduleSpecifier.end, specifier: node.moduleSpecifier.text }];
+}
+
+interface SyntaxTypeDependencies {
+  ranges: TypeOnlyDependencyRange[];
+  jsDocImports: CommentDependency[];
+}
+
+function collectTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies {
   const ranges: TypeOnlyDependencyRange[] = [];
+  const jsDocImports: CommentDependency[] = [];
   const visited = new WeakSet<object>();
   const add = (node: Node, syntax: TypeOnlyDependencyRange["syntax"]): void => {
     ranges.push({
@@ -510,6 +521,7 @@ function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRan
   const visit = (node: Node): void => {
     if (visited.has(node)) return;
     visited.add(node);
+    jsDocImports.push(...jsDocImportDependency(node));
     if (node.kind === SyntaxKind.ImportType) {
       add(node, "import_type");
     } else if (node.kind === SyntaxKind.ImportDeclaration && isEntirelyTypeOnlyImport(node as ImportDeclaration)) {
@@ -529,7 +541,7 @@ function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRan
     });
   };
   visit(sourceFile);
-  return deduplicateTypeOnlyRanges(ranges);
+  return { ranges: deduplicateTypeOnlyRanges(ranges), jsDocImports };
 }
 
 /** A referenced path is relative to its file also when it does not start with a dot. */
@@ -543,22 +555,6 @@ function referencedPathDependencies(sourceFile: SourceFile): CommentDependency[]
     endOffset: end,
     specifier: referencedPathSpecifier(fileName),
   }));
-}
-
-function jsDocImportDependencies(sourceFile: SourceFile): CommentDependency[] {
-  const dependencies: CommentDependency[] = [];
-  const visited = new WeakSet<object>();
-  const visit = (node: Node): undefined => {
-    if (visited.has(node)) return;
-    visited.add(node);
-    if (isJSDocImportTag(node) && isStringLiteral(node.moduleSpecifier)) {
-      dependencies.push({ startOffset: node.pos, endOffset: node.moduleSpecifier.end, specifier: node.moduleSpecifier.text });
-    }
-    node.jsDoc?.forEach(visit);
-    node.forEachChild(visit);
-  };
-  if (sourceFile.text.includes("@import")) visit(sourceFile);
-  return dependencies;
 }
 
 function compareTypeOnlyRanges(left: TypeOnlyDependencyRange, right: TypeOnlyDependencyRange): number {
@@ -1001,15 +997,15 @@ async function analyzeTypeScriptProjectInner(
           result.moduleCallSpans.set(relativePath, []);
           result.typeUseSpans.set(relativePath, []);
           result.callSpans.set(relativePath, []);
-          result.commentDependencies.set(relativePath, [
-            ...referencedPathDependencies(sourceFile),
-            ...jsDocImportDependencies(sourceFile),
-          ]);
+          const commentDependencies = referencedPathDependencies(sourceFile);
+          result.commentDependencies.set(relativePath, commentDependencies);
           // The definition slice needs every inventory AST. Import-type ranges
           // remain an independent lexical refinement and can avoid traversing a
           // second time when the source has no possible import token.
           if ((sources.get(relativePath) ?? "").includes("import")) {
-            result.typeOnlyDependencyRanges.set(relativePath, typeOnlyDependencyRanges(sourceFile));
+            const { ranges, jsDocImports } = collectTypeDependencies(sourceFile);
+            result.typeOnlyDependencyRanges.set(relativePath, ranges);
+            commentDependencies.push(...jsDocImports);
           }
         }
       }

@@ -37,7 +37,8 @@ pub(super) fn extract(text: &str) -> Result<Vec<String>> {
 
 fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
     for (index, token) in tokens.iter().enumerate() {
-        if index > 0 && tokens[index - 1].punct(b'.') {
+        let follows = |punct| index > 0 && tokens[index - 1].punct(punct);
+        if follows(b'.') {
             continue;
         }
         let rest = &tokens[index + 1..];
@@ -53,7 +54,7 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
             }
             continue;
         }
-        if jsdoc && !(import && index > 0 && tokens[index - 1].punct(b'@')) {
+        if jsdoc && !(import && follows(b'@')) {
             continue;
         }
         if import && let Some(Token::Literal(value)) = rest.first() {
@@ -239,11 +240,9 @@ fn referenced_path(comment: &str) -> Option<String> {
         .trim_start()
         .strip_prefix("<reference")?;
     let (_, value) = attributes.split_once("path")?;
-    let value = value.trim_start().strip_prefix('=')?.trim_start();
-    let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\''))?;
-    let (path, _) = value[1..].split_once(quote)?;
+    let path = super::quoted_value(value.trim_start().strip_prefix('=')?)?;
     Some(if path.starts_with(['.', '/']) {
-        path.to_owned()
+        path
     } else {
         format!("./{path}")
     })
