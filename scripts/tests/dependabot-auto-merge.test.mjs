@@ -153,7 +153,8 @@ for (const [name, overrides] of [
 
 test("holds unless the CI head is the only commit", () => {
   const other = commit(bump("1.2.3", "1.2.4"), { sha: "b".repeat(40) });
-  for (const commits of [[other], [other, commit(bump("1.2.3", "2.0.0"))]]) {
+  const head = commit(bump("1.2.3", "1.2.4"));
+  for (const commits of [[other], [other, head], [head, other]]) {
     assertHolds({ commits }, /is not the only commit of pull request 7/);
   }
 });

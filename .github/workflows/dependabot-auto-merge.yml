@@ -60,7 +60,7 @@ jobs:
             | [.[:$start][] | capture("^(Bumps|Updates) .* from (?<from>\\S+) to (?<to>\\S+?)\\.?$") | [.from, .to] | map(major)] as $updates
             | ($updates | length) > 0
               and ($updates | length) == ($metadata | values("- dependency-name: ") | length)
-              and ($updates | all(length == 2 and .[0] == .[1]))
+              and ($updates | all(.[0] == .[1]))
               and ($updates | map(.[1]) | sort) == ($metadata | values("  dependency-version: ") | map(major) | sort)
               and ($metadata | all(endswith("version-update:semver-major") | not))
           ' <<<"$commits")"
