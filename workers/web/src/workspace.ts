@@ -2,10 +2,10 @@ import path from "node:path";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
-import { parsePnpmPattern } from "./pnpm-scalar";
-import { pnpmWorkspacePackages } from "./pnpm-workspace";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
+import { parsePnpmPattern } from "./pnpm-scalar";
+import { pnpmWorkspacePackages } from "./pnpm-workspace";
 
 export interface PackageRecord {
   absolutePath: string;
