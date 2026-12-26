@@ -13,8 +13,8 @@ use crate::output::{
     print_dependency_structured, print_graph_page, print_graph_structured, print_unresolved_items,
 };
 use crate::service::{
-    canonical_directory, cli_snapshot_selector, graph_snapshot_request,
-    repository_relative_cli_input, snapshot_read_service, store_path,
+    InvocationStore, canonical_directory, cli_snapshot_selector, graph_snapshot_request,
+    repository_relative_cli_input,
 };
 use anyhow::{Context, Result};
 use depgraph_core::service::{
@@ -395,7 +395,7 @@ fn completed_snapshot(
 pub(crate) fn deleted_impact(args: DeletedImpactArgs, store: Option<PathBuf>) -> Result<u8> {
     let filters = args.filters.into_filters()?;
     let root = canonical_directory(std::env::current_dir()?)?;
-    let service = snapshot_read_service(&root, &store_path(store, &root)?)?;
+    let service = InvocationStore::select(store, &root)?.read_service(&root)?;
     let cancellation = CancellationToken::new();
     let mut base = completed_snapshot(&service, &args.base_scan_id, &cancellation)?;
     let result = if let Some(id) = args.target_scan_id {
@@ -553,8 +553,8 @@ pub(crate) fn query(
         json,
     } = args;
     let repository_root = canonical_directory(std::env::current_dir()?)?;
-    let store_path = store_path(store, &repository_root)?;
-    let service = snapshot_read_service(&repository_root, &store_path)?;
+    let service =
+        InvocationStore::select(store, &repository_root)?.read_service(&repository_root)?;
     let query_file = file
         .map(|path| repository_relative_cli_input(&path))
         .transpose()?;

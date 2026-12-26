@@ -314,6 +314,8 @@ pub struct DepgraphServiceConfig {
     store_parent_identity: Option<crate::service_repository::RepositoryFileIdentity>,
     capabilities: DepgraphCapabilitySet,
     limits: DepgraphServiceLimits,
+    dedicated_store_reads: bool,
+    enclosing_build_base: bool,
 }
 
 /// Opaque server-side seal for one exact repository root.
@@ -384,7 +386,41 @@ impl DepgraphServiceConfig {
             store_parent_identity,
             capabilities,
             limits,
+            dedicated_store_reads: false,
+            enclosing_build_base: false,
         })
+    }
+
+    /// Let reads follow the only scan root of a dedicated Store.
+    ///
+    /// For a caller whose user named the Store explicitly and whose repository
+    /// root is only the working directory. A Store that records more than one
+    /// scan root stays bound to this configuration's root. Hosts that serve one
+    /// fixed repository, such as the MCP server, must leave this off.
+    #[must_use]
+    pub const fn with_dedicated_store_reads(mut self) -> Self {
+        self.dedicated_store_reads = true;
+        self
+    }
+
+    pub(crate) const fn dedicated_store_reads(&self) -> bool {
+        self.dedicated_store_reads
+    }
+
+    /// Let a build use a current scan whose root encloses this configuration's root.
+    ///
+    /// For the CLI, where the user names one package of a scanned monorepo as
+    /// the build target. Hosts that serve one fixed repository, such as the MCP
+    /// server and its operation runner, must leave this off: the enclosing scan
+    /// belongs to a repository they cannot otherwise read.
+    #[must_use]
+    pub const fn with_enclosing_build_base(mut self) -> Self {
+        self.enclosing_build_base = true;
+        self
+    }
+
+    pub(crate) const fn enclosing_build_base(&self) -> bool {
+        self.enclosing_build_base
     }
 
     #[must_use]

@@ -28,6 +28,7 @@ mod read;
 mod read_cache;
 mod records;
 mod retention;
+mod root_notation;
 mod runtime;
 mod schema;
 mod snapshot;
@@ -77,6 +78,7 @@ use read::{
 pub use read_cache::enable_read_cache;
 pub use records::*;
 pub use retention::inspect_store_metadata_read_only;
+use root_notation::RootNotations;
 pub use runtime::{
     PreparedRuntimeImport, RuntimeEdgeContext, RuntimeImportRecoveryIdentity, RuntimeImportResult,
     RuntimeSessionDelta, RuntimeSessionRecord, runtime_context_for_edge,
@@ -594,10 +596,36 @@ impl Store {
         if !canonical_root.is_absolute() || self.snapshot_roots_json.is_some() {
             bail!("invalid snapshot root binding");
         }
-        self.snapshot_roots_json = Some(serde_json::to_string(&Self::repository_roots(
-            canonical_root,
-        )?)?);
+        self.snapshot_roots_json =
+            Some(self.recorded_roots_json(&RootNotations::of(canonical_root)?)?);
         Ok(())
+    }
+
+    /// スキャンした root の配下にある対象のために、検索先をその root に固定する。
+    /// 対象が root と同じでも配下でもなければ、固定せずに `false` を返す。
+    pub fn try_restrict_to_enclosing_scan_root(
+        &mut self,
+        scan_id: &str,
+        canonical_target: &Path,
+    ) -> Result<bool> {
+        let recorded: Option<String> = self
+            .connection
+            .query_row("SELECT root FROM scans WHERE id=?1", [scan_id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(recorded) = recorded else {
+            return Ok(false);
+        };
+        // 記録されたパスは開かず、対象の祖先と照合する。パスの成分で比べる
+        // ため、`/repo` と `/repo-other` も区別できる。
+        for ancestor in canonical_target.ancestors() {
+            if Self::matches_recorded_root(ancestor, &recorded)? {
+                self.restrict_snapshot_reads_to_root(ancestor)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 明示的に選択された専用 Store の履歴を、移動済みの root でも読める
@@ -667,42 +695,29 @@ impl Store {
 
     /// Store と daemon の記録で同じ root の表記だけを受け入れる。
     pub fn matches_recorded_root(canonical_root: &Path, recorded: &str) -> Result<bool> {
-        Ok(Self::repository_roots(canonical_root)?
-            .iter()
-            .any(|root| root == recorded))
+        Ok(RootNotations::of(canonical_root)?.matches(recorded))
     }
 
-    fn repository_roots(canonical_root: &Path) -> Result<Vec<String>> {
-        let root = canonical_root
-            .to_str()
-            .context("repository root is not UTF-8")?;
-        // 旧 Store には OS の別表記で保存された root もある。DB 上の
-        // 任意のパスは開かず、設定から導けて実体が一致する表記だけを許す。
-        let mut roots = vec![root.to_owned()];
-        let alias = if cfg!(target_os = "macos") {
-            root.strip_prefix("/private/")
-                .map(|rest| format!("/{rest}"))
-        } else if cfg!(windows) {
-            root.strip_prefix(r"\\?\UNC\")
-                .map(|rest| format!(r"\\{rest}"))
-                .or_else(|| root.strip_prefix(r"\\?\").map(str::to_owned))
-        } else {
-            None
-        };
-        if let Some(alias) = alias
-            && Path::new(&alias)
-                .canonicalize()
-                .is_ok_and(|path| path == canonical_root)
-        {
-            roots.push(alias);
+    /// SQL で照合する表記の JSON 配列。短縮名が混ざる表記は、実際に記録された
+    /// ものだけを文字列のまま照合して加える。
+    fn recorded_roots_json(&self, notations: &RootNotations) -> Result<String> {
+        let mut roots = notations.roots().map(str::to_owned).collect::<Vec<_>>();
+        if notations.has_short_names() {
+            let mut query = self.connection.prepare("SELECT DISTINCT root FROM scans")?;
+            for recorded in query.query_map([], |row| row.get::<_, String>(0))? {
+                let recorded = recorded?;
+                if !roots.contains(&recorded) && notations.matches(&recorded) {
+                    roots.push(recorded);
+                }
+            }
         }
-        Ok(roots)
+        Ok(serde_json::to_string(&roots)?)
     }
 
     /// 差分の適用は Store 全体の current を基準にする。他のリポジトリ
     /// に切り替わっていたら、過去の親を再利用せず全体解析に戻す。
     pub fn current_incremental_base_for_root(&self, root: &Path) -> Result<Option<String>> {
-        let roots = serde_json::to_string(&Self::repository_roots(&root.canonicalize()?)?)?;
+        let roots = self.recorded_roots_json(&RootNotations::of(&root.canonicalize()?)?)?;
         let selected = self
             .connection
             .query_row(
@@ -1442,6 +1457,10 @@ impl Store {
         if identity.is_some() && self.legacy_scan_operation_candidate_exists()? {
             bail!("legacy scan operation staging must be reconciled before new operation scans");
         }
+        // root の所属はスキャン時に確定させる。照会時に解決し直すと、後から
+        // 置かれた symlink の先に履歴が移る。存在しない root は渡された表記で残す。
+        let canonical_root = root.canonicalize();
+        let root = canonical_root.as_deref().unwrap_or(root);
         let parent_snapshot_id = self.current_snapshot_id()?;
         let tx = self.connection.transaction()?;
         if let Some(identity) = identity {
@@ -6768,6 +6787,193 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn scans_record_the_canonical_root_for_any_notation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        for name in ["alpha", "alpha-other", "bravo"] {
+            std::fs::create_dir(base.join(name))?;
+        }
+        // Windows の `\\?\` 付きのパスは `..` を解釈しないため、元の表記から作る。
+        let recorded = temp.path().join("bravo").join("..").join("alpha");
+        let mut store = Store::open(temp.path().join("store.sqlite"))?;
+        store.start_scan("alpha", &recorded, false)?;
+        for event in empty_scan_events("alpha") {
+            store.ingest_event(&event)?;
+        }
+        store.finish_scan("alpha", "completed", None, true)?;
+        assert_eq!(
+            store.scan("alpha")?.context("scan")?.root,
+            base.join("alpha").to_str().context("UTF-8")?
+        );
+        let snapshot = store.current_snapshot_id()?.context("current")?;
+        assert_eq!(
+            store.current_incremental_base_for_root(&base.join("alpha"))?,
+            Some(snapshot.clone())
+        );
+        assert_eq!(
+            store.current_incremental_base_for_root(&base.join("bravo"))?,
+            None
+        );
+        for (name, expected) in [
+            ("alpha", Some(&snapshot)),
+            ("alpha-other", None),
+            ("bravo", None),
+        ] {
+            let mut reader = Store::open_read_only(temp.path().join("store.sqlite"))?;
+            reader.restrict_snapshot_reads_to_root(&base.join(name))?;
+            assert_eq!(reader.current_snapshot_id()?.as_ref(), expected, "{name}");
+        }
+
+        // 正規の表記で再スキャンしても、同じ root の切り替えとして退避しない。
+        store.start_scan("rescan", &base.join("alpha"), false)?;
+        for event in empty_scan_events("rescan") {
+            store.ingest_event(&event)?;
+        }
+        store.finish_scan("rescan", "completed", None, true)?;
+        assert_eq!(store.latest_successful_id()?.as_deref(), Some("rescan"));
+        assert!(!table_exists(
+            &store.connection,
+            "displaced_repository_currents"
+        )?);
+        Ok(())
+    }
+
+    /// 記録したパスが後から別のディレクトリを指しても、履歴の所属は変わらない。
+    #[cfg(unix)]
+    #[test]
+    fn recorded_roots_do_not_follow_symlinks_placed_after_the_scan() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (alpha, bravo) = (base.join("alpha"), base.join("bravo"));
+        std::fs::create_dir(&alpha)?;
+        std::fs::create_dir_all(bravo.join("app"))?;
+        let path = base.join("store.sqlite");
+        let mut store = Store::open(&path)?;
+        let scan = |store: &mut Store, id: &str, root: &Path| -> Result<String> {
+            store.start_scan(id, root, false)?;
+            for event in empty_scan_events(id) {
+                store.ingest_event(&event)?;
+            }
+            store.finish_scan(id, "completed", None, true)?;
+            store.current_snapshot_id()?.context("current")
+        };
+        let snapshot = scan(&mut store, "alpha", &alpha)?;
+        assert_eq!(
+            store.current_incremental_base_for_root(&alpha)?.as_ref(),
+            Some(&snapshot)
+        );
+
+        std::fs::rename(&alpha, base.join("alpha-moved"))?;
+        std::os::unix::fs::symlink(&bravo, &alpha)?;
+        assert_eq!(alpha.canonicalize()?, bravo);
+
+        assert_eq!(store.current_incremental_base_for_root(&bravo)?, None);
+        assert_eq!(store.current_incremental_base_for_root(&alpha)?, None);
+        let recorded = alpha.to_str().context("UTF-8")?;
+        assert!(!Store::matches_recorded_root(&bravo, recorded)?);
+        let mut reader = Store::open_read_only(&path)?;
+        reader.restrict_snapshot_reads_to_root(&bravo)?;
+        assert_eq!(reader.current_snapshot_id()?, None);
+        assert!(reader.completed_snapshot(&snapshot)?.is_none());
+        assert!(reader.scan("alpha")?.is_none());
+        for target in [&bravo, &bravo.join("app")] {
+            let mut reader = Store::open_read_only(&path)?;
+            assert!(!reader.try_restrict_to_enclosing_scan_root("alpha", target)?);
+        }
+
+        // 差し替え先のスキャンは別 root への切り替えとして、元の履歴を退避する。
+        scan(&mut store, "bravo", &bravo)?;
+        let displaced: String = store.connection.query_row(
+            "SELECT scan_id FROM displaced_repository_currents",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(displaced, "alpha");
+        Ok(())
+    }
+
+    /// 旧表記のまま記録された root を、DB のパスを開かずに照合する。
+    #[test]
+    fn recorded_short_names_select_only_their_own_root() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        for (id, root) in [
+            ("short", r"C:\Users\RUNNER~1\repo"),
+            ("mixed", r"\\?\C:\Users\RUNNER~1\repo"),
+            ("foreign", r"C:\Users\RUNNER~2\repo"),
+        ] {
+            start_scan_with_recorded_notation(&mut store, id, Path::new(root))?;
+        }
+        let root = r"\\?\C:\Users\runneradmin\repo";
+        let short = r"\\?\C:\Users\RUNNER~1\repo";
+        for (short, expected) in [(Some(short), true), (None, false)] {
+            store.snapshot_roots_json =
+                Some(store.recorded_roots_json(&RootNotations::windows(root, short))?);
+            assert_eq!(store.scan("short")?.is_some(), expected, "{short:?}");
+            assert_eq!(store.scan("mixed")?.is_some(), expected, "{short:?}");
+            assert!(store.scan("foreign")?.is_none(), "{short:?}");
+        }
+        Ok(())
+    }
+
+    /// 追加の表記がなければ、root の固定で履歴を走査しない。
+    #[test]
+    fn recorded_roots_are_only_searched_for_distinct_short_names() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        let root = r"\\?\C:\Users\runneradmin\repo";
+        let short = r"\\?\C:\Users\RUNNER~1\repo";
+        let recorded = r"C:\Users\RUNNER~1\repo";
+        start_scan_with_recorded_notation(&mut store, "short", Path::new(recorded))?;
+        let roots = |short| -> Result<Vec<String>> {
+            let notations = RootNotations::windows(root, Some(short));
+            Ok(serde_json::from_str(
+                &store.recorded_roots_json(&notations)?,
+            )?)
+        };
+        let derived = [root, r"C:\Users\runneradmin\repo"];
+        assert_eq!(roots(short)?, [derived[0], derived[1], recorded]);
+        assert_eq!(roots(root)?, derived);
+
+        // scans を読めない状態にして、走査の有無を直接確かめる。
+        store
+            .connection
+            .execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE scans RENAME TO hidden_scans;")?;
+        assert!(roots(short).is_err());
+        assert_eq!(roots(root)?, derived);
+        Ok(())
+    }
+
+    #[test]
+    fn enclosing_scan_root_accepts_descendants_by_path_component() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        for name in ["repo/apps/web", "repo-other", "foreign"] {
+            std::fs::create_dir_all(base.join(name))?;
+        }
+        let path = base.join("store.sqlite");
+        let mut writer = Store::open(&path)?;
+        writer.start_scan("base", &base.join("repo"), false)?;
+        writer.start_scan("foreign", &base.join("foreign"), false)?;
+        for (target, inside) in [
+            ("repo", true),
+            ("repo/apps/web", true),
+            ("repo-other", false),
+            ("foreign", false),
+            ("", false),
+        ] {
+            let mut reader = Store::open_read_only(&path)?;
+            let bound = reader.try_restrict_to_enclosing_scan_root("base", &base.join(target))?;
+            assert_eq!(bound, inside, "{target}");
+            assert_eq!(reader.snapshot_roots_json.is_some(), inside, "{target}");
+            assert!(reader.scan("base")?.is_some(), "{target}");
+            // 固定した後は、対象の親としてスキャンした root だけが見える。
+            assert_eq!(reader.scan("foreign")?.is_none(), inside, "{target}");
+        }
+        let mut reader = Store::open_read_only(&path)?;
+        assert!(!reader.try_restrict_to_enclosing_scan_root("missing", &base.join("repo"))?);
+        Ok(())
+    }
+
     const ROOT_NOTATIONS: [(&str, &str); 2] = [("plain", "/repo"), ("slash", "/repo/")];
 
     /// 同じ root の 2 表記と、現在の Store を占める別 root を持つ旧 Store。
@@ -6932,11 +7138,22 @@ mod tests {
         Ok(())
     }
 
+    /// 旧 Store と同じく、渡された表記のまま root を記録したスキャンを始める。
+    fn start_scan_with_recorded_notation(store: &mut Store, id: &str, root: &Path) -> Result<()> {
+        store.start_scan(id, root, false)?;
+        let updated = store.connection.execute(
+            "UPDATE scans SET root=?2 WHERE id=?1",
+            params![id, root.to_str().context("UTF-8")?],
+        )?;
+        assert_eq!(updated, 1);
+        Ok(())
+    }
+
     /// 昇格で current の root が変わらなくても、その root の退避行は残さない。
     fn assert_same_root_promotion_retires(current: &Path, stale: &Path) -> Result<()> {
         let mut store = Store::open_in_memory()?;
         let scan = |store: &mut Store, id: &str, root: &Path| -> Result<()> {
-            store.start_scan(id, root, false)?;
+            start_scan_with_recorded_notation(store, id, root)?;
             for event in empty_scan_events(id) {
                 store.ingest_event(&event)?;
             }
@@ -7000,7 +7217,7 @@ mod tests {
         let legacy = Path::new("/").join(canonical.strip_prefix("/private")?);
         let mut store = Store::open_in_memory()?;
         let mut scan = |id: &str, root: &Path| -> Result<(String, Vec<String>)> {
-            store.start_scan(id, root, false)?;
+            start_scan_with_recorded_notation(&mut store, id, root)?;
             for event in empty_scan_events(id) {
                 store.ingest_event(&event)?;
             }
