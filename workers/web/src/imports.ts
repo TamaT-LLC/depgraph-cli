@@ -3433,14 +3433,14 @@ export class ModuleResolver {
   }
 
   /**
-   * A path from the project root starts at the directory of the Astro config, at
-   * the package of the source, or at the repository root.
+   * A path from the project root starts at the directory of the Astro config or
+   * at the package of the source, whichever is closer, or at the repository root.
    */
   #projectRootImportBase(specifier: string, sourceFile: string): string {
     const roots = [
       this.#astroProjectRoot(path.dirname(sourceFile)),
       packageCountingFile(this.#workspace, sourceFile).absolutePath,
-    ].filter((root) => root !== null);
+    ].filter((root) => root !== null).sort((left, right) => right.length - left.length);
     return roots
       .map((root) => path.resolve(root, `.${specifier}`))
       .find((base) => this.#resolveFileBase(base, new Set(), 0, true, false).length > 0)

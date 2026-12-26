@@ -2965,8 +2965,8 @@ fn quoted_value(value: &str) -> Option<String> {
 }
 
 /// The unit of the file that a path from the project root, such as `/src/a.ts`,
-/// names. The worker looks in the directory of the Astro config, in the package
-/// of the source, then in the repository root. The plan does not know which
+/// names. The worker looks in the directory of the Astro config and in the package
+/// of the source, the closer one first, then in the repository root. The plan does not know which
 /// directory above the source the worker takes, so the unit is unknown when they
 /// lead to different ones.
 fn project_root_import_owner(

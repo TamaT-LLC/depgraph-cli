@@ -3989,6 +3989,9 @@ test("Astro processed scripts and template expressions reach the files they load
     "packages/docs/package.json": JSON.stringify({ name: "@site/docs", version: "1.0.0", dependencies: { astro: "7.5.3" } }),
     "packages/docs/public/analytics.js": "",
     "packages/docs/src/scripts/entry.ts": 'import "/shared/setup";\n',
+    // The root is also an Astro project, but the package is closer to its own source.
+    "astro.config.mjs": "export default {};\n",
+    "src/scripts/entry.ts": "export {};\n",
     "shared/setup.ts": "export {};\n",
     // This manifest only configures its directory.
     "packages/docs/src/pages/package.json": JSON.stringify({ type: "module" }),

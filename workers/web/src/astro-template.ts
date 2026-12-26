@@ -30,8 +30,8 @@ interface Collector extends AstroTemplateSources {
 const UNPROCESSED_SCRIPT_ANCESTORS: ReadonlySet<string> = new Set(["svg", "noscript", "template"]);
 /** Astro bundles neither remote scripts nor files of `public/`. `/src/` is a path from the project root. */
 const UNBUNDLED_SCRIPT_SOURCE = /^(?:\/(?!src\/)|https?:|data:|$)/iu;
-/** Captures the slash of a closing tag, and the name. A quoted value or an expression can contain `>`. */
-const COMMENT_OR_TAG = /<!--.*?-->|<(\/?)([a-z][\w.:-]*)(?:"[^"]*"|'[^']*'|\{[^}]*\}|[^"'{}>])*>/gisu;
+/** Captures the slash of a closing tag, and the name. A quoted value can contain `>`. */
+const COMMENT_OR_TAG = /<!--.*?-->|<(\/?)([a-z][\w.:-]*)(?:"[^"]*"|'[^']*'|[^"'>])*>/gisu;
 const MODULE_LOAD_KEYWORD = /\b(?:import|export|require)\b/u;
 /** The property of an attribute that holds its code. */
 const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], "name" | "value">> = {
@@ -134,16 +134,24 @@ function unprocessedAncestors(node: AstroNode, ancestors: readonly ElementNode[]
   return node.type === "element" && UNPROCESSED_SCRIPT_ANCESTORS.has(node.name) ? [...ancestors, node] : ancestors;
 }
 
+/** Leaves out expressions from the innermost, because their code can contain tags as text. */
+function withoutExpressions(markup: string): string {
+  const outer = markup.replace(/\{[^{}]*\}/gu, "");
+  return outer === markup ? markup : withoutExpressions(outer);
+}
+
 /**
  * Whether the element ends before the script. When a child has no closing tag,
  * the compiler puts what follows the element below that child.
  */
 function endsBefore({ source, sourceOffset }: Collector, element: ElementNode, script: ElementNode): boolean {
-  const between = source.slice(sourceOffset(startByteOffset(element)) + 1, sourceOffset(startByteOffset(script)));
-  const tags = [...between.matchAll(COMMENT_OR_TAG)]
+  // The compiler gives the first element of a file the offset after its `<`.
+  const start = source.lastIndexOf("<", sourceOffset(startByteOffset(element)));
+  const markup = source.slice(start, sourceOffset(startByteOffset(script)));
+  const tags = [...withoutExpressions(markup).matchAll(COMMENT_OR_TAG)]
     .filter(([tag, , name]) => name?.toLowerCase() === element.name && !tag.endsWith("/>"));
   const closing = tags.filter(([, slash]) => slash === "/");
-  return closing.length > tags.length - closing.length;
+  return closing.length === tags.length - closing.length;
 }
 
 /** The compiler cuts the end of `raw` by what decoding HTML entities removes, so the source gives the end. */
