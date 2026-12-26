@@ -339,6 +339,18 @@ pub(crate) fn has_moved(connection: &Connection) -> Option<bool> {
     (status == ffi::SQLITE_OK).then_some(moved != 0)
 }
 
+/// Opens the file of `connection` again, or answers `None` when it has none or
+/// its path may name another file by now.
+pub(crate) fn open_same_file<T>(
+    connection: &Connection,
+    open: impl FnOnce(&str) -> anyhow::Result<T>,
+) -> Option<T> {
+    let path = connection.path().filter(|path| !path.is_empty())?;
+    let opened = open(path).ok()?;
+    // Only a check after the opening shows which file was opened.
+    (has_moved(connection) == Some(false)).then_some(opened)
+}
+
 /// The store path of a connection that may use the cache, or `None` when the
 /// cache is disabled, the store is in memory, or the connection can write.
 fn cacheable_path(connection: &Connection) -> Option<PathBuf> {

@@ -808,6 +808,9 @@ fn target_required_features(table: Option<&toml::map::Map<String, Value>>) -> Ve
     features
 }
 
+// The key of the Rust checkpoint counts these files also when Git ignores them:
+// `files_that_cargo_finds` in crates/depgraph-core/src/rust_unit_inputs.rs has to
+// know every place that is looked at here.
 fn discover_implicit_targets(
     document: &ManifestDocument,
     kind: &str,

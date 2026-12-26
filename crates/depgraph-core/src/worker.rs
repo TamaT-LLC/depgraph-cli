@@ -3,6 +3,7 @@ use std::{
     ffi::{OsStr, OsString},
     future::Future,
     io::{BufWriter, Cursor, Read, Write},
+    ops::Range,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -3247,67 +3248,62 @@ pub(crate) fn replay_analysis_checkpoint_raw(
         crate::analysis_checkpoint::RawCheckpointEvents::Values(events) => {
             replay_analysis_checkpoint(events, spec, root, scan_id, config)
         }
-        raw @ crate::analysis_checkpoint::RawCheckpointEvents::RawArray { .. } => {
+        crate::analysis_checkpoint::RawCheckpointEvents::RawArray { bytes, events } => {
             let line_limit = config.max_protocol_line_bytes.min(MAX_EVENT_LINE_BYTES);
             let new_scan_id_len = json_string_byte_len(scan_id)?;
             let mut total_bytes = 0_usize;
             let mut budget_exceeded = false;
-            let elements = raw
-                .raw_elements()
-                .context("analysis checkpoint raw events array is malformed")?;
-            let decoded = elements.enumerate().map_while(|(index, item)| {
-                let line_number = index + 1;
-                let elem = match item {
-                    Ok(elem) => elem,
-                    Err(error) => {
-                        return Some((
-                            line_number,
-                            DecodedProtocolLine::Malformed(error.to_string()),
-                        ));
-                    }
-                };
-                let mut event: ProtocolEvent = match serde_json::from_slice(elem) {
-                    Ok(event) => event,
-                    Err(error) => {
-                        return Some((
-                            line_number,
-                            DecodedProtocolLine::Malformed(error.to_string()),
-                        ));
-                    }
-                };
-                let old_scan_id_len = match json_string_byte_len(&event.common().scan_id) {
-                    Ok(len) => len,
-                    Err(error) => {
-                        return Some((
-                            line_number,
-                            DecodedProtocolLine::Malformed(error.to_string()),
-                        ));
-                    }
-                };
+            // The event as the worker would write it in this scan, and the
+            // length of its line.
+            let rebind = |element: &Range<usize>| -> Result<(ProtocolEvent, usize), String> {
+                let element = &bytes[element.clone()];
+                let mut event = serde_json::from_slice::<ProtocolEvent>(element)
+                    .map_err(|error| error.to_string())?;
+                let old_scan_id_len = json_string_byte_len(&event.common().scan_id)
+                    .map_err(|error| error.to_string())?;
                 set_protocol_event_scan_id(&mut event, scan_id);
-                let rebound_len = elem
+                let length = element
                     .len()
                     .saturating_add(new_scan_id_len)
                     .saturating_sub(old_scan_id_len);
-                total_bytes = total_bytes.saturating_add(rebound_len).saturating_add(1);
-                if total_bytes > config.max_protocol_bytes {
-                    budget_exceeded = true;
-                    return None;
-                }
-                if rebound_len > line_limit {
-                    return Some((line_number, DecodedProtocolLine::LineTooLong));
-                }
-                Some((line_number, DecodedProtocolLine::Event(event)))
-            });
-            let parsed = validate_parsed_protocol_events(
-                decoded,
-                scan_id,
-                spec.adapter.name(),
-                root,
-                line_limit,
-                spec.expected_version.as_deref(),
-                Some(spec.release_attested),
-                config.max_protocol_bytes,
+                Ok((event, length))
+            };
+            // The checks depend on every earlier event, but decoding one does
+            // not.
+            let parsed = depgraph_protocol::parallel::map_ahead(
+                &events.elements,
+                || (),
+                |(), element| rebind(element),
+                |rebound| {
+                    let decoded = rebound.enumerate().map_while(|(index, rebound)| {
+                        let line_number = index + 1;
+                        let (event, length) = match rebound {
+                            Ok(rebound) => rebound,
+                            Err(error) => {
+                                return Some((line_number, DecodedProtocolLine::Malformed(error)));
+                            }
+                        };
+                        total_bytes = total_bytes.saturating_add(length).saturating_add(1);
+                        if total_bytes > config.max_protocol_bytes {
+                            budget_exceeded = true;
+                            return None;
+                        }
+                        if length > line_limit {
+                            return Some((line_number, DecodedProtocolLine::LineTooLong));
+                        }
+                        Some((line_number, DecodedProtocolLine::Event(event)))
+                    });
+                    validate_parsed_protocol_events(
+                        decoded,
+                        scan_id,
+                        spec.adapter.name(),
+                        root,
+                        line_limit,
+                        spec.expected_version.as_deref(),
+                        Some(spec.release_attested),
+                        config.max_protocol_bytes,
+                    )
+                },
             );
             if budget_exceeded {
                 bail!("analysis checkpoint exceeds the worker output budget");

@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::{
     CoverageRecord, Store, ValidatedScan,
     read::{self, EVIDENCE},
-    read_cache::has_moved,
+    read_cache::open_same_file,
     row_scan::most_rows,
     snapshot::completed_snapshot_identity,
 };
@@ -192,11 +192,9 @@ impl Store {
     /// store has a file to open again.
     fn second_reader(&self) -> Option<Self> {
         let rows = most_rows(&self.connection, &EVIDENCE).ok()?;
-        let path = self.connection.path().filter(|path| !path.is_empty())?;
         let is_worthwhile = self.connection.is_autocommit() && thread_count(rows) > 1;
-        let reader = is_worthwhile.then(|| Self::open_read_only(path).ok())??;
-        // The path still names the file of this handle after it was opened.
-        (has_moved(&self.connection) == Some(false)).then_some(reader)
+        is_worthwhile
+            .then(|| open_same_file(&self.connection, |path| Self::open_read_only(path)))?
     }
 }
 

@@ -8,7 +8,7 @@ use crate::{
     CancellationToken, ChangedNodeMapping, ChangedSetImpactResult, DeletedImpactResult,
     DepgraphServiceError, DepgraphServiceResult, GitChange, GraphSnapshot, ImpactResult,
     RepositoryRelativePath,
-    analysis_plan::{REPOSITORY_ROOT, parent_directory},
+    analysis_plan::{REPOSITORY_ROOT, file_name, parent_directory},
     deleted_impact::deleted_path,
     query::PathStep,
     service_graph::check_impact_cancellation,
@@ -113,10 +113,6 @@ fn path_of(node: &NodeRecord) -> Option<&str> {
 fn fixture_path(path: &str) -> bool {
     path.split('/')
         .any(|part| matches!(part, "fixtures" | "testdata" | "__fixtures__"))
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// pytest は conftest.py を、import がなくても同じディレクトリ以下のテストすべてに適用する。

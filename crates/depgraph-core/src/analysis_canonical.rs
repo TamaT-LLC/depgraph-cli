@@ -980,15 +980,17 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct FrameworkLedgerEntry {
+pub(crate) struct FrameworkLedgerEntry {
     framework: String,
     required_capabilities: BTreeSet<String>,
     emitted_capabilities: BTreeSet<String>,
     status: String,
-    reasons: BTreeSet<String>,
+    pub(crate) reasons: BTreeSet<String>,
 }
 
-fn parse_framework_ledger(value: &Value) -> Result<BTreeMap<String, FrameworkLedgerEntry>> {
+pub(crate) fn parse_framework_ledger(
+    value: &Value,
+) -> Result<BTreeMap<String, FrameworkLedgerEntry>> {
     let text = value.as_str().context("framework ledger is missing")?;
     let entries: Vec<FrameworkLedgerEntry> = serde_json::from_str(text)?;
     let mut result = BTreeMap::new();

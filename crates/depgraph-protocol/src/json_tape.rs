@@ -229,7 +229,8 @@ fn is_written_as_hex(high: u8, low: u8) -> bool {
 }
 
 /// The number of bytes before the first quote, backslash or control character.
-fn plain_length(text: &[u8]) -> usize {
+#[must_use]
+pub fn plain_length(text: &[u8]) -> usize {
     let is_special = |byte: &u8| *byte < 0x20 || *byte == b'"' || *byte == b'\\';
     let mut length = 0;
     // Testing a whole block without leaving early lets the compiler use

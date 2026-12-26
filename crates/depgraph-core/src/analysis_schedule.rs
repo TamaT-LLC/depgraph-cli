@@ -31,6 +31,7 @@ use crate::{
         prepare_scan_cache_with, verify_inputs_against_preflight_witness,
     },
     repository_inventory::build_repository_file_inventory,
+    rust_unit_inputs::{current_rust_input_digest, is_rust_input_digest},
     scan::ScanCacheMode,
     worker::{
         AdapterKind, WorkerSpec, probe_worker_version_with_cancellation_and_memo,
@@ -318,6 +319,20 @@ impl AnalysisInputProof {
         &self.expected_content_digest
     }
 
+    fn matches(
+        &self,
+        root: &Path,
+        store_path: Option<&Path>,
+        validation: AnalysisInputValidation,
+    ) -> bool {
+        match validation {
+            AnalysisInputValidation::Reuse => self.matches_before_reuse(root, store_path),
+            AnalysisInputValidation::CheckpointWrite => {
+                self.matches_checkpoint_write(root, store_path)
+            }
+        }
+    }
+
     /// Validate the repository content once before any checkpoint can be
     /// reused. All units share the result to avoid hashing the repository once
     /// per queued item.
@@ -463,12 +478,21 @@ pub(crate) async fn prepare_analysis_schedule(
                 }
                 input_proof.is_some()
             };
+        let rust_inputs = (adapter == AdapterKind::Rust
+            && context.cache_mode == ScanCacheMode::Enabled)
+            .then(|| {
+                let known = preflight_inventory.as_ref();
+                current_rust_input_digest(context.root, store_path, known)
+            })
+            .flatten();
         // Source batches use their context fingerprint and execution digest,
-        // never this whole-repository cache key. Preparing it would hash the
-        // runtime and probe its version again for no reusable result. Keep the
-        // per-unit execution/input checks and the scan's postflight proof.
+        // and the Rust unit its own inputs, never this whole-repository cache
+        // key. Preparing it would hash the runtime and probe its version again
+        // for no reusable result. Keep the per-unit execution/input checks and
+        // the scan's postflight proof.
         let cache = if context.cache_mode == ScanCacheMode::Enabled
             && !(supports_units && supports_batches)
+            && rust_inputs.is_none()
         {
             match prepare_scan_cache_with(
                 context.tool_fingerprints,
@@ -494,19 +518,22 @@ pub(crate) async fn prepare_analysis_schedule(
         let execution_digest = execution_digest(context, &spec, profile_plan_id);
         if !supports_units {
             let unit_id = format!("{}:repository", adapter.name());
-            let checkpoint_key = cache
-                .as_ref()
-                .and_then(|plan| plan.semantic.as_ref())
-                .zip(execution_digest.as_ref())
-                .map(|(cache, execution)| UnitCheckpointKey {
-                    unit_id: unit_id.clone(),
-                    input_digest: cache.key.clone(),
-                    execution_digest: execution.clone(),
-                    root_digest: root_digest(context.root),
-                    reference_digest: None,
-                    lockfile_digest: None,
-                    declaration_digest: None,
-                });
+            let input_digest = rust_inputs.or_else(|| {
+                let semantic = cache.as_ref()?.semantic.as_ref()?;
+                Some(semantic.key.clone())
+            });
+            let checkpoint_key =
+                input_digest
+                    .zip(execution_digest.as_ref())
+                    .map(|(input_digest, execution)| UnitCheckpointKey {
+                        unit_id: unit_id.clone(),
+                        input_digest,
+                        execution_digest: execution.clone(),
+                        root_digest: root_digest(context.root),
+                        reference_digest: None,
+                        lockfile_digest: None,
+                        declaration_digest: None,
+                    });
             work.push(AnalysisWorkItem {
                 read_witness: None,
                 key_parts: BTreeMap::new(),
@@ -1588,14 +1615,8 @@ fn validate_work_inputs_with_execution_digest(
                 .and_then(|request| request["context_fingerprint"].as_str())
                 == Some(key.input_digest.as_str());
         return request_matches
-            && input_proof.is_some_and(|proof| match validation {
-                AnalysisInputValidation::Reuse => {
-                    proof.matches_before_reuse(context.root, store_path)
-                }
-                AnalysisInputValidation::CheckpointWrite => {
-                    proof.matches_checkpoint_write(context.root, store_path)
-                }
-            });
+            && input_proof
+                .is_some_and(|proof| proof.matches(context.root, store_path, validation));
     }
     if item.spec.adapter == AdapterKind::Go
         && item
@@ -1607,15 +1628,7 @@ fn validate_work_inputs_with_execution_digest(
         let Some(input_proof) = input_proof else {
             return false;
         };
-        let input_matches = match validation {
-            AnalysisInputValidation::Reuse => {
-                input_proof.matches_before_reuse(context.root, store_path)
-            }
-            AnalysisInputValidation::CheckpointWrite => {
-                input_proof.matches_checkpoint_write(context.root, store_path)
-            }
-        };
-        if !input_matches {
+        if !input_proof.matches(context.root, store_path, validation) {
             return false;
         }
         let Some(unit_id) = item
@@ -1633,6 +1646,18 @@ fn validate_work_inputs_with_execution_digest(
                 ) == key.input_digest
             })
         });
+    }
+    if is_rust_input_digest(&key.input_digest) {
+        // While the repository is still the one of the preflight, its files
+        // need not be read again.
+        let known = input_proof.and_then(|proof| {
+            let inventory = proof.preflight_witness.as_ref()?;
+            proof
+                .matches(context.root, store_path, validation)
+                .then_some(inventory)
+        });
+        let observed = current_rust_input_digest(context.root, store_path, known);
+        return observed.as_ref() == Some(&key.input_digest);
     }
     matches!(
         prepare_scan_cache_with(

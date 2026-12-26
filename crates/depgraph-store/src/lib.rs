@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 mod analysis_coverage;
 mod analysis_dependency_coverage;
+mod background_checkpoint;
 mod build;
 mod cache;
 mod diff;
@@ -44,6 +45,7 @@ mod snapshot_changes;
 mod validation;
 
 pub use analysis_coverage::aggregate_analysis_coverage;
+use background_checkpoint::BackgroundCheckpoints;
 use build::{
     merge_build_delta, union_coverage, validate_build_union, validate_delta_attempt_metadata,
 };
@@ -424,6 +426,7 @@ pub struct Store {
     snapshot_roots_json: Option<String>,
     prospective_identity_cache: RefCell<Option<CachedProspectiveIdentity>>,
     health_node_facts: RefCell<Option<health_dependency::CachedHealthNodeFacts>>,
+    background_checkpoints: Option<BackgroundCheckpoints>,
 }
 
 impl Store {
@@ -440,6 +443,7 @@ impl Store {
             snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
+            background_checkpoints: None,
         };
         store.migrate()?;
         Ok(store)
@@ -478,6 +482,7 @@ impl Store {
             snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
+            background_checkpoints: None,
         };
         let current = store.schema_version()?;
         if !(minimum_schema..=maximum_schema).contains(&current) {
@@ -496,6 +501,7 @@ impl Store {
             snapshot_roots_json: None,
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
+            background_checkpoints: None,
         };
         store.migrate()?;
         Ok(store)
@@ -1561,6 +1567,7 @@ impl Store {
         tx.prepare_cached("UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1")?
             .execute([scan_id])?;
         tx.commit()?;
+        self.request_background_checkpoint();
         Ok(())
     }
 
@@ -2592,6 +2599,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.request_background_checkpoint();
         Ok(FinishedScan {
             completed_snapshot_id,
             promoted,

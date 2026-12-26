@@ -3,17 +3,22 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{BufWriter, Write},
+    panic::resume_unwind,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
+use depgraph_protocol::parallel::joined;
 use depgraph_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::{JoinError, JoinSet, LocalKey},
+};
 
 use crate::analysis_read_witness::{
     ReadWitnessState, bind_declarations, lockfile_bound, refresh_index, stage,
@@ -30,7 +35,9 @@ use crate::{
     },
     cache::ToolFingerprintMemo,
     cancellation::CancellationToken,
-    config::Config,
+    config::{Config, ScanConfig},
+    repository_inventory::{InventoryFilter, SCAN_FILTER},
+    rust_unit_inputs::include_targets_are_unchanged,
     scan::ScanCacheMode,
     worker::{
         AdapterKind, GO_BUILD_CACHE_ENV, WEB_SCAN_CACHE_ENV, WorkerEvents, WorkerOutput,
@@ -586,7 +593,7 @@ pub(crate) async fn execute_analysis_units<F, V>(
 ) -> Result<AnalysisExecutionProgress>
 where
     F: FnMut(&mut Store, &str, WorkerOutput) -> Result<bool>,
-    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool,
+    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool + Send + Sync,
 {
     execute_analysis_units_with_retained_typed(store, context, work, consume, validate_inputs, &[])
         .await
@@ -611,7 +618,7 @@ pub(crate) async fn execute_analysis_units_with_retained_typed<F, V>(
 ) -> Result<AnalysisExecutionProgress>
 where
     F: FnMut(&mut Store, &str, WorkerOutput) -> Result<bool>,
-    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool,
+    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool + Send + Sync,
 {
     let clock = MonotonicAnalysisClock;
     let verify_checkpoints = std::env::var("DEPGRAPH_VERIFY_CHECKPOINTS").as_deref() == Ok("1");
@@ -643,6 +650,66 @@ struct RunningUnit {
     started: Option<Instant>,
 }
 
+impl RunningUnit {
+    fn waiting(index: usize, item: &AnalysisWorkItem) -> Self {
+        Self {
+            index,
+            unit_id: item.unit_id.clone(),
+            adapter: item.spec.adapter,
+            started: None,
+        }
+    }
+}
+
+/// What the task of a unit did.
+enum UnitTaskResult {
+    Run {
+        output: WorkerOutput,
+        started: Instant,
+        finished: Instant,
+    },
+    Replay(UnitReplay),
+    /// The unit has to run: its checkpoint cannot be used, or only shows what
+    /// the output of the run has to be.
+    NotReplayed {
+        expected_digest: Option<String>,
+    },
+}
+
+/// A stored result that takes the place of a run.
+struct UnitReplay {
+    output: WorkerOutput,
+    reusability: CheckpointReusability,
+    diagnosis: AnalysisUnitDiagnosis,
+}
+
+/// Reads the checkpoint of `item` and checks it like the output of a worker.
+fn replay_unit(
+    item: &AnalysisWorkItem,
+    checkpoints: &UnitCheckpointStore,
+    root: &Path,
+    scan_id: &str,
+    config: &ScanConfig,
+) -> Option<UnitReplay> {
+    let raw = checkpoints
+        .read_raw(item.checkpoint_key.as_ref()?)
+        .ok()
+        .flatten()?;
+    let output = replay_analysis_checkpoint_raw(raw, &item.spec, root, scan_id, config).ok()?;
+    validate_unit_output(item, &output, true).ok()?;
+    if item.spec.adapter == AdapterKind::Rust
+        && !include_targets_are_unchanged(root, &output.events)
+    {
+        return None;
+    }
+    let (reusability, diagnosis) = assess_output(item.request.as_ref(), &output);
+    reusability.reusable().then_some(UnitReplay {
+        output,
+        reusability,
+        diagnosis,
+    })
+}
+
 #[derive(Default)]
 struct ExecutionOptions<'a> {
     retained_typed: &'a [TypedReferenceFingerprint],
@@ -660,21 +727,19 @@ async fn execute_analysis_units_with_clock<F, V>(
 ) -> Result<AnalysisExecutionProgress>
 where
     F: FnMut(&mut Store, &str, WorkerOutput) -> Result<bool>,
-    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool,
+    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool + Send + Sync,
 {
     let AnalysisExecutionContext {
         root,
-        scan_id,
         config,
         cache_mode,
         cancellation,
-        tool_fingerprints,
+        ..
     } = *context;
-    let runtime_versions = tool_fingerprints.runtime_version_cache();
     let checkpoints = if cache_mode == ScanCacheMode::Enabled {
         store.database_path().and_then(|path| {
             match UnitCheckpointStore::open(&path, config.scan.max_protocol_bytes) {
-                Ok(checkpoints) => Some(checkpoints),
+                Ok(checkpoints) => Some(Arc::new(checkpoints)),
                 Err(error) => {
                     tracing::warn!(%error, "analysis checkpoints unavailable; continuing without reuse");
                     None
@@ -684,22 +749,8 @@ where
     } else {
         None
     };
-    struct CheckpointPruneGuard<'a> {
-        checkpoints: Option<&'a UnitCheckpointStore>,
-        dirty: bool,
-    }
-    impl Drop for CheckpointPruneGuard<'_> {
-        fn drop(&mut self) {
-            if self.dirty
-                && let Some(checkpoints) = self.checkpoints
-                && let Err(error) = checkpoints.prune()
-            {
-                tracing::warn!(%error, "analysis checkpoint directory could not be pruned");
-            }
-        }
-    }
-    let mut prune_guard = CheckpointPruneGuard {
-        checkpoints: checkpoints.as_ref(),
+    let checkpoint_pruning = CheckpointPruneGuard {
+        checkpoints: checkpoints.clone(),
         dirty: false,
     };
     let budget = AnalysisBudget::start(config.scan.total_budget_seconds, clock);
@@ -708,16 +759,10 @@ where
     // One build cache serves every package-scoped Go unit of this scan, and one
     // directory the Web units, which prepare the same context files. Both are
     // removed with the scan; other units never see them.
-    let scan_cache_env =
-        |item: &AnalysisWorkItem, binding: &Option<ReferenceBinding>| match item.spec.adapter {
-            AdapterKind::Go if binding.is_some() => Some(GO_BUILD_CACHE_ENV),
-            AdapterKind::Web if item.request.is_some() => Some(WEB_SCAN_CACHE_ENV),
-            _ => None,
-        };
     let scan_caches = work
         .iter()
         .zip(&reference_bindings)
-        .filter_map(|(item, binding)| scan_cache_env(item, binding))
+        .filter_map(|(item, binding)| scan_cache_env(item, binding.as_ref()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .filter_map(|env| {
@@ -730,7 +775,7 @@ where
             Some((env, cache?))
         })
         .collect::<BTreeMap<_, _>>();
-    let mut progress = AnalysisExecutionProgress {
+    let progress = AnalysisExecutionProgress {
         units: work
             .iter()
             .map(|item| AnalysisUnitProgress {
@@ -754,379 +799,656 @@ where
         stop_reason: None,
     };
     publish_progress(&progress);
-    let mut shared_inventory: Option<Arc<Vec<u8>>> = None;
-    let mut go_inventory: Option<Arc<Vec<u8>>> = None;
-    let mut pending = work.into_iter().enumerate().collect::<VecDeque<_>>();
-    let slots = UnitSlots::new(config.scan.max_concurrent_units);
-    let (start_notices, mut noticed_starts) = mpsc::unbounded_channel();
-    let mut running = JoinSet::new();
-    let mut running_units = BTreeMap::new();
-    // What the Store takes at each index: `None` for a unit that never started
-    // because the scan was cancelled first.
-    let mut ready =
-        BTreeMap::<usize, Option<(String, WorkerOutput, bool, Option<StagedUnitCheckpoint>)>>::new(
-        );
-    let mut next_ingest = 0;
-    let mut read_witness = ReadWitnessState::default();
-    let mut key_records = BTreeMap::<usize, UnitKeyRecord>::new();
-    // With DEPGRAPH_VERIFY_CHECKPOINTS=1 a checkpoint hit still runs: the
-    // fresh output is used and compared with the replayed one.
-    let mut replayed_digests = BTreeMap::new();
+    let (start_notices, noticed_starts) = mpsc::unbounded_channel();
+    let mut schedule = UnitSchedule {
+        context,
+        options,
+        clock,
+        validate_inputs,
+        checkpoints,
+        reference_bindings,
+        prerequisites,
+        scan_caches,
+        progress,
+        shared_inventory: None,
+        go_inventory: None,
+        pending: work.into_iter().enumerate().collect(),
+        not_replayed: BTreeMap::new(),
+        slots: UnitSlots::new(config.scan.max_concurrent_units),
+        start_notices,
+        noticed_starts,
+        running: JoinSet::new(),
+        running_units: BTreeMap::new(),
+        ready: BTreeMap::new(),
+        ingested: 0,
+        read_witness: ReadWitnessState::default(),
+        key_records: BTreeMap::new(),
+        replayed_digests: BTreeMap::new(),
+        checkpoint_pruning,
+    };
     loop {
         if cancellation.is_cancelled() {
-            // The results that wait still enter the Store: they belong to the
-            // partial attempt, and their failures are reported.
-            ready.extend(pending.drain(..).map(|(index, _)| (index, None)));
+            schedule.cancel_waiting_units();
         }
-        while let Some(result) = ready.remove(&next_ingest) {
-            slots.pass(next_ingest);
-            let Some((unit_id, output, reused, staged)) = result else {
-                progress.units[next_ingest].status = "cancelled".into();
-                publish_unit_progress(&progress, next_ingest);
-                next_ingest += 1;
-                continue;
-            };
-            read_witness.record_answers(next_ingest, reused, &output);
-            progress.units[next_ingest].protocol_events = output.events.len() as u64;
-            progress.units[next_ingest].loader =
-                loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>());
-            if let Some(bytes) = output.peak_memory_bytes {
-                progress.units[next_ingest]
-                    .loader
-                    .insert(WORKER_PEAK_MEMORY_KEY.to_owned(), bytes.to_string());
-            }
-            progress.units[next_ingest].failure_reason =
-                output.failure_kind.map(|kind| kind.as_str().to_owned());
-            let complete = consume(store, &unit_id, output)?;
-            // A replayed or staged stream the Store rejects is neither reused
-            // nor stored.
-            let not_stored = if !complete {
-                (reused || staged.is_some()).then_some("ingestion-failed")
-            } else if let (Some(checkpoints), Some(staged)) = (&checkpoints, staged) {
-                if cancellation.is_cancelled() {
-                    Some("cancelled")
-                } else if let Err(error) = checkpoints.commit_without_prune(staged) {
-                    tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
-                    Some("commit-failed")
-                } else {
-                    prune_guard.dirty = true;
-                    read_witness.publish_index(next_ingest, checkpoints);
-                    None
-                }
-            } else {
-                None
-            };
-            // The record follows the key this scan used, stored or replayed.
-            if let (true, None, Some(checkpoints), Some(record)) = (
-                complete,
-                not_stored,
-                &checkpoints,
-                key_records.remove(&next_ingest),
-            ) && checkpoints.read_unit_key_record(&record.unit).as_ref() != Some(&record)
-                && let Err(error) = checkpoints.write_unit_key_record(&record)
+        while let Some(result) = schedule.ready.remove(&schedule.ingested) {
+            let index = schedule.ingested;
+            schedule.slots.pass(index);
+            if let Some(UnitResult {
+                unit_id,
+                output,
+                reused,
+                staged,
+            }) = result
             {
-                tracing::warn!(unit_id, %error, "analysis unit key record could not be written");
-            }
-            if let (Some(reason), Some(diagnosis)) =
-                (not_stored, progress.units[next_ingest].diagnosis.as_mut())
-            {
-                diagnosis.checkpoint = format!("not-stored:{reason}");
-            }
-            if !complete && progress.units[next_ingest].failure_reason.is_none() {
-                progress.units[next_ingest].failure_reason = Some("ingestion-failed".to_owned());
-            }
-            progress.units[next_ingest].status = if cancellation.is_cancelled() {
-                "cancelled"
-            } else if complete {
-                "completed"
+                schedule.note_output(index, reused, &output);
+                let (complete, advanced) =
+                    schedule.work_beside(|| consume(store, &unit_id, output));
+                schedule.finish_ingestion(index, &unit_id, reused, staged, complete?);
+                advanced?;
             } else {
-                "failed"
+                schedule.slots.store_is_free();
+                schedule.progress.units[index].status = "cancelled".into();
+                publish_unit_progress(&schedule.progress, index);
             }
-            .into();
-            progress.units[next_ingest].reused = reused && complete;
-            publish_unit_progress(&progress, next_ingest);
-            tracing::info!(unit_id, complete, reused, "analysis unit finished");
-            next_ingest += 1;
+            schedule.ingested += 1;
             // The caller notices a cancellation only while this future waits.
             tokio::task::yield_now().await;
         }
         if budget.expired(clock) {
             cancellation.cancel_for_budget();
         }
-        // The slots make Store ingestion independent of worker timing without
-        // retaining outputs for the whole repository in memory.
-        while !cancellation.is_cancelled()
-            && let Some(position) = pending.iter().position(|(index, item)| {
-                prerequisites[*index].is_none_or(|previous| {
-                    previous < next_ingest
-                        || (ready.contains_key(&previous) && !starts_after_ingestion(item))
-                })
-            })
-            && slots.may_admit(pending[position].0)
-        {
-            let (index, mut item) = pending.remove(position).expect("the unit is pending");
-            let answers_lockfile_queries = read_witness.prepare_syntax(
-                index,
-                &mut item,
-                &pending,
-                &prerequisites,
-                checkpoints.as_ref(),
-            );
-            read_witness.bind_semantic(
-                index,
-                &mut item,
-                prerequisites[index],
-                checkpoints.as_ref(),
-            );
-            // After the lockfile binding: a probe list is chosen by whether
-            // the checkpoint of the complete key exists.
-            bind_declarations(&mut item, checkpoints.as_ref(), root);
-            bind_reference_fingerprints(
-                index,
-                &mut item,
-                &reference_bindings,
-                &progress,
-                options.retained_typed,
-            );
-            if let (Some(checkpoints), Some(key)) = (&checkpoints, &item.checkpoint_key)
-                && !answers_lockfile_queries
-                && lockfile_bound(&item)
-                && package_semantic_checkpoint_bound(&item)
-                && validate_inputs(&item, AnalysisInputValidation::Reuse)
-            {
-                let cached = checkpoints.read_raw(key).ok().flatten().and_then(|raw| {
-                    let output = replay_analysis_checkpoint_raw(
-                        raw,
-                        &item.spec,
-                        root,
-                        scan_id,
-                        &config.scan,
-                    )
-                    .ok()?;
-                    validate_unit_output(&item, &output, true).ok()?;
-                    let (reusability, diagnosis) = assess_output(item.request.as_ref(), &output);
-                    reusability
-                        .reusable()
-                        .then_some((output, reusability, diagnosis))
-                });
-                if let Some((output, ..)) = &cached
-                    && options.verify_checkpoints
-                {
-                    replayed_digests
-                        .insert(index, (key.clone(), verification_digest(&output.events)));
-                } else if let Some((output, reusability, mut diagnosis)) = cached {
-                    diagnosis.checkpoint = checkpoint_disposition(true, &reusability);
-                    progress.units[index].diagnosis = Some(diagnosis);
-                    refresh_index(&item, Some(checkpoints));
-                    if let Some(record) = key_record(&item) {
-                        key_records.insert(index, record);
-                    }
-                    slots.hold_result(index, output.memory_bytes());
-                    ready.insert(index, Some((item.unit_id, output, true, None)));
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-            }
-            let (inventory, go_excludes) =
-                if item.spec.adapter == AdapterKind::Go && !config.scan.exclude.is_empty() {
-                    (&mut go_inventory, config.scan.exclude.as_slice())
-                } else {
-                    (&mut shared_inventory, &[][..])
-                };
-            let inventory_bytes = match inventory.as_ref() {
-                Some(bytes) => Arc::clone(bytes),
-                None => {
-                    let bytes =
-                        Arc::new(crate::repository_inventory::serialize_repository_inventory(
-                            root,
-                            go_excludes,
-                        )?);
-                    *inventory = Some(Arc::clone(&bytes));
-                    bytes
-                }
-            };
-            let root = root.to_path_buf();
-            let scan_id = scan_id.to_owned();
-            let scan_config = config.scan.clone();
-            let profiles = config.profiles.clone();
-            let cancellation = cancellation.clone();
-            let runtime_versions = Arc::clone(&runtime_versions);
-            let scan_cache = scan_cache_env(&item, &reference_bindings[index])
-                .and_then(|env| Some((env, scan_caches.get(env)?.path().to_path_buf())));
-            let task_unit = RunningUnit {
-                index,
-                unit_id: item.unit_id.clone(),
-                adapter: item.spec.adapter,
-                started: None,
-            };
-            let slot = slots.admit(index);
-            let start_notices = start_notices.clone();
-            let task = running.spawn(async move {
-                if !slot.start(&cancellation).await {
-                    return None;
-                }
-                let started = Instant::now();
-                let _ = start_notices.send((tokio::task::id(), started));
-                let mut spec = item.spec.clone();
-                let inventory_file = (|| -> Result<_> {
-                    let mut file = tempfile::Builder::new().prefix("depgraph-unit-inventory-").tempfile()?;
-                    file.write_all(&inventory_bytes)?;
-                    file.flush()?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        file.as_file().set_permissions(std::fs::Permissions::from_mode(0o400))?;
-                    }
-                    Ok(file)
-                })();
-                let request_file = item
-                    .request
-                    .as_ref()
-                    .map(|request| -> Result<_> {
-                        let mut file = tempfile::Builder::new()
-                            .prefix("depgraph-analysis-unit-")
-                            .tempfile()?;
-                        let parent = file
-                            .path()
-                            .parent()
-                            .context("analysis request has no parent")?
-                            .canonicalize()?;
-                        if parent.starts_with(&root) {
-                            anyhow::bail!(
-                                "security policy violation: analysis request is inside scan root"
-                            );
-                        }
-                        {
-                            let mut writer = BufWriter::new(file.as_file_mut());
-                            serde_json::to_writer(&mut writer, request)?;
-                            writer.flush()?;
-                        }
-                        spec.leading_args.push("--analysis-unit".into());
-                        spec.leading_args.push(file.path().as_os_str().to_owned());
-                        Ok(file)
-                    })
-                    .transpose();
-                let files = inventory_file.and_then(|inventory| request_file.map(|request| (inventory, request)));
-                let mut output = match files {
-                    Ok((inventory_file, request_file)) => {
-                        let inventory = inventory_file.path().to_path_buf();
-                        let mut output = execute_worker_unit(
-                            spec,
-                            WorkerUnitInput {
-                                root,
-                                scan_id,
-                                config: scan_config,
-                                profiles,
-                                cancellation,
-                                inventory,
-                                scan_cache,
-                                runtime_versions: Some(runtime_versions),
-                            },
-                        )
-                        .await;
-                        if !inventory_unchanged(inventory_file.path(), &inventory_bytes) {
-                            output.error = Some("security policy violation: worker changed its repository inventory".into());
-                            output.failure_kind = Some(crate::worker::WorkerFailureKind::MalformedProtocol);
-                            output.security_violation = true;
-                            output.events.clear();
-                        }
-                        drop(request_file);
-                        output
-                    }
-                    Err(error) => WorkerOutput {
-                        adapter: spec.adapter,
-                        events: WorkerEvents::default(),
-                        stderr: String::new(),
-                        stderr_truncated: false,
-                        error: Some(error.to_string()),
-                        failure_kind: Some(crate::worker::WorkerFailureKind::Other),
-                        security_violation: crate::worker::is_security_error(&error.to_string()),
-                        peak_memory_bytes: None,
-                    },
-                };
-                if let Err(error) = validate_unit_output(&item, &output, false) {
-                    output.error = Some(format!("security policy violation: {error}"));
-                    output.failure_kind = Some(crate::worker::WorkerFailureKind::MalformedProtocol);
-                    output.security_violation = true;
-                    output.events.clear();
-                }
-                slot.finish(output.memory_bytes());
-                Some((item, output, started, Instant::now()))
-            });
-            running_units.insert(task.id(), task_unit);
-        }
-        if ready.contains_key(&next_ingest) {
+        schedule.prepare_units()?;
+        if schedule.ready.contains_key(&schedule.ingested) {
             continue;
         }
-        let result = loop {
-            tokio::select! {
-                biased;
-                Some((task_id, started)) = noticed_starts.recv() => {
-                    // The notice of a unit that finished right away may come late.
-                    let Some(unit) = running_units.get_mut(&task_id) else {
-                        continue;
-                    };
-                    unit.started = Some(started);
-                    progress.units[unit.index].status = "running".into();
-                    publish_unit_progress(&progress, unit.index);
-                    tracing::info!(unit_id = unit.unit_id, "analysis unit started");
+        match schedule.next_task().await {
+            Some(result) => schedule.finish_task(result)?,
+            None if cancellation.is_cancelled() && schedule.has_waiting_units() => {}
+            None => break,
+        }
+    }
+    let mut progress = schedule.progress;
+    if cancellation.is_cancelled() {
+        progress.stop_reason = Some(
+            if cancellation.is_budget_exhausted() {
+                "total-budget-exceeded"
+            } else {
+                "cancelled"
+            }
+            .into(),
+        );
+    }
+    publish_progress(&progress);
+    Ok(progress)
+}
+
+/// Drops the checkpoints that no longer count once all are written.
+struct CheckpointPruneGuard {
+    checkpoints: Option<Arc<UnitCheckpointStore>>,
+    dirty: bool,
+}
+impl Drop for CheckpointPruneGuard {
+    fn drop(&mut self) {
+        if self.dirty
+            && let Some(checkpoints) = &self.checkpoints
+            && let Err(error) = checkpoints.prune()
+        {
+            tracing::warn!(%error, "analysis checkpoint directory could not be pruned");
+        }
+    }
+}
+
+/// What the Store takes of a unit.
+struct UnitResult {
+    unit_id: String,
+    output: WorkerOutput,
+    reused: bool,
+    staged: Option<StagedUnitCheckpoint>,
+}
+
+/// `None` for a unit that never started because the scan was cancelled first.
+type UnitTask = Option<(AnalysisWorkItem, UnitTaskResult)>;
+type UnitTaskJoin = std::result::Result<(tokio::task::Id, UnitTask), JoinError>;
+
+/// The task-local values that the steps of a schedule read.
+struct ScheduleTaskLocals {
+    progress: Option<AnalysisProgressObserver>,
+    placement: Option<AnalysisProgressPlacement>,
+    inventory_filter: Option<InventoryFilter>,
+}
+
+impl ScheduleTaskLocals {
+    fn current() -> Self {
+        Self {
+            progress: ANALYSIS_PROGRESS.try_with(Clone::clone).ok(),
+            placement: ANALYSIS_PROGRESS_PLACEMENT.try_with(Clone::clone).ok(),
+            inventory_filter: SCAN_FILTER.try_with(Clone::clone).ok(),
+        }
+    }
+
+    /// Runs `run` on another thread as if it ran in the task.
+    fn scope<T>(self, run: impl FnOnce() -> T) -> T {
+        fn with<V: 'static, T>(
+            key: &'static LocalKey<V>,
+            value: Option<V>,
+            run: impl FnOnce() -> T,
+        ) -> T {
+            match value {
+                Some(value) => key.sync_scope(value, run),
+                None => run(),
+            }
+        }
+        with(&ANALYSIS_PROGRESS, self.progress, || {
+            with(&ANALYSIS_PROGRESS_PLACEMENT, self.placement, || {
+                with(&SCAN_FILTER, self.inventory_filter, run)
+            })
+        })
+    }
+}
+
+/// The units of one executor: which wait, which run, and what waits for the
+/// Store. Its steps never touch the Store, so they go on while the Store takes
+/// a result, see [`UnitSchedule::work_beside`].
+struct UnitSchedule<'a, V> {
+    // Dropped first: a task may still use the caches of the scan.
+    running: JoinSet<UnitTask>,
+    running_units: BTreeMap<tokio::task::Id, RunningUnit>,
+    context: &'a AnalysisExecutionContext<'a>,
+    options: ExecutionOptions<'a>,
+    clock: &'a dyn AnalysisClock,
+    validate_inputs: V,
+    checkpoints: Option<Arc<UnitCheckpointStore>>,
+    reference_bindings: Vec<Option<ReferenceBinding>>,
+    prerequisites: Vec<Option<usize>>,
+    scan_caches: BTreeMap<&'static str, ScanBuildCache>,
+    progress: AnalysisExecutionProgress,
+    shared_inventory: Option<Arc<Vec<u8>>>,
+    go_inventory: Option<Arc<Vec<u8>>>,
+    pending: VecDeque<(usize, AnalysisWorkItem)>,
+    /// Units whose checkpoint turned out to be unusable. They are prepared and
+    /// run their worker.
+    not_replayed: BTreeMap<usize, AnalysisWorkItem>,
+    slots: UnitSlots,
+    start_notices: mpsc::UnboundedSender<(tokio::task::Id, Instant)>,
+    noticed_starts: mpsc::UnboundedReceiver<(tokio::task::Id, Instant)>,
+    /// What the Store takes at each index: `None` for a unit that never started
+    /// because the scan was cancelled first.
+    ready: BTreeMap<usize, Option<UnitResult>>,
+    /// How many units are finished: the Store has taken their result, and its
+    /// answer is noted.
+    ingested: usize,
+    read_witness: ReadWitnessState,
+    key_records: BTreeMap<usize, UnitKeyRecord>,
+    /// With DEPGRAPH_VERIFY_CHECKPOINTS=1 a checkpoint hit still runs: the
+    /// fresh output is used and compared with the replayed one.
+    replayed_digests: BTreeMap<usize, (UnitCheckpointKey, String)>,
+    checkpoint_pruning: CheckpointPruneGuard,
+}
+
+impl<V> UnitSchedule<'_, V>
+where
+    V: Fn(&AnalysisWorkItem, AnalysisInputValidation) -> bool + Send + Sync,
+{
+    /// The results that wait still enter the Store: they belong to the partial
+    /// attempt, and their failures are reported.
+    fn cancel_waiting_units(&mut self) {
+        let waiting = self.pending.drain(..).map(|(index, _)| index);
+        let not_replayed = std::mem::take(&mut self.not_replayed).into_keys();
+        self.ready
+            .extend(waiting.chain(not_replayed).map(|index| (index, None)));
+    }
+
+    fn has_waiting_units(&self) -> bool {
+        !self.pending.is_empty() || !self.not_replayed.is_empty()
+    }
+
+    fn note_start(&mut self, (task_id, started): (tokio::task::Id, Instant)) {
+        // The notice of a unit that finished right away may come late.
+        let Some(unit) = self.running_units.get_mut(&task_id) else {
+            return;
+        };
+        unit.started = Some(started);
+        self.progress.units[unit.index].status = "running".into();
+        publish_unit_progress(&self.progress, unit.index);
+        tracing::info!(unit_id = unit.unit_id, "analysis unit started");
+    }
+
+    fn note_output(&mut self, index: usize, reused: bool, output: &WorkerOutput) {
+        self.read_witness.record_answers(index, reused, output);
+        let unit = &mut self.progress.units[index];
+        unit.protocol_events = output.events.len() as u64;
+        unit.loader =
+            loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>());
+        if let Some(bytes) = output.peak_memory_bytes {
+            unit.loader
+                .insert(WORKER_PEAK_MEMORY_KEY.to_owned(), bytes.to_string());
+        }
+        unit.failure_reason = output.failure_kind.map(|kind| kind.as_str().to_owned());
+    }
+
+    /// Records what the Store made of a result, and publishes its checkpoint.
+    fn finish_ingestion(
+        &mut self,
+        index: usize,
+        unit_id: &str,
+        reused: bool,
+        staged: Option<StagedUnitCheckpoint>,
+        complete: bool,
+    ) {
+        let Self {
+            context: AnalysisExecutionContext { cancellation, .. },
+            checkpoints,
+            progress,
+            read_witness,
+            key_records,
+            checkpoint_pruning,
+            ..
+        } = self;
+        // A replayed or staged stream the Store rejects is neither reused
+        // nor stored.
+        let not_stored = if !complete {
+            (reused || staged.is_some()).then_some("ingestion-failed")
+        } else if let (Some(checkpoints), Some(staged)) = (&checkpoints, staged) {
+            if cancellation.is_cancelled() {
+                Some("cancelled")
+            } else if let Err(error) = checkpoints.commit_without_prune(staged) {
+                tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
+                Some("commit-failed")
+            } else {
+                checkpoint_pruning.dirty = true;
+                read_witness.publish_index(index, checkpoints);
+                None
+            }
+        } else {
+            None
+        };
+        // The record follows the key this scan used, stored or replayed.
+        if let (true, None, Some(checkpoints), Some(record)) = (
+            complete,
+            not_stored,
+            &checkpoints,
+            key_records.remove(&index),
+        ) && checkpoints.read_unit_key_record(&record.unit).as_ref() != Some(&record)
+            && let Err(error) = checkpoints.write_unit_key_record(&record)
+        {
+            tracing::warn!(unit_id, %error, "analysis unit key record could not be written");
+        }
+        let unit = &mut progress.units[index];
+        if let (Some(reason), Some(diagnosis)) = (not_stored, unit.diagnosis.as_mut()) {
+            diagnosis.checkpoint = format!("not-stored:{reason}");
+        }
+        if !complete && unit.failure_reason.is_none() {
+            unit.failure_reason = Some("ingestion-failed".to_owned());
+        }
+        unit.status = if cancellation.is_cancelled() {
+            "cancelled"
+        } else if complete {
+            "completed"
+        } else {
+            "failed"
+        }
+        .into();
+        unit.reused = reused && complete;
+        publish_unit_progress(progress, index);
+        tracing::info!(unit_id, complete, reused, "analysis unit finished");
+    }
+
+    /// Prepares and starts the units that may go ahead. The slots make Store
+    /// ingestion independent of worker timing without retaining the outputs of
+    /// the whole repository in memory.
+    fn prepare_units(&mut self) -> Result<()> {
+        while !self.context.cancellation.is_cancelled() {
+            if let Some((index, item)) = self.not_replayed.pop_first() {
+                self.start_worker(index, item)?;
+            } else if let Some((index, item, checkpoints)) = self.next_unit() {
+                match checkpoints {
+                    Some(checkpoints) => self.start_replay(index, item, checkpoints),
+                    None => self.start_worker(index, item)?,
                 }
-                result = running.join_next_with_id() => break result,
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first waiting unit that may go ahead, bound to what its key needs of
+    /// the units before it, and the checkpoints that hold its result if they do.
+    fn next_unit(&mut self) -> Option<(usize, AnalysisWorkItem, Option<Arc<UnitCheckpointStore>>)> {
+        let next_ingest = self.slots.next_ingest();
+        let position = self.pending.iter().position(|(index, item)| {
+            self.prerequisites[*index].is_none_or(|previous| {
+                previous < self.ingested
+                    || (!starts_after_ingestion(item)
+                        && (previous < next_ingest || self.ready.contains_key(&previous)))
+            })
+        })?;
+        if !self.slots.may_admit(self.pending[position].0) {
+            return None;
+        }
+        let (index, mut item) = self.pending.remove(position)?;
+        let checkpoints = self.checkpoints.as_deref();
+        let answers_lockfile_queries = self.read_witness.prepare_syntax(
+            index,
+            &mut item,
+            &self.pending,
+            &self.prerequisites,
+            checkpoints,
+        );
+        self.read_witness
+            .bind_semantic(index, &mut item, self.prerequisites[index], checkpoints);
+        // After the lockfile binding: a probe list is chosen by whether the
+        // checkpoint of the complete key exists.
+        bind_declarations(&mut item, checkpoints, self.context.root);
+        bind_reference_fingerprints(
+            index,
+            &mut item,
+            &self.reference_bindings,
+            &self.progress,
+            self.options.retained_typed,
+        );
+        let has_checkpoint = |checkpoints: &&Arc<UnitCheckpointStore>| {
+            !answers_lockfile_queries
+                && lockfile_bound(&item)
+                && package_semantic_checkpoint_bound(&item)
+                && (item.checkpoint_key.as_ref()).is_some_and(|key| checkpoints.contains(key))
+                && (self.validate_inputs)(&item, AnalysisInputValidation::Reuse)
+        };
+        let checkpoints = self.checkpoints.as_ref().filter(has_checkpoint).cloned();
+        Some((index, item, checkpoints))
+    }
+
+    fn start_replay(
+        &mut self,
+        index: usize,
+        item: AnalysisWorkItem,
+        checkpoints: Arc<UnitCheckpointStore>,
+    ) {
+        let task_unit = RunningUnit::waiting(index, &item);
+        let slot = self.slots.admit_replay(index);
+        let root = self.context.root.to_path_buf();
+        let scan_id = self.context.scan_id.to_owned();
+        let scan_config = self.context.config.scan.clone();
+        let cancellation = self.context.cancellation.clone();
+        let verify_checkpoints = self.options.verify_checkpoints;
+        let task = self.running.spawn(async move {
+            if !slot.start(&cancellation).await {
+                return None;
+            }
+            let replay = tokio::task::spawn_blocking(move || {
+                let replay = replay_unit(&item, &checkpoints, &root, &scan_id, &scan_config);
+                (item, replay)
+            });
+            let (item, replay) = match replay.await {
+                Ok(replay) => replay,
+                Err(error) => resume_unwind(error.into_panic()),
+            };
+            let result = match replay {
+                Some(replay) if !verify_checkpoints => {
+                    slot.finish(replay.output.memory_bytes());
+                    UnitTaskResult::Replay(replay)
+                }
+                replay => UnitTaskResult::NotReplayed {
+                    expected_digest: replay
+                        .map(|replay| verification_digest(&replay.output.events)),
+                },
+            };
+            Some((item, result))
+        });
+        self.running_units.insert(task.id(), task_unit);
+    }
+
+    fn start_worker(&mut self, index: usize, item: AnalysisWorkItem) -> Result<()> {
+        let AnalysisExecutionContext {
+            root,
+            scan_id,
+            config,
+            cancellation,
+            ..
+        } = *self.context;
+        let (inventory, go_excludes) =
+            if item.spec.adapter == AdapterKind::Go && !config.scan.exclude.is_empty() {
+                (&mut self.go_inventory, config.scan.exclude.as_slice())
+            } else {
+                (&mut self.shared_inventory, &[][..])
+            };
+        let inventory_bytes = match inventory.as_ref() {
+            Some(bytes) => Arc::clone(bytes),
+            None => {
+                let bytes = Arc::new(crate::repository_inventory::serialize_repository_inventory(
+                    root,
+                    go_excludes,
+                )?);
+                *inventory = Some(Arc::clone(&bytes));
+                bytes
             }
         };
-        let Some(result) = result else {
-            if cancellation.is_cancelled() && !pending.is_empty() {
-                continue;
+        let root = root.to_path_buf();
+        let scan_id = scan_id.to_owned();
+        let scan_config = config.scan.clone();
+        let profiles = config.profiles.clone();
+        let cancellation = cancellation.clone();
+        let runtime_versions = self.context.tool_fingerprints.runtime_version_cache();
+        let scan_cache = scan_cache_env(&item, self.reference_bindings[index].as_ref())
+            .and_then(|env| Some((env, self.scan_caches.get(env)?.path().to_path_buf())));
+        let task_unit = RunningUnit::waiting(index, &item);
+        let slot = self.slots.admit(index);
+        let start_notices = self.start_notices.clone();
+        let task = self.running.spawn(async move {
+            if !slot.start(&cancellation).await {
+                return None;
             }
-            break;
+            let started = Instant::now();
+            let _ = start_notices.send((tokio::task::id(), started));
+            let mut spec = item.spec.clone();
+            let inventory_file = (|| -> Result<_> {
+                let mut file = tempfile::Builder::new()
+                    .prefix("depgraph-unit-inventory-")
+                    .tempfile()?;
+                file.write_all(&inventory_bytes)?;
+                file.flush()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.as_file()
+                        .set_permissions(std::fs::Permissions::from_mode(0o400))?;
+                }
+                Ok(file)
+            })();
+            let request_file = item
+                .request
+                .as_ref()
+                .map(|request| -> Result<_> {
+                    let mut file = tempfile::Builder::new()
+                        .prefix("depgraph-analysis-unit-")
+                        .tempfile()?;
+                    let parent = file
+                        .path()
+                        .parent()
+                        .context("analysis request has no parent")?
+                        .canonicalize()?;
+                    if parent.starts_with(&root) {
+                        anyhow::bail!(
+                            "security policy violation: analysis request is inside scan root"
+                        );
+                    }
+                    {
+                        let mut writer = BufWriter::new(file.as_file_mut());
+                        serde_json::to_writer(&mut writer, request)?;
+                        writer.flush()?;
+                    }
+                    spec.leading_args.push("--analysis-unit".into());
+                    spec.leading_args.push(file.path().as_os_str().to_owned());
+                    Ok(file)
+                })
+                .transpose();
+            let files = inventory_file
+                .and_then(|inventory| request_file.map(|request| (inventory, request)));
+            let mut output = match files {
+                Ok((inventory_file, request_file)) => {
+                    let inventory = inventory_file.path().to_path_buf();
+                    let mut output = execute_worker_unit(
+                        spec,
+                        WorkerUnitInput {
+                            root,
+                            scan_id,
+                            config: scan_config,
+                            profiles,
+                            cancellation,
+                            inventory,
+                            scan_cache,
+                            runtime_versions: Some(runtime_versions),
+                        },
+                    )
+                    .await;
+                    if !inventory_unchanged(inventory_file.path(), &inventory_bytes) {
+                        output.error = Some(
+                            "security policy violation: worker changed its repository inventory"
+                                .into(),
+                        );
+                        output.failure_kind =
+                            Some(crate::worker::WorkerFailureKind::MalformedProtocol);
+                        output.security_violation = true;
+                        output.events.clear();
+                    }
+                    drop(request_file);
+                    output
+                }
+                Err(error) => WorkerOutput {
+                    adapter: spec.adapter,
+                    events: WorkerEvents::default(),
+                    stderr: String::new(),
+                    stderr_truncated: false,
+                    error: Some(error.to_string()),
+                    failure_kind: Some(crate::worker::WorkerFailureKind::Other),
+                    security_violation: crate::worker::is_security_error(&error.to_string()),
+                    peak_memory_bytes: None,
+                },
+            };
+            if let Err(error) = validate_unit_output(&item, &output, false) {
+                output.error = Some(format!("security policy violation: {error}"));
+                output.failure_kind = Some(crate::worker::WorkerFailureKind::MalformedProtocol);
+                output.security_violation = true;
+                output.events.clear();
+            }
+            slot.finish(output.memory_bytes());
+            Some((
+                item,
+                UnitTaskResult::Run {
+                    output,
+                    started,
+                    finished: Instant::now(),
+                },
+            ))
+        });
+        self.running_units.insert(task.id(), task_unit);
+        Ok(())
+    }
+
+    /// Takes note of what a task did, and keeps what the Store takes of it.
+    fn finish_task(&mut self, result: UnitTaskJoin) -> Result<()> {
+        let (task_id, result) = match result {
+            Ok((task_id, done)) => (task_id, Ok(done)),
+            Err(error) => (error.id(), Err(error)),
         };
-        let task_id = result
-            .as_ref()
-            .map_or_else(|error| error.id(), |(task_id, _)| *task_id);
         let RunningUnit {
             index,
             unit_id,
             adapter,
             started,
-        } = running_units
+        } = self
+            .running_units
             .remove(&task_id)
             .context("analysis task has no owning unit")?;
-        let (mut item, mut output) = match result {
-            Ok((_, None)) => {
-                ready.insert(index, None);
-                continue;
+        let result = match result {
+            Ok(None) => None,
+            Ok(Some((item, UnitTaskResult::NotReplayed { expected_digest }))) => {
+                if let (Some(expected), Some(key)) = (expected_digest, &item.checkpoint_key) {
+                    self.replayed_digests.insert(index, (key.clone(), expected));
+                }
+                self.not_replayed.insert(index, item);
+                return Ok(());
             }
-            Ok((_, Some((item, output, started, finished)))) => {
-                progress.units[index].duration_ms = run_millis(clock, started, finished);
-                publish_unit_progress(&progress, index);
-                (item, output)
+            Ok(Some((item, UnitTaskResult::Replay(replay)))) => {
+                Some(self.finish_replay(index, item, replay))
+            }
+            Ok(Some((
+                item,
+                UnitTaskResult::Run {
+                    output,
+                    started,
+                    finished,
+                },
+            ))) => {
+                self.note_duration(index, started, finished);
+                publish_unit_progress(&self.progress, index);
+                Some(self.finish_run(index, item, output)?)
             }
             Err(error) => {
                 if let Some(started) = started {
-                    progress.units[index].duration_ms = run_millis(clock, started, Instant::now());
+                    self.note_duration(index, started, Instant::now());
                 }
-                let output = WorkerOutput {
-                    adapter,
-                    events: WorkerEvents::default(),
-                    stderr: String::new(),
-                    stderr_truncated: false,
-                    error: Some(format!("analysis unit task failed: {error}")),
-                    failure_kind: Some(if error.is_panic() {
-                        crate::worker::WorkerFailureKind::TaskPanic
-                    } else {
-                        crate::worker::WorkerFailureKind::Cancelled
-                    }),
-                    security_violation: false,
-                    peak_memory_bytes: None,
-                };
-                progress.units[index].diagnosis = Some(AnalysisUnitDiagnosis {
+                self.progress.units[index].diagnosis = Some(AnalysisUnitDiagnosis {
                     checkpoint: "not-stored:worker-failed".into(),
                     ..AnalysisUnitDiagnosis::default()
                 });
-                ready.insert(index, Some((unit_id, output, false, None)));
-                continue;
+                Some(UnitResult {
+                    unit_id,
+                    output: failed_task_output(adapter, &error),
+                    reused: false,
+                    staged: None,
+                })
             }
         };
+        self.ready.insert(index, result);
+        Ok(())
+    }
+
+    fn note_duration(&mut self, index: usize, started: Instant, finished: Instant) {
+        self.progress.units[index].duration_ms = run_millis(self.clock, started, finished);
+    }
+
+    fn finish_replay(
+        &mut self,
+        index: usize,
+        item: AnalysisWorkItem,
+        replay: UnitReplay,
+    ) -> UnitResult {
+        self.progress.units[index].diagnosis = Some(AnalysisUnitDiagnosis {
+            checkpoint: checkpoint_disposition(true, &replay.reusability),
+            ..replay.diagnosis
+        });
+        refresh_index(&item, self.checkpoints.as_deref());
+        if let Some(record) = key_record(&item) {
+            self.key_records.insert(index, record);
+        }
+        UnitResult {
+            unit_id: item.unit_id,
+            output: replay.output,
+            reused: true,
+            staged: None,
+        }
+    }
+
+    /// Checks the output of a worker, and prepares its checkpoint.
+    fn finish_run(
+        &mut self,
+        index: usize,
+        mut item: AnalysisWorkItem,
+        mut output: WorkerOutput,
+    ) -> Result<UnitResult> {
+        let AnalysisExecutionContext {
+            root, cancellation, ..
+        } = *self.context;
+        let Self {
+            validate_inputs,
+            checkpoints,
+            progress,
+            read_witness,
+            key_records,
+            replayed_digests,
+            ..
+        } = self;
         // A partial checkpoint is the same verbatim stream as a complete one:
         // replay re-emits its diagnostics and incomplete coverage unchanged.
         let (reusability, mut diagnosis) = assess_output(item.request.as_ref(), &output);
@@ -1138,7 +1460,7 @@ where
             read_witness.record_answers(index, !current, &output);
         }
         let witnessed = if output.error.is_none() && reusability.reusable() {
-            read_witness.finalize(index, &mut item, &output, checkpoints.as_ref(), root)
+            read_witness.finalize(index, &mut item, &output, checkpoints.as_deref(), root)
         } else {
             Ok(())
         };
@@ -1154,7 +1476,7 @@ where
             .map_err(|reason| format!("not-stored:{reason}"))
             .and_then(|()| {
                 stage_unit_checkpoint(
-                    checkpoints.as_ref(),
+                    checkpoints.as_deref(),
                     &item,
                     &output,
                     &reusability,
@@ -1169,9 +1491,7 @@ where
         if let (Some(checkpoints), Some((replayed_key, replayed))) =
             (&checkpoints, replayed_digests.remove(&index))
         {
-            let equal = output.error.is_none()
-                && replayed.is_some()
-                && verification_digest(&output.events) == replayed;
+            let equal = output.error.is_none() && verification_digest(&output.events) == replayed;
             if !equal {
                 tracing::warn!(
                     unit_id = item.unit_id,
@@ -1199,20 +1519,87 @@ where
             }
         }
         progress.units[index].diagnosis = Some(diagnosis);
-        ready.insert(index, Some((item.unit_id, output, false, staged)));
+        Ok(UnitResult {
+            unit_id: item.unit_id,
+            output,
+            reused: false,
+            staged,
+        })
     }
-    if cancellation.is_cancelled() {
-        progress.stop_reason = Some(
-            if cancellation.is_budget_exhausted() {
-                "total-budget-exceeded"
-            } else {
-                "cancelled"
+
+    /// The next task that ends. `None` when none runs.
+    async fn next_task(&mut self) -> Option<UnitTaskJoin> {
+        loop {
+            tokio::select! {
+                biased;
+                Some(notice) = self.noticed_starts.recv() => self.note_start(notice),
+                result = self.running.join_next_with_id() => return result,
             }
-            .into(),
-        );
+        }
     }
-    publish_progress(&progress);
-    Ok(progress)
+
+    /// Runs `ingest` on this thread while the schedule goes on in another, so a
+    /// large result that the Store takes holds back neither the workers nor the
+    /// checks of what they return. Answers with both outcomes.
+    fn work_beside<T>(&mut self, ingest: impl FnOnce() -> T) -> (T, Result<()>) {
+        let runtime = tokio::runtime::Handle::current();
+        let task_locals = ScheduleTaskLocals::current();
+        let slots = self.slots.clone();
+        let (ingesting, ingested) = oneshot::channel();
+        std::thread::scope(|scope| {
+            let schedule =
+                scope.spawn(|| task_locals.scope(|| runtime.block_on(self.work_until(ingested))));
+            let result = {
+                // The schedule stops when this is dropped, also by a panic.
+                let _ingesting = ingesting;
+                let result = ingest();
+                slots.store_is_free();
+                result
+            };
+            (result, joined(schedule))
+        })
+    }
+
+    async fn work_until(&mut self, mut ingested: oneshot::Receiver<()>) -> Result<()> {
+        loop {
+            self.prepare_units()?;
+            tokio::select! {
+                biased;
+                _ = &mut ingested => return Ok(()),
+                Some(result) = self.next_task() => self.finish_task(result)?,
+            }
+        }
+    }
+}
+
+fn failed_task_output(adapter: AdapterKind, error: &JoinError) -> WorkerOutput {
+    WorkerOutput {
+        adapter,
+        events: WorkerEvents::default(),
+        stderr: String::new(),
+        stderr_truncated: false,
+        error: Some(format!("analysis unit task failed: {error}")),
+        failure_kind: Some(if error.is_panic() {
+            crate::worker::WorkerFailureKind::TaskPanic
+        } else {
+            crate::worker::WorkerFailureKind::Cancelled
+        }),
+        security_violation: false,
+        peak_memory_bytes: None,
+    }
+}
+
+/// The environment variable that names the cache which the units of one scan
+/// share.
+fn scan_cache_env(
+    item: &AnalysisWorkItem,
+    binding: Option<&ReferenceBinding>,
+) -> Option<&'static str> {
+    match item.spec.adapter {
+        AdapterKind::Go if binding.is_some() => Some(GO_BUILD_CACHE_ENV),
+        AdapterKind::Web if item.request.is_some() => Some(WEB_SCAN_CACHE_ENV),
+        _ => None,
+    }
 }
 
 /// What `item` is keyed by, recorded under its plan unit, stage and chunk
@@ -1292,20 +1679,24 @@ fn starts_after_ingestion(item: &AnalysisWorkItem) -> bool {
 /// Digest of a unit's events without what differs between a replay and a
 /// fresh run of the same output: the read witness and the context echo,
 /// which replay of a witnessed checkpoint does not compare.
-fn verification_digest(events: &WorkerEvents) -> Option<String> {
+fn verification_digest(events: &WorkerEvents) -> String {
     let mut hasher = Sha256::new();
     for event in events.as_encoded() {
-        let mut value: Value = serde_json::from_str(event.as_json()).ok()?;
-        if let Some(properties) = value["profile"]["properties"].as_object_mut() {
-            properties.remove("analysis_context_fingerprint");
-            for key in crate::analysis_read_witness::WITNESS_PROPERTIES {
-                properties.remove(key);
+        match serde_json::from_str::<Value>(event.as_json()) {
+            Ok(mut value) => {
+                if let Some(properties) = value["profile"]["properties"].as_object_mut() {
+                    properties.remove("analysis_context_fingerprint");
+                    for key in crate::analysis_read_witness::WITNESS_PROPERTIES {
+                        properties.remove(key);
+                    }
+                }
+                hasher.update(value.to_string());
             }
+            Err(_) => hasher.update(event.as_json()),
         }
-        hasher.update(serde_json::to_vec(&value).ok()?);
         hasher.update(b"\n");
     }
-    Some(format!("{:x}", hasher.finalize()))
+    format!("{:x}", hasher.finalize())
 }
 
 /// Serialize a unit's stream without publishing it, or say why it is not
@@ -1355,13 +1746,16 @@ fn assess_output(
     request: Option<&Value>,
     output: &WorkerOutput,
 ) -> (CheckpointReusability, AnalysisUnitDiagnosis) {
+    // The files say why the syntax of a Web unit is incomplete.
+    let is_web = output.adapter == AdapterKind::Web;
     let events = output
         .events
         .select(|name| {
-            matches!(
-                name,
-                "profile_declared" | "profile_completed" | "scan_completed" | "diagnostic"
-            )
+            (is_web && name == "file_completed")
+                || matches!(
+                    name,
+                    "profile_declared" | "profile_completed" | "scan_completed" | "diagnostic"
+                )
         })
         .collect::<Vec<_>>();
     let reusability = checkpoint_reusability(request, &events);

@@ -1073,15 +1073,7 @@ fn classify_file(path: &str) -> FileKind {
         }
         _ if path.ends_with(".rs") => FileKind::RustSource,
         _ if path.ends_with(".go") => FileKind::GoSource,
-        _ if [
-            ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".astro", ".vue",
-            ".svelte", ".md", ".mdx", ".html",
-        ]
-        .iter()
-        .any(|suffix| path.ends_with(suffix)) =>
-        {
-            FileKind::WebSource
-        }
+        _ if has_suffix(path, &WEB_SOURCE_SUFFIXES) => FileKind::WebSource,
         _ => FileKind::Other,
     }
 }
@@ -1792,9 +1784,22 @@ fn parse_go_work_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
     })
 }
 
+pub(crate) const WEB_SOURCE_SUFFIXES: [&str; 14] = [
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".astro", ".vue", ".svelte",
+    ".md", ".mdx", ".html",
+];
+
+pub(crate) fn has_suffix(path: &str, suffixes: &[&str]) -> bool {
+    suffixes.iter().any(|suffix| path.ends_with(suffix))
+}
+
 pub(crate) fn parent_directory(path: &str) -> &str {
     path.rsplit_once('/')
         .map_or(REPOSITORY_ROOT, |(parent, _)| parent)
+}
+
+pub(crate) fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 #[derive(Clone, Copy)]
@@ -4119,7 +4124,7 @@ fn relative_path_from_manifest(manifest_path: &str, target_path: &str) -> Option
         .map(str::to_owned)
 }
 
-fn join_relative(base: &str, candidate: &str) -> Option<String> {
+pub(crate) fn join_relative(base: &str, candidate: &str) -> Option<String> {
     if candidate.starts_with('/') || candidate.contains('\\') || candidate.contains('\0') {
         return None;
     }

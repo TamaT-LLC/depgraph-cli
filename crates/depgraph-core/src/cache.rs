@@ -1014,6 +1014,17 @@ fn fingerprint_inventory_inner(
     })
 }
 
+/// The paths and content hashes of the repository inputs as they are now, or
+/// `None` when the cache does not cover the repository.
+pub(crate) fn capture_input_witness(
+    root: &Path,
+    store_path: Option<&Path>,
+) -> Option<PreflightInventorySnapshot> {
+    fingerprint_inventory_inner(root, store_path, None, true)
+        .ok()?
+        .witness
+}
+
 /// Fast verification of repository inputs against a preflight witness for
 /// per-unit checkpoint writes. Quiet regular files whose `(dev, ino, size,
 /// mtime, ctime)` stamp still matches are verified via metadata only; files
@@ -2253,7 +2264,7 @@ fn update_inventory_entry_digest(hasher: &mut Sha256, file: &InventoryFile, byte
     hasher.update(bytes);
 }
 
-fn update_entry_digest(hasher: &mut Sha256, path: &str, bytes: &[u8]) {
+pub(crate) fn update_entry_digest(hasher: &mut Sha256, path: &str, bytes: &[u8]) {
     hasher.update((path.len() as u64).to_be_bytes());
     hasher.update(path.as_bytes());
     hasher.update((bytes.len() as u64).to_be_bytes());
