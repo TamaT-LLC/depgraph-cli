@@ -2088,9 +2088,20 @@ fn add_web_workspace_members(
     }
 }
 
-/// The path in a declaration of a local directory or archive.
+fn is_package_archive(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".tgz", ".tar", ".tar.gz"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
+/// The path in a declaration of a local directory or archive. Package managers
+/// read `../lib` as `file:../lib`, while a bare `./lib.tgz` stays external.
 /// `declaredLocalPath` in the Web worker applies the same rule.
 fn web_local_path(specifier: &str) -> Option<&str> {
+    if matches!(specifier.split('/').next(), Some("." | "..")) {
+        return (!is_package_archive(specifier)).then_some(specifier);
+    }
     ["file:", "link:", "portal:"]
         .iter()
         .find_map(|protocol| specifier.strip_prefix(protocol))
@@ -2371,15 +2382,14 @@ fn resolve_manifest_dependency(
         target = match manifest.adapter {
             AnalysisAdapter::Rust => manifest_to_package_id.get(&manifest_path).cloned(),
             AnalysisAdapter::Go => manifest_to_go_module_id.get(&manifest_path).cloned(),
+            // Members of a workspace also list its root manifest, so compare
+            // the directory. A root without sources stays unknown: its exports
+            // can lead to any member.
             AnalysisAdapter::Web => units
                 .iter()
                 .find(|unit| {
-                    unit.adapter == AnalysisAdapter::Web
-                        && unit.kind == AnalysisUnitKind::WebProject
-                        && unit
-                            .manifest_paths
-                            .iter()
-                            .any(|path| path == &manifest_path)
+                    unit.kind == AnalysisUnitKind::WebProject
+                        && unit.unit_root == parent_directory(&manifest_path)
                 })
                 .map(|unit| unit.id.clone()),
         };
