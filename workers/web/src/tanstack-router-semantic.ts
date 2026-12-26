@@ -510,13 +510,10 @@ function routeNode(
 
 const snakeCase = (name: string): string => name.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`);
 
-const isClass = ({ properties }: GraphNode): boolean => (properties.canonical_identity as Record<string, JsonValue>).type_kind === "class";
-
-function componentNode(framework: TanStackFramework, symbol: GraphNode, componentKind: string): GraphNode | null {
+function componentNode(framework: TanStackFramework, symbol: GraphNode, componentKind: string, definitionId: string | null): GraphNode | null {
   const resolverIdentity = symbol.properties.resolver_identity;
   const packageLocator = symbol.properties.package_locator;
   const sourcePath = symbol.properties.source_path;
-  if (symbol.kind === "type" && !isClass(symbol)) return null;
   if (typeof resolverIdentity !== "string" || typeof packageLocator !== "string" || typeof sourcePath !== "string") return null;
   const environment = preferredWebEnvironment("browser");
   const canonicalIdentity: Record<string, JsonValue> = {
@@ -542,8 +539,7 @@ function componentNode(framework: TanStackFramework, symbol: GraphNode, componen
       resolver_identity: resolverIdentity,
       source_path: sourcePath,
       source_span: symbol.properties.source_span ?? null,
-      // A class is a type, and only a symbol can be the definition of a component.
-      typescript_definition_id: symbol.kind === "symbol" ? symbol.id : null,
+      typescript_definition_id: definitionId,
     },
   };
 }
@@ -1053,11 +1049,13 @@ export function collectTanStackRouterSemanticDelta(
     const cacheKey = `${symbol.id}\0${kind}`;
     const cached = componentCache.get(cacheKey);
     if (cached) return cached;
-    const component = componentNode(framework, symbol, kind);
+    // A class is a type, and only a symbol can be the definition of a component.
+    const definition = symbol.kind === "symbol" ? symbol : null;
+    const component = componentNode(framework, symbol, kind, definition && symbol.id);
     if (!component) return null;
     componentCache.set(cacheKey, component);
     const added = addNode(component);
-    emitFrameworkCodeLinks(codeLinks, added, symbol.kind === "symbol" ? symbol : null);
+    emitFrameworkCodeLinks(codeLinks, added, definition);
     return added;
   };
   const isLazyRouteComponent = (relativePath: string, value: Node): boolean => (
@@ -1119,11 +1117,16 @@ export function collectTanStackRouterSemanticDelta(
       reason,
     );
   };
-  /** Whether a value like `Outlet` or `React.Fragment` comes from a package, whose code is not in the graph. */
-  const isExternal = (relativePath: string, value: Node): boolean => {
+  const rootSite = (relativePath: string, value: Node): ImportSite | undefined => {
     const root = memberRootName(value);
-    return root !== null && importSites.get(fileNameKey({ relativePath, name: root.text }))?.status === "external";
+    return root ? importSites.get(fileNameKey({ relativePath, name: root.text })) : undefined;
   };
+  /** Whether a value like `Outlet` or `React.Fragment` comes from a package, whose code is not in the graph. */
+  const isExternal = (relativePath: string, value: Node): boolean => rootSite(relativePath, value)?.status === "external";
+  /** Whether a tag is a member of an object, such as `<Theme.Provider>`. Only a member of a module is a component with a definition. */
+  const isObjectMember = (relativePath: string, tag: Node): boolean => (
+    !isIdentifier(tag) && rootSite(relativePath, tag)?.bindingKind !== "namespace"
+  );
   const addComponent = (route: SemanticRoute, declaration: RouteDeclaration, option: ComponentOption, value: Node): void => {
     const { relativePath } = declaration;
     const componentKind = declaration.kind === "lazy-file" ? "tanstack-lazy-route-component" : "tanstack-route-component";
@@ -1140,7 +1143,7 @@ export function collectTanStackRouterSemanticDelta(
     }
     // A function without a name has no component of its own, so the route renders what the function renders.
     for (const tag of componentTags(value)) {
-      if (!isExternal(relativePath, tag)) addRendered(route, declaration, option, tag, componentFor(tag));
+      if (!isExternal(relativePath, tag) && !isObjectMember(relativePath, tag)) addRendered(route, declaration, option, tag, componentFor(tag));
     }
   };
   const addHook = (route: SemanticRoute, { relativePath }: RouteDeclaration, option: string, kind: string, value: Node): void => {

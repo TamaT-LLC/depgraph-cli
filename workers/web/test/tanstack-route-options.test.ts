@@ -120,12 +120,15 @@ test("a function without a name stands for the components that it renders", asyn
     ["function () { return <Hero />; }", ["Hero"]],
     ["() => <Local />", ["Local"]],
     ["() => <main />", []],
+    ["() => <Theme.Provider><Hero /></Theme.Provider>", ["Hero"]],
+    ["() => <Pages.Hero />", ["tanstack_route_component_definition_unresolved"]],
     ["() => <Gone />", ["tanstack_route_component_definition_unresolved"]],
   ] as const) {
     const model = await scanWhole(await project(context, {
       ...parts,
+      "src/theme.ts": "export const Theme = { Provider: () => null };",
       "src/routes/about.tsx": route(
-        'import { Hero, List } from "../hero"; import { Outlet } from "@tanstack/react-router"; import { Gone } from "../gone";',
+        'import { Hero, List } from "../hero"; import { Outlet } from "@tanstack/react-router"; import { Gone } from "../gone"; import { Theme } from "../theme"; import * as Pages from "../hero";',
         `component: ${component}`, "function Local() { return null; }",
       ),
     }));
