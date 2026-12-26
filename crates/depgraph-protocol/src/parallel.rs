@@ -24,7 +24,9 @@ pub fn thread_count(items: usize) -> usize {
     available_threads().min(items / MIN_ITEMS_PER_THREAD).max(1)
 }
 
-fn available_threads() -> usize {
+/// Threads worth using for any number of items.
+#[must_use]
+pub fn available_threads() -> usize {
     thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
         .min(MAX_THREADS)

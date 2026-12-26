@@ -23,10 +23,11 @@ use depgraph_core::service::{
 };
 use depgraph_core::{
     AppliedPolicySuppression, CancellationToken, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES,
-    DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, HotspotWeights, InteractiveQueryPageRequest,
+    DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, FindingKind, HealthFinding, HotspotWeights,
+    InteractiveQueryPageRequest, InteractiveQuerySummary, InteractiveQueryWindow,
     POLICY_RESULT_SCHEMA_VERSION, PolicyAnnotation, PolicyResult, PolicyUnevaluatedReference,
-    PolicyViolation, paginate_interactive_query, render_github_annotations,
-    validate_interactive_query_bounds,
+    PolicyViolation, interactive_query_offset, paginate_interactive_query_window,
+    render_github_annotations, validate_interactive_query_bounds,
 };
 use std::path::PathBuf;
 
@@ -482,7 +483,8 @@ pub(crate) fn audit(
             "audit",
             after_scan_id,
             result.after_snapshot_id().as_str(),
-            result.findings(),
+            InteractiveQueryWindow::whole(result.findings()),
+            summary_of(result.findings()),
             &serde_json::json!({
                 "after_snapshot_id": result.after_snapshot_id().as_str(),
                 "before_snapshot_id": result.before_snapshot_id().map(|id| id.as_str()),
@@ -526,8 +528,9 @@ pub(crate) fn hotspots(
     let (service, mut snapshot) = health_snapshot_request(store, scan_id.as_deref())?;
     let request = HealthHotspotsRequest::try_new(churn_commit_limit, churn_path, weights)?
         .with_result_filter(path_prefix, node_kind)?;
-    let result = service.health_hotspots(&mut snapshot, &request, &CancellationToken::new())?;
+    let cancellation = CancellationToken::new();
     if output.all {
+        let result = service.health_hotspots(&mut snapshot, &request, &cancellation)?;
         print_graph_structured(
             "hotspots",
             &snapshot,
@@ -543,11 +546,26 @@ pub(crate) fn hotspots(
             health_render::print_findings_human(result.findings());
         }
     } else {
+        let offset = interactive_query_offset(output.cursor.as_deref());
+        let max_items = output
+            .max_items
+            .unwrap_or(DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS);
+        let result = service.health_hotspots_page(
+            &mut snapshot,
+            &request,
+            offset..offset.saturating_add(max_items),
+            &cancellation,
+        )?;
+        let window = result.window();
+        let findings =
+            (window.total > 0).then_some((FindingKind::Hotspot, result.confidence(), window.total));
+        let summary = health_render::findings_page_summary(findings);
         print_health_finding_page(
             "hotspots",
             result.scan_id(),
             result.snapshot_id().as_str(),
-            result.findings(),
+            window,
+            summary,
             &hotspots_page_context(&request, result.collection_digest()),
             &output,
             json,
@@ -604,7 +622,8 @@ fn run_health_findings(
             "health.list",
             result.scan_id(),
             result.snapshot_id().as_str(),
-            result.findings(),
+            InteractiveQueryWindow::whole(result.findings()),
+            summary_of(result.findings()),
             &serde_json::json!({
                 "collection_digest": result.collection_digest(),
                 "kinds": request.kinds().iter().map(|kind| kind.as_str()).collect::<Vec<_>>(),
@@ -654,12 +673,20 @@ pub(crate) fn hotspots_page_context(
     context
 }
 
+fn summary_of(findings: &[HealthFinding]) -> InteractiveQuerySummary {
+    let findings = findings.iter();
+    health_render::findings_page_summary(
+        findings.map(|finding| (finding.kind, finding.confidence, 1)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn print_health_finding_page(
     command: &'static str,
     scan_id: &str,
     snapshot_id: &str,
-    findings: &[depgraph_core::HealthFinding],
+    findings: InteractiveQueryWindow<'_, HealthFinding>,
+    summary: InteractiveQuerySummary,
     context: &serde_json::Value,
     output: &InteractiveOutputArgs,
     json: bool,
@@ -672,9 +699,10 @@ fn print_health_finding_page(
         .max_bytes
         .unwrap_or(DEFAULT_INTERACTIVE_QUERY_MAX_BYTES);
     validate_interactive_query_bounds(max_items, max_bytes, None)?;
-    let page = paginate_interactive_query(
+    let traversed_items = findings.total.try_into().unwrap_or(u64::MAX);
+    let page = paginate_interactive_query_window(
         findings,
-        health_render::findings_page_summary(findings),
+        summary,
         InteractiveQueryPageRequest {
             command,
             scan_id,
@@ -686,7 +714,7 @@ fn print_health_finding_page(
                 partial_page_budget(snapshot, max_bytes)
             })?,
             traversal_complete: true,
-            traversed_items: findings.len().try_into().unwrap_or(u64::MAX),
+            traversed_items,
             root: None,
             diagnostics: Vec::new(),
         },

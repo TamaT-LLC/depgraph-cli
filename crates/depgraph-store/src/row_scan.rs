@@ -12,12 +12,19 @@ use rusqlite::{
 };
 use serde::Deserialize;
 
-use crate::parallel::produce_then_map;
-use depgraph_protocol::parallel::CHUNK_ITEMS;
+use crate::{
+    parallel::produce_then_map,
+    parallel_scan::{Readers, connections_for, open_readers, read_parts},
+};
+use depgraph_protocol::parallel::{CHUNK_ITEMS, thread_count};
 
 /// The rowids between which all rows of `scan_id` lie. Rows of other scans may
 /// lie between them as well.
-fn rowid_range(connection: &Connection, table: &str, scan_id: &str) -> Result<Option<(i64, i64)>> {
+pub(crate) fn rowid_range(
+    connection: &Connection,
+    table: &str,
+    scan_id: &str,
+) -> Result<Option<(i64, i64)>> {
     let holds_other_scans = connection
         .prepare_cached(&format!(
             "SELECT EXISTS(SELECT 1 FROM {table} WHERE scan_id<?1)
@@ -54,7 +61,7 @@ pub(crate) fn visit_rows(
     }
 }
 
-fn visit_rows_between(
+pub(crate) fn visit_rows_between(
     connection: &Connection,
     table: &str,
     columns: &str,
@@ -326,10 +333,16 @@ pub(crate) fn load_some_records<T: Send>(
         connection,
         table,
         scan_id,
-        |batch| batch.decode(&decode),
+        |batch| {
+            let mut records = Vec::new();
+            for row in batch.rows() {
+                records.extend(decode(row)?);
+            }
+            Ok(records)
+        },
         Vec::new(),
-        |records, batch| {
-            records.extend(batch.into_iter().flatten());
+        |records, mut batch| {
+            records.append(&mut batch);
             Ok(())
         },
     )
@@ -343,31 +356,48 @@ pub(crate) fn map_rows<R: Send, O: Send>(
     table: &RecordTable,
     scan_id: &str,
     map: impl Fn(&RowBatch) -> Result<R> + Sync,
-    output: O,
-    consume: impl FnMut(&mut O, R) -> Result<()> + Send,
+    mut output: O,
+    mut consume: impl FnMut(&mut O, R) -> Result<()> + Send,
 ) -> Result<O> {
     let Some((first, last)) = rowid_range(connection, table.name, scan_id)? else {
         return Ok(output);
     };
     let columns = table.column_list();
-    produce_then_map(
-        usize::try_from(last.abs_diff(first)).unwrap_or(usize::MAX),
-        |hand_over| {
-            in_batches(table, hand_over, |visit| {
-                visit_rows_between(
-                    connection,
-                    table.name,
-                    &columns,
-                    scan_id,
-                    (first, last),
-                    visit,
-                )
-            })
-        },
-        |batch| map(&batch),
-        output,
-        consume,
-    )
+    let read = |connection: &Connection,
+                rowids: (i64, i64),
+                hand_over: &mut dyn FnMut(RowBatch) -> Result<()>| {
+        in_batches(table, hand_over, |visit| {
+            visit_rows_between(connection, table.name, &columns, scan_id, rowids, visit)
+        })
+    };
+    let rows = usize::try_from(last.abs_diff(first)).unwrap_or(usize::MAX);
+    // Mapping takes longer than reading, so fewer connections than mapping
+    // threads would be slower than one connection.
+    let readers = if connections_for(rows) < thread_count(rows) {
+        Readers::default()
+    } else {
+        open_readers(connection, scan_id, rows)
+    };
+    if readers.is_empty() {
+        return produce_then_map(
+            rows,
+            |hand_over| read(connection, (first, last), hand_over),
+            |batch| map(&batch),
+            output,
+            consume,
+        );
+    }
+    let parts = read_parts(connection, readers, (first, last), |connection, rowids| {
+        let mut results = Vec::new();
+        read(connection, rowids, &mut |batch| {
+            results.push(map(&batch)?);
+            Ok(())
+        })?;
+        Ok(results)
+    })?;
+    let mut results = parts.into_iter().flatten();
+    results.try_for_each(|result| consume(&mut output, result))?;
+    Ok(output)
 }
 
 /// Reads the rows for which `condition` holds, once for each of `parameters`,

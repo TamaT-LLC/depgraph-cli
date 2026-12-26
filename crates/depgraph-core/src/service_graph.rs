@@ -18,17 +18,19 @@ use crate::{
         read_git_changed_set_cancellable,
     },
     partial_snapshot::{
-        cycles_from_part, load_changed_set_graph, load_compared_graphs, load_deleted_paths_graph,
-        load_dependency_graph, load_impact_graph, load_path_graph, unresolved_from_part,
+        FoundUnresolvedPage, cycles_from_part, load_changed_set_graph, load_compared_graphs,
+        load_deleted_paths_graph, load_dependency_graph, load_impact_graph, load_path_graph,
+        unresolved_from_part, unresolved_page_from_part,
     },
     query::{
-        BoundedTraversalResult, CycleLevel, CycleResult, GraphQueryFilter, PathStep,
-        QueryPageDiagnostic, TraversalPageItem, TraversalResult, UnresolvedResult, WhyResult,
-        evidence_without_unlocated_targets, filter_allows, is_cancelled as is_query_cancelled,
-        is_integrity as is_query_integrity, is_resource_exhausted as is_query_resource_exhausted,
+        BoundedTraversalResult, CycleLevel, CycleResult, GraphQueryFilter, InteractiveQuerySummary,
+        InteractiveQueryWindow, PathStep, QueryPageDiagnostic, TraversalPageItem, TraversalResult,
+        UnresolvedResult, WhyResult, evidence_without_unlocated_targets, filter_allows,
+        is_cancelled as is_query_cancelled, is_integrity as is_query_integrity,
+        is_resource_exhausted as is_query_resource_exhausted,
         materialize_path_steps_bounded_cancellable, preprocessing_work_limit,
         resolve_selector_bounded_cancellable, tag_selector_argument, traversal_page_items,
-        traverse_bounded_filtered_cancellable,
+        traverse_bounded_filtered_cancellable, unresolved_summary,
     },
     select_affected_tests,
     service::{
@@ -351,6 +353,40 @@ impl UnresolvedServiceResult {
     #[must_use]
     pub fn items(&self) -> &[UnresolvedResult] {
         &self.items
+    }
+}
+
+/// One page of the unresolved sites, and what counts all of them.
+#[derive(Clone, Debug)]
+pub struct UnresolvedPageServiceResult {
+    snapshot_id: ResolvedSnapshotId,
+    page: FoundUnresolvedPage,
+}
+
+impl UnresolvedPageServiceResult {
+    #[must_use]
+    pub const fn snapshot_id(&self) -> &ResolvedSnapshotId {
+        &self.snapshot_id
+    }
+
+    #[must_use]
+    pub fn scan_id(&self) -> &str {
+        &self.page.scan_id
+    }
+
+    #[must_use]
+    pub fn window(&self) -> InteractiveQueryWindow<'_, UnresolvedResult> {
+        InteractiveQueryWindow {
+            items: &self.page.items,
+            offset: self.page.offset,
+            total: self.page.total,
+        }
+    }
+
+    /// The summary of every site, not only of the page.
+    #[must_use]
+    pub const fn summary(&self) -> &InteractiveQuerySummary {
+        &self.page.summary
     }
 }
 
@@ -1132,6 +1168,40 @@ impl DepgraphService {
             snapshot_id,
             scan_id: snapshot.scan.id.clone(),
             items,
+        })
+    }
+
+    /// The page of [`Self::unresolved`] after the first `offset` sites. It has
+    /// [`UnresolvedRequest::page_items`] sites.
+    pub fn unresolved_page(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        request: &UnresolvedRequest,
+        offset: usize,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<UnresolvedPageServiceResult> {
+        let found = unresolved_page_from_part(snapshot_request, request, offset, cancellation)?;
+        let page = match found {
+            Some(page) => page,
+            None => {
+                let whole = self.unresolved(snapshot_request, request, cancellation)?;
+                let total = whole.items.len();
+                let offset = offset.min(total);
+                let page_items = request.page_items().unwrap_or(usize::MAX);
+                let summary = unresolved_summary(&whole.items);
+                let items = whole.items.into_iter().skip(offset).take(page_items);
+                FoundUnresolvedPage {
+                    scan_id: whole.scan_id,
+                    offset,
+                    total,
+                    items: items.collect(),
+                    summary,
+                }
+            }
+        };
+        Ok(UnresolvedPageServiceResult {
+            snapshot_id: snapshot_request.snapshot_id().clone(),
+            page,
         })
     }
 }

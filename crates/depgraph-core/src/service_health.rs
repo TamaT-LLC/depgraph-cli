@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    ops::Range,
     path::Path,
 };
 
@@ -32,7 +33,7 @@ use crate::{
         analyze_unused_cancellable, collection_digest,
         contract::collection_digest_with_policy,
         finding_fingerprint,
-        hotspot::{HotspotEdges, score_hotspots_filtered_cancellable},
+        hotspot::{HotspotEdges, rank_hotspots},
         is_hotspot_subject_kind, python_manifest,
         range_checkpoint::HealthRangeCheckpointStore,
         ranged::{
@@ -45,6 +46,7 @@ use crate::{
         read_git_changed_set_cancellable, read_git_churn_cancellable,
     },
     partial_snapshot::load_hotspot_records,
+    query::InteractiveQueryWindow,
     service::{
         DepgraphService, DepgraphServiceError, DepgraphServiceResult, RepositoryRelativePath,
         ResolvedSnapshotId, SnapshotLocator, SnapshotReadRequest,
@@ -621,6 +623,48 @@ impl HealthHotspotsResult {
     }
 }
 
+/// Some of the ranked hotspots, and what counts all of them.
+#[derive(Clone, Debug)]
+pub struct HealthHotspotsPageResult {
+    /// With only the findings of the page, but the digest of all findings.
+    page: HealthHotspotsResult,
+    offset: usize,
+    total: usize,
+    confidence: Confidence,
+}
+
+impl HealthHotspotsPageResult {
+    #[must_use]
+    pub const fn snapshot_id(&self) -> &ResolvedSnapshotId {
+        self.page.snapshot_id()
+    }
+
+    #[must_use]
+    pub fn scan_id(&self) -> &str {
+        self.page.scan_id()
+    }
+
+    #[must_use]
+    pub fn collection_digest(&self) -> &str {
+        self.page.collection_digest()
+    }
+
+    #[must_use]
+    pub fn window(&self) -> InteractiveQueryWindow<'_, HealthFinding> {
+        InteractiveQueryWindow {
+            items: &self.page.findings,
+            offset: self.offset,
+            total: self.total,
+        }
+    }
+
+    /// The confidence of every finding, also of those outside the page.
+    #[must_use]
+    pub const fn confidence(&self) -> Confidence {
+        self.confidence
+    }
+}
+
 impl DepgraphService {
     pub fn health_summary(
         &self,
@@ -997,6 +1041,18 @@ impl DepgraphService {
         request: &HealthHotspotsRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<HealthHotspotsResult> {
+        self.health_hotspots_page(snapshot_request, request, 0..usize::MAX, cancellation)
+            .map(|ranked| ranked.page)
+    }
+
+    /// The findings of [`Self::health_hotspots`] with these ranks.
+    pub fn health_hotspots_page(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        request: &HealthHotspotsRequest,
+        ranks: Range<usize>,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<HealthHotspotsPageResult> {
         request
             .weights
             .validate()
@@ -1010,6 +1066,7 @@ impl DepgraphService {
                 // Every node counts, also those that were not read.
                 MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS.saturating_sub(records.other_nodes),
                 request,
+                ranks,
                 cancellation,
             );
         }
@@ -1020,10 +1077,12 @@ impl DepgraphService {
             &*snapshot,
             MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS,
             request,
+            ranks,
             cancellation,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hotspots_of(
         &self,
         (snapshot_id, scan_id): (ResolvedSnapshotId, String),
@@ -1031,8 +1090,9 @@ impl DepgraphService {
         edges: &impl HotspotEdges,
         maximum_work: usize,
         request: &HealthHotspotsRequest,
+        ranks: Range<usize>,
         cancellation: &CancellationToken,
-    ) -> DepgraphServiceResult<HealthHotspotsResult> {
+    ) -> DepgraphServiceResult<HealthHotspotsPageResult> {
         let (churn, churn_oid, churn_ok) = collect_churn(
             self.config().canonical_root(),
             request.churn_commit_limit,
@@ -1046,7 +1106,7 @@ impl DepgraphService {
         };
         // Filter only after the complete ranking is scored so normalized
         // layers, IDs, and fingerprints do not depend on the filter.
-        let findings = score_hotspots_filtered_cancellable(
+        let ranked = rank_hotspots(
             nodes,
             edges,
             request.weights,
@@ -1058,49 +1118,63 @@ impl DepgraphService {
             |subject_kind, path| request.keeps_subject(subject_kind, path),
             || cancellation.is_cancelled(),
         )
-        .map_err(|error| match error {
-            HotspotAnalysisError::InvalidInput => DepgraphServiceError::InvalidInput,
-            HotspotAnalysisError::Cancelled => DepgraphServiceError::Cancelled,
-            HotspotAnalysisError::ResourceExhausted => DepgraphServiceError::resource_limit(
-                DepgraphResourceLimit::PreprocessingWorkItems,
-                saturating_u64(MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS),
-                None,
-            ),
-            HotspotAnalysisError::SubjectLimit => DepgraphServiceError::resource_limit(
-                DepgraphResourceLimit::HealthFindings,
-                saturating_u64(MAX_HOTSPOT_SUBJECTS),
-                None,
-            ),
-        })?;
+        .map_err(hotspot_error)?;
+        let is_cancelled = || cancellation.is_cancelled();
+        let ids = ranked.ids(is_cancelled).map_err(hotspot_error)?;
+        let collection_digest = collection_digest(
+            &CollectionIdentity {
+                snapshot_ids: vec![snapshot_id.as_str().to_owned()],
+                manifest_digest: None,
+                changed_oid: None,
+                changed_set_digest: None,
+                churn_start_oid: churn_oid,
+                churn_commit_limit: Some(request.churn_commit_limit),
+                churn_path_filter: request.churn_path_filter.clone(),
+                hotspot_weights: Some(request.weights.as_map()),
+                hotspot_path_prefixes: request.path_prefixes.clone(),
+                hotspot_node_kinds: request.node_kinds.clone(),
+                partial_ranges: None,
+            },
+            &ids,
+        );
+        let total = ranked.len();
+        let offset = ranks.start.min(total);
+        let end = ranks.end.clamp(offset, total);
+        let findings = ranked
+            .findings(&ids, offset..end, is_cancelled)
+            .map_err(hotspot_error)?;
         let findings = bound_findings_to(findings, MAX_HOTSPOT_SUBJECTS)?;
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let ids = findings
-            .iter()
-            .map(|finding| finding.id.clone())
-            .collect::<Vec<_>>();
-        Ok(HealthHotspotsResult {
-            snapshot_id: snapshot_id.clone(),
-            scan_id,
-            collection_digest: collection_digest(
-                &CollectionIdentity {
-                    snapshot_ids: vec![snapshot_id.as_str().to_owned()],
-                    manifest_digest: None,
-                    changed_oid: None,
-                    changed_set_digest: None,
-                    churn_start_oid: churn_oid,
-                    churn_commit_limit: Some(request.churn_commit_limit),
-                    churn_path_filter: request.churn_path_filter.clone(),
-                    hotspot_weights: Some(request.weights.as_map()),
-                    hotspot_path_prefixes: request.path_prefixes.clone(),
-                    hotspot_node_kinds: request.node_kinds.clone(),
-                    partial_ranges: None,
-                },
-                &ids,
-            ),
-            findings,
+        Ok(HealthHotspotsPageResult {
+            page: HealthHotspotsResult {
+                snapshot_id,
+                scan_id,
+                collection_digest,
+                findings,
+            },
+            offset,
+            total,
+            confidence: ranked.confidence,
         })
+    }
+}
+
+fn hotspot_error(error: HotspotAnalysisError) -> DepgraphServiceError {
+    match error {
+        HotspotAnalysisError::InvalidInput => DepgraphServiceError::InvalidInput,
+        HotspotAnalysisError::Cancelled => DepgraphServiceError::Cancelled,
+        HotspotAnalysisError::ResourceExhausted => DepgraphServiceError::resource_limit(
+            DepgraphResourceLimit::PreprocessingWorkItems,
+            saturating_u64(MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS),
+            None,
+        ),
+        HotspotAnalysisError::SubjectLimit => DepgraphServiceError::resource_limit(
+            DepgraphResourceLimit::HealthFindings,
+            saturating_u64(MAX_HOTSPOT_SUBJECTS),
+            None,
+        ),
     }
 }
 

@@ -28,6 +28,7 @@ mod health_rows;
 mod impact_cache;
 mod incremental;
 mod parallel;
+mod parallel_scan;
 mod profile_matrix;
 mod profiling;
 mod prospective_identity;
@@ -91,8 +92,8 @@ pub use profile_matrix::{
 };
 use prospective_identity::{CachedProspectiveIdentity, StoreState};
 pub use query_graph::{
-    EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, NodeCandidates, NodeColumns,
-    QueryGraphSource, merge_nodes,
+    EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, ListedSite, NodeCandidates,
+    NodeColumns, QueryGraphSource, merge_nodes,
 };
 use read::{
     load_adapter_logs, load_diagnostics, load_edges, load_evidence, load_file_coverage, load_nodes,
