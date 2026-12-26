@@ -273,7 +273,6 @@ function span(
   };
 }
 
-/** Without the closing brace: code does not divide an object literal, so the brace ends a block. */
 const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
   SyntaxKind.NumericLiteral,
   SyntaxKind.BigIntLiteral,
@@ -284,6 +283,7 @@ const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
   SyntaxKind.Identifier,
   SyntaxKind.PrivateIdentifier,
   SyntaxKind.CloseParenToken,
+  SyntaxKind.CloseBraceToken,
   SyntaxKind.CloseBracketToken,
   SyntaxKind.PlusPlusToken,
   SyntaxKind.MinusMinusToken,
@@ -354,8 +354,9 @@ function isGenericCalleeToken(previous: Token | undefined, propertyName: boolean
 }
 
 /** Whether the token is a name, also one that is a keyword elsewhere, as in `from / to` or `a.default / 2`. */
-function isNameToken(token: Token, before: Token | undefined): boolean {
-  return isContextualGenericCallee(token.kind) || followsPropertyAccess(before);
+function isNameToken({ kind }: Token, before: Token | undefined): boolean {
+  const isKeyword = kind >= SyntaxKind.FirstKeyword && kind <= SyntaxKind.LastKeyword;
+  return isContextualGenericCallee(kind) || (isKeyword && followsPropertyAccess(before));
 }
 
 function endsValue(tokens: readonly Token[]): boolean {
@@ -371,13 +372,18 @@ function isLineBreakBetween(source: string, left: Token, right: Token): boolean 
 /** Whether a `!` belongs to the value before it, as in `total! / count`, and does not negate what follows. */
 function assertsNotNull(source: string, tokens: readonly Token[], mark: Token): boolean {
   const value = tokens.at(-1);
-  return value !== undefined && !isLineBreakBetween(source, value, mark) && endsValue(tokens);
+  return value !== undefined && value.kind !== SyntaxKind.CloseBraceToken && !isLineBreakBetween(source, value, mark) && endsValue(tokens);
 }
 
-function slashStartsRegularExpression(source: string, tokens: readonly Token[]): boolean {
+/** Whether the slash starts a statement after a block, and does not end a tag such as `<a b={c} />`. */
+function startsStatementAfterBlock(source: string, last: Token | undefined, slash: number): boolean {
+  return last?.kind === SyntaxKind.CloseBraceToken && /^\s*[\r\n]\s*\/[^>]/u.test(source.slice(last.end, slash + 2));
+}
+
+function slashStartsRegularExpression(source: string, tokens: readonly Token[], slash: number): boolean {
   const last = tokens.at(-1);
   if (last?.kind === SyntaxKind.ExclamationToken) return !assertsNotNull(source, tokens.slice(0, -1), last);
-  return !endsValue(tokens);
+  return !endsValue(tokens) || startsStatementAfterBlock(source, last, slash);
 }
 
 const GENERIC_ARROW_PARAMETER_DELIMITERS = new Set([SyntaxKind.CommaToken, SyntaxKind.EqualsToken]);
@@ -485,7 +491,7 @@ function scanTokens(
     if (
       modeAtScan === "code"
       && (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken)
-      && slashStartsRegularExpression(source, codeTokens)
+      && slashStartsRegularExpression(source, codeTokens, scanner.getTokenStart())
     ) {
       kind = scanner.reScanSlashToken();
     }

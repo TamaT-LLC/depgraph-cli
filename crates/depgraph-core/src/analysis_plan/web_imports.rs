@@ -561,7 +561,7 @@ fn code_tokens<'a>(
                 *at = start + 3;
                 return Ok(());
             }
-            b'/' if regex_can_start(&tokens[first..], &text[..start], elements) => {
+            b'/' if regex_can_start(&tokens[first..], &text[..start], &text[*at..], elements) => {
                 let mut class = false;
                 while *at < bytes.len() {
                     let ch = bytes[*at];
@@ -663,17 +663,19 @@ fn template_literal<'a>(
     Ok(())
 }
 
-/// Whether a `/` after `before`, whose last tokens these are, starts a regular
-/// expression. Where elements are read as code, a `>` also ends a tag, whose text
+/// Whether a `/` between `before`, whose last tokens these are, and `after` starts
+/// a regular expression. Where elements are read as code, a `>` also ends a tag, whose text
 /// can start with a slash, so only a `>` between spaces compares there.
-fn regex_can_start(tokens: &[Token<'_>], before: &str, elements: Elements) -> bool {
+fn regex_can_start(tokens: &[Token<'_>], before: &str, after: &str, elements: Elements) -> bool {
     match tokens.last() {
         None => true,
         Some(Token::Word(_)) if matches!(tokens, [.., Token::Punct(b'.'), _]) => false,
         Some(Token::Punct(b')')) => ends_statement_head(tokens),
-        // A block ended, unless this is JSX text such as `{a}/{b}`.
-        Some(Token::Punct(b'}')) => before.trim_end_matches([' ', '\t']).ends_with('\n'),
-        Some(Token::Punct(b'!')) => !asserts_not_null(tokens, before, elements),
+        // A statement after a block, but not the end of a tag such as `<a b={c} />`.
+        Some(Token::Punct(b'}')) => {
+            before.trim_end_matches([' ', '\t']).ends_with('\n') && !after.starts_with('>')
+        }
+        Some(Token::Punct(b'!')) => !asserts_not_null(tokens, before, after, elements),
         Some(Token::Punct(b'>')) => {
             elements != Elements::Nowhere
                 || matches!(tokens, [.., Token::Punct(b'='), _])
@@ -714,7 +716,7 @@ fn regex_can_start(tokens: &[Token<'_>], before: &str, elements: Elements) -> bo
 
 /// Whether the `!` at the end of `before` belongs to a value on the same line, as
 /// in the TypeScript `total! / count`, and does not negate what follows.
-fn asserts_not_null(tokens: &[Token<'_>], before: &str, elements: Elements) -> bool {
+fn asserts_not_null(tokens: &[Token<'_>], before: &str, after: &str, elements: Elements) -> bool {
     let value = before.trim_end().trim_end_matches('!');
     let value_tokens = tokens
         .iter()
@@ -723,7 +725,7 @@ fn asserts_not_null(tokens: &[Token<'_>], before: &str, elements: Elements) -> b
     let is_on_line = value.trim_end_matches([' ', '\t']) == value.trim_end();
     is_on_line
         && !value.trim_end().ends_with('}')
-        && !regex_can_start(value_tokens, value, elements)
+        && !regex_can_start(value_tokens, value, after, elements)
 }
 
 /// Whether the last token closes the parentheses of a statement such as `if (a)`.
@@ -936,7 +938,7 @@ mod tests {
 
     #[test]
     fn a_quote_without_an_end_hides_one_line() -> Result<()> {
-        let text = "<Fade in />; import(\"./after-property\");\n<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
+        let text = "<Fade a={b}\n/>; <Fade in />; import(\"./after-property\");\n<p>/ {load(() => import(\"./after-slash\"))}</p>;\n<p>Don't</p>;\nimport(\"./after-text\");\n<p className=\"a\n b\">{import(\"./after-value\")}</p>;\n";
         assert_eq!(
             extract(text)?,
             [
