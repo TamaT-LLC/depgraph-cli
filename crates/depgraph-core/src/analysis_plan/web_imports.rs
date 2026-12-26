@@ -25,68 +25,243 @@ impl Token<'_> {
 pub(super) fn extract(text: &str) -> Result<Vec<String>> {
     let mut tokens = Vec::new();
     let mut imports = Vec::new();
-    code_tokens(text, &mut 0, false, 0, &mut tokens, &mut imports)?;
+    code_tokens(
+        text,
+        &mut 0,
+        CodeContext::default(),
+        &mut tokens,
+        &mut imports,
+    )?;
     collect(&tokens, false, &mut imports);
     sorted_within_limit(imports)
 }
 
-/// Collects what the template of an Astro file loads. An apostrophe in the
-/// markup looks like the start of a string and hides code from [`extract`], so
-/// scripts and expressions are read on their own. Commented markup counts too,
-/// which at worst reruns more than needed.
-pub(super) fn extract_astro_template(text: &str) -> Result<Vec<String>> {
-    let mut imports = Vec::new();
-    for tag in text.split("<script").skip(1) {
-        match processed_script(tag) {
-            Some(AstroScript::Source(source)) => imports.push(source.to_owned()),
-            Some(AstroScript::Body(body)) => imports.extend(extract(body)?),
-            None => {}
-        }
-    }
-    imports.extend(expression_loads(text).map(str::to_owned));
+/// Collects what an Astro file loads. An apostrophe in the markup looks like
+/// the start of a string and hides code from [`extract`], so the template is
+/// also read as markup.
+pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
+    let mut imports = extract(text)?;
+    markup(text, &mut frontmatter_end(text), false, 0, &mut imports)?;
     sorted_within_limit(imports)
 }
 
-/// The specifiers of `import()` and `require()` calls between braces. Text
-/// outside of them is prose.
-fn expression_loads(text: &str) -> impl Iterator<Item = &str> {
-    let mut depth = 0_usize;
-    text.char_indices().filter_map(move |(at, character)| {
-        match character {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            'i' | 'r' if depth > 0 => {
-                let rest = &text[at..];
-                let after = rest
-                    .strip_prefix("import")
-                    .or_else(|| rest.strip_prefix("require"))?;
-                let argument = skip_trivia(after).strip_prefix('(')?;
-                return leading_quoted_value(skip_trivia(argument));
+/// Where the template starts, or 0 without frontmatter. Only comments can come
+/// before the frontmatter.
+fn frontmatter_end(text: &str) -> usize {
+    let Some((before, after)) = text
+        .split_once("---\n")
+        .or_else(|| text.split_once("---\r\n"))
+    else {
+        return 0;
+    };
+    let before = before.trim();
+    if !(before.is_empty() || before.starts_with("<!--")) {
+        return 0;
+    }
+    let code = text.len() - after.len();
+    after.find("\n---").map_or(0, |fence| code + fence + 4)
+}
+
+/// Reads markup from `at`, up to the end of one element when `is_element`.
+fn markup(
+    text: &str,
+    at: &mut usize,
+    is_element: bool,
+    depth: usize,
+    imports: &mut Vec<String>,
+) -> Result<()> {
+    let bytes = text.as_bytes();
+    let mut open_elements = 0_usize;
+    while *at < bytes.len() {
+        match bytes[*at] {
+            b'{' => {
+                *at += 1;
+                expression(text, at, depth, imports)?;
+                continue;
             }
-            _ => {}
+            b'<' if text[*at..].starts_with("<!--") => {
+                skip_past(text, at, "-->");
+                continue;
+            }
+            b'<' if text[*at..].starts_with("</") => {
+                skip_past(text, at, ">");
+                open_elements = open_elements.saturating_sub(1);
+            }
+            b'<' if starts_element(&text[*at..]) => {
+                let element = opening_tag(text, at, depth, imports)?;
+                if element.has_raw_text() {
+                    let start = *at;
+                    skip_to(text, at, &format!("</{}", element.name));
+                    if element.name == "script" {
+                        imports.extend(bundled_script_loads(&element, &text[start..*at])?);
+                    }
+                }
+                open_elements += usize::from(!element.is_empty());
+            }
+            _ => {
+                *at += 1;
+                continue;
+            }
         }
-        None
-    })
+        if is_element && open_elements == 0 {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
-enum AstroScript<'a> {
-    Source(&'a str),
-    Body(&'a str),
+/// Reads the code of an expression up to its closing brace.
+fn expression(text: &str, at: &mut usize, depth: usize, imports: &mut Vec<String>) -> Result<()> {
+    let mut tokens = Vec::new();
+    let context = CodeContext {
+        stop_at_brace: true,
+        has_markup: true,
+        depth: depth + 1,
+    };
+    code_tokens(text, at, context, &mut tokens, imports)?;
+    collect(&tokens, false, imports);
+    Ok(())
 }
 
-/// What Astro bundles for the script whose tag name ends where `text` starts.
-/// It leaves a script alone that has an attribute other than `src` and `hoist`.
-fn processed_script(text: &str) -> Option<AstroScript<'_>> {
-    let (mut attributes, content) = tag_attributes(text)?;
-    attributes.retain(|(name, _)| *name != "hoist");
+struct OpeningTag<'a> {
+    name: &'a str,
+    attributes: Vec<(&'a str, &'a str)>,
+    is_self_closing: bool,
+}
+
+impl OpeningTag<'_> {
+    fn has_raw_text(&self) -> bool {
+        let is_raw = self.attributes.iter().any(|(name, _)| *name == "is:raw");
+        !self.is_self_closing && (is_raw || matches!(self.name, "script" | "style"))
+    }
+
+    /// Whether no closing tag follows.
+    fn is_empty(&self) -> bool {
+        self.is_self_closing
+            || matches!(
+                self.name,
+                "area"
+                    | "base"
+                    | "br"
+                    | "col"
+                    | "embed"
+                    | "hr"
+                    | "img"
+                    | "input"
+                    | "link"
+                    | "meta"
+                    | "source"
+                    | "track"
+                    | "wbr"
+            )
+    }
+}
+
+/// Whether `text`, which starts with `<`, opens an element or a fragment.
+fn starts_element(text: &str) -> bool {
+    text[1..].starts_with(|character: char| character.is_ascii_alphabetic() || character == '>')
+}
+
+fn opening_tag<'a>(
+    text: &'a str,
+    at: &mut usize,
+    depth: usize,
+    imports: &mut Vec<String>,
+) -> Result<OpeningTag<'a>> {
+    let ends_name =
+        |character: char| character.is_ascii_whitespace() || matches!(character, '=' | '>' | '/');
+    *at += 1;
+    let mut tag = OpeningTag {
+        name: take_until(text, at, ends_name),
+        attributes: Vec::new(),
+        is_self_closing: false,
+    };
+    loop {
+        skip_white_space(text, at);
+        match text.as_bytes().get(*at) {
+            None => return Ok(tag),
+            Some(b'>') => {
+                *at += 1;
+                return Ok(tag);
+            }
+            Some(b'/') => {
+                *at += 1;
+                tag.is_self_closing = text[*at..].starts_with('>');
+            }
+            Some(b'{') => {
+                let value = attribute_value(text, at, depth, imports)?;
+                tag.attributes.push(("", value));
+            }
+            Some(b'=') => {
+                *at += 1;
+            }
+            Some(_) => {
+                let name = take_until(text, at, ends_name);
+                skip_white_space(text, at);
+                let mut value = "";
+                if text[*at..].starts_with('=') {
+                    *at += 1;
+                    skip_white_space(text, at);
+                    value = attribute_value(text, at, depth, imports)?;
+                }
+                tag.attributes.push((name, value));
+            }
+        }
+    }
+}
+
+/// Takes an attribute value, without its quotes, and collects what its code loads.
+fn attribute_value<'a>(
+    text: &'a str,
+    at: &mut usize,
+    depth: usize,
+    imports: &mut Vec<String>,
+) -> Result<&'a str> {
+    let start = *at;
+    match text.as_bytes().get(start) {
+        Some(b'{') => {
+            *at += 1;
+            expression(text, at, depth, imports)?;
+            Ok(&text[start..*at])
+        }
+        Some(b'`') => {
+            *at += 1;
+            let context = CodeContext {
+                stop_at_brace: false,
+                has_markup: true,
+                depth: depth + 1,
+            };
+            let mut tokens = Vec::new();
+            template_literal(text, at, context, &mut tokens, imports)?;
+            collect(&tokens, false, imports);
+            Ok(text[start..*at].trim_matches('`'))
+        }
+        Some(quote @ (b'"' | b'\'')) => {
+            *at += 1;
+            let value = take_until(text, at, |character| character == char::from(*quote));
+            *at = (*at + 1).min(text.len());
+            Ok(value)
+        }
+        _ => Ok(take_until(text, at, |character| {
+            character.is_ascii_whitespace() || character == '>'
+        })),
+    }
+}
+
+/// What Astro bundles for a script. It leaves a script alone that has an
+/// attribute other than `src` and `hoist`.
+fn bundled_script_loads(script: &OpeningTag<'_>, body: &str) -> Result<Vec<String>> {
+    let attributes = script
+        .attributes
+        .iter()
+        .filter(|(name, _)| *name != "hoist")
+        .collect::<Vec<_>>();
     match attributes[..] {
-        [] => Some(AstroScript::Body(
-            content
-                .split_once("</script")
-                .map_or(content, |(body, _)| body),
-        )),
-        [("src", source)] => is_bundled_source(source).then_some(AstroScript::Source(source)),
-        _ => None,
+        [] => extract(body),
+        [(name, source)] if *name == "src" && is_bundled_source(source) => {
+            Ok(vec![(*source).to_owned()])
+        }
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -101,68 +276,27 @@ fn is_bundled_source(source: &str) -> bool {
     !(source.is_empty() || is_remote || is_public || is_computed)
 }
 
-/// The attributes of the tag whose name ends where `text` starts, and the text
-/// after the tag. `None` when the name goes on, as in `<script-list>`.
-fn tag_attributes(text: &str) -> Option<(Vec<(&str, &str)>, &str)> {
-    if !text.starts_with(|character: char| {
-        character.is_ascii_whitespace() || matches!(character, '>' | '/')
-    }) {
-        return None;
-    }
-    let mut attributes = Vec::new();
-    let mut rest = text;
-    loop {
-        rest = rest.trim_start_matches(|character: char| {
-            character.is_ascii_whitespace() || character == '/'
-        });
-        if let Some(content) = rest.strip_prefix('>') {
-            return Some((attributes, content));
-        }
-        let end = rest.find(|character: char| {
-            character.is_ascii_whitespace() || matches!(character, '=' | '>' | '/')
-        })?;
-        let (name, after_name) = rest.split_at(end);
-        let after_space = after_name.trim_start();
-        let (value, after_value) = match after_space.strip_prefix('=') {
-            Some(after_equals) => attribute_value(after_equals.trim_start())?,
-            None => ("", after_space),
-        };
-        // A stray `=` has no name, and skipping its value moves on.
-        attributes.push((name, value));
-        rest = after_value;
-    }
+fn take_until<'a>(text: &'a str, at: &mut usize, ends: impl Fn(char) -> bool) -> &'a str {
+    let start = *at;
+    *at = text[start..]
+        .find(ends)
+        .map_or(text.len(), |end| start + end);
+    &text[start..*at]
 }
 
-/// The attribute value that `text` starts with, and the text after it.
-fn attribute_value(text: &str) -> Option<(&str, &str)> {
-    if let Some(value) = leading_quoted_value(text) {
-        return Some((value, &text[value.len() + 2..]));
-    }
-    let end = text.find(|character: char| character.is_ascii_whitespace() || character == '>')?;
-    Some(text.split_at(end))
+fn skip_white_space(text: &str, at: &mut usize) {
+    take_until(text, at, |character| !character.is_ascii_whitespace());
 }
 
-/// Skips white space and comments.
-fn skip_trivia(mut text: &str) -> &str {
-    loop {
-        text = text.trim_start();
-        let after_comment = if let Some(comment) = text.strip_prefix("/*") {
-            comment.split_once("*/")
-        } else if let Some(comment) = text.strip_prefix("//") {
-            comment.split_once('\n')
-        } else {
-            return text;
-        };
-        text = after_comment.map_or("", |(_, rest)| rest);
-    }
+fn skip_to(text: &str, at: &mut usize, end: &str) {
+    *at = text[*at..]
+        .find(end)
+        .map_or(text.len(), |found| *at + found);
 }
 
-fn leading_quoted_value(text: &str) -> Option<&str> {
-    let quote = text
-        .chars()
-        .next()
-        .filter(|character| matches!(character, '"' | '\'' | '`'))?;
-    text[1..].split_once(quote).map(|(value, _)| value)
+fn skip_past(text: &str, at: &mut usize, end: &str) {
+    skip_to(text, at, end);
+    *at = (*at + end.len()).min(text.len());
 }
 
 fn sorted_within_limit(mut imports: Vec<String>) -> Result<Vec<String>> {
@@ -238,14 +372,27 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct CodeContext {
+    /// Whether the code ends at a closing brace without an opening one.
+    stop_at_brace: bool,
+    /// Whether an expression can be an element, as in an Astro template.
+    has_markup: bool,
+    depth: usize,
+}
+
 fn code_tokens<'a>(
     text: &'a str,
     at: &mut usize,
-    stop_at_brace: bool,
-    depth: usize,
+    context: CodeContext,
     tokens: &mut Vec<Token<'a>>,
     imports: &mut Vec<String>,
 ) -> Result<()> {
+    let CodeContext {
+        stop_at_brace,
+        has_markup,
+        depth,
+    } = context;
     if depth > 128 {
         bail!("template nesting exceeds the analysis planning limit");
     }
@@ -271,8 +418,10 @@ fn code_tokens<'a>(
                     code_tokens(
                         comment,
                         &mut 0,
-                        false,
-                        depth + 1,
+                        CodeContext {
+                            depth: depth + 1,
+                            ..CodeContext::default()
+                        },
                         &mut comment_tokens,
                         imports,
                     )?;
@@ -285,35 +434,14 @@ fn code_tokens<'a>(
                     tokens.push(Token::Literal(value));
                 }
             }
-            b'`' => {
-                let mut value = String::new();
-                let mut interpolated = false;
-                while *at < bytes.len() {
-                    if bytes[*at] == b'`' {
-                        *at += 1;
-                        break;
-                    }
-                    if bytes[*at] == b'$' && bytes.get(*at + 1) == Some(&b'{') {
-                        interpolated = true;
-                        tokens.push(Token::Punct(b'`'));
-                        *at += 2;
-                        code_tokens(text, at, true, depth + 1, tokens, imports)?;
-                    } else if bytes[*at] == b'\\' {
-                        *at += 1;
-                        if let Some(ch) = escaped(text, at) {
-                            value.push(ch);
-                        }
-                    } else {
-                        let ch = text[*at..].chars().next().expect("character boundary");
-                        *at += ch.len_utf8();
-                        value.push(ch);
-                    }
-                }
-                tokens.push(if interpolated {
-                    Token::Punct(b'`')
-                } else {
-                    Token::Literal(value)
-                });
+            b'`' => template_literal(text, at, context, tokens, imports)?,
+            b'<' if has_markup
+                && can_start_element(tokens.last())
+                && starts_element(&text[start..]) =>
+            {
+                *at = start;
+                markup(text, at, true, depth + 1, imports)?;
+                tokens.push(Token::Punct(b'`'));
             }
             b'/' if regex_can_start(tokens.last()) => {
                 let mut class = false;
@@ -365,6 +493,61 @@ fn code_tokens<'a>(
         }
     }
     Ok(())
+}
+
+/// Reads a template literal after its opening backtick.
+fn template_literal<'a>(
+    text: &'a str,
+    at: &mut usize,
+    context: CodeContext,
+    tokens: &mut Vec<Token<'a>>,
+    imports: &mut Vec<String>,
+) -> Result<()> {
+    let bytes = text.as_bytes();
+    let mut value = String::new();
+    let mut interpolated = false;
+    while *at < bytes.len() {
+        if bytes[*at] == b'`' {
+            *at += 1;
+            break;
+        }
+        if bytes[*at] == b'$' && bytes.get(*at + 1) == Some(&b'{') {
+            interpolated = true;
+            tokens.push(Token::Punct(b'`'));
+            *at += 2;
+            code_tokens(
+                text,
+                at,
+                CodeContext {
+                    stop_at_brace: true,
+                    depth: context.depth + 1,
+                    ..context
+                },
+                tokens,
+                imports,
+            )?;
+        } else if bytes[*at] == b'\\' {
+            *at += 1;
+            if let Some(ch) = escaped(text, at) {
+                value.push(ch);
+            }
+        } else {
+            let ch = text[*at..].chars().next().expect("character boundary");
+            *at += ch.len_utf8();
+            value.push(ch);
+        }
+    }
+    tokens.push(if interpolated {
+        Token::Punct(b'`')
+    } else {
+        Token::Literal(value)
+    });
+    Ok(())
+}
+
+/// Whether an element can follow. After a value, `<` compares.
+fn can_start_element(previous: Option<&Token<'_>>) -> bool {
+    regex_can_start(previous) || previous.is_some_and(|token| token.punct(b'>'))
 }
 
 fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
@@ -601,7 +784,13 @@ mod tests {
 <script src="/public.js"></script>
 <script src={computed}></script>
 <script src="/src/root.ts"></script>
-<p>Call import("./prose") later</p>
+<!-- <script src="./commented.ts"></script> {import("./commented")} -->
+<Code code={`const sample = await import('./sample')`} title="{" />
+{fn("}", import("./after-brace"))}
+{items.map((item) => <li title="it's">Don't <br> {import("./nested")}</li>)}
+{a < b ? import("./compared") : <Icon {...await import("./spread")} />}
+<Card label=`a ${import("./label")}`>Don't call import("./prose")</Card>
+<script>const tag = "<script>"; import("./after-tag");</script>
 <script-list src="./element.ts"></script-list>
 {(await import("./expression")).value}
 {import ("./spaced")}
@@ -613,8 +802,11 @@ mod tests {
 </script>
 "#;
         assert_eq!(
-            extract_astro_template(text)?,
+            extract_astro(text)?,
             [
+                "./after-brace",
+                "./after-tag",
+                "./compared",
                 "./double.ts",
                 "./effect",
                 "./expression",
@@ -622,9 +814,12 @@ mod tests {
                 "./hoisted-true.ts",
                 "./hoisted.ts",
                 "./important",
+                "./label",
+                "./nested",
                 "./required.cjs",
                 "./single.ts",
                 "./spaced",
+                "./spread",
                 "./template.ts",
                 "./track",
                 "./unquoted.ts",

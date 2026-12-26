@@ -2939,13 +2939,11 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
-    let mut imports = web_imports::extract(&text)?;
     if path.ends_with(".astro") {
-        imports.extend(web_imports::extract_astro_template(&text)?);
-        imports.sort();
-        imports.dedup();
+        web_imports::extract_astro(&text)
+    } else {
+        web_imports::extract(&text)
     }
-    Ok(imports)
 }
 
 fn web_import_package_name(specifier: &str) -> &str {
