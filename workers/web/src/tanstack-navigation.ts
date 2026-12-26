@@ -28,7 +28,7 @@ import {
 } from "typescript/unstable/ast";
 import { literal, propertyName, visit, withoutTypes } from "./tanstack-ast";
 import { boundNames, declaredValue, fileNameKey, type FileName } from "./tanstack-module-names";
-import { localValue } from "./tanstack-start-syntax";
+import { asObject, isLocalName, localValue } from "./tanstack-start-syntax";
 
 /** An expression in a file. */
 export interface Located {
@@ -98,6 +98,9 @@ type StatedOption = { relativePath: string; expression: Expression | null } | nu
 type JsxOpening = JsxOpeningElement | JsxSelfClosingElement;
 
 const isJsxOpening = (node: Node): node is JsxOpening => isJsxOpeningElement(node) || isJsxSelfClosingElement(node);
+
+/** Whether an element is of HTML, such as `<div>`, and not a component. */
+const isIntrinsic = ({ tagName }: JsxOpening): boolean => isIdentifier(tagName) && /^[a-z]/u.test(tagName.text);
 
 function objectItems({ properties }: ObjectLiteralExpression): OptionItem[] {
   return properties.map((item) => {
@@ -179,7 +182,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const importedName = (relativePath: string, { text }: Identifier): string | undefined => input.routerImports.get(relativePath)?.get(text);
   /** The top-level name that an identifier stands for. */
   const topLevelName = (relativePath: string, identifier: Identifier): FileName | null => (
-    localValue(identifier, identifier.text) === undefined ? input.declarationOf({ relativePath, name: identifier.text }) : null
+    isLocalName(identifier, identifier.text) ? null : input.declarationOf({ relativePath, name: identifier.text })
   );
   const topLevelValue = (name: FileName | null): Located | null => {
     const sourceFile = name && input.sourceFiles.get(name.relativePath);
@@ -209,15 +212,15 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     const known = tools.get(fileNameKey(name));
     return known === undefined ? readTool(name) : known;
   };
-  const topLevelTool = (relativePath: string, identifier: Identifier): Tool | null => {
-    const name = topLevelName(relativePath, identifier);
+  const topLevelTool = (used: FileName): Tool | null => {
+    const name = input.declarationOf(used);
     return name && declaredTool(name);
   };
   const namedTool = (relativePath: string, identifier: Identifier): Tool | null => {
     const local = localValue(identifier, identifier.text);
     if (local !== undefined) return local && toolOf({ relativePath, expression: local });
     const imported = importedName(relativePath, identifier);
-    return imported === undefined ? topLevelTool(relativePath, identifier) : importedTool(imported);
+    return imported === undefined ? topLevelTool({ relativePath, name: identifier.text }) : importedTool(imported);
   };
   const memberTool = (relativePath: string, { name, expression }: PropertyAccessExpression): Tool | null => {
     const role = ROUTE_TOOLS.get(name.text);
@@ -254,8 +257,9 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const declaredRoute = (route: FileName | null): NavigationOrigin | null => (route && input.isRoute(route) ? { kind: "route", route } : null);
   const namedRoute = (relativePath: string, identifier: Identifier): NavigationOrigin | null => {
     const route = declaredRoute(topLevelName(relativePath, identifier));
-    const value = route ? null : variableValue(relativePath, identifier);
-    return value ? apiRoute(value) : route;
+    if (route) return route;
+    const value = variableValue(relativePath, identifier);
+    return value && apiRoute(value);
   };
   function routeOf({ relativePath, expression }: Located): NavigationOrigin | null {
     const value = withoutTypes(expression);
@@ -332,7 +336,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   }
   /** The `to` of `mask={{ to: "/posts" }}`. A mask that cannot be read stands for itself. */
   const maskOption = (mask: Located): StatedOption => (
-    objectOption(mask, "to") ?? (isObjectLiteralExpression(withoutTypes(mask.expression)) ? null : mask)
+    objectOption(mask, "to") ?? (asObject(mask.expression) ? null : mask)
   );
   const maskTarget = (mask: StatedOption): StatedOption => (
     mask?.expression ? maskOption({ relativePath: mask.relativePath, expression: mask.expression }) : null
@@ -365,6 +369,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     return occurrence ? navigations(relativePath, call, argumentItems(call), tool, [occurrence, "tanstack_navigation_mask"]) : [];
   };
   const jsxNavigations = (relativePath: string, opening: JsxOpening): Navigation[] => {
+    if (isIntrinsic(opening)) return [];
     const tool = toolOf({ relativePath, expression: opening.tagName as Expression });
     return tool?.role === "link"
       ? navigations(relativePath, opening, jsxItems(opening), tool, ["tanstack_jsx_navigation", "tanstack_jsx_mask"])

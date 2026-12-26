@@ -14,8 +14,6 @@ import {
   isReturnStatement,
   isShorthandPropertyAssignment,
   isSpreadAssignment,
-  isStringLiteral,
-  isVariableDeclaration,
   isVariableStatement,
   type CallExpression,
   type Expression,
@@ -1254,14 +1252,13 @@ export function collectTanStackRouterSemanticDelta(
       relativePath: mask.relativePath, node: source.declaration?.node ?? mask.call, place: to, target: to, kind: "masks_to", occurrence: "tanstack_route_mask",
     }, null);
   }
+  const routeIdKey = (relativePath: string, routeId: string): string => `${input.ownerForPath(relativePath).id}\0${routeId}`;
   /** The ID says nothing about the URL of a code route with a custom ID, and of a virtual route such as `route("/_internal")`. */
-  const routeIdUrl = (routeId: string, relativePath: string): string => {
-    const owner = input.ownerForPath(relativePath);
-    const positions = [...declarations.values()]
-      .filter((route) => route.kind === "code" && input.ownerForPath(route.relativePath) === owner)
-      .map((route) => declarationPosition(route, []));
-    return positions.find((position) => position?.id === routeId)?.url ?? virtualUrls.get(`${owner.id}\0${routeId}`) ?? tanStackRouteUrl(routeId);
-  };
+  const statedUrls = new Map([...virtualUrls, ...[...declarations.values()].filter(({ kind }) => kind === "code").flatMap((route) => {
+    const position = declarationPosition(route, []);
+    return position ? [[routeIdKey(route.relativePath, position.id), position.url] as const] : [];
+  })]);
+  const routeIdUrl = (routeId: string, relativePath: string): string => statedUrls.get(routeIdKey(relativePath, routeId)) ?? tanStackRouteUrl(routeId);
   const declaredUrl = (route: RouteDeclaration): string | null => {
     const position = declarationPosition(route, []);
     return position && (route.kind === "file" ? routeIdUrl(position.id, route.relativePath) : position.url);

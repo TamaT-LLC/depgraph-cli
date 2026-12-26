@@ -150,15 +150,21 @@ function headDeclarations(scope: Node): readonly VariableDeclaration[] {
   return isCatchClause(scope) && scope.variableDeclaration ? [scope.variableDeclaration] : [];
 }
 
-function localNames(scope: Node): string[] {
+const namesByScope = new WeakMap<Node, ReadonlySet<string>>();
+
+function localNames(scope: Node): ReadonlySet<string> {
+  const known = namesByScope.get(scope);
+  if (known) return known;
   const heads = isFunctionNode(scope) ? scope.parameters : headDeclarations(scope);
-  return [...heads.flatMap(({ name }) => boundNames(name)), ...scopeStatements(scope).flatMap(declaredNames)];
+  const names = new Set([...heads.flatMap(({ name }) => boundNames(name)), ...scopeStatements(scope).flatMap(declaredNames)]);
+  namesByScope.set(scope, names);
+  return names;
 }
 
 /** The function or the block around a node that binds the name. */
 function bindingScope(node: Node, name: string): Node | undefined {
   let scope: Node | undefined = node.parent;
-  while (scope && !localNames(scope).includes(name)) scope = scope.parent;
+  while (scope && !localNames(scope).has(name)) scope = scope.parent;
   return scope;
 }
 
