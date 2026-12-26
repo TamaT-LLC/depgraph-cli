@@ -66,15 +66,14 @@ function returnedValue(node: Node): Expression | null {
   return isBlock(body) ? lastReturned(body.statements.at(-1)) : withoutTypes(body);
 }
 
-export function asObject(expression: Expression | null | undefined): ObjectLiteralExpression | null {
-  const value = expression && withoutTypes(expression);
-  return value && isObjectLiteralExpression(value) ? value : null;
+export function asObject(value: Node | null | undefined): ObjectLiteralExpression | null {
+  const object = value && withoutTypes(value as Expression);
+  return object && isObjectLiteralExpression(object) ? object : null;
 }
 
 /** An object that is written in place, or that a function written in place returns. */
-export function returnedObject(value: Node | null | undefined): ObjectLiteralExpression | null {
-  if (!value) return null;
-  return asObject(returnedValue(value) ?? value as Expression);
+export function returnedObject(value: Node | undefined): ObjectLiteralExpression | null {
+  return asObject((value && returnedValue(value)) ?? value);
 }
 
 function chainOf(value: Node): Pick<ChainDeclaration, "root" | "steps" | "isFunction"> | null {
@@ -142,9 +141,9 @@ function isCreateHandlers(callee: Expression): boolean {
 
 /** The object of `{ GET }` or of `({ createHandlers }) => createHandlers({ GET })`. */
 function handlersObject(value: Node): ObjectLiteralExpression | null {
-  const returned = returnedValue(value);
-  if (!returned || !isCallExpression(returned)) return returnedObject(value);
-  return isCreateHandlers(returned.expression) ? asObject(returned.arguments[0]) : null;
+  const stated = returnedValue(value) ?? value;
+  if (!isCallExpression(stated)) return asObject(stated);
+  return isCreateHandlers(stated.expression) ? asObject(stated.arguments[0]) : null;
 }
 
 export interface RouteHandlers {
@@ -156,10 +155,9 @@ export interface RouteHandlers {
 function handlersIn(value: Node): RouteHandlers {
   const object = handlersObject(value);
   if (!object) return { handlers: [], unread: [value] };
-  const items = object.properties.map((item) => ({ item, handler: routeHandler(item) }));
   return {
-    handlers: items.flatMap(({ handler }) => handler ?? []),
-    unread: items.filter(({ handler }) => !handler).map(({ item }) => item),
+    handlers: object.properties.flatMap((item) => routeHandler(item) ?? []),
+    unread: object.properties.filter((item) => !routeHandler(item)),
   };
 }
 

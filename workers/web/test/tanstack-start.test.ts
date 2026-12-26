@@ -315,14 +315,16 @@ test("middleware depends on other middleware, also through a function that makes
 
 test("middleware that only running the code tells is reported", async (context) => {
   const model = await scanApp(context, {
-    "src/fn/use.ts": `import { createServerFn } from "@tanstack/react-start"; import { auth } from "./auth"; import { allow } from "outside";
+    "src/fn/use.ts": `import { createServerFn } from "@tanstack/react-start"; import { auth } from "./auth"; import { allow, limit } from "outside";
       const list = [auth];
       export const outside = createServerFn().middleware([allow("admin"), ...list, auth]).handler(async () => 1);
-      export const variable = createServerFn().middleware(list).handler(async () => 1);`,
+      export const variable = createServerFn().middleware(list).handler(async () => 1);
+      const factory = createServerFn().middleware([limit]);
+      export const merged = createServerFn().middleware([factory]).handler(async () => 1);`,
   });
   assert.deepEqual(middlewareScopes(model), ["outside -> auth (handler)"]);
   const names = startWarnings(model).map(([, , message]) => /middleware (\S+) could not/u.exec(String(message))?.[1]);
-  assert.deepEqual(names.sort(), ["<dynamic>", "allow", "list"]);
+  assert.deepEqual(names.sort(), ["<dynamic>", "allow", "limit", "list"]);
 });
 
 test("routes take the middleware of every route above them", async (context) => {
@@ -334,13 +336,16 @@ test("routes take the middleware of every route above them", async (context) => 
     "src/routes/_auth/dir.deep.tsx": nested("/_auth/dir/deep"),
     "src/routes/_auth.flat.tsx": nested("/_auth/flat"),
     "src/routes/_auth_.apart.tsx": nested("/_auth_/apart"),
+    "src/routes/_auth_/below.tsx": nested("/_auth_/below"),
     "src/routes/_team/route.tsx": `import { createFileRoute } from "@tanstack/react-router"; import { log } from "../../fn/auth"; export const Route = createFileRoute("/_team")({ server: { middleware: [log] } });`,
     "src/routes/_team/team.tsx": nested("/_team/team"),
     ...route("posts", middleware, "server: { middleware: [log] }"),
     "src/routes/posts.$id.tsx": nested("/posts/$id"),
     "src/routes/posts_.$id.edit.tsx": nested("/posts_/$id/edit"),
   });
-  assert.deepEqual(middlewareScopes(model).filter((relation) => !relation.includes("breakout")), [
+  const [breakouts, scopes] = [true, false].map((isBreakout) => middlewareScopes(model).filter((relation) => relation.includes("breakout") === isBreakout));
+  assert.deepEqual(breakouts!.map((relation) => relation.split(" (")[0]), ["/apart -> middleware-breakout:_auth", "/below -> middleware-breakout:_auth"]);
+  assert.deepEqual(scopes, [
     "/ -> auth (route-direct)", "/ -> log (route-direct)", "/dir -> auth (route-inherited-pathless)", "/dir/deep -> auth (route-inherited-pathless)", "/flat -> auth (route-inherited-pathless)",
     "/posts -> log (route-direct)", "/posts/$id -> log (route-inherited-layout)", "/team -> log (route-inherited-pathless)",
   ]);
