@@ -126,6 +126,23 @@ test("a virtual tree can name a file without the prefix", async (context) => {
   assert.deepEqual(routeUrls(model).filter((entry) => !entry.startsWith("routes.ts")), ["src/routes/features/posts/~detail.tsx -> /posts/detail"]);
 });
 
+test("the pattern does not hide the files of a virtual subtree", async (context) => {
+  const model = await scanFiles(context, {
+    ...router, "tsr.config.json": '{"routeFileIgnorePattern":"shared"}',
+    "src/routes/admin/__virtual.ts": 'import { defineVirtualSubtreeConfig, route } from "@tanstack/virtual-file-routes"; export default defineVirtualSubtreeConfig([route("/settings", "shared-settings.tsx")]);',
+    "src/routes/admin/shared-settings.tsx": fileRoute("/admin/settings"),
+  });
+  assert.deepEqual(routeUrls(model), ["src/routes/admin/shared-settings.tsx -> /admin/settings"]);
+});
+
+test("a split file of a route is no second target of a navigation", async (context) => {
+  const model = await scanFiles(context, {
+    ...router, "src/routes/posts.tsx": fileRoute("/posts"), "src/routes/posts.component.tsx": "export const component = () => null;",
+    "src/routes/page.tsx": fileRoute("/page", ' export function Go() { const navigate = useNavigate(); return navigate({ to: "/posts" }); }'),
+  });
+  assert.deepEqual(model.edges.filter(({ kind }) => kind === "navigates_to").map(({ resolution_status }) => resolution_status), ["resolved"]);
+});
+
 test("an API route of an earlier TanStack Start is a route", async (context) => {
   const model = await scanFiles(context, {
     "package.json": manifest({ "@tanstack/react-router": "1.90.0", "@tanstack/start": "1.90.0" }),

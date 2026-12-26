@@ -624,7 +624,8 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     ? [generatedTreeFile(fileIndex, places.generated)]
     : fileIndex.generatedRouteTrees.filter((candidate) => isWithinRoot(record.absolutePath, candidate));
   if (tsr && virtualRouteConfigs.every(({ references }) => references.length === 0)) virtualRouteConfigs.push(tsr.virtualRoutes);
-  const isVirtual = virtualRouteConfigs.some(({ references }) => references.length > 0);
+  const isVirtual = virtualRouteConfigs.some(({ references }) => references.length > 0)
+    || tanstackRouteRoots.some((routeRoot) => filesUnderDirectory(fileIndex, routeRoot).some(isVirtualSubtreeFile));
   return {
     nextBasePath,
     astroBasePath,
@@ -1211,7 +1212,7 @@ function hasVirtualRoutes(record: PackageRecord, { virtualRouteConfigs }: Static
 }
 
 /** Whether a file among the routes creates one. An empty file there has an entry too. */
-function isStatedFileRoute({ routeId, routeVariable }: RouteEntry): boolean {
+export function statesRoute({ routeId, routeVariable }: RouteEntry): boolean {
   return routeId !== undefined || routeVariable !== undefined;
 }
 
@@ -1238,7 +1239,7 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[], u
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
-    if (!tanstack.entries.some(isStatedFileRoute)) unplacedPackages.set(record, config);
+    if (!tanstack.entries.some(statesRoute)) unplacedPackages.set(record, config);
     const virtual = discoverVirtualRoutes(record, fileIndex, workspace, config);
     configDiagnostics.push(...virtual.diagnostics);
     virtualRouteSources.push(...virtual.sources);
