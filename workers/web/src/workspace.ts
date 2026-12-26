@@ -1090,7 +1090,7 @@ function bunInstallName(key: string): string {
 }
 
 /** The directory in `name@workspace:directory`, as Bun and Yarn write it. */
-function linkedDirectory(resolution: unknown): string | null {
+function workspaceProtocolPath(resolution: unknown): string | null {
   if (typeof resolution !== "string") return null;
   return resolution.match(/^(?:@[^/]+\/)?[^@/]+@workspace:(.+)$/u)?.[1] ?? null;
 }
@@ -1099,7 +1099,7 @@ function linkedDirectory(resolution: unknown): string | null {
 function bunLinkedPackages(source: string): LinkedPackages {
   const lock = source.includes("@workspace:") ? parseStaticJsonc(source) : null;
   const installs = objectEntries(lock?.packages).map(([key, entry]) => (
-    { key, name: bunInstallName(key), workspacePath: linkedDirectory(Array.isArray(entry) ? entry[0] : null) }
+    { key, name: bunInstallName(key), workspacePath: workspaceProtocolPath(Array.isArray(entry) ? entry[0] : null) }
   ));
   return linkedPackagesOf(installs, lockedImporters(objectEntries(lock?.workspaces)));
 }
@@ -1111,7 +1111,7 @@ function yarnEntryKey(line: string): string | undefined {
 
 /** Yarn lists every range that it resolved to a workspace package in the header of one entry. */
 function yarnWorkspaceInstalls(descriptor: string, resolution: string): NamedInstall[] {
-  const workspacePath = linkedDirectory(resolution);
+  const workspacePath = workspaceProtocolPath(resolution);
   if (workspacePath === null) return [];
   return unquoteLockScalar(descriptor).split(",").map((range) => range.trim())
     .map((key) => ({ name: key.slice(0, key.indexOf("@", 1)), key, workspacePath }));
