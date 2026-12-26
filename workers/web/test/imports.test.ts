@@ -1141,7 +1141,7 @@ test("only a specifier that can name an npm package, or that the repository list
   }
   // The scan read the alias, so the reason also names the missing target.
   assert.deepEqual(await resolved("~/missing"), ["unresolved", "package_name_invalid,path_alias_target_not_found"]);
-  for (const specifier of ["not-declared", "@scope/not-declared", "JSONStream", "virtual:generated", "not-declared?raw", "@scope/not-declared#hash"]) {
+  for (const specifier of ["not-declared", "@scope/not-declared", "JSONStream", "npm:not-declared", "not-declared?raw", "@scope/not-declared#hash"]) {
     assert.deepEqual(await resolved(specifier), ["external", "package_not_declared_or_locked,external_package_files_unavailable"], specifier);
   }
   // What `node_modules` has is not reported as missing from the manifests, also without a version or a file.
@@ -2673,6 +2673,36 @@ test("every module that the Cloudflare runtime supplies is an exact external", a
     precision: "exact",
     targets: [{ kind: "external_package", name: locator, version: "builtin", locator }],
   })));
+});
+
+test("a module that Astro, Bun or a plugin supplies is not a package of npm", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-virtual-modules-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const manifests = { site: { dependencies: { astro: "^7.0.0" } }, theme: { peerDependencies: { astro: "^7.0.0" } }, tool: {} };
+  const files = Object.keys(manifests).flatMap((name) => ["package.json", "index.ts"].map((file) => path.join(root, name, file)));
+  for (const [name, manifest] of Object.entries(manifests)) {
+    await mkdir(path.join(root, name));
+    await writeFile(path.join(root, name, "package.json"), JSON.stringify({ name, version: "1.0.0", ...manifest }));
+    await writeFile(path.join(root, name, "index.ts"), "export {};\n");
+  }
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const outcomeIn = async (name: string, specifier: string): Promise<unknown> => {
+    const owner = workspace.packages.find((record) => record.name === name)!;
+    const { status, precision, reason, targets } = await resolver.resolve(rawDependency(specifier), path.join(root, name, "index.ts"), owner);
+    return [status, precision, reason, targets];
+  };
+  const builtin = (locator: string) => ["external", "exact", null, [{ kind: "external_package", name: locator, version: "builtin", locator }]];
+  const unresolved = ["unresolved", "heuristic", "virtual_module_unresolved", []];
+  for (const specifier of ["astro:content", "astro:env/server", "bun:sqlite"]) {
+    assert.deepEqual(await outcomeIn("site", specifier), builtin(specifier), specifier);
+  }
+  assert.deepEqual(await outcomeIn("theme", "astro:content"), builtin("astro:content"));
+  assert.deepEqual(await outcomeIn("tool", "bun:test"), builtin("bun:test"));
+  assert.deepEqual(await outcomeIn("tool", "astro:content"), unresolved, "the package does not declare astro");
+  for (const specifier of ["virtual:pwa-register", "astro:missing", "bun:missing", "cloudflare:worker"]) {
+    assert.deepEqual(await outcomeIn("site", specifier), unresolved, specifier);
+  }
 });
 
 test("only the exact cloudflare:workers specifier resolves to the runtime, keeping path-alias declarations", async (context) => {

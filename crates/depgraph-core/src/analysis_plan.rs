@@ -2706,11 +2706,21 @@ fn add_static_source_imports(
             let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
                 .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
                 .flatten();
+            let is_supplied = || {
+                web_imports::runtime_provided_module(&specifier)
+                    && web_imports::package_supplying_module(&specifier).is_none_or(|package| {
+                        references.get(&owner_id).is_some_and(|references| {
+                            references.iter().any(|reference| {
+                                reference.specifier == package
+                                    && reference.kind != AnalysisDependencyKind::SourceImport
+                            })
+                        })
+                    })
+            };
             let (target, resolution) = if let Some(alias) = alias {
                 alias
             } else if adapter == AnalysisAdapter::Web
-                && (web_imports::node_builtin(&specifier)
-                    || web_imports::runtime_provided_module(&specifier))
+                && (web_imports::node_builtin(&specifier) || is_supplied())
             {
                 (None, AnalysisDependencyResolution::External)
             } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {

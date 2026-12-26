@@ -5,7 +5,7 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
-import { isRuntimeProvidedModule } from "./runtime-modules";
+import { hasScheme, isRuntimeProvidedModule, isVirtualModule, packageSupplyingModule } from "./runtime-modules";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -1190,9 +1190,10 @@ function canBeInstalled(name: string): boolean {
   return /^(?:@[^/]*\/[^/]+|[^@/][^/]*)$/u.test(name) && !/(?:^|\/)\.{1,2}$/u.test(name);
 }
 
-/** `virtual:x` and `https://host/x` belong to a loader or a host, which the scan does not judge. */
-function hasScheme(specifier: string): boolean {
-  return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
+/** Whether the runtime, or a framework that the package declares, supplies the module. */
+function isSuppliedTo(owner: PackageRecord, specifier: string): boolean {
+  const supplier = packageSupplyingModule(specifier);
+  return isRuntimeProvidedModule(specifier) && (supplier === null || owner.dependencies.has(supplier));
 }
 
 /**
@@ -3465,7 +3466,7 @@ export class ModuleResolver {
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
-    if (isRuntimeProvidedModule(specifier) && (aliases === null
+    if (isSuppliedTo(owner, specifier) && (aliases === null
       || (!useTypesCondition && aliases.files.every((file) => /\.d\.[cm]?ts$/u.test(file))))) {
       return builtinResolution(specifier);
     }
@@ -3480,6 +3481,15 @@ export class ModuleResolver {
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
       unresolvedReasons(missedAlias, reasons) || "package_target_not_found"
     );
+    if (isVirtualModule(specifier)) {
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: unresolvedReason("virtual_module_unresolved"),
+        unlocated: NO_UNLOCATED_TARGETS,
+      };
+    }
     if (specifier.startsWith("#")) {
       return await this.#resolvePackageImport(
         dependency,

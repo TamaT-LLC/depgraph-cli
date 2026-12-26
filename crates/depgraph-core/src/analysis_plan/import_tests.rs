@@ -511,6 +511,41 @@ fn every_cloudflare_runtime_module_is_external() -> Result<()> {
 }
 
 #[test]
+fn a_framework_module_is_external_only_where_the_framework_is_declared() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )?;
+    for (package, dependencies) in [("site", r#"{"astro":"^7.0.0"}"#), ("tool", "{}")] {
+        write(
+            temp.path(),
+            &format!("packages/{package}/package.json"),
+            &format!(r#"{{"name":"{package}","version":"1.0.0","dependencies":{dependencies}}}"#),
+        )?;
+        write(
+            temp.path(),
+            &format!("packages/{package}/index.ts"),
+            "import \"astro:content\";\nimport \"bun:sqlite\";\nimport \"virtual:pages\";\n",
+        )?;
+    }
+    let plan = plan(temp.path())?;
+    let resolutions = |package: &str| {
+        let unit = executable(&plan, &format!("packages/{package}"));
+        ["astro:content", "bun:sqlite", "virtual:pages"].map(|specifier| {
+            let references = references(unit, specifier);
+            assert_eq!(references.len(), 1, "{specifier}: {references:?}");
+            references[0].resolution
+        })
+    };
+    use AnalysisDependencyResolution::{External, Unknown};
+    assert_eq!(resolutions("site"), [External, External, Unknown]);
+    assert_eq!(resolutions("tool"), [Unknown, External, Unknown]);
+    Ok(())
+}
+
+#[test]
 fn cloudflare_workers_path_alias_keeps_its_declaration_resolution() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(

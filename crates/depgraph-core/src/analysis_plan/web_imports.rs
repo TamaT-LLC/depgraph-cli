@@ -299,9 +299,30 @@ fn escaped(text: &str, at: &mut usize) -> Option<char> {
     }
 }
 
-/// Modules a host runtime supplies instead of a package installation.
+/// Modules a host runtime or a framework supplies instead of a package installation.
 /// The Web worker keeps the same list in `RUNTIME_PROVIDED_MODULES`.
-const RUNTIME_PROVIDED_MODULES: [&str; 8] = [
+const RUNTIME_PROVIDED_MODULES: [&str; 29] = [
+    "astro:actions",
+    "astro:assets",
+    "astro:components",
+    "astro:config/client",
+    "astro:config/server",
+    "astro:container",
+    "astro:content",
+    "astro:env/client",
+    "astro:env/server",
+    "astro:i18n",
+    "astro:middleware",
+    "astro:prefetch",
+    "astro:schema",
+    "astro:static-paths",
+    "astro:transitions",
+    "astro:transitions/client",
+    "bun:bundle",
+    "bun:ffi",
+    "bun:jsc",
+    "bun:sqlite",
+    "bun:test",
     "cloudflare:durable-objects",
     "cloudflare:email",
     "cloudflare:node",
@@ -316,6 +337,11 @@ const RUNTIME_PROVIDED_MODULES: [&str; 8] = [
 /// stays an unknown dependency rather than being promoted to a runtime boundary.
 pub(super) fn runtime_provided_module(specifier: &str) -> bool {
     RUNTIME_PROVIDED_MODULES.contains(&specifier)
+}
+
+/// The package that must be declared for its modules, as `astro` for `astro:content`.
+pub(super) fn package_supplying_module(specifier: &str) -> Option<&'static str> {
+    specifier.starts_with("astro:").then_some("astro")
 }
 
 /// Builtins that Node resolves without the `node:` prefix, in Node 24 or 26.
