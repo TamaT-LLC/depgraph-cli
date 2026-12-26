@@ -129,7 +129,8 @@ export type VirtualRouteConfigReference =
 
 /** The exported name behind a local name of an import clause. */
 function importedName(clause: readonly string[], localName: string): string | null {
-  const index = clause.lastIndexOf(localName);
+  // The name on the left of `as` is not a local one.
+  const index = clause.findLastIndex((text, position) => text === localName && clause[position + 1] !== "as");
   if (index < 0) return null;
   if (clause[index - 1] === "as") return clause[index - 2]!;
   return index === 0 ? "default" : localName;
@@ -163,15 +164,17 @@ function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], value
   return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[valueIndex]!.text);
 }
 
-/** Finds the `virtualRouteConfig` of a config file from its tokens. Null means that the file has none. */
-export function readVirtualRouteConfig(source: string): VirtualRouteConfigReference | null {
+/** The property name, which can have quotes. */
+const VIRTUAL_ROUTE_CONFIG = /^(["']?)virtualRouteConfig\1$/u;
+
+/** Finds the values of `virtualRouteConfig` in a config file from its tokens. */
+export function readVirtualRouteConfigs(source: string): VirtualRouteConfigReference[] {
   const tokens = scanTypeScriptSyntaxTokens(source);
   const clauses = importClauses(tokens);
-  const property = tokens.findIndex(({ value }, index) => (
-    value === "virtualRouteConfig" && PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, index + 1))
-    && !clauses.some(({ start, end }) => index >= start && index < end)
-  ));
-  if (property < 0) return null;
-  const valueIndex = kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property;
-  return configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" };
+  const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
+  return tokens
+    .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
+    .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
+    .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property))
+    .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" });
 }

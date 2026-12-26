@@ -8,6 +8,8 @@ import {
   isIdentifier,
   isNamedExports,
   isObjectLiteralExpression,
+  isPropertyAccessExpression,
+  isSpreadAssignment,
   isSatisfiesExpression,
   isSpreadElement,
   isVariableStatement,
@@ -15,12 +17,15 @@ import {
   type Expression,
   type NamedExportBindings,
   type Node,
+  type ObjectLiteralExpression,
   type SourceFile,
   type Statement,
+  NodeFlags,
   SyntaxKind,
 } from "typescript/unstable/ast";
 import { literal, namedImports, propertyExpression, unwrap, visit } from "./tanstack-ast";
 
+const ARRAY_CHANGES = new Set(["push", "unshift", "splice", "pop", "shift"]);
 const BUILDER_MODULES = new Set(["@tanstack/virtual-file-routes"]);
 
 /** A file that holds a tree of virtual routes. */
@@ -82,11 +87,25 @@ interface VirtualRouteReader {
   problems: VirtualRouteProblem[];
 }
 
+/** Names of arrays that a method such as `push` changes after their declaration. */
+function changedNames(sourceFile: SourceFile): Set<string> {
+  const names = new Set<string>();
+  visit(sourceFile, (node) => {
+    // `list.push(route("/a", "a.tsx"))`
+    if (isPropertyAccessExpression(node) && ARRAY_CHANGES.has(node.name.text) && isIdentifier(node.expression)) names.add(node.expression.text);
+  });
+  return names;
+}
+
+/** The top-level constants whose value is that of their initializer. */
 function topLevelConstants(sourceFile: SourceFile): Map<string, Expression> {
+  const changed = changedNames(sourceFile);
   return new Map(sourceFile.statements
     .filter(isVariableStatement)
+    .filter(({ declarationList }) => (declarationList.flags & NodeFlags.Const) !== 0)
     .flatMap(({ declarationList }) => [...declarationList.declarations])
-    .flatMap(({ name, initializer }) => (isIdentifier(name) && initializer ? [[name.text, initializer] as const] : [])));
+    .flatMap(({ name, initializer }) => (isIdentifier(name) && initializer ? [[name.text, initializer] as const] : []))
+    .filter(([name]) => !changed.has(name)));
 }
 
 /** `[exported name, local name]` of the constants that a statement exports. */
@@ -174,9 +193,9 @@ function partsOfCall(call: CallExpression, reader: VirtualRouteReader): RoutePar
   return PARTS_BY_BUILDER.get(builder)?.(builderArguments(call, builder, reader)) ?? null;
 }
 
-function partsOfRoute(value: Expression, reader: VirtualRouteReader): RouteParts | null {
-  if (isCallExpression(value)) return partsOfCall(value, reader);
-  if (!isObjectLiteralExpression(value)) return null;
+function partsOfObject(value: ObjectLiteralExpression, reader: VirtualRouteReader): RouteParts | null {
+  // A spread can set any part.
+  if (value.properties.some(isSpreadAssignment)) return null;
   const part = (name: string): Expression | null => propertyExpression(value, name);
   const type = part("type");
   return {
@@ -187,6 +206,11 @@ function partsOfRoute(value: Expression, reader: VirtualRouteReader): RouteParts
     children: part("children"),
     directory: part("directory"),
   };
+}
+
+function partsOfRoute(value: Expression, reader: VirtualRouteReader): RouteParts | null {
+  if (isCallExpression(value)) return partsOfCall(value, reader);
+  return isObjectLiteralExpression(value) ? partsOfObject(value, reader) : null;
 }
 
 function addUnreadable(node: Node, subject: string, reader: VirtualRouteReader): void {

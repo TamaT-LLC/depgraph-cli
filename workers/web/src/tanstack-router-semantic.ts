@@ -429,17 +429,6 @@ function declaresCodeRoutes(relativePath: string, sourceFile: SourceFile): boole
   return routeDeclarations(relativePath, sourceFile, importBindings(sourceFile)).some(({ kind }) => kind === "root" || kind === "code");
 }
 
-/** Whether a source declares routes outside the file-based tree. Virtual routes alone do not make a Start app. */
-function declaresRoutes(
-  framework: TanStackFramework | null,
-  relativePath: string,
-  sourceFile: SourceFile,
-  virtualRouteFiles: ReadonlySet<string>,
-): framework is TanStackFramework {
-  if (framework === null) return false;
-  return declaresCodeRoutes(relativePath, sourceFile) || (framework === "tanstack-router" && virtualRouteFiles.has(relativePath));
-}
-
 /**
  * The files that define routes, by framework: file routes, and sources that
  * declare routes in code or in a tree of virtual routes. Detection, the
@@ -458,9 +447,12 @@ export function tanStackRouteFiles(
   };
   for (const { framework, relativeFile } of entries.filter(isTanStackEntry)) add(framework, relativeFile);
   const virtualRouteFiles = new Set(virtualRouteSources.map(({ relativePath }) => relativePath));
-  for (const [relativePath, sourceFile] of sourceFiles) {
+  const declaring = [...sourceFiles].filter(([relativePath, sourceFile]) => (
+    virtualRouteFiles.has(relativePath) || declaresCodeRoutes(relativePath, sourceFile)
+  ));
+  for (const [relativePath] of declaring) {
     const framework = tanStackDependency(ownerForPath(relativePath));
-    if (declaresRoutes(framework, relativePath, sourceFile, virtualRouteFiles)) add(framework, relativePath);
+    if (framework !== null) add(framework, relativePath);
   }
   return files;
 }
@@ -1097,10 +1089,14 @@ export function collectTanStackRouterSemanticDelta(
     return { node, relativePath, declaration: null, entry: null, pattern };
   };
   const addVirtualRouteFile = (route: GraphNode, { path: file, node }: VirtualRouteFile, source: VirtualRouteSource): void => {
+    // The unit of this package does not rerun when a file of another package changes.
+    const owner = input.ownerForPath(source.relativePath);
     const target = source.routesDirectories
-      .map((directory) => input.repositoryFileNode(path.posix.join(directory, file)))
+      .map((directory) => path.posix.join(directory, file))
+      .filter((candidate) => input.ownerForPath(candidate) === owner)
+      .map((candidate) => input.repositoryFileNode(candidate))
       .find((candidate) => candidate !== null);
-    const [status, reason] = target ? ["resolved", null] as const : ["unresolved", "tanstack_virtual_route_file_not_found"] as const;
+    const [status, reason] = target ? ["resolved", null] as const : ["unresolved", "tanstack_virtual_route_file_not_in_package"] as const;
     addRelation(
       route,
       [target ?? input.unknownTarget()],
@@ -1150,7 +1146,7 @@ export function collectTanStackRouterSemanticDelta(
   for (const source of input.virtualRouteSources) {
     const { relativePath } = source;
     const sourceFile = input.sourceFiles.get(relativePath);
-    if (!sourceFile || !inPackageScope(relativePath)) continue;
+    if (!sourceFile || !input.routeFiles.has(relativePath)) continue;
     const { routes, problems } = readVirtualRoutes(sourceFile, source);
     for (const route of routes) addVirtualRoute(route, null, source);
     for (const { node, message } of problems) addDiagnostic({
