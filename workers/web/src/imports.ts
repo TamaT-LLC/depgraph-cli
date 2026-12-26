@@ -829,7 +829,7 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   const addIncompleteClause = (declarationIndex: number, clauseEnd: number): void => {
     const from = tokens.slice(declarationIndex + 1, clauseEnd + 1).findIndex(({ kind }) => kind === SyntaxKind.FromKeyword);
     if (from < 0) {
-      add("FromKeyword expected in module declaration", tokens[clauseEnd] ?? tokens[declarationIndex]!);
+      add("FromKeyword expected in module declaration", tokens[clauseEnd]!);
       return;
     }
     const fromIndex = declarationIndex + 1 + from;
