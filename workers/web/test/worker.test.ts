@@ -1478,7 +1478,7 @@ test("an oversized import alias keeps the semantic import without a local name",
   assert.ok(!("local_name" in named.evidence[0].properties));
 });
 
-test("missing explicit workspace, file, link, and portal targets remain unresolved", async (context) => {
+test("missing explicit workspace, file, link, portal, and relative targets remain unresolved", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-missing-explicit-local-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const dependencies = {
@@ -1486,6 +1486,7 @@ test("missing explicit workspace, file, link, and portal targets remain unresolv
     "missing-file": "file:./packages/missing-file",
     "missing-link": "link:./packages/missing-link",
     "missing-portal": "portal:./packages/missing-portal",
+    "missing-relative": "./packages/missing-relative",
   };
   await Promise.all([
     writeFile(path.join(root, "package.json"), JSON.stringify({ name: "missing-explicit-local", dependencies })),
@@ -1502,6 +1503,40 @@ test("missing explicit workspace, file, link, and portal targets remain unresolv
     assert.ok(sites.every((site) => site.reason === "explicit_local_package_target_not_found"), name);
     assert.ok(sites.every((site) => site.target_ids.length === 1), name);
   }
+});
+
+test("a relative directory without file: names the package of the repository", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-relative-local-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const app = path.join(root, "packages", "app");
+  const dependencies = {
+    ext: "../../ext",
+    sibling: "./sibling",
+    archive: "../../ext.tgz",
+    home: "~/ext",
+    absolute: "/ext",
+    shorthand: "user/repo",
+  };
+  await Promise.all([app, path.join(app, "sibling"), path.join(root, "ext")].map((directory) => mkdir(directory, { recursive: true })));
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "root", workspaces: ["packages/*"] })),
+    writeFile(path.join(app, "package.json"), JSON.stringify({ name: "app", dependencies })),
+    writeFile(path.join(app, "sibling", "package.json"), JSON.stringify({ name: "sibling", version: "1.0.0" })),
+    writeFile(path.join(root, "ext", "package.json"), JSON.stringify({ name: "ext", version: "1.0.0" })),
+  ]);
+  const result = await run("relative-local", root);
+  const locators = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node.locator]));
+  const targets = Object.fromEntries(result.events
+    .filter((event) => event.site?.kind === "package_dependency")
+    .map(({ site }) => [site.specifier, [site.resolution_status, ...site.target_ids.map((id: string) => locators.get(id))]]));
+  assert.deepEqual(targets, {
+    ext: ["resolved", "package://npm:workspace:ext@1.0.0#ext"],
+    sibling: ["resolved", "package://npm:workspace:sibling@1.0.0#packages/app/sibling"],
+    archive: ["external", "package://npm:archive@../../ext.tgz"],
+    home: ["external", "package://npm:home@~/ext"],
+    absolute: ["external", "package://npm:absolute@/ext"],
+    shorthand: ["external", "package://npm:shorthand@user/repo"],
+  });
 });
 
 test("Yarn manager-native resolution identity preserves same-version install instances", async (context) => {

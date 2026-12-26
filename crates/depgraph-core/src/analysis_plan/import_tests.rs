@@ -560,7 +560,7 @@ fn cloudflare_workers_falls_back_to_the_runtime_only_when_an_alias_names_no_file
 
 #[test]
 fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
-    for protocol in ["file:", "link:", "portal:"] {
+    for protocol in ["file:", "link:", "portal:", ""] {
         let temp = tempfile::tempdir()?;
         let app = json!({"name": "app", "dependencies": {"ext": format!("{protocol}../../ext")}});
         write(
@@ -592,6 +592,33 @@ fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
         assert!(app.unknown_dependencies, "{protocol}");
         // A change in the package has to reach the units that depend on it.
         assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
+    }
+    Ok(())
+}
+
+#[test]
+fn other_paths_and_archives_are_external_dependencies() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let declared = [
+        ("absolute", "/ext"),
+        ("archive", "./ext.tgz"),
+        ("home", "~/ext"),
+        ("shorthand", "user/repo"),
+    ];
+    let manifest = json!({"name": "app", "dependencies": BTreeMap::from(declared)});
+    write(temp.path(), "package.json", &manifest.to_string())?;
+    write(temp.path(), "index.ts", "export {};\n")?;
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, ".");
+    for (name, specifier) in declared {
+        let [reference] = references(app, name)[..] else {
+            panic!("{specifier} has not exactly one reference");
+        };
+        assert_eq!(
+            reference.resolution,
+            AnalysisDependencyResolution::External,
+            "{specifier}"
+        );
     }
     Ok(())
 }

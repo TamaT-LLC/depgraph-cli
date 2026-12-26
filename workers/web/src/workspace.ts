@@ -106,7 +106,7 @@ export interface Workspace {
 export interface PackageInstallSelection {
   workspacePackages: PackageRecord[];
   externalInstances: readonly LockInstance[];
-  /** The dependency is declared as local (`workspace:`, `file:`, `link:`, or `portal:`), so it means these packages. */
+  /** The dependency is declared as local (`workspace:`, `file:`, `link:`, `portal:`, or `../lib`), so it means these packages. */
   declaredLocal: boolean;
   precision: "exact" | "overapprox" | "heuristic";
   reason: string | null;
@@ -229,15 +229,28 @@ function semverSatisfiesAlternative(version: Semver, range: string): boolean | n
   return null;
 }
 
-/** The directory or archive that a `file:`, `link:`, or `portal:` dependency names. */
-export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
-  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
-  if (reference === undefined) return undefined;
+export function isPackageArchive(file: string): boolean {
+  return /\.(?:tgz|tar|tar\.gz)$/iu.test(file);
+}
+
+/** npm, Yarn, and Bun read `../lib` as `file:../lib`. `~/lib` and `/lib` lead out of the repository. */
+function isRelativeDirectory(declared: string): boolean {
+  return /^\.\.?\//u.test(declared) && !isPackageArchive(declared);
+}
+
+function decodedReference(reference: string): string {
   try {
-    return path.resolve(owner.absolutePath, decodeURIComponent(reference));
+    return decodeURIComponent(reference);
   } catch {
-    return path.resolve(owner.absolutePath, reference);
+    return reference;
   }
+}
+
+/** The directory or archive that a `file:`, `link:`, or `portal:` dependency names, or a relative directory. */
+export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
+  if (isRelativeDirectory(declared)) return path.resolve(owner.absolutePath, declared);
+  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
+  return reference === undefined ? undefined : path.resolve(owner.absolutePath, decodedReference(reference));
 }
 
 function explicitLocalPackages(

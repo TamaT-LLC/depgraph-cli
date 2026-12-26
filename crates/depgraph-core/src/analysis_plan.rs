@@ -2088,9 +2088,20 @@ fn add_web_workspace_members(
     }
 }
 
-/// The path in a declaration of a local directory or archive.
-/// `declaredLocalPath` in the Web worker applies the same rule.
+fn is_package_archive(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".tgz", ".tar", ".tar.gz"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
+/// The path in a declaration of a local directory or archive. Package managers
+/// read `../lib` as `file:../lib`; `declaredLocalPath` in the Web worker applies
+/// the same rule.
 fn web_local_path(specifier: &str) -> Option<&str> {
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        return (!is_package_archive(specifier)).then_some(specifier);
+    }
     ["file:", "link:", "portal:"]
         .iter()
         .find_map(|protocol| specifier.strip_prefix(protocol))
