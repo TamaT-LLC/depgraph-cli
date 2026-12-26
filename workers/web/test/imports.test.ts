@@ -1915,6 +1915,86 @@ function returnedFromJsDoc() {}
   assert.equal(jsResult.parseErrors.length, 0);
 });
 
+test("comments that name a file are type-only imports", async () => {
+  const sources = new Map([
+    ["src/main.ts", `/// <reference path="./globals.d.ts" />
+/// <reference path='sub\\sibling.d.ts' />
+/// <reference types="node" />
+/// <reference lib="dom" />
+export const value = 1;
+/// <reference path="./late.d.ts" />
+`],
+    ["src/tag.js", `/** @import { T } from "./a.js" */
+/** @type {T} */ export const value = 1;
+/**
+ * @import D, * as N from './b.js'
+ * @import {
+ *   U
+ * } from "./c.js"
+ * Prose such as import { X } from "./prose.js" is no tag.
+ */
+export const other = import("./runtime.js");
+/** @import E from "./end.js" */
+`],
+    ["src/typedef.js", `/**
+ * @import { T } from "./a.js"
+ * @typedef {T} Alias
+ */
+`],
+    ["src/prose.ts", `/** @import { T } from "./a.js" */
+export const value = 1;
+`],
+  ]);
+  const analysis = await analyzeTypeScriptProject(sources);
+  const extracted = [...sources].map(([file, source]) => {
+    const { dependencies, parseErrors } = extractDependencies(
+      `/repo/${file}`, file, source, analysis.typeOnlyDependencyRanges.get(file), undefined, analysis.commentDependencies.get(file),
+    );
+    assert.deepEqual(parseErrors, []);
+    return dependencies.map(({ kind, edgeKind, specifier, typeOnly, evidence }) => (
+      `${evidence.start_line}:${evidence.start_column}-${evidence.end_line}:${evidence.end_column} ${kind} ${edgeKind} ${specifier} ${typeOnly}`
+    ));
+  });
+  assert.deepEqual(extracted, [
+    [
+      "1:22-1:36 type_import imports ./globals.d.ts true",
+      "2:22-2:38 type_import imports ./sub/sibling.d.ts true",
+    ],
+    [
+      "1:5-1:32 type_import imports ./a.js true",
+      "4:4-4:35 type_import imports ./b.js true",
+      "5:4-7:19 type_import imports ./c.js true",
+      "10:22-10:44 dynamic_import lazy_imports ./runtime.js false",
+      "11:5-11:30 type_import imports ./end.js true",
+    ],
+    ["2:4-2:31 type_import imports ./a.js true"],
+    [],
+  ]);
+});
+
+test("a referenced path names one file, without the lookup of a module", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-reference-path-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "main.ts", "legacy.js", "legacy.d.ts", "script.js", "only.ts", "globals.d.ts", "types/index.d.ts"]
+    .map((relative) => path.join(root, relative));
+  await mkdir(path.join(root, "types"));
+  await Promise.all(files.map((file, index) => writeFile(file, index === 0 ? '{"name":"demo"}' : "export {};\n")));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const targetOf = async (specifier: string): Promise<string> => {
+    const dependency: RawDependency = { ...rawDependency(specifier, { kind: "type_import", typeOnly: true }), isFilePath: true };
+    const { targets, reason } = await resolver.resolve(dependency, files[1]!, workspace.packages[0]!);
+    const target = targets[0];
+    return target?.kind === "file" ? path.relative(root, target.absolutePath) : String(reason);
+  };
+  assert.equal(await targetOf("./legacy.js"), "legacy.js");
+  assert.equal(await targetOf("./globals"), "globals.d.ts");
+  assert.equal(await targetOf("./legacy"), "legacy.d.ts");
+  assert.equal(await targetOf("./script"), "script.js");
+  assert.equal(await targetOf("./only.js"), "relative_target_not_found");
+  assert.equal(await targetOf("./types"), "relative_target_not_found");
+});
+
 test("const assertions are not parser diagnostics or named type dependencies", async () => {
   const source = `
 export const scalar = "red" as const;

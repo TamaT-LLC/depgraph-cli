@@ -2957,7 +2957,10 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     if path.ends_with(".astro") {
         web_imports::extract_astro(&text)
     } else {
-        web_imports::extract(&text)
+        let is_javascript = [".js", ".jsx", ".mjs", ".cjs"]
+            .iter()
+            .any(|extension| path.ends_with(extension));
+        web_imports::extract(&text, is_javascript)
     }
 }
 

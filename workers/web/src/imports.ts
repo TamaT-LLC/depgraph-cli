@@ -11,7 +11,7 @@ import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
 import { parseStaticJsonc } from "./static-jsonc";
 import { projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
-import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
+import type { CommentDependency, TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
   aggregateConditions,
   canonicalizeCondition,
@@ -53,6 +53,8 @@ export interface RawDependency {
   resolutionMode?: "import" | "require";
   evidence: Evidence;
   precisionHint?: "heuristic";
+  /** Names a file, as `/// <reference path>` does, so module resolution does not apply. */
+  isFilePath?: true;
   /** The only environment that loads the module. Absent when nothing limits it to one. */
   environment?: ExecutionEnvironment;
 }
@@ -1090,6 +1092,7 @@ export function extractDependencies(
   source: string,
   parserTypeOnlyRanges: readonly TypeOnlyDependencyRange[] = [],
   preScannedTokens?: readonly TypeScriptSyntaxToken[],
+  commentDependencies: readonly CommentDependency[] = [],
 ): ExtractedDependencies & { fallbackReason?: string } {
   const prepared = prepareSource(absoluteFile, source);
   const input = prepared.input;
@@ -1262,6 +1265,10 @@ export function extractDependencies(
       "imports",
       true,
     );
+  }
+  for (const { startOffset, endOffset, specifier, syntax } of commentDependencies) {
+    add(startOffset, endOffset, startOffset, endOffset, specifier, "type_import", "imports", true);
+    if (syntax === "reference_path") dependencies.at(-1)!.isFilePath = true;
   }
   const template = extractAstroTemplate(source, relativePath, prepared.astroRoot);
   dependencies.push(...template.dependencies);
@@ -3664,6 +3671,14 @@ export class ModuleResolver {
     };
   }
 
+  /** TypeScript adds an extension only to a path that has none. */
+  #resolveFilePath(file: string): Resolution {
+    const candidates = path.extname(file) === "" ? [".ts", ".tsx", ".d.ts", ".js", ".jsx"].map((extension) => `${file}${extension}`) : [file];
+    const target = candidates.find((candidate) => this.#fileSet.has(candidate));
+    if (target === undefined) return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
+    return { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: target }], reason: null };
+  }
+
   async resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     const resolution = await this.#resolveCached(dependency, sourceFile, owner);
     return dependency.environment === undefined ? resolution : limitToEnvironment(resolution, dependency.environment);
@@ -3689,6 +3704,7 @@ export class ModuleResolver {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
     const sourceDir = path.dirname(path.resolve(sourceFile));
+    if (dependency.isFilePath) return Promise.resolve(this.#resolveFilePath(path.resolve(sourceDir, dependency.specifier)));
     const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner, this.projectKeyOf(sourceFile));
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;

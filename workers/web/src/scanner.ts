@@ -3444,9 +3444,10 @@ export async function scan(
     node.properties.analysis_hash = analysisHashByPath.get(relative) ?? analysisContentHash(source, relative);
     if (extension === ".astro") astroSources.set(relative, source);
     const typeOnlyRanges = nativeTypeScript.typeOnlyDependencyRanges.get(relative) ?? [];
-    const extraction = typeOnlyRanges.length === 0
-      ? precompilerExtractions.get(relative) ?? extractDependencies(file, relative, source, [], scannedCodeTokensByPath.get(relative))
-      : extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative));
+    const commentDependencies = nativeTypeScript.commentDependencies.get(relative) ?? [];
+    const cachedExtraction = typeOnlyRanges.length + commentDependencies.length === 0 ? precompilerExtractions.get(relative) : undefined;
+    const extraction = cachedExtraction
+      ?? extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative), commentDependencies);
     if (extraction.fallbackReason) {
       graph.addDiagnostic({
         severity: "warning",
