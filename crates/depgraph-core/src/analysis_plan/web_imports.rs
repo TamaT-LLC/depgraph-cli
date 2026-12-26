@@ -22,18 +22,127 @@ impl Token<'_> {
     }
 }
 
-pub(super) fn extract(text: &str) -> Result<Vec<String>> {
-    let mut tokens = Vec::new();
+pub(super) fn extract(text: &str, is_javascript: bool) -> Result<Vec<String>> {
     let mut imports = Vec::new();
+    collect_code(without_prologue(text), &mut imports)?;
+    // In TypeScript files the `@import` tag is only prose.
+    if is_javascript {
+        imports.extend(jsdoc_tag_modules(text)?);
+    }
+    finish(imports)
+}
+
+/// The text after a byte order mark and a shebang, which can precede a reference.
+fn without_prologue(text: &str) -> &str {
     let text = text.trim_start_matches('\u{feff}');
-    // A shebang is no code, so a reference can follow it.
-    let mut start = if text.starts_with("#!") {
-        text.find('\n').unwrap_or(text.len())
-    } else {
-        0
+    if !text.starts_with("#!") {
+        return text;
+    }
+    text.split_once('\n').map_or("", |(_, code)| code)
+}
+
+/// What an Astro file may load. An apostrophe in the text of the page hides what
+/// follows from a scan of the whole file, so the scripts and the loader calls of
+/// the template are also read on their own.
+pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
+    let mut imports = Vec::new();
+    collect_code(text, &mut imports)?;
+    for part in template_of(text).split("</script") {
+        let (markup, scripts) = part.split_once("<script").unwrap_or((part, ""));
+        collect_loader_calls(markup, &mut imports)?;
+        for script in scripts.split("<script") {
+            let (tag, body) = script.split_once('>').unwrap_or((script, ""));
+            imports.extend(bundled_script_source(&attributes(tag)));
+            if tag.ends_with('/') {
+                collect_loader_calls(body, &mut imports)?;
+            } else {
+                collect_code(body, &mut imports)?;
+            }
+        }
+    }
+    finish(imports)
+}
+
+/// The text after the frontmatter.
+fn template_of(text: &str) -> &str {
+    text.trim_start()
+        .strip_prefix("---")
+        .and_then(|rest| rest.split_once("\n---"))
+        .map_or(text, |(_, template)| template)
+}
+
+/// Reads each call such as `import("./a")` on its own, up to the next one.
+fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
+    for loader in ["import", "require"] {
+        let mut end = markup.len();
+        for (start, _) in markup.rmatch_indices(loader) {
+            let arguments = markup[start + loader.len()..].trim_start();
+            if arguments.starts_with('(') {
+                collect_code(&markup[start..end], imports)?;
+                end = start;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The names and the values, without quotes, of the attributes in a tag.
+fn attributes(tag: &str) -> Vec<(&str, &str)> {
+    let mut attributes = Vec::new();
+    let mut rest = tag.trim_end_matches('/').trim();
+    while !rest.is_empty() {
+        let end = rest
+            .find(|character: char| character == '=' || character.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        let (value, after) = match after.trim_start().strip_prefix('=') {
+            Some(value) => attribute_value(value.trim_start()),
+            None => ("", after),
+        };
+        attributes.push((name, value));
+        rest = after.trim_start();
+    }
+    attributes
+}
+
+/// Splits a value, without its quotes, from what follows it.
+fn attribute_value(text: &str) -> (&str, &str) {
+    let quote = text.starts_with(['"', '\'']).then(|| &text[..1]);
+    quote
+        .and_then(|quote| text[1..].split_once(quote))
+        .or_else(|| text.split_once(|character: char| character.is_ascii_whitespace()))
+        .unwrap_or((text, ""))
+}
+
+/// The file that Astro bundles for a script. Another attribute makes it leave the
+/// script alone, unless `hoist` is there. It bundles neither remote scripts, files
+/// of `public/` nor computed sources.
+fn bundled_script_source(attributes: &[(&str, &str)]) -> Option<String> {
+    let has = |attribute: &str| attributes.iter().any(|(name, _)| *name == attribute);
+    let is_processed = match attributes {
+        [_] => true,
+        _ => has("hoist") && !has("is:inline"),
     };
-    code_tokens(text, &mut start, false, 0, &mut tokens, &mut imports)?;
-    collect(&tokens, false, &mut imports);
+    let (_, source) = attributes.iter().find(|(name, _)| *name == "src")?;
+    let source = source.trim_matches('`');
+    let is_remote = ["http:", "https:", "data:"]
+        .iter()
+        .any(|scheme| source.starts_with(scheme));
+    let is_public = source.starts_with('/') && !source.starts_with("/src/");
+    let is_computed = source.starts_with('{') || source.contains("${");
+    let is_bundled = is_processed && !(source.is_empty() || is_remote || is_public || is_computed);
+    // Other entities stand for characters that paths do not contain.
+    is_bundled.then(|| source.replace("&amp;", "&"))
+}
+
+fn collect_code(text: &str, imports: &mut Vec<String>) -> Result<()> {
+    let mut tokens = Vec::new();
+    code_tokens(text, &mut 0, false, 0, &mut tokens, imports)?;
+    collect(&tokens, false, imports);
+    Ok(())
+}
+
+fn finish(mut imports: Vec<String>) -> Result<Vec<String>> {
     imports.sort();
     imports.dedup();
     if imports.len() > super::MAX_IMPORTS_PER_FILE {
@@ -47,8 +156,18 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         if index > 0 && tokens[index - 1].punct(b'.') {
             continue;
         }
-        let rest = &tokens[index + 1..];
+        let mut rest = &tokens[index + 1..];
         let import = token.word("import");
+        // `import.defer(...)` and `import.source(...)` load a module like `import(...)`.
+        if import
+            && !jsdoc
+            && let [dot, phase, open, ..] = rest
+            && dot.punct(b'.')
+            && (phase.word("defer") || phase.word("source"))
+            && open.punct(b'(')
+        {
+            rest = &rest[2..];
+        }
         let loader = import || (!jsdoc && (token.word("require") || token.word("dynamic")));
         if loader && rest.first().is_some_and(|token| token.punct(b'(')) {
             if let Some(Token::Literal(value)) = rest.get(1)
@@ -110,13 +229,17 @@ fn module_after_from(clause: &[Token<'_>]) -> Option<String> {
     None
 }
 
-/// The modules of the `@import` tags. Each tag is read on its own, because an
-/// apostrophe in the prose before it would open a string.
-fn jsdoc_tag_modules(comment: &str, depth: usize) -> Result<Vec<String>> {
+/// The modules of the JSDoc `@import` tags. Each tag is read on its own, because
+/// an apostrophe in the prose before it would open a string.
+fn jsdoc_tag_modules(text: &str) -> Result<Vec<String>> {
+    let comments = text
+        .split("/**")
+        .skip(1)
+        .map(|rest| rest.split_once("*/").map_or(rest, |(comment, _)| comment));
     let mut modules = Vec::new();
-    for clause in comment.split("@import").skip(1) {
+    for clause in comments.flat_map(|comment| comment.split("@import").skip(1)) {
         let mut tokens = Vec::new();
-        code_tokens(clause, &mut 0, false, depth, &mut tokens, &mut Vec::new())?;
+        code_tokens(clause, &mut 0, false, 1, &mut tokens, &mut Vec::new())?;
         modules.extend(module_after_from(&tokens));
     }
     Ok(modules)
@@ -165,7 +288,6 @@ fn code_tokens<'a>(
                         imports,
                     )?;
                     collect(&comment_tokens, true, imports);
-                    imports.extend(jsdoc_tag_modules(comment, depth + 1)?);
                 }
                 *at = (end + 2).min(bytes.len());
             }
@@ -263,7 +385,7 @@ fn referenced_path(comment: &str) -> Option<String> {
         .trim_start()
         .strip_prefix("<reference")?;
     let (_, value) = attributes.split_once("path")?;
-    let path = super::quoted_value(value.trim_start().strip_prefix('=')?)?;
+    let path = super::quoted_value(value.trim_start().strip_prefix('=')?)?.replace('\\', "/");
     Some(if path.starts_with(['.', '/']) {
         path
     } else {
@@ -450,6 +572,7 @@ mod tests {
         let imports = extract(
             r#"
             // import missing from 'comment-only';
+            /** @example await import.defer('jsdoc-example-only') */
             const example = "import missing from 'string-only'";
             const template = `import missing from 'template-only'`;
             const pattern = /import\("regex-only"\)/;
@@ -464,6 +587,9 @@ mod tests {
                 from './re-export';
             import './side-effect';
             const lazy = import('./lazy', { with: { type: 'json' } });
+            const deferred = import.defer('./deferred');
+            const source = import.source('./source.wasm', {});
+            const meta = import.meta('./meta-is-not-a-loader');
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -476,15 +602,18 @@ mod tests {
              */
             /// <reference path="./after-the-first-statement.d.ts" />
         "#,
+            true,
         )?;
         assert_eq!(
             imports,
             [
                 "./commonjs",
+                "./deferred",
                 "./jsdoc-tag",
                 "./lazy",
                 "./re-export",
                 "./side-effect",
+                "./source.wasm",
                 "./static-template",
                 "./template-expression",
                 "actual-package",
@@ -500,18 +629,23 @@ mod tests {
             extract(
                 r#"// A plain comment, as <reference path="./plain.d.ts" />
                 /// <reference path="./globals.d.ts" />
-                ///<reference  path = 'sibling.d.ts'/>
+                ///<reference  path = 'sub\sibling.d.ts'/>
                 /// <reference types="node" />
                 /// <reference lib="dom" />
                 const value = 1;
-                /// <reference path="./late.d.ts" />"#
+                /// <reference path="./late.d.ts" />"#,
+                false
             )?,
-            ["./globals.d.ts", "./sibling.d.ts"]
+            ["./globals.d.ts", "./sub/sibling.d.ts"]
+        );
+        assert_eq!(
+            extract("/** @import { T } from './a' */", false)?,
+            Vec::<String>::new()
         );
         let reference = "/// <reference path=\"./globals.d.ts\" />\n";
         for prefix in ["\u{feff}", "#!/usr/bin/env node\n"] {
             assert_eq!(
-                extract(&format!("{prefix}{reference}"))?,
+                extract(&format!("{prefix}{reference}"), false)?,
                 ["./globals.d.ts"],
                 "{prefix:?}"
             );
@@ -520,13 +654,60 @@ mod tests {
     }
 
     #[test]
+    fn finds_what_an_astro_file_loads_after_an_apostrophe() -> Result<()> {
+        let imports = extract_astro(
+            r#"---
+import Card from "./Card.astro";
+// Don't use import("./in-comment").
+---
+<p>it's</p>
+{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}
+<script src="./self-closing.ts" /><p>it's</p>{import("./after-script")}
+<script>import { track } from "./track"; import "./effect";</script>
+<script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>
+<script src="/src/root.ts?a=1&amp;b=2"></script>
+<script>const text = "don't"; import(`./template`); import(`./${name}`);</script>
+<script is:inline src="./inline.js"></script><script defer src="./deferred.js"></script>
+<script src = "$ui/my client.ts"></script>
+<script src="/public.js"></script><script src="https://example.com/remote.js"></script>
+<script src={computed}></script><script src=`./${name}.ts`></script>
+"#,
+        )?;
+        assert_eq!(
+            imports,
+            [
+                "$ui/my client.ts",
+                "./Card.astro",
+                "./after-comment",
+                "./after-script",
+                "./compared",
+                "./double.ts",
+                "./effect",
+                "./hoisted.ts",
+                "./import-map",
+                "./lazy",
+                "./self-closing.ts",
+                "./single.ts",
+                "./template",
+                "./track",
+                "./unquoted.ts",
+                "/src/root.ts?a=1&b=2"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn preserves_escaped_specifiers_and_does_not_invent_builtin_subpaths() -> Result<()> {
         assert_eq!(
-            extract(r#"import '\u0040example/shared'; export * from "./a\u002fb";"#)?,
+            extract(
+                r#"import '\u0040example/shared'; export * from "./a\u002fb";"#,
+                false
+            )?,
             ["./a/b", "@example/shared"]
         );
         assert_eq!(
-            extract("import 日本語 from 'unicode-binding';")?,
+            extract("import 日本語 from 'unicode-binding';", false)?,
             ["unicode-binding"]
         );
         assert!(node_builtin("fs/promises"));

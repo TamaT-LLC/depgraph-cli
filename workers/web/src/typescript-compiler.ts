@@ -555,7 +555,8 @@ function collectTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies
 
 /** A referenced path is relative to its file also when it does not start with a dot. */
 function referencedPathSpecifier(fileName: string): string {
-  return /^[./]/u.test(fileName) ? fileName : `./${fileName}`;
+  const portable = fileName.replaceAll("\\", "/");
+  return /^[./]/u.test(portable) ? portable : `./${portable}`;
 }
 
 function referencedPathDependencies(sourceFile: SourceFile): CommentDependency[] {

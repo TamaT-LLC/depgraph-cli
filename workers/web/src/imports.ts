@@ -1,13 +1,19 @@
 import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
+import type { RootNode } from "@astrojs/compiler/types";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
-import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { collectAstroTemplateSources, frontmatterStart, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
+import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, portableRelativePath, readJson, readUtf8, recordProbe, resolvePortableRepositoryPath, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { frameworkEnvironmentCondition, type ExecutionEnvironment } from "./framework-semantic";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
+import { parseStaticJsonc } from "./static-jsonc";
+import { projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
 import type { CommentDependency, TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
+  aggregateConditions,
   canonicalizeCondition,
   compareUtf8,
   WEB_CONDITION,
@@ -19,6 +25,8 @@ import {
 } from "./types";
 import {
   LOCKFILE_IMPORTER_REASONS,
+  UNLISTED_PACKAGE_REASON,
+  canNamePackage,
   selectPackageInstallCandidates,
   declaredLocalPath,
   hasPackageName,
@@ -30,6 +38,9 @@ import {
   type PackageInstallSelection,
   type Workspace,
 } from "./workspace";
+
+/** Version of the installed `@astrojs/compiler`, recorded in evidence. */
+export const ASTRO_COMPILER_VERSION = "4.0.0";
 
 export interface RawDependency {
   kind: string;
@@ -44,6 +55,8 @@ export interface RawDependency {
   precisionHint?: "heuristic";
   /** Names a file, as `/// <reference path>` does, so module resolution does not apply. */
   isFilePath?: true;
+  /** The only environment that loads the module. Absent when nothing limits it to one. */
+  environment?: ExecutionEnvironment;
 }
 
 export type ResolvedTarget =
@@ -77,6 +90,8 @@ export interface UnlocatedTargets {
 }
 
 const UNKNOWN_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: false };
+/** The file is there, but TypeScript does not load it, as for an image or a style sheet. */
+const UNTYPED_ASSET: Resolution = { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
 const NO_UNLOCATED_TARGETS: UnlocatedTargets = { packages: [], files: [], complete: true };
 
 export interface Resolution {
@@ -94,6 +109,8 @@ export interface Resolution {
    * recorded then: relative and computed references do not name a package.
    */
   unlocated?: UnlocatedTargets;
+  /** The reference can lead elsewhere in a way that no target shows, as when an alias comes from a config that was not read. */
+  mayHaveOtherTargets?: boolean;
 }
 
 interface FileLookup {
@@ -111,6 +128,16 @@ interface AliasLookup {
   missedBases: string[];
 }
 
+/** What the projects of one source make of an alias. */
+interface ProjectAliasLookup extends AliasLookup {
+  /** Whether every project finds a file, so that none falls back to ordinary resolution. */
+  coversEveryProject: boolean;
+  /** Whether no project leaves it open where the import leads, by a config that is not read or an alias that it lacks. */
+  isNamedInEveryProject: boolean;
+  /** Why the files are not certain to be the target, or `null` for one file that every project agrees on. */
+  uncertainty: string | null;
+}
+
 interface AliasRule {
   pattern: string;
   replacements: string[];
@@ -118,11 +145,53 @@ interface AliasRule {
   basePath: string;
 }
 
-interface LoadedConfig {
+/** A TypeScript config with the path aliases that it applies to its files. */
+interface TypeScriptProject {
+  /** Repository-relative. */
   configPath: string;
-  config: Record<string, unknown>;
-  reportPath: string;
+  rules: readonly AliasRule[];
+  /** `false` when a parent that was not read may set `paths`. */
+  knowsRules: boolean;
+  containsFile: (relativePath: string) => boolean;
+  /** Some option of the config was not applied. */
+  hasIssue: boolean;
 }
+
+const NO_ALIAS_RULES: readonly AliasRule[] = [];
+/** Stands for the config of a file that has none, so that no path mapping is taken for one that all files share. */
+const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, containsFile: () => true, hasIssue: false };
+
+interface LoadedProject {
+  project: TypeScriptProject;
+  /** The config itself without its parents, or `undefined` when it is not valid JSONC. It contains no file then. */
+  config: ProjectConfig | undefined;
+}
+
+/** A `tsconfig.json` or `jsconfig.json` and the projects that its `references` name. */
+interface ProjectGroup {
+  root: TypeScriptProject;
+  references: readonly TypeScriptProject[];
+  /** An option of the root was not applied, or one of `references` could not be read. */
+  isIncomplete: boolean;
+}
+
+interface LoadedConfig extends ProjectConfig {
+  reportPath: string;
+  /** Stands for a parent that was not read, whose options are not known. */
+  isUnread: boolean;
+}
+
+/** The file that an `extends` entry names, or why it is not read. */
+type ExtendedConfig = { file: string; reason?: undefined } | { file?: undefined; reason: string };
+
+interface ParsedAliasRules {
+  rules: readonly AliasRule[];
+  /** Why some of `paths` was not applied. */
+  reasons: readonly string[];
+}
+
+/** `reportPath` is the config that the reason is reported against. Each reason is reported once for a config. */
+type ConfigIssueReporter = (reportPath: string, reason: string) => void;
 
 export interface ResolverIssue {
   path: string;
@@ -134,25 +203,6 @@ export interface ResolverIssue {
 export interface TypeScriptPathRequest {
   sourceFile: string;
   specifier: string;
-}
-
-function portableRelativePath(value: string): string | null {
-  const portable = value.replaceAll("\\", "/");
-  if (
-    portable.includes("\0")
-    || path.posix.isAbsolute(portable)
-    || /^[A-Za-z]:/u.test(portable)
-  ) return null;
-  return portable;
-}
-
-function resolvePortableRepositoryPath(baseRelative: string, value: string): string | null {
-  const portable = portableRelativePath(value);
-  if (portable === null) return null;
-  const base = baseRelative === "." ? "" : baseRelative;
-  const resolved = path.posix.normalize(path.posix.join(base, portable));
-  if (resolved === ".." || resolved.startsWith("../") || path.posix.isAbsolute(resolved)) return null;
-  return resolved === "" ? "." : resolved;
 }
 
 function astroTokenizerSource(source: string): string {
@@ -171,6 +221,8 @@ interface PreparedSource {
   extractorVersion: string;
   precisionHint?: "heuristic";
   fallbackReason?: string;
+  /** Present when the Astro compiler could read the file. */
+  astroRoot?: RootNode;
 }
 
 function maskOutside(source: string, start: number, end: number): string {
@@ -215,17 +267,14 @@ function prepareSource(absoluteFile: string, source: string): PreparedSource {
     const parsed = parseAstroCached(source);
     const errors = parsed.diagnostics.filter((diagnostic) => diagnostic.severity === 1);
     if (errors.length > 0) throw new Error(errors.map((diagnostic) => diagnostic.text).join("; "));
+    const compiled = { extractor: "astro-compiler-frontmatter", extractorVersion: ASTRO_COMPILER_VERSION, astroRoot: parsed.ast };
     const frontmatter = parsed.ast.children.find((node) => node.type === "frontmatter");
     if (!frontmatter || frontmatter.type !== "frontmatter") {
-      return { input: source.replace(/[^\r\n]/gu, " "), extractor: "astro-compiler-frontmatter", extractorVersion: "4.0.0" };
+      return { ...compiled, input: source.replace(/[^\r\n]/gu, " ") };
     }
-    const start = source.indexOf(frontmatter.value, frontmatter.position?.start.offset ?? 0);
+    const start = frontmatterStart(source, frontmatter);
     if (start < 0) throw new Error("compiler frontmatter span could not be mapped to source text");
-    return {
-      input: maskOutside(source, start, start + frontmatter.value.length),
-      extractor: "astro-compiler-frontmatter",
-      extractorVersion: "4.0.0",
-    };
+    return { ...compiled, input: maskOutside(source, start, start + frontmatter.value.length) };
   } catch (error) {
     return {
       input: astroTokenizerSource(source),
@@ -268,25 +317,30 @@ function span(
   };
 }
 
-const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
+/** Values that a following `<` always compares, even on the next line. */
+const COMPARED_VALUE_TOKENS: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.NumericLiteral,
   SyntaxKind.BigIntLiteral,
-  SyntaxKind.StringLiteral,
   SyntaxKind.RegularExpressionLiteral,
   SyntaxKind.NoSubstitutionTemplateLiteral,
   SyntaxKind.TemplateTail,
+  SyntaxKind.PlusPlusToken,
+  SyntaxKind.MinusMinusToken,
+  SyntaxKind.FalseKeyword,
+  SyntaxKind.NullKeyword,
+  SyntaxKind.TrueKeyword,
+]);
+
+const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
+  ...COMPARED_VALUE_TOKENS,
+  SyntaxKind.StringLiteral,
   SyntaxKind.Identifier,
   SyntaxKind.PrivateIdentifier,
   SyntaxKind.CloseParenToken,
   SyntaxKind.CloseBracketToken,
   SyntaxKind.CloseBraceToken,
-  SyntaxKind.PlusPlusToken,
-  SyntaxKind.MinusMinusToken,
-  SyntaxKind.FalseKeyword,
-  SyntaxKind.NullKeyword,
   SyntaxKind.SuperKeyword,
   SyntaxKind.ThisKeyword,
-  SyntaxKind.TrueKeyword,
 ]);
 
 function slashStartsRegularExpression(previous: Token | undefined): boolean {
@@ -321,9 +375,22 @@ function isContextualGenericCallee(kind: SyntaxKind): boolean {
     && !JSX_CONTEXTUAL_EXPRESSION_PREFIXES.has(kind);
 }
 
-function isGenericCalleeToken(previous: Token | undefined, propertyName: boolean): boolean {
+function isGenericCallee(kind: SyntaxKind): boolean {
+  return GENERIC_TSX_CALL_PREDECESSORS.has(kind) || isContextualGenericCallee(kind);
+}
+
+/**
+ * Whether `<` compares the string before it. On the next line it can also open
+ * an element, after an import declaration that ends without a semicolon.
+ */
+function comparesString(source: string, offset: number, previous: Token | undefined): boolean {
+  return previous?.kind === SyntaxKind.StringLiteral && !/[\r\n]/u.test(source.slice(previous.end, offset));
+}
+
+/** Whether `<` after this token opens type arguments or compares, so that no JSX element starts there. */
+function isOperandBeforeLessThan(previous: Token | undefined, propertyName: boolean): boolean {
   if (previous === undefined) return false;
-  return propertyName || GENERIC_TSX_CALL_PREDECESSORS.has(previous.kind) || isContextualGenericCallee(previous.kind);
+  return propertyName || isGenericCallee(previous.kind) || COMPARED_VALUE_TOKENS.has(previous.kind);
 }
 
 const GENERIC_ARROW_PARAMETER_DELIMITERS = new Set([SyntaxKind.CommaToken, SyntaxKind.EqualsToken]);
@@ -342,11 +409,11 @@ function startsGenericArrowParameters(scanner: ReturnType<typeof createScanner>,
   return next === SyntaxKind.ExtendsKeyword && !JSX_EXTENDS_ATTRIBUTE_FOLLOWERS.has(scanner.scan());
 }
 
-function looksLikeGenericTsxConstruct(source: string, offset: number, previous: Token | undefined, propertyName: boolean): boolean {
-  // A callee or declaration name remains the predecessor across whitespace
-  // and comments. JSX expressions instead follow tokens such as `=`,
+function cannotStartJsxElement(source: string, offset: number, previous: Token | undefined, propertyName: boolean): boolean {
+  // A compared value, callee, or declaration name remains the predecessor
+  // across whitespace and comments. JSX expressions instead follow tokens such as `=`,
   // `return`, `(`, or `=>`, so parenthesized JSX text stays in JSX mode.
-  if (isGenericCalleeToken(previous, propertyName)) return true;
+  if (isOperandBeforeLessThan(previous, propertyName) || comparesString(source, offset, previous)) return true;
   const scanner = createScanner(true, LanguageVariant.Standard, source, offset);
   scanner.scan(); // `<`
   let first = scanner.scan();
@@ -398,7 +465,7 @@ function looksLikeJsxElementStart(source: string, offset: number, previous?: Tok
   const match = JSX_OPEN_TAG_STICKY.exec(source);
   if (!match?.[1]) return false;
   if (match[1] === ">") return source.indexOf("</>", offset + 2) >= 0;
-  if (looksLikeGenericTsxConstruct(source, offset, previous, propertyName)) return false;
+  if (cannotStartJsxElement(source, offset, previous, propertyName)) return false;
   return looksLikeNamedJsxElementStart(source, offset, match[1]);
 }
 
@@ -406,6 +473,16 @@ function looksLikeJsxClosingElement(source: string, offset: number): boolean {
   if (source.startsWith("</>", offset)) return true;
   JSX_CLOSE_TAG_STICKY.lastIndex = offset;
   return JSX_CLOSE_TAG_STICKY.test(source);
+}
+
+/**
+ * Files whose `<` can open a JSX element. TypeScript parses every JavaScript
+ * file as if it contained JSX; `.ts`, `.mts`, and `.cts` files cannot.
+ */
+const JSX_SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([".tsx", ".jsx", ".js", ".mjs", ".cjs"]);
+
+export function canContainJsx(filePath: string): boolean {
+  return JSX_SOURCE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
 function scanTokens(
@@ -618,9 +695,7 @@ export function extractPotentialTypeScriptModuleSpecifiers(
   source: string,
   preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
 ): string[] {
-  const languageVariant = [".tsx", ".jsx"].includes(path.extname(absoluteFile).toLowerCase())
-    ? LanguageVariant.JSX
-    : LanguageVariant.Standard;
+  const languageVariant = canContainJsx(absoluteFile) ? LanguageVariant.JSX : LanguageVariant.Standard;
   const specifiers = new Set<string>();
   const tokens = preScannedTokensWithTrivia ?? scanTokens(source, languageVariant, false);
   for (const token of tokens) {
@@ -654,8 +729,140 @@ function isMemberName(tokens: readonly Token[], index: number): boolean {
   return previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken;
 }
 
+/** Whether a keyword only names a property, as in `exports.import` or `{ import: 1 }`. */
+function isPropertyName(tokens: readonly Token[], index: number): boolean {
+  return isMemberName(tokens, index) || tokens[index + 1]?.kind === SyntaxKind.ColonToken;
+}
+
+function isMetaProperty(tokens: readonly Token[], index: number): boolean {
+  return tokens[index + 1]?.kind === SyntaxKind.DotToken;
+}
+
+/** The loading phases that can be called like `import()`. `import.meta` is not one of them. */
+export const IMPORT_CALL_PHASES: ReadonlySet<string> = new Set(["defer", "source"]);
+
+type ImportCallTokens = ReadonlyArray<Pick<Token, "kind" | "value">>;
+
+function isTokenKindAt(tokens: ImportCallTokens, index: number, kind: SyntaxKind): boolean {
+  return tokens[index]?.kind === kind;
+}
+
+function hasImportCallPhase(tokens: ImportCallTokens, importIndex: number): boolean {
+  const phase = tokens[importIndex + 2];
+  return phase !== undefined
+    && isTokenKindAt(tokens, importIndex + 1, SyntaxKind.DotToken)
+    && IMPORT_CALL_PHASES.has(phase.value);
+}
+
+/** Index of the `(` that calls `import`, `import.defer`, or `import.source` at `importIndex`. */
+export function importCallOpenIndex(tokens: ImportCallTokens, importIndex: number): number | null {
+  if (!isTokenKindAt(tokens, importIndex, SyntaxKind.ImportKeyword)) return null;
+  const openIndex = importIndex + (hasImportCallPhase(tokens, importIndex) ? 3 : 1);
+  return isTokenKindAt(tokens, openIndex, SyntaxKind.OpenParenToken) ? openIndex : null;
+}
+
 function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null): boolean {
   return closeParen !== null && tokens[closeParen + 1]?.kind === SyntaxKind.OpenBraceToken;
+}
+
+/** What ends a clause that has no `from`, as in `export const x = 1` and `export function f(`. */
+const AFTER_MODULE_CLAUSE: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.SemicolonToken,
+  SyntaxKind.EqualsToken,
+  SyntaxKind.OpenParenToken,
+]);
+/** What a list of names follows. After anything else, `{` opens a body, as in `export class C {`. */
+const BEFORE_NAME_LIST: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.ImportKeyword,
+  SyntaxKind.ExportKeyword,
+  SyntaxKind.TypeKeyword,
+  // Flow has `import typeof { Foo } from`.
+  SyntaxKind.TypeOfKeyword,
+  SyntaxKind.CommaToken,
+]);
+/** What follows a listed name, as `import` in `{ default as import }`. */
+const AFTER_LISTED_NAME: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.AsKeyword,
+  SyntaxKind.CommaToken,
+  SyntaxKind.CloseBraceToken,
+]);
+
+/** Whether the token is an `import` or `export` that starts a declaration, not a name listed in braces. */
+function startsDeclaration(token: Token, next: Token, insideBraces: boolean): boolean {
+  if (token.kind !== SyntaxKind.ImportKeyword && token.kind !== SyntaxKind.ExportKeyword) return false;
+  return !insideBraces || !AFTER_LISTED_NAME.has(next.kind);
+}
+
+function opensBody(tokens: readonly Token[], index: number): boolean {
+  return tokens[index]!.kind === SyntaxKind.OpenBraceToken && !BEFORE_NAME_LIST.has(tokens[index - 1]!.kind);
+}
+
+/** Any other token stays in the clause, so that a malformed clause still leads to its module. */
+function leavesModuleClause(tokens: readonly Token[], index: number, insideBraces: boolean): boolean {
+  const { kind } = tokens[index]!;
+  if (insideBraces) return kind === SyntaxKind.SemicolonToken;
+  return AFTER_MODULE_CLAUSE.has(kind) || opensBody(tokens, index);
+}
+
+/** `export default from`x`` is a tagged template, so only a quoted string names a module. */
+function isModuleFrom(tokens: readonly Token[], index: number): boolean {
+  return tokens[index]?.kind === SyntaxKind.FromKeyword && tokens[index + 1]?.kind === SyntaxKind.StringLiteral;
+}
+
+/** The token at the index must have one after it. */
+function endsModuleClause(tokens: readonly Token[], index: number, insideBraces: boolean): boolean {
+  const token = tokens[index]!;
+  const next = tokens[index + 1]!;
+  return isModuleFrom(tokens, index) || startsDeclaration(token, next, insideBraces) || leavesModuleClause(tokens, index, insideBraces);
+}
+
+function isInsideBracesAfter({ kind }: Token, insideBraces: boolean): boolean {
+  return kind === SyntaxKind.OpenBraceToken || (insideBraces && kind !== SyntaxKind.CloseBraceToken);
+}
+
+/**
+ * The index of the token that ends the clause of the `import` or `export` at
+ * `declarationIndex`: the `from` before a module specifier, or a token that
+ * leaves the clause. The clause has no size limit. Every `import` or `export`
+ * before the returned index is a name listed in braces.
+ */
+function moduleClauseEnd(tokens: readonly Token[], declarationIndex: number): number {
+  let insideBraces = false;
+  let index = declarationIndex + 1;
+  while (index + 1 < tokens.length && !endsModuleClause(tokens, index, insideBraces)) {
+    insideBraces = isInsideBracesAfter(tokens[index]!, insideBraces);
+    index += 1;
+  }
+  return index;
+}
+
+/** The index of the `from` before the module specifier of the declaration, or -1. */
+function moduleFromIndex(tokens: readonly Token[], clauseEnd: number): number {
+  return isModuleFrom(tokens, clauseEnd) ? clauseEnd : -1;
+}
+
+/** What a default binding named `from` follows, as in `import type from from "module"`. */
+const BEFORE_BINDING_NAME: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.ImportKeyword,
+  SyntaxKind.TypeKeyword,
+  SyntaxKind.TypeOfKeyword,
+]);
+
+/** Whether the token is the name of a default or a namespace binding, as in `* as from`. */
+function isBindingName(tokens: readonly Token[], index: number): boolean {
+  const before = tokens[index - 1]!.kind;
+  return BEFORE_BINDING_NAME.has(before) || (before === SyntaxKind.AsKeyword && tokens[index - 2]!.kind === SyntaxKind.AsteriskToken);
+}
+
+/** Whether a stray `from` stands before the one at the index, as in `import { a } from from "module"`. */
+function repeatsFrom(tokens: readonly Token[], fromIndex: number): boolean {
+  return tokens[fromIndex - 1]!.kind === SyntaxKind.FromKeyword && !isBindingName(tokens, fromIndex - 1);
+}
+
+/** The index of `require` in `import name = require("module")`, or -1. */
+function importEqualsRequireIndex(tokens: readonly Token[], clauseEnd: number): number {
+  const expected = [SyntaxKind.EqualsToken, SyntaxKind.RequireKeyword, SyntaxKind.OpenParenToken];
+  return expected.every((kind, offset) => tokens[clauseEnd + offset]?.kind === kind) ? clauseEnd + 1 : -1;
 }
 
 function namedBindingsAreEntirelyTypeOnly(tokens: readonly Token[], declarationIndex: number, fromIndex: number): boolean {
@@ -745,19 +952,32 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   // The standalone TS 7 tokenizer intentionally does not expose parse
   // diagnostics. Validate the declaration forms that define dependency sites
   // so balanced-but-invalid input cannot be reported as syntax-complete.
+  const addIncompleteClause = (declarationIndex: number, clauseEnd: number): void => {
+    const from = tokens.slice(declarationIndex + 1, clauseEnd + 1).findIndex(({ kind }) => kind === SyntaxKind.FromKeyword);
+    if (from < 0) {
+      add("FromKeyword expected in module declaration", tokens[clauseEnd]!);
+      return;
+    }
+    const fromIndex = declarationIndex + 1 + from;
+    add("module string literal expected after FromKeyword", tokens[fromIndex + 1] ?? tokens[fromIndex]!);
+  };
+  let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ImportKeyword) {
+    // A name listed in an `export`, as in `{ default as import }`, starts no declaration.
+    if (token.kind === SyntaxKind.ExportKeyword && index >= clauseEnd) clauseEnd = moduleClauseEnd(tokens, index);
+    if (token.kind === SyntaxKind.ImportKeyword && index >= clauseEnd) {
       const first = tokens[index + 1];
       if (
         first === undefined
+        || isPropertyName(tokens, index)
         || first.kind === SyntaxKind.OpenParenToken
         || first.kind === SyntaxKind.DotToken
         || first.kind === SyntaxKind.StringLiteral
         || first.kind === SyntaxKind.NoSubstitutionTemplateLiteral
       ) continue;
-      let cursor = index + (first.kind === SyntaxKind.TypeKeyword ? 2 : 1);
-      const binding = tokens[cursor];
+      const bindingIndex = index + (first.kind === SyntaxKind.TypeKeyword ? 2 : 1);
+      const binding = tokens[bindingIndex];
       if (binding === undefined) {
         add("import binding expected", token);
         continue;
@@ -765,31 +985,13 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
       // `import name = require("name")` is a complete import-equals form.
       if (
         binding.kind === SyntaxKind.Identifier
-        && tokens[cursor + 1]?.kind === SyntaxKind.EqualsToken
-        && (tokens[cursor + 2]?.kind === SyntaxKind.Identifier || tokens[cursor + 2]?.kind === SyntaxKind.RequireKeyword)
-        && tokens[cursor + 2]?.value === "require"
+        && tokens[bindingIndex + 1]?.kind === SyntaxKind.EqualsToken
+        && (tokens[bindingIndex + 2]?.kind === SyntaxKind.Identifier || tokens[bindingIndex + 2]?.kind === SyntaxKind.RequireKeyword)
+        && tokens[bindingIndex + 2]?.value === "require"
       ) continue;
-      let fromIndex = -1;
-      let boundary = tokens.length;
-      for (; cursor < tokens.length; cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.FromKeyword) {
-          fromIndex = cursor;
-          break;
-        }
-        if (
-          candidate.kind === SyntaxKind.SemicolonToken
-          || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))
-        ) {
-          boundary = cursor;
-          break;
-        }
-      }
-      if (fromIndex < 0) {
-        add("FromKeyword expected in import declaration", tokens[Math.min(boundary, tokens.length - 1)] ?? token);
-      } else if (!isStringToken(tokens[fromIndex + 1])) {
-        add("module string literal expected after FromKeyword", tokens[fromIndex + 1] ?? tokens[fromIndex]!);
-      }
+      clauseEnd = moduleClauseEnd(tokens, index);
+      if (moduleFromIndex(tokens, clauseEnd) < 0) addIncompleteClause(index, clauseEnd);
+      else if (repeatsFrom(tokens, clauseEnd)) add("module string literal expected after FromKeyword", tokens[clauseEnd]!);
       continue;
     }
     if (token.kind === SyntaxKind.ConstKeyword || token.kind === SyntaxKind.LetKeyword || token.kind === SyntaxKind.VarKeyword) {
@@ -815,6 +1017,75 @@ function typescriptParseDiagnostics(tokens: readonly Token[], source: string, re
   )) === index);
 }
 
+interface ExtractedDependencies {
+  dependencies: RawDependency[];
+  parseErrors: Array<{ message: string; evidence: Evidence }>;
+}
+
+const ASTRO_SCRIPT_EXTRACTOR = { extractor: "astro-compiler-script", extractor_version: ASTRO_COMPILER_VERSION } as const;
+const ASTRO_EXPRESSION_EXTRACTOR = { extractor: "astro-compiler-expression", extractor_version: ASTRO_COMPILER_VERSION } as const;
+
+/** Limits a dependency to the environment that runs it, unless the profile leaves that one out. */
+function runsOnlyIn(environment: ExecutionEnvironment): Pick<RawDependency, "environment"> {
+  return WEB_ENVIRONMENTS.includes(environment) ? { environment } : {};
+}
+
+function scriptSourceDependency(source: string, relativePath: string, { specifier, start, end }: AstroScriptSource): RawDependency {
+  const { extractor, extractor_version: extractorVersion } = ASTRO_SCRIPT_EXTRACTOR;
+  return {
+    kind: "side_effect_import",
+    edgeKind: "side_effect_imports",
+    specifier,
+    literal: true,
+    typeOnly: false,
+    evidence: span(source, start, end, relativePath, extractor, extractorVersion),
+    ...runsOnlyIn("browser"),
+  };
+}
+
+function templateCodeTokens(source: string, { kind, parts }: AstroTemplateCode): Token[] {
+  const start = parts[0]?.start ?? 0;
+  // Spaces stand for the elements inside an expression, which keeps its strings and offsets whole.
+  const code = parts.reduce((text, part) => text.padEnd(part.start - start) + source.slice(part.start, part.end), "");
+  // The expression of an attribute still contains its elements.
+  return scanTokens(code, kind === "script" ? LanguageVariant.Standard : LanguageVariant.JSX)
+    .map((token) => ({ ...token, start: token.start + start, end: token.end + start }));
+}
+
+function templateCodeDependencies(source: string, relativePath: string, code: AstroTemplateCode): ExtractedDependencies {
+  // The compiler removes the types from scripts and expressions, so both are TypeScript.
+  const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], templateCodeTokens(source, code));
+  const isScript = code.kind === "script";
+  const extractor = isScript ? ASTRO_SCRIPT_EXTRACTOR : ASTRO_EXPRESSION_EXTRACTOR;
+  // Astro evaluates the expressions while it renders the page on the server.
+  const environment = runsOnlyIn(isScript ? "browser" : "server");
+  return {
+    dependencies: dependencies.map((dependency) => ({
+      ...dependency,
+      ...environment,
+      evidence: { ...dependency.evidence, ...extractor },
+    })),
+    // Astro markup is not quite JSX, so errors in an expression say nothing.
+    parseErrors: isScript
+      ? parseErrors.map((error) => ({ ...error, evidence: { ...error.evidence, ...extractor } }))
+      : [],
+  };
+}
+
+/** What the source loads outside the frontmatter. Empty unless the Astro compiler could read it. */
+function extractAstroTemplate(source: string, relativePath: string, root: RootNode | undefined): ExtractedDependencies {
+  if (root === undefined) return { dependencies: [], parseErrors: [] };
+  const { code, scriptSources } = collectAstroTemplateSources(root, source);
+  const extracted = code.map((item) => templateCodeDependencies(source, relativePath, item));
+  return {
+    dependencies: [
+      ...extracted.flatMap((item) => item.dependencies),
+      ...scriptSources.map((item) => scriptSourceDependency(source, relativePath, item)),
+    ],
+    parseErrors: extracted.flatMap((item) => item.parseErrors),
+  };
+}
+
 export function extractDependencies(
   absoluteFile: string,
   relativePath: string,
@@ -822,18 +1093,14 @@ export function extractDependencies(
   parserTypeOnlyRanges: readonly TypeOnlyDependencyRange[] = [],
   preScannedTokens?: readonly TypeScriptSyntaxToken[],
   commentDependencies: readonly CommentDependency[] = [],
-): {
-  dependencies: RawDependency[];
-  parseErrors: Array<{ message: string; evidence: Evidence }>;
-  fallbackReason?: string;
-} {
+): ExtractedDependencies & { fallbackReason?: string } {
   const prepared = prepareSource(absoluteFile, source);
   const input = prepared.input;
   const extension = path.extname(absoluteFile).toLowerCase();
   // Astro input is a masked script frontmatter even when the component body
-  // contains JSX-like markup. Native TSX/JSX files must use the JSX lexical
-  // variant so closing tags and JSX tokens are not reinterpreted as JS.
-  const languageVariant = extension === ".tsx" || extension === ".jsx" ? LanguageVariant.JSX : LanguageVariant.Standard;
+  // contains JSX-like markup. Files that can contain JSX must use the JSX
+  // lexical variant so closing tags and JSX tokens are not reinterpreted as JS.
+  const languageVariant = canContainJsx(absoluteFile) ? LanguageVariant.JSX : LanguageVariant.Standard;
   const tokens = preScannedTokens !== undefined && extension !== ".astro"
     ? preScannedTokens
     : scanTokens(input, languageVariant);
@@ -859,21 +1126,22 @@ export function extractDependencies(
       ...(prepared.precisionHint ? { precisionHint: prepared.precisionHint } : {}),
     });
   }
+  let clauseEnd = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.DotToken) {
-      // `import.meta` is a meta-property, not a declaration or dynamic import.
-      // Do not let a later `from`-shaped token in the same statement turn it
-      // into a synthetic dependency site.
-      continue;
-    }
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.OpenParenToken && !isMemberName(tokens, index)) {
-      const close = matchingParen(tokens, index + 1);
-      if (isMethodDeclaration(tokens, close)) {
+    // An `import` or `export` in a clause is a listed name. Searching from it would read the clause again.
+    const isInsideClause = index < clauseEnd;
+    // `exports.import` names a property. It is neither a declaration nor a dynamic import.
+    if (token.kind === SyntaxKind.ImportKeyword && isPropertyName(tokens, index)) continue;
+    const importOpenIndex = importCallOpenIndex(tokens, index);
+    if (importOpenIndex !== null) {
+      const close = matchingParen(tokens, importOpenIndex);
+      // Only a bare `import(...) {` can be a method that is named `import`.
+      if (importOpenIndex === index + 1 && isMethodDeclaration(tokens, close)) {
         index = close!;
         continue;
       }
-      const expressionTokens = close === null ? tokens.slice(index + 2) : tokens.slice(index + 2, close);
+      const expressionTokens = tokens.slice(importOpenIndex + 1, close ?? undefined);
       // Import attributes/options are subsequent arguments. Resolution is
       // determined solely by the first argument, which remains literal for
       // `import("./data.json", { with: { type: "json" } })`.
@@ -882,7 +1150,7 @@ export function extractDependencies(
         && (expressionTokens.length === 1 || expressionTokens[1]?.kind === SyntaxKind.CommaToken)
         ? first
         : null;
-      const expressionStart = expressionTokens[0]?.start ?? tokens[index + 1]!.end;
+      const expressionStart = expressionTokens[0]?.start ?? tokens[importOpenIndex]!.end;
       const expressionEnd = expressionTokens.at(-1)?.end ?? expressionStart;
       const end = close === null ? expressionEnd : tokens[close]!.end;
       const typeOnlyRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "import_type");
@@ -901,24 +1169,20 @@ export function extractDependencies(
       if (close !== null) index = close;
       continue;
     }
-    if (token.kind === SyntaxKind.ImportKeyword) {
+    // `import.meta` is a meta-property, not a declaration or dynamic import.
+    // Do not let a later `from`-shaped token in the same statement turn it
+    // into a synthetic dependency site.
+    if (token.kind === SyntaxKind.ImportKeyword && isMetaProperty(tokens, index)) continue;
+    if (token.kind === SyntaxKind.ImportKeyword && !isInsideClause) {
       const first = tokens[index + 1];
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
       if (parserRange >= 0) matchedTypeOnlyRanges.add(parserRange);
       const sideEffect = isStringToken(first);
       let literalIndex = sideEffect ? index + 1 : -1;
-      let requireIndex = -1;
-      let fromIndex = -1;
-      for (let cursor = index + 1; cursor < Math.min(tokens.length, index + 128); cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.SemicolonToken || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))) break;
-        if (candidate.value === "require" && tokens[cursor + 1]?.kind === SyntaxKind.OpenParenToken) requireIndex = cursor;
-        if (candidate.kind === SyntaxKind.FromKeyword && isStringToken(tokens[cursor + 1])) {
-          fromIndex = cursor;
-          literalIndex = cursor + 1;
-          break;
-        }
-      }
+      clauseEnd = sideEffect ? index : moduleClauseEnd(tokens, index);
+      const fromIndex = moduleFromIndex(tokens, clauseEnd);
+      if (fromIndex >= 0) literalIndex = fromIndex + 1;
+      const requireIndex = importEqualsRequireIndex(tokens, clauseEnd);
       const typeOnly = first?.kind === SyntaxKind.TypeKeyword
         || parserRange >= 0
         || (fromIndex >= 0 && namedBindingsAreEntirelyTypeOnly(tokens, index, fromIndex));
@@ -931,20 +1195,12 @@ export function extractDependencies(
       }
       continue;
     }
-    if (token.kind === SyntaxKind.ExportKeyword) {
+    if (token.kind === SyntaxKind.ExportKeyword && !isInsideClause) {
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
       if (parserRange >= 0) matchedTypeOnlyRanges.add(parserRange);
-      let literalIndex = -1;
-      let fromIndex = -1;
-      for (let cursor = index + 1; cursor < Math.min(tokens.length, index + 128); cursor += 1) {
-        const candidate = tokens[cursor]!;
-        if (candidate.kind === SyntaxKind.SemicolonToken || (cursor > index + 1 && (candidate.kind === SyntaxKind.ImportKeyword || candidate.kind === SyntaxKind.ExportKeyword))) break;
-        if (candidate.kind === SyntaxKind.FromKeyword && isStringToken(tokens[cursor + 1])) {
-          fromIndex = cursor;
-          literalIndex = cursor + 1;
-          break;
-        }
-      }
+      clauseEnd = moduleClauseEnd(tokens, index);
+      const fromIndex = moduleFromIndex(tokens, clauseEnd);
+      const literalIndex = fromIndex >= 0 ? fromIndex + 1 : -1;
       const typeOnly = tokens[index + 1]?.kind === SyntaxKind.TypeKeyword
         || parserRange >= 0
         || (fromIndex >= 0 && namedBindingsAreEntirelyTypeOnly(tokens, index, fromIndex));
@@ -1014,13 +1270,15 @@ export function extractDependencies(
     add(startOffset, endOffset, startOffset, endOffset, specifier, "type_import", "imports", true);
     if (syntax === "reference_path") dependencies.at(-1)!.isFilePath = true;
   }
+  const template = extractAstroTemplate(source, relativePath, prepared.astroRoot);
+  dependencies.push(...template.dependencies);
   dependencies.sort((left, right) => (
     left.evidence.start_line - right.evidence.start_line
     || left.evidence.start_column - right.evidence.start_column
     || compareUtf8(left.kind, right.kind)
     || compareUtf8(left.specifier, right.specifier)
   ));
-  const parseErrors = typescriptParseDiagnostics(tokens, source, relativePath, prepared);
+  const parseErrors = [...typescriptParseDiagnostics(tokens, source, relativePath, prepared), ...template.parseErrors];
   for (const token of tokens.filter((candidate) => candidate.unterminated || candidate.scannerError !== undefined)) {
     parseErrors.push({
       message: token.scannerError ?? `Unterminated ${SyntaxKind[token.kind] ?? "token"}`,
@@ -1034,67 +1292,56 @@ export function extractDependencies(
   };
 }
 
-export function parseStaticJsonc(source: string): Record<string, unknown> | null {
-  const input = source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
-  const scanner = createScanner(false, LanguageVariant.Standard, input);
-  const tokens: Array<{ kind: SyntaxKind; start: number; end: number }> = [];
-  for (;;) {
-    const kind = scanner.scan() as SyntaxKind;
-    if (kind === SyntaxKind.EndOfFile) break;
-    if (scanner.isUnterminated()) return null;
-    tokens.push({ kind, start: scanner.getTokenStart(), end: scanner.getTokenEnd() });
-  }
-  const trivia = new Set([
-    SyntaxKind.WhitespaceTrivia,
-    SyntaxKind.NewLineTrivia,
-    SyntaxKind.SingleLineCommentTrivia,
-    SyntaxKind.MultiLineCommentTrivia,
-  ]);
-  const comments = new Set([
-    SyntaxKind.SingleLineCommentTrivia,
-    SyntaxKind.MultiLineCommentTrivia,
-  ]);
-  const nextNonTrivia = new Array<SyntaxKind | undefined>(tokens.length);
-  let followingKind: SyntaxKind | undefined;
-  for (let index = tokens.length - 1; index >= 0; index -= 1) {
-    const token = tokens[index]!;
-    nextNonTrivia[index] = followingKind;
-    if (!trivia.has(token.kind)) followingKind = token.kind;
-  }
-  // TypeScript reads a config without any token as an empty object.
-  if (followingKind === undefined) return {};
-  const mask = (value: string): string => value.replace(/[^\r\n]/g, " ");
-  let stripped = "";
-  let cursor = 0;
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    stripped += input.slice(cursor, token.start);
-    let remove = comments.has(token.kind);
-    if (token.kind === SyntaxKind.CommaToken) {
-      const next = nextNonTrivia[index];
-      remove = next === SyntaxKind.CloseBraceToken || next === SyntaxKind.CloseBracketToken;
-    }
-    const text = input.slice(token.start, token.end);
-    stripped += remove ? mask(text) : text;
-    cursor = token.end;
-  }
-  stripped += input.slice(cursor);
-  try {
-    const parsed: unknown = JSON.parse(stripped);
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
+/** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
+const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
+
+/** Whether a manifest, a lockfile or an installation shows the package that the import leads to. */
+function leadsToListedPackage({ targets, reason }: Resolution): boolean {
+  return targets.length > 0 && !(reason ?? "").split(",").includes(UNLISTED_PACKAGE_REASON);
 }
 
-function packageNameOf(specifier: string): string {
-  if (specifier.startsWith("@")) return specifier.split("/").slice(0, 2).join("/");
-  return specifier.split("/")[0] ?? specifier;
+/** Every distinct reason, with one for a path alias that leads to no file. */
+function unresolvedReasons(missedAlias: ProjectAliasLookup | null, reasons: ReadonlyArray<string | null | undefined>): string {
+  const aliasReason = missedAlias === null ? [] : ["path_alias_target_not_found"];
+  const known = reasons.filter((reason): reason is string => typeof reason === "string" && reason !== "");
+  return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
+}
+
+/** Whether the alias says where an import leads. */
+function namesTarget({ files, missedBases }: AliasLookup): boolean {
+  return files.length > 0 || missedBases.length > 0;
+}
+
+/** Whether the name is a directory of `node_modules`. `@scope` holds packages, and `@/..` leads out of its scope. */
+function canBeInstalled(name: string): boolean {
+  return /^(?:@[^/]*\/[^/]+|[^@/][^/]*)$/u.test(name) && !/(?:^|\/)\.{1,2}$/u.test(name);
+}
+
+/** `virtual:x` and `https://host/x` belong to a loader or a host, which the scan does not judge. */
+function hasScheme(specifier: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
+}
+
+/**
+ * Drops a bundler query such as `?raw`, or a fragment, which names no package.
+ * A scheme reads its own query, and so does a loader in `loader?option!./x`.
+ */
+function withoutQuery(specifier: string): string {
+  if (hasScheme(specifier) || specifier.includes("!")) return specifier;
+  // A `#` at the start names an import of the package itself.
+  const end = specifier.search(/(?<!^)[?#]/u);
+  return end < 0 ? specifier : specifier.slice(0, end);
+}
+
+export function packageNameOf(specifier: string): string {
+  const segments = withoutQuery(specifier).split("/");
+  return segments.slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
 }
 
 function subpathOf(specifier: string): string {
   const packageName = packageNameOf(specifier);
-  return specifier === packageName ? "." : `.${specifier.slice(packageName.length)}`;
+  // A query that TypeScript keeps on a package root names no file in it.
+  return specifier === packageName ? "." : `./${specifier.slice(packageName.length).replace(/^\//u, "")}`;
 }
 
 interface ConditionalStringTarget {
@@ -1661,10 +1908,11 @@ async function searchPackageTargets(
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[],
 ): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "searchComplete" | "reason">> {
   const profiles = typeOnly
     ? [{ environment: "neutral", guards: [] as Condition[] }]
-    : WEB_ENVIRONMENTS.map((environment) => ({
+    : environments.map((environment) => ({
       environment,
       guards: [{ op: "eq", key: "environment", value: environment } as Condition],
     }));
@@ -1699,6 +1947,7 @@ async function packageEntrySelection(
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[] = WEB_ENVIRONMENTS,
 ): Promise<PackageEntrySelection> {
   const exportsDefined = packageExportsAreEnabled(manifest, typeOnly);
   if (exportsDefined) {
@@ -1707,7 +1956,7 @@ async function packageEntrySelection(
     if (entry.invalid === true) {
       return { targets: [], searchComplete: true, exportsDefined: true, matched: true, reason: "package_exports_configuration_invalid" };
     }
-    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, probe);
+    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, probe, environments);
     return { ...search, exportsDefined: true, matched: true };
   }
 
@@ -1745,6 +1994,7 @@ async function packageImportSelection(
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
   probe: (value: string) => boolean | Promise<boolean>,
+  environments: readonly string[],
 ): Promise<PackageEntrySelection> {
   if (specifier === "#") {
     return { targets: [], searchComplete: true, exportsDefined: false, matched: false, reason: "package_import_specifier_invalid" };
@@ -1760,7 +2010,7 @@ async function packageImportSelection(
   if (entry.invalid === true) {
     return { targets: [], searchComplete: true, exportsDefined: false, matched: true, reason: "package_import_specifier_invalid" };
   }
-  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, probe);
+  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, probe, environments);
   return { ...search, exportsDefined: false, matched: true };
 }
 
@@ -2079,27 +2329,162 @@ function finalizeExternalPackageTargets(
   };
 }
 
+function environmentsOf({ environment }: RawDependency): readonly string[] {
+  return environment === undefined ? WEB_ENVIRONMENTS : [environment];
+}
+
 function buildResolveCacheKey(
   dependency: RawDependency,
   sourceDir: string,
   owner: PackageRecord,
+  projectKey: string,
 ): string {
   const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
   const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
-  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}`;
+  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${environmentsOf(dependency).join(",")}\0${sourceDir}\0${projectKey}`;
+}
+
+function targetConditionsOf(
+  { targets, targetConditions, condition = WEB_CONDITION }: Pick<Resolution, "targets" | "targetConditions" | "condition">,
+): Condition[] {
+  return targetConditions ?? targets.map(() => condition);
+}
+
+function conditionInEnvironment(condition: Condition, environment: ExecutionEnvironment): Condition {
+  return combineConditions(frameworkEnvironmentCondition(environment), condition === WEB_CONDITION ? undefined : condition);
+}
+
+/** Records that only this environment loads the targets. */
+function limitToEnvironment(resolution: Resolution, environment: ExecutionEnvironment): Resolution {
+  return {
+    ...resolution,
+    condition: conditionInEnvironment(resolution.condition ?? WEB_CONDITION, environment),
+    targetConditions: targetConditionsOf(resolution).map((condition) => conditionInEnvironment(condition, environment)),
+  };
+}
+
+/** The `tsconfig.json` of each directory, or the `jsconfig.json` where there is none. */
+function configsByDirectory(files: readonly string[]): Map<string, string> {
+  return new Map(["jsconfig.json", "tsconfig.json"].flatMap((name) => (
+    files.filter((file) => path.basename(file) === name).map((file) => [path.dirname(file), file] as const)
+  )));
+}
+
+type DirectoryLookup = (directory: string) => string | undefined;
+
+/** Finds the nearest directory at or above another, within the repository, that has an entry. Remembers each answer. */
+function nearestDirectoryIn(root: string, entries: ReadonlyMap<string, unknown>): DirectoryLookup {
+  const known = new Map<string, string | undefined>();
+  const search = (directory: string): string | undefined => {
+    if (entries.has(directory)) return directory;
+    return directory === root || !isWithinRoot(root, directory) ? undefined : nearest(path.dirname(directory));
+  };
+  const nearest: DirectoryLookup = (directory) => {
+    if (!known.has(directory)) known.set(directory, search(directory));
+    return known.get(directory);
+  };
+  return nearest;
+}
+
+/** Reads `paths`, relative to the config which declares it as in the bundled TS 7 resolver; `baseUrl` is deliberately not applied. */
+function aliasRulesIn(root: string, { config, directory }: ProjectConfig): ParsedAliasRules {
+  const { paths } = config.compilerOptions as Record<string, unknown>;
+  if (paths === null || typeof paths !== "object" || Array.isArray(paths)) {
+    return { rules: [], reasons: ["compilerOptions.paths is not a static object"] };
+  }
+  const rules: AliasRule[] = [];
+  const reasons: string[] = [];
+  for (const [pattern, replacements] of Object.entries(paths)) {
+    if (!Array.isArray(replacements) || !replacements.every((item) => typeof item === "string")) {
+      reasons.push(`invalid path alias replacements for ${pattern}`);
+      continue;
+    }
+    if (replacements.some((replacement) => replacement.split("*").length > 2)) {
+      reasons.push(`path alias replacement contains multiple wildcards: ${pattern}`);
+      continue;
+    }
+    const admitted = replacements
+      .map((replacement) => ({
+        replacement: portableRelativePath(replacement),
+        virtual: resolvePortableRepositoryPath(directory, replacement),
+      }))
+      .filter((entry): entry is { replacement: string; virtual: string } => (
+        entry.replacement !== null && entry.virtual !== null
+      ));
+    if (admitted.length !== replacements.length) {
+      reasons.push(`path alias replacement escapes the repository: ${pattern}`);
+    }
+    if (admitted.length > 0) {
+      const normalizedPattern = pattern.replaceAll("\\", "/");
+      if (normalizedPattern.split("*").length > 2) {
+        reasons.push(`path alias pattern contains multiple wildcards: ${pattern}`);
+        continue;
+      }
+      rules.push({
+        pattern: normalizedPattern,
+        replacements: admitted.map((entry) => entry.replacement),
+        virtualReplacements: admitted.map((entry) => entry.virtual),
+        basePath: path.join(root, ...directory.split("/")),
+      });
+    }
+  }
+  return { rules, reasons };
+}
+
+/** Repository-relative replacements by pattern, in declaration order. */
+function pathMappingsOf(rules: readonly AliasRule[]): Map<string, string[]> {
+  const mappings = new Map<string, string[]>();
+  for (const { pattern, virtualReplacements } of rules) {
+    mappings.set(pattern, [...new Set([...mappings.get(pattern) ?? [], ...virtualReplacements])]);
+  }
+  return mappings;
+}
+
+function declaresPaths({ config }: ProjectConfig): boolean {
+  const options = config.compilerOptions;
+  return options !== null
+    && typeof options === "object"
+    && !Array.isArray(options)
+    && Object.hasOwn(options as Record<string, unknown>, "paths");
+}
+
+/** Whether no unread parent can replace the `paths` that apply. A config that declares `paths` replaces those of every config before it. */
+function knowsPaths(chain: readonly LoadedConfig[]): boolean {
+  return chain.slice(chain.findLastIndex(declaresPaths) + 1).every(({ isUnread }) => !isUnread);
+}
+
+const UNKNOWN_CONFIG_REASON = "path_alias_config_unresolved";
+const DIFFERING_PROJECTS_REASON = "path_alias_differs_between_projects";
+
+function aliasUncertainty(projects: readonly TypeScriptProject[], isAgreed: boolean): string | null {
+  if (projects.some(({ knowsRules }) => !knowsRules)) return UNKNOWN_CONFIG_REASON;
+  return isAgreed ? null : DIFFERING_PROJECTS_REASON;
+}
+
+function projectsContaining({ root, references }: ProjectGroup, relativePath: string): readonly TypeScriptProject[] {
+  if (references.length === 0) return [root];
+  const containing = [root, ...references].filter((project) => project.containsFile(relativePath));
+  return containing.length === 0 ? [root] : containing;
 }
 
 export class ModuleResolver {
   readonly #root: string;
   readonly #workspace: Workspace;
   readonly #fileSet: Set<string>;
-  readonly #aliasRules = new Map<string, AliasRule[]>();
+  /** Finds the nearest directory with an Astro config. */
+  readonly #nearestAstroProject: DirectoryLookup;
+  /** Keyed by the directory of the root config. */
+  readonly #projectGroups = new Map<string, ProjectGroup>();
+  readonly #projectsByFile = new Map<string, readonly TypeScriptProject[]>();
+  /** The projects that apply to at least one source, in the order of the sources. */
+  readonly #sourceProjects = new Set<TypeScriptProject>();
+  readonly #nearestProjectGroup: DirectoryLookup;
+  /** Keyed by the config that declares `paths`. */
+  readonly #aliasRules = new Map<Record<string, unknown>, ParsedAliasRules>();
   readonly #staticConfigFiles = new Set<string>();
   readonly #projectPathMappings = new Map<string, string[]>();
   readonly #projectPathMappingOwners = new Map<string, string>();
   readonly #ambiguousProjectPathMappings = new Set<string>();
-  readonly #ownerProjectPathMappings = new Map<string, Map<string, string[]>>();
-  readonly #sourceOwnerIds: Set<string>;
   readonly #externalPackages = new Map<string, Promise<ExternalPackageManifest[]>>();
   readonly #externalPackageBoundaries = new Set<string>();
   readonly #externalPackageFilesCache = new Map<string, Promise<PackageFileTargets>>();
@@ -2111,24 +2496,23 @@ export class ModuleResolver {
   readonly #declarationIssues = new Map<string, ResolverIssue>();
   readonly #directoryPackageEntries = new Map<string, string[]>();
   readonly #configIssues = new Map<string, ResolverIssue>();
-  readonly #unresolvedConfigOwners = new Set<string>();
+  readonly #unresolvedConfigReaders = new Set<PackageRecord>();
 
   private constructor(workspace: Workspace, allFiles: string[]) {
     this.#root = workspace.root;
+    this.#nearestProjectGroup = nearestDirectoryIn(workspace.root, this.#projectGroups);
     this.#workspace = workspace;
     this.#fileSet = new Set(allFiles.map((file) => path.resolve(file)));
-    this.#sourceOwnerIds = new Set(allFiles
-      .filter((file) => WEB_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase()))
-      .map((file) => owningPackage(workspace, path.resolve(file)).id));
+    this.#nearestAstroProject = nearestDirectoryIn(workspace.root, new Map([...this.#fileSet]
+      .filter((file) => path.basename(file).startsWith("astro.config."))
+      .map((file) => [path.dirname(file), file])));
   }
 
   static async create(workspace: Workspace, allFiles: string[]): Promise<ModuleResolver> {
     const resolver = new ModuleResolver(workspace, allFiles);
     await resolver.#loadDirectoryPackageEntries();
-    for (const record of workspace.packages) {
-      await resolver.#loadAliases(record);
-      await resolver.#loadWorkspaceCompilerMappings(record);
-    }
+    await resolver.#loadProjectGroups();
+    for (const record of workspace.packages) await resolver.#loadWorkspaceCompilerMappings(record);
     return resolver;
   }
 
@@ -2186,14 +2570,6 @@ export class ModuleResolver {
     this.#projectPathMappings.set(pattern, mappings);
   }
 
-  #addOwnerProjectPathMapping(ownerId: string, pattern: string, normalized: string): void {
-    const ownerMappings = this.#ownerProjectPathMappings.get(ownerId) ?? new Map<string, string[]>();
-    const replacements = ownerMappings.get(pattern) ?? [];
-    if (!replacements.includes(normalized)) replacements.push(normalized);
-    ownerMappings.set(pattern, replacements);
-    this.#ownerProjectPathMappings.set(ownerId, ownerMappings);
-  }
-
   async #loadWorkspaceCompilerMappings(record: PackageRecord): Promise<void> {
     const add = (pattern: string, targetValue: string): void => {
       if (!targetValue.startsWith("./")) return;
@@ -2236,23 +2612,21 @@ export class ModuleResolver {
 
   typeScriptStaticConfig(requests: readonly TypeScriptPathRequest[] = []): TypeScriptStaticConfig {
     const paths = new Map<string, string[]>();
-    const sourceOwnerIds = [...this.#sourceOwnerIds].sort(compareUtf8);
-    const ownerPatternSequences = sourceOwnerIds.map((ownerId) => (
-      [...(this.#ownerProjectPathMappings.get(ownerId)?.keys() ?? [])]
-    ));
-    const firstPatternSequence = ownerPatternSequences[0] ?? [];
-    const sharedPatternOrder = ownerPatternSequences.every((patterns) => (
+    const sourceProjects = [...this.#sourceProjects];
+    const sourceMappings = [...new Set(sourceProjects.map(({ rules }) => rules))].map(pathMappingsOf);
+    const projectPatternSequences = sourceMappings.map((mappings) => [...mappings.keys()]);
+    const firstPatternSequence = projectPatternSequences[0] ?? [];
+    const sharedPatternOrder = projectPatternSequences.every((patterns) => (
       patterns.length === firstPatternSequence.length
       && patterns.every((pattern, index) => pattern === firstPatternSequence[index])
     ));
-    const ownerPatterns = new Set(ownerPatternSequences.flat());
-    const ownerPatternList = [...ownerPatterns];
-    const firstOwnerMappings = this.#ownerProjectPathMappings.get(sourceOwnerIds[0] ?? "");
-    if (sharedPatternOrder && firstOwnerMappings !== undefined) {
-      for (const [pattern, replacements] of firstOwnerMappings) {
+    const projectPatterns = new Set(projectPatternSequences.flat());
+    const projectPatternList = [...projectPatterns];
+    if (sharedPatternOrder && sourceProjects.every(({ knowsRules }) => knowsRules)) {
+      for (const [pattern, replacements] of sourceMappings[0] ?? []) {
         if (typeScriptPathPatternCanMatchNodeBuiltin(pattern)) continue;
-        if (sourceOwnerIds.every((ownerId) => {
-          const candidate = this.#ownerProjectPathMappings.get(ownerId)?.get(pattern);
+        if (sourceMappings.every((mappings) => {
+          const candidate = mappings.get(pattern);
           return candidate !== undefined
             && candidate.length === replacements.length
             && candidate.every((value, index) => value === replacements[index]);
@@ -2260,17 +2634,19 @@ export class ModuleResolver {
       }
     }
     for (const [pattern, replacements] of this.#projectPathMappings) {
-      // Owner resolution applies tsconfig aliases before workspace packages,
+      // Resolution applies tsconfig aliases before workspace packages,
       // while a combined TypeScript `paths` table chooses among every pattern.
       // Any intersecting workspace hint could therefore shadow or be shadowed
-      // by an owner alias and make the neutral Program prove another target.
+      // by a project alias and make the neutral Program prove another target.
       if (
         typeScriptPathPatternCanMatchNodeBuiltin(pattern)
-        || ownerPatternList.some((ownerPattern) => typeScriptPathPatternsOverlap(pattern, ownerPattern))
+        || projectPatternList.some((projectPattern) => typeScriptPathPatternsOverlap(pattern, projectPattern))
       ) continue;
       if (!paths.has(pattern)) paths.set(pattern, [...replacements]);
     }
-    if (this.#aliasRules.size > 0 && requests.length > 0) {
+    const projects = [...this.#projectGroups.values()].flatMap(({ root, references }) => [root, ...references]);
+    const aliasPatterns = new Set([...new Set(projects.map(({ rules }) => rules))].flat().map(({ pattern }) => pattern));
+    if (aliasPatterns.size > 0 && requests.length > 0) {
       const requestsBySpecifier = new Map<string, Set<string>>();
       for (const request of requests) {
         const sourceFile = path.resolve(request.sourceFile);
@@ -2292,17 +2668,12 @@ export class ModuleResolver {
         let sharedTarget: string | null = null;
         let safe = true;
         for (const sourceFile of sourceFiles) {
-          const owner = owningPackage(this.#workspace, sourceFile);
-          if (!this.#aliasRules.has(owner.id)) {
+          const aliases = this.#resolveAlias(specifier, sourceFile, false);
+          if (aliases?.uncertainty !== null) {
             safe = false;
             break;
           }
-          const aliasTargets = this.#resolveAlias(specifier, owner, false)?.files;
-          if (aliasTargets === undefined || aliasTargets.length !== 1) {
-            safe = false;
-            break;
-          }
-          const target = normalizeRelative(path.relative(this.#root, aliasTargets[0]!));
+          const target = repositoryPath(this.#root, aliases.files[0]!);
           if (sharedTarget !== null && target !== sharedTarget) {
             safe = false;
             break;
@@ -2310,101 +2681,147 @@ export class ModuleResolver {
           sharedTarget = target;
         }
         // Exact, observed request hints cannot affect a different specifier.
-        // Admit one only when every source occurrence's owner-aware alias proof
+        // Admit one only when every source occurrence's alias proof
         // selects the same repository file; otherwise retain fail-closed paths.
         if (safe && sharedTarget !== null) paths.set(specifier, [sharedTarget]);
       }
     }
     return {
       configFiles: this.#staticConfigFiles.size,
-      pathMappings: new Set([...this.#aliasRules.values()].flatMap((rules) => rules.map((rule) => rule.pattern))).size,
+      pathMappings: aliasPatterns.size,
       paths: Object.fromEntries(paths),
     };
   }
 
-  async #loadAliases(record: PackageRecord): Promise<void> {
-    for (const configName of ["tsconfig.json", "jsconfig.json"]) {
-      const configPath = path.join(record.absolutePath, configName);
-      if (!this.#fileSet.has(path.resolve(configPath))) continue;
-      const chain = await this.#loadConfigChain(record, configPath, new Set());
-      // `compilerOptions.paths` is one option: a child declaration replaces
-      // the complete parent object. Its substitutions are relative to the
-      // config which declared `paths` in the bundled TS 7 resolver; baseUrl is
-      // deliberately not inherited/applied here.
-      const declaration = [...chain].reverse().find(({ config }) => {
-        const options = config.compilerOptions;
-        return options !== null
-          && typeof options === "object"
-          && !Array.isArray(options)
-          && Object.hasOwn(options as Record<string, unknown>, "paths");
-      });
-      const rules: AliasRule[] = [];
-      if (declaration !== undefined) {
-        const { config, configPath: sourcePath, reportPath } = declaration;
-        const typed = config.compilerOptions as Record<string, unknown>;
-        const sourceDirectory = normalizeRelative(path.relative(this.#root, path.dirname(sourcePath)));
-        const baseRelative = sourceDirectory === "" ? "." : sourceDirectory;
-        const paths = typed.paths;
-        if (paths !== null && typeof paths === "object" && !Array.isArray(paths)) {
-          for (const [pattern, replacements] of Object.entries(paths)) {
-            if (!Array.isArray(replacements) || !replacements.every((item) => typeof item === "string")) {
-              this.#reportConfigIssue(record, reportPath, `invalid path alias replacements for ${pattern}`);
-              continue;
-            }
-            if (replacements.some((replacement) => replacement.split("*").length > 2)) {
-              this.#reportConfigIssue(record, reportPath, `path alias replacement contains multiple wildcards: ${pattern}`);
-              continue;
-            }
-            const admitted = replacements
-              .map((replacement) => ({
-                replacement: portableRelativePath(replacement),
-                virtual: resolvePortableRepositoryPath(baseRelative, replacement),
-              }))
-              .filter((entry): entry is { replacement: string; virtual: string } => (
-                entry.replacement !== null && entry.virtual !== null
-              ));
-            if (admitted.length !== replacements.length) {
-              this.#reportConfigIssue(record, reportPath, `path alias replacement escapes the repository: ${pattern}`);
-            }
-            if (admitted.length > 0) {
-              const normalizedPattern = pattern.replaceAll("\\", "/");
-              if (normalizedPattern.split("*").length > 2) {
-                this.#reportConfigIssue(record, reportPath, `path alias pattern contains multiple wildcards: ${pattern}`);
-                continue;
-              }
-              rules.push({
-                pattern: normalizedPattern,
-                replacements: admitted.map((entry) => entry.replacement),
-                virtualReplacements: admitted.map((entry) => entry.virtual),
-                basePath: path.join(this.#root, ...baseRelative.split("/")),
-              });
-            }
-          }
-        } else {
-          this.#reportConfigIssue(record, reportPath, "compilerOptions.paths is not a static object");
-        }
-      }
-      if (rules.length > 0) {
-        this.#aliasRules.set(record.id, rules);
-        for (const rule of rules) {
-          for (const normalized of rule.virtualReplacements) {
-            this.#addOwnerProjectPathMapping(record.id, rule.pattern, normalized);
-          }
-        }
-      }
-      break;
+  #configReaders(sources: readonly string[], configs: ReadonlyMap<string, string>): Map<string, Set<PackageRecord>> {
+    const nearestConfig = nearestDirectoryIn(this.#root, configs);
+    const directories = [...configs.keys()].sort(compareUtf8);
+    const readers = new Map(directories.map((directory) => [directory, new Set<PackageRecord>()]));
+    for (const record of this.#workspace.packages) readers.get(path.resolve(record.absolutePath))?.add(record);
+    for (const file of sources) {
+      const directory = nearestConfig(path.dirname(file));
+      if (directory !== undefined) readers.get(directory)!.add(owningPackage(this.#workspace, file));
+    }
+    return new Map([...readers].filter(([, records]) => records.size > 0));
+  }
+
+  async #loadProjectGroups(): Promise<void> {
+    const sources = [...this.#fileSet].filter((file) => WEB_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase())).sort(compareUtf8);
+    const configs = configsByDirectory([...this.#fileSet]);
+    for (const [directory, records] of this.#configReaders(sources, configs)) {
+      const group = await this.#loadProjectGroup(configs.get(directory)!);
+      this.#projectGroups.set(directory, group);
+      if (group.isIncomplete) for (const record of records) this.#unresolvedConfigReaders.add(record);
+    }
+    for (const file of sources) {
+      const projects = this.#projectsOf(file);
+      for (const project of projects) this.#sourceProjects.add(project);
+      if (projects.some(({ hasIssue }) => hasIssue)) this.#unresolvedConfigReaders.add(owningPackage(this.#workspace, file));
     }
   }
 
+  async #loadProjectGroup(configPath: string): Promise<ProjectGroup> {
+    const root = await this.#loadProject(configPath);
+    const loaded = await Promise.all((root.config === undefined ? [] : referencedConfigs(root.config)).map((reference) => this.#loadReference(root.project, reference)));
+    const references = loaded.filter((project) => project !== null);
+    return { root: root.project, references, isIncomplete: root.project.hasIssue || references.length < loaded.length };
+  }
+
+  async #loadReference(root: TypeScriptProject, { name, relativePath }: ConfigReference): Promise<TypeScriptProject | null> {
+    // Outside the repository, this is the root directory, which is not a file.
+    const configPath = path.join(this.#root, relativePath ?? "");
+    if (!this.#fileSet.has(configPath)) {
+      this.#reportConfigIssue(root.configPath, `referenced config is missing, a symlink, or outside the repository: ${name}`);
+      return null;
+    }
+    const { project, config } = await this.#loadProject(configPath, root.configPath);
+    return config === undefined ? null : project;
+  }
+
+  #reportConfigIssue(reportPath: string, reason: string): void {
+    this.#configIssues.set(`${reportPath}\0${reason}`, { path: reportPath, reason });
+  }
+
+  async #loadProject(configPath: string, referencedBy?: string): Promise<LoadedProject> {
+    let hasIssue = false;
+    const report: ConfigIssueReporter = (reportPath, reason) => {
+      hasIssue = true;
+      this.#reportConfigIssue(reportPath, reason);
+    };
+    const chain = await this.#loadConfigChain(report, configPath, new Set(), referencedBy);
+    const isReadable = chain.length > 0;
+    const rules = this.#aliasRulesOf(report, chain);
+    return {
+      project: {
+        configPath: repositoryPath(this.#root, configPath),
+        rules,
+        knowsRules: isReadable && knowsPaths(chain),
+        containsFile: isReadable ? projectFileMatcher(chain) : () => false,
+        hasIssue,
+      },
+      config: chain.at(-1),
+    };
+  }
+
+  /**
+   * The projects whose path aliases apply to a file: of the nearest config and
+   * the projects that it references, the ones that contain the file. When none
+   * does, the nearest config applies, because editors and bundlers use it for
+   * files such as tests that it excludes.
+   */
+  #projectsOf(sourceFile: string): readonly TypeScriptProject[] {
+    const cached = this.#projectsByFile.get(sourceFile);
+    if (cached !== undefined) return cached;
+    const directory = this.#nearestProjectGroup(path.dirname(sourceFile));
+    const projects = directory === undefined ? [WITHOUT_PROJECT] : projectsContaining(this.#projectGroups.get(directory)!, repositoryPath(this.#root, sourceFile));
+    this.#projectsByFile.set(sourceFile, projects);
+    return projects;
+  }
+
+  /** Files of one directory with the same key get the same aliases. */
+  projectKeyOf(sourceFile: string): string {
+    return this.#projectsOf(path.resolve(sourceFile)).map(({ configPath }) => configPath).join("\0");
+  }
+
+  /** The rules are shared by every project that takes `paths` from the same config. */
+  #aliasRulesOf(report: ConfigIssueReporter, chain: readonly LoadedConfig[]): readonly AliasRule[] {
+    // `compilerOptions.paths` is one option: a child declaration replaces
+    // the complete parent object.
+    const declaration = chain.findLast(declaresPaths);
+    if (declaration === undefined) return NO_ALIAS_RULES;
+    const parsed = this.#aliasRules.get(declaration.config) ?? aliasRulesIn(this.#root, declaration);
+    this.#aliasRules.set(declaration.config, parsed);
+    for (const reason of parsed.reasons) report(declaration.reportPath, reason);
+    return parsed.rules;
+  }
+
+  /** The file that an `extends` entry of a config in the directory names, or why it is not read. */
+  #parentConfigPath(directory: string, parent: string): ExtendedConfig {
+    const portableParent = portableRelativePath(parent);
+    if (portableParent === null) return { reason: "absolute config extends was not loaded in safe mode" };
+    if (!portableParent.startsWith(".")) return { reason: "package-based config extends was not loaded in safe mode" };
+    const named = resolvePortableRepositoryPath(directory, portableParent);
+    if (named === null) return { reason: "extended config escapes the repository" };
+    return this.#extendedFile(named);
+  }
+
+  #extendedFile(named: string): ExtendedConfig {
+    // As in TypeScript, `./tsconfig.base` names `tsconfig.base.json`.
+    const file = [named, `${named}.json`]
+      .map((relativePath) => path.join(this.#root, ...relativePath.split("/")))
+      .find((candidate) => this.#fileSet.has(candidate));
+    return file === undefined ? { reason: "extended config is missing or a symlink" } : { file };
+  }
+
   /** `reportPath` names the config that a problem in this one is reported against. */
-  async #loadConfigChain(record: PackageRecord, configPath: string, seen: ReadonlySet<string>, extendedBy?: string): Promise<LoadedConfig[]> {
+  async #loadConfigChain(reportIssue: ConfigIssueReporter, configPath: string, seen: ReadonlySet<string>, extendedBy?: string): Promise<LoadedConfig[]> {
     const absolute = path.resolve(configPath);
     const relative = normalizeRelative(path.relative(this.#root, absolute));
     // An analysis unit owns metadata by file name, so a problem in a parent
     // with another name is reported against the config that extends it.
     const reportPath = extendedBy === undefined || isTypeScriptConfigPath(relative) ? relative : extendedBy;
     const report = (reason: string): void => {
-      this.#reportConfigIssue(record, reportPath, reportPath === relative ? reason : `${relative}: ${reason}`);
+      reportIssue(reportPath, reportPath === relative ? reason : `${relative}: ${reason}`);
     };
     if (seen.has(absolute)) {
       report("cyclic tsconfig/jsconfig extends chain");
@@ -2421,53 +2838,30 @@ export class ModuleResolver {
       return [];
     }
     this.#staticConfigFiles.add(relative);
+    const directory = repositoryPath(this.#root, path.dirname(absolute));
     const parents: LoadedConfig[] = [];
+    const unread: LoadedConfig = { directory, config: {}, reportPath, isUnread: true };
     const extended = typeof config.extends === "string"
       ? [config.extends]
       : Array.isArray(config.extends) ? config.extends.filter((item): item is string => typeof item === "string") : [];
     for (const parent of extended) {
-      const portableParent = portableRelativePath(parent);
-      if (portableParent === null) {
-        report(`absolute config extends was not loaded in safe mode: ${parent}`);
-        continue;
-      }
-      if (!portableParent.startsWith(".")) {
-        report(`package-based config extends was not loaded in safe mode: ${parent}`);
-        continue;
-      }
-      const configDirectory = normalizeRelative(path.relative(this.#root, path.dirname(absolute)));
-      let parentRelative = resolvePortableRepositoryPath(configDirectory, portableParent);
-      if (parentRelative === null) {
-        report(`extended config escapes the repository: ${parent}`);
-        continue;
-      }
-      // As in TypeScript, `./tsconfig.base` names `tsconfig.base.json`.
-      const inRepository = (relativePath: string): string => path.join(this.#root, ...relativePath.split("/"));
-      if (!parentRelative.endsWith(".json") && !this.#fileSet.has(inRepository(parentRelative))) parentRelative += ".json";
-      const parentPath = inRepository(parentRelative);
-      if (!this.#fileSet.has(parentPath)) {
-        report(`extended config is missing or a symlink: ${parent}`);
-        continue;
-      }
-      parents.push(...await this.#loadConfigChain(record, parentPath, new Set([...seen, absolute]), reportPath));
+      const parentPath = this.#parentConfigPath(directory, parent);
+      if (parentPath.reason !== undefined) report(`${parentPath.reason}: ${parent}`);
+      const parentChain = parentPath.file === undefined
+        ? []
+        : await this.#loadConfigChain(reportIssue, parentPath.file, new Set([...seen, absolute]), reportPath);
+      parents.push(...(parentChain.length === 0 ? [unread] : parentChain));
     }
-    parents.push({ configPath: absolute, config, reportPath });
-    return parents;
-  }
-
-  /** Packages that share a config share its issues, each of which is reported once. */
-  #reportConfigIssue(record: PackageRecord, reportPath: string, reason: string): void {
-    this.#unresolvedConfigOwners.add(record.id);
-    this.#configIssues.set(`${reportPath}\0${reason}`, { path: reportPath, reason });
+    return [...parents, { directory, config, reportPath, isUnread: false }];
   }
 
   configIssues(): Iterable<ResolverIssue> {
     return this.#configIssues.values();
   }
 
-  /** Whether some option of the package's TypeScript config chain was not applied. */
+  /** Whether some option of a TypeScript config that the package or its sources use was not applied. */
   hasUnresolvedConfig(record: PackageRecord): boolean {
-    return this.#unresolvedConfigOwners.has(record.id);
+    return this.#unresolvedConfigReaders.has(record);
   }
 
   #isInventoryAsset(file: string): boolean {
@@ -2506,9 +2900,34 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  #resolveAlias(specifier: string, owner: PackageRecord, stripSpecifierSuffix: boolean): AliasLookup | null {
+  /** Every project of the file counts, because each one decides what the import means in it. */
+  #resolveAlias(specifier: string, sourceFile: string, stripSpecifierSuffix: boolean): ProjectAliasLookup | null {
+    const projects = this.#projectsOf(path.resolve(sourceFile));
+    const lookups = projects
+      .map(({ rules }) => this.#resolveAliasRules(specifier, rules, stripSpecifierSuffix))
+      .filter((lookup) => lookup !== null);
+    if (lookups.length === 0) return null;
+    const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
+    const coversEveryProject = lookups.filter((lookup) => lookup.files.length > 0).length === projects.length;
+    return {
+      files,
+      missedBases: [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
+      coversEveryProject,
+      isNamedInEveryProject: projects.every(({ knowsRules }) => knowsRules) && lookups.filter(namesTarget).length === projects.length,
+      uncertainty: aliasUncertainty(projects, coversEveryProject && files.length === 1),
+    };
+  }
+
+  /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. */
+  #hasUntypedAliasFile(specifier: string, sourceFile: string, useTypesCondition: boolean): boolean {
+    if (!useTypesCondition) return false;
+    const atRuntime = this.#resolveAlias(specifier, sourceFile, true);
+    return atRuntime !== null && atRuntime.files.length > 0;
+  }
+
+  #resolveAliasRules(specifier: string, rules: readonly AliasRule[], stripSpecifierSuffix: boolean): AliasLookup | null {
     const matches: Array<{ rule: AliasRule; capture: string; exact: boolean; prefixLength: number }> = [];
-    for (const rule of this.#aliasRules.get(owner.id) ?? []) {
+    for (const rule of rules) {
       const star = rule.pattern.indexOf("*");
       let capture = "";
       if (star < 0) {
@@ -2549,6 +2968,7 @@ export class ModuleResolver {
     record: PackageRecord,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
   ): Promise<{
     targets: ResolvedTarget[];
     condition?: Condition;
@@ -2569,6 +2989,7 @@ export class ModuleResolver {
       typeOnly,
       moduleKind,
       (target) => findFiles(target).length > 0,
+      environments,
     );
     // A dropped target gets no edge; this only adds what is known about it.
     for (const target of selection.droppedTargets ?? []) findFiles(target.value);
@@ -2700,6 +3121,7 @@ export class ModuleResolver {
 
   async #isInstalled(owner: PackageRecord, specifier: string, lookupDirectory: string): Promise<boolean> {
     const packageName = packageNameOf(specifier);
+    if (!canBeInstalled(packageName)) return false;
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
   }
@@ -2709,10 +3131,11 @@ export class ModuleResolver {
     workspaceMatches: PackageRecord[],
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
     declaredLocal = false,
   ): Promise<Resolution> {
     const resolved = await Promise.all(workspaceMatches.map((record) => (
-      this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind)
+      this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind, environments)
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
     const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => {
@@ -2732,7 +3155,7 @@ export class ModuleResolver {
         unlocated,
       };
     }
-    const targetConditions = resolved.flatMap((entry) => entry.targetConditions ?? entry.targets.map(() => entry.condition ?? WEB_CONDITION));
+    const targetConditions = resolved.flatMap(targetConditionsOf);
     const conditions = resolved.map((entry) => entry.condition).filter((condition): condition is Condition => condition !== undefined);
     const conditionNames = [...new Set(resolved.flatMap((entry) => entry.conditionNames))].sort(compareUtf8);
     const targetReasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
@@ -2843,11 +3266,12 @@ export class ModuleResolver {
     subpath: string,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[] = WEB_ENVIRONMENTS,
   ): Promise<PackageFileTargets> {
-    const cacheKey = `${record.root}\0${subpath}\0${typeOnly ? "1" : "0"}\0${moduleKind}`;
+    const cacheKey = `${record.root}\0${subpath}\0${typeOnly ? "1" : "0"}\0${moduleKind}\0${environments.join(",")}`;
     let cached = this.#externalPackageFilesCache.get(cacheKey);
     if (cached === undefined) {
-      cached = this.#computeExternalPackageFiles(record, subpath, typeOnly, moduleKind);
+      cached = this.#computeExternalPackageFiles(record, subpath, typeOnly, moduleKind, environments);
       this.#externalPackageFilesCache.set(cacheKey, cached);
     }
     return cached;
@@ -2858,6 +3282,7 @@ export class ModuleResolver {
     subpath: string,
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
   ): Promise<PackageFileTargets> {
     const targetCache = new Map<string, Promise<string | null>>();
     const resolveTarget = async (
@@ -2904,6 +3329,7 @@ export class ModuleResolver {
       typeOnly,
       moduleKind,
       async (target) => await resolveRootTarget(target) !== null,
+      environments,
     );
     return resolveSelectedExternalTargets(selection, resolveRootTarget);
   }
@@ -2912,7 +3338,7 @@ export class ModuleResolver {
     if (!isDeclarationPackageSpecifier(specifier)) return null;
     const owner = owningPackage(this.#workspace, sourceFile);
     // Repository aliases and workspace sources already have their own confined inventory.
-    return this.#resolveAlias(specifier, owner, true) === null ? owner : null;
+    return this.#resolveAlias(specifier, sourceFile, true) === null ? owner : null;
   }
 
   async #installedDeclarationRecord(specifier: string, sourceFile: string, owner: PackageRecord): Promise<ExternalPackageManifest | null> {
@@ -3012,9 +3438,10 @@ export class ModuleResolver {
     packageName: string,
     owner: PackageRecord,
     lookupDirectory: string,
-    selectedInstances: readonly LockInstance[] | null = null,
-    typeOnly = false,
-    moduleKind: ModuleResolutionKind = "import",
+    selectedInstances: readonly LockInstance[] | null,
+    typeOnly: boolean,
+    moduleKind: ModuleResolutionKind,
+    environments: readonly string[],
   ): Promise<Resolution> {
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     if (lookup === null) {
@@ -3030,7 +3457,7 @@ export class ModuleResolver {
     if (installed.length > 0) {
       const inspected = await Promise.all(installed.map(async (record) => ({
         record,
-        files: await this.#externalPackageFiles(record, subpath, typeOnly, moduleKind),
+        files: await this.#externalPackageFiles(record, subpath, typeOnly, moduleKind, environments),
       })));
       const relevant = inspected;
       const valid = relevant.filter((entry) => entry.files.files.length > 0);
@@ -3125,15 +3552,12 @@ export class ModuleResolver {
     moduleKind: ModuleResolutionKind,
     seen: ReadonlySet<string>,
     depth: number,
-    aliasMissed: boolean,
+    /** The path alias that matches the specifier and leads to no file in some project. */
+    missedAlias: ProjectAliasLookup | null,
   ): Promise<Resolution> {
     const effectiveTypes = dependency.typeOnly || dependency.useTypesCondition === true;
     const prefixReasons = (...reasons: Array<string | null | undefined>): string => (
-      [...new Set([
-        ...(aliasMissed ? ["path_alias_target_not_found"] : []),
-        ...reasons,
-      ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
-      || "package_import_target_not_found"
+      unresolvedReasons(missedAlias, reasons) || "package_import_target_not_found"
     );
     const resolveOwnFile = (target: string): Resolution => {
       const { files, candidates } = this.#packageFiles(owner, target, effectiveTypes);
@@ -3162,7 +3586,7 @@ export class ModuleResolver {
           owner,
           seen,
           depth + 1,
-          false,
+          null,
           owner.absolutePath,
         )
     ));
@@ -3173,6 +3597,7 @@ export class ModuleResolver {
       effectiveTypes,
       moduleKind,
       probe,
+      environmentsOf(dependency),
     );
     const byTarget = new Map<string, { target: ResolvedTarget; conditions: Condition[]; precision: Precision }>();
     const nestedResolutions: Resolution[] = [];
@@ -3183,9 +3608,7 @@ export class ModuleResolver {
       nestedResolutions.push(nested);
       if (nested.targets.length === 0) nestedFailed = true;
       let compatibleTargets = 0;
-      for (let index = 0; index < nested.targets.length; index += 1) {
-        const target = nested.targets[index]!;
-        const nestedCondition = nested.targetConditions?.[index] ?? nested.condition ?? WEB_CONDITION;
+      for (const { target, condition: nestedCondition } of conditionedTargetsOf(nested)) {
         const condition = combineConditions(declarationCondition, nestedCondition);
         if (!conditionIsSatisfiable(condition)) continue;
         compatibleTargets += 1;
@@ -3230,15 +3653,17 @@ export class ModuleResolver {
     const condition = canonicalizeCondition({ op: "any", conditions: targetConditions });
     const conditionNames = [...new Set(selection.targets.flatMap((target) => target.conditions))].sort(compareUtf8);
     const hasHeuristic = entries.some((entry) => entry.precision === "heuristic");
+    const mayHaveOtherTargets = nestedResolutions.some((resolution) => resolution.mayHaveOtherTargets);
     const reasons = [...new Set([
       ...(conditionNames.length > 0 ? [`package_import_conditions=${conditionNames.join(",")}`] : []),
       ...nestedReasons,
     ])].sort(compareUtf8);
     return {
       status: entries.length === 1 && entries[0]!.target.kind === "external_package" ? "external"
-        : entries.length === 1 ? "resolved" : "candidates",
+        : entries.length > 1 || mayHaveOtherTargets ? "candidates" : "resolved",
       precision: hasHeuristic ? "heuristic" : entries.length === 1 ? entries[0]!.precision : "overapprox",
       targets: entries.map((entry) => entry.target),
+      ...(mayHaveOtherTargets ? { mayHaveOtherTargets } : {}),
       targetConditions,
       condition,
       reason: reasons.length > 0 ? reasons.join(",") : entries.length === 1 ? null : "multiple_package_import_targets",
@@ -3254,16 +3679,36 @@ export class ModuleResolver {
     return { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: target }], reason: null };
   }
 
-  resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+  async resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+    const resolution = await this.#resolveCached(dependency, sourceFile, owner);
+    return dependency.environment === undefined ? resolution : limitToEnvironment(resolution, dependency.environment);
+  }
+
+  /**
+   * A path from the project root starts at the directory of the Astro config or
+   * at the package of the source, whichever is closer, or at the repository root.
+   */
+  #projectRootImportBase(specifier: string, sourceFile: string): string {
+    const roots = [
+      this.#nearestAstroProject(path.dirname(sourceFile)),
+      packageCountingFile(this.#workspace, sourceFile).absolutePath,
+    ].filter((root) => root !== undefined).sort((left, right) => right.length - left.length);
+    return roots
+      .map((root) => path.resolve(root, `.${specifier}`))
+      .find((base) => this.#resolveFileBase(base, new Set(), 0, true, false).length > 0)
+      ?? path.resolve(this.#root, `.${specifier}`);
+  }
+
+  #resolveCached(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     if (!dependency.literal) {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
     const sourceDir = path.dirname(path.resolve(sourceFile));
     if (dependency.isFilePath) return Promise.resolve(this.#resolveFilePath(path.resolve(sourceDir, dependency.specifier)));
-    const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner);
+    const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner, this.projectKeyOf(sourceFile));
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;
-    const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, false, sourceDir);
+    const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, null, sourceDir);
     this.#resolveCache.set(cacheKey, pending);
     return pending;
   }
@@ -3274,7 +3719,8 @@ export class ModuleResolver {
     owner: PackageRecord,
     seen: ReadonlySet<string>,
     depth: number,
-    aliasMissed: boolean,
+    /** The path alias that matches the specifier and leads to no file in some project. */
+    missedAlias: ProjectAliasLookup | null,
     bareLookupDirectory: string,
   ): Promise<Resolution> {
     if (!dependency.literal) {
@@ -3299,7 +3745,7 @@ export class ModuleResolver {
     nextSeen.add(cycleKey);
     if (specifier.startsWith(".") || specifier.startsWith("/")) {
       const base = specifier.startsWith("/")
-        ? useTypesCondition ? path.resolve(specifier) : path.resolve(this.#root, `.${specifier}`)
+        ? useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile)
         : path.resolve(path.dirname(sourceFile), specifier);
       // Runtime profiles intentionally support bundler resource suffixes.
       // Semantic/type promotion must mirror TS Bundler, which does not strip
@@ -3312,7 +3758,7 @@ export class ModuleResolver {
         useTypesCondition,
       );
       if (files.length === 0 && this.#isInventoryAsset(base)) {
-        return { status: "unresolved", precision: "heuristic", targets: [], reason: "asset_type_declaration_unavailable" };
+        return UNTYPED_ASSET;
       }
       if (files.length === 0) return { status: "unresolved", precision: "heuristic", targets: [], reason: "relative_target_not_found" };
       return {
@@ -3333,15 +3779,22 @@ export class ModuleResolver {
         unlocated: NO_UNLOCATED_TARGETS,
       };
     }
-    const aliases = aliasMissed ? null : this.#resolveAlias(specifier, owner, !useTypesCondition);
+    const aliases = missedAlias !== null ? null : this.#resolveAlias(specifier, sourceFile, !useTypesCondition);
+    const resolveWithoutAliases = async (): Promise<OrdinaryResolution> => {
+      const resolution = await this.#resolve(dependency, sourceFile, owner, seen, depth, aliases, bareLookupDirectory);
+      const isLocated = leadsToFileOrBuiltin(resolution)
+        || (resolution.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
+      return { resolution, isLocated };
+    };
     // TypeScript falls back to ordinary resolution when a pattern finds no file.
     if (aliases?.files.length === 0) {
-      const fallback = await this.#resolve(dependency, sourceFile, owner, seen, depth, true, bareLookupDirectory);
-      const isLocated = leadsToFileOrBuiltin(fallback)
-        || (fallback.targets.length > 0 && await this.#isInstalled(owner, specifier, bareLookupDirectory));
+      const { resolution: fallback, isLocated } = await resolveWithoutAliases();
       if (isLocated) return fallback;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
-      return { ...fallback, unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]) };
+      return {
+        ...(!leadsToListedPackage(fallback) && this.#hasUntypedAliasFile(specifier, sourceFile, useTypesCondition) ? UNTYPED_ASSET : fallback),
+        unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]),
+      };
     }
     // A value import whose path alias names only declaration files is still
     // supplied by the runtime; a type-only import keeps the declaration file.
@@ -3350,19 +3803,18 @@ export class ModuleResolver {
       return builtinResolution(specifier);
     }
     if (aliases !== null) {
+      if (aliases.coversEveryProject) return resolutionOfAlias(aliases);
+      const { resolution, isLocated } = await resolveWithoutAliases();
+      const ofAlias = resolutionOfAlias(aliases);
+      // As above, for the projects whose alias finds no file.
+      const missed = isLocated ? NO_UNLOCATED_TARGETS : this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return {
-        status: "resolved",
-        precision: "exact",
-        targets: aliases.files.map((absolutePath) => ({ kind: "file", absolutePath })),
-        reason: null,
+        ...withOrdinaryTargets(aliases, ofAlias, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier))),
+        unlocated: mergeUnlocatedTargets([missed, ...[ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? [])]),
       };
     }
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
-      [...new Set([
-        ...(aliasMissed ? ["path_alias_target_not_found"] : []),
-        ...reasons,
-      ].filter((reason): reason is string => typeof reason === "string" && reason !== ""))].sort(compareUtf8).join(",")
-      || "package_target_not_found"
+      unresolvedReasons(missedAlias, reasons) || "package_target_not_found"
     );
     if (specifier.startsWith("#")) {
       return await this.#resolvePackageImport(
@@ -3372,14 +3824,18 @@ export class ModuleResolver {
         moduleKind,
         nextSeen,
         depth,
-        aliasMissed,
+        missedAlias,
       );
     }
     const packageName = packageNameOf(specifier);
+    // As for relative specifiers, TypeScript looks for a file whose name has the query.
+    const packageSpecifier = useTypesCondition ? specifier : withoutQuery(specifier);
+    // An external package is the target itself, whatever a loader reads from its root.
+    const externalSpecifier = withoutQuery(specifier) === packageName ? packageName : packageSpecifier;
     const selfReferenceEnabled = owner.name === packageName
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
-      const self = await this.#resolveWorkspacePackages(specifier, [owner], useTypesCondition, moduleKind);
+      const self = await this.#resolveWorkspacePackages(packageSpecifier, [owner], useTypesCondition, moduleKind, environmentsOf(dependency));
       return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
@@ -3395,34 +3851,51 @@ export class ModuleResolver {
           : scopedPackages.get(packageName) ?? []).map((record) => record.id))
         : new Set(),
     );
+    const isInstalledOnly = selection.reason === UNLISTED_PACKAGE_REASON
+      && await this.#isInstalled(owner, specifier, bareLookupDirectory);
+    // An installation shows that the package exists, although nothing lists it.
+    const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
+    const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
+    if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
+      return {
+        status: "unresolved",
+        precision: "heuristic",
+        targets: [],
+        reason: unresolvedReason(INVALID_PACKAGE_NAME_REASON),
+        // Unless an alias of the repository names its target, one that the scan did not read may.
+        unlocated: missedAlias?.isNamedInEveryProject ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+      };
+    }
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {
       return {
         status: "unresolved",
         precision: "heuristic",
         targets: [],
-        reason: unresolvedReason(selection.reason),
+        reason: unresolvedReason(selectionReason),
         unlocated: this.#declaresRepositoryPackage(owner, declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
       };
     }
     const resolutions: Resolution[] = [];
     if (selection.workspacePackages.length > 0) {
       resolutions.push(await this.#resolveWorkspacePackages(
-        specifier,
+        packageSpecifier,
         selection.workspacePackages,
         useTypesCondition,
         moduleKind,
+        environmentsOf(dependency),
         selection.declaredLocal,
       ));
     }
     if (selection.externalInstances.length > 0) {
       resolutions.push(await this.#resolveExternalPackage(
-        specifier,
+        externalSpecifier,
         packageName,
         owner,
         bareLookupDirectory,
         selection.externalInstances,
         useTypesCondition,
         moduleKind,
+        environmentsOf(dependency),
       ));
     }
     // A published package leads nowhere in the workspace.
@@ -3433,7 +3906,7 @@ export class ModuleResolver {
         return {
           ...resolution,
           unlocated,
-          reason: unresolvedReason(resolution.reason, selection.reason),
+          reason: unresolvedReason(resolution.reason, selectionReason),
         };
       }
       const inspectedExternalExact = selection.workspacePackages.length === 0
@@ -3448,23 +3921,21 @@ export class ModuleResolver {
         ...resolution,
         unlocated,
         precision,
-        reason: LOCKFILE_IMPORTER_REASONS.has(selection.reason)
-          ? [selection.reason, resolution.reason].filter(Boolean).join(",")
-          : resolution.reason ?? (inspectedExternalExact ? null : selection.reason),
+        reason: LOCKFILE_IMPORTER_REASONS.has(selectionReason) || (isUnlisted && !inspectedExternalExact)
+          ? [selectionReason, resolution.reason].filter(Boolean).join(",")
+          : resolution.reason ?? (inspectedExternalExact ? null : selectionReason),
       };
     }
 
     const targets = resolutions.flatMap((resolution) => resolution.targets);
     const reasons = [...new Set([
-      selection.reason,
+      selectionReason,
       ...resolutions.map((resolution) => resolution.reason),
     ].filter((reason): reason is string => reason !== null))].sort(compareUtf8);
     if (targets.length === 0) {
       return { status: "unresolved", precision: "heuristic", targets: [], reason: unresolvedReason(...reasons), unlocated };
     }
-    const targetConditions = resolutions.flatMap((resolution) => (
-      resolution.targetConditions ?? resolution.targets.map(() => resolution.condition ?? WEB_CONDITION)
-    ));
+    const targetConditions = resolutions.flatMap(targetConditionsOf);
     const conditions = resolutions
       .filter((resolution) => resolution.targets.length > 0)
       .map((resolution) => resolution.condition ?? canonicalizeCondition({
@@ -3485,6 +3956,59 @@ export class ModuleResolver {
 
 function leadsToFileOrBuiltin({ targets }: Resolution): boolean {
   return targets.some((target) => target.kind === "file" || (target.kind === "external_package" && target.version === "builtin"));
+}
+
+function resolutionOfAlias({ files, uncertainty }: ProjectAliasLookup): Resolution {
+  return {
+    ...(uncertainty === null ? { status: "resolved", precision: "exact" } : { status: "candidates", precision: "overapprox" }),
+    targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
+    reason: uncertainty,
+    ...(uncertainty === UNKNOWN_CONFIG_REASON ? { mayHaveOtherTargets: true, unlocated: UNKNOWN_TARGETS } : {}),
+  };
+}
+
+/** The outcome of an import where no path alias applies. */
+interface OrdinaryResolution {
+  resolution: Resolution;
+  /** Whether it leads to a file, a builtin or an installed package, not to a guess from the name. */
+  isLocated: boolean;
+}
+
+function conditionedTargetsOf({ targets, targetConditions, condition = WEB_CONDITION }: Resolution): Array<{ target: ResolvedTarget; condition: Condition }> {
+  return targets.map((target, index) => ({ target, condition: targetConditions?.[index] ?? condition }));
+}
+
+/** Whether the projects agree when the alias and ordinary resolution lead to one target. */
+function isExactInEveryProject({ uncertainty }: ProjectAliasLookup, ordinary: Resolution): boolean {
+  return ordinary.precision === "exact" && uncertainty === DIFFERING_PROJECTS_REASON;
+}
+
+/**
+ * Adds what the import means in the projects that find no file through the
+ * alias. `isKnown` is `false` for a package that is only a guess from the name.
+ */
+function withOrdinaryTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution, isKnown: boolean): Resolution {
+  if (!isKnown || resolution.targets.length === 0) return { ...ofAlias, mayHaveOtherTargets: true };
+  return mergedTargets(aliases, ofAlias, resolution);
+}
+
+/** Whether the resolution may lead to more than the files that it lists. */
+function isOpen({ targets, precision, mayHaveOtherTargets }: Resolution): boolean {
+  return precision === "heuristic" || mayHaveOtherTargets === true || targets.some(({ kind }) => kind !== "file");
+}
+
+function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution): Resolution {
+  const byTarget = Map.groupBy([ofAlias, resolution].flatMap(conditionedTargetsOf), ({ target }) => resolvedTargetKey(target));
+  if (byTarget.size === 1 && isExactInEveryProject(aliases, resolution)) return resolution;
+  const entries = [...byTarget].sort(([left], [right]) => compareUtf8(left, right)).map(([, group]) => group);
+  const targetConditions = entries.map((group) => aggregateConditions(group.map(({ condition }) => condition)));
+  return {
+    ...ofAlias,
+    targets: entries.map(([entry]) => entry!.target),
+    mayHaveOtherTargets: entries.length === 1 || [ofAlias, resolution].some(isOpen),
+    targetConditions,
+    condition: aggregateConditions(targetConditions),
+  };
 }
 
 /** One entry per package, in a canonical order. */

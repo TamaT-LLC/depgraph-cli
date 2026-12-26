@@ -4,7 +4,8 @@ import {
   SyntaxKind,
   type SyntaxKind as SyntaxKindValue,
 } from "typescript/unstable/ast";
-import { scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
+import { contentHash } from "./ids";
+import { canContainJsx, scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
 import { sourceLineStarts } from "./source-positions";
 
 const SIGNIFICANT_COMMENT = /(?:^\/\/\/|@[a-z][\w-]*|["'])/iu;
@@ -49,18 +50,17 @@ function isIncludedInFingerprint(kind: SyntaxKindValue, text: string): boolean {
  * the same byte-independent UTF-16 offset and line/column. This keeps stored
  * evidence spans valid while allowing harmless trailing comments. Triple-slash
  * directives, tag-bearing comments, and quoted comment strings remain inputs
- * because worker collectors can interpret them.
+ * because worker collectors can interpret them. The whole text of an Astro
+ * file is an input.
  */
 export function analysisContentHash(
   source: string,
   filePath: string,
   preScannedTokensWithTrivia?: readonly TypeScriptSyntaxToken[],
 ): string {
-  const extension = path.extname(filePath).toLowerCase();
-  const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(
-    source,
-    extension === ".tsx" || extension === ".jsx",
-  );
+  // Text in Astro markup can look like a comment, such as a URL, and hide code.
+  if (path.extname(filePath).toLowerCase() === ".astro") return contentHash(source);
+  const tokens = preScannedTokensWithTrivia ?? scanTypeScriptSyntaxTokensWithTrivia(source, canContainJsx(filePath));
   const hash = createHash("sha256");
   const lineStarts = sourceLineStarts(source);
   let lineIndex = 0;
