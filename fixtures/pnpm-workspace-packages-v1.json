@@ -71,5 +71,11 @@
   {"source": "packages:\n  - a\u3000b/*\n", "packages": ["a\u3000b/*"]},
   {"source": "packages: [a\u3000b/*, c]\n", "packages": ["a\u3000b/*", "c"]},
   {"source": "packages:\n  - a/*\u3000\n", "packages": ["a/*\u3000"]},
-  {"source": "packages:\n  - a\u3000#b\n", "packages": ["a\u3000#b"]}
+  {"source": "packages:\n  - a\u3000#b\n", "packages": ["a\u3000#b"]},
+  {"source": "base: &b\n  packages: [packages/*]\n<<: *b\n", "packages": null},
+  {"source": "packages:\n  - packages/*\n    - tools/*\n", "packages": null},
+  {"source": "packages:\n  - packages/*\n- tools/*\n", "packages": null},
+  {"source": "packages: - packages/*\n", "packages": null},
+  {"source": "packages:\n  - \"packages/*\"\u3000\n", "packages": null},
+  {"source": "packages:\n  - a\n\ufeff- b\n", "packages": ["a"]}
 ]

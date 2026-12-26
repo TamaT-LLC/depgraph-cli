@@ -19,7 +19,7 @@ pub(super) fn pnpm_workspace_packages(source: &str) -> Option<Vec<String>> {
     let text = format!("\n{}", text.strip_prefix('\u{feff}').unwrap_or(&text));
     let mut content = skip_gap(&text);
     if let Some(rest) = content.strip_prefix("---")
-        && rest.starts_with(char::is_whitespace)
+        && rest.starts_with(is_yaml_space)
     {
         content = skip_gap(rest);
     }
@@ -51,10 +51,10 @@ fn read_block_mapping(content: &str) -> Option<Vec<String>> {
         .chain(line_starts(content))
         .filter_map(after_packages_key);
     let Some(value) = values.next() else {
-        // A key such as `? packages` or `!!str packages` is not read.
+        // Keys such as `? packages`, `!!str packages`, and `<<` are not read.
         let has_unread_key = content
             .lines()
-            .any(|line| line.starts_with(['?', '!', '&']));
+            .any(|line| line.starts_with(['?', '!', '&']) || line.starts_with("<<"));
         return (!has_unread_key).then(Vec::new);
     };
     if values.next().is_some() {
@@ -77,15 +77,15 @@ fn after_packages_key(line: &str) -> Option<&str> {
         .iter()
         .find_map(|key| line.strip_prefix(key))?;
     let rest = rest.trim_start_matches([' ', '\t']).strip_prefix(':')?;
-    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+    (rest.is_empty() || rest.starts_with(is_yaml_space)).then_some(rest)
 }
 
 /// Whether a line is no part of the value: a key or a document marker.
 fn is_next_key(line: &str) -> bool {
     let is_item = line
         .strip_prefix('-')
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
-    !is_item && !line.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, '#' | ']'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(is_yaml_space));
+    !is_item && !line.starts_with(|ch: char| is_yaml_space(ch) || matches!(ch, '#' | ']'))
 }
 
 fn read_value(value: &str) -> Option<Vec<String>> {
@@ -102,8 +102,21 @@ fn read_value(value: &str) -> Option<Vec<String>> {
     }
     match list.strip_prefix('[') {
         Some(items) => read_flow_list(skip_gap(items)),
-        None => read_block_list(list),
+        None => read_block_list(list).filter(|patterns| is_aligned(value, patterns.len())),
     }
+}
+
+/// Whether the items start their own lines at one indent. A deeper `-`
+/// continues the scalar above it, and one beside the key is an error.
+fn is_aligned(value: &str, count: usize) -> bool {
+    let indents = line_starts(value)
+        .filter_map(|line| {
+            let item = line.trim_start_matches([' ', '\t']);
+            item.starts_with('-')
+                .then(|| &line[..line.len() - item.len()])
+        })
+        .collect::<Vec<_>>();
+    indents.len() == count && indents.windows(2).all(|pair| pair[0] == pair[1])
 }
 
 fn read_block_list(mut text: &str) -> Option<Vec<String>> {
@@ -145,7 +158,7 @@ fn read_flow_list(mut text: &str) -> Option<Vec<String>> {
 /// Skip spaces, line ends, and the comments after them.
 fn skip_gap(mut text: &str) -> &str {
     loop {
-        let trimmed = text.trim_start();
+        let trimmed = text.trim_start_matches(is_yaml_space);
         if trimmed.len() == text.len() || !trimmed.starts_with('#') {
             return trimmed;
         }
@@ -156,8 +169,8 @@ fn skip_gap(mut text: &str) -> &str {
 /// The text after an anchor and the space that ends it.
 fn skip_anchor(text: &str) -> Option<&str> {
     let name = text.strip_prefix('&')?;
-    let end = name.find(|ch: char| ch.is_whitespace() || is_flow_indicator(ch))?;
-    (end > 0 && name[end..].starts_with(char::is_whitespace)).then(|| &name[end..])
+    let end = name.find(|ch: char| is_yaml_space(ch) || is_flow_indicator(ch))?;
+    (end > 0 && name[end..].starts_with(is_yaml_space)).then(|| &name[end..])
 }
 
 fn is_flow_indicator(ch: char) -> bool {
