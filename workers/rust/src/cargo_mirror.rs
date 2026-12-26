@@ -1,4 +1,7 @@
-use crate::manifest::{ManifestDocument, normalize_path, slash_path};
+use crate::manifest::{
+    ManifestDocument, TARGET_KINDS, finds_library, finds_unlisted_targets, normalize_path,
+    slash_path, workspace_root_of,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -61,11 +64,11 @@ impl CargoInputMirror {
         root: &Path,
         entry_manifest: &Path,
         documents: &[ManifestDocument],
+        index: &DocumentIndex,
     ) -> MirrorResult<PathBuf> {
         let original_root = root
             .canonicalize()
             .map_err(|_| failure(".", "inventory root could not be canonicalized"))?;
-        let index = DocumentIndex::build(&original_root, documents)?;
         let entry_rel = inventory_relative(&original_root, entry_manifest).ok_or_else(|| {
             path_failure(
                 "__depgraph_skipped__/Cargo.toml",
@@ -82,7 +85,7 @@ impl CargoInputMirror {
             &original_root,
             &documents[entry_position],
             documents,
-            &index,
+            index,
         )?;
         Ok(workspace.dir.clone())
     }
@@ -96,16 +99,18 @@ impl CargoInputMirror {
         root: &Path,
         entry_manifest: &Path,
         documents: &[ManifestDocument],
+        index: &DocumentIndex,
         lockfile: Option<&[u8]>,
     ) -> MirrorResult<Self> {
         let neutral = create_neutral_environment(root)?;
-        Self::materialize_with_neutral(root, entry_manifest, documents, lockfile, neutral)
+        Self::materialize_with_neutral(root, entry_manifest, documents, index, lockfile, neutral)
     }
 
     fn materialize_with_neutral(
         root: &Path,
         entry_manifest: &Path,
         documents: &[ManifestDocument],
+        index: &DocumentIndex,
         lockfile: Option<&[u8]>,
         neutral: TempDir,
     ) -> MirrorResult<Self> {
@@ -115,7 +120,6 @@ impl CargoInputMirror {
         if !original_root.is_dir() {
             return Err(failure(".", "inventory root is not a directory"));
         }
-        let index = DocumentIndex::build(&original_root, documents)?;
         let entry_rel = inventory_relative(&original_root, entry_manifest).ok_or_else(|| {
             path_failure(
                 "__depgraph_skipped__/Cargo.toml",
@@ -132,12 +136,20 @@ impl CargoInputMirror {
             &original_root,
             &documents[entry_index],
             documents,
-            &index,
+            index,
         )?;
-        let cargo_root_position = document_position(&index, cargo_root)?;
+        let cargo_root_position = document_position(index, cargo_root)?;
         let reachable =
-            reachable_document_positions(&original_root, entry_index, documents, &index)?;
+            reachable_document_positions(&original_root, entry_index, documents, index)?;
 
+        let inherited_dependencies: BTreeSet<_> = reachable
+            .iter()
+            .flat_map(|&position| dependency_tables(&documents[position].value))
+            .filter_map(Value::as_table)
+            .flatten()
+            .filter(|(_, dependency)| is_inherited(dependency))
+            .map(|(name, _)| name.as_str())
+            .collect();
         let mut placeholders = BTreeSet::new();
         let mut sanitized = Vec::with_capacity(reachable.len());
         for &position in &reachable {
@@ -148,8 +160,9 @@ impl CargoInputMirror {
                     &original_root,
                     document,
                     documents,
-                    &index,
+                    index,
                     &mut placeholders,
+                    &inherited_dependencies,
                     position == cargo_root_position,
                 )?,
             ));
@@ -159,7 +172,7 @@ impl CargoInputMirror {
                 &original_root,
                 &documents[position],
                 documents,
-                &index,
+                index,
                 &mut placeholders,
             )?;
         }
@@ -232,7 +245,7 @@ impl CargoInputMirror {
                 &original_root,
                 &documents[entry_index],
                 documents,
-                &index,
+                index,
             )?;
             let workspace_rel_dir = index.rel_dir_for(workspace_document)?;
             let lock_rel = workspace_rel_dir.join("Cargo.lock");
@@ -325,13 +338,18 @@ impl CargoInputMirror {
     }
 }
 
-struct DocumentIndex {
+/// Where each manifest of the inventory is, once all of them are known to be
+/// regular files below the root.
+pub(crate) struct DocumentIndex {
     by_path: BTreeMap<PathBuf, usize>,
     by_dir: BTreeMap<PathBuf, usize>,
 }
 
 impl DocumentIndex {
-    fn build(root: &Path, documents: &[ManifestDocument]) -> MirrorResult<Self> {
+    pub(crate) fn build(root: &Path, documents: &[ManifestDocument]) -> MirrorResult<Self> {
+        let root = &root
+            .canonicalize()
+            .map_err(|_| failure(".", "inventory root could not be canonicalized"))?;
         let mut by_path = BTreeMap::new();
         let mut by_dir = BTreeMap::new();
         for (position, document) in documents.iter().enumerate() {
@@ -458,68 +476,69 @@ fn add_reachable_manifest_paths(
     selected: &mut BTreeSet<usize>,
     cargo_root: bool,
 ) -> MirrorResult<()> {
-    if let Some(raw) = document
+    let names_workspace = document
         .value
         .get("package")
-        .and_then(Value::as_table)
-        .and_then(|package| package.get("workspace"))
-        .and_then(Value::as_str)
-    {
-        let directory = resolve_relative(root, &document.dir, raw, &document.rel_path, false)?;
-        let workspace = manifest_at_directory(root, &directory, documents, index, document)?;
+        .is_some_and(|package| package.get("workspace").is_some());
+    let mut own_workspace = None;
+    if names_workspace || inherits_from_workspace(&document.value) {
+        let workspace = workspace_document_for_entry(root, document, documents, index)?;
         selected.insert(document_position(index, workspace)?);
+        own_workspace = Some(workspace);
     }
 
-    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        add_dependency_paths(root, document, index, &document.value, key, selected)?;
-    }
-    if let Some(targets) = document.value.get("target").and_then(Value::as_table) {
-        for target in targets.values() {
-            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                add_dependency_paths(root, document, index, target, key, selected)?;
-            }
-        }
-    }
-    if let Some(workspace) = document.value.get("workspace").and_then(Value::as_table) {
-        add_dependency_paths(
-            root,
-            document,
-            index,
-            &Value::Table(workspace.clone()),
-            "dependencies",
-            selected,
-        )?;
-    }
+    let mut tables = dependency_tables(&document.value);
+    // Of the workspace of a dependency, Cargo only reads what is inherited.
     if cargo_root {
+        tables.extend(
+            document
+                .value
+                .get("workspace")
+                .and_then(|workspace| workspace.get("dependencies")),
+        );
         if let Some(patches) = document.value.get("patch").and_then(Value::as_table) {
-            for patch in patches.values() {
-                add_dependency_specs(root, document, index, patch, selected)?;
-            }
+            tables.extend(patches.values());
         }
-        if let Some(replacements) = document.value.get("replace") {
-            add_dependency_specs(root, document, index, replacements, selected)?;
-        }
+        tables.extend(document.value.get("replace"));
+    }
+    for table in tables {
+        add_dependency_specs(root, document, own_workspace, index, table, selected)?;
     }
     Ok(())
 }
 
-fn add_dependency_paths(
-    root: &Path,
-    document: &ManifestDocument,
-    index: &DocumentIndex,
-    parent: &Value,
-    key: &str,
-    selected: &mut BTreeSet<usize>,
-) -> MirrorResult<()> {
-    let Some(dependencies) = parent.get(key) else {
-        return Ok(());
-    };
-    add_dependency_specs(root, document, index, dependencies, selected)
+/// Whether a manifest takes a value such as `version.workspace = true` from the
+/// root of its workspace. The mirror removes lints, so they do not count.
+fn inherits_from_workspace(value: &Value) -> bool {
+    is_inherited(value)
+        || value.as_table().is_some_and(|table| {
+            table
+                .iter()
+                .any(|(key, value)| key != "lints" && inherits_from_workspace(value))
+        })
+}
+
+fn is_inherited(value: &Value) -> bool {
+    value.get("workspace").and_then(Value::as_bool) == Some(true)
+}
+
+/// The dependency tables of a package, also those for a target platform.
+fn dependency_tables(manifest: &Value) -> Vec<&Value> {
+    let targets = manifest.get("target").and_then(Value::as_table);
+    std::iter::once(manifest)
+        .chain(targets.into_iter().flat_map(|targets| targets.values()))
+        .flat_map(|parent| {
+            ["dependencies", "dev-dependencies", "build-dependencies"]
+                .into_iter()
+                .filter_map(|key| parent.get(key))
+        })
+        .collect()
 }
 
 fn add_dependency_specs(
     root: &Path,
     document: &ManifestDocument,
+    own_workspace: Option<&ManifestDocument>,
     index: &DocumentIndex,
     dependencies: &Value,
     selected: &mut BTreeSet<usize>,
@@ -530,9 +549,18 @@ fn add_dependency_specs(
             "Cargo dependency collection is not a table",
         )
     })?;
-    for dependency in dependencies.values() {
+    for (name, dependency) in dependencies {
+        let (document, dependency) = match own_workspace {
+            Some(workspace) if is_inherited(dependency) => {
+                let inherited = workspace
+                    .value
+                    .get("workspace")
+                    .and_then(|table| table.get("dependencies")?.get(name));
+                (workspace, inherited)
+            }
+            _ => (document, Some(dependency)),
+        };
         let Some(raw) = dependency
-            .as_table()
             .and_then(|dependency| dependency.get("path"))
             .and_then(Value::as_str)
         else {
@@ -566,6 +594,7 @@ fn sanitize_manifest(
     documents: &[ManifestDocument],
     index: &DocumentIndex,
     placeholders: &mut BTreeSet<PathBuf>,
+    inherited_dependencies: &BTreeSet<&str>,
     cargo_root: bool,
 ) -> MirrorResult<Value> {
     let mut value = document.value.clone();
@@ -585,9 +614,15 @@ fn sanitize_manifest(
     }
 
     // Cargo searches parent directories for a workspace when a package does
-    // not declare one. Seal a standalone Cargo root as its own workspace so
-    // that lookup cannot escape the worker-owned project subtree.
-    if cargo_root && value.get("workspace").is_none() {
+    // not declare one. Seal a standalone Cargo root and the manifest at the top
+    // as workspaces of their own so that lookup cannot escape the worker-owned
+    // project subtree.
+    let names_its_workspace = value
+        .get("package")
+        .is_some_and(|package| package.get("workspace").is_some());
+    if (cargo_root || (ledger == "Cargo.toml" && !names_its_workspace))
+        && value.get("workspace").is_none()
+    {
         value
             .as_table_mut()
             .ok_or_else(|| failure(ledger, "manifest root is not a TOML table"))?
@@ -617,7 +652,21 @@ fn sanitize_manifest(
                 package.remove(key);
             }
         }
-        rewrite_workspace_paths(root, document, documents, index, workspace)?;
+        if cargo_root {
+            rewrite_workspace_paths(root, document, documents, index, workspace)?;
+        } else {
+            // Only inherited values are read from the workspace of a
+            // dependency, so nothing else in it need be admitted.
+            for key in ["members", "default-members", "exclude"] {
+                workspace.remove(key);
+            }
+            if let Some(dependencies) = workspace
+                .get_mut("dependencies")
+                .and_then(Value::as_table_mut)
+            {
+                dependencies.retain(|name, _| inherited_dependencies.contains(name));
+            }
+        }
         rewrite_dependency_key(root, document, index, workspace, "dependencies")?;
     }
 
@@ -1037,16 +1086,7 @@ fn workspace_document_for_entry<'a>(
         let target = resolve_relative(root, &entry.dir, raw, &entry.rel_path, false)?;
         return manifest_at_directory(root, &target, documents, index, entry);
     }
-    if entry.value.get("workspace").is_some() {
-        return Ok(entry);
-    }
-    documents
-        .iter()
-        .filter(|document| {
-            document.value.get("workspace").is_some() && entry.dir.starts_with(&document.dir)
-        })
-        .max_by_key(|document| document.dir.components().count())
-        .map_or(Ok(entry), Ok)
+    Ok(workspace_root_of(entry, documents))
 }
 
 fn collect_implicit_targets(
@@ -1060,17 +1100,8 @@ fn collect_implicit_targets(
         return Ok(());
     };
     let edition_2015 = effective_edition(root, document, documents, index)? == "2015";
-    let has_manual_target = ["lib", "bin", "example", "test", "bench"]
-        .iter()
-        .any(|key| document.value.get(*key).is_some());
-    let auto_enabled = |flag: &str| {
-        package
-            .get(flag)
-            .and_then(Value::as_bool)
-            .unwrap_or(!(edition_2015 && has_manual_target))
-    };
     collect_inferred_manual_targets(root, document, package, placeholders, edition_2015)?;
-    if auto_enabled("autolib") || document.value.get("lib").is_some() {
+    if finds_library(&document.value) {
         collect_optional_regular_file(
             root,
             &document.dir.join("src/lib.rs"),
@@ -1078,14 +1109,19 @@ fn collect_implicit_targets(
             placeholders,
         )?;
     }
-    if auto_enabled("autobins") {
-        collect_optional_regular_file(
-            root,
-            &document.dir.join("src/main.rs"),
-            document,
-            placeholders,
-        )?;
-        collect_rust_tree(root, &document.dir.join("src/bin"), document, placeholders)?;
+    for (kind, flag, directory) in TARGET_KINDS {
+        if !finds_unlisted_targets(&document.value, edition_2015, kind, flag) {
+            continue;
+        }
+        if kind == "bin" {
+            collect_optional_regular_file(
+                root,
+                &document.dir.join("src/main.rs"),
+                document,
+                placeholders,
+            )?;
+        }
+        collect_rust_tree(root, &document.dir.join(directory), document, placeholders)?;
     }
     if package.get("build").is_none() {
         collect_optional_regular_file(
@@ -1094,15 +1130,6 @@ fn collect_implicit_targets(
             document,
             placeholders,
         )?;
-    }
-    for (flag, relative) in [
-        ("autoexamples", "examples"),
-        ("autotests", "tests"),
-        ("autobenches", "benches"),
-    ] {
-        if auto_enabled(flag) {
-            collect_rust_tree(root, &document.dir.join(relative), document, placeholders)?;
-        }
     }
     Ok(())
 }
@@ -1115,12 +1142,7 @@ fn collect_inferred_manual_targets(
     edition_2015: bool,
 ) -> MirrorResult<()> {
     let package_name = package.get("name").and_then(Value::as_str).unwrap_or("");
-    for (key, directory) in [
-        ("bin", "src/bin"),
-        ("example", "examples"),
-        ("test", "tests"),
-        ("bench", "benches"),
-    ] {
+    for (key, _, directory) in TARGET_KINDS {
         let Some(targets) = document.value.get(key).and_then(Value::as_array) else {
             continue;
         };
@@ -1138,7 +1160,7 @@ fn collect_inferred_manual_targets(
                 document.dir.join(directory).join(format!("{name}.rs")),
                 document.dir.join(directory).join(name).join("main.rs"),
             ];
-            if key == "bin" && name == package_name {
+            if key == "bin" && (edition_2015 || name == package_name) {
                 candidates.push(document.dir.join("src/main.rs"));
             }
             if edition_2015 {
@@ -1555,7 +1577,7 @@ fn materialize_failure(path: impl Into<String>, reason: impl Into<String>) -> Ca
 
 #[cfg(test)]
 mod tests {
-    use super::{CargoInputMirror, MIRROR_PATH_ERROR};
+    use super::{CargoInputMirror, DocumentIndex, MIRROR_PATH_ERROR, MirrorResult};
     use crate::manifest::{ManifestDocument, slash_path};
     use std::{
         path::{Path, PathBuf},
@@ -1563,6 +1585,16 @@ mod tests {
     };
     use tempfile::Builder as TempDirBuilder;
     use toml::Value;
+
+    fn materialize(
+        root: &Path,
+        entry_manifest: &Path,
+        documents: &[ManifestDocument],
+        lockfile: Option<&[u8]>,
+    ) -> MirrorResult<CargoInputMirror> {
+        let index = DocumentIndex::build(root, documents)?;
+        CargoInputMirror::materialize(root, entry_manifest, documents, &index, lockfile)
+    }
 
     fn write(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(path.parent().expect("test file parent")).expect("create parent");
@@ -1659,7 +1691,7 @@ mod tests {
         write(&root.join("crates/dep/src/lib.rs"), b"secret dep");
 
         let documents = [workspace, app, dep];
-        let mirror = CargoInputMirror::materialize(
+        let mirror = materialize(
             &root,
             &root.join("Cargo.toml"),
             &documents,
@@ -1757,7 +1789,7 @@ mod tests {
         );
         symlink(&outside, root.join("testdata/bad/src")).expect("unrelated source symlink");
 
-        let mirror = CargoInputMirror::materialize(
+        let mirror = materialize(
             &root,
             &root.join("Cargo.toml"),
             &[workspace, app, unrelated],
@@ -1768,6 +1800,32 @@ mod tests {
         assert!(mirror.project_root().join("app/Cargo.toml").is_file());
         assert!(mirror.project_root().join("app/src/lib.rs").is_file());
         assert!(!mirror.project_root().join("testdata/bad").exists());
+    }
+
+    #[test]
+    fn top_manifest_is_sealed_when_a_nested_workspace_depends_on_it() {
+        let temp = tempfile::tempdir().expect("temporary workspace");
+        let root = temp.path().canonicalize().expect("canonical root");
+        let app = document(
+            &root,
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n",
+        );
+        let fuzz = document(
+            &root,
+            "fuzz/Cargo.toml",
+            "[package]\nname='fuzz'\nversion='1.0.0'\nedition='2024'\n[dependencies]\napp = { path = '..' }\n[workspace]\n",
+        );
+        write(&root.join("src/lib.rs"), b"");
+        write(&root.join("fuzz/src/lib.rs"), b"");
+        let mirror = materialize(&root, &root.join("fuzz/Cargo.toml"), &[app, fuzz], None)
+            .expect("nested workspace mirror");
+        let sanitized: Value = toml::from_str(
+            &std::fs::read_to_string(mirror.project_root().join("Cargo.toml"))
+                .expect("sanitized top manifest"),
+        )
+        .expect("sanitized TOML");
+        assert!(sanitized.get("workspace").is_some_and(Value::is_table));
     }
 
     #[test]
@@ -1784,7 +1842,7 @@ mod tests {
         write(&root.join("nested/src/lib.rs"), b"pub struct Standalone;");
 
         let lockfile = b"version = 4\n\n[[package]]\nname = 'standalone'\nversion = '1.0.0'\n";
-        let mirror = CargoInputMirror::materialize(
+        let mirror = materialize(
             &root,
             &root.join("nested/Cargo.toml"),
             &[entry],
@@ -1903,10 +1961,12 @@ dependencies = [
 name = "dep"
 version = "1.0.0"
 "#;
+        let documents = [app, dependency];
         let mirror = CargoInputMirror::materialize_with_neutral(
             &root,
             &root.join("app/Cargo.toml"),
-            &[app, dependency],
+            &documents,
+            &DocumentIndex::build(&root, &documents).expect("document index"),
             Some(lockfile),
             neutral,
         )
@@ -1979,9 +2039,8 @@ version = "1.0.0"
         write(&root.join("src/lib.rs"), b"safe app");
         symlink(&outside, root.join("tests/fixtures/external")).expect("nested non-target symlink");
 
-        let mirror =
-            CargoInputMirror::materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
-                .expect("disabled test discovery must ignore its fixture tree");
+        let mirror = materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
+            .expect("disabled test discovery must ignore its fixture tree");
 
         assert!(mirror.project_root().join("src/lib.rs").is_file());
         assert!(!mirror.project_root().join("tests").exists());
@@ -2015,9 +2074,8 @@ version = "1.0.0"
         write(&root.join("tests/manual.rs"), b"manual target");
         symlink(&outside, root.join("tests/fixtures/external")).expect("nested non-target symlink");
 
-        let mirror =
-            CargoInputMirror::materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
-                .expect("manual 2015 target must disable other test discovery");
+        let mirror = materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
+            .expect("manual 2015 target must disable other test discovery");
 
         assert!(mirror.project_root().join("tests/manual.rs").is_file());
         assert!(!mirror.project_root().join("tests/fixtures").exists());
@@ -2045,9 +2103,8 @@ version = "1.0.0"
         );
         write(&root.join("src/bin/tool.rs"), b"manual binary");
 
-        let mirror =
-            CargoInputMirror::materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
-                .expect("manual target inference");
+        let mirror = materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
+            .expect("manual target inference");
 
         assert_eq!(
             std::fs::read(mirror.project_root().join("src/bin/tool.rs"))
@@ -2082,11 +2139,12 @@ version = "1.0.0"
                 &root,
                 &root.join("a-member/Cargo.toml"),
                 &documents,
+                &DocumentIndex::build(&root, &documents).expect("document index"),
             )
             .expect("workspace directory"),
             workspace_dir
         );
-        let mirror = CargoInputMirror::materialize(
+        let mirror = materialize(
             &root,
             &root.join("a-member/Cargo.toml"),
             &documents,
@@ -2110,9 +2168,8 @@ version = "1.0.0"
             let root = root.canonicalize().expect("canonical inventory root");
             let source = format!("[workspace]\nmembers = [\"{member}\"]\n");
             let workspace = document(&root, "Cargo.toml", &source);
-            let failure =
-                CargoInputMirror::materialize(&root, &root.join("Cargo.toml"), &[workspace], None)
-                    .expect_err("unsafe workspace member must fail");
+            let failure = materialize(&root, &root.join("Cargo.toml"), &[workspace], None)
+                .expect_err("unsafe workspace member must fail");
             assert_eq!(failure.code, MIRROR_PATH_ERROR);
             assert_eq!(failure.path, "Cargo.toml");
             assert!(
@@ -2204,9 +2261,8 @@ version = "1.0.0"
             std::fs::create_dir(&root).expect("inventory root");
             let root = root.canonicalize().expect("canonical inventory root");
             let manifest = document(&root, "Cargo.toml", source);
-            let failure =
-                CargoInputMirror::materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
-                    .expect_err("unsafe path must fail");
+            let failure = materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
+                .expect_err("unsafe path must fail");
             assert_eq!(failure.path, "Cargo.toml");
             assert!(!failure.to_string().contains("depgraph-cargo-mirror-"));
         }
@@ -2228,7 +2284,7 @@ version = "1.0.0"
             manifest_absolute(&root.join("dep"))
         );
         let manifest = document(&root, "Cargo.toml", &source);
-        let mirror = CargoInputMirror::materialize(
+        let mirror = materialize(
             &root,
             &root.join("Cargo.toml"),
             &[manifest, dependency],
@@ -2245,13 +2301,8 @@ version = "1.0.0"
             manifest_absolute(&outside)
         );
         let external_manifest = document(&root, "Cargo.toml", &external_source);
-        let failure = CargoInputMirror::materialize(
-            &root,
-            &root.join("Cargo.toml"),
-            &[external_manifest],
-            None,
-        )
-        .expect_err("external absolute dependency must fail");
+        let failure = materialize(&root, &root.join("Cargo.toml"), &[external_manifest], None)
+            .expect_err("external absolute dependency must fail");
         assert_eq!(failure.code, MIRROR_PATH_ERROR);
         assert_eq!(failure.path, "Cargo.toml");
         assert!(
@@ -2287,9 +2338,8 @@ version = "1.0.0"
         write(&outside.join("lib.rs"), b"outside");
         symlink(&outside, root.join("linked")).expect("source symlink");
 
-        let failure =
-            CargoInputMirror::materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
-                .expect_err("symlink target must fail");
+        let failure = materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
+            .expect_err("symlink target must fail");
         assert_eq!(failure.code, MIRROR_PATH_ERROR);
         assert_eq!(failure.path, "Cargo.toml");
     }
@@ -2313,9 +2363,8 @@ version = "1.0.0"
         write(&outside.join("lib.rs"), b"outside");
         symlink(&outside, root.join("src")).expect("implicit source symlink");
 
-        let failure =
-            CargoInputMirror::materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
-                .expect_err("implicit symlink target must fail");
+        let failure = materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
+            .expect_err("implicit symlink target must fail");
         assert_eq!(failure.code, MIRROR_PATH_ERROR);
         assert_eq!(failure.path, "Cargo.toml");
     }
@@ -2331,9 +2380,8 @@ version = "1.0.0"
             "Cargo.toml",
             "[package]\nname = \"app\"\nversion = \"1.0.0\"\n",
         );
-        let mirror =
-            CargoInputMirror::materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
-                .expect("confined mirror");
+        let mirror = materialize(&root, &root.join("Cargo.toml"), &[manifest], None)
+            .expect("confined mirror");
         let unknown = mirror.project_root().join("not-admitted.rs");
         let failure = mirror
             .remap_path(&unknown)

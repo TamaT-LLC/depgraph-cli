@@ -1,15 +1,15 @@
 use depgraph_protocol::{
     COMPACT_EVIDENCE_ENCODING_V1, CompactEvidenceDecoder, CompletenessLevel,
     EVIDENCE_ENCODING_PROPERTY, EVIDENCE_PROPERTY_DEFAULTS_PROPERTY, EvidenceKind,
-    EvidencePropertyDefaults, Phase, Precision, ProtocolEvent, ProtocolValidator, ResolutionStatus,
-    stable_id_from_value, validate_ndjson, validate_safe_semantic_ndjson,
+    EvidencePropertyDefaults, GraphNode, Phase, Precision, ProtocolEvent, ProtocolValidator,
+    ResolutionStatus, stable_id_from_value, validate_ndjson, validate_safe_semantic_ndjson,
     validate_semantic_graph_maps, validate_semantic_graph_maps_with_shared_site_evidence,
 };
 use depgraph_rust_worker::{
     ADAPTER_VERSION, EvidenceEncoding, HirMode, RUST_ANALYZER_CRATE_VERSION,
     RUST_ANALYZER_REVISION, RUST_ANALYZER_SALSA_VERSION, RUST_SYSROOT_COMPONENT_VERSION,
     RUST_SYSROOT_CONTRACT_VERSION, RUST_SYSROOT_LICENSE_EXPRESSION, RUST_SYSROOT_SOURCE_LAYOUT,
-    RUST_TOOLCHAIN_BASELINE, RUSTC_BASELINE_COMMIT, build_events, emit_events, scan,
+    RUST_TOOLCHAIN_BASELINE, RUSTC_BASELINE_COMMIT, ScanResult, build_events, emit_events, scan,
     scan_with_options, scan_with_options_for_emit, write_events, write_events_with_encoding,
 };
 use std::{
@@ -2241,24 +2241,8 @@ fn static_fallback_respects_members_exclude_and_lock_versions() {
             .iter()
             .any(|diagnostic| { diagnostic.code == "RUST_HIR_CRATE_GRAPH_UNAVAILABLE" })
     );
-    assert_eq!(
-        result.profile.properties["rust_hir_project_model"],
-        "unavailable"
-    );
-    assert_eq!(
-        result.profile.properties["rust_hir_enable_gate"],
-        "crate-graph-unavailable"
-    );
-    assert_eq!(
-        result.profile.properties["crate_graph_source"],
-        "static-manifest-fallback"
-    );
-    assert_eq!(result.profile.properties["rust_hir_project_file_count"], 0);
-    assert_eq!(result.profile.properties["rust_hir_project_crate_count"], 0);
-    assert_eq!(
-        result.profile.properties["rust_hir_project_external_count"],
-        0
-    );
+    assert_eq!(result.profile.properties["rust_hir_project_model"], "ready");
+    assert_eq!(result.profile.properties["rust_hir_project_crate_count"], 1);
     assert!(
         result
             .coverage
@@ -2274,13 +2258,26 @@ fn static_fallback_respects_members_exclude_and_lock_versions() {
         .collect();
     assert_eq!(
         package_names,
-        BTreeSet::from(["auto-member", "included", "member"])
+        BTreeSet::from(["auto-member", "excluded", "included", "member"])
+    );
+    // The excluded package is a workspace of its own.
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FALLBACK"),
+        ["Cargo.toml"]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["crates/excluded/Cargo.toml"]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_PACKAGE_NOT_IN_WORKSPACE"),
+        ["ignored/Cargo.toml"]
     );
     assert!(
         !result
             .nodes
             .iter()
-            .any(|node| { node.locator.contains("excluded") || node.locator.contains("ignored") })
+            .any(|node| node.locator.contains("ignored"))
     );
     assert!(result.nodes.iter().any(|node| {
         node.kind == "external_system" && node.locator == "cargo:registry-dep@9.8.7"
@@ -3585,9 +3582,13 @@ fn sysroot_impl_item_identity_does_not_depend_on_earlier_type_references() {
 }
 
 fn worker_profile(profile_config: &str) -> depgraph_protocol::Profile {
+    worker_profile_at(&fixture(), profile_config)
+}
+
+fn worker_profile_at(root: &Path, profile_config: &str) -> depgraph_protocol::Profile {
     let output = Command::new(env!("CARGO_BIN_EXE_depgraph-rust-worker"))
         .arg("--root")
-        .arg(fixture())
+        .arg(root)
         .arg("--scan-id")
         .arg("profile-fixture")
         .env("DEPGRAPH_PROFILE_CONFIG", profile_config)
@@ -5307,6 +5308,1796 @@ fn issue_798_unlinkable_libraries_emit_the_same_calls_as_a_library() {
             resolved_calls(&result),
             [("a/src/lib.rs", "dep::f"), ("b/src/lib.rs", "a::u")],
             "{crate_type}"
+        );
+    }
+}
+
+/// Writes a package whose `u` calls a function of its own module file.
+fn write_independent_package(directory: &Path, name: &str, manifest_tail: &str) {
+    fs::create_dir_all(directory.join("src")).unwrap();
+    fs::write(
+        directory.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{manifest_tail}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        directory.join("src/lib.rs"),
+        "mod dep;\npub fn u() { dep::f(); }\n",
+    )
+    .unwrap();
+    fs::write(directory.join("src/dep.rs"), "pub fn f() {}\n").unwrap();
+}
+
+fn package_locators(result: &ScanResult) -> Vec<&str> {
+    let mut locators: Vec<_> = result
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "package_instance")
+        .map(|node| node.locator.as_str())
+        .collect();
+    locators.sort();
+    locators
+}
+
+/// The files that hold a call that HIR resolved.
+fn files_with_resolved_calls(result: &ScanResult) -> BTreeSet<&str> {
+    result
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls" && edge.resolution_status == ResolutionStatus::Resolved)
+        .flat_map(|edge| &edge.evidence)
+        .filter(|evidence| evidence.kind == EvidenceKind::Semantic)
+        .filter_map(|evidence| evidence.path.as_deref())
+        .collect()
+}
+
+fn diagnostic_paths<'a>(result: &'a ScanResult, code: &str) -> Vec<&'a str> {
+    let mut paths: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == code)
+        .filter_map(|diagnostic| diagnostic.path.as_deref())
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn issue_795_packages_without_a_common_workspace_are_all_analyzed() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("desktop"), "desktop", "");
+    let alone = scan(temp.path()).unwrap();
+    write_independent_package(
+        &temp.path().join("server"),
+        "server",
+        "[features]\ndefault = [\"tls\"]\ntls = []\n",
+    );
+    let result = scan(temp.path()).unwrap();
+
+    assert_eq!(
+        package_locators(&result),
+        ["cargo:desktop@0.1.0#desktop", "cargo:server@0.1.0#server"]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["desktop/Cargo.toml", "server/Cargo.toml"]
+    );
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["desktop/src/lib.rs", "server/src/lib.rs"])
+    );
+    assert_eq!(result.coverage.files_skipped, 0);
+
+    let node_ids: BTreeSet<_> = result.nodes.iter().map(|node| &node.id).collect();
+    let lost: Vec<_> = alone
+        .nodes
+        .iter()
+        .filter(|node| !node_ids.contains(&node.id))
+        .collect();
+    assert_eq!(lost, Vec::<&GraphNode>::new());
+}
+
+#[test]
+fn issue_795_an_excluded_package_is_its_own_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "main-package",
+        "[workspace]\nexclude = [\"fuzz\"]\n",
+    );
+    let fuzz = temp.path().join("fuzz");
+    write_independent_package(
+        &fuzz,
+        "fuzz",
+        "[dependencies]\nmain-package = { path = \"..\" }\nregistry-dep = \"1\"\n",
+    );
+    fs::write(
+        fuzz.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"fuzz\"\nversion = \"0.1.0\"\ndependencies = [\"registry-dep 1.2.3\"]\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+
+    assert_eq!(
+        package_locators(&result),
+        ["cargo:fuzz@0.1.0#fuzz", "cargo:main-package@0.1.0#."]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["Cargo.toml", "fuzz/Cargo.toml"]
+    );
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["fuzz/src/lib.rs", "src/lib.rs"])
+    );
+    let locked = result
+        .sites
+        .iter()
+        .find(|site| site.specifier == "registry-dep")
+        .expect("the dependency of the excluded package");
+    assert_eq!(
+        locked.evidence[0].properties["lock_path"],
+        "fuzz/Cargo.lock"
+    );
+}
+
+#[test]
+fn issue_795_one_unusable_workspace_does_not_stop_the_hir_of_the_others() {
+    for (manifest_tail, code) in [
+        // Cargo rejects the manifest.
+        ("resolver = \"9\"\n", "CARGO_METADATA_FALLBACK"),
+        // Cargo accepts it, but the project model does not.
+        (
+            "[profile.dev]\ndebug-assertions = false\n",
+            "RUST_HIR_INPUT_UNSUPPORTED",
+        ),
+    ] {
+        for (unusable, usable) in [("desktop", "server"), ("server", "desktop")] {
+            let temp = tempfile::tempdir().unwrap();
+            write_independent_package(&temp.path().join(unusable), unusable, manifest_tail);
+            write_independent_package(&temp.path().join(usable), usable, "");
+            let result = scan(temp.path()).unwrap();
+            assert_eq!(package_locators(&result).len(), 2, "{unusable} {code}");
+            assert_eq!(
+                diagnostic_paths(&result, code),
+                [format!("{unusable}/Cargo.toml")]
+            );
+            assert_eq!(result.profile.properties["rust_hir_project_model"], "ready");
+            assert_eq!(
+                files_with_resolved_calls(&result),
+                BTreeSet::from([format!("{usable}/src/lib.rs").as_str()]),
+                "{unusable} {code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_795_a_package_that_its_workspace_does_not_list_is_reported_as_skipped() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(temp.path(), "main-package", "[workspace]\n");
+    write_independent_package(&temp.path().join("tests/fixture"), "fixture", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(package_locators(&result), ["cargo:main-package@0.1.0#."]);
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_PACKAGE_NOT_IN_WORKSPACE"),
+        ["tests/fixture/Cargo.toml"]
+    );
+    let skipped: Vec<_> = result
+        .files
+        .iter()
+        .filter(|file| file.skipped)
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "tests/fixture/Cargo.toml",
+            "tests/fixture/src/dep.rs",
+            "tests/fixture/src/lib.rs"
+        ]
+    );
+    assert_eq!(result.coverage.files_skipped, 3);
+    // Cargo cannot build the fixture, so it takes nothing away from the rest.
+    assert_eq!(
+        result.coverage.completeness,
+        [CompletenessLevel::SyntaxComplete]
+    );
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_an_unlisted_package_does_not_make_its_workspace_static() {
+    // `A` sorts before `Cargo.toml`, so the unlisted package is read first.
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("app"), "app", "[workspace]\n");
+    write_independent_package(&temp.path().join("app/A"), "unlisted", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(package_locators(&result), ["cargo:app@0.1.0#app"]);
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["app/Cargo.toml"]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_PACKAGE_NOT_IN_WORKSPACE"),
+        ["app/A/Cargo.toml"]
+    );
+}
+
+#[test]
+fn issue_795_an_unlisted_package_that_another_workspace_uses_is_analyzed() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("app"), "app", "[workspace]\n");
+    write_independent_package(&temp.path().join("app/shared"), "shared", "");
+    write_independent_package(
+        &temp.path().join("tool"),
+        "tool",
+        "[dependencies]\nshared = { path = \"../app/shared\" }\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        [
+            "cargo:app@0.1.0#app",
+            "cargo:shared@0.1.0#app/shared",
+            "cargo:tool@0.1.0#tool"
+        ]
+    );
+    assert!(diagnostic_paths(&result, "CARGO_PACKAGE_NOT_IN_WORKSPACE").is_empty());
+    assert_eq!(result.coverage.files_skipped, 0);
+}
+
+#[test]
+fn issue_795_a_path_dependency_is_analyzed_the_same_whatever_its_name() {
+    for name in ["bbb", "zzz"] {
+        let temp = tempfile::tempdir().unwrap();
+        write_independent_package(&temp.path().join("aaa"), "aaa", "");
+        write_independent_package(
+            &temp.path().join("tool"),
+            "tool",
+            &format!(
+                "[dependencies]\n{name} = {{ path = \"../{name}\", features = [\"server\"] }}\n"
+            ),
+        );
+        fs::write(
+            temp.path().join("tool/Cargo.lock"),
+            lock_of_registry_dependent(name),
+        )
+        .unwrap();
+        let dependency = temp.path().join(name);
+        write_independent_package(
+            &dependency,
+            name,
+            "[features]\nserver = []\n[dependencies]\nregistry-dep = \"1\"\n",
+        );
+        fs::write(
+            dependency.join("src/lib.rs"),
+            "mod dep;\n#[cfg(feature = \"server\")]\npub fn u() { dep::f(); }\n",
+        )
+        .unwrap();
+        let result = scan(temp.path()).unwrap();
+        // `tool` builds the package, so it is no workspace of its own.
+        assert_eq!(
+            diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+            ["aaa/Cargo.toml", "tool/Cargo.toml"],
+            "{name}"
+        );
+        assert_eq!(
+            files_with_resolved_calls(&result),
+            BTreeSet::from([
+                "aaa/src/lib.rs",
+                "tool/src/lib.rs",
+                &format!("{name}/src/lib.rs"),
+            ]),
+            "{name}"
+        );
+        assert_eq!(
+            external_locators(&result),
+            BTreeSet::from(["cargo:registry-dep@1.2.3"]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn issue_795_the_primary_workspace_can_turn_on_features_of_another() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\", features = [\"server\"] }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "[features]\nserver = []\n[workspace]\n");
+    fs::write(
+        shared.join("src/lib.rs"),
+        "mod dep;\n#[cfg(feature = \"server\")]\npub fn u() { dep::f(); }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["shared/src/lib.rs", "app/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_the_first_package_takes_the_features_of_its_dependents() {
+    let temp = tempfile::tempdir().unwrap();
+    let common = temp.path().join("common");
+    write_independent_package(&common, "common", "[features]\nserver = []\n");
+    fs::write(
+        common.join("src/lib.rs"),
+        "#[cfg(feature = \"server\")]\npub fn serve() {}\n",
+    )
+    .unwrap();
+    let server = temp.path().join("server");
+    write_independent_package(
+        &server,
+        "server",
+        "[dependencies]\ncommon = { path = \"../common\", features = [\"server\"] }\n",
+    );
+    fs::write(
+        server.join("src/lib.rs"),
+        "pub fn run() { common::serve(); }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["server/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_vendored_package_is_not_the_primary_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let vendored = temp.path().join("3rdparty/vendored");
+    write_independent_package(&vendored, "vendored", "");
+    fs::write(vendored.join(".cargo-checksum.json"), "{}").unwrap();
+    write_independent_package(&temp.path().join("app"), "app", "");
+    assert_eq!(
+        package_locators(&scan(temp.path()).unwrap()),
+        ["cargo:app@0.1.0#app"]
+    );
+    // A vendored copy that is itself the scan root is still analyzed.
+    assert_eq!(
+        package_locators(&scan(&vendored).unwrap()),
+        ["cargo:vendored@0.1.0#."]
+    );
+}
+
+#[test]
+fn issue_795_the_primary_workspace_turns_on_features_through_a_dependency() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    write_independent_package(
+        &app,
+        "app",
+        "[dependencies]\nmiddle = { path = \"../middle\" }\n",
+    );
+    let middle = temp.path().join("middle");
+    write_independent_package(
+        &middle,
+        "middle",
+        "[dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n[workspace]\n",
+    );
+    fs::write(
+        middle.join("src/lib.rs"),
+        "pub fn run() { leaf::extra(); }\n",
+    )
+    .unwrap();
+    let leaf = temp.path().join("leaf");
+    write_independent_package(&leaf, "leaf", "[features]\nextra = []\n[workspace]\n");
+    fs::write(
+        leaf.join("src/lib.rs"),
+        "#[cfg(feature = \"extra\")]\npub fn extra() {}\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert!(files_with_resolved_calls(&result).contains("middle/src/lib.rs"));
+}
+
+#[test]
+fn issue_795_a_development_dependency_keeps_all_its_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dev-dependencies]\nhelper = { path = \"../helper\" }\n",
+    );
+    let helper = temp.path().join("helper");
+    write_independent_package(&helper, "helper", "[dependencies]\nregistry-dep = \"1\"\n");
+    fs::write(
+        helper.join("src/main.rs"),
+        "fn run() {}\nfn main() { run(); }\n",
+    )
+    .unwrap();
+    // `app` has no lockfile, so that of the package itself is the best one.
+    fs::write(helper.join("Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    let result = scan(temp.path()).unwrap();
+    let files = files_with_resolved_calls(&result);
+    assert!(files.contains("helper/src/lib.rs"), "{files:?}");
+    assert!(files.contains("helper/src/main.rs"), "{files:?}");
+    assert_eq!(
+        external_locators(&result),
+        BTreeSet::from(["cargo:registry-dep@1.2.3"])
+    );
+}
+
+#[test]
+fn issue_795_a_broken_lockfile_of_a_shared_package_is_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "");
+    fs::write(shared.join("Cargo.lock"), "not a lockfile").unwrap();
+    assert_eq!(
+        diagnostic_paths(&scan(temp.path()).unwrap(), "RUST_LOCKFILE_PARSE"),
+        ["shared/Cargo.lock"]
+    );
+}
+
+#[test]
+fn issue_795_a_shared_package_keeps_its_targets_when_one_user_is_unusable() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    // The glob keeps `bbb`, the first user, out of the project model.
+    for (name, tail) in [
+        ("bbb", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("ccc", ""),
+    ] {
+        write_independent_package(
+            &temp.path().join(name),
+            name,
+            &format!("[dependencies]\nshared = {{ path = \"../shared\" }}\n{tail}"),
+        );
+    }
+    let shared = temp.path().join("shared");
+    // Cargo ignores the profiles of a dependency.
+    write_independent_package(&shared, "shared", "[profile.dev]\npanic = \"abort\"\n");
+    fs::write(
+        shared.join("src/main.rs"),
+        "fn run() {}\nfn main() { run(); }\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    let files = files_with_resolved_calls(&result);
+    for file in ["ccc/src/lib.rs", "shared/src/lib.rs", "shared/src/main.rs"] {
+        assert!(files.contains(file), "{file}: {files:?}");
+    }
+}
+
+#[test]
+fn issue_795_a_borrowed_lockfile_only_gives_the_versions_it_lists_for_the_package() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    let app = temp.path().join("app");
+    write_independent_package(
+        &app,
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    // `app` has the crate through another dependency, not through `shared`.
+    fs::write(app.join("Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    write_independent_package(
+        &temp.path().join("shared"),
+        "shared",
+        "[dev-dependencies]\nregistry-dep = \"0.7\"\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    let externals = external_locators(&result);
+    assert_eq!(externals.len(), 1, "{externals:?}");
+    assert!(!externals.contains("cargo:registry-dep@1.2.3"));
+}
+
+#[test]
+fn issue_795_the_lockfile_of_a_member_is_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    let tools = temp.path().join("tools");
+    write_independent_package(
+        &tools.join("member"),
+        "member",
+        "[dependencies]\nregistry-dep = \"1\"\n",
+    );
+    fs::write(
+        tools.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"member\"]\n",
+    )
+    .unwrap();
+    fs::write(tools.join("member/Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    let result = scan(temp.path()).unwrap();
+    let externals = external_locators(&result);
+    assert_eq!(externals.len(), 1, "{externals:?}");
+    assert!(!externals.contains("cargo:registry-dep@1.2.3"));
+}
+
+#[test]
+fn issue_795_the_primary_workspace_keeps_the_ids_of_the_dependencies_it_builds() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nshared = { path = \"shared\" }\n[workspace]\nexclude = [\"shared\"]\n",
+    );
+    write_independent_package(
+        &temp.path().join("shared"),
+        "shared",
+        "[dependencies]\nregistry-dep = \"1\"\n[workspace]\n",
+    );
+    // `cargo metadata` would write the requirement as `^1`.
+    assert_eq!(
+        external_locators(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["cargo:registry-dep@1"])
+    );
+}
+
+#[test]
+fn issue_795_the_profile_of_one_user_does_not_affect_another() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    for (name, tail) in [
+        ("bbb", "[profile.dev]\ndebug-assertions = false\n"),
+        ("ccc", ""),
+    ] {
+        write_independent_package(
+            &temp.path().join(name),
+            name,
+            &format!("[dependencies]\nshared = {{ path = \"../shared\" }}\n{tail}"),
+        );
+    }
+    write_independent_package(&temp.path().join("shared"), "shared", "");
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["aaa/src/lib.rs", "ccc/src/lib.rs", "shared/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_another_workspace_does_not_change_what_the_primary_one_builds() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nshared = { path = \"shared\" }\n[workspace]\nexclude = [\"shared\", \"tool\"]\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "[features]\nserver = []\n");
+    fs::write(
+        shared.join("src/lib.rs"),
+        "#[cfg(not(feature = \"server\"))]\npub fn run() { helper(); }\n#[cfg(not(feature = \"server\"))]\nfn helper() {}\n",
+    )
+    .unwrap();
+    let tool = temp.path().join("tool");
+    write_independent_package(
+        &tool,
+        "tool",
+        "[dependencies]\nshared = { path = \"../shared\", features = [\"server\"] }\n[features]\ndefault = [\"slow\"]\nslow = []\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["shared/src/lib.rs", "src/lib.rs", "tool/src/lib.rs"])
+    );
+    assert_eq!(result.profile.features, ["default"]);
+}
+
+#[test]
+fn issue_795_the_primary_workspace_keeps_the_target_names_of_what_it_builds() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nshared = { path = \"shared\" }\n[workspace]\nexclude = [\"shared\"]\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "[workspace]\n");
+    fs::write(shared.join("build.rs"), "fn main() {}\n").unwrap();
+    let result = scan(temp.path()).unwrap();
+    let build_scripts: Vec<_> = result
+        .nodes
+        .iter()
+        .map(|node| node.locator.as_str())
+        .filter(|locator| locator.starts_with("cargo-target:") && locator.contains("custom-build"))
+        .collect();
+    assert_eq!(
+        build_scripts,
+        ["cargo-target:shared@0.1.0#shared:custom-build:build-script-shared"]
+    );
+}
+
+#[test]
+fn issue_795_an_inactive_dependency_of_the_primary_workspace_takes_the_features_of_its_users() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dev-dependencies]\nhelper = { path = \"helper\" }\n[workspace]\nexclude = [\"helper\", \"tool\"]\n",
+    );
+    let helper = temp.path().join("helper");
+    write_independent_package(
+        &helper,
+        "helper",
+        "[features]\ndefault = [\"std\"]\nstd = []\n",
+    );
+    fs::write(
+        helper.join("src/lib.rs"),
+        "#[cfg(feature = \"std\")]\npub fn run() {}\n",
+    )
+    .unwrap();
+    let tool = temp.path().join("tool");
+    write_independent_package(
+        &tool,
+        "tool",
+        "[dependencies]\nhelper = { path = \"../helper\" }\n",
+    );
+    fs::write(tool.join("src/lib.rs"), "pub fn run() { helper::run(); }\n").unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["src/lib.rs", "tool/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_development_dependency_of_another_workspace_does_not_turn_on_features() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nmiddle = { path = \"middle\" }\nleaf = { path = \"leaf\" }\n[workspace]\nexclude = [\"middle\", \"leaf\"]\n",
+    );
+    // Resolver 1 unifies the features of development dependencies.
+    write_independent_package(
+        &temp.path().join("middle"),
+        "middle",
+        "[dev-dependencies]\nleaf = { path = \"../leaf\", features = [\"server\"] }\n[workspace]\nresolver = \"1\"\n",
+    );
+    let leaf = temp.path().join("leaf");
+    write_independent_package(&leaf, "leaf", "[features]\nserver = []\n");
+    fs::write(
+        leaf.join("src/lib.rs"),
+        "#[cfg(not(feature = \"server\"))]\npub fn run() { helper(); }\n#[cfg(not(feature = \"server\"))]\nfn helper() {}\n",
+    )
+    .unwrap();
+    assert!(files_with_resolved_calls(&scan(temp.path()).unwrap()).contains("leaf/src/lib.rs"));
+}
+
+#[test]
+fn issue_795_a_shared_package_can_name_its_main_binary_without_a_path() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "[[bin]]\nname = \"shared\"\n");
+    fs::write(
+        shared.join("src/main.rs"),
+        "fn run() {}\nfn main() { run(); }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from([
+            "aaa/src/lib.rs",
+            "app/src/lib.rs",
+            "shared/src/lib.rs",
+            "shared/src/main.rs"
+        ])
+    );
+}
+
+#[test]
+fn issue_795_the_directory_of_a_workspace_is_not_a_pattern() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("templates/[app]");
+    write_independent_package(&workspace.join("core"), "core", "");
+    // The glob keeps the workspace on its static manifests.
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"c*\"]\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        ["cargo:core@0.1.0#templates/[app]/core"]
+    );
+    assert_eq!(result.coverage.files_skipped, 0);
+}
+
+#[test]
+fn issue_795_a_patched_package_does_not_stop_the_hir_of_its_workspace() {
+    // HIR supports neither this cfg nor this edition.
+    for (source, edition) in [
+        ("#![cfg_attr(docsrs, feature(doc_cfg))]\n", "2024"),
+        ("", "2099"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["app", "tool"] {
+            let package = temp.path().join(name);
+            write_independent_package(
+                &package,
+                name,
+                "[patch.crates-io]\npatched = { path = \"patched\" }\n[workspace]\n",
+            );
+            let patched = package.join("patched");
+            write_independent_package(&patched, "patched", "");
+            fs::write(patched.join("src/lib.rs"), source).unwrap();
+            let manifest = fs::read_to_string(patched.join("Cargo.toml")).unwrap();
+            assert!(manifest.contains("2021"));
+            fs::write(
+                patched.join("Cargo.toml"),
+                manifest.replace("2021", edition),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            files_with_resolved_calls(&scan(temp.path()).unwrap()),
+            BTreeSet::from(["app/src/lib.rs", "tool/src/lib.rs"]),
+            "{edition}"
+        );
+    }
+}
+
+#[test]
+fn issue_795_a_workspace_that_patches_a_package_in_does_not_set_how_others_build_it() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        &temp.path().join("a"),
+        "a",
+        "[patch.crates-io]\np = { path = \"../p\" }\n[profile.dev]\npanic = \"abort\"\n[workspace]\n",
+    );
+    write_independent_package(
+        &temp.path().join("b"),
+        "b",
+        "[dependencies]\np = { path = \"../p\" }\n",
+    );
+    write_independent_package(&temp.path().join("p"), "p", "");
+    // HIR does not support the profile of `a`.
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["b/src/lib.rs", "p/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_patched_packages_that_depend_on_each_other_are_analyzed() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[patch.crates-io]\nx = { path = \"../x\" }\ny = { path = \"../y\" }\n[workspace]\n",
+    );
+    write_independent_package(
+        &temp.path().join("x"),
+        "x",
+        "[dependencies]\ny = { path = \"../y\" }\n",
+    );
+    write_independent_package(
+        &temp.path().join("y"),
+        "y",
+        "[dev-dependencies]\nx = { path = \"../x\" }\n",
+    );
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["app/src/lib.rs", "x/src/lib.rs", "y/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_shared_package_has_the_targets_that_cargo_finds() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(
+        &shared,
+        "shared",
+        "[[bin]]\nname = \"sh\"\npath = \"src/main.rs\"\n",
+    );
+    for path in [
+        "src/main.rs",
+        "src/bin/cli/main.rs",
+        "tests/it/main.rs",
+        "tests/common/mod.rs",
+        "examples/demo.rs",
+    ] {
+        let path = shared.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "fn main() {}\n").unwrap();
+    }
+    let result = scan(temp.path()).unwrap();
+    let targets: BTreeSet<_> = result
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            node.locator
+                .strip_prefix("cargo-target:shared@0.1.0#shared:")
+        })
+        .collect();
+    // `src/main.rs` is the listed `sh`, not also a binary named `shared`.
+    assert_eq!(
+        targets,
+        BTreeSet::from(["bin:cli", "bin:sh", "example:demo", "lib:shared", "test:it"])
+    );
+}
+
+#[test]
+fn issue_795_a_member_below_another_workspace_stays_a_member() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[workspace]\nmembers = [\"nested/member\"]\nexclude = [\"nested\"]\n",
+    );
+    write_independent_package(&temp.path().join("nested"), "nested", "[workspace]\n");
+    write_independent_package(&temp.path().join("nested/member"), "member", "");
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from([
+            "nested/member/src/lib.rs",
+            "nested/src/lib.rs",
+            "src/lib.rs"
+        ])
+    );
+}
+
+#[test]
+fn issue_795_a_shared_package_is_analyzed_when_cargo_cannot_read_its_user() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(&temp.path().join("common"), "common", "");
+    fs::create_dir(temp.path().join("server")).unwrap();
+    // The confined mirror does not take a glob.
+    fs::write(
+        temp.path().join("server/Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    write_independent_package(
+        &temp.path().join("server/crates/api"),
+        "api",
+        "[dependencies]\ncommon = { path = \"../../../common\" }\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FALLBACK"),
+        ["server/Cargo.toml"]
+    );
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["aaa/src/lib.rs", "common/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_broken_entry_that_nobody_inherits_does_not_reach_a_dependent() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = temp.path().join("main");
+    fs::create_dir(&main).unwrap();
+    // `missing` makes the metadata of `main` itself fail.
+    fs::write(
+        main.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.dependencies]\nb = { path = \"b\" }\nmissing = { path = \"../../missing\" }\n",
+    )
+    .unwrap();
+    write_independent_package(&main.join("a"), "a", "[dependencies]\nb.workspace = true\n");
+    write_independent_package(&main.join("b"), "b", "");
+    write_independent_package(
+        &temp.path().join("tool"),
+        "tool",
+        "[dependencies]\na = { path = \"../main/a\" }\n[workspace]\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["tool/Cargo.toml"]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FALLBACK"),
+        ["main/Cargo.toml"]
+    );
+}
+
+#[test]
+fn issue_795_workspaces_that_conflict_do_not_stop_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, manifest_tail) in [
+        ("aaa", ""),
+        (
+            "u1",
+            "[dependencies]\nshared = { path = \"../shared\", features = [\"a\"] }\n",
+        ),
+        (
+            "u2",
+            "[dependencies]\nshared = { path = \"../shared\", features = [\"b\"] }\n",
+        ),
+        ("shared", "[features]\na = []\nb = []\n"),
+        ("zzz", ""),
+    ] {
+        write_independent_package(&temp.path().join(name), name, manifest_tail);
+    }
+    // HIR supports each feature, but not both.
+    fs::write(
+        temp.path().join("shared/src/lib.rs"),
+        "#![cfg_attr(all(feature = \"a\", feature = \"b\"), no_core)]\nmod dep;\npub fn u() { dep::f(); }\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from([
+            "aaa/src/lib.rs",
+            "shared/src/lib.rs",
+            "u1/src/lib.rs",
+            "zzz/src/lib.rs"
+        ])
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_HIR_CRATE_GRAPH_UNAVAILABLE"),
+        ["u2/Cargo.toml"]
+    );
+}
+
+#[test]
+fn issue_795_a_file_that_another_workspace_includes_keeps_its_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(temp.path(), "app", "[workspace]\nexclude = [\"fuzz\"]\n");
+    let fuzz = temp.path().join("fuzz");
+    write_independent_package(&fuzz, "fuzz", "");
+    fs::write(
+        fuzz.join("src/lib.rs"),
+        "#[path = \"../../src/lib.rs\"]\nmod app;\nmod dep;\npub fn u() { dep::f(); }\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["fuzz/src/lib.rs", "src/lib.rs"])
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_HIR_SOURCE_CONTEXT_AMBIGUOUS"),
+        ["src/dep.rs", "src/lib.rs"]
+    );
+}
+
+#[test]
+fn issue_795_a_directory_of_vendored_packages_is_still_analyzed() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        let package = temp.path().join(name);
+        write_independent_package(&package, name, "");
+        fs::write(package.join(".cargo-checksum.json"), "{}").unwrap();
+    }
+    assert_eq!(
+        package_locators(&scan(temp.path()).unwrap()),
+        ["cargo:a@0.1.0#a", "cargo:b@0.1.0#b"]
+    );
+}
+
+#[test]
+fn issue_795_a_shared_package_keeps_the_settings_of_its_main_binary() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(
+        &shared,
+        "shared",
+        "[[bin]]\nname = \"shared\"\nrequired-features = [\"cli\"]\n[features]\ncli = []\n",
+    );
+    fs::write(shared.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let result = scan(temp.path()).unwrap();
+    let binary = result
+        .nodes
+        .iter()
+        .find(|node| node.locator == "cargo-target:shared@0.1.0#shared:bin:shared")
+        .unwrap();
+    assert_eq!(
+        binary.properties["required_features"],
+        serde_json::json!(["cli"])
+    );
+    assert_eq!(binary.properties["src_path"], "shared/src/main.rs");
+}
+
+#[test]
+fn issue_795_a_shared_package_of_the_2015_edition_can_name_its_binary_freely() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "");
+    fs::write(
+        shared.join("Cargo.toml"),
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"cli\"\n",
+    )
+    .unwrap();
+    fs::write(shared.join("src/main.rs"), "fn main() {}\n").unwrap();
+    assert!(files_with_resolved_calls(&scan(temp.path()).unwrap()).contains("shared/src/lib.rs"));
+}
+
+#[test]
+fn issue_795_a_shared_package_turns_on_features_for_each_workspace_that_uses_it() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    // The first workspace that uses `shared` is not the one of `gated`.
+    write_independent_package(
+        &temp.path().join("bbb"),
+        "bbb",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"gated\", \"user\"]\n",
+    )
+    .unwrap();
+    let gated = workspace.join("gated");
+    write_independent_package(&gated, "gated", "[features]\nextra = []\n");
+    fs::write(
+        gated.join("src/lib.rs"),
+        "#[cfg(feature = \"extra\")]\npub fn extra() {}\n",
+    )
+    .unwrap();
+    write_independent_package(
+        &workspace.join("user"),
+        "user",
+        "[dependencies]\nshared = { path = \"../../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(
+        &shared,
+        "shared",
+        "[dependencies]\ngated = { path = \"../ws/gated\", features = [\"extra\"] }\n",
+    );
+    fs::write(
+        shared.join("src/lib.rs"),
+        "pub fn run() { gated::extra(); }\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert!(files_with_resolved_calls(&result).contains("shared/src/lib.rs"));
+}
+
+#[test]
+fn issue_795_files_beside_a_nested_workspace_belong_to_no_package() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(temp.path(), "app", "[workspace]\nexclude = [\"sub\"]\n");
+    let nested = temp.path().join("sub");
+    write_independent_package(&nested.join("a"), "a", "");
+    fs::write(
+        nested.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"a\"]\n",
+    )
+    .unwrap();
+    fs::create_dir(nested.join("fixtures")).unwrap();
+    fs::write(nested.join("fixtures/bad.rs"), "fn {").unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["src/lib.rs", "sub/a/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_packages_can_share_a_build_script_and_an_external_dependency() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("build.rs"), "fn main() {}\n").unwrap();
+    for (name, dependency) in [
+        ("a", "\"*\""),
+        ("b", "{ git = \"https://example.com/registry-dep\" }"),
+    ] {
+        let package = temp.path().join(name);
+        // The missing member keeps the manifests from `cargo metadata`.
+        write_independent_package(
+            &package,
+            name,
+            &format!(
+                "[dependencies]\nregistry-dep = {dependency}\n[workspace]\nmembers = [\"missing\"]\n"
+            ),
+        );
+        let manifest = fs::read_to_string(package.join("Cargo.toml")).unwrap();
+        fs::write(
+            package.join("Cargo.toml"),
+            manifest.replacen("[package]\n", "[package]\nbuild = \"../build.rs\"\n", 1),
+        )
+        .unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_depgraph-rust-worker"))
+        .arg("--root")
+        .arg(temp.path())
+        .arg("--scan-id")
+        .arg("shared-inputs")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let validated = validate_ndjson(Cursor::new(output.stdout)).unwrap();
+    let externals: Vec<_> = validated
+        .nodes
+        .values()
+        .map(|node| node.locator.as_str())
+        .filter(|locator| locator.starts_with("cargo:registry-dep"))
+        .collect();
+    assert_eq!(externals, ["cargo:registry-dep@*"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_795_a_nested_toolchain_file_can_link_to_that_of_the_root() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("rust-toolchain"), "1.93.1\n").unwrap();
+    let app = temp.path().join("app");
+    write_independent_package(&app, "app", "");
+    std::os::unix::fs::symlink("../rust-toolchain", app.join("rust-toolchain")).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["app/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_dependency_below_a_package_keeps_all_its_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nshared = { path = \"shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "");
+    fs::write(
+        shared.join("src/main.rs"),
+        "fn helper() {}\nfn main() { helper(); }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["shared/src/lib.rs", "shared/src/main.rs", "src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_packages_that_depend_on_each_other_are_analyzed() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("a"), "a", "");
+    write_independent_package(
+        &temp.path().join("b"),
+        "b",
+        "[dev-dependencies]\nc = { path = \"../c\" }\n",
+    );
+    write_independent_package(
+        &temp.path().join("c"),
+        "c",
+        "[dependencies]\nb = { path = \"../b\" }\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(package_locators(&result).len(), 3);
+    assert_eq!(result.coverage.files_skipped, 0);
+}
+
+#[test]
+fn issue_795_an_excluded_dependency_uses_the_lockfile_of_a_static_workspace() {
+    for member in ["app", "ap*"] {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("Cargo.toml"),
+            format!("[workspace]\nmembers = [\"{member}\"]\nexclude = [\"shared\"]\n"),
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("Cargo.lock"),
+            lock_of_registry_dependent("shared"),
+        )
+        .unwrap();
+        write_independent_package(
+            &temp.path().join("app"),
+            "app",
+            "[dependencies]\nshared = { path = \"../shared\" }\n",
+        );
+        write_independent_package(
+            &temp.path().join("shared"),
+            "shared",
+            "[dependencies]\nregistry-dep = \"1\"\n",
+        );
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(package_locators(&result).len(), 2, "{member}");
+        assert_eq!(
+            external_locators(&result),
+            BTreeSet::from(["cargo:registry-dep@1.2.3"]),
+            "{member}"
+        );
+    }
+}
+
+#[test]
+fn issue_795_vendored_registry_packages_are_left_out_silently() {
+    for manifest_tail in ["", "[workspace]\n"] {
+        let temp = tempfile::tempdir().unwrap();
+        write_independent_package(temp.path(), "app", manifest_tail);
+        let vendored = temp.path().join("vendor/registry-dep");
+        write_independent_package(&vendored, "registry-dep", "");
+        fs::write(vendored.join(".cargo-checksum.json"), "{}").unwrap();
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(package_locators(&result), ["cargo:app@0.1.0#."]);
+        assert_eq!(result.coverage.files_skipped, 0);
+        assert!(diagnostic_paths(&result, "CARGO_PACKAGE_NOT_IN_WORKSPACE").is_empty());
+        assert!(
+            !result
+                .files
+                .iter()
+                .any(|file| file.path.starts_with("vendor/"))
+        );
+    }
+}
+
+#[test]
+fn issue_795_a_broken_manifest_does_not_affect_a_workspace_below_it() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("Cargo.toml"), "not a manifest").unwrap();
+    write_independent_package(&temp.path().join("tools"), "tools", "[workspace]\n");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["tools/src/lib.rs"])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_795_a_symlink_in_an_unlisted_package_stays_inside_the_scan_root() {
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("lib.rs"), "pub fn f() {}\n").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(temp.path(), "app", "[workspace]\n");
+    let fixture = temp.path().join("tests/fixture");
+    write_independent_package(&fixture, "fixture", "");
+    std::os::unix::fs::symlink(outside.path().join("lib.rs"), fixture.join("src/shared.rs"))
+        .unwrap();
+    let result = scan(temp.path()).unwrap();
+    let skipped: Vec<_> = result
+        .files
+        .iter()
+        .filter(|file| file.path.ends_with("shared.rs"))
+        .map(|file| (file.path.as_str(), file.skipped))
+        .collect();
+    assert_eq!(
+        skipped,
+        [("__depgraph_skipped__/tests/fixture/src/shared.rs", true)]
+    );
+}
+
+#[test]
+fn issue_795_another_workspace_does_not_change_the_features_of_a_package() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[features]\nfuzzing = []\n[workspace]\nexclude = [\"fuzz\"]\n",
+    );
+    fs::write(
+        temp.path().join("src/lib.rs"),
+        "mod dep;\n#[cfg(not(feature = \"fuzzing\"))]\npub fn u() { dep::f(); }\n",
+    )
+    .unwrap();
+    write_independent_package(
+        &temp.path().join("fuzz"),
+        "fuzz",
+        "[dependencies]\napp = { path = \"..\", features = [\"fuzzing\"] }\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["fuzz/src/lib.rs", "src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_package_can_depend_on_a_member_of_another_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    // The mirror does not admit globs, so this workspace is parsed statically.
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"tool\"]\n[workspace.package]\nversion = \"3.0.0\"\n",
+    );
+    let member = temp.path().join("crates/member");
+    write_independent_package(&member, "member", "");
+    let manifest = fs::read_to_string(member.join("Cargo.toml")).unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        manifest.replace("version = \"0.1.0\"", "version.workspace = true"),
+    )
+    .unwrap();
+    write_independent_package(
+        &temp.path().join("tool"),
+        "tool",
+        "[dependencies]\napp = { path = \"..\" }\nmember = { path = \"../crates/member\" }\n",
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        [
+            "cargo:app@0.1.0#.",
+            "cargo:member@3.0.0#crates/member",
+            "cargo:tool@0.1.0#tool"
+        ]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["tool/Cargo.toml"]
+    );
+    assert!(files_with_resolved_calls(&result).contains("tool/src/lib.rs"));
+}
+
+#[test]
+fn issue_795_a_patched_package_is_analyzed() {
+    // The glob keeps the workspace on its static manifests, without HIR.
+    let analyzed = BTreeSet::from(["app/src/lib.rs"]);
+    for (members, expected) in [("app", analyzed), ("ap*", BTreeSet::new())] {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("Cargo.toml"),
+            format!(
+                "[workspace]\nresolver = \"2\"\nmembers = [\"{members}\"]\n[patch.crates-io]\nvendored = {{ path = \"vendor/vendored\" }}\n"
+            ),
+        )
+        .unwrap();
+        write_independent_package(
+            &temp.path().join("app"),
+            "app",
+            "[dependencies]\nvendored = \"0.1\"\n",
+        );
+        let vendored = temp.path().join("vendor/vendored");
+        write_independent_package(&vendored, "vendored", "");
+        // HIR does not support this cfg, which must not affect `app`.
+        fs::write(
+            vendored.join("src/lib.rs"),
+            "#![cfg_attr(docsrs, feature(doc_cfg))]\n",
+        )
+        .unwrap();
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            package_locators(&result),
+            [
+                "cargo:app@0.1.0#app",
+                "cargo:vendored@0.1.0#vendor/vendored"
+            ],
+            "{members}"
+        );
+        assert_eq!(result.coverage.files_skipped, 0, "{members}");
+        assert_eq!(files_with_resolved_calls(&result), expected, "{members}");
+        for (locator, is_member) in [("cargo:app@", true), ("cargo:vendored@", false)] {
+            let package = result
+                .nodes
+                .iter()
+                .find(|node| node.kind == "package_instance" && node.locator.starts_with(locator))
+                .expect(locator);
+            assert_eq!(
+                package.properties["workspace_member"], is_member,
+                "{members}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_795_an_excluded_directory_is_a_literal_path() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/*-old\"]\n",
+    )
+    .unwrap();
+    write_independent_package(&temp.path().join("crates/app-old"), "app-old", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        ["cargo:app-old@0.1.0#crates/app-old"]
+    );
+    assert!(diagnostic_paths(&result, "CARGO_METADATA_FROZEN").is_empty());
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FALLBACK"),
+        ["Cargo.toml"]
+    );
+}
+
+#[test]
+fn issue_795_several_unusable_workspaces_do_not_stop_the_hir_of_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("a"), "a", "");
+    // The source belongs to `a`, so the crate of `b` has no root of its own.
+    write_independent_package(
+        &temp.path().join("b"),
+        "b",
+        "[lib]\npath = \"../a/src/lib.rs\"\n",
+    );
+    write_independent_package(
+        &temp.path().join("c"),
+        "c",
+        "[profile.dev]\ndebug-assertions = false\n",
+    );
+    write_independent_package(&temp.path().join("d"), "d", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["a/src/lib.rs", "d/src/lib.rs"])
+    );
+    assert_eq!(result.profile.properties["rust_hir_project_model"], "ready");
+}
+
+const REGISTRY_DEP_LOCK: &str = "version = 4\n\n[[package]]\nname = \"registry-dep\"\nversion = \"1.2.3\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+
+/// A lockfile in which a package depends on `registry-dep`.
+fn lock_of_registry_dependent(name: &str) -> String {
+    format!(
+        "{REGISTRY_DEP_LOCK}\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\ndependencies = [\"registry-dep\"]\n"
+    )
+}
+
+fn external_locators(result: &ScanResult) -> BTreeSet<&str> {
+    result
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "external_system")
+        .map(|node| node.locator.as_str())
+        .filter(|locator| locator.starts_with("cargo:"))
+        .collect()
+}
+
+#[test]
+fn issue_795_a_broken_lockfile_is_not_replaced_by_that_of_a_dependent() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        "[dependencies]\nregistry-dep = \"1\"\n[workspace]\nexclude = [\"fuzz\"]\n",
+    );
+    fs::write(temp.path().join("Cargo.lock"), "not a lockfile").unwrap();
+    let fuzz = temp.path().join("fuzz");
+    write_independent_package(&fuzz, "fuzz", "[dependencies]\napp = { path = \"..\" }\n");
+    fs::write(fuzz.join("Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_LOCKFILE_PARSE"),
+        ["Cargo.lock"]
+    );
+    let externals = external_locators(&result);
+    assert_eq!(externals.len(), 1, "{externals:?}");
+    assert!(!externals.contains("cargo:registry-dep@1.2.3"));
+}
+
+#[test]
+fn issue_795_the_primary_workspace_does_not_use_the_lockfile_of_a_dependent() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(temp.path(), "app", "[dependencies]\nregistry-dep = \"1\"\n");
+    let before = scan(temp.path()).unwrap();
+    let fuzz = temp.path().join("fuzz");
+    write_independent_package(
+        &fuzz,
+        "fuzz",
+        "[dependencies]\napp = { path = \"..\" }\n[workspace]\n",
+    );
+    fs::write(fuzz.join("Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    let after = scan(temp.path()).unwrap();
+    assert_eq!(package_locators(&after).len(), 2);
+    assert_eq!(external_locators(&before).len(), 1);
+    assert_eq!(external_locators(&before), external_locators(&after));
+}
+
+#[test]
+fn issue_795_the_root_lockfile_is_read_when_the_root_manifest_is_broken() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("Cargo.toml"), "not a manifest").unwrap();
+    fs::write(temp.path().join("Cargo.lock"), REGISTRY_DEP_LOCK).unwrap();
+    for name in ["a", "b"] {
+        write_independent_package(
+            &temp.path().join("crates").join(name),
+            name,
+            "[dependencies]\nregistry-dep = \"1\"\n",
+        );
+    }
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        ["cargo:a@0.1.0#crates/a", "cargo:b@0.1.0#crates/b"]
+    );
+    assert_eq!(
+        external_locators(&result),
+        BTreeSet::from(["cargo:registry-dep@1.2.3"])
+    );
+}
+
+#[test]
+fn issue_795_packages_with_the_same_name_have_modules_of_their_own() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("tool"), "app", "");
+    write_independent_package(temp.path(), "app", "");
+    let result = scan(temp.path()).unwrap();
+    let mut locators: Vec<_> = result
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "module")
+        .map(|node| node.locator.as_str())
+        .collect();
+    locators.sort();
+    assert_eq!(
+        locators,
+        [
+            "rust-module:app#tool:lib:app::",
+            "rust-module:app#tool:lib:app::dep",
+            "rust-module:app:lib:app::",
+            "rust-module:app:lib:app::dep"
+        ]
+    );
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["src/lib.rs", "tool/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_patched_package_does_not_change_the_ids_of_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest_tail = "[dependencies]\nvendored = \"0.1\"\n[workspace]\n";
+    write_independent_package(temp.path(), "app", manifest_tail);
+    let unpatched = scan(temp.path()).unwrap();
+    write_independent_package(
+        temp.path(),
+        "app",
+        &format!("{manifest_tail}[patch.crates-io]\nvendored = {{ path = \"vendor/vendored\" }}\n"),
+    );
+    write_independent_package(
+        &temp.path().join("vendor/vendored"),
+        "vendored",
+        "[features]\ndefault = [\"extra\"]\nextra = []\n",
+    );
+    let patched = scan(temp.path()).unwrap();
+    assert_eq!(package_locators(&patched).len(), 2);
+    let ids = |result: &ScanResult| -> BTreeSet<String> {
+        result.nodes.iter().map(|node| node.id.clone()).collect()
+    };
+    assert!(ids(&unpatched).is_subset(&ids(&patched)));
+}
+
+#[test]
+fn issue_795_a_static_workspace_follows_the_dependencies_of_other_workspaces() {
+    let temp = tempfile::tempdir().unwrap();
+    // The glob makes `tool` fall back to its static manifests.
+    write_independent_package(
+        &temp.path().join("tool"),
+        "tool",
+        "[workspace]\nmembers = [\"crates/*\"]\n[dependencies]\na = { path = \"../app/a\" }\n",
+    );
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[workspace]\n[workspace.dependencies]\nb = { path = \"b\" }\n",
+    );
+    write_independent_package(
+        &temp.path().join("app/a"),
+        "a",
+        "[dependencies]\nb.workspace = true\n",
+    );
+    write_independent_package(&temp.path().join("app/b"), "b", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FALLBACK"),
+        ["tool/Cargo.toml"]
+    );
+    assert_eq!(package_locators(&result).len(), 4);
+    assert_eq!(result.coverage.files_skipped, 0);
+}
+
+#[test]
+fn issue_795_the_workspace_of_a_dependency_is_only_read_for_inherited_values() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        &temp.path().join("tool"),
+        "tool",
+        "[dependencies]\nshared = { path = \"../app/shared\" }\n",
+    );
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[workspace]\nmembers = [\"shared\"]\n[workspace.dependencies]\ngone = { path = \"../../gone\" }\n",
+    );
+    write_independent_package(&temp.path().join("app/shared"), "shared", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["tool/Cargo.toml"]
+    );
+}
+
+#[test]
+fn issue_795_the_toolchain_of_a_nested_workspace_applies_to_that_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, channel) in [("custom", "vendor-fork"), ("nightly", "nightly")] {
+        let directory = temp.path().join(name);
+        write_independent_package(&directory, name, "");
+        fs::write(
+            directory.join("rust-toolchain.toml"),
+            format!("[toolchain]\nchannel = \"{channel}\"\n"),
+        )
+        .unwrap();
+    }
+    write_independent_package(&temp.path().join("plain"), "plain", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["nightly/src/lib.rs", "plain/src/lib.rs"])
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_HIR_TOOLCHAIN_UNSUPPORTED"),
+        ["custom/rust-toolchain.toml"]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_TOOLCHAIN_BEST_EFFORT"),
+        ["custom/rust-toolchain.toml", "nightly/rust-toolchain.toml"]
+    );
+    for reason in [
+        "rust-hir-unsupported",
+        "rust-toolchain-differs-from-baseline",
+    ] {
+        assert!(
+            result.coverage.reasons.iter().any(|item| item == reason),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn issue_795_a_requested_feature_of_an_unusable_workspace_does_not_stop_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    // The glob keeps `server` out of the project model.
+    write_independent_package(
+        &temp.path().join("server"),
+        "server",
+        "[features]\ntls = []\n[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    write_independent_package(
+        &temp.path().join("desktop"),
+        "desktop",
+        "[dependencies]\nserver = { path = \"../server\" }\n",
+    );
+    for (feature, expected) in [("server/tls", "ready"), ("server/unknown", "unsupported")] {
+        let config = format!(r#"{{"rust_features":["{feature}"]}}"#);
+        let profile = worker_profile_at(temp.path(), &config);
+        assert_eq!(
+            profile.properties["rust_hir_project_model"], expected,
+            "{feature}"
+        );
+    }
+}
+
+#[test]
+fn issue_795_a_path_dependency_that_is_a_workspace_root_keeps_all_its_members() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "[workspace]\nmembers = [\"extra\"]\n");
+    write_independent_package(&shared.join("extra"), "extra", "");
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        package_locators(&result),
+        [
+            "cargo:app@0.1.0#app",
+            "cargo:extra@0.1.0#shared/extra",
+            "cargo:shared@0.1.0#shared"
+        ]
+    );
+    assert_eq!(
+        diagnostic_paths(&result, "CARGO_METADATA_FROZEN"),
+        ["app/Cargo.toml", "shared/Cargo.toml"]
+    );
+    assert_eq!(files_with_resolved_calls(&result).len(), 3);
+}
+
+#[test]
+fn issue_795_the_rules_of_a_single_workspace_apply_to_every_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    let calls_itself = "fn k() {}\npub fn u() { k(); }\n";
+    write_files(
+        temp.path(),
+        &[
+            // A `cdylib` with an unset cfg and a file below a `#[path]` module.
+            (
+                "bbb/Cargo.toml",
+                "[package]\nname = \"bbb\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n",
+            ),
+            (
+                "bbb/src/lib.rs",
+                "#[cfg(loom)] mod missing;\n#[path = \"other.rs\"] mod renamed;\npub fn u() { renamed::child::f(); }\n",
+            ),
+            ("bbb/src/other.rs", "pub mod child;\n"),
+            ("bbb/src/child.rs", "pub fn f() {}\n"),
+            // Only its build script knows the cfg, so it is left out.
+            (
+                "ccc/Cargo.toml",
+                "[package]\nname = \"ccc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("ccc/build.rs", "fn main() {}\n"),
+            (
+                "ccc/src/lib.rs",
+                &format!("#[cfg(has_fast_path)] pub fn g() {{}}\n{calls_itself}"),
+            ),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["aaa/src/lib.rs", "bbb/src/lib.rs"])
+    );
+    assert!(resolved_calls(&result).contains(&("bbb/src/lib.rs", "renamed::child::f")));
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_HIR_PACKAGE_CFG_UNDETERMINED"),
+        ["ccc/src/lib.rs"]
+    );
+    assert_eq!(result.profile.properties["rust_hir_project_model"], "ready");
+}
+
+#[test]
+fn issue_795_an_unusable_file_of_another_workspace_only_stops_the_package_that_compiles_it() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["aaa", "bbb", "ccc"] {
+        write_independent_package(&temp.path().join(name), name, "");
+    }
+    // `zzz` uses only the library of `bbb`.
+    write_independent_package(
+        &temp.path().join("zzz"),
+        "zzz",
+        "[dependencies]\nbbb = { path = \"../bbb\" }\n",
+    );
+    fs::write(
+        temp.path().join("bbb/src/lib.rs"),
+        "#[path = \"../../ccc/templates/t.rs\"] mod t;\npub fn u() { t::f(); }\n",
+    )
+    .unwrap();
+    for unusable in [
+        "#[cfg(version(\"1.80\"))] pub fn g() {}\npub fn f() {}\n",
+        "pub fn f( {}\n",
+    ] {
+        write_files(temp.path(), &[("ccc/templates/t.rs", unusable)]);
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            files_with_resolved_calls(&result),
+            BTreeSet::from(["aaa/src/lib.rs", "ccc/src/lib.rs", "zzz/src/lib.rs"]),
+            "{unusable}"
+        );
+        assert_eq!(
+            diagnostic_paths(&result, "RUST_HIR_PACKAGE_CFG_UNDETERMINED"),
+            ["ccc/templates/t.rs"],
+            "{unusable}"
         );
     }
 }
