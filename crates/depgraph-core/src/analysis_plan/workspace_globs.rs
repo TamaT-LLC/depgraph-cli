@@ -359,5 +359,9 @@ mod tests {
             .map(|index| format!("{}{index}", "{a,b}".repeat(8)))
             .collect::<Vec<_>>();
         assert!(workspace_globs(&many).has_unsupported_inclusion);
+        // A pattern that does not fit leaves the limit to the others.
+        let oversized = format!("{{{}}}{}", ",".repeat(3_000), "a".repeat(1_000));
+        let globs = workspace_globs(&[oversized, "{packages,apps}/a".to_owned()]);
+        assert!(workspace_includes(&globs, "apps/a"));
     }
 }

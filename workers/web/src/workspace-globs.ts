@@ -77,8 +77,9 @@ function expandBraces(pattern: string, budget: ExpansionBudget): string[] | null
     const group = firstBraceGroup(current);
     if (group === null) expanded.push(current);
     else {
-      budget.remaining -= group.choices.length * current.length;
-      if (budget.remaining < 0) return null;
+      const length = group.choices.length * current.length;
+      if (length > budget.remaining) return null;
+      budget.remaining -= length;
       pending.push(...chosenPatterns(current, group));
     }
   }

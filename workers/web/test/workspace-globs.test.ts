@@ -40,6 +40,9 @@ test("hostile workspace patterns are bounded", () => {
   // The patterns of one workspace share the limit.
   const many = Array.from({ length: 100 }, (_, index) => `${"{a,b}".repeat(8)}${index}`);
   assert.ok(workspaceGlobs(many).unsupported.length > 0);
+  // A pattern that does not fit leaves the limit to the others.
+  const oversized = `{${",".repeat(3_000)}}${"a".repeat(1_000)}`;
+  assert.equal(workspaceGlobs([oversized, "{packages,apps}/a"]).includes("apps/a"), true);
 });
 
 test("an ignored workspace pattern is reported with the file that declares it", async (context) => {
