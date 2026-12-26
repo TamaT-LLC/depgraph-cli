@@ -44,6 +44,60 @@ Cargo fallback remains syntax-only and is recorded as a crate-graph-unavailable
 diagnostic and coverage reason; it is never silently treated as equivalent HIR
 input.
 
+### Independent workspaces
+
+One scan root can hold any number of Cargo workspaces. Each `[workspace]`
+manifest, each package that its workspace excludes, and each package without a
+workspace above it is a workspace of its own, and the worker reads all of them.
+Two kinds of package without a `[workspace]` of their own are not: one that
+another package depends on by path belongs to the workspaces of its dependents,
+unless all of them are below it, as `fuzz` is; and the copies that
+`cargo vendor` writes are left out like other registry packages.
+The primary workspace is that of the root `Cargo.toml`, or else that of the
+first manifest; repository identity comes from it alone. `cargo metadata` runs
+once per workspace, so a workspace that falls back to its static manifests
+leaves the others on confined metadata. The packages of all workspaces with
+usable metadata go into one HIR project model.
+Each package keeps the features of its own workspace there: a dependent in
+another workspace does not turn features on or off. There are two exceptions:
+the primary workspace adds the features that it asks for, and a package that
+belongs to its dependents, or whose workspace is not in the model, takes the
+features from all its dependents. What the primary workspace builds takes no
+features from other workspaces, except when its root is itself such a package.
+A package that it uses by path and that has its own `[workspace]` also gets its
+own default features.
+
+A package that is both a workspace of its own and a path dependency of another
+one is read through its own manifest. When a package has no `Cargo.lock` of its
+own, its dependency versions come from that of a workspace that depends on it.
+A package that belongs to its dependents uses their lockfile, as Cargo does, and
+its own only when they have none. All its targets are analyzed, except when the
+primary workspace uses it: then only its library is, and only when a dependency
+that is active in the profile reaches it. A package that is used only
+through `[patch]` or `[replace]` stays on syntax analysis.
+The packages that the primary workspace builds always use its lockfile, so that
+the lockfile of another workspace does not change the IDs of their dependencies.
+
+A `rust-toolchain` file below the scan root applies to the workspaces below it:
+another Rust release is reported and rules out `semantic-complete`, and a custom
+or invalid toolchain keeps those workspaces out of the HIR model. The file is
+looked up from the root of each workspace, as rustup does for the directory that
+Cargo runs in, so a path dependency is analyzed with the toolchain of its
+dependent even when it has a `rust-toolchain` file of its own. The file of
+the scan root still applies to the whole scan: when HIR cannot use it, no nested
+file turns HIR on again.
+
+Independent workspaces can repeat a package name. The primary workspace keeps
+the plain name in the locators of its modules, and the others add the directory,
+as in `rust-module:app#tool:lib:app::`.
+
+Cargo refuses to build a package below a workspace that neither lists nor
+excludes it. The worker does not analyze such a package unless a workspace uses
+it as a path dependency or through `[patch]` or `[replace]`. It reports the manifest as
+`CARGO_PACKAGE_NOT_IN_WORKSPACE` and counts the manifest and the Rust files
+below it as skipped, which `scan --strict` treats as a violation. Add the
+package to `members` or `exclude`, or exclude its directory from the scan.
+
 The metadata command uses `env_clear`, a sanitized absolute `PATH`, neutral
 worker-owned writable homes, Cargo home, temporary and target directories,
 empty compiler wrappers, offline/frozen mode, and `RUSTUP_AUTO_INSTALL=0`.
@@ -115,6 +169,20 @@ panic semantics; cfg-affecting Cargo `dev`/`test` profile overrides are
 classified as typed unsupported input. Direct `cfg`/`cfg_attr` and
 syntactically direct, unqualified `cfg!` predicates are conservatively
 validated, including recursive `all` / `any` / single-operand `not` arity.
+Flags that rustc or Cargo set only for other tools and modes (`clippy`,
+`docsrs`, `miri`, `rustfmt`, `rust_analyzer`, and so on) are unset. A custom cfg
+is unset in a package without a build script, because the safe profile has no
+`RUSTFLAGS` and does not read Cargo configuration; `RUST_HIR_CUSTOM_CFG_UNSET`
+lists those names, and the reason `rust-hir-cfg-assumed` keeps the
+profile from claiming `semantic-complete`. In a package with a build script its
+value is unknown and is never guessed: the package is left out of the HIR model.
+Only code that a loaded target compiles is checked: the files of the modules that
+rust-analyzer finds in a loaded crate, and the files that these name in a literal
+`include!` or, for a module in a function body, a `#[path]`. A predicate inside
+code that another cfg disables is ignored. Uses
+of a package that was left out stay unresolved, except that a name imported from
+it can resolve to a std prelude item or a dependency of the same name, as it can
+for any crate outside the model.
 Other built-in attributes remain explicit `unsupported_attribute` boundaries
 until their shape, value, and placement have an attribute-specific validator;
 generic `syn::Meta` parse success alone never permits `semantic-complete`. A
@@ -205,9 +273,11 @@ includes/environment macros, build scripts, proc macros, unverified bang-macro
 identity, and unavailable external definitions all receive deterministic
 diagnostic/coverage or dependency-site ledger entries. A typed semantic backend
 failure discards the complete semantic delta atomically, preserves the syntax
-graph, and is a strict-policy failure. A panic, timeout, cancellation, or
-malformed worker result is a worker failure; the core preserves other adapter
-results and records the overall scan as partial with exit code `3`.
+graph, and is a strict-policy failure. A panic ends the worker, and the core
+retries it once without HIR (see the last section). A timeout, a cancellation,
+a malformed worker result, or a failed retry is a worker failure; the core
+preserves other adapter results and records the overall scan as partial with
+exit code `3`.
 
 Issue #146 ships the Rust `1.101.0` standard-library source from the pinned
 `rust-src` component as the whole-tree-checked `rust-stdlib-source` `data-tree`.
@@ -261,17 +331,23 @@ tree is additionally required for exact standard-library resolution and
 | Another Rust release declared (`stable`, `beta`, `nightly`, `1.101`, `1.93.1`, optionally with a date), exact baseline already installed | The installed verified pair emits the import/type/call graph; `RUST_TOOLCHAIN_BEST_EFFORT` names the declared channel | Never `semantic-complete`: coverage records `rust-toolchain-differs-from-baseline`, because the declared release and its standard library can differ from the baseline |
 | Any other channel name declared, such as a custom toolchain | `RUST_TOOLCHAIN_BEST_EFFORT` and `RUST_HIR_TOOLCHAIN_UNSUPPORTED`; static syntax graph | Syntax fallback; never HIR-eligible, because the language and standard library behind the name are unknown |
 | Malformed declaration, unreadable file, or external symlink | Static syntax graph with `RUST_TOOLCHAIN_INVALID` and `RUST_HIR_TOOLCHAIN_UNSUPPORTED` | Fail-closed syntax fallback; never HIR-eligible |
-| Cargo preflight rejects the input, mirror/DTO validation fails, or frozen/offline Cargo is unavailable | `CARGO_METADATA_FALLBACK`; static manifest, syntax graph, and file ledger are retained | Syntax fallback with a stable coverage reason; raw Cargo stderr and temporary paths are not exposed |
+| Cargo preflight rejects the input, mirror/DTO validation fails, or frozen/offline Cargo is unavailable | `CARGO_METADATA_FALLBACK`; static manifest, syntax graph, and file ledger are retained | Syntax fallback for the packages of that workspace only, with a stable coverage reason; raw Cargo stderr and temporary paths are not exposed |
+| A package below a workspace that neither lists nor excludes it | `CARGO_PACKAGE_NOT_IN_WORKSPACE`; the manifest and its Rust files are skipped | Files counted as skipped, so never `semantic-complete`, while `syntax-complete` is unaffected |
 | A built-in attribute has no attribute-specific shape/value/placement validator | `unsupported_attribute` site plus `RUST_ATTRIBUTE_UNSUPPORTED`; nested expression-shaped macro arguments are still inventoried | Conservative incomplete ledger; generic `Meta` parsing never proves compiler validity |
 | An unqualified bang macro or derive identity cannot be proven built-in/non-procedural | Generic `macro_expansion` or `proc_macro_expansion` unresolved site; nested expression-shaped `include!` / `env!` arguments are inventoried recursively | Conservative incomplete ledger; names are not trusted because local/imported macros can shadow built-ins |
 | `#![no_std]`, active `cfg_attr(..., no_std)`, or `#![no_core]` changes implicit sysroot injection | `no_std` receives only `core` plus active root-level explicit sysroot crates; `no_core` keeps syntax output and rejects the HIR project model | Never attach `std`/`alloc` merely because the bundled crates exist; unsupported `no_core` never claims `semantic-complete` |
 | `OUT_DIR` include, build script, or proc macro is required | Unresolved site plus `RUST_HIR_OUT_DIR_UNAVAILABLE`, `BUILD_SCRIPT_NOT_EXECUTED`, or `PROC_MACRO_NOT_EXECUTED` | Ledgered partial HIR only; never execute or read generated project output in safe mode |
+| A package has a build script and a custom cfg, or uses a compiler cfg that the safe profile does not model (such as `ub_checks`), and the predicate value depends on it; or a package compiles a file of another package (through `#[path]` or `include!`) that does not parse or has a cfg the safe profile rejects | `RUST_HIR_PACKAGE_CFG_UNDETERMINED`; the package stays syntax-only and other packages keep HIR. When no package can be loaded, `RUST_HIR_INPUT_UNSUPPORTED` | Coverage records `rust-hir-project-model-incomplete`; never `semantic-complete` |
+| A Cargo target kind is unknown to the project model | `RUST_HIR_TARGET_KIND_UNSUPPORTED`; only that target is left out. `cdylib` and `staticlib` roots are loaded as library crates that no other crate links | Coverage records `rust-hir-project-model-incomplete`; never `semantic-complete` |
 | External definition is unavailable | Classified external or unresolved site plus stable coverage evidence | Analysis continues, but either classification blocks `semantic-complete` |
 | Typed HIR semantic-extractor failure | The node/site/edge/file-ledger delta is discarded atomically and the syntax graph is preserved with `RUST_HIR_BACKEND_FAILURE` | Strict-policy failure; never `semantic-complete` |
-| HIR panic, timeout, cancellation, or malformed result | Worker failure; it is not downgraded to syntax success | Other adapter results remain, but the scan is partial with exit `3` |
+| HIR panic | The worker process ends; the core reruns it once with `--hir-mode syntax-only-after-exit` | The syntax graph is published with `rust-hir-syntax-only-fallback` and `RUST_HIR_WORKER_EXIT_SYNTAX_ONLY`; strict-policy failure; never `semantic-complete`. If the retry fails, the scan is partial with exit `3` |
+| HIR timeout, cancellation, or malformed result | Worker failure; it is not downgraded to syntax success | Other adapter results remain, but the scan is partial with exit `3` |
 | A release artifact/component is missing, changed, added to a checked tree, or symlinked; or the Rust backend manifest/handshake differs | The package verifier and core attestation reject the archive before analysis | `security_failed`, exit `4`, and no development/project/system backend or sysroot fallback |
 
 `syntax-complete` means all supported syntax dependency sites were classified.
+Skipped files rule it out, except those of a package that no workspace lists or
+excludes, because Cargo refuses to build it.
 It does not imply HIR resolution. The complete condition is the conjunction of
 `syntax-complete`, exact compatible HIR, `confined-cargo-metadata`, a `ready`
 project model, `import-type-call-graph-emitted`, semantic issue count `0`,
@@ -294,8 +370,8 @@ values are outcome-dependent; fallback paths retain the syntax-only values.
 | `rust_hir_status` | `import-type-call-graph-emitted`, `import-type-call-graph-partial`, `failed`, or `not-invoked` |
 | `rust_hir_scaffold` | `available` |
 | `rust_hir_project_model` | `ready` after deterministic construction; otherwise `not-invoked`, `unavailable`, or `unsupported` |
-| `rust_hir_enable_gate` | `release-gate-pending` after successful source/development emission; `release-gate-verified` only when core has verified the packaged manifest, worker/backend unit, and bundled sysroot data tree; `semantic-backend-failure` on typed failure; `memory-budget-syntax-only` when the worker ran with `--hir-mode syntax-only` and no earlier HIR gate stopped it (an earlier gate keeps its own value); otherwise `semantic-emission-pending`, `toolchain-unsupported`, `crate-graph-unavailable`, or `input-unsupported` |
-| `rust_hir_mode` | `syntax-only` whenever the worker ran with `--hir-mode syntax-only`, including when an earlier HIR gate stopped it; absent in the default full mode |
+| `rust_hir_enable_gate` | `release-gate-pending` after successful source/development emission; `release-gate-verified` only when core has verified the packaged manifest, worker/backend unit, and bundled sysroot data tree; `semantic-backend-failure` on typed failure; `memory-budget-syntax-only` or `worker-exit-syntax-only` when the worker ran with `--hir-mode syntax-only` or `syntax-only-after-exit` and no earlier HIR gate stopped it (an earlier gate keeps its own value); otherwise `semantic-emission-pending`, `toolchain-unsupported`, `crate-graph-unavailable`, or `input-unsupported` |
+| `rust_hir_mode` | `syntax-only` whenever the worker ran with either syntax-only `--hir-mode`, including when an earlier HIR gate stopped it; absent in the default full mode |
 | `rust_hir_project_file_count` | Number of admitted inventory files in the safe VFS; `0` when no model is available |
 | `rust_hir_project_crate_count` | Number of workspace/path local crates in the safe graph; `0` when no model is available |
 | `rust_hir_project_external_count` | Number of external sidecar entries, including sysroot sentinels when no attested sysroot is admitted; `0` when none or no model is available |
@@ -515,7 +591,7 @@ scan boundary:
     symbol/type/import/type-use/direct-call edges, and prove fallback plus
     repeated packaged-scan/export determinism.
 
-## Syntax-only retry after a memory-limit failure
+## Syntax-only retry after a memory-limit failure or an abnormal exit
 
 `--hir-mode syntax-only` (default `full`) skips the rust-analyzer HIR project
 model and semantic extraction, which dominate worker memory on large
@@ -543,3 +619,15 @@ is published as `completed` with the core warning
 a policy violation, and the degraded result is not stored in the whole-snapshot
 cache). A failed retry keeps the scan `partial` and adds the informational
 `rust-hir-syntax-only-fallback-failed` diagnostic next to `worker-failure`.
+
+`--hir-mode syntax-only-after-exit` skips HIR in the same way when the full-mode
+attempt ended with a Rust panic (exit code `101`) or an abort (`SIGABRT`; on
+Windows, a fast-fail or stack-overflow status). Another
+nonzero exit or a kill from outside is not retried. The stderr of the crashed
+attempt stays in the scan's adapter log and never enters a diagnostic. The mode
+records `rust-hir-worker-exit`, `RUST_HIR_WORKER_EXIT_SYNTAX_ONLY`, and
+`rust_hir_enable_gate=worker-exit-syntax-only` in place of the memory-budget
+values, and its remediation asks for a crash report. The core requests it once
+under the same conditions, publishes the same diagnostics, treats
+`rust-hir-worker-exit` as a strict-policy violation, and keeps the degraded
+result out of the whole-snapshot cache.

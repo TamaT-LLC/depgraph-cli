@@ -17,6 +17,7 @@ mod repository_inventory;
 mod scanner;
 mod source;
 mod toolchain;
+mod workspaces;
 
 pub use emit::{
     EvidenceEncoding, build_events, emit_events, write_events, write_events_with_encoding,

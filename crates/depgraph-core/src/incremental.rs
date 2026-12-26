@@ -782,7 +782,7 @@ fn adapter_for_language(language: &str) -> &str {
     }
 }
 
-fn path_is_within(path: &str, directory: &str) -> bool {
+pub(crate) fn path_is_within(path: &str, directory: &str) -> bool {
     directory.is_empty()
         || path == directory
         || path
