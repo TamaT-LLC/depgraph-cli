@@ -71,7 +71,8 @@ test("an exported route that its declaration does not create is unknown", () => 
 test("reads a string setting only where the config states it as a property", () => {
   for (const [source, expected] of [
     ['plugin({ dir: "a" })', "a"], ["plugin({ 'dir': 'a', })", "a"], ["plugin({ dir: `a` })", "a"],
-    ["plugin({ dir })", null], ['const make = (dir: string) => dir; const { dir } = base; plugin({ dir: "a" })', "a"], ['plugin({ dir: base + "a" })', null], ['plugin({ dir: "a" + base })', null], ["plugin({ dir: `${base}/a` })", null],
+    ["plugin({ dir })", null], ["plugin({ dir: dir })", null], ["plugin({ a: { b: [1] }, dir, c: f({}) })", null],
+    ["const { dir } = base; watch(dir, 1); const list = [dir, 2]; plugin({})", undefined], ['plugin({ dir: "a" as const })', "a"], ['plugin({ dir: "a" satisfies string })', "a"], ['const make = (dir: string) => dir; const { dir } = base; plugin({ dir: "a" })', "a"], ['plugin({ dir: base + "a" })', null], ['plugin({ dir: "a" + base })', null], ["plugin({ dir: `${base}/a` })", null],
     ['// dir: "a"\nplugin({})', undefined], ['import { dir } from "./dir"; plugin({})', undefined], ['plugin({ dirs: "a" })', undefined],
   ] as const) assert.equal(readStringSetting(source, "dir"), expected, source);
 });
