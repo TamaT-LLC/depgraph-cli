@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    analysis_canonical::parse_framework_ledger,
     analysis_plan::{AnalysisDependencyResolution, AnalysisUnit},
     worker::WorkerEvents,
 };
@@ -23,13 +24,18 @@ const V2: &str = "depgraph-analysis-unit-v2";
 /// key's inputs: owned and context sources, configuration, the installed
 /// declaration witness, and the worker/toolchain identity.  Every other
 /// reason (definition-graph failure, framework or syntax gaps, a graph that
-/// was not emitted) re-runs the unit.
+/// was not emitted) re-runs the unit, except a framework gap that only
+/// [`SPLIT_FRAMEWORK_RELATIONS`] explains.
 const PARTIAL_REUSABLE_REASONS: [&str; 4] = [
     "typescript_definition_graph_incomplete",
     "typescript_emitted_semantic_diagnostics_present",
     "typescript_semantic_diagnostics_present",
     "unresolved_dependency_sites",
 ];
+
+/// The ledger reason of every framework batch of a split package. It follows
+/// from the split plan alone, so running the batch again cannot remove it.
+const SPLIT_FRAMEWORK_RELATIONS: &str = "relations_between_source_batches_not_emitted";
 
 /// The diagnostic emission cap sorts and truncates the program's unique
 /// diagnostics, so it is deterministic and does not prevent partial reuse.
@@ -68,6 +74,16 @@ impl CheckpointReusability {
     }
 }
 
+/// Whether [`SPLIT_FRAMEWORK_RELATIONS`] is the only gap of a framework ledger.
+fn framework_gap_is_only_the_split(profile_properties: &Value) -> bool {
+    parse_framework_ledger(&profile_properties["web_framework_completeness_ledger"]).is_ok_and(
+        |entries| {
+            let mut reasons = entries.values().flat_map(|entry| &entry.reasons).peekable();
+            reasons.peek().is_some() && reasons.all(|reason| reason == SPLIT_FRAMEWORK_RELATIONS)
+        },
+    )
+}
+
 /// Decide whether an incomplete Web semantic stream can be kept as a partial
 /// checkpoint.  `events` must contain at least the stream's
 /// `profile_declared`, `profile_completed`, `scan_completed` and `diagnostic`
@@ -78,12 +94,14 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
     if declared.peek().is_none() {
         return Err("partial-requires-profile".into());
     }
+    let mut framework_gap_reusable = true;
     for event in declared {
         let profile = &event["profile"];
         let properties = &profile["properties"];
         if profile["language"] != "web" || properties["analysis_unit_contract"] != V2 {
             return Err("partial-requires-web-analysis-unit".into());
         }
+        framework_gap_reusable &= framework_gap_is_only_the_split(properties);
         for (key, expected) in [
             ("typescript_project_model_status", "ready"),
             ("typescript_definition_graph_status", "ready"),
@@ -118,7 +136,9 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
         }
         for reason in reasons {
             let reason = reason.as_str().unwrap_or("non-string-reason");
-            if !PARTIAL_REUSABLE_REASONS.contains(&reason) {
+            let reusable = PARTIAL_REUSABLE_REASONS.contains(&reason)
+                || (reason == "framework_semantic_incomplete" && framework_gap_reusable);
+            if !reusable {
                 return Err(format!("semantic-incomplete:{reason}"));
             }
         }
@@ -416,6 +436,34 @@ mod tests {
         capped.push(json!({"event":"diagnostic","diagnostic":{
             "code":"web.typescript_semantic_scaffold_diagnostics_truncated","properties":{}}}));
         assert_eq!(partial_semantic_checkpoint(&capped), Ok(()));
+    }
+
+    #[test]
+    fn a_framework_gap_is_partial_only_when_the_split_explains_it() {
+        let stream = |ledger: Value| {
+            let mut events = web_stream(&["framework_semantic_incomplete"]);
+            events[0]["profile"]["properties"]["web_framework_completeness_ledger"] = ledger;
+            events
+        };
+        let ledger = |reasons: &[&str]| {
+            json!(json!([{"framework":"next","status":"incomplete","required_capabilities":["next"],"emitted_capabilities":["next"],"reasons":reasons}]).to_string())
+        };
+        assert_eq!(
+            partial_semantic_checkpoint(&stream(ledger(&[SPLIT_FRAMEWORK_RELATIONS]))),
+            Ok(())
+        );
+        for rejected in [
+            ledger(&["collector_delta_discarded", SPLIT_FRAMEWORK_RELATIONS]),
+            json!("[]"),
+            json!("not a ledger"),
+            Value::Null,
+        ] {
+            assert_eq!(
+                partial_semantic_checkpoint(&stream(rejected.clone())),
+                Err("semantic-incomplete:framework_semantic_incomplete".into()),
+                "{rejected}"
+            );
+        }
     }
 
     #[test]

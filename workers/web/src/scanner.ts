@@ -2496,12 +2496,22 @@ function projectAnalysisUnitFrameworkSemantic(
   return projectAnalysisUnitFrameworkSemanticStage(model, ownedFrameworks, nodes, sites, edges);
 }
 
+/** Static configs that can declare virtual routes. */
+const ROUTE_CONFIG_PATH = /(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
+
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
-  return new Set(unit.auxiliary_paths.filter((relative) => {
-    if (!/(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(relative)) return false;
+  return new Set([...unit.context_paths, ...unit.auxiliary_paths].filter((relative) => {
+    if (!ROUTE_CONFIG_PATH.test(relative)) return false;
     return tanStackDependency(owningPackage(workspace, path.resolve(root, relative))) === "tanstack-router";
   }));
+}
+
+/** The sources one batch compiles. Of the route configs, only those of Router packages count. */
+function compilerScope(unit: AnalysisUnitRequest, contextConfigPaths: ReadonlySet<string>): Set<string> {
+  if (unit.stage === "syntax") return new Set(unit.source_paths);
+  const otherContextPaths = unit.context_paths.filter((relative) => !ROUTE_CONFIG_PATH.test(relative));
+  return new Set([...unit.source_paths, ...otherContextPaths, ...contextConfigPaths]);
 }
 
 function astroEndpointExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
@@ -3062,10 +3072,12 @@ export async function scan(
     routeEntriesByFile.set(absolute, entries);
   }
   const routeFiles = new Set(routeEntriesByFile.keys());
-  const analysisContextPaths = analysisUnit === null ? null : new Set(analysisUnit.context_paths);
   const analysisSourcePaths = analysisUnit === null ? null : new Set(analysisUnit.source_paths);
   const analysisAuxiliaryPaths = analysisUnit === null ? null : new Set(analysisUnit.auxiliary_paths);
-  const frameworkConfigPaths = tanStackRouterConfigPaths(root, workspace, analysisUnit);
+  // Every batch of a unit compiles the same configs, because the core joins only
+  // batches that agree on the project. One of them emits the configs.
+  const contextConfigPaths = tanStackRouterConfigPaths(root, workspace, analysisUnit);
+  const frameworkConfigPaths = new Set([...contextConfigPaths].filter((relative) => analysisAuxiliaryPaths?.has(relative)));
   const discoveredSourceFiles = allFiles
     .filter((file) => PARSED_EXTENSIONS.has(path.extname(file).toLowerCase()) || routeFiles.has(path.resolve(file)));
   const requestedSourceFiles = analysisUnit === null
@@ -3104,7 +3116,7 @@ export async function scan(
   const sourceCache = new Map<string, string | null>();
   const compilerSources = new Map<string, string>();
   const astroSources = new Map<string, string>();
-  const compilerScopePaths = analysisUnit?.stage === "syntax" ? analysisSourcePaths : analysisContextPaths;
+  const compilerScopePaths = analysisUnit === null ? null : compilerScope(analysisUnit, contextConfigPaths);
   const compilerFiles = sourceFiles.filter((file) => {
     if (!TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase())) return false;
     if (compilerScopePaths === null) return true;
@@ -3755,6 +3767,11 @@ export async function scan(
         properties: { framework_semantic_issue: true },
       });
     }
+  }
+  // Apart from the parents of file routes, a batch builds route nodes only for its
+  // own routes, so it cannot relate a link to the route of another batch.
+  if (analysisUnit !== null && analysisUnit.chunk_count > 1) {
+    for (const framework of detectedFrameworks) markFrameworkIssue(framework, "relations_between_source_batches_not_emitted");
   }
   const emitted = [...emittedFrameworks].sort(compareUtf8);
   const typeScriptPrerequisiteReady = semanticGraphEmitted
