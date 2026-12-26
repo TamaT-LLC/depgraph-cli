@@ -2161,11 +2161,16 @@ function declarationsOf({ targets, droppedTargets = [], reason }: PackageEntrySe
 }
 
 interface LocatedSelection {
-  targets: ResolvedTarget[];
+  targets: Array<ResolvedTarget & { kind: "file" }>;
   condition?: Condition;
   targetConditions?: Condition[];
   conditionNames: string[];
   reason: string | null;
+}
+
+interface LocatedPackage extends LocatedSelection {
+  candidates: readonly string[];
+  searchComplete: boolean;
 }
 
 /** The files that a selection names. Every target needs one, unless an unknown condition decides between them. */
@@ -2337,13 +2342,18 @@ function declaresPaths(config: ProjectConfig): boolean {
   return Object.hasOwn(compilerOptionsOf(config), "paths");
 }
 
+function customConditionsIn(config: ProjectConfig): ReadonlySet<string> | null {
+  const { customConditions } = compilerOptionsOf(config);
+  if (customConditions === undefined) return null;
+  return new Set(Array.isArray(customConditions) ? customConditions.filter((name) => typeof name === "string") : []);
+}
+
 /** A config that declares `customConditions` replaces those of every config before it, and an unread one may do so. */
 function customConditionSetsIn(chain: readonly LoadedConfig[]): ReadonlySet<string>[] {
-  const index = chain.findLastIndex((config) => compilerOptionsOf(config).customConditions !== undefined);
-  const declared = index < 0 ? undefined : compilerOptionsOf(chain[index]!).customConditions;
-  const names = Array.isArray(declared) ? declared.filter((name) => typeof name === "string") : [];
-  if (names.length === 0) return [NO_CUSTOM_CONDITIONS];
-  return [new Set(names), ...(chain.slice(index).some(({ isUnread }) => isUnread) ? [NO_CUSTOM_CONDITIONS] : [])];
+  const index = chain.findLastIndex((config) => customConditionsIn(config) !== null);
+  if (index < 0) return [NO_CUSTOM_CONDITIONS];
+  const mayBeReplaced = chain.slice(index).some(({ isUnread }) => isUnread);
+  return [customConditionsIn(chain[index]!)!, ...(mayBeReplaced ? [NO_CUSTOM_CONDITIONS] : [])];
 }
 
 /** Identifies a set of conditions, whatever their order. */
@@ -2896,7 +2906,7 @@ export class ModuleResolver {
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
     customConditions: ReadonlySet<string>,
-  ): Promise<LocatedSelection & { candidates: readonly string[]; searchComplete: boolean }> {
+  ): Promise<LocatedPackage> {
     const subpath = subpathOf(specifier);
     const lookups = new Map<string, FileLookup>();
     const findFiles = (target: string): string[] => (
@@ -2994,6 +3004,14 @@ export class ModuleResolver {
     };
   }
 
+  /** Where a reference to a package leads besides the files that it gets an edge to. */
+  #unlocatedTargetsOfPackage(record: PackageRecord, { targets, reason, candidates, searchComplete }: LocatedPackage): UnlocatedTargets[] {
+    if (targets.length > 0 && reason === null) return [];
+    const lookup = this.#unlocatedTargetsOfLookup(record, candidates, searchComplete);
+    const located = new Set(targets.map((target) => repositoryPath(this.#root, target.absolutePath)));
+    return [{ ...lookup, files: lookup.files.filter((file) => !located.has(file)) }];
+  }
+
   /**
    * Where a reference leads through a path alias without a file. A path in the
    * package of the importer is like a missing relative import, which names no
@@ -3027,15 +3045,10 @@ export class ModuleResolver {
       this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind, customConditions)
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
-    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => {
-      const record = workspaceMatches[index]!;
-      // A package without a name otherwise matches by its directory name, which no specifier means.
-      const importable = declaredLocal || hasPackageName(record);
-      if (!importable || (entry.targets.length > 0 && entry.reason === null)) return [];
-      const lookup = this.#unlocatedTargetsOfLookup(record, entry.candidates, entry.searchComplete);
-      const located = new Set(entry.targets.flatMap((target) => target.kind === "file" ? repositoryPath(this.#root, target.absolutePath) : []));
-      return [{ ...lookup, files: lookup.files.filter((file) => !located.has(file)) }];
-    }));
+    // A package without a name otherwise matches by its directory name, which no specifier means.
+    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => (
+      declaredLocal || hasPackageName(workspaceMatches[index]!) ? this.#unlocatedTargetsOfPackage(workspaceMatches[index]!, entry) : []
+    )));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
       return {
