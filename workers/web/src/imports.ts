@@ -294,30 +294,8 @@ const EXPRESSION_END_TOKENS = new Set<SyntaxKind>([
   SyntaxKind.TrueKeyword,
 ]);
 
-const PARENTHESIS_DEPTH = new Map([[SyntaxKind.CloseParenToken, 1], [SyntaxKind.OpenParenToken, -1]]);
-const STATEMENT_HEAD_KEYWORDS = new Set([
-  SyntaxKind.ForKeyword,
-  SyntaxKind.IfKeyword,
-  SyntaxKind.WhileKeyword,
-  SyntaxKind.WithKeyword,
-]);
-
-/** The two tokens, if any, before the parentheses that the last token closes. */
-function tokensBeforeParentheses(tokens: readonly Token[]): readonly Token[] {
-  if (tokens.at(-1)?.kind !== SyntaxKind.CloseParenToken) return [];
-  let depth = 0;
-  const opening = tokens.findLastIndex(({ kind }) => {
-    depth += PARENTHESIS_DEPTH.get(kind) ?? 0;
-    return depth === 0;
-  });
-  return tokens.slice(Math.max(opening - 2, 0), Math.max(opening, 0));
-}
-
-/** Whether the last token closes the parentheses of a statement such as `if (a)`. */
-function endsStatementHead(tokens: readonly Token[]): boolean {
-  const before = tokensBeforeParentheses(tokens);
-  const keyword = before.at(-1);
-  return keyword !== undefined && STATEMENT_HEAD_KEYWORDS.has(keyword.kind) && !followsPropertyAccess(before.at(-2));
+function slashStartsRegularExpression(previous: Token | undefined): boolean {
+  return previous === undefined || !EXPRESSION_END_TOKENS.has(previous.kind);
 }
 
 function nextCodePointOffset(source: string, offset: number): number {
@@ -351,44 +329,6 @@ function isContextualGenericCallee(kind: SyntaxKind): boolean {
 function isGenericCalleeToken(previous: Token | undefined, propertyName: boolean): boolean {
   if (previous === undefined) return false;
   return propertyName || GENERIC_TSX_CALL_PREDECESSORS.has(previous.kind) || isContextualGenericCallee(previous.kind);
-}
-
-/** Whether the token is a name, also one that is a keyword elsewhere, as in `from / to` or `a.default / 2`. */
-function isNameToken({ kind }: Token, before: Token | undefined): boolean {
-  const isKeyword = kind >= SyntaxKind.FirstKeyword && kind <= SyntaxKind.LastKeyword;
-  return isContextualGenericCallee(kind) || (isKeyword && followsPropertyAccess(before));
-}
-
-/** `of` is an operator only in a `for` loop, where a binding or a member comes before it. */
-function endsWithName(tokens: readonly Token[], last: Token): boolean {
-  return last.kind === SyntaxKind.OfKeyword ? !endsValue(tokens.slice(0, -1)) : isNameToken(last, tokens.at(-2));
-}
-
-function endsValue(tokens: readonly Token[]): boolean {
-  const last = tokens.at(-1);
-  if (last === undefined) return false;
-  return (EXPRESSION_END_TOKENS.has(last.kind) || endsWithName(tokens, last)) && !endsStatementHead(tokens);
-}
-
-function hasLineBreak(source: string, start: number, end: number): boolean {
-  return /[\r\n]/u.test(source.slice(start, end));
-}
-
-/** Whether a `!` belongs to the value before it, as in `total! / count`, and does not negate what follows. */
-function assertsNotNull(source: string, tokens: readonly Token[], mark: Token): boolean {
-  const value = tokens.at(-1);
-  return value !== undefined && value.kind !== SyntaxKind.CloseBraceToken && !hasLineBreak(source, value.end, mark.start) && endsValue(tokens);
-}
-
-/** Whether the slash starts a statement after a block, and does not end a tag such as `<a b={c} />`. */
-function startsStatementAfterBlock(source: string, last: Token | undefined, slash: number): boolean {
-  return last?.kind === SyntaxKind.CloseBraceToken && hasLineBreak(source, last.end, slash) && source[slash + 1] !== ">";
-}
-
-function slashStartsRegularExpression(source: string, tokens: readonly Token[], slash: number): boolean {
-  const last = tokens.at(-1);
-  if (last?.kind === SyntaxKind.ExclamationToken) return !assertsNotNull(source, tokens.slice(0, -1), last);
-  return !endsValue(tokens) || startsStatementAfterBlock(source, last, slash);
 }
 
 const GENERIC_ARROW_PARAMETER_DELIMITERS = new Set([SyntaxKind.CommaToken, SyntaxKind.EqualsToken]);
@@ -477,10 +417,12 @@ function scanTokens(
   source: string,
   languageVariant: LanguageVariant,
   skipTrivia = true,
-  codeTokens: Token[] = [],
+  codeTokensOut?: Token[],
 ): Token[] {
   const scanner = createScanner(skipTrivia, languageVariant, source);
   const tokens: Token[] = [];
+  let previousSignificantToken: Token | undefined;
+  let previousSignificantTokenIsPropertyName = false;
   let braceDepth = 0;
   const templateBases: number[] = [];
   let consumedOffset = 0;
@@ -496,7 +438,7 @@ function scanTokens(
     if (
       modeAtScan === "code"
       && (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken)
-      && slashStartsRegularExpression(source, codeTokens, scanner.getTokenStart())
+      && slashStartsRegularExpression(previousSignificantToken)
     ) {
       kind = scanner.reScanSlashToken();
     }
@@ -525,7 +467,8 @@ function scanTokens(
         scannerError: `TypeScript scanner made no progress at offset ${recoveryStart}; skipped one code point`,
       };
       tokens.push(recoveryToken);
-      codeTokens.push(recoveryToken);
+      codeTokensOut?.push(recoveryToken);
+      previousSignificantToken = recoveryToken;
       scanner.resetTokenState(recoveryEnd);
       consumedOffset = recoveryEnd;
       continue;
@@ -538,11 +481,13 @@ function scanTokens(
       end,
       unterminated: scanner.isUnterminated(),
     };
-    const previousToken = codeTokens.at(-1);
-    const previousTokenIsPropertyName = followsPropertyAccess(codeTokens.at(-2));
+    const previousToken = previousSignificantToken;
+    const previousTokenIsPropertyName = previousSignificantTokenIsPropertyName;
     tokens.push(token);
     if (isSignificantTokenInMode(modeAtScan, token)) {
-      codeTokens.push(token);
+      codeTokensOut?.push(token);
+      previousSignificantTokenIsPropertyName = followsPropertyAccess(previousSignificantToken);
+      previousSignificantToken = token;
     }
     consumedOffset = end;
 

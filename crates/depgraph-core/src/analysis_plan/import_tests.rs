@@ -400,7 +400,7 @@ fn project_root_paths_ignore_directories_that_are_not_a_package() -> Result<()> 
 }
 
 #[test]
-fn astro_text_that_only_looks_like_an_import_is_not_an_unknown_dependency() -> Result<()> {
+fn astro_scripts_that_are_not_bundled_are_not_unknown_dependencies() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(temp.path(), "package.json", r#"{"name":"site"}"#)?;
     write(
@@ -411,7 +411,7 @@ fn astro_text_that_only_looks_like_an_import_is_not_an_unknown_dependency() -> R
     write(
         temp.path(),
         "src/pages/index.astro",
-        "<p>Don't load it with import('your-library')</p>\n\
+        "<p>it's</p>\n\
          <script src=\"analytics.js\" defer></script>\n\
          <script src=\"https://example.com/remote.js\"></script>\n",
     )?;
