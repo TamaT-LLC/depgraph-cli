@@ -385,13 +385,13 @@ function calledMethod(call: CallExpression): string | null {
   return isPropertyAccessExpression(call.expression) ? call.expression.name.text : null;
 }
 
-/** The specifiers of every `import()` in an expression, or null for one that is not a literal. */
-function dynamicImports(expression: Expression): Array<string | null> {
-  const specifiers: Array<string | null> = [];
+/** Every `import()` in an expression. The expression itself stands for a loader that has none. */
+function dynamicImports(expression: Expression): Array<{ node: Node; specifier: string | null }> {
+  const imports: Array<{ node: Node; specifier: string | null }> = [];
   visit(expression, (node) => {
-    if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) specifiers.push(literal(node.arguments[0]));
+    if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) imports.push({ node, specifier: literal(node.arguments[0]) });
   });
-  return specifiers;
+  return imports.length > 0 ? imports : [{ node: expression, specifier: null }];
 }
 
 function unresolvedChild(node: Node): ChildRegistration {
@@ -1069,41 +1069,35 @@ export function collectTanStackRouterSemanticDelta(
     const target = lazyModules.get(lazyModuleKey(relativePath, specifier ?? ""));
     return target?.kind === "file" ? input.fileNode(target.relativePath) : null;
   };
-  const lazyModuleResolution = (modules: ReadonlyArray<GraphNode | null>): [GraphNode[], ResolutionStatus, string | null] => {
-    const files = modules.filter((module) => module !== null);
-    if (files.length === 0 || files.length < modules.length) return [[input.unknownTarget()], "unresolved", "tanstack_lazy_module_unresolved"];
-    return files.length === 1 ? [files, "resolved", null] : [files, "candidates", "tanstack_conditional_lazy_module"];
-  };
-  /** Links a route to the module from which it loads its component on demand. */
-  const addLazyModule = (route: SemanticRoute, relativePath: string, expression: Expression): void => {
-    const specifiers = dynamicImports(expression);
-    const [targets, status, reason] = lazyModuleResolution(specifiers.map((specifier) => lazyModuleNode(relativePath, specifier)));
-    addRelation(
-      route.node,
-      targets,
-      "loads",
-      specifiers.filter(Boolean).join(" | ") || "<dynamic-import>",
-      relativePath,
-      spanFor(input.sources.get(relativePath)!, expression),
-      condition("browser", { "tanstack.component": "lazy" }),
-      "browser",
-      "tanstack_lazy_module",
-      status,
-      reason,
-      status === "candidates" ? "finite-literal-module-set-v1" : null,
-    );
+  /** Links a route to the modules from which it loads its component on demand. */
+  const addLazyModules = (route: SemanticRoute, relativePath: string, expression: Expression): void => {
+    for (const { node, specifier } of dynamicImports(expression)) {
+      const module = lazyModuleNode(relativePath, specifier);
+      addRelation(
+        route.node,
+        [module ?? input.unknownTarget()],
+        "loads",
+        specifier || "<dynamic-import>",
+        relativePath,
+        spanFor(input.sources.get(relativePath)!, node),
+        condition("browser", { "tanstack.component": "lazy" }),
+        "browser",
+        "tanstack_lazy_module",
+        ...(module ? ["resolved", null] as const : ["unresolved", "tanstack_lazy_module_not_a_repository_file"] as const),
+      );
+    }
   };
   for (const { routeName, relativePath, call } of lazyCalls) {
     const declaration = declarationNamed(relativePath, routeName);
     const route = declaration && routeForDeclaration.get(declaration);
-    if (route) addLazyModule(route, relativePath, call.arguments[0] ?? call);
+    if (route) addLazyModules(route, relativePath, call.arguments[0] ?? call);
   }
   for (const route of semanticRoutes.values()) {
     const declaration = route.declaration;
     if (!declaration?.options) continue;
     const source = input.sources.get(declaration.relativePath) ?? "";
     const component = propertyExpression(declaration.options, "component");
-    if (component && isLazyRouteComponent(declaration.relativePath, component)) addLazyModule(route, declaration.relativePath, component);
+    if (component && isLazyRouteComponent(declaration.relativePath, component)) addLazyModules(route, declaration.relativePath, component);
     else if (component) {
       const target = componentFor(declaration.relativePath, component, declaration.kind === "lazy-file" ? "tanstack-lazy-route-component" : "tanstack-route-component");
       if (target) addRelation(

@@ -776,6 +776,11 @@ test("a route is linked to the module that it loads lazily", async (context) => 
       "/gone -> Unresolved web dependency", "/later -> src/lazy.tsx", "/lazy -> src/lazy.tsx",
     ]);
     assert.deepEqual(relations(model, "renders"), []);
+    // Each `import()` is a site of its own, whether one or all of them run.
+    const lazySites = model.sites.filter((site) => site.evidence[0]?.properties?.occurrence_kind === "tanstack_lazy_module");
+    assert.deepEqual(lazySites.map((site) => `${site.specifier} ${site.resolution_status}`).sort(), [
+      "./dash resolved", "./gone unresolved", "./lazy resolved", "./lazy resolved", "./lazy resolved", "<dynamic-import> unresolved", "~/dash resolved",
+    ]);
   }
 });
 
