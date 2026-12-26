@@ -15,8 +15,6 @@ interface WorkspaceFixture {
   /** Directory of the workspace root in the repository. */
   directory?: string;
   root?: Manifest;
-  /** Other manifests, by path. */
-  more?: Record<string, Manifest>;
 }
 
 /** The manifest of `@fx/app` when neither a test nor a lockfile says otherwise. */
@@ -30,14 +28,13 @@ const LINKED = {
   reason: null,
 };
 
-async function discoverFixture(context: TestContext, { lock, app, lib, root: rootManifest, directory = ".", more = {} }: WorkspaceFixture) {
+async function discoverFixture(context: TestContext, { lock, app, lib, root: rootManifest, directory = "." }: WorkspaceFixture) {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-linked-workspace-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const contents = new Map([
     ["package.json", JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"], ...rootManifest })],
     ["packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "1.0.0", ...(app ?? APP) })],
     ["packages/lib/package.json", JSON.stringify({ name: "@fx/lib", version: "1.0.0", ...lib })],
-    ...Object.entries(more).map(([file, manifest]) => [file, JSON.stringify(manifest)] as const),
     ...(lock === undefined ? [] : [lock]),
   ]);
   const files = [...contents.keys()].map((relative) => path.join(root, directory, relative));
@@ -208,8 +205,8 @@ test("npm takes a version outside the range only when an override explains it", 
   const unexplained: Manifest[] = [
     {}, { overrides: { other: "2.0.0" } }, { overrides: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": { ".": "3.0.0" } } },
     { overrides: { "@fx/lib": "$@fx/lib" }, dependencies: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": "$missing" } },
-    // These two do not reach the dependency of the importer.
-    { overrides: { other: { "@fx/lib": "2.0.0" } } }, { overrides: { "@fx/lib": { other: "2.0.0" } } },
+    // This one is for a dependency of the package.
+    { overrides: { "@fx/lib": { other: "2.0.0" } } },
   ];
   for (const root of unexplained) {
     const selection = await selectLib(context, { lock, root });
@@ -223,6 +220,8 @@ test("npm takes a prerelease that the range does not admit only when an override
     const root = { overrides: { "@fx/lib": version } };
     assert.deepEqual(await selectLib(context, { lock, root }), placed(`npm:@fx/lib@${version}#node_modules/@fx/lib`, OVERRIDDEN));
     assert.notEqual((await selectLib(context, { lock })).precision, "exact", version);
+    const stable = await selectLib(context, { lock, root: { overrides: { "@fx/lib": "^2" } } });
+    assert.notEqual(stable.precision, "exact", version);
   }
   const selectPrerelease = (range: string) => {
     const app = { dependencies: { "@fx/lib": range } };
@@ -234,29 +233,6 @@ test("npm takes a prerelease that the range does not admit only when an override
   for (const range of ["^2", "2.x"]) assert.doesNotMatch((await selectPrerelease(range)).reason ?? "", /from_lockfile/u, range);
 });
 
-test("an npm override for another range does not hide the nearest install", async (context) => {
-  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
-  const root = { overrides: { "@fx/lib@^3.0.0": "3.1.0" } };
-  assert.deepEqual(await selectLib(context, { lock, root }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
-});
-
-test("npm leaves out the name of an importer whose directory has it", async (context) => {
-  const workspace = await discoverFixture(context, {
-    root: { workspaces: ["packages/*", "packages/@fx/*"], overrides: { "@fx/named": { ms: "2.0.0" } } },
-    lock: ["package-lock.json", JSON.stringify({
-      lockfileVersion: 3,
-      packages: {
-        "": { name: "root" },
-        "node_modules/ms": { version: "2.0.0" },
-        "packages/@fx/named": { version: "1.0.0", dependencies: { ms: "^2.1.0" } },
-      },
-    })],
-    more: { "packages/@fx/named/package.json": { name: "@fx/named", version: "1.0.0", dependencies: { ms: "^2.1.0" } } },
-  });
-  const owner = workspace.packages.find((record) => record.name === "@fx/named")!;
-  assert.deepEqual(selectPackageInstallCandidates(workspace, owner, "ms").externalInstances, [{ version: "2.0.0", locator: "npm:ms@2.0.0#node_modules/ms" }]);
-});
-
 test("npm does not take an install from before a change of the manifests", async (context) => {
   const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
   for (const change of [
@@ -264,7 +240,6 @@ test("npm does not take an install from before a change of the manifests", async
     { root: { overrides: { "@fx/lib": "1.6.0" } } },
     { root: { overrides: { "@fx/lib@^1.0.0": "1.6.0" } } },
     { root: { overrides: { "@fx/lib@>1": "1.6.0" } } },
-    { root: { overrides: { "@fx/lib@>=1.0.0 <1.4.0": { other: "1.0.0" } } } },
     { root: { overrides: { "@fx/app": { "@fx/lib": "1.6.0" } } } },
   ]) {
     const selection = await selectLib(context, { lock, ...change });

@@ -47,7 +47,6 @@ export interface WorkspaceScope {
 type PlacedInstalls = ReadonlyMap<string, PlacedInstall>;
 
 interface PlacedInstall {
-  readonly importerName: string;
   readonly name: string;
   /** The range that the lockfile was written for. */
   readonly range: string;
@@ -1027,18 +1026,18 @@ function addLockInstance(result: Map<string, LockInstance[]>, name: string, vers
   if (!instances.some((instance) => instance.locator === locator)) instances.push({ version, locator });
 }
 
-/** The keys of an `overrides` object at any depth, as npm nests them. */
-function nestedKeys(value: unknown): string[] {
-  const keys: string[] = [];
+/** The entries of an `overrides` object at any depth, as npm nests them. */
+function nestedEntries(value: unknown): [string, unknown][] {
+  const entries: [string, unknown][] = [];
   // Not recursive, because the manifest sets the depth. The loop also visits what it adds.
   const pending = [value];
   for (const current of pending) {
     for (const [key, nested] of objectEntries(current)) {
-      keys.push(key);
+      entries.push([key, nested]);
       pending.push(nested);
     }
   }
-  return keys;
+  return entries;
 }
 
 /**
@@ -1046,7 +1045,7 @@ function nestedKeys(value: unknown): string[] {
  * for one importer only, and it may have changed after the lockfile was written.
  */
 function withoutOverridden(packages: LinkedPackages = new Map(), manifest: Record<string, unknown> | null): LinkedPackages {
-  const patterns = [manifest?.resolutions, manifest?.overrides].flatMap(nestedKeys).map((pattern) => `/${pattern}@`);
+  const patterns = [manifest?.resolutions, manifest?.overrides].flatMap(nestedEntries).map(([pattern]) => `/${pattern}@`);
   return new Map([...packages].filter(([name]) => !patterns.some((pattern) => pattern.includes(`/${name}@`))));
 }
 
@@ -1138,13 +1137,7 @@ function npmPlacedInstall(
   if (location === undefined || version === null) return [];
   const instance = { version, locator: npmLocator(name, version, location) };
   const isOverridden = isOutside(installRange, version);
-  const importerName = npmImporterName(importer, packages.get(importer));
-  return [[pnpmImporterKey(importer, name), { importerName, name, range: installRange, instance, isOverridden }]];
-}
-
-/** npm leaves out a name that is the same as the directory, such as `packages/@scope/name`. */
-function npmImporterName(importer: string, manifest: unknown): string {
-  return isJsonObject(manifest) && typeof manifest.name === "string" ? manifest.name : trailingPackageName(importer);
+  return [[pnpmImporterKey(importer, name), { name, range: installRange, instance, isOverridden }]];
 }
 
 function npmPlacedInstalls(entries: readonly [string, unknown][], importers: LockedImporters): PlacedInstalls {
@@ -1158,56 +1151,34 @@ function npmLocator(name: string, version: string, location: string): string {
   return `npm:${name}@${version}#${normalizeRelative(location)}`;
 }
 
-interface NpmOverride {
-  readonly selector: PnpmOverrideSelector;
-  readonly value: unknown;
-}
-
-/** The entries of npm's `overrides` for `name` or `name@range`. */
-function npmOverridesOf(overrides: unknown, name: string): NpmOverride[] {
-  return objectEntries(overrides)
-    .map(([key, value]) => ({ selector: parsePnpmOverrideSelector(key), value }))
-    .filter(({ selector }) => selector.name === name);
-}
-
-/** The range that an override gives, or `undefined` for one that only changes what the package itself depends on. */
-function npmOverrideRange({ selector, value }: NpmOverride): string | undefined {
-  // Without `.`, npm keeps the range of the key.
-  const range = isJsonObject(value) ? value["."] ?? selector.range : value;
-  return typeof range === "string" ? range : undefined;
-}
-
 /** Reads `$name`, which stands for the range that the root manifest declares. */
 function dereferenced(range: string, manifest: Record<string, unknown>): string {
   return range.startsWith("$") ? dependenciesOf(manifest).get(range.slice(1))?.installRange ?? range : range;
 }
 
-function mayShareVersion(left: string, right: string): boolean {
-  return left === "*" || hasPartialBound(left) || hasPartialBound(right) || rangesShareVersion(left, right);
-}
-
-/** The ranges that overrides give the importer's own dependency, at the top or below the importer. */
-function overrideRanges(manifest: Record<string, unknown>, { importerName, name, range: installRange }: PlacedInstall): string[] {
-  const ofImporter = npmOverridesOf(manifest.overrides, importerName).map(({ value }) => value);
-  return [manifest.overrides, ...ofImporter]
-    .flatMap((overrides) => npmOverridesOf(overrides, name))
-    .filter(({ selector }) => mayShareVersion(selector.range ?? "*", installRange))
-    .flatMap((override) => npmOverrideRange(override) ?? [])
-    .map((range) => dereferenced(range, manifest));
+/** Every range that npm's `overrides` give a package, whichever importer or declared range it is for. */
+function npmOverrideRanges(manifest: Record<string, unknown>): { name: string; range: string }[] {
+  return nestedEntries(manifest.overrides).flatMap(([selector, value]) => {
+    // One without `.` only changes what the package itself depends on.
+    const range = isJsonObject(value) ? value["."] : value;
+    return typeof range === "string" ? [{ name: parsePnpmOverrideSelector(selector).name, range: dereferenced(range, manifest) }] : [];
+  });
 }
 
 /**
- * Whether the overrides still lead to the locked version, because they may have
- * changed after the lockfile was written. A version outside the range that the
- * importer declares needs an override.
+ * Keeps the installs that the manifest still leads to, because the overrides may
+ * have changed after the lockfile was written. One of the package's overrides
+ * has to accept the locked version, or without any the declared range.
  */
-function isExplained(install: PlacedInstall, manifest: Record<string, unknown>): boolean {
-  const ranges = overrideRanges(manifest, install).map(expandPartialCaretsAndTildes);
-  return ranges.every((range) => rangeAccepts(range, install.instance.version)) && (ranges.length > 0 || !install.isOverridden);
+function explainedInstalls(installs: PlacedInstalls = new Map(), manifest: Record<string, unknown> | null): PlacedInstalls {
+  const overrides = Map.groupBy(npmOverrideRanges(manifest ?? {}), ({ name }) => name);
+  return new Map([...installs].filter(([, { name, instance, isOverridden }]) => (
+    overrides.get(name)?.some(({ range }) => overrideAccepts(range, instance.version)) ?? !isOverridden
+  )));
 }
 
-function explainedInstalls(installs: PlacedInstalls = new Map(), manifest: Record<string, unknown> | null): PlacedInstalls {
-  return new Map([...installs].filter(([, install]) => isExplained(install, manifest ?? {})));
+function overrideAccepts(range: string, version: string): boolean {
+  return !isUnadmittedPrerelease(range, version) && rangeAccepts(expandPartialCaretsAndTildes(range), version);
 }
 
 /** Whether the version is certainly outside the range. An alias or a tag, for example, is not read. */
