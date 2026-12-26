@@ -32,8 +32,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import type { RouteEntry } from "./routes";
-import { collectTanStackRouterSemanticDelta } from "./tanstack-router-semantic";
+import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import type { TypeScriptRawDefinition, TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
 import {
@@ -102,16 +101,8 @@ interface MiddlewareDeclaration {
   node: GraphNode;
 }
 
-export interface TanStackStartSemanticInput {
-  entries: readonly RouteEntry[];
-  sources: ReadonlyMap<string, string>;
-  sourceFiles: ReadonlyMap<string, SourceFile>;
-  definitions: TypeScriptRawDefinitionDelta;
+export interface TanStackStartSemanticInput extends TanStackRouterSemanticInput {
   dependencies: TypeScriptRawDependencyDelta;
-  definitionNode(key: string): GraphNode | null;
-  fileNode(relativePath: string): GraphNode | null;
-  ownerForPath(relativePath: string): PackageRecord;
-  unknownTarget(): GraphNode;
 }
 
 export interface TanStackStartSemanticResult {
@@ -514,8 +505,8 @@ export function collectTanStackStartSemanticDelta(
     return definition ? input.definitionNode(definition.key) : null;
   };
 
-  const owners = new Map(input.entries.map((entry) => {
-    const owner = input.ownerForPath(entry.relativeFile);
+  const owners = new Map([...input.routeFiles].map((relativePath) => {
+    const owner = input.ownerForPath(relativePath);
     return [owner.locator, owner];
   }));
   for (const owner of owners.values()) {

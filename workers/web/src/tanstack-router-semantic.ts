@@ -40,7 +40,17 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import type { RouteEntry } from "./routes";
+import {
+  isGeneratedParent,
+  isTanStackConfigFile,
+  isTanStackEntry,
+  isTanStackFileRoute,
+  isTanStackRootFile,
+  tanStackDependency,
+  type RouteEntry,
+  type RouteTree,
+  type TanStackFramework,
+} from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import {
   compareUtf8,
@@ -57,11 +67,13 @@ import {
 } from "./types";
 import type { PackageRecord } from "./workspace";
 
-type TanStackRouteFramework = "tanstack-router" | "tanstack-start";
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
-const FACTORIES = new Set([
-  "createRootRoute", "createRootRouteWithContext", "createRoute",
-  "createFileRoute", "createLazyFileRoute",
+const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
+  ["createRootRoute", "root"],
+  ["createRootRouteWithContext", "root"],
+  ["createRoute", "code"],
+  ["createFileRoute", "file"],
+  ["createLazyFileRoute", "lazy-file"],
 ]);
 
 type Span = {
@@ -77,7 +89,6 @@ interface RouteDeclaration {
   sourceFile: SourceFile;
   node: Node;
   call: CallExpression;
-  factory: string;
   kind: "root" | "code" | "file" | "lazy-file";
   literalPath: string | null;
   parentName: string | null;
@@ -104,9 +115,16 @@ interface SemanticRoute {
 }
 
 export interface TanStackRouterSemanticInput {
-  /** Assigned configuration can own virtual routes without an owned file route. */
-  configurationPaths?: ReadonlySet<string>;
+  framework: TanStackFramework;
+  /** The answer of `tanStackRouteFiles` for this framework. Only the packages of these files are read. */
+  routeFiles: ReadonlySet<string>;
+  /** Route entries that the scan emits. */
   entries: readonly RouteEntry[];
+  /** Route entries of every unit, so that an answer does not depend on how units are split. */
+  repositoryEntries: readonly RouteEntry[];
+  routeTree: RouteTree;
+  /** ASTs of the parent route files that another unit emits. */
+  contextSourceFiles: ReadonlyMap<string, SourceFile>;
   sources: ReadonlyMap<string, string>;
   sourceFiles: ReadonlyMap<string, SourceFile>;
   definitions: TypeScriptRawDefinitionDelta;
@@ -122,7 +140,7 @@ export interface TanStackRouterSemanticResult {
 }
 
 function evidence(
-  framework: TanStackRouteFramework,
+  framework: TanStackFramework,
   relativePath: string,
   span: Span,
   occurrenceKind: string,
@@ -247,16 +265,16 @@ function importBindings(sourceFile: SourceFile): Map<string, string> {
 function routeFactory(
   call: CallExpression,
   bindings: ReadonlyMap<string, string>,
-): { factory: string; factoryCall: CallExpression; options: ObjectLiteralExpression | null; routePath: string | null } | null {
+): { kind: RouteDeclaration["kind"]; factoryCall: CallExpression; options: ObjectLiteralExpression | null; routePath: string | null } | null {
   if (isIdentifier(call.expression)) {
-    const factory = bindings.get(call.expression.text);
-    if (!factory || !FACTORIES.has(factory)) return null;
+    const kind = ROUTE_KIND_BY_FACTORY.get(bindings.get(call.expression.text) ?? "");
+    if (!kind) return null;
     const first = call.arguments[0];
     return {
-      factory,
+      kind,
       factoryCall: call,
       options: first && isObjectLiteralExpression(first) ? first : null,
-      routePath: factory === "createFileRoute" || factory === "createLazyFileRoute"
+      routePath: kind === "file" || kind === "lazy-file"
         ? literal(first)
         : null,
     };
@@ -271,9 +289,103 @@ function routeFactory(
   };
 }
 
+function entrySpan(entry: RouteEntry): Span {
+  const { start_line, start_column, end_line, end_column } = entry.evidence;
+  return { start_line, start_column, end_line, end_column };
+}
+
+function declaredPath(options: ObjectLiteralExpression | null): string | null {
+  return literal(propertyExpression(options, "path")) ?? literal(propertyExpression(options, "id"));
+}
+
+function declaredParent(options: ObjectLiteralExpression | null): Pick<RouteDeclaration, "parentName" | "parentNode"> {
+  const parent = returnedIdentifier(propertyExpression(options, "getParentRoute"));
+  return parent === null ? { parentName: null, parentNode: null } : { parentName: parent.name, parentNode: parent.node };
+}
+
+/** The route declarations at the top level of a file, in source order. */
+function routeDeclarations(
+  relativePath: string,
+  sourceFile: SourceFile,
+  bindings: ReadonlyMap<string, string>,
+): RouteDeclaration[] {
+  const declarationOf = (name: string, node: Node, call: CallExpression): RouteDeclaration[] => {
+    const identified = routeFactory(call, bindings);
+    if (!identified) return [];
+    const { kind, options, routePath } = identified;
+    return [{
+      name, relativePath, sourceFile, node, call, kind, options,
+      literalPath: routePath ?? declaredPath(options),
+      ...declaredParent(options),
+    }];
+  };
+  return sourceFile.statements
+    .filter(isVariableStatement)
+    .flatMap((statement) => [...statement.declarationList.declarations])
+    .flatMap((node) => (
+      isIdentifier(node.name) && node.initializer && isCallExpression(node.initializer)
+        ? declarationOf(node.name.text, node, node.initializer)
+        : []
+    ));
+}
+
+/** The declaration that makes a file a route of the file-based tree. */
+function fileRouteDeclaration(entry: RouteEntry, declarations: readonly RouteDeclaration[]): RouteDeclaration | null {
+  const { routeVariable } = entry;
+  return declarations.find(({ kind, name }) => kind !== "code" && (routeVariable === undefined || name === routeVariable)) ?? null;
+}
+
+function virtualRouteConfigs(sourceFile: SourceFile): ObjectLiteralExpression[] {
+  const configs: ObjectLiteralExpression[] = [];
+  visit(sourceFile, (node) => {
+    if (!isPropertyAssignment(node) || propertyName(node.name) !== "virtualRouteConfig") return;
+    if (isObjectLiteralExpression(node.initializer)) configs.push(node.initializer);
+  });
+  return configs;
+}
+
+function declaresCodeRoutes(relativePath: string, sourceFile: SourceFile): boolean {
+  // `__root` belongs to file routes. Alone it would pass for a whole app when their directory is not known.
+  if (isTanStackRootFile(relativePath)) return false;
+  return routeDeclarations(relativePath, sourceFile, importBindings(sourceFile)).some(({ kind }) => kind === "root" || kind === "code");
+}
+
+function declaresVirtualRoutes(relativePath: string, sourceFile: SourceFile): boolean {
+  return isTanStackConfigFile(relativePath) && virtualRouteConfigs(sourceFile).length > 0;
+}
+
+/** Whether a source declares routes outside the file-based tree. Only Router reads virtual routes from its config. */
+function declaresRoutes(framework: TanStackFramework | null, relativePath: string, sourceFile: SourceFile): framework is TanStackFramework {
+  if (framework === null) return false;
+  return declaresCodeRoutes(relativePath, sourceFile)
+    || (framework === "tanstack-router" && declaresVirtualRoutes(relativePath, sourceFile));
+}
+
+/**
+ * The files that define routes, by framework: file routes, and sources that
+ * declare routes in code or in a virtual route config. Detection, the
+ * completeness ledger and the collectors all follow this answer, because the
+ * core rejects a scan in which they differ.
+ */
+export function tanStackRouteFiles(
+  entries: readonly RouteEntry[],
+  sourceFiles: ReadonlyMap<string, SourceFile>,
+  ownerForPath: (relativePath: string) => PackageRecord,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const files = new Map<string, Set<string>>();
+  const add = (framework: string, relativePath: string): void => {
+    files.set(framework, (files.get(framework) ?? new Set<string>()).add(relativePath));
+  };
+  for (const { framework, relativeFile } of entries.filter(isTanStackEntry)) add(framework, relativeFile);
+  for (const [relativePath, sourceFile] of sourceFiles) {
+    const framework = tanStackDependency(ownerForPath(relativePath));
+    if (declaresRoutes(framework, relativePath, sourceFile)) add(framework, relativePath);
+  }
+  return files;
+}
 
 function routeNode(
-  framework: TanStackRouteFramework,
+  framework: TanStackFramework,
   owner: PackageRecord,
   pattern: string,
   routeKind: string,
@@ -308,7 +420,7 @@ function routeNode(
   };
 }
 
-function componentNode(framework: TanStackRouteFramework, symbol: GraphNode, componentKind: string): GraphNode | null {
+function componentNode(framework: TanStackFramework, symbol: GraphNode, componentKind: string): GraphNode | null {
   const resolverIdentity = symbol.properties.resolver_identity;
   const packageLocator = symbol.properties.package_locator;
   const sourcePath = symbol.properties.source_path;
@@ -349,13 +461,8 @@ export function collectTanStackRouterSemanticDelta(
   const sites = new Map<string, DependencySite>();
   const edges = new Map<string, GraphEdge>();
   const diagnostics: Array<Omit<Diagnostic, "id">> = [];
-  const framework: TanStackRouteFramework = input.entries.some((entry) => entry.framework === "tanstack-start")
-    ? "tanstack-start"
-    : "tanstack-router";
-  const packageScope = new Set([
-    ...input.entries.map((entry) => entry.relativeFile),
-    ...input.configurationPaths ?? [],
-  ].map((relativePath) => input.ownerForPath(relativePath).locator));
+  const { framework } = input;
+  const packageScope = new Set([...input.routeFiles].map((relativePath) => input.ownerForPath(relativePath).locator));
   const inPackageScope = (relativePath: string): boolean => packageScope.has(input.ownerForPath(relativePath).locator);
   const semanticEvidence = (
     relativePath: string,
@@ -442,7 +549,7 @@ export function collectTanStackRouterSemanticDelta(
     const matches = [...declarations.values()].filter((declaration) => declaration.name === name);
     return matches.length === 1 ? matches[0] : undefined;
   };
-  const declarationNamesByPath = new Map<string, Set<string>>();
+  const declarationsByPath = new Map<string, RouteDeclaration[]>();
   const registrations: Registration[] = [];
   const maskCalls: Array<{ relativePath: string; call: CallExpression; options: ObjectLiteralExpression }> = [];
   const navigationCalls: Array<{ relativePath: string; node: Node; options: ObjectLiteralExpression; occurrence: string }> = [];
@@ -451,45 +558,10 @@ export function collectTanStackRouterSemanticDelta(
     if (!inPackageScope(relativePath)) continue;
     const bindings = importBindings(sourceFile);
     if (bindings.size === 0) continue;
-    const localDeclarations = new Set<string>();
+    const localDeclarations = routeDeclarations(relativePath, sourceFile, bindings);
+    for (const declaration of localDeclarations) declarations.set(declarationKey(relativePath, declaration.name), declaration);
+    declarationsByPath.set(relativePath, localDeclarations);
     const navigateBindings = new Set<string>();
-    for (const statement of sourceFile.statements) {
-      if (!isVariableStatement(statement)) continue;
-      for (const declaration of statement.declarationList.declarations) {
-        if (!isIdentifier(declaration.name) || !declaration.initializer) continue;
-        if (isCallExpression(declaration.initializer) && isIdentifier(declaration.initializer.expression)
-          && bindings.get(declaration.initializer.expression.text) === "useNavigate") {
-          navigateBindings.add(declaration.name.text);
-        }
-        if (!isCallExpression(declaration.initializer)) continue;
-        const identified = routeFactory(declaration.initializer, bindings);
-        if (!identified) continue;
-        const factory = identified.factory;
-        const kind = factory === "createRootRoute" || factory === "createRootRouteWithContext" ? "root"
-          : factory === "createFileRoute" ? "file"
-            : factory === "createLazyFileRoute" ? "lazy-file"
-              : "code";
-        const parent = returnedIdentifier(propertyExpression(identified.options, "getParentRoute"));
-        const routeDeclaration: RouteDeclaration = {
-          name: declaration.name.text,
-          relativePath,
-          sourceFile,
-          node: declaration,
-          call: declaration.initializer,
-          factory,
-          kind,
-          literalPath: identified.routePath ?? literal(propertyExpression(identified.options, "path"))
-            ?? literal(propertyExpression(identified.options, "id")),
-          parentName: parent?.name ?? null,
-          parentNode: parent?.node ?? null,
-          options: identified.options,
-        };
-        declarations.set(declarationKey(relativePath, routeDeclaration.name), routeDeclaration);
-        localDeclarations.add(routeDeclaration.name);
-      }
-    }
-    declarationNamesByPath.set(relativePath, localDeclarations);
-
     visit(sourceFile, (node) => {
       if (!isVariableDeclaration(node) || !isIdentifier(node.name) || !node.initializer
         || !isCallExpression(node.initializer) || !isIdentifier(node.initializer.expression)) return;
@@ -559,8 +631,8 @@ export function collectTanStackRouterSemanticDelta(
     const owner = input.ownerForPath(relativePath);
     const cached = baseByPackage.get(owner.locator);
     if (cached) return cached;
-    const rootEntry = input.entries.find((entry) => (
-      !entry.generated
+    const rootEntry = input.repositoryEntries.find((entry) => (
+      isTanStackFileRoute(entry)
       && input.ownerForPath(entry.relativeFile).locator === owner.locator
       && /^__root\.(?:[cm]?[jt]sx?)$/u.test(path.posix.basename(entry.relativeFile))
     ));
@@ -608,19 +680,17 @@ export function collectTanStackRouterSemanticDelta(
     routesByPath.set(route.relativePath, byPath);
   };
 
-  const sourceEntries = input.entries.filter((entry) => !entry.generated);
-  const generatedByPattern = new Map(input.entries.filter((entry) => entry.generated).map((entry) => [entry.pattern, entry]));
-  for (const entry of sourceEntries) {
+  // As for the parents in `discoverTanStack`, only the route files and the generated tree of one package corroborate
+  // each other. The tree of the package around it also lists the routes of a nested package.
+  const packagePattern = (entry: RouteEntry): string => `${input.ownerForPath(entry.relativeFile).id}\0${entry.pattern}`;
+  const sourcePatterns = new Set(input.repositoryEntries.filter(isTanStackFileRoute).map(packagePattern));
+  const generatedPatterns = new Set(input.repositoryEntries.filter(({ generated }) => generated).map(packagePattern));
+  const fileRouteNode = (entry: RouteEntry, declaration: RouteDeclaration | null): GraphNode => {
     const owner = input.ownerForPath(entry.relativeFile);
-    const sourceFile = input.sourceFiles.get(entry.relativeFile);
-    const localNames = declarationNamesByPath.get(entry.relativeFile) ?? new Set();
-    const declaration = [...localNames].map((name) => declarations.get(declarationKey(entry.relativeFile, name))).find((candidate) => (
-      candidate?.kind === "file" || candidate?.kind === "lazy-file" || candidate?.kind === "root"
-    )) ?? null;
     const routeKind = declaration?.kind === "lazy-file" ? "tanstack-lazy-file-route"
       : declaration?.kind === "root" ? "tanstack-file-root-route"
         : "tanstack-file-route";
-    const node = addNode(routeNode(
+    return routeNode(
       framework,
       owner,
       entry.pattern,
@@ -628,11 +698,17 @@ export function collectTanStackRouterSemanticDelta(
       `${framework}:${owner.locator}:file`,
       entry.relativeFile,
       {
-        generated_tree_corroborated: generatedByPattern.has(entry.pattern),
+        generated_tree_corroborated: generatedPatterns.has(packagePattern(entry)),
         ...(entry.routeId === undefined ? {} : { route_id: entry.routeId }),
       },
-    ));
+    );
+  };
+  const fileRoutes = new Map<RouteEntry, SemanticRoute>();
+  for (const entry of input.entries.filter(isTanStackFileRoute)) {
+    const declaration = fileRouteDeclaration(entry, declarationsByPath.get(entry.relativeFile) ?? []);
+    const node = addNode(fileRouteNode(entry, declaration));
     const semantic = { node, relativePath: entry.relativeFile, declaration, entry, pattern: entry.pattern };
+    fileRoutes.set(entry, semantic);
     appendRoute(semantic);
     if (declaration) routeForDeclaration.set(declaration, semantic);
     const file = input.fileNode(entry.relativeFile);
@@ -642,23 +718,18 @@ export function collectTanStackRouterSemanticDelta(
       "route_entry",
       entry.pattern,
       entry.relativeFile,
-      declaration ? spanFor(input.sources.get(entry.relativeFile) ?? "", declaration.call) : {
-        start_line: entry.evidence.start_line,
-        start_column: entry.evidence.start_column,
-        end_line: entry.evidence.end_line,
-        end_column: entry.evidence.end_column,
-      },
+      declaration ? spanFor(input.sources.get(entry.relativeFile) ?? "", declaration.call) : entrySpan(entry),
       condition("server", { "tanstack.route_source": "file" }),
       "server",
       "tanstack_file_route_entry",
       "resolved",
       null,
       null,
-      { generated_tree_corroborated: generatedByPattern.has(entry.pattern) },
+      { generated_tree_corroborated: generatedPatterns.has(packagePattern(entry)) },
     );
   }
 
-  for (const entry of input.entries.filter((candidate) => candidate.generated && !sourceEntries.some((source) => source.pattern === candidate.pattern))) {
+  for (const entry of input.entries.filter((candidate) => candidate.generated && !sourcePatterns.has(packagePattern(candidate)))) {
     const owner = input.ownerForPath(entry.relativeFile);
     const node = addNode(routeNode(
       framework,
@@ -677,7 +748,7 @@ export function collectTanStackRouterSemanticDelta(
       "route_entry",
       entry.pattern,
       entry.relativeFile,
-      { start_line: entry.evidence.start_line, start_column: entry.evidence.start_column, end_line: entry.evidence.end_line, end_column: entry.evidence.end_column },
+      entrySpan(entry),
       condition("server", { "tanstack.route_source": "generated" }),
       "server",
       "tanstack_generated_route_entry",
@@ -827,31 +898,35 @@ export function collectTanStackRouterSemanticDelta(
     }
   }
 
-  // File routes are registered by the generated route tree. Emit their actual
-  // hierarchy separately from the route declaration/entry evidence.
-  for (const route of [...routesByPattern.values()].flat().filter((candidate) => candidate.entry && !candidate.entry.generated)) {
-    if (route.pattern === packageBaseFor(route.relativePath)) continue;
-    const segments = route.pattern.split("/").filter(Boolean);
-    let parent: SemanticRoute | undefined;
-    while (segments.length > 0 && !parent) {
-      segments.pop();
-      const candidatePattern = segments.length === 0 ? "/" : `/${segments.join("/")}`;
-      parent = routesByPattern.get(candidatePattern)?.find((candidate) => candidate.entry && !candidate.entry.generated);
-    }
-    if (parent && route.entry) addRelation(
+  const contextRouteNode = (entry: RouteEntry): GraphNode | null => {
+    const sourceFile = input.contextSourceFiles.get(entry.relativeFile);
+    if (!sourceFile) return null;
+    const declarations = routeDeclarations(entry.relativeFile, sourceFile, importBindings(sourceFile));
+    const node = fileRouteNode(entry, fileRouteDeclaration(entry, declarations));
+    // A parent without a literal route ID shares its node with a child of the same URL.
+    return nodes.get(node.id) ?? addNode(node);
+  };
+  // File routes nest by route ID. The URL cannot tell pathless layouts, groups
+  // and the root apart.
+  for (const [entry, route] of fileRoutes) {
+    const parent = input.routeTree.parentOf(entry);
+    if (parent.status === "none") continue;
+    const parentNode = parent.entry === null ? null : fileRoutes.get(parent.entry)?.node ?? contextRouteNode(parent.entry);
+    if (parentNode?.id === route.node.id) continue;
+    addRelation(
       route.node,
-      [parent.node],
+      [parentNode ?? input.unknownTarget()],
       "parent_route",
-      parent.pattern,
+      parent.entry?.pattern ?? "<root-route>",
       route.relativePath,
-      { start_line: route.entry.evidence.start_line, start_column: route.entry.evidence.start_column, end_line: route.entry.evidence.end_line, end_column: route.entry.evidence.end_column },
-      condition("server", { "tanstack.parent_basis": "generated-registration" }),
+      entrySpan(entry),
+      condition("server", { "tanstack.parent_basis": "route-id" }),
       "server",
-      "tanstack_generated_parent_registration",
-      "resolved",
+      "tanstack_file_route_parent",
+      parentNode === null ? "unresolved" : "resolved",
+      parentNode !== null ? null : parent.entry === null ? "tanstack_root_route_not_found" : "tanstack_parent_route_source_unavailable",
       null,
-      null,
-      { generated_tree_corroborated: generatedByPattern.has(route.pattern) },
+      { generated_tree_corroborated: parent.entry !== null && isGeneratedParent(entry, parent.entry) },
     );
   }
 
@@ -980,11 +1055,10 @@ export function collectTanStackRouterSemanticDelta(
   };
   for (const [relativePath, sourceFile] of input.sourceFiles) {
     if (!inPackageScope(relativePath)) continue;
-    visit(sourceFile, (node) => {
-      if (!isPropertyAssignment(node) || propertyName(node.name) !== "virtualRouteConfig" || !isObjectLiteralExpression(node.initializer)) return;
-      const owner = input.ownerForPath(relativePath);
-      addVirtualChildren(relativePath, node.initializer, null, `${framework}:${owner.locator}:virtual`);
-    });
+    const owner = input.ownerForPath(relativePath);
+    for (const config of virtualRouteConfigs(sourceFile)) {
+      addVirtualChildren(relativePath, config, null, `${framework}:${owner.locator}:virtual`);
+    }
   }
 
   const routeTargets = (value: string, relativePath: string): SemanticRoute[] => {
