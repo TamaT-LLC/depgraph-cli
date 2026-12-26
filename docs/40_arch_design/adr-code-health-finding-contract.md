@@ -427,7 +427,8 @@ fail closed. The digest enters the collection digest and pagination cursor.
 The manifest of a declaration is the `manifest_path` of its package node. A
 Python directory can hold `pyproject.toml`, `setup.cfg`, and several
 `requirements*.txt` files, so its package node has none and the evidence path of
-the site names the manifest.
+the site names the manifest. A Python manifest that declared nothing at scan time has
+no such site, so a dependency added to it is not compared until the next scan.
 
 `manifest-mismatch` compares both directions: a site whose name the manifest no
 longer declares, and a declaration without a site. Only the sections that workers
