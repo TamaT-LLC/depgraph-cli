@@ -412,6 +412,8 @@ test("Yarn takes the entry of yarn.lock that the range leads to", async (context
     ["@luca/flag", placed("yarn:@luca/flag@1.0.1#resolution:@luca/flag@jsr:1.0.1")],
   ] as const;
   for (const [name, selection] of expected) assert.deepEqual(await selectYarn(context, name), selection, name);
+  const spelled = await selectYarn(context, "is-odd", { app: { dependencies: { "is-odd": "npm:^3.0.1" } } });
+  assert.deepEqual(spelled, placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN));
   const old = await selectYarn(context, "is-number", { app: { dependencies: { "is-number": "catalog:old" } } });
   assert.deepEqual(old, placed("yarn:is-number@6.0.0#resolution:is-number@npm:6.0.0"));
   // Yarn 4.19.0 installs what `devDependencies` say.

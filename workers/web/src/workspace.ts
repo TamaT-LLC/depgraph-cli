@@ -1255,7 +1255,7 @@ function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string
 
 /** Whether the version is certainly outside the range. A tag, for example, is not read. */
 function isOutside(declared: string, version: string): boolean {
-  const range = declared.replace(/^npm:@?[^@]+@/u, "");
+  const range = declared.replace(/^npm:(?:@?[^@]+@)?/u, "");
   if (hasPartialBound(range)) return false;
   const expanded = expandPartialCaretsAndTildes(range);
   if (!isUnadmittedPrerelease(range, version)) return semverSatisfies(version, expanded) === false;
