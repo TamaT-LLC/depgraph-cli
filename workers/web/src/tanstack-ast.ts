@@ -40,6 +40,11 @@ export function literal(expression: Expression | null | undefined): string | nul
   return isStringLiteral(value) || isNoSubstitutionTemplateLiteral(value) ? value.text : null;
 }
 
+/** Reads `"/posts" as const` too. */
+export function typedLiteral(expression: Expression | null | undefined): string | null {
+  return expression ? literal(withoutTypes(expression)) : null;
+}
+
 export function propertyName(node: Node): string | null {
   if (isIdentifier(node) || isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) return node.text;
   return null;

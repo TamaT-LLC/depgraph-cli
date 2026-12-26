@@ -3357,7 +3357,7 @@ export async function scan(
     });
   }
   /** By importing file and module specifier. */
-  const startModuleFiles = new Map<string, string | null>();
+  const tanStackModuleFiles = new Map<string, string | null>();
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
@@ -3455,7 +3455,7 @@ export async function scan(
         evidence: [syntaxEvidence(source, relative, diagnostic.startOffset, diagnostic.endOffset)],
       });
     }
-    const isStartFile = tanStackDependency(owner) === "tanstack-start";
+    const isTanStackFile = tanStackDependency(owner) !== null;
     for (const dependency of extraction.dependencies) {
       const resolved = await resolver.resolve(dependency, file, owner);
       const resolution = dependency.precisionHint && resolved.precision === "exact"
@@ -3463,7 +3463,7 @@ export async function scan(
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
-      if (isStartFile && !dependency.typeOnly) startModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
+      if (isTanStackFile && !dependency.typeOnly) tanStackModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
@@ -3704,6 +3704,10 @@ export async function scan(
       return discoveredFiles.has(absolute) ? graph.fileNode(absolute) : null;
     },
     dependencies: nativeTypeScript.dependencyGraph,
+    moduleFile: (relativePath: string, specifier: string) => {
+      const file = tanStackModuleFiles.get(`${relativePath}\0${specifier}`);
+      return file ? implementationFile(file, compilerSources) : viteOnlyFile(relativePath, specifier, compilerSources);
+    },
     ownerForPath,
     unknownTarget: () => graph.unknownNode(),
   };
@@ -3755,10 +3759,6 @@ export async function scan(
           entries: tanstackStartEntries,
           framework: "tanstack-start",
           routeFiles: tanstackStartFiles,
-          moduleFile: (relativePath, specifier) => {
-            const file = startModuleFiles.get(`${relativePath}\0${specifier}`);
-            return file ? implementationFile(file, compilerSources) : viteOnlyFile(relativePath, specifier, compilerSources);
-          },
           packageVersions: (owner, name) => installedVersions(workspace, owner, name),
           sourceFiles: nativeTypeScript.semanticSourceFiles,
         });

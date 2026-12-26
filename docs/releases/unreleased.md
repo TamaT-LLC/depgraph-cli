@@ -74,3 +74,15 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 観測が失敗したときは、最初の理由を表示します。これまで Vite 8 では、後から出る `web.tanstack_router_build_observation_incomplete` だけが見えました。
 - `tanstack-router` は、対応をうたっていた Vite 6 でも必ず `web.tanstack_router_build_vite_version_unsupported` で失敗していました。Vite 6 はフックに版を渡さないので、プロジェクトに入っている Vite の版を読みます。
 - 仮想モジュールの ID が、リポジトリの置き場所によらず同じになります。
+
+## TanStack Router の遷移を、公式の書き方で読む
+
+- 次の書き方から `navigates_to` を出します。これまでは診断も出さずに無視していました。
+  - `redirect({ to })`。`beforeLoad` などの中のものは、その関数から出ます。出どころの種類は `tanstack_redirect` で、環境は `beforeLoad` の辺と同じ `server` です。
+  - `Route` と `getRouteApi("/posts/$id")` の `.redirect()`、`.useNavigate()`、`.Link`。
+  - `createLink(部品)` で作ったリンク。`(props) => <CreatedLink {...props} />` のように包んだ部品と、別のファイルから import したものも読みます。関数宣言で包んだ部品、`to` や `from` を自分で受け取る部品、`{...props}` の後でそれらを決める部品、`export default createLink(部品)` のように名前のないものは読みません。
+  - `linkOptions({ to })` やオブジェクトを、`<Link {...options}>`、`navigate(options)`、`redirect(options)` で使うとき。変数の値までたどります。`linkOptions` の中身が分からないときと、`links.home` のような `linkOptions` の置き場所の一部を使うとき、`ok ? { to } : other` や `ok && { to }` で決まるときは、未解決の `navigates_to` を残します。
+- `to=".."` のような相対の遷移先を、`from` か、`Route` と `getRouteApi` のルートを基準に解決します。どれもないときと、`from` が読めないとき、`getRouteApi` のルートが同じ解析単位に見つからないときは未解決です。`getRouteApi(id).redirect()` は、TanStack Router の実装と同じく、URL ではなくルート ID を基準にします。`from={Route.id}` は未解決です。条件式の片方が、基準の分からない相対の遷移先のときは、全体を未解決にします。`to="login"` のように `/` で始まらない遷移先も相対なので、`/login` とはみなさなくなりました。
+- `useNavigate()` の変数を、それがある関数の中だけで見ます。これまでは、同じファイルの別の関数にある同じ名前の変数の呼び出しも、遷移とみなしていました。
+- `router.preloadRoute()` は画面を移らないので、出しません。
+- 別の解析単位にあるルート、リンク、`linkOptions` はたどりません。
