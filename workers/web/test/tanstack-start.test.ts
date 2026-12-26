@@ -399,12 +399,14 @@ test("a start instance that returns in two places is reported", async (context) 
   assert.deepEqual(startWarnings(model).map(([code]) => code), ["web.tanstack_start_instance_unresolved"]);
 });
 
-test("the only start instance of a package covers routes in another directory", async (context) => {
+test("the start instance in `src` covers routes in another directory, and that of an example covers none", async (context) => {
   const model = await scanApp(context, {
     "src/routes/__root.tsx": "export {};",
     "app/routes/__root.tsx": appFiles["src/routes/__root.tsx"]!,
-    "src/start.ts": `import { createStart } from "@tanstack/react-start"; import { log } from "./fn/auth";
-      export const startInstance = createStart(() => ({ requestMiddleware: [log] }));`,
+    "examples/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth } from "../src/fn/auth";
+      export const startInstance = createStart(() => ({ requestMiddleware: [auth] }));`,
+    "src/start.ts": `import { createServerFn, createStart } from "@tanstack/react-start"; import { auth, log } from "./fn/auth"; const authedFn = createServerFn().middleware([auth]);
+      export const startInstance = createStart(() => ({ requestMiddleware: [log], functionMiddleware: [authedFn] }));`,
   });
-  assert.ok(middlewareScopes(model).includes("/ -> log (global-request)"), middlewareScopes(model).join());
+  assert.deepEqual(middlewareScopes(model).sort(), ["/ -> log (global-request)", "getPosts -> auth (global-function)", "getPosts -> log (global-request)"]);
 });

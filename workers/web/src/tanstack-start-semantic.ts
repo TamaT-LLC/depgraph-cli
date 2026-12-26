@@ -101,12 +101,14 @@ interface MiddlewareUse extends MiddlewareItem {
 interface MiddlewarePlace {
   label: string;
   scope: string;
+  /** The scope of the items that a factory adds, where it is told apart. */
+  inheritedScope?: string;
   occurrence: string;
   condition?: Record<string, string>;
 }
 
-const DEPENDENCY_PLACE: MiddlewarePlace = { label: "dependency", scope: "middleware", occurrence: "tanstack_start_middleware_dependency" };
-const HANDLER_PLACE: MiddlewarePlace = { label: "handler", scope: "handler", occurrence: "tanstack_start_handler_middleware" };
+const DEPENDENCY_PLACE: MiddlewarePlace = { label: "dependency", scope: "middleware", inheritedScope: "middleware-inherited", occurrence: "tanstack_start_middleware_dependency" };
+const HANDLER_PLACE: MiddlewarePlace = { label: "handler", scope: "handler", inheritedScope: "handler-inherited", occurrence: "tanstack_start_handler_middleware" };
 const ROUTE_PLACE: MiddlewarePlace = { label: "route", scope: "route-direct", occurrence: "tanstack_start_route_middleware" };
 const INHERITED_ROOT_PLACE: MiddlewarePlace = { label: "route", scope: "route-inherited-root", occurrence: "tanstack_start_inherited_root_middleware" };
 const INHERITED_LAYOUT_PLACE: MiddlewarePlace = { label: "route", scope: "route-inherited-layout", occurrence: "tanstack_start_inherited_layout_middleware" };
@@ -591,7 +593,8 @@ export function collectTanStackStartSemanticDelta(
     const { relativePath, name, isFunction } = chain;
     const server = stepNamed(steps, "server");
     const handler = server ? definitionNodeOf(server.relativePath, server.call.arguments[0]) : null;
-    const scope = literal(propertyExpression(optionsOf(steps[0]), "type")) ?? "function";
+    const defaultType = startFactory(chain) === "createCsrfMiddleware" ? "request" : "function";
+    const scope = literal(propertyExpression(optionsOf(steps[0]), "type")) ?? defaultType;
     const node = addNode(middlewareNode(input.ownerForPath(relativePath), symbol, relativePath, name, scope, handler));
     middleware.set(fileNameKey(chain), { relativePath, name, isFunction, steps, node });
   };
@@ -676,7 +679,7 @@ export function collectTanStackStartSemanticDelta(
       declaration.name,
       relativePath,
       spanIn(relativePath, expression),
-      condition("server", { ...place.condition, "tanstack.start.middleware_scope": isInherited ? `${place.scope}-inherited` : place.scope }),
+      condition("server", { ...place.condition, "tanstack.start.middleware_scope": (isInherited && place.inheritedScope) || place.scope }),
       "server",
       place.occurrence,
     );
@@ -882,10 +885,10 @@ export function collectTanStackStartSemanticDelta(
     startFactory(chain) === "createStart" && chain.name === "startInstance" && /(?:^|\/)start\.[^./]+$/u.test(chain.relativePath)
   )).map((chain) => ({ ...chain, directory: path.posix.dirname(chain.relativePath), owner: input.ownerForPath(chain.relativePath).locator }));
   const isBelow = (relativePath: string, directory: string): boolean => directory === "." || relativePath.startsWith(`${directory}/`);
-  const isOnly = ({ owner }: (typeof startInstances)[number]): boolean => startInstances.filter((other) => other.owner === owner).length === 1;
-  // Of several start files, those of an app have its routes beside them. An example without routes has none.
-  const apps = startInstances.filter((instance) => (
-    isOnly(instance) || routeRecords.some(({ relativePath }) => isBelow(relativePath, instance.directory))
+  // Start loads the file from the source directory, which is `src` or has the routes of the app. An example has neither.
+  const apps = startInstances.filter(({ relativePath, directory }) => (
+    directory === path.posix.join(path.posix.dirname(input.ownerForPath(relativePath).manifestPath), "src")
+    || routeRecords.some((record) => isBelow(record.relativePath, directory))
   ));
   /** Whether a file belongs to the app: it is below the directory of the start file, or the package has no other app. */
   const isInApp = (app: (typeof apps)[number], relativePath: string): boolean => {
