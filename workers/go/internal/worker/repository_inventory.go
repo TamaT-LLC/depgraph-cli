@@ -194,7 +194,7 @@ func expandEmbedPattern(root, dir, pattern string) ([]string, error) {
 
 func shouldSkipInventoryDirectory(name string) bool {
 	switch name {
-	case ".astro", ".cache", ".depgraph", ".git", ".hg", ".next", ".output", ".svn", ".turbo",
+	case ".astro", ".cache", ".depgraph", ".git", ".hg", ".next", ".output", ".svn", ".turbo", ".yarn",
 		"node_modules", "target":
 		return true
 	default:
