@@ -52,15 +52,14 @@ export function packageSupplyingModule(specifier: string): string | null {
   return specifier.startsWith("astro:") ? "astro" : null;
 }
 
-/** Only Deno and browsers read these schemes, and depgraph does not judge them. */
-const ADDRESS_SCHEME = /^(?:blob|data|file|https?|jsr|npm):/iu;
-const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/u;
-
 export function hasScheme(specifier: string): boolean {
-  return SCHEME.test(specifier);
+  return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(specifier);
 }
 
-/** `virtual:x` names a module that a bundler plugin or a runtime makes. npm accepts no `:` in a name. */
-export function isVirtualModule(specifier: string): boolean {
+/** Only Deno and browsers read these, and depgraph does not judge them. */
+const ADDRESS_SCHEME = /^(?:blob|data|file|https?|jsr|npm):/iu;
+
+/** `virtual:x` names a module that a bundler plugin, a framework or a runtime makes. npm accepts no `:` in a name. */
+export function hasModuleScheme(specifier: string): boolean {
   return hasScheme(specifier) && !ADDRESS_SCHEME.test(specifier);
 }

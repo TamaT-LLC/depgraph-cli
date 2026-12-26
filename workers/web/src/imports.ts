@@ -5,7 +5,7 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
-import { hasScheme, isRuntimeProvidedModule, isVirtualModule, packageSupplyingModule } from "./runtime-modules";
+import { hasModuleScheme, hasScheme, isRuntimeProvidedModule, packageSupplyingModule } from "./runtime-modules";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -3481,7 +3481,7 @@ export class ModuleResolver {
     const unresolvedReason = (...reasons: Array<string | null | undefined>): string => (
       unresolvedReasons(missedAlias, reasons) || "package_target_not_found"
     );
-    if (isVirtualModule(specifier)) {
+    if (hasModuleScheme(specifier)) {
       return {
         status: "unresolved",
         precision: "heuristic",

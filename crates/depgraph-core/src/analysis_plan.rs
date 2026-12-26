@@ -2706,21 +2706,14 @@ fn add_static_source_imports(
             let alias = (adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']))
                 .then(|| web_inputs.resolve_alias(path, &specifier, files, units))
                 .flatten();
-            let is_supplied = || {
-                web_imports::runtime_provided_module(&specifier)
-                    && web_imports::package_supplying_module(&specifier).is_none_or(|package| {
-                        references.get(&owner_id).is_some_and(|references| {
-                            references.iter().any(|reference| {
-                                reference.specifier == package
-                                    && reference.kind != AnalysisDependencyKind::SourceImport
-                            })
-                        })
-                    })
-            };
             let (target, resolution) = if let Some(alias) = alias {
                 alias
             } else if adapter == AnalysisAdapter::Web
-                && (web_imports::node_builtin(&specifier) || is_supplied())
+                && (web_imports::node_builtin(&specifier)
+                    || is_supplied_module(
+                        &specifier,
+                        references.get(&owner_id).map_or(&[], Vec::as_slice),
+                    ))
             {
                 (None, AnalysisDependencyResolution::External)
             } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {
@@ -2800,6 +2793,19 @@ fn add_static_source_imports(
         }
     }
     Ok(())
+}
+
+/// Whether the runtime, or a framework that the unit declares, supplies the module.
+fn is_supplied_module(specifier: &str, references: &[AnalysisDependencyReference]) -> bool {
+    if !web_imports::runtime_provided_module(specifier) {
+        return false;
+    }
+    let Some(package) = web_imports::package_supplying_module(specifier) else {
+        return true;
+    };
+    references.iter().any(|reference| {
+        reference.specifier == package && reference.kind != AnalysisDependencyKind::SourceImport
+    })
 }
 
 struct ExecutableUnitIndex<'a> {
