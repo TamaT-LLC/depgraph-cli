@@ -1330,19 +1330,19 @@ export const itself = [new URL("./main.js", import.meta.url), import.meta.resolv
   const references = events
     .map((event) => ({ edge: event.edge, site: sites.get(event.edge?.site_id) }))
     .filter(({ site }) => ["module_url", "import_meta_resolve", "require_resolve"].includes(site?.kind))
-    .map(({ edge, site }) => [edge.kind, site.kind, site.specifier, locators.get(edge.target), site.reason]);
+    .map(({ edge, site }) => [edge.kind, site.kind, site.specifier, locators.get(edge.target), site.reason, edge.environment]);
   const unknown = "unknown://web/unresolved-dependency";
   assert.deepEqual(references.sort((left, right) => left.join().localeCompare(right.join())), [
-    ["lazy_imports", "import_meta_resolve", "./resolved", "file://src/resolved.ts", null],
-    ["lazy_imports", "import_meta_resolve", "#entry", "file://src/entry.mts", "package_import_conditions=import"],
-    ["lazy_imports", "module_url", "./client.ts", "file://src/client.ts", null],
-    ["lazy_imports", "module_url", "./data.json", "file://src/data.json", null],
-    ["lazy_imports", "module_url", "./logo.svg", "file://src/logo.svg", null],
-    ["lazy_imports", "module_url", "./missing.wasm", unknown, "relative_target_not_found"],
-    ["lazy_imports", "module_url", "./worker.ts", "file://src/worker.ts", null],
-    ["lazy_imports", "module_url", "name", unknown, "computed_specifier"],
-    ["lazy_imports", "require_resolve", "./required", "file://src/required.ts", null],
-    ["lazy_imports", "require_resolve", "#entry", "file://src/entry.cts", "package_import_conditions=require"],
+    ["lazy_imports", "import_meta_resolve", "./resolved", "file://src/resolved.ts", null, "browser,server"],
+    ["lazy_imports", "import_meta_resolve", "#entry", "file://src/entry.mts", "package_import_conditions=import", "browser,server"],
+    ["lazy_imports", "module_url", "./client.ts", "file://src/client.ts", null, "browser"],
+    ["lazy_imports", "module_url", "./data.json", "file://src/data.json", null, "browser,server"],
+    ["lazy_imports", "module_url", "./logo.svg", "file://src/logo.svg", null, "server"],
+    ["lazy_imports", "module_url", "./missing.wasm", unknown, "relative_target_not_found", "browser,server"],
+    ["lazy_imports", "module_url", "./worker.ts", "file://src/worker.ts", null, "browser,server"],
+    ["lazy_imports", "module_url", "name", unknown, "computed_specifier", "browser,server"],
+    ["lazy_imports", "require_resolve", "./required", "file://src/required.ts", null, "browser,server"],
+    ["lazy_imports", "require_resolve", "#entry", "file://src/entry.cts", "package_import_conditions=require", "browser,server"],
   ]);
 });
 

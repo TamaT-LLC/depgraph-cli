@@ -19,7 +19,7 @@ import {
   type TypeScriptSyntaxToken,
   type UnlocatedTargets,
 } from "./imports";
-import { createModuleReferenceResolver, extractModuleReferences } from "./module-references";
+import { createModuleReferenceResolver, extractModuleReferences, isModuleReference } from "./module-references";
 import { nodeBuiltinCliFlag } from "./node-builtins";
 import { analysisContentHash } from "./source-fingerprint";
 import {
@@ -146,8 +146,9 @@ function withNodeCliFlag(evidence: Evidence, target: ResolvedTarget): Evidence {
   return flag === null ? evidence : { ...evidence, properties: { ...evidence.properties, node_cli_flag: flag } };
 }
 
-function defaultDependencyEnvironment(edgeKind: RawDependency["edgeKind"]): string {
-  return edgeKind === "imports" || edgeKind === "reexports" ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser");
+function defaultDependencyEnvironment(raw: Pick<RawDependency, "kind" | "edgeKind">): string {
+  const isUniversal = raw.edgeKind === "imports" || raw.edgeKind === "reexports" || isModuleReference(raw);
+  return isUniversal ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser");
 }
 
 function appendTargetCondition(map: Map<string, Condition[]>, key: string, condition: Condition): void {
@@ -1368,7 +1369,7 @@ class GraphBuilder {
         kind: raw.edgeKind,
         site_id: siteId,
         phase: "source",
-        environment: raw.environment ?? defaultDependencyEnvironment(raw.edgeKind),
+        environment: raw.environment ?? defaultDependencyEnvironment(raw),
         profile_id: PROFILE_ID,
         condition: target.condition,
         resolution_status: resolution.status,

@@ -130,10 +130,12 @@ fn calls<'a>(markup: &'a str, callee: &[&str]) -> Vec<&'a str> {
     for (start, _) in markup.rmatch_indices(callee[0]) {
         let (before, from_callee) = markup.split_at(start);
         let is_member = before.ends_with('.') && !before.ends_with("...");
+        let is_longer_name =
+            before.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$'));
         let arguments = callee.iter().try_fold(from_callee, |rest, part| {
             rest.trim_start().strip_prefix(part)
         });
-        if arguments.is_some() && !is_member {
+        if arguments.is_some() && !is_member && !is_longer_name {
             calls.push(&markup[start..end]);
             end = start;
         }

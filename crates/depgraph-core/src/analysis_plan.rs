@@ -3107,7 +3107,7 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
     // `MAX_IMPORTS_PER_FILE` does not apply: a generated list of assets can be long.
     let modules = modules.into_iter().flat_map(|module| {
         if !module.starts_with('.') {
-            return vec![module];
+            return vec![without_module_query(&module).to_owned()];
         }
         let without_query = module.split(['?', '#']).next().unwrap_or(&module);
         // A directory can have an entry or an index file. Nothing else is named until
@@ -3127,6 +3127,17 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
     let files = urls.iter().flat_map(|url| module_files(root, path, url));
     let references_only = modules.chain(files).collect();
     Ok((imports, references_only))
+}
+
+/// Drops a query or a fragment, as `withoutQuery` in the Web worker does.
+fn without_module_query(specifier: &str) -> &str {
+    if specifier.contains([':', '!']) {
+        return specifier;
+    }
+    // A `#` at the start names an import of the package itself.
+    let mut rest = specifier.char_indices().skip(1);
+    let end = rest.find(|(_, character)| matches!(character, '?' | '#'));
+    end.map_or(specifier, |(end, _)| &specifier[..end])
 }
 
 fn web_import_package_name(specifier: &str) -> &str {

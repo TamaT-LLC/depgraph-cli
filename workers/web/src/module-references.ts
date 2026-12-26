@@ -20,6 +20,10 @@ import {
  */
 type ModuleReferenceKind = "module_url" | "import_meta_resolve" | "require_resolve";
 
+export function isModuleReference({ kind }: Pick<RawDependency, "kind">): boolean {
+  return MODULE_REFERENCE_FORMS.some((form) => form.kind === kind);
+}
+
 interface ModuleReferenceForm {
   readonly kind: ModuleReferenceKind;
   /** The tokens up to the parenthesis that opens the arguments. */
@@ -231,6 +235,15 @@ function decodedSpecifier(reference: RawDependency): string {
   return literal && takesUrl(reference) ? decodedPath(withoutQuery(specifier)) : specifier;
 }
 
+function isLiteralPath({ literal, specifier }: RawDependency): boolean {
+  return literal && specifier.startsWith(".");
+}
+
+/** An import would take the `#` or `?` that `%23` or `%3F` stands for as the end of the path. */
+function holdsDecodedMark(reference: RawDependency, decoded: string): boolean {
+  return takesUrl(reference) && /[?#]/u.test(decoded);
+}
+
 /** An edge from a module to itself would look like a cycle, although naming itself loads nothing. */
 function namesOnlyItself({ targets }: Resolution, sourceFile: string): boolean {
   return targets.length > 0
@@ -266,8 +279,8 @@ export function createModuleReferenceResolver(allFiles: readonly string[]): Modu
     return resolution === null ? null : limitToEnvironment(resolution, reference);
   };
   /** An import prefers `./tool.d.ts` to `./tool.js` for its types, but the other calls give the path of the file itself. */
-  const namesFile = ({ kind, literal }: RawDependency, specifier: string, named: string): boolean => (
-    kind === "module_url" || (literal && specifier.startsWith(".") && files.has(named))
+  const namesFile = (reference: RawDependency, specifier: string, named: string): boolean => (
+    reference.kind === "module_url" || (isLiteralPath(reference) && (files.has(named) || holdsDecodedMark(reference, specifier)))
   );
   return async (reference, sourceFile, resolveModule) => {
     const specifier = decodedSpecifier(reference);

@@ -1381,6 +1381,7 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
         new URL("../../my%20lib/package.json", import.meta.url);
         import.meta.resolve("lib/resolved");
         import.meta.resolve("lib/assets/");
+        import.meta.resolve("lib?query");
         import.meta.resolve("../../my%20lib/src/worker.js");
         require.resolve("lib/required",);
         [...require.resolve("lib/spread").split("/")];
@@ -1418,7 +1419,8 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
     write(
         temp.path(),
         "web/packages/app/src/view.js",
-        r#"export const View = () => <p>Don't `wait` ` {require.resolve("lib/after-js-text")}</p>;"#,
+        r#"export const View = () => <p>Don't `wait` ` {require.resolve("lib/after-js-text")}</p>;
+        export const own = <a title="it's">` {my_require.resolve("lib/other-function")}</a>;"#,
     )?;
     write(
         temp.path(),
@@ -1448,6 +1450,7 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
             ("../../my lib/package.json", Some(&my_lib.id)),
             ("../../my lib/src/worker.ts", Some(&my_lib.id)),
             ("./beside.ts", Some(&app.id)),
+            ("lib", Some(&lib.id)),
             ("lib/after-attribute", Some(&lib.id)),
             ("lib/after-js-text", Some(&lib.id)),
             ("lib/after-line", Some(&lib.id)),

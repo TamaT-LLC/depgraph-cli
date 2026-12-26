@@ -169,7 +169,7 @@ test("a module URL names one exact file", async () => {
 
 test("a resolve call names an existing file before the rules of an import apply", async () => {
   const resolve = createModuleReferenceResolver(
-    ["src/tool.js", "src/tool.d.ts", "bin/cli", "src/a%20b.js", "src/a b.js"].map((file) => path.join(root, file)),
+    ["src/tool.js", "src/tool.d.ts", "bin/cli", "src/a%20b.js", "src/a b.js", "src/a#b.ts", "src/a.ts"].map((file) => path.join(root, file)),
   );
   for (const [source, expected] of [
     ['require.resolve("./tool.js")', "src/tool.js"],
@@ -178,6 +178,8 @@ test("a resolve call names an existing file before the rules of an import apply"
     // Only `import.meta.resolve` takes a URL.
     ['require.resolve("./a%20b.js")', "src/a%20b.js"],
     ['import.meta.resolve("./a%20b.js?x")', "src/a b.js"],
+    // The decoded `#` belongs to the name, although an import would end the path there.
+    ['import.meta.resolve("./a%23b.js")', "src/a#b.ts"],
     ['import.meta.resolve("./my%20tool.js")', "import ./my tool.js"],
     ['import.meta.resolve("pkg/a%20b")', "import pkg/a%20b"],
     ['require.resolve("./tool")', "import ./tool"],
