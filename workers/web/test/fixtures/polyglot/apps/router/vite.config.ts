@@ -6,7 +6,7 @@ export default {
   virtualRouteConfig: {
     type: "root",
     children: [
-      { type: "route", path: "virtual", file: "./src/virtual.tsx" }
+      { type: "route", path: "virtual", file: "../virtual.tsx" }
     ]
   },
   plugins: [process.env.NEVER_EXECUTE_PROJECT_CONFIG]

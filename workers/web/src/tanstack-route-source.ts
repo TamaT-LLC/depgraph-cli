@@ -29,6 +29,8 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
   "FileRoute", "RootRoute", "rootRouteWithContext",
 ]);
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
+const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
+const PROPERTY_NAME_FOLLOWERS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.ColonToken]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
 function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
@@ -114,4 +116,47 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
   const exported = exportedRouteVariable(tokens);
   if (!exported) return laterDeclaredRoute(tokens) ?? null;
   return exported.declarationIndex === null ? undefined : declaredRoute(tokens, exported.declarationIndex);
+}
+
+/** Where the value of `virtualRouteConfig` is. An inline value is in the config itself. */
+export type VirtualRouteConfigReference =
+  | { kind: "inline" }
+  /** A path that the config states, relative to the package. */
+  | { kind: "path"; path: string }
+  | { kind: "import"; specifier: string; exportName: string };
+
+/** The exported name behind a local name of an import clause. */
+function importedName(clause: readonly string[], localName: string): string | null {
+  const index = clause.lastIndexOf(localName);
+  if (index < 0) return null;
+  if (clause[index - 1] === "as") return clause[index - 2]!;
+  return index === 0 ? "default" : localName;
+}
+
+function importReference(tokens: Tokens, variable: string): VirtualRouteConfigReference | undefined {
+  return tokens
+    .flatMap(({ kind }, index) => (kind === SyntaxKind.ImportKeyword ? [index + 1] : []))
+    .map((start) => ({ start, end: indexAfter(tokens, start, SyntaxKind.FromKeyword) }))
+    .map(({ start, end }) => ({
+      exportName: importedName(tokens.slice(start, end - 1).map(({ text }) => text), variable),
+      specifier: tokens[end]?.value ?? "",
+    }))
+    .flatMap(({ exportName, specifier }) => (exportName === null ? [] : [{ kind: "import" as const, specifier, exportName }]))[0];
+}
+
+function configuredValue(tokens: Tokens, valueIndex: number): VirtualRouteConfigReference | undefined {
+  if (!VALUE_ENDS.has(kindAt(tokens, valueIndex + 1))) return undefined;
+  const path = literalOf(tokens[valueIndex]);
+  return path ? { kind: "path", path: path.value } : importReference(tokens, tokens[valueIndex]!.text);
+}
+
+/** Finds the `virtualRouteConfig` of a config file from its tokens. Null means that the file has none. */
+export function readVirtualRouteConfig(source: string): VirtualRouteConfigReference | null {
+  const tokens = scanTypeScriptSyntaxTokens(source);
+  const property = tokens.findIndex(({ value }, index) => (
+    value === "virtualRouteConfig" && PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, index + 1))
+  ));
+  if (property < 0) return null;
+  const valueIndex = kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property;
+  return configuredValue(tokens, valueIndex) ?? { kind: "inline" };
 }

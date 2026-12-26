@@ -862,3 +862,198 @@ test("two files that declare the same position do not discard the other routes",
   assert.deepEqual(relations(model, "renders"), ["/posts -> newPostsPage", "/posts -> oldPostsPage"]);
   assert.deepEqual(tanstackDiagnostics(model), []);
 });
+
+const virtualRoute = (path: string): Files => ({ [`src/routes/${path}`]: "export const element = null;" });
+/** The files of an app whose routes a virtual tree places, with the name that each file route has. */
+const virtualAppFiles: Files = {
+  "package.json": manifest("virtual"),
+  "src/routes/root.tsx": rootRoute,
+  "src/routes/app/shell.tsx": fileRoute("/_app"),
+  "src/routes/app/dash.tsx": fileRoute("/_app/dash"),
+};
+const builderImport = 'import { index, layout, physical, rootRoute, route } from "@tanstack/virtual-file-routes";';
+const virtualAppTree = 'rootRoute("root.tsx", [layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx")])])';
+const routerConfig = (options: string, ...lines: string[]): string => (
+  [...lines, `export default { plugins: [tanstackRouter({ ${options} })] };`].join("\n")
+);
+
+/** `route ID => URL` of the virtual routes, or the URL alone where the two are the same. */
+function virtualPositions(model: ScanModel): string[] {
+  return model.nodes.filter(({ properties }) => properties.virtual_config === true)
+    .map(({ properties }) => [properties.route_id, properties.route_pattern].filter(Boolean).join(" => "))
+    .sort();
+}
+
+/** `route -> file or parent route` of the edges that start at a virtual route, by route ID or URL. */
+function virtualRelations(model: ScanModel, kind: string): string[] {
+  const names = new Map(model.nodes.map(({ id, properties }) => [id, String(properties.path ?? properties.route_id ?? properties.route_pattern)]));
+  const virtualIds = new Set(model.nodes.filter(({ properties }) => properties.virtual_config === true).map(({ id }) => id));
+  return model.edges.filter((edge) => edge.kind === kind && virtualIds.has(edge.source))
+    .map((edge) => `${names.get(edge.source)} -> ${names.get(edge.target)}`)
+    .sort();
+}
+
+const unreadVirtualRoutes = (model: ScanModel): unknown[] => (
+  model.diagnostics.filter(({ code }) => code === "web.static_config_unresolved").map(({ path: file, message }) => [file, message])
+);
+
+test("a tree of virtual routes is the same however the config states it", async (context) => {
+  const routesFile = `${builderImport}\nexport const routes = ${virtualAppTree};`;
+  for (const [label, files] of Object.entries<Files>({
+    object: { "vite.config.ts": routerConfig(`virtualRouteConfig: { type: "root", file: "root.tsx", children: [
+      { type: "layout", id: "app", file: "app/shell.tsx", children: [{ type: "route", path: "/dash", file: "app/dash.tsx" }] },
+    ] }`) },
+    call: { "vite.config.ts": routerConfig(`virtualRouteConfig: ${virtualAppTree}`, builderImport) },
+    constants: { "vite.config.ts": routerConfig(
+      "virtualRouteConfig",
+      builderImport,
+      'const shell = "app/shell.tsx";',
+      'const appRoutes = [route("/dash", "app/dash.tsx")] as const;',
+      'const virtualRouteConfig = rootRoute("root.tsx", [layout("app", shell, [...appRoutes])]) satisfies object;',
+    ) },
+    "renamed builders": { "vite.config.ts": routerConfig(
+      'virtualRouteConfig: root("root.tsx", [l("_app", "app/shell.tsx", [r("dash", "app/dash.tsx")])])',
+      'import { layout as l, rootRoute as root, route as r } from "@tanstack/virtual-file-routes";',
+    ) },
+    path: { "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'), "routes.ts": routesFile },
+    "default export of a path": {
+      "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'), "routes.ts": `${builderImport}\nexport default ${virtualAppTree};`,
+    },
+    "listed export of a path": {
+      "vite.config.ts": routerConfig('virtualRouteConfig: "routes.ts"'),
+      "routes.ts": `${builderImport}\nconst tree = ${virtualAppTree};\nexport { tree as routes };\nexport default null;`,
+    },
+    "named import": {
+      "vite.config.ts": routerConfig("virtualRouteConfig: routes", 'import { routes } from "./routes";'), "routes.ts": routesFile,
+    },
+    "renamed import": {
+      "vite.config.ts": routerConfig("virtualRouteConfig", 'import { tanstackRouter } from "@tanstack/router-plugin/vite";', 'import { routes as virtualRouteConfig } from "./config/routes.js";'),
+      "config/routes.ts": routesFile,
+    },
+    "default import": {
+      "vite.config.ts": routerConfig("virtualRouteConfig: tree", 'import tree from "./routes";'), "routes.ts": `${builderImport}\nexport default ${virtualAppTree};`,
+    },
+  })) {
+    const model = await scanWhole(await project(context, { ...virtualAppFiles, ...files }));
+    // @tanstack/router-generator 1.169.3 makes the same routes of this tree.
+    assert.deepEqual(virtualPositions(model), ["/", "/_app => /", "/_app/dash => /dash"], label);
+    assert.deepEqual(virtualRelations(model, "parent_route"), ["/_app -> /", "/_app/dash -> /_app"], label);
+    assert.deepEqual(virtualRelations(model, "loads"), [
+      "/ -> src/routes/root.tsx", "/_app -> src/routes/app/shell.tsx", "/_app/dash -> src/routes/app/dash.tsx",
+    ], label);
+    assert.deepEqual(unreadVirtualRoutes(model), [], label);
+  }
+});
+
+test("virtual routes nest as the generator nests them", async (context) => {
+  const tree = `rootRoute("root.tsx", [
+    index("home.tsx"),
+    layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx"), layout("app/plain.tsx", [route("inner", "inner.tsx")])]),
+    route("/posts", "posts.tsx", [index("posts-home.tsx"), route("$postId", "post.tsx")]),
+    route("/group", [route("/x[.]y", "xy.tsx")]),
+    route("/_auth/login", "auth.tsx"),
+    physical("/legacy", "legacy"),
+  ])`;
+  const model = await scanWhole(await project(context, {
+    "package.json": manifest("virtual"),
+    ...virtualRoute("legacy/old.tsx"),
+    "vite.config.ts": routerConfig(`routesDirectory: "./src/routes", virtualRouteConfig: ${tree}`, builderImport),
+  }));
+  // The IDs, URLs and parents that @tanstack/router-generator 1.169.3 writes. `/group` has no file, so its tree leaves it out.
+  assert.deepEqual(virtualPositions(model), [
+    "/", "/", "/_app => /", "/_app/_plain => /", "/_app/_plain/inner => /inner", "/_app/dash => /dash",
+    "/_auth/login", "/group", "/group/x.y", "/posts", "/posts/", "/posts/$postId",
+  ]);
+  assert.deepEqual(virtualRelations(model, "parent_route"), [
+    "/ -> /", "/_app -> /", "/_app/_plain -> /_app", "/_app/_plain/inner -> /_app/_plain", "/_app/dash -> /_app",
+    "/_auth/login -> /", "/group -> /", "/group/x.y -> /group", "/posts -> /", "/posts/ -> /posts", "/posts/$postId -> /posts",
+  ]);
+  assert.deepEqual(unreadVirtualRoutes(model), []);
+});
+
+test("what only running a virtual route config can tell is reported beside the routes that can be read", async (context) => {
+  const inConfig = (children: string, ...lines: string[]): string => (
+    routerConfig(`virtualRouteConfig: rootRoute("root.tsx", [route("/kept", "app/dash.tsx"), ${children}])`, builderImport, ...lines)
+  );
+  const message = (subject: string): string => `TanStack virtual route config has ${subject} that cannot be read without running it`;
+  for (const [label, { subjects, positions = ["/", "/kept"], ...files }] of Object.entries<{ subjects: string[]; positions?: string[] } & Record<string, unknown>>({
+    path: { "vite.config.ts": inConfig("route(PATH, \"a.tsx\")", "declare const PATH: string;"), subjects: ["a path"] },
+    file: { "vite.config.ts": inConfig("route(\"/a\", file())", "declare const file: () => string;"), subjects: ["a file"], positions: ["/", "/a", "/kept"] },
+    spread: { "vite.config.ts": inConfig("...more", 'import { more } from "./more";'), subjects: ["a list of routes"] },
+    map: { "vite.config.ts": inConfig("...names.map((name) => route(name, name))", "const names = [];"), subjects: ["a list of routes"] },
+    "other function": { "vite.config.ts": inConfig("make()", "const make = () => index(\"a.tsx\");"), subjects: ["a route"] },
+    "other package": { "vite.config.ts": inConfig("page(\"a\", \"a.tsx\")", 'import { route as page } from "elsewhere";'), subjects: ["a route"] },
+    "nested root": { "vite.config.ts": inConfig("rootRoute(\"root.tsx\")"), subjects: ["a route"] },
+    cycle: { "vite.config.ts": inConfig("...loop", "const loop: any = [route(\"/l\", loop)];"), subjects: ["a list of routes"], positions: ["/", "/kept", "/l"] },
+    async: { "vite.config.ts": routerConfig("virtualRouteConfig: await load()"), subjects: ["a route"], positions: [] },
+    "missing export": {
+      "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'), "routes.ts": "export const other = 1;", subjects: ["an export"], positions: [],
+    },
+  })) {
+    const model = await scanWhole(await project(context, { ...virtualAppFiles, ...files as Files }));
+    assert.deepEqual(virtualPositions(model), positions, label);
+    const file = "routes.ts" in files ? "routes.ts" : "vite.config.ts";
+    assert.deepEqual(unreadVirtualRoutes(model), subjects.map((subject) => [file, message(subject)]), label);
+  }
+  for (const options of ['virtualRouteConfig: "./missing.ts"', 'virtualRouteConfig: "../../outside.ts"', "virtualRouteConfig: routes"]) {
+    const model = await scanWhole(await project(context, {
+      ...virtualAppFiles, "vite.config.ts": routerConfig(options, 'import { routes } from "shared-routes";'),
+    }));
+    assert.deepEqual(virtualPositions(model), [], options);
+    assert.deepEqual(unreadVirtualRoutes(model), [["vite.config.ts", "TanStack virtualRouteConfig does not name a file of this repository"]], options);
+  }
+});
+
+test("the file of a virtual route is looked up in the configured routes directory", async (context) => {
+  const model = await scanWhole(await project(context, {
+    "package.json": manifest("virtual"),
+    "src/pages/root.tsx": rootRoute,
+    "root.tsx": "export const notThisOne = 1;",
+    "vite.config.ts": routerConfig('routesDirectory: "./src/pages", virtualRouteConfig: rootRoute("root.tsx", [route("/a", "missing.tsx")])', builderImport),
+  }));
+  assert.deepEqual(virtualRelations(model, "loads"), ["/ -> src/pages/root.tsx", "/a -> undefined"]);
+  assert.deepEqual(
+    model.sites.filter(({ kind, resolution_status: status }) => kind === "loads" && status === "unresolved").map(({ specifier, reason }) => [specifier, reason]),
+    [["missing.tsx", "tanstack_virtual_route_file_not_found"]],
+  );
+});
+
+test("virtual routes belong to the unit of the file that holds their tree", async (context) => {
+  const root = await project(context, {
+    ...virtualAppFiles,
+    "routes.ts": `${builderImport}\nexport const routes = ${virtualAppTree};`,
+    "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'),
+  });
+  const whole = await scanWhole(root);
+  const units = await scanUnits(root, "semantic", 1);
+  assert.equal(units.length, 4);
+  const owners = units.filter((unit) => virtualPositions(unit).length > 0);
+  assert.deepEqual(owners.map((unit) => unit.files.some((file) => file.path === "routes.ts")), [true]);
+  for (const kind of ["parent_route", "loads"]) assert.deepEqual(virtualRelations(owners[0]!, kind), virtualRelations(whole, kind), kind);
+  assert.deepEqual(owners[0]!.sites.filter(({ kind }) => kind === "loads").map(({ resolution_status: status }) => status), ["resolved", "resolved", "resolved"]);
+});
+
+test("the root file and __virtual.ts have the URLs that the generated tree has", async (context) => {
+  const model = await scanWhole(await project(context, {
+    ...virtualAppFiles,
+    "src/routes/mount/__virtual.ts": 'import { defineVirtualSubtreeConfig, index } from "@tanstack/virtual-file-routes"; export default defineVirtualSubtreeConfig([index("home.tsx")]);',
+    "src/routes/mount/home.tsx": fileRoute("/mount/"),
+    "src/routeTree.gen.ts": "interface FileRoutesByFullPath {} const paths = [{ fullPath: '/' }, { fullPath: '/dash' }, { fullPath: '/mount/' }];",
+  }));
+  const files = model.nodes.filter(({ kind, properties }) => kind === "route" && properties.generated_tree_corroborated !== undefined);
+  assert.deepEqual(files.map(({ properties }) => `${properties.source_path} ${properties.route_pattern}`).sort(), [
+    "src/routes/app/dash.tsx /dash", "src/routes/app/shell.tsx /", "src/routes/mount/home.tsx /mount/", "src/routes/root.tsx /",
+  ]);
+  assert.deepEqual(tanstackDiagnostics(model), []);
+});
+
+test("a navigation to a virtual route has the file route as its only target", async (context) => {
+  const model = await scanWhole(await project(context, {
+    ...virtualAppFiles,
+    "src/nav.tsx": 'import { useNavigate } from "@tanstack/react-router"; export function Nav() { const go = useNavigate(); go({ to: "/dash" }); go({ to: "/group" }); }',
+    "vite.config.ts": routerConfig('virtualRouteConfig: rootRoute("root.tsx", [layout("app", "app/shell.tsx", [route("/dash", "app/dash.tsx")]), route("/group", [])])', builderImport),
+  }));
+  assert.deepEqual(model.sites.filter(({ kind }) => kind === "navigates_to").map(({ specifier, resolution_status: status }) => [specifier, status]).sort(), [
+    ["/dash", "resolved"], ["/group", "resolved"],
+  ]);
+});
