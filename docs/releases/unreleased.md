@@ -30,10 +30,10 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## TanStack Router の仮想ルートを、公式の書き方で読む
 
-- `virtualRouteConfig` に `@tanstack/virtual-file-routes` の `rootRoute`、`route`、`index`、`layout` の呼び出しを書いた設定から、仮想ルートと親子を出します。値を同じファイルの定数や、相対パスで import した変数、ファイルのパス（`"./routes.ts"`）で書いてもかまいません。これまでは、オブジェクトのリテラルを直接書いたときだけ読み、ほかの書き方は診断も出さずに無視していました。
+- `virtualRouteConfig` に `@tanstack/virtual-file-routes` の `rootRoute`、`route`、`index`、`layout` の呼び出しを書いた設定から、仮想ルートと親子を出します。対象は、パッケージの直下にある `vite.config`、`router.config`、`tanstack.config` です。値を同じファイルの定数や、相対パスで import した変数、ファイルのパス（`"./routes.ts"`）で書いてもかまいません。これまでは、オブジェクトのリテラルを直接書いたときだけ読み、ほかの書き方は診断も出さずに無視していました。
 - 仮想ルートの `file` を、設定ファイルの場所ではなく `routesDirectory` からの相対パスとして読みます。これまで出ていなかった、ルートから実際のファイルへの `loads` が出ます。ファイルが同じパッケージに見つからないときは、理由 `tanstack_virtual_route_file_not_in_package` の未解決な `loads` を残します。
 - 仮想ルートの URL を、TanStack の生成器と同じ規則でつなぎます。`/posts` の下の `/$postId` は `/$postId` ではなく `/posts/$postId` になります。`layout` は URL には出ず、ルート ID にだけ入ります。設定ごとに別のツリーを持てるように、仮想ルートのノードの ID には、ツリーを書いたファイルも入ります。このため、仮想ルートのノードの ID はすべて変わります。
 - 実行しないと決まらない値は、`web.static_config_unresolved` で報告します。読み取れたルートはそのまま出します。
 - `createRootRoute` の結果を `Route` としてエクスポートするファイルは、ルート全体の親になるとき、名前が `__root` でなくても URL を `/` にします。これまで `root.tsx` は `/root` になっていました。`__virtual.ts` はルートとして数えません。この 2 つで、生成済みツリーとの `web.tanstack_route_tree_drift` の警告が減ります。
 - `physical` と `__virtual.ts` の中のルートは、仮想ルートとしては出しません。中のファイルが自分のルート ID を書いているので、ファイルルートとして出ます。`physical` のディレクトリが `routesDirectory` の外にあるときは、中のルートを出さず、`web.static_config_unresolved` で報告します。
-- 別のパッケージにあるツリーのファイルは読まず、`web.static_config_unresolved` で報告します。`tsr.config.json` と、TanStack Start の設定の `virtualRouteConfig` は読みません。
+- 別のパッケージにあるツリーのファイルは読まず、`web.static_config_unresolved` で報告します。下のディレクトリにある設定と、`tsr.config.json`、TanStack Start の設定の `virtualRouteConfig` は読みません。

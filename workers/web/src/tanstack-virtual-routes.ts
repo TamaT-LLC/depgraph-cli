@@ -6,13 +6,17 @@ import {
   isExportAssignment,
   isExportDeclaration,
   isIdentifier,
+  isImportDeclaration,
   isNamedExports,
+  isNamedImports,
+  isNonNullExpression,
   isObjectLiteralExpression,
   isPropertyAccessExpression,
   isSpreadAssignment,
   isSatisfiesExpression,
   isSpreadElement,
   isVariableStatement,
+  type ArrayLiteralExpression,
   type CallExpression,
   type Expression,
   type NamedExportBindings,
@@ -25,6 +29,7 @@ import {
 } from "typescript/unstable/ast";
 import { literal, namedImports, propertyExpression, unwrap, visit } from "./tanstack-ast";
 
+const MAX_LIST_ELEMENTS = 20_000;
 const ARRAY_CHANGES = new Set(["push", "unshift", "splice", "pop", "shift"]);
 const BUILDER_MODULES = new Set(["@tanstack/virtual-file-routes"]);
 
@@ -83,23 +88,30 @@ interface VirtualRouteReader {
   constants: ReadonlyMap<string, Expression>;
   /** Imported names of the builder functions, by local name. */
   builders: ReadonlyMap<string, string>;
+  /** How many more list elements are read. A few lists that use each other can state millions of routes. */
+  remaining: number;
   /** Collects what stays out of the tree. */
   problems: VirtualRouteProblem[];
 }
 
-/** Names of arrays that a method such as `push` changes after their declaration. */
-function changedNames(sourceFile: SourceFile): Set<string> {
-  const names = new Set<string>();
+/** The variable at the start of `routes.children.push`. */
+function rootVariable(node: Node): string | null {
+  if (isIdentifier(node)) return node.text;
+  return isPropertyAccessExpression(node) || isNonNullExpression(node) ? rootVariable(node.expression) : null;
+}
+
+/** Variables that hold an array that a method such as `push` changes after their declaration. */
+function changedVariables(sourceFile: SourceFile): Set<string | null> {
+  const variables = new Set<string | null>();
   visit(sourceFile, (node) => {
-    // `list.push(route("/a", "a.tsx"))`
-    if (isPropertyAccessExpression(node) && ARRAY_CHANGES.has(node.name.text) && isIdentifier(node.expression)) names.add(node.expression.text);
+    if (isPropertyAccessExpression(node) && ARRAY_CHANGES.has(node.name.text)) variables.add(rootVariable(node.expression));
   });
-  return names;
+  return variables;
 }
 
 /** The top-level constants whose value is that of their initializer. */
 function topLevelConstants(sourceFile: SourceFile): Map<string, Expression> {
-  const changed = changedNames(sourceFile);
+  const changed = changedVariables(sourceFile);
   return new Map(sourceFile.statements
     .filter(isVariableStatement)
     .filter(({ declarationList }) => (declarationList.flags & NodeFlags.Const) !== 0)
@@ -138,11 +150,20 @@ function exportedExpressions({ statements }: SourceFile, { constants }: VirtualR
   return new Map([...defaults, ...named]);
 }
 
+function importedVariables(sourceFile: SourceFile): Set<string> {
+  const clauses = sourceFile.statements.filter(isImportDeclaration).flatMap(({ importClause }) => importClause ?? []);
+  const named = clauses.flatMap(({ namedBindings }) => (namedBindings && isNamedImports(namedBindings) ? [...namedBindings.elements] : []));
+  return new Set([...clauses, ...named].flatMap(({ name }) => name?.text ?? []));
+}
+
+/** The trees in a config. A path or an import names another file, which is a source of its own. */
 function configuredExpressions(sourceFile: SourceFile): Expression[] {
+  const imported = importedVariables(sourceFile);
+  const namesFile = (value: Expression): boolean => literal(value) !== null || (isIdentifier(value) && imported.has(value.text));
   const configured: Expression[] = [];
   visit(sourceFile, (node) => {
     const value = isObjectLiteralExpression(node) ? propertyExpression(node, "virtualRouteConfig") : null;
-    if (value) configured.push(value);
+    if (value && !namesFile(value)) configured.push(value);
   });
   return configured;
 }
@@ -287,6 +308,14 @@ function routeFromParts(
   };
 }
 
+/** Takes the elements of a list from what may still be read. */
+function isExhausted(list: ArrayLiteralExpression, reader: VirtualRouteReader): boolean {
+  const wasExhausted = reader.remaining < 0;
+  reader.remaining -= list.elements.length + 1;
+  if (reader.remaining < 0 && !wasExhausted) reader.problems.push({ node: list, message: "states more routes than are read" });
+  return reader.remaining < 0;
+}
+
 function checkMount({ directory }: RouteParts, reader: VirtualRouteReader): void {
   const mounted = readText(directory, "a directory", reader);
   if (mounted !== null && path.posix.normalize(mounted).startsWith("..")) {
@@ -332,6 +361,7 @@ function readRoutes(expression: Expression, parent: VirtualRoutePosition, ancest
     addUnreadable(expression, "a list of routes", reader);
     return [];
   }
+  if (isExhausted(value, reader)) return [];
   const within = [...ancestors, value];
   return value.elements.flatMap((element) => (
     isSpreadElement(element)
@@ -352,7 +382,7 @@ function treeExpressions(sourceFile: SourceFile, exportNames: readonly string[],
  * code: `problems` tells what is missing.
  */
 export function readVirtualRoutes(sourceFile: SourceFile, { exportNames }: VirtualRouteSource): VirtualRouteTree {
-  const reader: VirtualRouteReader = { constants: topLevelConstants(sourceFile), builders: namedImports(sourceFile, BUILDER_MODULES), problems: [] };
+  const reader: VirtualRouteReader = { constants: topLevelConstants(sourceFile), builders: namedImports(sourceFile, BUILDER_MODULES), remaining: MAX_LIST_ELEMENTS, problems: [] };
   const expressions = treeExpressions(sourceFile, exportNames, reader);
   if (expressions.length === 0) addUnreadable(sourceFile.statements[0] ?? sourceFile, "an export", reader);
   const routes = expressions.flatMap((expression) => readRoute(expression, null, [], reader));

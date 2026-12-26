@@ -213,7 +213,6 @@ interface RouteFileIndex {
   byDir: Map<string, string[]>;
   sortedDirs: string[];
   generatedRouteTrees: string[];
-  tanstackConfigs: string[];
 }
 
 const ROUTE_TREE_GEN_PATTERN = /^routeTree\.gen\.(?:ts|tsx|js|jsx)$/u;
@@ -236,7 +235,6 @@ function lowerBoundDirectory(sortedDirs: readonly string[], prefix: string): num
 function buildRouteFileIndex(allFiles: readonly string[]): RouteFileIndex {
   const byDir = new Map<string, string[]>();
   const generatedRouteTrees: string[] = [];
-  const tanstackConfigs = allFiles.filter(isTanStackConfigFile);
   for (const file of allFiles) {
     const dir = path.dirname(file);
     let bucket = byDir.get(dir);
@@ -248,7 +246,7 @@ function buildRouteFileIndex(allFiles: readonly string[]): RouteFileIndex {
     if (ROUTE_TREE_GEN_PATTERN.test(path.basename(file))) generatedRouteTrees.push(file);
   }
   const sortedDirs = [...byDir.keys()].sort(compareCodeUnits);
-  return { byDir, sortedDirs, generatedRouteTrees, tanstackConfigs };
+  return { byDir, sortedDirs, generatedRouteTrees };
 }
 
 function collectSubtreeFiles(index: RouteFileIndex, prefix: string, output: string[]): void {
@@ -880,14 +878,6 @@ function isPackageFile(file: string | null, record: PackageRecord, workspace: Wo
   return file !== null && owningPackage(workspace, file) === record;
 }
 
-/** A config that is not at the root of the package can state a directory of its own. */
-function virtualRouteRoots(source: string, record: PackageRecord, { tanstackRouteRoots }: StaticRouteConfig): string[] {
-  const code = withoutComments(source);
-  if (!hasProperty(code, "routesDirectory")) return tanstackRouteRoots;
-  const configured = path.resolve(record.absolutePath, literalProperty(code, "routesDirectory") ?? "..");
-  return isWithinRoot(record.absolutePath, configured) ? [configured] : [];
-}
-
 async function configuredVirtualRoutes(
   configFile: string,
   record: PackageRecord,
@@ -898,7 +888,7 @@ async function configuredVirtualRoutes(
   const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
   const source = await readUtf8(workspace.root, configFile) ?? "";
   const modules = readVirtualRouteConfigs(source).map((reference) => virtualRouteModule(reference, configFile, record, fileIndex));
-  const routesDirectories = virtualRouteRoots(source, record, config).map(relative);
+  const routesDirectories = config.tanstackRouteRoots.map(relative);
   const sources = modules.flatMap(({ file, exportNames }) => (isPackageFile(file, record, workspace)
     ? [{ relativePath: relative(file), exportNames, routesDirectories, basePath: withBasePath(config.tanstackBasePath, "/") }]
     : []));
@@ -911,17 +901,6 @@ async function configuredVirtualRoutes(
   return { sources, diagnostics };
 }
 
-/** Configs that share a tree give one source, because a route of the tree is one node. */
-function mergeVirtualRouteSources(sources: readonly VirtualRouteSource[]): VirtualRouteSource[] {
-  const merged = new Map<string, VirtualRouteSource>();
-  for (const source of sources) {
-    const key = [source.relativePath, ...source.exportNames].join("\0");
-    const routesDirectories = [...merged.get(key)?.routesDirectories ?? [], ...source.routesDirectories];
-    merged.set(key, { ...source, routesDirectories: [...new Set(routesDirectories)] });
-  }
-  return [...merged.values()];
-}
-
 /** Finds the files that hold virtual routes. Units of a Start package do not read its configs, so only Router has them. */
 async function discoverVirtualRoutes(
   record: PackageRecord,
@@ -930,11 +909,11 @@ async function discoverVirtualRoutes(
   config: StaticRouteConfig,
 ): Promise<VirtualRouteDiscovery> {
   const configFiles = tanStackDependency(record) === "tanstack-router"
-    ? fileIndex.tanstackConfigs.filter((file) => owningPackage(workspace, file) === record)
+    ? (fileIndex.byDir.get(record.absolutePath) ?? []).filter(isTanStackConfigFile)
     : [];
   const configured = await Promise.all(configFiles.map(async (file) => configuredVirtualRoutes(file, record, fileIndex, workspace, config)));
   return {
-    sources: mergeVirtualRouteSources(configured.flatMap(({ sources }) => sources)),
+    sources: configured.flatMap(({ sources }) => sources),
     diagnostics: configured.flatMap(({ diagnostics }) => diagnostics),
   };
 }
