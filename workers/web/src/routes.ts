@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isWithinRoot, normalizeRelative, readUtf8 } from "./fs";
+import { fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import {
   readExportedTanStackRoute,
@@ -847,12 +848,8 @@ function isVirtualSubtreeFile(file: string): boolean {
   return VIRTUAL_SUBTREE_FILE.test(path.basename(file));
 }
 
-const MODULE_SUFFIXES = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", "/index.ts", "/index.js"];
-
 function repositoryModule(fileIndex: RouteFileIndex, target: string): string | null {
-  return MODULE_SUFFIXES
-    .flatMap((suffix) => [`${target}${suffix}`, ...(suffix === "" ? [target.replace(/js(x?)$/u, "ts$1")] : [])])
-    .find((file) => fileIndex.byDir.get(path.dirname(file))?.includes(file)) ?? null;
+  return fileBaseCandidates(target).find((file) => fileIndex.byDir.get(path.dirname(file))?.includes(file)) ?? null;
 }
 
 /** The file that holds the tree of a config, with the exports that can hold it. */
@@ -884,9 +881,10 @@ function isPackageFile(file: string | null, record: PackageRecord, workspace: Wo
 }
 
 /** A config that is not at the root of the package can state a directory of its own. */
-function virtualRouteRoots(source: string, record: PackageRecord, { tanstackRouteRoots }: StaticRouteConfig): string[] {
-  const routesDirectory = literalProperty(source, "routesDirectory");
-  return routesDirectory === null ? tanstackRouteRoots : [path.resolve(record.absolutePath, routesDirectory)];
+function virtualRouteRoots(source: string, record: PackageRecord, workspace: Workspace, { tanstackRouteRoots }: StaticRouteConfig): string[] {
+  const stated = literalProperty(source, "routesDirectory");
+  const configured = stated === null ? null : path.resolve(record.absolutePath, stated);
+  return configured !== null && isWithinRoot(workspace.root, configured) ? [configured] : tanstackRouteRoots;
 }
 
 async function configuredVirtualRoutes(
@@ -902,7 +900,7 @@ async function configuredVirtualRoutes(
   if (reference === null) return { sources: [], diagnostics: [] };
   const { file, exportNames } = virtualRouteModule(reference, configFile, record, fileIndex);
   if (isPackageFile(file, record, workspace)) {
-    const routesDirectories = virtualRouteRoots(source, record, config).map(relative);
+    const routesDirectories = virtualRouteRoots(source, record, workspace, config).map(relative);
     return { sources: [{ relativePath: relative(file), exportNames, routesDirectories, basePath: withBasePath(config.tanstackBasePath, "/") }], diagnostics: [] };
   }
   return {
@@ -961,8 +959,8 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
     const source = await readUtf8(root, file);
     const exported = source === null ? undefined : readExportedTanStackRoute(source, path.extname(file) !== ".ts");
     const explicit = source === null ? [] : literalSourceRoutes(source, relativeFile, exported);
-    const treeRouteId = tanstackTreeRouteId(rootMatch, relativeFile, exported, explicit[0]?.pattern);
     const patterns = explicit.length > 0 ? explicit : [{ pattern: tanstackFilesystemPattern(rootMatch), evidence: evidence(relativeFile, "tanstack-filesystem-routes") }];
+    const treeRouteId = tanstackTreeRouteId(rootMatch, relativeFile, exported, explicit[0]?.pattern);
     for (const item of patterns) {
       const routeId = item.evidence.detail === "source_route_literal" ? item.pattern : undefined;
       const pattern = withBasePath(config.tanstackBasePath, routeId === undefined ? item.pattern : tanStackRouteUrl(routeId));

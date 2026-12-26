@@ -3665,7 +3665,7 @@ export async function scan(
       });
     }
   }
-  const discoveredFiles = new Set(allFiles.map((file) => path.resolve(file)));
+  let discoveredFiles: ReadonlySet<string> | undefined;
   const tanStackSemanticInput = {
     repositoryEntries: routeDiscovery.entries,
     routeTree,
@@ -3677,6 +3677,7 @@ export async function scan(
     fileNode: (relativePath: string) => graph.fileNodeByRelativePath(relativePath),
     repositoryFileNode: (relativePath: string) => {
       const absolute = path.resolve(root, relativePath);
+      discoveredFiles ??= new Set(allFiles.map((file) => path.resolve(file)));
       return discoveredFiles.has(absolute) ? graph.fileNode(absolute) : null;
     },
     dependencies: nativeTypeScript.dependencyGraph,

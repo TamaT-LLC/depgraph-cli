@@ -6,13 +6,10 @@ import {
   isExportAssignment,
   isExportDeclaration,
   isIdentifier,
-  isImportDeclaration,
   isNamedExports,
-  isNamedImports,
   isObjectLiteralExpression,
   isSatisfiesExpression,
   isSpreadElement,
-  isStringLiteral,
   isVariableStatement,
   type CallExpression,
   type Expression,
@@ -22,9 +19,9 @@ import {
   type Statement,
   SyntaxKind,
 } from "typescript/unstable/ast";
-import { literal, propertyExpression, unwrap, visit } from "./tanstack-ast";
+import { literal, namedImports, propertyExpression, unwrap, visit } from "./tanstack-ast";
 
-const BUILDER_MODULE = "@tanstack/virtual-file-routes";
+const BUILDER_MODULES = new Set(["@tanstack/virtual-file-routes"]);
 
 /** A file that holds a tree of virtual routes. */
 export interface VirtualRouteSource {
@@ -90,15 +87,6 @@ function topLevelConstants(sourceFile: SourceFile): Map<string, Expression> {
     .filter(isVariableStatement)
     .flatMap(({ declarationList }) => [...declarationList.declarations])
     .flatMap(({ name, initializer }) => (isIdentifier(name) && initializer ? [[name.text, initializer] as const] : [])));
-}
-
-function builderBindings(sourceFile: SourceFile): Map<string, string> {
-  return new Map(sourceFile.statements
-    .filter(isImportDeclaration)
-    .filter(({ moduleSpecifier }) => isStringLiteral(moduleSpecifier) && moduleSpecifier.text === BUILDER_MODULE)
-    .map(({ importClause }) => importClause?.namedBindings)
-    .flatMap((bindings) => (bindings && isNamedImports(bindings) ? [...bindings.elements] : []))
-    .map(({ name, propertyName: imported }) => [name.text, (imported ?? name).text] as const));
 }
 
 /** `[exported name, local name]` of the constants that a statement exports. */
@@ -275,13 +263,11 @@ function routeFromParts(
   };
 }
 
-/** Adds no virtual route: each file below the routes directory states its route ID, and is a file route. */
-function mountDirectory({ directory }: RouteParts, reader: VirtualRouteReader): VirtualRoute[] {
+function checkMount({ directory }: RouteParts, reader: VirtualRouteReader): void {
   const mounted = readText(directory, "a directory", reader);
   if (mounted !== null && path.posix.normalize(mounted).startsWith("..")) {
     reader.problems.push({ node: directory!, message: "mounts a directory outside its routes directory" });
   }
-  return [];
 }
 
 /** Null when the value is no route that can be read. */
@@ -293,7 +279,11 @@ function routesFromValue(
 ): VirtualRoute[] | null {
   const parts = partsOfRoute(value, reader);
   if (parts === null) return null;
-  if (parts.type === "physical") return mountDirectory(parts, reader);
+  if (parts.type === "physical") {
+    checkMount(parts, reader);
+    // Each file below the routes directory states its route ID, and is a file route.
+    return [];
+  }
   const route = routeFromParts(value, parts, parent, [...ancestors, value], reader);
   return route && [route];
 }
@@ -338,9 +328,9 @@ function treeExpressions(sourceFile: SourceFile, exportNames: readonly string[],
  * code: `problems` tells what is missing.
  */
 export function readVirtualRoutes(sourceFile: SourceFile, { exportNames }: VirtualRouteSource): VirtualRouteTree {
-  const reader: VirtualRouteReader = { constants: topLevelConstants(sourceFile), builders: builderBindings(sourceFile), problems: [] };
+  const reader: VirtualRouteReader = { constants: topLevelConstants(sourceFile), builders: namedImports(sourceFile, BUILDER_MODULES), problems: [] };
   const expressions = treeExpressions(sourceFile, exportNames, reader);
-    if (expressions.length === 0) addUnreadable(sourceFile.statements[0] ?? sourceFile, "an export", reader);
+  if (expressions.length === 0) addUnreadable(sourceFile.statements[0] ?? sourceFile, "an export", reader);
   const routes = expressions.flatMap((expression) => readRoute(expression, null, [], reader));
   return { routes, problems: reader.problems };
 }

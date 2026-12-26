@@ -1,5 +1,7 @@
 import {
   isIdentifier,
+  isImportDeclaration,
+  isNamedImports,
   isNoSubstitutionTemplateLiteral,
   isParenthesizedExpression,
   isPropertyAssignment,
@@ -10,6 +12,7 @@ import {
   type ObjectLiteralExpression,
   type PropertyAssignment,
   type ShorthandPropertyAssignment,
+  type SourceFile,
 } from "typescript/unstable/ast";
 
 export function visit(node: Node, action: (node: Node) => void): void {
@@ -46,4 +49,14 @@ export function propertyExpression(object: ObjectLiteralExpression | null, name:
   if (!item) return null;
   if (isPropertyAssignment(item)) return item.initializer;
   return isIdentifier(item.name) ? item.name : null;
+}
+
+/** Imported names by local name, for the named imports of a file from some modules. */
+export function namedImports(sourceFile: SourceFile, modules: ReadonlySet<string>): Map<string, string> {
+  return new Map(sourceFile.statements
+    .filter(isImportDeclaration)
+    .filter(({ moduleSpecifier }) => isStringLiteral(moduleSpecifier) && modules.has(moduleSpecifier.text))
+    .map(({ importClause }) => importClause?.namedBindings)
+    .flatMap((bindings) => (bindings && isNamedImports(bindings) ? [...bindings.elements] : []))
+    .map(({ name, propertyName: imported }) => [name.text, (imported ?? name).text] as const));
 }

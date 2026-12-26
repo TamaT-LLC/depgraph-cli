@@ -14,7 +14,6 @@ import {
   isJsxOpeningElement,
   isJsxSelfClosingElement,
   isNamedImports,
-  isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAccessExpression,
@@ -42,7 +41,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { literal, property, propertyExpression, propertyName, unwrap, visit } from "./tanstack-ast";
+import { literal, namedImports, property, propertyExpression, propertyName, unwrap, visit } from "./tanstack-ast";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
   isGeneratedParent,
@@ -257,17 +256,7 @@ function withBase(base: string, pattern: string): string {
 }
 
 function importBindings(sourceFile: SourceFile): Map<string, string> {
-  const bindings = new Map<string, string>();
-  for (const statement of sourceFile.statements) {
-    if (!isImportDeclaration(statement) || !isStringLiteral(statement.moduleSpecifier)
-      || !ROUTER_MODULES.has(statement.moduleSpecifier.text)) continue;
-    const named = statement.importClause?.namedBindings;
-    if (!named || !isNamedImports(named)) continue;
-    for (const element of named.elements) {
-      bindings.set(element.name.text, element.propertyName?.text ?? element.name.text);
-    }
-  }
-  return bindings;
+  return namedImports(sourceFile, ROUTER_MODULES);
 }
 
 function routeFactory(
@@ -439,7 +428,6 @@ function declaresCodeRoutes(relativePath: string, sourceFile: SourceFile): boole
   if (isTanStackRootFile(relativePath)) return false;
   return routeDeclarations(relativePath, sourceFile, importBindings(sourceFile)).some(({ kind }) => kind === "root" || kind === "code");
 }
-
 
 /** Whether a source declares routes outside the file-based tree. Virtual routes alone do not make a Start app. */
 function declaresRoutes(
@@ -714,9 +702,8 @@ export function collectTanStackRouterSemanticDelta(
     const cached = baseByPackage.get(owner.locator);
     if (cached) return cached;
     const rootEntry = input.repositoryEntries.find((entry) => (
-      isTanStackFileRoute(entry)
+      isTanStackRootEntry(entry)
       && input.ownerForPath(entry.relativeFile).locator === owner.locator
-      && isTanStackRootEntry(entry)
     ));
     const value = rootEntry?.pattern ?? basePath(input.sources, owner.relativePath);
     baseByPackage.set(owner.locator, value);
@@ -744,11 +731,12 @@ export function collectTanStackRouterSemanticDelta(
 
   // As for the parents in `discoverTanStack`, only the route files and the generated tree of one package corroborate
   // each other. The tree of the package around it also lists the routes of a nested package.
-  const packagePattern = (entry: RouteEntry): string => `${input.ownerForPath(entry.relativeFile).id}\0${entry.pattern}`;
+  const patternKey = (relativePath: string, pattern: string): string => `${input.ownerForPath(relativePath).id}\0${pattern}`;
+  const packagePattern = (entry: RouteEntry): string => patternKey(entry.relativeFile, entry.pattern);
   const sourcePatterns = new Set(input.repositoryEntries.filter(isTanStackFileRoute).map(packagePattern));
   /** A layout has the URL of its parent. A virtual route and the file route of its file are one route, and the file defines it. */
   const isNavigable = ({ type }: VirtualRoute, { pattern, relativePath }: SemanticRoute): boolean => (
-    type !== "layout" && !sourcePatterns.has(`${input.ownerForPath(relativePath).id}\0${pattern}`)
+    type !== "layout" && !sourcePatterns.has(patternKey(relativePath, pattern))
   );
   const generatedPatterns = new Set(input.repositoryEntries.filter(({ generated }) => generated).map(packagePattern));
   const fileRouteNode = (entry: RouteEntry, declaration: RouteDeclaration | null): GraphNode => {
