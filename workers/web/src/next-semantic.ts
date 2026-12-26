@@ -857,8 +857,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
             status === "candidates" ? "next-typechecker-import-binding-v1" : null,
             { typescript_site_key: raw?.key ?? "missing" },
           );
-          // A boundary is stated only for a certain target.
-          for (const target of status === "resolved" ? uniqueTargets : []) {
+          for (const target of uniqueTargets) {
             const targetPath = target.properties.source_path;
             if (typeof targetPath !== "string") continue;
             const targetMeta = metadataFor(targetPath);
