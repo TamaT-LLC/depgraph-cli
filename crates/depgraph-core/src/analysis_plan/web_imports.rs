@@ -73,7 +73,13 @@ fn template_of(text: &str) -> &str {
 
 /// Reads each call such as `import("./a")` on its own, up to the next one.
 fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
-    for loader in ["import.meta.glob", "import", "require"] {
+    for loader in [
+        "import.meta.glob",
+        "import",
+        "import.defer",
+        "import.source",
+        "require",
+    ] {
         let mut end = markup.len();
         for (start, _) in markup.rmatch_indices(loader) {
             let arguments = markup[start + loader.len()..].trim_start();
@@ -756,6 +762,15 @@ import Card from "./Card.astro";
                 "/src/root.ts?a=1&b=2"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_phase_imports_after_an_apostrophe_in_an_astro_template() -> Result<()> {
+        let imports = extract_astro(
+            r#"<p>Don't</p>{import.defer("./deferred")}{import.source('./source.wasm')}"#,
+        )?;
+        assert_eq!(imports, ["./deferred", "./source.wasm"]);
         Ok(())
     }
 
