@@ -422,6 +422,8 @@ test("observed stubs correlate to safe server functions, handlers, routes, middl
     delta.edges.filter((edge) => edge.kind === "uses_middleware" && edge.source === route.id).map((edge) => edge.target).sort(),
     [middleware.id, sameName.id].sort(),
   );
+  // The name joins them with the relations of the scan.
+  assert.deepEqual(delta.sites.filter(({ kind, source }) => kind === "uses_middleware" && source === route.id).map(({ specifier }) => specifier), ["auth", "auth"]);
   assert.ok(delta.edges.some((edge) => edge.kind === "emits" && edge.source === route.id));
   assert.ok(delta.edges.some((edge) => edge.kind === "emits" && edge.source === middleware.id));
   const generatedModuleRoles = new Set(delta.nodes

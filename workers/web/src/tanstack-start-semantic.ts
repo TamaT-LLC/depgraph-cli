@@ -500,7 +500,7 @@ export function collectTanStackStartSemanticDelta(
     if (!statement) return null;
     return definitionsIn(relativePath, statement)
       .filter(({ displayName }) => displayName === name)
-      .sort((left, right) => (left.endOffset - left.startOffset) - (right.endOffset - right.startOffset) || compareUtf8(left.key, right.key))[0] ?? null;
+      .sort((left, right) => (right.endOffset - right.startOffset) - (left.endOffset - left.startOffset) || compareUtf8(left.key, right.key))[0] ?? null;
   };
   /** The definitions around a node, from the inside out. */
   const containingDefinitions = (relativePath: string, node: Node): TypeScriptRawDefinition[] => {

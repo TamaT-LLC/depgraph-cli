@@ -1739,10 +1739,10 @@ export function buildTanStackStartObservedGraph(
       source.id,
       target.id,
       "uses_middleware",
-      // Files can declare middleware of the same name.
-      target.locator,
+      target.display_name,
       "server",
-      observedCondition("server", { "tanstack.start.middleware_chain": "build-correlated" }),
+      // Files can declare middleware of the same name.
+      observedCondition("server", { "tanstack.start.middleware_chain": "build-correlated", "tanstack.start.middleware": target.locator }),
       commonEvidence,
       input.provenance.profile_id,
     );

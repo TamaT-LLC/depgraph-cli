@@ -463,3 +463,14 @@ test("a layout with an ID and a path is no pathless layout, and each unread opti
   assert.deepEqual(middlewareScopes(model).filter((relation) => relation.includes("child")), ["/teams/child -> auth (route-inherited-layout)"]);
   assert.deepEqual(startWarnings(model).map(([code, file]) => [code, file]), Array(2).fill(["web.tanstack_start_server_handlers_unresolved", "src/router.ts"]));
 });
+
+test("a handler is the top-level function, not one inside it with the same name", async (context) => {
+  const model = await scanApp(context, {
+    "src/fn/list.ts": "export async function list() { const list = () => 1; return list(); }",
+    ...route("page", 'import { list } from "../fn/list";', "server: { handlers: { GET: list } }"),
+  });
+  const targets = model.edges.filter(({ kind, condition }) => kind === "handled_by" && JSON.stringify(condition).includes("server-route")).map(({ target }) => target);
+  const span = model.nodes.find(({ id }) => id === targets[0])?.properties.source_span as { start_column: number } | undefined;
+  assert.equal(targets.length, 1);
+  assert.equal(span?.start_column, 1);
+});
