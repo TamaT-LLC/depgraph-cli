@@ -727,7 +727,8 @@ function tanstackFilesystemRouteId(parts: string[]): string {
   return id || "/";
 }
 
-function tanstackRouteUrl(routeId: string): string {
+/** The URL of a file route. Pathless layouts and groups are in its route ID only. */
+export function tanStackRouteUrl(routeId: string): string {
   const segments = routeId.split("/")
     .filter((segment) => !segment.startsWith("_") && !/^\(.*\)$/u.test(segment))
     .map((segment) => segment.replace(/_$/u, ""));
@@ -859,7 +860,7 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
     const treeRouteId = tanstackTreeRouteId(rootMatch, relativeFile, exported, explicit[0]?.pattern);
     for (const item of patterns) {
       const routeId = item.evidence.detail === "source_route_literal" ? item.pattern : undefined;
-      const pattern = withBasePath(config.tanstackBasePath, routeId === undefined ? item.pattern : tanstackRouteUrl(routeId));
+      const pattern = withBasePath(config.tanstackBasePath, routeId === undefined ? item.pattern : tanStackRouteUrl(routeId));
       const routeEvidence = item.evidence.kind === "build"
         ? { ...item.evidence, kind: "source" as const, extractor: "tanstack-file-route-literal" }
         : item.evidence;

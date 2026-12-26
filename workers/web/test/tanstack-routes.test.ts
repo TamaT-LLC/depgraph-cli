@@ -679,3 +679,223 @@ test("virtual routes of a config are detected in the unit that emits the config"
   assert.deepEqual(detectedRoutes(units[1]!, [], "second"), []);
   assert.deepEqual(units.map((unit) => unit.files.map((file) => file.path)), [["src/a.ts", "vite.config.ts"], ["src/b.ts"]]);
 });
+
+/** Routes of the code tree as `id => URL`, or as the URL alone where the URL is the ID. */
+function codeRoutePositions(model: ScanModel): string[] {
+  return model.nodes.filter(({ properties }) => properties.route_kind === "tanstack-code-route")
+    .map(({ properties }) => [properties.route_id, properties.route_pattern].filter(Boolean).join(" => "))
+    .sort();
+}
+
+const tanstackDiagnostics = (model: ScanModel): string[] => (
+  model.diagnostics.map(({ code }) => code).filter((code) => code.startsWith("web.tanstack")).sort()
+);
+
+/** `source -> target` of the edges of one kind, by display name or file path. */
+function relations(model: ScanModel, kind: string): string[] {
+  const names = new Map(model.nodes.map(({ id, display_name: name, properties }) => [id, String(properties.path ?? name)]));
+  return [...new Set(model.edges.filter((edge) => edge.kind === kind && isSemantic(edge)).map((edge) => (
+    `${names.get(edge.source)} -> ${names.get(edge.target)}`.replaceAll(/tanstack-router:tanstack-code-(?:root-)?route:/gu, "")
+  )))].sort();
+}
+
+const codeRoutesOf = (...lines: string[]): Files => ({
+  "package.json": manifest("code"),
+  "src/main.tsx": [
+    'import { createRootRoute, createRoute, lazyRouteComponent, useNavigate } from "@tanstack/react-router";',
+    "const rootRoute = createRootRoute();",
+    ...lines,
+  ].join("\n"),
+});
+const postsRoutes = [
+  'const postsRoute = createRoute({ getParentRoute: () => rootRoute, path: "posts" });',
+  'const postsIndexRoute = createRoute({ getParentRoute: () => postsRoute, path: "/" });',
+  'const postRoute = createRoute({ getParentRoute: () => postsRoute, path: "/$postId" });',
+];
+
+test("nested addChildren registers the routes of an array and of an object", async (context) => {
+  for (const [label, registration] of Object.entries({
+    array: "rootRoute.addChildren([postsRoute.addChildren([postsIndexRoute, postRoute])]);",
+    object: "rootRoute.addChildren({ posts: postsRoute.addChildren({ postsIndexRoute, post: postRoute }) });",
+    "in two steps": "postsRoute.addChildren([postsIndexRoute, postRoute]); rootRoute.addChildren([postsRoute]);",
+    parenthesized: "(rootRoute).addChildren([(postsRoute.addChildren([postsIndexRoute, (postRoute)]))]);",
+  })) {
+    const model = await scanWhole(await project(context, codeRoutesOf(...postsRoutes, registration)));
+    // `routesById` of @tanstack/react-router 1.172.1 has the same URLs.
+    assert.deepEqual(codeRoutePositions(model), ["/posts", "/posts/", "/posts/$postId"], label);
+    assert.deepEqual(relations(model, "parent_route"), ["/posts -> /", "/posts/ -> /posts", "/posts/$postId -> /posts"], label);
+    assert.deepEqual(tanstackDiagnostics(model), [], label);
+  }
+});
+
+test("children that only running the code can tell stay unresolved", async (context) => {
+  for (const [label, children] of Object.entries({
+    spread: "[...routes]", "object spread": "{ ...routes }", map: "routes.map((route) => route)", "nested map": "[routes.map((route) => route)]",
+  })) {
+    const model = await scanWhole(await project(context, codeRoutesOf("declare const routes: any[];", `rootRoute.addChildren(${children});`)));
+    assert.deepEqual(relations(model, "parent_route"), ["/ -> Unresolved web dependency"], label);
+    assert.deepEqual(tanstackDiagnostics(model), ["web.tanstack_route_registration_unresolved"], label);
+  }
+});
+
+test("a pathless layout of a code tree adds its ID to the route ID and nothing to the URL", async (context) => {
+  const root = await project(context, {
+    ...codeRoutesOf(
+      'const layoutRoute = createRoute({ getParentRoute: () => rootRoute, id: "layout" });',
+      'const innerRoute = createRoute({ getParentRoute: () => layoutRoute, id: "inner" });',
+      'const homeRoute = createRoute({ getParentRoute: () => innerRoute, path: "/" });',
+      'const dashRoute = createRoute({ getParentRoute: () => innerRoute, path: "/dash" });',
+      "rootRoute.addChildren([layoutRoute.addChildren([innerRoute.addChildren([homeRoute, dashRoute])])]);",
+      'export function Nav() { const navigate = useNavigate(); navigate({ to: "/dash" }); }',
+    ),
+  });
+  const model = await scanWhole(root);
+  assert.deepEqual(codeRoutePositions(model), ["/layout => /", "/layout/inner => /", "/layout/inner/ => /", "/layout/inner/dash => /dash"]);
+  assert.deepEqual(relations(model, "navigates_to"), ["Nav -> /dash"]);
+  assert.deepEqual(tanstackDiagnostics(model), []);
+});
+
+test("code routes keep the base path in front of their URL", async (context) => {
+  const root = await project(context, {
+    ...codeRoutesOf(
+      ...postsRoutes,
+      'const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });',
+      "rootRoute.addChildren([homeRoute, postsRoute.addChildren([postsIndexRoute, postRoute])]);",
+    ),
+    "vite.config.ts": 'export default { basepath: "/base" };',
+  });
+  assert.deepEqual(codeRoutePositions(await scanWhole(root)), ["/base", "/base/posts", "/base/posts/", "/base/posts/$postId"]);
+});
+
+test("a navigation to a code route with an index route has both as candidates", async (context) => {
+  const model = await scanWhole(await project(context, codeRoutesOf(
+    ...postsRoutes,
+    'const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });',
+    "rootRoute.addChildren([homeRoute, postsRoute.addChildren([postsIndexRoute, postRoute])]);",
+    'export function Nav() { const navigate = useNavigate(); navigate({ to: "/posts" }); navigate({ to: "/" }); }',
+  )));
+  const targets = model.edges.filter((edge) => edge.kind === "navigates_to").map((edge) => model.nodes.find(({ id }) => id === edge.target)?.display_name);
+  assert.deepEqual(targets.sort(), [
+    "tanstack-router:tanstack-code-root-route:/", "tanstack-router:tanstack-code-route:/",
+    "tanstack-router:tanstack-code-route:/posts", "tanstack-router:tanstack-code-route:/posts/",
+  ]);
+});
+
+test("a route mask is read although the route that it names has an index route", async (context) => {
+  const model = await scanWhole(await project(context, codeRoutesOf(
+    'import { createRouteMask } from "@tanstack/react-router";',
+    ...postsRoutes,
+    "const routeTree = rootRoute.addChildren([postsRoute.addChildren([postsIndexRoute, postRoute])]);",
+    'export const mask = createRouteMask({ routeTree, from: "/posts", to: "/posts/$postId" });',
+  )));
+  assert.deepEqual(model.sites.filter((site) => site.kind === "masks_to").map((site) => [site.specifier, site.resolution_status]), [
+    ["/posts/$postId", "resolved"],
+  ]);
+});
+
+test("a code route without a literal position is reported", async (context) => {
+  const model = await scanWhole(await project(context, codeRoutesOf(
+    "declare const segment: string; declare const common: any;",
+    'const dynamicRoute = createRoute({ getParentRoute: () => rootRoute, id: "dynamic", path: segment });',
+    "const emptyRoute = createRoute({ getParentRoute: () => rootRoute });",
+    'const spreadRoute = createRoute({ ...common, getParentRoute: () => rootRoute, id: "spread" });',
+    'const overriddenRoute = createRoute({ getParentRoute: () => rootRoute, path: "posts", ...common });',
+    'const loopRoute = createRoute({ getParentRoute: () => loopRoute, path: "loop" });',
+    "rootRoute.addChildren([dynamicRoute, emptyRoute, spreadRoute, overriddenRoute, loopRoute]);",
+  )));
+  assert.deepEqual(codeRoutePositions(model), []);
+  assert.deepEqual(tanstackDiagnostics(model), Array(5).fill("web.tanstack_route_pattern_unresolved"));
+});
+
+test("a route is linked to the module that it loads lazily", async (context) => {
+  const root = await project(context, {
+    ...codeRoutesOf(
+      'const lazyRoute = createRoute({ getParentRoute: () => rootRoute, path: "lazy" }).lazy(() => import("./lazy").then((d) => d.Route));',
+      'const dashRoute = createRoute({ getParentRoute: () => rootRoute, path: "dash", component: lazyRouteComponent(() => import("~/dash"), "Dash") });',
+      'const goneRoute = createRoute({ getParentRoute: () => rootRoute, path: "gone" }).lazy(() => import("./gone"));',
+      'const blankRoute = createRoute({ getParentRoute: () => rootRoute, path: "blank" }).lazy(() => import(""));',
+      'const eitherRoute = createRoute({ getParentRoute: () => rootRoute, path: "either" }).lazy(() => flag ? import("./lazy") : import("./dash"));',
+      'const laterRoute = createRoute({ getParentRoute: () => rootRoute, path: "later" });',
+      'rootRoute.addChildren([lazyRoute, dashRoute, goneRoute, blankRoute, eitherRoute, laterRoute.lazy(() => import("./lazy"))]);',
+    ),
+    "tsconfig.json": '{ "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }',
+    "src/lazy.tsx": 'import { createLazyRoute } from "@tanstack/react-router"; export const Route = createLazyRoute("/lazy")({ component: () => null });',
+    "src/dash.tsx": "export const Dash = () => null;",
+  });
+  const [unit] = await scanUnits(root, "semantic", 1_000);
+  for (const model of [await scanWhole(root), unit!]) {
+    assert.deepEqual(codeRoutePositions(model), ["/blank", "/dash", "/either", "/gone", "/later", "/lazy"]);
+    assert.deepEqual(relations(model, "loads"), [
+      "/blank -> Unresolved web dependency", "/dash -> src/dash.tsx", "/either -> src/dash.tsx", "/either -> src/lazy.tsx",
+      "/gone -> Unresolved web dependency", "/later -> src/lazy.tsx", "/lazy -> src/lazy.tsx",
+    ]);
+    assert.deepEqual(relations(model, "renders"), []);
+    // Each `import()` is a site of its own, whether one or all of them run.
+    const lazySites = model.sites.filter((site) => site.evidence[0]?.properties?.occurrence_kind === "tanstack_lazy_module");
+    assert.deepEqual(lazySites.map((site) => `${site.specifier} ${site.resolution_status}`).sort(), [
+      "./dash resolved", "./gone unresolved", "./lazy resolved", "./lazy resolved", "./lazy resolved", "<dynamic-import> unresolved", "~/dash resolved",
+    ]);
+  }
+});
+
+test("children chained to the call that creates a route are registered below it", async (context) => {
+  const model = await scanWhole(await project(context, {
+    "package.json": manifest("chained"),
+    "src/main.tsx": [
+      'import { createRootRoute, createRoute } from "@tanstack/react-router";',
+      'const aboutRoute = createRoute({ getParentRoute: () => rootRoute, path: "about" });',
+      "const rootRoute = createRootRoute().addChildren([aboutRoute]);",
+    ].join("\n"),
+  }));
+  assert.deepEqual(codeRoutePositions(model), ["/about"]);
+  assert.deepEqual(relations(model, "parent_route"), ["/about -> /"]);
+  assert.deepEqual(tanstackDiagnostics(model), []);
+});
+
+test("a route registered below two layouts keeps the one parent that it declares", async (context) => {
+  const model = await scanWhole(await project(context, codeRoutesOf(
+    "declare const flag: boolean;",
+    'const a = createRoute({ getParentRoute: () => rootRoute, path: "a" });',
+    'const b = createRoute({ getParentRoute: () => rootRoute, path: "b" });',
+    'const home = createRoute({ getParentRoute: () => a, path: "home" });',
+    "rootRoute.addChildren([(flag ? a.addChildren([home]) : b.addChildren([home]))]);",
+  )));
+  assert.deepEqual(tanstackDiagnostics(model), []);
+  assert.deepEqual(relations(model, "parent_route"), ["/a -> /", "/a/home -> /a", "/a/home -> /b", "/b -> /"]);
+  const declared = model.edges.filter((edge) => edge.evidence[0]?.properties?.occurrence_kind === "tanstack_declared_parent");
+  assert.equal(declared.length, 3);
+});
+
+test("a code route below a pathless file route has the URL of the file route in front", async (context) => {
+  const model = await scanWhole(await project(context, {
+    "package.json": manifest("mixed"),
+    "src/routes/__root.tsx": rootRoute,
+    "src/routes/_auth.settings.tsx": [
+      'import { createFileRoute, createRoute } from "@tanstack/react-router";',
+      'export const Route = createFileRoute("/_auth/settings")({});',
+      'const tabRoute = createRoute({ getParentRoute: () => Route, path: "/tab" });',
+      "Route.addChildren([tabRoute]);",
+    ].join("\n"),
+  }));
+  assert.deepEqual(codeRoutePositions(model), ["/_auth/settings/tab => /settings/tab"]);
+});
+
+test("two files that declare the same position do not discard the other routes", async (context) => {
+  const variant = (name: string): string => [
+    'import { createRoute } from "@tanstack/react-router"; import { rootRoute } from "./main";',
+    `const ${name}Page = () => null;`,
+    `export const ${name} = createRoute({ getParentRoute: () => rootRoute, path: "posts", component: ${name}Page });`,
+  ].join("\n");
+  const model = await scanWhole(await project(context, {
+    ...codeRoutesOf(
+      'import { newPosts } from "./new"; import { oldPosts } from "./old"; declare const flag: boolean;',
+      'const aboutRoute = createRoute({ getParentRoute: () => rootRoute, path: "about" });',
+      "rootRoute.addChildren([aboutRoute, flag ? newPosts : oldPosts]);",
+    ),
+    "src/new.tsx": variant("newPosts"),
+    "src/old.tsx": variant("oldPosts"),
+  }));
+  assert.deepEqual(codeRoutePositions(model), ["/about", "/posts"]);
+  assert.deepEqual(relations(model, "renders"), ["/posts -> newPostsPage", "/posts -> oldPostsPage"]);
+  assert.deepEqual(tanstackDiagnostics(model), []);
+});

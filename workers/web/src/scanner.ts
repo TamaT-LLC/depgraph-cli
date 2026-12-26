@@ -3665,6 +3665,18 @@ export async function scan(
       });
     }
   }
+  const tanStackSemanticInput = {
+    repositoryEntries: routeDiscovery.entries,
+    routeTree,
+    contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
+    sources: compilerSources,
+    definitions: nativeTypeScript.definitionGraph,
+    definitionNode: (key: string) => graph.typeScriptDefinitionNode(key),
+    fileNode: (relativePath: string) => graph.fileNodeByRelativePath(relativePath),
+    dependencies: nativeTypeScript.dependencyGraph,
+    ownerForPath,
+    unknownTarget: () => graph.unknownNode(),
+  };
   const tanstackRouterEntries = outputRouteEntries.filter((entry) => entry.framework === "tanstack-router");
   const tanstackRouterFiles = tanstackRouteFiles.get("tanstack-router");
   if (tanstackRouterFiles !== undefined) {
@@ -3672,19 +3684,11 @@ export async function scan(
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
         const result = collectTanStackRouterSemanticDelta({
+          ...tanStackSemanticInput,
           entries: tanstackRouterEntries,
-          repositoryEntries: routeDiscovery.entries,
-          routeTree,
-          contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
           framework: "tanstack-router",
           routeFiles: tanstackRouterFiles,
-          sources: compilerSources,
           sourceFiles: frameworkSourceFiles,
-          definitions: nativeTypeScript.definitionGraph,
-          definitionNode: (key) => graph.typeScriptDefinitionNode(key),
-          fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
-          ownerForPath,
-          unknownTarget: () => graph.unknownNode(),
         });
         mergeFrameworkResult("tanstack-router", result);
       } catch (error) {
@@ -3717,20 +3721,11 @@ export async function scan(
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
         const result = collectTanStackStartSemanticDelta({
+          ...tanStackSemanticInput,
           entries: tanstackStartEntries,
-          repositoryEntries: routeDiscovery.entries,
-          routeTree,
-          contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
           framework: "tanstack-start",
           routeFiles: tanstackStartFiles,
-          sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
-          definitions: nativeTypeScript.definitionGraph,
-          dependencies: nativeTypeScript.dependencyGraph,
-          definitionNode: (key) => graph.typeScriptDefinitionNode(key),
-          fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
-          ownerForPath,
-          unknownTarget: () => graph.unknownNode(),
         });
         mergeFrameworkResult("tanstack-start", result);
       } catch (error) {

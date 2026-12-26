@@ -16,6 +16,15 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `createRootRoute`、`createRootRouteWithContext`、`createRoute` をファイルの最上位の変数で宣言していれば、ファイルルートや設定ファイルの有無によらず TanStack Router を検出し、`addChildren` で登録したコードのルートを出します。これまでは、`vite.config.ts` があると `scan` が `worker-failure:web:malformed-protocol` と終了コード 4 で失敗し、モノレポでは無関係なパッケージの結果も残りませんでした。設定ファイルがないと、ルートも診断も出ませんでした。
 - 対象は、`package.json` で TanStack Router か TanStack Start に依存するパッケージです。判定に使うのは、`@tanstack/react-router` か `@tanstack/router-core` から名前を指定して import した関数だけです。`import * as` で取り込んだ関数は対象外で、別のパッケージの `createRoute` も同じです。テストのファイルも区別せず、そこにある `createRootRoute` もルートとして数えます。`@tanstack/react-start` に依存するパッケージでは、TanStack Start のルートとして出します。
-- 読み取れる登録の書き方は、これまでと同じです。`addChildren` の配列に、変数か三項演算子で並べたルートを読み取ります。配列の中で `postsRoute.addChildren([…])` と続けた `postsRoute`、`addChildren` にオブジェクトで渡した子、`.lazy()` を付けた `createRoute` は出しません。大きなパッケージを複数の解析単位に分けたときは、宣言と登録が別の単位にあるルートも出さず、登録されていないルートとして診断 `web.tanstack_route_declaration_unregistered` を出します。
+- 読み取れる登録の書き方は、下の「コード方式の TanStack Router で、入れ子の登録、遅延読み込み、URL を正しく読む」に書きます。大きなパッケージを複数の解析単位に分けたときは、宣言と登録が別の単位にあるルートは出さず、登録されていないルートとして診断 `web.tanstack_route_declaration_unregistered` を出します。
 - `virtualRouteConfig` をオブジェクトのリテラルで書いた設定だけがあるパッケージと、`vite.config.ts` があり `Link` だけを使うパッケージでも、同じ失敗が起きていました。前者は仮想ルートを出し、後者は TanStack Router の検出対象にしません。TanStack Start のパッケージでは、仮想ルートだけでは検出しません。
 - `virtualRouteConfig` の木は、`vite.config.ts` や `rsbuild.config.ts` のように、名前に `.config.` を含むファイルだけから読みます。これまでは、ほかのルートがあるパッケージで、説明用のコードなどに書いた同じ名前のプロパティからもルートを出していました。`build.mjs` のような名前のファイルに書いた木は、読まなくなります。
+
+## コード方式の TanStack Router で、入れ子の登録、遅延読み込み、URL を正しく読む
+
+- `rootRoute.addChildren([postsRoute.addChildren([postRoute])])` のような入れ子の登録と、`addChildren({ postRoute })` のようなオブジェクトの登録を読みます。これまでは、入れ子の要素とオブジェクトを実行時に決まる集合とみなし、未解決にしていました。ループ、`.map`、スプレッドで作る子は、これまでどおり未解決に残します。
+- コードのルートの URL を、TanStack Router と同じ規則でつなぎます。`/posts` の下の `path: "/$postId"` は `/$postId` ではなく `/posts/$postId` に、`path: "/"` は `/` ではなく `/posts/` になります。`id` だけのレイアウトは URL に出ず、その下の `path: "dash"` は `/layout/dash` ではなく `/dash` になります。
+- `createRoute({...})` に `.lazy(...)` や `.addChildren(...)` を続けて宣言したルートを出します。`.lazy()` と、`component` に直接書いた `lazyRouteComponent` が `import()` で読み込むファイルへは、ルートから `loads` の辺を出します。
+- `path` が文字列でないか、スプレッドで隠れているコードのルートは、`id` を URL の代わりに使わず、`web.tanstack_route_pattern_unresolved` として報告します。
+- URL が変わるコードのルートと、`id` を URL と区別する必要があるルートは、ノードの ID も変わります。それ以外のコードのルートの ID は変わりません。
+- コードのルートへの `navigates_to` は、`/posts` のように親とそのインデックスルートの URL が末尾の `/` だけで違うとき、ファイルルートと同じく両方を候補にします。`id` だけのレイアウトは候補に含めません。
