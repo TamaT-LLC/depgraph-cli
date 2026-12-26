@@ -3555,7 +3555,7 @@ export async function scan(
     ...nativeTypeScript.semanticSourceFiles,
     ...[...nativeTypeScript.frameworkContextSourceFiles].filter(([relativePath]) => frameworkConfigPaths.has(relativePath)),
   ]);
-  const tanstackRouteFiles = tanStackRouteFiles(outputRouteEntries, frameworkSourceFiles, ownerForPath);
+  const tanstackRouteFiles = tanStackRouteFiles(outputRouteEntries, routeDiscovery.virtualRouteSources, frameworkSourceFiles, ownerForPath);
   // What this scan or unit emits, and what the repository as a whole uses.
   const outputFrameworks = new Set([...outputRouteEntries.map((entry) => entry.framework), ...tanstackRouteFiles.keys()]);
   const detectedFrameworks = [...new Set([...routeDiscovery.frameworks, ...outputFrameworks])].sort(compareUtf8);
@@ -3665,14 +3665,21 @@ export async function scan(
       });
     }
   }
+  let discoveredFiles: ReadonlySet<string> | undefined;
   const tanStackSemanticInput = {
     repositoryEntries: routeDiscovery.entries,
     routeTree,
+    virtualRouteSources: routeDiscovery.virtualRouteSources,
     contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
     sources: compilerSources,
     definitions: nativeTypeScript.definitionGraph,
     definitionNode: (key: string) => graph.typeScriptDefinitionNode(key),
     fileNode: (relativePath: string) => graph.fileNodeByRelativePath(relativePath),
+    repositoryFileNode: (relativePath: string) => {
+      const absolute = path.resolve(root, relativePath);
+      discoveredFiles ??= new Set(allFiles.map((file) => path.resolve(file)));
+      return discoveredFiles.has(absolute) ? graph.fileNode(absolute) : null;
+    },
     dependencies: nativeTypeScript.dependencyGraph,
     ownerForPath,
     unknownTarget: () => graph.unknownNode(),

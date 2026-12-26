@@ -29,6 +29,10 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
   "FileRoute", "RootRoute", "rootRouteWithContext",
 ]);
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
+const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
+const PROPERTY_NAME_FOLLOWERS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.ColonToken]);
+/** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
+const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
 const COMMENT_KINDS: Kinds = new Set([SyntaxKind.SingleLineCommentTrivia, SyntaxKind.MultiLineCommentTrivia]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
@@ -115,6 +119,66 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
   const exported = exportedRouteVariable(tokens);
   if (!exported) return laterDeclaredRoute(tokens) ?? null;
   return exported.declarationIndex === null ? undefined : declaredRoute(tokens, exported.declarationIndex);
+}
+
+/** Where the value of `virtualRouteConfig` is. An inline value is in the config itself. */
+export type VirtualRouteConfigReference =
+  | { kind: "inline" }
+  /** A path that the config states, relative to the package. */
+  | { kind: "path"; path: string }
+  | { kind: "import"; specifier: string; exportName: string };
+
+/** The exported name behind a local name of an import clause. */
+function importedName(clause: readonly string[], localName: string): string | null {
+  // The name on the left of `as` is not a local one.
+  const index = clause.findLastIndex((text, position) => text === localName && clause[position + 1] !== "as");
+  if (index < 0) return null;
+  if (clause[index - 1] === "as") return clause[index - 2]!;
+  return index === 0 ? "default" : localName;
+}
+
+interface ImportClause {
+  start: number;
+  /** The index of the module specifier. */
+  end: number;
+}
+
+/** The clauses of `import a, { b as c } from "d"`. Other uses of the keyword bind no name. */
+function importClauses(tokens: Tokens): ImportClause[] {
+  return tokens.flatMap(({ kind }, index) => (
+    kind === SyntaxKind.ImportKeyword && !NO_IMPORT_CLAUSE.has(kindAt(tokens, index + 1))
+      ? [{ start: index + 1, end: indexAfter(tokens, index, SyntaxKind.FromKeyword) }]
+      : []
+  ));
+}
+
+function importReference(tokens: Tokens, clauses: readonly ImportClause[], variable: string): VirtualRouteConfigReference | undefined {
+  return clauses.flatMap(({ start, end }) => {
+    const exportName = importedName(tokens.slice(start, end - 1).map(({ text }) => text), variable);
+    return exportName === null ? [] : [{ kind: "import" as const, specifier: tokens[end]?.value ?? "", exportName }];
+  })[0];
+}
+
+function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], valueIndex: number): VirtualRouteConfigReference | undefined {
+  if (!VALUE_ENDS.has(kindAt(tokens, valueIndex + 1))) return undefined;
+  const path = literalOf(tokens[valueIndex]);
+  return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[valueIndex]!.text);
+}
+
+/** The property name, which can have quotes. */
+const VIRTUAL_ROUTE_CONFIG = /^(["']?)virtualRouteConfig\1$/u;
+
+/** Finds the values of `virtualRouteConfig` in a config file from its tokens. */
+export function readVirtualRouteConfigs(source: string): VirtualRouteConfigReference[] {
+  if (!source.includes("virtualRouteConfig")) return [];
+  const tokens = scanTypeScriptSyntaxTokens(source);
+  const clauses = importClauses(tokens);
+  const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
+  return tokens
+    .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
+    .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
+    .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property))
+    .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" });
 }
 
 /**

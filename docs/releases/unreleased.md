@@ -18,7 +18,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 対象は、`package.json` で TanStack Router か TanStack Start に依存するパッケージです。判定に使うのは、`@tanstack/react-router` か `@tanstack/router-core` から名前を指定して import した関数だけです。`import * as` で取り込んだ関数は対象外で、別のパッケージの `createRoute` も同じです。テストのファイルも区別せず、そこにある `createRootRoute` もルートとして数えます。`@tanstack/react-start` に依存するパッケージでは、TanStack Start のルートとして出します。
 - 読み取れる登録の書き方は、下の「コード方式の TanStack Router で、入れ子の登録、遅延読み込み、URL を正しく読む」に書きます。大きなパッケージを複数の解析単位に分けたときは、宣言と登録が別の単位にあるルートは出さず、登録されていないルートとして診断 `web.tanstack_route_declaration_unregistered` を出します。
 - `virtualRouteConfig` をオブジェクトのリテラルで書いた設定だけがあるパッケージと、`vite.config.ts` があり `Link` だけを使うパッケージでも、同じ失敗が起きていました。前者は仮想ルートを出し、後者は TanStack Router の検出対象にしません。TanStack Start のパッケージでは、仮想ルートだけでは検出しません。
-- `virtualRouteConfig` の木は、`vite.config.ts` や `rsbuild.config.ts` のように、名前に `.config.` を含むファイルだけから読みます。これまでは、ほかのルートがあるパッケージで、説明用のコードなどに書いた同じ名前のプロパティからもルートを出していました。`build.mjs` のような名前のファイルに書いた木は、読まなくなります。
+- `virtualRouteConfig` の木は、設定ファイルだけから読みます。これまでは、ほかのルートがあるパッケージで、説明用のコードなどに書いた同じ名前のプロパティからもルートを出していました。`build.mjs` や `vite.config.prod.ts` のような名前のファイルに書いた木は、読まなくなります。読む設定ファイルの名前は、下の「TanStack Router の仮想ルートを、公式の書き方で読む」に書きます。
 
 ## コード方式の TanStack Router で、入れ子の登録、遅延読み込み、URL を正しく読む
 
@@ -28,3 +28,13 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `path` が文字列でないか、スプレッドで隠れているコードのルートは、`id` を URL の代わりに使わず、`web.tanstack_route_pattern_unresolved` として報告します。
 - URL が変わるコードのルートと、`id` を URL と区別する必要があるルートは、ノードの ID も変わります。それ以外のコードのルートの ID は変わりません。
 - コードのルートへの `navigates_to` は、`/posts` のように親とそのインデックスルートの URL が末尾の `/` だけで違うとき、ファイルルートと同じく両方を候補にします。`id` だけのレイアウトは候補に含めません。
+
+## TanStack Router の仮想ルートを、公式の書き方で読む
+
+- `virtualRouteConfig` に `@tanstack/virtual-file-routes` の `rootRoute`、`route`、`index`、`layout` の呼び出しを書いた設定から、仮想ルートと親子を出します。対象は、パッケージの直下にある `vite.config`、`router.config`、`tanstack.config`、`rsbuild.config`、`rspack.config` です（拡張子は `js`、`jsx`、`ts`、`tsx`、`mjs`、`cjs`）。`vite.config.mts` と `webpack.config` は読みません。TanStack を使うパッケージでは、`rsbuild.config` と `rspack.config` の `routesDirectory`、`basepath`、`generatedRouteTree` も読むようになり、ファイルルートの URL が変わることがあります。値を同じファイルの定数や、相対パスで import した変数、ファイルのパス（`"./routes.ts"`）で書いてもかまいません。これまでは、オブジェクトのリテラルを直接書いたときだけ読み、ほかの書き方は診断も出さずに無視していました。
+- 仮想ルートの `file` を、設定ファイルの場所ではなく `routesDirectory` からの相対パスとして読みます。これまで出ていなかった、ルートから実際のファイルへの `loads` が出ます。ファイルが同じパッケージに見つからないときは、理由 `tanstack_virtual_route_file_not_in_package` の未解決な `loads` を残します。
+- 仮想ルートの URL を、TanStack の生成器と同じ規則でつなぎます。`/posts` の下の `/$postId` は `/$postId` ではなく `/posts/$postId` になります。`layout` と `(group)` は URL には出ず、ルート ID にだけ入ります。設定ごとに別のツリーを持てるように、仮想ルートのノードの ID には、ツリーを書いたファイルも入ります。このため、仮想ルートのノードの ID はすべて変わります。URL の先頭には、設定ファイルの `basepath` だけを付けます。`createRouter({ basepath })` の値は、仮想ルートのあるパッケージでは使いません。
+- 実行しないと決まらない値は、`web.static_config_unresolved` で報告します。読み取れたルートはそのまま出します。ツリーを関数に渡したり別の変数を通したりして書き換える設定と、import したツリーを設定ファイルの中で書き換える設定は検出できず、書き換える前のルートを出します。1 つのパッケージに `routesDirectory` や `basepath` の違うルーターがいくつもあるときも、区別せず 1 つの値を使います。
+- `createRootRoute` の結果を `Route` としてエクスポートするファイルは、ルート全体の親になるとき、名前が `__root` でなくても URL を `/` にします。これまで `root.tsx` は `/root` になっていました。該当するファイルがパッケージに 2 つ以上あるときは、パスの順で最初の 1 つだけを `/` にします。`__virtual.ts` はルートとして数えません。この 2 つで、生成済みツリーとの `web.tanstack_route_tree_drift` の警告が減ります。
+- `physical` と `__virtual.ts` の中のルートは、仮想ルートとしては出しません。中のファイルが自分のルート ID を書いているので、ファイルルートとして出ます。`physical` のディレクトリが `routesDirectory` の外にあるときと、名前が `-` で始まるときは、中のルートを出さず、`web.static_config_unresolved` で報告します。
+- 別のパッケージにあるツリーのファイルは読まず、`web.static_config_unresolved` で報告します。下のディレクトリにある設定と、`tsr.config.json`、TanStack Start の設定の `virtualRouteConfig` は読みません。

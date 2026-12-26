@@ -1872,7 +1872,8 @@ function extensionlessFileCandidates(clean: string, includeDirectoryIndex: boole
   ];
 }
 
-function fileBaseCandidates(
+/** The files that a module path can name, the preferred one first. */
+export function fileBaseCandidates(
   base: string,
   includeDirectoryIndex = true,
   stripSpecifierSuffix = true,
