@@ -3838,6 +3838,7 @@ export class ModuleResolver {
     return {
       status: "candidates",
       precision: "overapprox",
+      mayHaveOtherTargets: resolutions.some(({ mayHaveOtherTargets }) => mayHaveOtherTargets),
       targets,
       targetConditions,
       reason: reasons.join(",") || "workspace_and_external_package_candidates",
