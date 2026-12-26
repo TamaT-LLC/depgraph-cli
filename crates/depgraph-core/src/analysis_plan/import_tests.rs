@@ -267,8 +267,14 @@ fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() ->
     write(temp.path(), "src/scripts/shared.js", "export {};\n")?;
     write(
         temp.path(),
+        "packages/docs/src/panel/package.json",
+        r#"{"name":"@site/panel","main":"lib/panel.ts"}"#,
+    )?;
+    write(temp.path(), "src/panel.ts", "export {};\n")?;
+    write(
+        temp.path(),
         "packages/docs/src/pages/index.astro",
-        "<p>Don't</p>\n<script src=\"/src/scripts/entry.js?v=1\"></script>\n<script src=\"/src/scripts/shared.js\"></script>\n",
+        "<p>Don't</p>\n<script src=\"/src/scripts/entry.js?v=1\"></script>\n<script src=\"/src/scripts/shared.js\"></script>\n<script>import \"/src/panel\";</script>\n",
     )?;
     write(
         temp.path(),
@@ -318,9 +324,15 @@ fn astro_scripts_keep_project_root_paths_and_ambiguous_packages_in_the_plan() ->
     let entry = references(pages, "/src/scripts/entry.js?v=1");
     assert_eq!(entry.len(), 1);
     assert_eq!(entry[0].target_unit_id.as_ref(), Some(&docs));
-    let shared = references(pages, "/src/scripts/shared.js");
-    assert_eq!(shared.len(), 1);
-    assert_eq!(shared[0].resolution, AnalysisDependencyResolution::Unknown);
+    for specifier in ["/src/scripts/shared.js", "/src/panel"] {
+        let uncertain = references(pages, specifier);
+        assert_eq!(uncertain.len(), 1, "{specifier}");
+        assert_eq!(
+            uncertain[0].resolution,
+            AnalysisDependencyResolution::Unknown,
+            "{specifier}"
+        );
+    }
     let duplicate = references(executable(&plan, "packages/docs"), "@site/duplicate");
     assert_eq!(duplicate.len(), 1);
     assert_eq!(

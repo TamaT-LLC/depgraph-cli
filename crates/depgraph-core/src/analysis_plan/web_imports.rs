@@ -342,7 +342,9 @@ fn skip_white_space(text: &str, at: &mut usize) {
 fn skip_to_closing_tag(text: &str, at: &mut usize, name: &str) {
     let rest = &text[*at..];
     let end = rest.match_indices("</").find(|(start, _)| {
-        rest.get(start + 2..start + 2 + name.len())
+        let tag = &rest[start + 2..];
+        tag.split(ends_name)
+            .next()
             .is_some_and(|closed| closed.eq_ignore_ascii_case(name))
     });
     *at = end.map_or(text.len(), |(start, _)| *at + start);
@@ -666,6 +668,9 @@ fn regex_can_start(tokens: &[Token<'_>], before: &str, after: &str, elements: El
     match tokens.last() {
         None => true,
         Some(Token::Word(_)) if matches!(tokens, [.., Token::Punct(b'.'), _]) => false,
+        // An operator, unless it is the last property of a tag such as `<Fade in />`
+        // or the name of a value that is divided.
+        Some(Token::Word("in" | "instanceof" | "of")) => !after.starts_with(['>', ' ']),
         Some(Token::Punct(b')')) => ends_statement_head(tokens),
         // A statement after a block, but not the end of a tag such as `<a b={c} />`.
         Some(Token::Punct(b'}')) => {
@@ -974,6 +979,8 @@ if (ready) { start() }
 start()
 !/'/.test(a) && import("./after-line");
 if (ready) !/'/.test(a) && import("./after-negation");
+const html = "</SCRIPTING>"; import "./after-closing-text";
+for (const c of /'/.exec(d)) f(c); const has = "a" in /'/; import("./after-operator");
 const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./after-member");
 </script>
 <style>a { content: "{" }</STYLE>
@@ -1032,6 +1039,7 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
                 "./after-block",
                 "./after-block-line",
                 "./after-brace",
+                "./after-closing-text",
                 "./after-comment",
                 "./after-condition",
                 "./after-directory.ts",
@@ -1040,6 +1048,7 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
                 "./after-line",
                 "./after-member",
                 "./after-negation",
+                "./after-operator",
                 "./after-parameter",
                 "./after-pattern",
                 "./after-regex",

@@ -2985,10 +2985,15 @@ fn project_root_import_owner(
         })
         .chain([REPOSITORY_ROOT])
         .filter_map(|directory| join_relative(directory, relative))
-        .filter_map(|candidate| web_resolution::source_owner(&candidate, files, units));
+        .filter_map(|candidate| {
+            let owner = web_resolution::source_owner(&candidate, files, units);
+            // The manifest of a directory names its entry, which the plan does not read.
+            let has_manifest = files.contains_key(&format!("{candidate}/package.json"));
+            (owner.is_some() || has_manifest).then_some(owner)
+        });
     let owner = owners.next()?;
-    Some(if owners.all(|other| other == owner) {
-        (Some(owner), AnalysisDependencyResolution::Resolved)
+    Some(if owner.is_some() && owners.all(|other| other == owner) {
+        (owner, AnalysisDependencyResolution::Resolved)
     } else {
         (None, AnalysisDependencyResolution::Unknown)
     })
