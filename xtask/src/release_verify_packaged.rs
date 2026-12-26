@@ -950,10 +950,12 @@ fn verify_packaged_build_evidence(
         let store = verify_root.join(format!("build-{adapter}.db"));
         fs::copy(base_store, &store)?;
         let project = fixture.join("apps").join(app);
-        let deterministic_project =
+        // A build is accepted only inside the root its Store was scanned from, so
+        // the second checkout carries the whole fixture and gets its own scan.
+        let second_checkout =
             framework_capability.map(|_| verify_root.join(format!("build-{adapter}-checkout-two")));
-        if let Some(second_project) = &deterministic_project {
-            copy_directory(&project, second_project)?;
+        if let Some(second_checkout) = &second_checkout {
+            copy_directory(fixture, second_checkout)?;
         }
         let baseline_name = format!("build-{adapter}-baseline");
         if framework_capability.is_some() {
@@ -1073,8 +1075,8 @@ fn verify_packaged_build_evidence(
 
         let mut deterministic_outputs = None;
         let mut deterministic_store = None;
-        if let (Some(capability), Some(second_project)) =
-            (framework_capability, deterministic_project.as_ref())
+        if let (Some(capability), Some(second_checkout)) =
+            (framework_capability, second_checkout.as_ref())
         {
             let target_name = format!("build-{adapter}-target");
             create_packaged_snapshot(executable, &store, &target_name)?;
@@ -1091,8 +1093,9 @@ fn verify_packaged_build_evidence(
             )?;
 
             let second_store = verify_root.join(format!("build-{adapter}-checkout-two.db"));
-            fs::copy(base_store, &second_store)?;
-            let second = run_packaged_build(executable, &second_store, second_project, adapter)?;
+            verify_packaged_scan(executable, &second_store, second_checkout, "web")?;
+            let second_project = second_checkout.join("apps").join(app);
+            let second = run_packaged_build(executable, &second_store, &second_project, adapter)?;
             let second_export = packaged_web_export_json(executable, &second_store)?;
             let mut first_graph = graph.clone();
             let mut second_graph = second_export["graph"].clone();
@@ -1125,7 +1128,7 @@ fn verify_packaged_build_evidence(
         }
 
         let completed_graph = graph.clone();
-        let failed_project = verify_root.join(format!("failed-build-{adapter}"));
+        let failed_project = fixture.join("apps").join(format!("failed-build-{adapter}"));
         copy_directory(&project, &failed_project)?;
         let failure_entrypoint = if adapter == "rust" {
             failed_project.join("build.rs")
@@ -1160,11 +1163,12 @@ fn verify_packaged_build_evidence(
         if retained["graph"] != completed_graph {
             bail!("packaged {adapter} failed build replaced the last completed graph");
         }
+        fs::remove_dir_all(&failed_project)?;
     }
 
     let timeout_store = verify_root.join("build-timeout.db");
     fs::copy(base_store, &timeout_store)?;
-    let timeout_project = verify_root.join("timed-out-build-next");
+    let timeout_project = fixture.join("apps/timed-out-build-next");
     copy_directory(&fixture.join("apps/next-app"), &timeout_project)?;
     let package_path = timeout_project.join("package.json");
     let mut package: Value = serde_json::from_slice(&fs::read(&package_path)?)?;
@@ -1187,6 +1191,7 @@ fn verify_packaged_build_evidence(
     {
         bail!("packaged build timeout gate did not stop the supervised process tree");
     }
+    fs::remove_dir_all(&timeout_project)?;
 
     for secret in [
         "NEXT_BUILD_FIXTURE_SECRET",
