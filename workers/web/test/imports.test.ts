@@ -2205,6 +2205,7 @@ test("pnpm importers link to the packages of the workspace", async (context) => 
     ["catalog:", "catalog:", "link:../../nested/lib", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
     ["catalog:", "catalog:", "link:../other", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
     ["catalog:", "catalog:", "link:../gone", [], missing],
+    ["catalog:", "catalog:", "link:../other/dist", [], missing],
     ["^1.0.0", "^1.0.0", "link:../moved", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
     ["catalog:", "catalog:", "link:../../../outside", [], missing],
     // An archive is an instance of the lockfile.
@@ -2215,7 +2216,6 @@ test("pnpm importers link to the packages of the workspace", async (context) => 
     ["^2.0.0", "^1.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
     // `publishConfig.directory` links to a directory inside the package.
     ["^1.0.0", "^1.0.0", "link:../lib/dist", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
-    ["catalog:", "catalog:", "link:../other/dist", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       name: "lib",

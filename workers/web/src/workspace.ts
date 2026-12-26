@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isWithinRoot, readUtf8, normalizeRelative } from "./fs";
+import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
@@ -462,24 +462,17 @@ function linkedPackageSelection(
 }
 
 /**
- * Whether a package can explain a link to a directory without one: it moved after
- * the lockfile was written, or publishes that directory. Any path is inside the
- * root and, often, inside the owner.
+ * The selection for a `link:` to a directory without a package. A package of that
+ * name leaves the choice to the other rules: it can publish the directory, or have
+ * moved after the lockfile was written.
  */
-function explainsMissingLink(record: PackageRecord, { owner, name }: InstallRequest, directory: string): boolean {
-  if (record.workspaceRoot !== owner.workspaceRoot) return false;
-  return record.name === name
-    || (record !== owner && record.relativePath !== record.workspaceRoot && isWithinRoot(record.absolutePath, directory));
-}
-
-/** The selection for a `link:` to a directory without a package, unless the other rules can find one. */
 function missingLinkSelection(
   packages: readonly PackageRecord[],
-  request: InstallRequest,
+  { owner, name }: InstallRequest,
   version: string,
-  directory: string,
 ): PackageInstallSelection | null {
-  if (!version.startsWith("link:") || packages.some((record) => explainsMissingLink(record, request, directory))) return null;
+  const isNamed = packages.some((record) => record.name === name && record.workspaceRoot === owner.workspaceRoot);
+  if (!version.startsWith("link:") || isNamed) return null;
   return {
     workspacePackages: [],
     externalInstances: [],
@@ -515,7 +508,7 @@ function lockedSelection(
   if (directory === undefined) return installed;
   const linked = packageAt(workspace, directory);
   return linked === undefined
-    ? installed ?? missingLinkSelection(workspace.packages, request, imported.version, directory)
+    ? installed ?? missingLinkSelection(workspace.packages, request, imported.version)
     : linkedPackageSelection(linked, request, imported, reason, installed);
 }
 
