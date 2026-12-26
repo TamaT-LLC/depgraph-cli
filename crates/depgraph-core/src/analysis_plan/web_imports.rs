@@ -198,20 +198,30 @@ pub(super) struct ModuleReferences {
 }
 
 pub(super) fn extract_module_references(text: &str) -> Result<ModuleReferences> {
-    let mut references = ModuleReferences::default();
-    collect_module_references(text, &mut references)?;
-    Ok(references)
+    module_references_in([text])
+}
+
+/// Text between JSX tags can have a quote, as Astro markup can.
+pub(super) fn extract_jsx_module_references(text: &str) -> Result<ModuleReferences> {
+    let calls = REFERENCE_CALLEES
+        .iter()
+        .flat_map(|callee| calls(text, callee));
+    module_references_in(std::iter::once(text).chain(calls))
 }
 
 pub(super) fn extract_astro_module_references(text: &str) -> Result<ModuleReferences> {
+    module_references_in(astro_code(text, &astro_template(text), &REFERENCE_CALLEES))
+}
+
+fn module_references_in<'a>(parts: impl IntoIterator<Item = &'a str>) -> Result<ModuleReferences> {
     let mut references = ModuleReferences::default();
-    let callees = [&NEW_URL[..], &IMPORT_META_RESOLVE, &REQUIRE_RESOLVE];
-    for code in astro_code(text, &astro_template(text), &callees) {
-        collect_module_references(code, &mut references)?;
+    for part in parts {
+        collect_module_references(part, &mut references)?;
     }
     Ok(references)
 }
 
+const REFERENCE_CALLEES: [&[&str]; 3] = [&NEW_URL, &IMPORT_META_RESOLVE, &REQUIRE_RESOLVE];
 const NEW_URL: [&str; 3] = ["new", "URL", "("];
 const IMPORT_META_RESOLVE: [&str; 6] = ["import", ".", "meta", ".", "resolve", "("];
 const REQUIRE_RESOLVE: [&str; 4] = ["require", ".", "resolve", "("];

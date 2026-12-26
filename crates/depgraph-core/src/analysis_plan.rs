@@ -3012,24 +3012,18 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
-    let (imports, references) = if path.ends_with(".astro") {
-        (
-            web_imports::extract_astro(&text)?,
-            web_imports::extract_astro_module_references(&text)?,
-        )
-    } else if [".vue", ".svelte", ".mdx", ".html"]
-        .iter()
-        .any(|suffix| path.ends_with(suffix))
-    {
-        // The Web worker reads no code in these files.
-        (web_imports::extract(&text)?, Default::default())
-    } else {
-        (
-            web_imports::extract(&text)?,
-            web_imports::extract_module_references(&text)?,
-        )
+    let extension = path.rsplit_once('.').map(|(_, extension)| extension);
+    let imports = match extension {
+        Some("astro") => web_imports::extract_astro(&text)?,
+        _ => web_imports::extract(&text)?,
     };
-    let web_imports::ModuleReferences { modules, urls } = references;
+    let web_imports::ModuleReferences { modules, urls } = match extension {
+        Some("astro") => web_imports::extract_astro_module_references(&text)?,
+        Some("tsx" | "jsx") => web_imports::extract_jsx_module_references(&text)?,
+        // The Web worker reads no code in these files.
+        Some("vue" | "svelte" | "mdx" | "html") => Default::default(),
+        _ => web_imports::extract_module_references(&text)?,
+    };
     // `MAX_IMPORTS_PER_FILE` does not apply: a generated list of assets can be long.
     let modules = modules.into_iter().flat_map(|module| {
         if !module.starts_with('.') {

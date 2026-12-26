@@ -1194,9 +1194,19 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
         temp.path(),
         "web/packages/app/src/view.tsx",
         r#"
-        export const View = () => <p>Don't wait {require.resolve("lib/after-text")}</p>;
+        export const View = () => <p>Don't `wait` ` {require.resolve('lib/after-text')}</p>;
         export const Wide = () => <a class="
             wide" href={require.resolve("lib/after-attribute")} />;
+        "#,
+    )?;
+    write(
+        temp.path(),
+        "web/packages/app/src/lazy.tsx",
+        r#"
+        export const Text = () => <p>Don't wait</p>;
+        export const lazy = <a class="
+            wide" onClick={() => import("lib/after-line")} />;
+        export const End = () => <p>That's it</p>;
         "#,
     )?;
     write(
@@ -1228,6 +1238,7 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
             ("../../my lib/src/worker.ts", Some(&my_lib.id)),
             ("./beside.ts", Some(&app.id)),
             ("lib/after-attribute", Some(&lib.id)),
+            ("lib/after-line", Some(&lib.id)),
             ("lib/after-text", Some(&lib.id)),
             ("lib/assets/", Some(&lib.id)),
             ("lib/astro-template", Some(&lib.id)),
