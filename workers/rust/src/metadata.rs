@@ -2,8 +2,8 @@ use crate::{
     cargo_mirror::{CargoInputMirror, DocumentIndex},
     manifest::{
         Dependency, DependencyKind, ManifestDocument, Package, Target, dependency_condition,
-        non_member_packages, normalize_feature_map, normalize_path, package_feature_resolver,
-        slash_path, workspace_build_settings,
+        is_library_kind, non_member_packages, normalize_feature_map, normalize_path,
+        package_feature_resolver, slash_path, workspace_build_settings,
     },
     toolchain::RustToolchainCommands,
 };
@@ -427,7 +427,8 @@ impl CargoMetadata {
                 let proc_macro = target.kind.iter().any(|kind| kind == "proc-macro")
                     || target.crate_types.iter().any(|kind| kind == "proc-macro");
                 let kind = canonical_target_kind(&target.kind, &target.crate_types);
-                let mut required_features = if kind == "lib" {
+                // Cargo does not apply `required-features` to library targets.
+                let mut required_features = if is_library_kind(&kind) {
                     Vec::new()
                 } else {
                     target.required_features
@@ -436,7 +437,7 @@ impl CargoMetadata {
                 required_features.dedup();
                 let test = target
                     .test
-                    .unwrap_or(matches!(kind.as_str(), "lib" | "bin" | "test"));
+                    .unwrap_or(is_library_kind(&kind) || matches!(kind.as_str(), "bin" | "test"));
                 targets.push(Target {
                     name: target.name,
                     kind,

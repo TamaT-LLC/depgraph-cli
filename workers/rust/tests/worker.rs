@@ -4349,6 +4349,969 @@ fn repeated_sysroot_generic_function_calls_keep_identical_resolution() {
     assert_eq!(drop_calls[0].target_ids, drop_calls[1].target_ids);
 }
 
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (rel_path, text) in files {
+        let path = root.join(rel_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+fn node_locator<'a>(result: &'a depgraph_rust_worker::ScanResult, id: &str) -> &'a str {
+    let node = result.nodes.iter().find(|node| node.id == id);
+    node.expect("node").locator.as_str()
+}
+
+/// Every out-of-line `mod` declaration as `file: specifier -> targets`.
+fn module_declarations(result: &depgraph_rust_worker::ScanResult) -> Vec<String> {
+    let mut declarations: Vec<_> = result
+        .sites
+        .iter()
+        .filter(|site| site.kind == "module_declaration")
+        .map(|site| {
+            let mut targets: Vec<_> = site
+                .target_ids
+                .iter()
+                .map(|id| node_locator(result, id))
+                .collect();
+            targets.sort_unstable();
+            format!(
+                "{}: {} -> {}",
+                site.evidence[0].path.as_deref().expect("evidence path"),
+                site.specifier,
+                targets.join(" | ")
+            )
+        })
+        .collect();
+    declarations.sort();
+    declarations
+}
+
+#[test]
+fn issue_794_module_files_follow_how_rustc_loaded_the_declaring_file() {
+    let temp = tempfile::tempdir().unwrap();
+    // `cargo check --all-targets` accepts these files.
+    write_files(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/app.rs\"\n",
+            ),
+            (
+                "src/app.rs",
+                r##"pub mod r#type;
+pub mod a;
+#[path = "plat/unix.rs"] pub mod plat;
+pub mod inl { #[path = "p.rs"] pub mod p; pub mod r#plain; }
+#[path = "moved"] pub mod inline_dir { pub mod m; }
+pub mod deep;
+pub fn calls() { r#type::t(); plat::inner::i(); inl::p::p(); inline_dir::m::m(); deep::lib::leaf::leaf(); }
+"##,
+            ),
+            ("src/type.rs", "pub fn t() {}\n"),
+            (
+                "src/a.rs",
+                r##"pub mod inl { #[path = "q.rs"] pub mod q; }
+#[path = "beside_a.rs"] pub mod beside;
+#[path = "a_moved"] pub mod inline_dir { pub mod n; }
+"##,
+            ),
+            ("src/a/inl/q.rs", "pub fn q() {}\n"),
+            ("src/beside_a.rs", "pub fn b() {}\n"),
+            ("src/a_moved/n.rs", "pub fn n() {}\n"),
+            ("src/inl/p.rs", "pub fn p() {}\n"),
+            ("src/inl/plain.rs", "pub fn p() {}\n"),
+            ("src/moved/m.rs", "pub fn m() {}\n"),
+            ("src/plat/unix.rs", "pub mod inner;\n"),
+            ("src/plat/inner.rs", "pub fn i() {}\n"),
+            ("src/deep/mod.rs", "pub mod lib;\n"),
+            ("src/deep/lib.rs", "pub mod leaf;\n"),
+            ("src/deep/lib/leaf.rs", "pub fn leaf() {}\n"),
+            // The file that a rule based on the file name would choose.
+            ("src/deep/leaf.rs", "pub fn wrong() {}\n"),
+            (
+                "src/bin/tool.rs",
+                "mod helper;\nfn main() { helper::h(); }\n",
+            ),
+            ("src/bin/helper/mod.rs", "pub fn h() {}\n"),
+            (
+                "tests/api.rs",
+                "mod common;\n#[test] fn t() { common::setup(); }\n",
+            ),
+            (
+                "tests/common/mod.rs",
+                "pub fn setup() { app::r#type::t(); }\n",
+            ),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        module_declarations(&result),
+        [
+            "src/a.rs: beside_a.rs -> file:src/beside_a.rs",
+            "src/a.rs: n -> file:src/a_moved/n.rs",
+            "src/a.rs: q.rs -> file:src/a/inl/q.rs",
+            "src/app.rs: a -> file:src/a.rs",
+            "src/app.rs: deep -> file:src/deep/mod.rs",
+            "src/app.rs: m -> file:src/moved/m.rs",
+            "src/app.rs: p.rs -> file:src/inl/p.rs",
+            "src/app.rs: plain -> file:src/inl/plain.rs",
+            "src/app.rs: plat/unix.rs -> file:src/plat/unix.rs",
+            "src/app.rs: type -> file:src/type.rs",
+            "src/bin/tool.rs: helper -> file:src/bin/helper/mod.rs",
+            "src/deep/lib.rs: leaf -> file:src/deep/lib/leaf.rs",
+            "src/deep/mod.rs: lib -> file:src/deep/lib.rs",
+            "src/plat/unix.rs: inner -> file:src/plat/inner.rs",
+            "tests/api.rs: common -> file:tests/common/mod.rs",
+        ]
+    );
+    let missing_owners: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "RUST_HIR_SEMANTIC_MODULE_OWNER_MISSING")
+        .collect();
+    assert!(missing_owners.is_empty(), "{missing_owners:?}");
+    let resolved_calls = result
+        .sites
+        .iter()
+        .filter(|site| site.kind == "call" && site.resolution_status == ResolutionStatus::Resolved)
+        .fold(BTreeMap::new(), |mut counts, site| {
+            let path = site.evidence[0].path.as_deref().expect("evidence path");
+            *counts.entry(path).or_insert(0) += 1;
+            counts
+        });
+    assert_eq!(
+        resolved_calls,
+        BTreeMap::from([("src/app.rs", 5), ("src/bin/tool.rs", 1)])
+    );
+}
+
+#[test]
+fn issue_794_a_file_used_as_root_and_module_keeps_both_candidates() {
+    let temp = tempfile::tempdir().unwrap();
+    write_files(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/tool.rs\"\n",
+            ),
+            ("src/lib.rs", "pub mod tool;\n"),
+            ("src/tool.rs", "mod part;\npub fn main() {}\n"),
+            ("src/part.rs", "pub fn of_root() {}\n"),
+            ("src/tool/part.rs", "pub fn of_module() {}\n"),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        module_declarations(&result),
+        [
+            "src/lib.rs: tool -> file:src/tool.rs",
+            "src/tool.rs: part -> file:src/part.rs | file:src/tool/part.rs",
+        ]
+    );
+    let shared = result
+        .sites
+        .iter()
+        .find(|site| site.kind == "module_declaration" && site.specifier == "part")
+        .expect("shared declaration");
+    assert_eq!(shared.resolution_status, ResolutionStatus::Candidates);
+}
+
+#[test]
+fn issue_794_paths_through_a_raw_module_name_reach_its_file() {
+    let temp = tempfile::tempdir().unwrap();
+    write_files(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod r#type;\npub mod r#match { pub mod arm; }\npub mod user;\n",
+            ),
+            ("src/type.rs", "pub struct Foo;\n"),
+            ("src/match/arm.rs", "pub struct Arm;\n"),
+            (
+                "src/user.rs",
+                "use crate::r#type::Foo;\nuse crate::r#match::arm::Arm;\npub fn f(_: Foo, _: Arm) {}\n",
+            ),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    let imported_file = |specifier: &str| {
+        let site = result
+            .sites
+            .iter()
+            .find(|site| {
+                site.specifier == specifier && site.evidence[0].kind == EvidenceKind::Source
+            })
+            .unwrap_or_else(|| panic!("missing source import {specifier}"));
+        assert_eq!(site.resolution_status, ResolutionStatus::Resolved);
+        node_locator(&result, &site.target_ids[0])
+    };
+    assert_eq!(imported_file("crate::r#type::Foo"), "file:src/type.rs");
+    assert_eq!(
+        imported_file("crate::r#match::arm::Arm"),
+        "file:src/match/arm.rs"
+    );
+}
+
+/// Workspace of `a`, whose `u` calls `dep::f`, and `b`, whose manifest and
+/// root source the caller chooses.
+fn write_workspace_with_sibling(root: &Path, sibling_manifest: &str, sibling_source: &str) {
+    for directory in ["a/src", "b/src"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    for (path, text) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\"]\n",
+        ),
+        (
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("a/src/lib.rs", "mod dep;\npub fn u() { dep::f(); }\n"),
+        ("a/src/dep.rs", "pub fn f() {}\n"),
+        ("b/Cargo.toml", sibling_manifest),
+        ("b/src/lib.rs", sibling_source),
+    ] {
+        fs::write(root.join(path), text).unwrap();
+    }
+}
+
+/// Paths and specifiers of the calls that HIR resolved to one symbol.
+fn resolved_calls(result: &depgraph_rust_worker::ScanResult) -> Vec<(&str, &str)> {
+    let mut calls: Vec<_> = result
+        .sites
+        .iter()
+        .filter(|site| site.kind == "call" && site.resolution_status == ResolutionStatus::Resolved)
+        .map(|site| {
+            (
+                site.evidence[0].path.as_deref().unwrap(),
+                site.specifier.as_str(),
+            )
+        })
+        .collect();
+    calls.sort_unstable();
+    calls
+}
+
+const SIBLING_MANIFEST: &str = "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+#[test]
+fn issue_797_unset_cfg_names_do_not_stop_the_workspace_hir() {
+    for source in [
+        "#[cfg_attr(docsrs, doc(cfg(unix)))] pub fn g() {}\n",
+        "#[cfg(not(clippy))] pub fn g() {}\n",
+        "#[cfg_attr(rustfmt, rustfmt::skip)] pub fn g() {}\n",
+        "#[cfg(not(rust_analyzer))] pub fn g() {}\n",
+        "#[cfg(loom)] pub fn g() {}\n",
+        "#[cfg(target_has_atomic_primitive_alignment = \"64\")] pub fn g() {}\n",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(temp.path(), SIBLING_MANIFEST, source);
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            resolved_calls(&result),
+            [("a/src/lib.rs", "dep::f")],
+            "{source}"
+        );
+        assert_eq!(result.profile.properties["rust_hir_project_model"], "ready");
+        assert_eq!(
+            result.profile.properties["rust_hir_project_crate_count"], 2,
+            "{source}"
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "RUST_HIR_CUSTOM_CFG_UNSET")
+                .count(),
+            usize::from(source.contains("loom")),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn issue_797_build_script_cfg_leaves_out_only_its_package() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "#[cfg(has_fast_path)] pub fn g() {}\npub fn h() { k(); }\nfn k() {}\n",
+    );
+    fs::write(temp.path().join("b/build.rs"), "fn main() {}\n").unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(resolved_calls(&result), [("a/src/lib.rs", "dep::f")]);
+    let left_out: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "RUST_HIR_PACKAGE_CFG_UNDETERMINED")
+        .collect();
+    assert_eq!(left_out.len(), 1);
+    assert_eq!(left_out[0].path.as_deref(), Some("b/src/lib.rs"));
+    assert!(left_out[0].message.contains("has_fast_path"));
+    assert!(
+        result
+            .coverage
+            .reasons
+            .iter()
+            .any(|reason| reason == "rust-hir-project-model-incomplete")
+    );
+    assert!(
+        result
+            .nodes
+            .iter()
+            .any(|node| { node.kind == "file" && node.locator == "file:b/src/lib.rs" })
+    );
+}
+
+#[test]
+fn issue_797_a_left_out_package_keeps_the_files_other_packages_compile() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "#[cfg(has_fast_path)] pub fn g() {}\n",
+    );
+    for (path, text) in [
+        ("b/build.rs", "fn main() {}\n"),
+        (
+            "a/src/lib.rs",
+            "#[path = \"../../b/src/shared/mod.rs\"] mod shared;\npub fn u() { shared::f(); }\n",
+        ),
+    ] {
+        fs::write(temp.path().join(path), text).unwrap();
+    }
+    fs::create_dir(temp.path().join("b/src/shared")).unwrap();
+    fs::write(
+        temp.path().join("b/src/shared/mod.rs"),
+        "mod nested;\npub fn f() { nested::n(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("b/src/shared/nested.rs"),
+        "pub fn n() {}\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(resolved_calls(&result), [("a/src/lib.rs", "shared::f")]);
+
+    // The nested file belongs to `b`, but `a` compiles it with the cfg output
+    // of its own build script.
+    fs::rename(
+        temp.path().join("b/build.rs"),
+        temp.path().join("a/build.rs"),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("b/src/shared/nested.rs"),
+        "#[cfg(has_fast_path)] pub fn n() {}\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    let left_out: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "RUST_HIR_PACKAGE_CFG_UNDETERMINED")
+        .collect();
+    assert_eq!(left_out.len(), 1);
+    assert_eq!(left_out[0].path.as_deref(), Some("b/src/shared/nested.rs"));
+    assert!(left_out[0].message.starts_with("package a "));
+}
+
+/// `RUST_HIR_*` diagnostics about cfg values, as `code path`.
+fn cfg_diagnostics(result: &depgraph_rust_worker::ScanResult) -> Vec<String> {
+    let mut found: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            matches!(
+                diagnostic.code.as_str(),
+                "RUST_HIR_CUSTOM_CFG_UNSET"
+                    | "RUST_HIR_COMPILER_CFG_ASSUMED"
+                    | "RUST_HIR_PACKAGE_CFG_UNDETERMINED"
+                    | "RUST_HIR_INPUT_UNSUPPORTED"
+                    | "RUST_HIR_CRATE_GRAPH_UNAVAILABLE"
+            )
+        })
+        .map(|diagnostic| {
+            format!(
+                "{} {}",
+                diagnostic.code,
+                diagnostic.path.as_deref().unwrap_or_default()
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn issue_797_dependency_conditions_report_the_cfg_names_they_assume() {
+    for build_script in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(
+            temp.path(),
+            &format!(
+                "{SIBLING_MANIFEST}[target.'cfg(loom)'.dependencies]\na = {{ path = \"../a\" }}\n"
+            ),
+            "pub fn g() {}\n",
+        );
+        if build_script {
+            fs::write(temp.path().join("b/build.rs"), "fn main() {}\n").unwrap();
+        }
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            cfg_diagnostics(&result),
+            ["RUST_HIR_CUSTOM_CFG_UNSET b/Cargo.toml"],
+            "build script: {build_script}"
+        );
+        assert!(
+            result
+                .coverage
+                .reasons
+                .iter()
+                .any(|reason| reason == "rust-hir-cfg-assumed")
+        );
+    }
+}
+
+#[test]
+fn issue_797_a_custom_cfg_that_cannot_change_the_model_is_not_reported() {
+    let dependency = |section: &str, optional: &str| {
+        format!(
+            "{SIBLING_MANIFEST}[target.'cfg(loom)'.{section}]\na = {{ path = \"../a\"{optional} }}\n"
+        )
+    };
+    let loom = ["RUST_HIR_CUSTOM_CFG_UNSET b/Cargo.toml"];
+    for (manifest, source, expected) in [
+        (
+            SIBLING_MANIFEST.to_owned(),
+            "#[cfg(all(test, loom))] pub fn g() {}\n",
+            &[][..],
+        ),
+        (
+            SIBLING_MANIFEST.to_owned(),
+            "#[cfg(all(loom, test))] pub fn g() {}\n",
+            &[],
+        ),
+        (
+            SIBLING_MANIFEST.to_owned(),
+            "#[cfg(any(not(test), loom))] pub fn g() {}\n",
+            &[],
+        ),
+        (
+            SIBLING_MANIFEST.to_owned(),
+            "#[cfg_attr(test, cfg(loom))] pub fn g() {}\n",
+            &[],
+        ),
+        (
+            SIBLING_MANIFEST.to_owned(),
+            "#[cfg(any(test, loom))] pub fn g() {}\n",
+            &loom,
+        ),
+        (
+            SIBLING_MANIFEST.to_owned(),
+            "#[cfg(all(not(test), loom))] pub fn g() {}\n",
+            &loom,
+        ),
+        (dependency("dev-dependencies", ""), "pub fn g() {}\n", &[]),
+        (dependency("build-dependencies", ""), "pub fn g() {}\n", &[]),
+        (
+            dependency("dependencies", ", optional = true"),
+            "pub fn g() {}\n",
+            &[],
+        ),
+        (dependency("dependencies", ""), "pub fn g() {}\n", &loom),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(temp.path(), &manifest, source);
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(cfg_diagnostics(&result), expected, "{manifest}{source}");
+    }
+}
+
+#[test]
+fn issue_797_cfg_in_code_that_is_not_compiled_does_not_leave_out_its_package() {
+    let unknown = "#[cfg(has_x)] pub fn x() {}\n";
+    for (name, lib, file, left_out) in [
+        (
+            "inactive file",
+            "#[cfg(windows)] mod win;\n",
+            "win.rs",
+            false,
+        ),
+        (
+            "inactive inline module",
+            "#[cfg(windows)] mod w { #[cfg(has_x)] fn x() {} }\n",
+            "",
+            false,
+        ),
+        (
+            "inactive sibling",
+            "#[cfg(windows)] #[cfg(has_x)] fn x() {}\n",
+            "",
+            false,
+        ),
+        (
+            "inactive statement",
+            "pub fn f() { #[cfg(windows)] { if cfg!(has_x) {} } }\n",
+            "",
+            false,
+        ),
+        ("undeclared file", "pub fn f() {}\n", "old.rs", false),
+        ("active file", "#[cfg(unix)] mod nix;\n", "nix.rs", true),
+        (
+            "active sibling",
+            "#[cfg(unix)] #[cfg(has_x)] fn x() {}\n",
+            "",
+            true,
+        ),
+        (
+            "file that a macro declares",
+            "macro_rules! m { ($($t:tt)*) => { $($t)* } }\nm! { mod hidden; }\n",
+            "hidden.rs",
+            true,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(temp.path(), SIBLING_MANIFEST, lib);
+        fs::write(temp.path().join("b/build.rs"), "fn main() {}\n").unwrap();
+        if !file.is_empty() {
+            fs::write(temp.path().join("b/src").join(file), unknown).unwrap();
+        }
+        let result = scan(temp.path()).unwrap();
+        let expected: Vec<_> = left_out
+            .then(|| {
+                let path = if file.is_empty() { "lib.rs" } else { file };
+                format!("RUST_HIR_PACKAGE_CFG_UNDETERMINED b/src/{path}")
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(cfg_diagnostics(&result), expected, "{name}");
+    }
+}
+
+#[test]
+fn issue_797_a_module_below_an_inactive_file_is_not_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(temp.path(), SIBLING_MANIFEST, "mod win;\n");
+    fs::write(temp.path().join("b/build.rs"), "fn main() {}\n").unwrap();
+    fs::create_dir(temp.path().join("b/src/win")).unwrap();
+    fs::write(
+        temp.path().join("b/src/win.rs"),
+        "#![cfg(windows)]\nmod low;\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("b/src/win/low.rs"),
+        "#[cfg(has_x)] fn x() {}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_diagnostics(&scan(temp.path()).unwrap()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn issue_797_included_files_and_modules_of_a_custom_lib_path_are_checked() {
+    let library_path = format!("{SIBLING_MANIFEST}[lib]\npath = \"src/b.rs\"\n");
+    let unknown = "#[cfg(has_x)] pub fn x() {}\n";
+    for (manifest, root, root_text, file) in [
+        (
+            SIBLING_MANIFEST,
+            "src/lib.rs",
+            "include!(\"../shared/t.rs\");\n",
+            "shared/t.rs",
+        ),
+        (
+            SIBLING_MANIFEST,
+            "src/lib.rs",
+            "pub fn f() { let _ = include!(\"../shared/t.rs\"); }\n",
+            "shared/t.rs",
+        ),
+        (&library_path, "src/b.rs", "mod ops;\n", "src/ops.rs"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(temp.path(), manifest, "");
+        let sibling = temp.path().join("b");
+        fs::remove_file(sibling.join("src/lib.rs")).unwrap();
+        fs::create_dir(sibling.join("shared")).unwrap();
+        fs::write(sibling.join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(sibling.join(root), root_text).unwrap();
+        fs::write(sibling.join(file), unknown).unwrap();
+        assert_eq!(
+            cfg_diagnostics(&scan(temp.path()).unwrap()),
+            [format!("RUST_HIR_PACKAGE_CFG_UNDETERMINED b/{file}")],
+            "{root_text}"
+        );
+    }
+}
+
+#[test]
+fn issue_797_files_outside_the_module_tree_are_checked() {
+    let expanded_include = concat!(
+        "#[rustc_builtin_macro] macro_rules! include { () => {} }\n",
+        "macro_rules! items { ($($t:tt)*) => { $($t)* } }\n",
+        "items! { include!(\"imp.rs\"); }\n",
+    );
+    let unknown_item = "#[cfg(has_x)] pub fn x() {}\n";
+    for (root, file) in [
+        ("mod imp;\n", "#![cfg(has_x)]\npub fn x() {}\n"),
+        (
+            "pub fn f() { #[path = \"imp.rs\"] mod imp; }\n",
+            unknown_item,
+        ),
+        (expanded_include, unknown_item),
+    ] {
+        for (build_script, code) in [
+            (true, "RUST_HIR_PACKAGE_CFG_UNDETERMINED b/src/imp.rs"),
+            (false, "RUST_HIR_CUSTOM_CFG_UNSET b/Cargo.toml"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            write_workspace_with_sibling(temp.path(), SIBLING_MANIFEST, root);
+            fs::write(temp.path().join("b/src/imp.rs"), file).unwrap();
+            if build_script {
+                fs::write(temp.path().join("b/build.rs"), "fn main() {}\n").unwrap();
+            }
+            assert_eq!(
+                cfg_diagnostics(&scan(temp.path()).unwrap()),
+                [code],
+                "{root}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_797_a_module_file_with_its_own_cfg_is_checked_wherever_it_is() {
+    let declared_by_macro = concat!(
+        "macro_rules! items { ($($t:tt)*) => { $($t)* } }\n",
+        "items! { mod imp; }\n",
+    );
+    for (root, root_text, file) in [
+        ("src/lib.rs", declared_by_macro, "src/imp.rs"),
+        (
+            "src/lib.rs",
+            "mod outer { #[path = \"os.rs\"] pub mod imp; }\n",
+            "src/outer/os.rs",
+        ),
+        (
+            "src/bin/tool.rs",
+            "mod imp;\nfn main() {}\n",
+            "src/bin/imp.rs",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(temp.path(), SIBLING_MANIFEST, "");
+        let sibling = temp.path().join("b");
+        fs::write(sibling.join("build.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir(sibling.join("src/bin")).unwrap();
+        fs::create_dir(sibling.join("src/outer")).unwrap();
+        fs::write(sibling.join(root), root_text).unwrap();
+        fs::write(sibling.join(file), "#![cfg(has_x)]\npub fn x() {}\n").unwrap();
+        assert_eq!(
+            cfg_diagnostics(&scan(temp.path()).unwrap()),
+            [format!("RUST_HIR_PACKAGE_CFG_UNDETERMINED b/{file}")],
+            "{root_text}"
+        );
+    }
+}
+
+#[test]
+fn issue_797_an_inactive_file_beside_a_compiled_module_is_not_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "#[cfg(windows)] mod imp;\nmod net;\n",
+    );
+    let sibling = temp.path().join("b");
+    fs::write(sibling.join("build.rs"), "fn main() {}\n").unwrap();
+    fs::create_dir(sibling.join("src/net")).unwrap();
+    fs::write(sibling.join("src/net.rs"), "mod imp;\n").unwrap();
+    fs::write(sibling.join("src/net/imp.rs"), "pub fn y() {}\n").unwrap();
+    fs::write(sibling.join("src/imp.rs"), "#[cfg(has_x)] pub fn x() {}\n").unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(result.profile.properties["rust_hir_project_crate_count"], 2);
+    assert_eq!(cfg_diagnostics(&result), Vec::<String>::new());
+}
+
+#[test]
+fn issue_797_a_macro_call_does_not_make_inactive_modules_compiled() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "macro_rules! items { ($($t:tt)*) => { $($t)* } }\nitems! { pub fn f() {} }\n#[cfg(windows)] mod win;\n",
+    );
+    let sibling = temp.path().join("b");
+    fs::write(sibling.join("build.rs"), "fn main() {}\n").unwrap();
+    fs::create_dir(sibling.join("src/win")).unwrap();
+    fs::write(sibling.join("src/win.rs"), "mod low;\n").unwrap();
+    fs::write(
+        sibling.join("src/win/low.rs"),
+        "#[cfg(has_x)] pub fn x() {}\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(result.profile.properties["rust_hir_project_crate_count"], 2);
+    assert_eq!(cfg_diagnostics(&result), Vec::<String>::new());
+}
+
+#[test]
+fn issue_797_a_module_that_only_a_macro_declares_actively_is_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "macro_rules! items { ($($t:tt)*) => { $($t)* } }\n#[cfg(windows)] mod os;\nitems! { #[cfg(unix)] mod os; }\n",
+    );
+    let sibling = temp.path().join("b");
+    fs::write(sibling.join("build.rs"), "fn main() {}\n").unwrap();
+    fs::write(sibling.join("src/os.rs"), "#[cfg(has_x)] pub fn x() {}\n").unwrap();
+    assert_eq!(
+        cfg_diagnostics(&scan(temp.path()).unwrap()),
+        ["RUST_HIR_PACKAGE_CFG_UNDETERMINED b/src/os.rs"]
+    );
+}
+
+#[test]
+fn issue_797_modules_below_a_file_of_another_package_are_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "#[path = \"../../a/src/shared/api.rs\"] pub mod api;\n",
+    );
+    fs::write(temp.path().join("b/build.rs"), "fn main() {}\n").unwrap();
+    let shared = temp.path().join("a/src/shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("api.rs"), "pub mod nested;\n").unwrap();
+    fs::write(shared.join("nested.rs"), "#[cfg(has_x)] pub fn x() {}\n").unwrap();
+    assert_eq!(
+        cfg_diagnostics(&scan(temp.path()).unwrap()),
+        ["RUST_HIR_PACKAGE_CFG_UNDETERMINED a/src/shared/nested.rs"]
+    );
+}
+
+#[test]
+fn issue_797_an_inactive_crate_root_cfg_does_not_stop_the_workspace_hir() {
+    for source in [
+        "#![cfg(windows)]\n#![cfg_attr(has_x, allow(dead_code))]\n",
+        "#[cfg(has_x)] #[cfg(windows)] extern crate alloc;\n",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(temp.path(), SIBLING_MANIFEST, source);
+        fs::write(temp.path().join("b/build.rs"), "fn main() {}\n").unwrap();
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            result.profile.properties["rust_hir_project_crate_count"], 2,
+            "{source}"
+        );
+        assert_eq!(cfg_diagnostics(&result), Vec::<String>::new(), "{source}");
+    }
+}
+
+#[test]
+fn issue_797_uses_of_a_left_out_package_are_unresolved() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "pub struct T;\npub fn q() {}\n#[cfg(has_x)] fn x() {}\n",
+    );
+    fs::write(temp.path().join("b/build.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        temp.path().join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nb = { path = \"../b\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("a/src/lib.rs"),
+        "use b::q as imported;\npub fn u(_: b::T) { b::q(); imported(); }\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(result.profile.properties["rust_hir_project_crate_count"], 1);
+    let uses: Vec<_> = result
+        .sites
+        .iter()
+        .filter(|site| matches!(site.kind.as_str(), "call" | "type_use"))
+        .map(|site| {
+            (
+                site.kind.as_str(),
+                site.specifier.as_str(),
+                site.resolution_status,
+            )
+        })
+        .collect();
+    for (kind, specifier) in [("call", "b::q"), ("call", "imported"), ("type_use", "b::T")] {
+        assert!(
+            uses.contains(&(kind, specifier, ResolutionStatus::Unresolved)),
+            "{kind} {specifier}: {uses:#?}"
+        );
+    }
+}
+
+#[test]
+fn issue_797_a_cfg_newer_than_the_baseline_compiler_is_reported() {
+    for (key, expected) in [
+        (
+            "target_has_atomic_primitive_alignment",
+            vec!["RUST_HIR_COMPILER_CFG_ASSUMED b/Cargo.toml"],
+        ),
+        ("target_has_atomic_equal_alignment", Vec::new()),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(
+            temp.path(),
+            SIBLING_MANIFEST,
+            &format!("#[cfg({key} = \"64\")] pub fn g() {{}}\n"),
+        );
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(cfg_diagnostics(&result), expected, "{key}");
+        assert_eq!(
+            result.profile.properties["rust_hir_project_crate_count"], 2,
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn issue_797_only_files_of_loaded_targets_decide_whether_a_package_is_loaded() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "pub fn h() { k(); }\nfn k() {}\n",
+    );
+    fs::create_dir(temp.path().join("b/benches")).unwrap();
+    fs::create_dir(temp.path().join("common")).unwrap();
+    for (path, text) in [
+        // The default mode builds neither the build script nor the bench, and
+        // the model does not load a file outside every package.
+        (
+            "b/build.rs",
+            "#[path = \"src/for_build.rs\"] mod for_build;\nfn main() {}\n",
+        ),
+        (
+            "b/src/for_build.rs",
+            "#[cfg(has_fast_path)] pub fn g() {}\n",
+        ),
+        (
+            "b/benches/speed.rs",
+            "#[cfg(has_fast_path)] fn g() {}\nfn main() {}\n",
+        ),
+        (
+            "a/src/lib.rs",
+            "mod dep;\n#[path = \"../../common/s.rs\"] mod s;\npub fn u() { dep::f(); }\n",
+        ),
+        ("common/s.rs", "#[cfg(version(\"1.80\"))] pub fn f() {}\n"),
+    ] {
+        fs::write(temp.path().join(path), text).unwrap();
+    }
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(cfg_diagnostics(&result), Vec::<String>::new());
+    assert_eq!(
+        resolved_calls(&result),
+        [("a/src/lib.rs", "dep::f"), ("b/src/lib.rs", "k")]
+    );
+}
+
+#[test]
+fn issue_797_a_shared_file_keeps_the_syntax_sites_of_its_left_out_package() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "#[cfg(has_fast_path)] pub fn g() {}\npub struct Config;\nmod shared;\n",
+    );
+    for (path, text) in [
+        ("b/build.rs", "fn main() {}\n"),
+        ("b/src/shared.rs", "pub fn f(_: crate::Config) {}\n"),
+        (
+            "a/src/lib.rs",
+            "pub struct Config;\n#[path = \"../../b/src/shared.rs\"] mod shared;\npub fn u() { shared::f(Config); }\n",
+        ),
+    ] {
+        fs::write(temp.path().join(path), text).unwrap();
+    }
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(resolved_calls(&result), [("a/src/lib.rs", "shared::f")]);
+    let type_uses: Vec<_> = result
+        .sites
+        .iter()
+        .filter(|site| {
+            site.kind == "type_use" && site.evidence[0].path.as_deref() == Some("b/src/shared.rs")
+        })
+        .collect();
+    assert_eq!(type_uses.len(), 1);
+    assert_eq!(type_uses[0].evidence[0].kind, EvidenceKind::Source);
+    let target = result
+        .nodes
+        .iter()
+        .find(|node| node.id == type_uses[0].target_ids[0])
+        .expect("target of the type use");
+    assert_eq!(
+        target.properties["source_path"], "b/src/lib.rs",
+        "{target:?}"
+    );
+}
+
+#[test]
+fn issue_797_a_module_that_only_a_macro_and_an_unloaded_target_declare_is_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    write_workspace_with_sibling(
+        temp.path(),
+        SIBLING_MANIFEST,
+        "macro_rules! m { ($($t:tt)*) => { $($t)* } }\nm! { mod nix; }\n",
+    );
+    fs::create_dir(temp.path().join("b/benches")).unwrap();
+    for (path, text) in [
+        ("b/build.rs", "fn main() {}\n"),
+        ("b/src/nix.rs", "#[cfg(has_x)] pub fn x() {}\n"),
+        (
+            "b/benches/speed.rs",
+            "#[path = \"../src/nix.rs\"] mod nix;\nfn main() {}\n",
+        ),
+    ] {
+        fs::write(temp.path().join(path), text).unwrap();
+    }
+    assert_eq!(
+        cfg_diagnostics(&scan(temp.path()).unwrap()),
+        ["RUST_HIR_PACKAGE_CFG_UNDETERMINED b/src/nix.rs"]
+    );
+}
+
+#[test]
+fn issue_798_unlinkable_libraries_emit_the_same_calls_as_a_library() {
+    for crate_type in ["lib", "cdylib", "staticlib"] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(
+            temp.path(),
+            &format!(
+                "{SIBLING_MANIFEST}[lib]\ncrate-type = [\"{crate_type}\"]\n[dependencies]\na = {{ path = \"../a\" }}\n"
+            ),
+            "#[unsafe(no_mangle)] pub extern \"C\" fn start() { a::u(); }\n",
+        );
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            resolved_calls(&result),
+            [("a/src/lib.rs", "dep::f"), ("b/src/lib.rs", "a::u")],
+            "{crate_type}"
+        );
+    }
+}
+
 /// Writes a package whose `u` calls a function of its own module file.
 fn write_independent_package(directory: &Path, name: &str, manifest_tail: &str) {
     fs::create_dir_all(directory.join("src")).unwrap();
@@ -6057,4 +7020,48 @@ fn issue_795_a_path_dependency_that_is_a_workspace_root_keeps_all_its_members() 
         ["app/Cargo.toml", "shared/Cargo.toml"]
     );
     assert_eq!(files_with_resolved_calls(&result).len(), 3);
+}
+
+#[test]
+fn issue_795_the_rules_of_a_single_workspace_apply_to_every_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    let calls_itself = "fn k() {}\npub fn u() { k(); }\n";
+    write_files(
+        temp.path(),
+        &[
+            // A `cdylib` with an unset cfg and a file below a `#[path]` module.
+            (
+                "bbb/Cargo.toml",
+                "[package]\nname = \"bbb\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n",
+            ),
+            (
+                "bbb/src/lib.rs",
+                "#[cfg(loom)] mod missing;\n#[path = \"other.rs\"] mod renamed;\npub fn u() { renamed::child::f(); }\n",
+            ),
+            ("bbb/src/other.rs", "pub mod child;\n"),
+            ("bbb/src/child.rs", "pub fn f() {}\n"),
+            // Only its build script knows the cfg, so it is left out.
+            (
+                "ccc/Cargo.toml",
+                "[package]\nname = \"ccc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("ccc/build.rs", "fn main() {}\n"),
+            (
+                "ccc/src/lib.rs",
+                &format!("#[cfg(has_fast_path)] pub fn g() {{}}\n{calls_itself}"),
+            ),
+        ],
+    );
+    let result = scan(temp.path()).unwrap();
+    assert_eq!(
+        files_with_resolved_calls(&result),
+        BTreeSet::from(["aaa/src/lib.rs", "bbb/src/lib.rs"])
+    );
+    assert!(resolved_calls(&result).contains(&("bbb/src/lib.rs", "renamed::child::f")));
+    assert_eq!(
+        diagnostic_paths(&result, "RUST_HIR_PACKAGE_CFG_UNDETERMINED"),
+        ["ccc/src/lib.rs"]
+    );
+    assert_eq!(result.profile.properties["rust_hir_project_model"], "ready");
 }
