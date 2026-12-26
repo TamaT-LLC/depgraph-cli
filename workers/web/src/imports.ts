@@ -2597,7 +2597,11 @@ export class ModuleResolver {
     };
   }
 
-  /** The static config with an entry for each requested workspace module that custom conditions may lead elsewhere. */
+  /**
+   * The static config with an entry for each requested workspace module that
+   * custom conditions lead elsewhere. The importers share one table, so where
+   * they disagree the entry without custom conditions stays.
+   */
   async compilerConfigFor(requests: readonly TypeScriptPathRequest[]): Promise<TypeScriptStaticConfig> {
     const config = this.typeScriptStaticConfig(requests);
     if (![...this.#sourceProjects].some(({ customConditionSets }) => customConditionSets.some((set) => set.size > 0))) return config;
@@ -3585,9 +3589,16 @@ export class ModuleResolver {
     return pending;
   }
 
+  /** The files that a compiler reads for a reference, which can differ between the runtime and the types. */
+  async compilerTargetsOf(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord): Promise<ResolvedTarget[]> {
+    const resolutions = await Promise.all([dependency, { ...dependency, useTypesCondition: true }].map((request) => this.resolve(request, sourceFile, owner)));
+    return unionOfTargets(resolutions).targets;
+  }
+
   /** Only types depend on `customConditions`: a runtime takes its conditions from elsewhere. */
   async #resolveInEveryProject(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord, sourceDir: string): Promise<Resolution> {
     const conditionSets = usesTypes(dependency) ? this.#customConditionSetsOf(sourceFile) : [NO_CUSTOM_CONDITIONS];
+    if (conditionSets.length === 1) return this.#resolve({ ...dependency, customConditions: conditionSets[0]! }, sourceFile, owner, new Set(), 0, null, sourceDir);
     return mergeConditionSets(await Promise.all(conditionSets.map((customConditions) => (
       this.#resolve({ ...dependency, customConditions }, sourceFile, owner, new Set(), 0, null, sourceDir)
     ))));
@@ -3908,14 +3919,15 @@ function sharedExactFile(resolutions: readonly Resolution[]): string | null {
 /** Combines what a reference means under each set of custom conditions that may apply. */
 function mergeConditionSets(outcomes: readonly Resolution[]): Resolution {
   const keys = outcomes.map(({ targets }) => JSON.stringify(targets.map(resolvedTargetKey)));
-  if (new Set(keys).size === 1) return outcomes[0]!;
+  const unlocated = outcomes.flatMap((outcome) => outcome.unlocated ?? []);
+  if (new Set(keys).size === 1) return { ...outcomes[0]!, ...(unlocated.length === 0 ? {} : { unlocated: mergeUnlocatedTargets(unlocated) }) };
   return {
     ...unionOfTargets(outcomes),
     status: "candidates",
-    precision: "heuristic",
+    precision: "overapprox",
     reason: "custom_conditions_uncertain",
     mayHaveOtherTargets: outcomes.some(({ targets, mayHaveOtherTargets }) => targets.length === 0 || mayHaveOtherTargets === true),
-    unlocated: mergeUnlocatedTargets(outcomes.flatMap(({ unlocated }) => unlocated ?? [])),
+    unlocated: mergeUnlocatedTargets(unlocated),
   };
 }
 

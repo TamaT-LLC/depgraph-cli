@@ -640,3 +640,49 @@ test("isolated TypeScript diagnostics identify their environment and omitted cou
   assert.match(truncated?.message ?? "", /omitted 14/u);
   assert.ok(!model.coverage.completeness.includes("semantic-complete"));
 });
+
+test("a scan and an analysis unit take workspace types from the custom conditions of the tsconfig", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-custom-condition-scan-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const source = "packages/app/main.ts";
+  const customConditions = { compilerOptions: { customConditions: ["development"] } };
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
+    "packages/app/package.json": JSON.stringify({ name: "@w/app", version: "1.0.0", dependencies: { "@w/lib": "workspace:*" } }),
+    "packages/app/tsconfig.json": JSON.stringify(customConditions),
+    [source]: 'import { run } from "@w/lib";\nexport const result = run();\n',
+    "packages/lib/package.json": JSON.stringify({
+      name: "@w/lib", version: "1.0.0", exports: { development: "./src/index.ts", types: "./types/index.d.ts", default: "./lib/index.js" },
+    }),
+    "packages/lib/src/index.ts": "export function run(): number { return 1; }\n",
+    "packages/lib/types/index.d.ts": "export declare function run(): number;\n",
+    "packages/lib/lib/index.js": "export function run() { return 1; }\n",
+  };
+  const write = async (relative: string, content: string): Promise<void> => {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  };
+  for (const [relative, content] of Object.entries(contents)) await write(relative, content);
+  const unit = parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:app", adapter: "web",
+    unit_root: "packages/app", source_paths: [source], context_paths: [source],
+    auxiliary_paths: ["package.json", "packages/app/package.json", "packages/app/tsconfig.json"],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1,
+    context_fingerprint: "c".repeat(64),
+  });
+  const importedFrom = async (request?: AnalysisUnitRequest): Promise<{ status: string; paths: unknown[] }> => {
+    const model = await scan(root, await walkFiles(root), [], undefined, request);
+    const sites = model.sites.filter((site) => site.kind === "web_import" && site.evidence.some((item) => item.path === source));
+    assert.equal(sites.length, 1);
+    const locators = new Map(model.nodes.map(({ id, locator }) => [id, locator]));
+    const declarations = model.edges.filter((edge) => edge.kind === "declares" && sites[0]!.target_ids.includes(edge.target));
+    return { status: sites[0]!.resolution_status, paths: declarations.map((edge) => locators.get(edge.source)).sort() };
+  };
+  const expected = { status: "resolved", paths: ["file://packages/lib/src/index.ts"] };
+  assert.deepEqual(await importedFrom(), expected);
+  assert.deepEqual(await importedFrom(unit), expected);
+
+  await write("packages/app/tsconfig.json", JSON.stringify({ files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }] }));
+  await write("packages/app/tsconfig.test.json", JSON.stringify({ ...customConditions, files: ["main.ts"] }));
+  assert.deepEqual(await importedFrom(), { status: "candidates", paths: ["file://packages/lib/src/index.ts", "file://packages/lib/types/index.d.ts"] });
+});

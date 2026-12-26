@@ -951,8 +951,8 @@ test("the custom conditions of a tsconfig select the exports for types", async (
   for (const importers of [["lacks", "resets"], ["inherits", "lacks"]]) assert.deepEqual(await built.mappingFor("@w/lib", ...importers), [declaration]);
   assert.deepEqual(await built.mappingFor("@w/lib/generated", "inherits"), ["packages/lib/dist/generated.d.ts"], "without a source, the next branch applies");
   for (const name of ["partly", "unread"]) {
-    assert.equal(await built.outcomeOf(name, "@w/lib", true), `candidates heuristic ${declaration} ${source}`, name);
-    assert.equal(await built.outcomeOf(name, "#lib", true), `candidates heuristic ${source}`, name);
+    assert.equal(await built.outcomeOf(name, "@w/lib", true), `candidates overapprox ${declaration} ${source}`, name);
+    assert.equal(await built.outcomeOf(name, "#lib", true), `candidates overapprox ${source}`, name);
     assert.deepEqual(await built.mappingFor("@w/lib", name), [declaration], name);
   }
 });

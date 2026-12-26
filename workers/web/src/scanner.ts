@@ -2835,11 +2835,11 @@ async function enqueueTypeScriptAstDependencies(
   const owner = owningPackage(workspace, absolutePath);
   const extraction = typeScriptAstExtraction(root, relativePath, compilerSources, extractionCache);
   const resolutions = await Promise.all(extraction.dependencies.map(async (dependency) => ({
-    resolution: await resolver.resolve(dependency, absolutePath, owner),
+    targets: await resolver.compilerTargetsOf(dependency, absolutePath, owner),
     expandDependencies: dependency.kind !== "side_effect_import",
   })));
-  for (const { resolution, expandDependencies } of resolutions) {
-    for (const target of resolution.targets) {
+  for (const { targets, expandDependencies } of resolutions) {
+    for (const target of targets) {
       enqueueTypeScriptResolutionTarget(root, pathsByPackage, compilerSources, target, state, expandDependencies);
     }
   }
@@ -3225,8 +3225,7 @@ export async function scan(
         extractedFiles += 1;
         if (analysisUnit.stage === "syntax") continue;
         for (const dependency of extraction.dependencies) {
-          const resolution = await resolver.resolve(dependency, absolute, owningPackage(workspace, file));
-          for (const target of resolution.targets) {
+          for (const target of await resolver.compilerTargetsOf(dependency, absolute, owningPackage(workspace, file))) {
             if (target.kind !== "file") continue;
             const targetRelative = normalizeRelative(path.relative(root, target.absolutePath));
             if (!availableCompilerPaths.has(targetRelative) || admitted.has(targetRelative)) continue;
