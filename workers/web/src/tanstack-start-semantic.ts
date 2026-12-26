@@ -152,7 +152,7 @@ const lastSegment = (route: JsonValue | undefined): string => String(route ?? ""
 function pathlessSegment(routeId: JsonValue | undefined, pattern: JsonValue | undefined): string {
   const segment = lastSegment(routeId);
   // `posts_` only leaves the layout `posts`. The URL has it without the underscore.
-  return segment.replace(/_$/u, "") === lastSegment(pattern) ? "" : segment;
+  return [segment, segment.replace(/_$/u, "")].includes(lastSegment(pattern)) ? "" : segment;
 }
 
 /** The pathless layouts that a route leaves: `_auth` for the ID `/_auth_/public`. */

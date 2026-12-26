@@ -466,7 +466,7 @@ function hasIgnoredStart(name: string, ignorePrefix: string): boolean {
   return [".", ignorePrefix].some((start) => start !== "" && name.startsWith(start));
 }
 
-const DEFAULT_IGNORE_PREFIX = "-";
+const DEFAULT_IGNORE_PREFIX = { value: "-" };
 
 function hasVirtualSubtree(paths: readonly string[][], ignorePrefix: string): boolean {
   return paths.some((names) => isVirtualSubtreeFile(names.at(-1)!) && !names.some((name) => hasIgnoredStart(name, ignorePrefix)));
@@ -474,8 +474,9 @@ function hasVirtualSubtree(paths: readonly string[][], ignorePrefix: string): bo
 
 /** The settings that say which files are routes. They do not count for the files that a virtual tree names, so a package with one has the defaults. */
 function routeFileNames(settings: TanStackPlaces["literals"], paths: readonly string[][], hasVirtualConfig: boolean, diagnostics: RouteConfigDiagnostic[]): RouteFileNames {
-  const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? { value: DEFAULT_IGNORE_PREFIX };
-  if (hasVirtualConfig || hasVirtualSubtree(paths, ignorePrefix)) return { prefix: "", ignorePrefix: DEFAULT_IGNORE_PREFIX, ignored: new Set() };
+  const { value: ignorePrefix } = settings.get("routeFileIgnorePrefix") ?? DEFAULT_IGNORE_PREFIX;
+  const isVirtual = [hasVirtualConfig, hasVirtualSubtree(paths, ignorePrefix)].includes(true);
+  if (isVirtual) return { prefix: "", ignorePrefix: DEFAULT_IGNORE_PREFIX.value, ignored: new Set() };
   const { value: prefix } = settings.get("routeFilePrefix") ?? { value: "" };
   return { prefix, ignorePrefix, ignored: ignoredNames(settings, [...new Set(paths.flat())], diagnostics) };
 }
@@ -850,10 +851,20 @@ function exportedRouteId(route: ExportedTanStackRoute, pathRouteId: string): str
   return route.literal?.value.startsWith("/") ? route.literal.value : pathRouteId;
 }
 
-/** Whether a file is no route, because it exports none. The generator leaves it out too, also `posts.component.tsx`, but fills an empty file. */
-function isRouteless(routePath: string, route: ExportedTanStackRoute | null | undefined, source: string | null): boolean {
-  if (route !== null || isTanStackRootFile(routePath)) return false;
-  return source !== "" || (isTanStackRoutePieceFile(routePath) && !isLazyFile(routePath));
+/** A file that the generator fills when it is empty. The other split files stay as they are. */
+const isScaffolded = (routePath: string): boolean => !isTanStackRoutePieceFile(routePath) || isLazyFile(routePath);
+
+/** The scanner can misread a regular expression and miss this export. */
+const ROUTE_EXPORT = /^export\s+(?:const|let|var)\s[^;]*?\b(?:Server|API)?Route\s*(?::[^=;]*)?=/gmu;
+
+function mentionsRouteExport(source: string, relativeFile: string): boolean {
+  return outsideComments([...source.matchAll(ROUTE_EXPORT)].map(({ index }) => ({ startOffset: index })), source, relativeFile).length > 0;
+}
+
+/** Whether a file is no route, because it exports none. The generator leaves it out too, also `posts.component.tsx`. */
+function isRouteless(routePath: string, source: string): boolean {
+  if (isTanStackRootFile(routePath)) return false;
+  return source === "" ? !isScaffolded(routePath) : !mentionsRouteExport(source, routePath);
 }
 
 /** The `treeRouteId` of a file under a route directory. `stated` is the first ID that its text seems to give. */
@@ -945,6 +956,12 @@ function literalGeneratedRoutes(source: string, relativeFile: string): LiteralRo
   return result;
 }
 
+/** The places in a source that are in no comment. */
+function outsideComments<Place extends { startOffset: number }>(places: Place[], source: string, relativeFile: string): Place[] {
+  const comments = places.length === 0 ? [] : scanCertainComments(source, path.extname(relativeFile) !== ".ts");
+  return places.filter(({ startOffset }) => !comments.some(({ start, end }) => start < startOffset && startOffset < end));
+}
+
 /**
  * The routes that a file under a route directory states by a literal. One that
  * exports a route is that route alone, although a helper in it can state other
@@ -953,8 +970,7 @@ function literalGeneratedRoutes(source: string, relativeFile: string): LiteralRo
 function literalSourceRoutes(source: string, relativeFile: string, route: ExportedTanStackRoute | null | undefined): LiteralRoute[] {
   const stated = literalGeneratedRoutes(source, relativeFile).filter((item) => item.evidence.detail === "source_route_literal");
   if (route) return stated.filter(({ startOffset }) => startOffset === route.literal?.startOffset);
-  const comments = stated.length === 0 ? [] : scanCertainComments(source, path.extname(relativeFile) !== ".ts");
-  return stated.filter(({ startOffset }) => !comments.some(({ start, end }) => start < startOffset && startOffset < end));
+  return outsideComments(stated, source, relativeFile);
 }
 
 /**
@@ -1117,7 +1133,7 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
     const source = await readUtf8(root, file);
     const exported = source === null ? undefined : readExportedTanStackRoute(source, path.extname(file) !== ".ts");
     const explicit = source === null ? [] : literalSourceRoutes(source, relativeFile, exported);
-    if (explicit.length === 0 && isRouteless(routePath, exported, source)) {
+    if (source !== null && exported === null && explicit.length === 0 && isRouteless(routePath, source)) {
       helpers.push({ framework, relativeFile });
       continue;
     }

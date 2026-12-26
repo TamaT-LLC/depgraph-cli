@@ -155,6 +155,29 @@ test("a split file without a route is none, as for the generator", async (contex
   assert.deepEqual(routeUrls(model).map((entry) => entry.split(" -> ")[0]), ["src/routes/code.tsx", "src/routes/page.tsx", "src/routes/posts.tsx"]);
 });
 
+test("an export that the scanner misses or does not know still makes a route", async (context) => {
+  const misread = "function check(x) { if (x) /[\"'`]/.test(x) }";
+  const cases = {
+    "misread server route": `${misread}\nexport const ServerRoute = createServerFileRoute("/users").methods({});`,
+    "misread wrapper": `${misread}\nexport const Route = declare();`,
+    "second variable": "export const size = 20, Route = declare();",
+  };
+  for (const [name, source] of Object.entries(cases)) {
+    assert.deepEqual(routeUrls(await scanFiles(context, { ...router, "src/routes/users.ts": source })), ["src/routes/users.ts -> /users"], name);
+  }
+  for (const source of ["/*\nexport const Route = declare();\n*/ export const size = 20;", "export const size = 20; const Route = 1;", "export const RouteList = [];"]) {
+    assert.deepEqual(routeUrls(await scanFiles(context, { ...router, "src/routes/users.ts": source })), [], source);
+  }
+});
+
+test("a navigation in an unnamed component of a helper is kept", async (context) => {
+  const model = await scanFiles(context, {
+    ...router, "src/routes/about.tsx": fileRoute("/about"),
+    "src/routes/posts.component.tsx": 'import { Link } from "@tanstack/react-router"; export default () => <Link to="/about" />;',
+  });
+  assert.deepEqual(model.edges.filter(({ kind }) => kind === "navigates_to").map(({ resolution_status }) => resolution_status), ["resolved"]);
+});
+
 test("an API route of an earlier TanStack Start is a route", async (context) => {
   const model = await scanFiles(context, {
     "package.json": manifest({ "@tanstack/react-router": "1.90.0", "@tanstack/start": "1.90.0" }),

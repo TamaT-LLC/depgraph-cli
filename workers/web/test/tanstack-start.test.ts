@@ -357,6 +357,9 @@ test("routes take the middleware of every route above them", async (context) => 
     ...route("posts", middleware, "server: { middleware: [log] }"),
     "src/routes/posts.$id.tsx": nested("/posts/$id"),
     "src/routes/posts_.$id.edit.tsx": nested("/posts_/$id/edit"),
+    // The brackets keep the underscore in the URL.
+    "src/routes/blog[_].tsx": `import { createFileRoute } from "@tanstack/react-router"; ${middleware} export const Route = createFileRoute("/blog_")({ server: { middleware: [log] } });`,
+    "src/routes/blog[_].post.tsx": nested("/blog_/post"),
   });
   const [breakouts, scopes] = [true, false].map((isBreakout) => middlewareScopes(model).filter((relation) => relation.includes("breakout") === isBreakout));
   assert.deepEqual(breakouts!.map((relation) => relation.split(" (")[0]), [
@@ -364,7 +367,7 @@ test("routes take the middleware of every route above them", async (context) => 
     "/two -> middleware-breakout:_app", "/two -> middleware-breakout:_both", "/variable -> middleware-breakout:_auth",
   ]);
   assert.deepEqual(scopes, [
-    "/ -> auth (route-direct)", "/ -> log (route-direct)", "/dir -> auth (route-inherited-pathless)", "/dir/deep -> auth (route-inherited-pathless)", "/flat -> auth (route-inherited-pathless)",
+    "/ -> auth (route-direct)", "/ -> log (route-direct)", "/blog_ -> log (route-direct)", "/blog_/post -> log (route-inherited-layout)", "/dir -> auth (route-inherited-pathless)", "/dir/deep -> auth (route-inherited-pathless)", "/flat -> auth (route-inherited-pathless)",
     "/posts -> log (route-direct)", "/posts -> log (route-direct)", "/posts/$id -> log (route-inherited-layout)", "/team -> log (route-inherited-pathless)",
   ]);
 });
