@@ -1195,9 +1195,13 @@ function lineBlocks(lines: readonly string[], startsBlock: (line: string) => boo
   return starts.map((start, position) => lines.slice(start, starts[position + 1]));
 }
 
-/** The nested keys that have no value on their line, or `{}`. */
+/**
+ * The nested keys that have no value on their line, or `{}`. pnpm writes a key
+ * of more than 1,024 characters as `? key`, with the value on the next line.
+ */
 function pnpmBlockKeys(lines: readonly string[]): string[] {
   return lines
+    .map((line) => line.replace(/^(\s+)\? (.*)$/u, "$1$2:"))
     .filter((line) => /^\s{2,}/u.test(line) && hasEmptyYamlValue(line))
     .map((line) => unquoteLockScalar(line.match(YAML_KEY)![0].replace(/\s*:$/u, "")));
 }
@@ -1210,13 +1214,14 @@ function withoutPnpmPeers(instance: string): string {
  * The keys that can name an installed instance. Since lockfile v9, `packages`
  * describes what the registry has, and `snapshots` lists the installs with their
  * peers. A description counts only when no install of its version was read.
+ * `patchedDependencies` names versions to patch, not installs.
  */
 function pnpmInstanceKeys(lines: readonly string[]): string[] {
   const blocks = lineBlocks(lines, (line) => /^[^\s#]/u.test(line));
-  const { described = [], other = [] } = Object.groupBy(blocks, ([key]) => key!.startsWith("packages:") ? "described" : "other");
-  const installed = pnpmBlockKeys(other.flat());
+  const keysOf = (isIncluded: (section: string) => boolean) => pnpmBlockKeys(blocks.filter(([section]) => isIncluded(section!)).flat());
+  const installed = keysOf((section) => !/^(?:packages|patchedDependencies):/u.test(section));
   const installedVersions = new Set(installed.map(withoutPnpmPeers));
-  return [...installed, ...pnpmBlockKeys(described.flat()).filter((key) => !installedVersions.has(withoutPnpmPeers(key)))];
+  return [...installed, ...keysOf((section) => section.startsWith("packages:")).filter((key) => !installedVersions.has(withoutPnpmPeers(key)))];
 }
 
 /** The lines of each importer: its own key, then everything below it. */

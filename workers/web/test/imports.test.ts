@@ -2179,6 +2179,19 @@ snapshots:
   // An install without the optional peer stays beside the one that has it.
   const both = snapshots.replace("  react-dom", "  react-dom@18.3.1: {}\n\n  react-dom");
   assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${both}`), [others[0], "pnpm:react-dom@18.3.1", "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // A patched version is named in `patchedDependencies` without its peers.
+  const patched = snapshots.replace("react-dom@18.3.1(", "react-dom@18.3.1(patch_hash=abc)(");
+  assert.deepEqual(
+    await instances(`lockfileVersion: '9.0'\n\npatchedDependencies:\n  react-dom@18.3.1:\n    hash: abc\n    path: patches/react-dom.patch\n\n${packages}${patched}`),
+    [others[0], "pnpm:react-dom@18.3.1(patch_hash=abc)(react@18.3.1)", others[1]],
+  );
+  // js-yaml writes a long key as `? key`.
+  const longPeer = `(${"p".repeat(1_024)}@1.0.0)`;
+  const long = snapshots.replace("  react-dom", `  ? react-dom@18.3.1${longPeer}\n  : dependencies:\n      react: 18.3.1\n\n  react-dom`);
+  assert.deepEqual(
+    await instances(`lockfileVersion: '9.0'\n\n${packages}${long}`),
+    [others[0], `pnpm:react-dom@18.3.1${longPeer}`, "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]],
+  );
   // Before version 9, `packages` lists the installs.
   assert.deepEqual(await instances(`lockfileVersion: '6.0'\n\n${packages}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
 });
